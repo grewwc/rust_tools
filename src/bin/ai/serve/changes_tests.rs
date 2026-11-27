@@ -162,6 +162,23 @@ impl Fixture {
             .await
     }
 
+    async fn update_index(&self, operation: &str, inventory: &Value, paths: &[&str]) -> Value {
+        let (status, reply, _) = self
+            .request(
+                "POST",
+                &format!("/sessions/one/changes/{operation}"),
+                true,
+                Some(serde_json::json!({
+                    "scope": inventory["scope"]["id"],
+                    "revision": inventory["revision"],
+                    "paths": paths,
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply
+    }
+
     async fn request(
         &self,
         method: &str,
@@ -1507,6 +1524,606 @@ async fn changes_conflicts_have_no_diff_sides_and_block_the_selected_index() {
     }
     assert_eq!(fs::read(index).unwrap(), before);
     assert_eq!(fixture.oid("HEAD"), head);
+}
+
+#[tokio::test]
+async fn changes_stage_and_unstage_refresh_the_inventory() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "before\n");
+    fixture.commit();
+    let head = fixture.oid("HEAD");
+    fixture.file("note.txt", "edited\n");
+    fixture.session("one", fixture.repo.clone());
+
+    let (before, _) = fixture.list("one").await;
+    let staged = fixture.update_index("stage", &before, &["note.txt"]).await;
+    assert_eq!(staged, fixture.list("one").await.0);
+    assert_ne!(staged["revision"], before["revision"]);
+    assert_eq!(row(&staged, "note.txt")["staged_status"], "M");
+    assert!(row(&staged, "note.txt")["worktree_status"].is_null());
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["show", ":note.txt"]),
+        b"edited\n"
+    );
+
+    let unstaged = fixture
+        .update_index("unstage", &staged, &["note.txt"])
+        .await;
+    assert_eq!(unstaged, fixture.list("one").await.0);
+    assert_ne!(unstaged["revision"], staged["revision"]);
+    assert!(row(&unstaged, "note.txt")["staged_status"].is_null());
+    assert_eq!(row(&unstaged, "note.txt")["worktree_status"], "M");
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["show", ":note.txt"]),
+        b"before\n"
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join("note.txt")).unwrap(),
+        b"edited\n"
+    );
+    assert_eq!(fixture.oid("HEAD"), head);
+}
+
+#[tokio::test]
+async fn changes_index_updates_session_without_recorded_cwd() {
+    const MODE: &str = "A_SERVE_CHANGES_DEFAULT_CWD_TEST_MODE";
+    if std::env::var_os(MODE).is_none() {
+        // Give the child a Git cwd without changing cwd for the test suite.
+        let daemon = Fixture::new();
+        daemon.file("note.txt", "outside the session directory\n");
+        daemon.file("sub/note.txt", "before\n");
+        daemon.commit();
+        daemon.file("note.txt", "unrelated edit\n");
+        daemon.file("sub/note.txt", "edited\n");
+        daemon.file("sub/new.txt", "new file\n");
+        let test = format!(
+            "{}::changes_index_updates_session_without_recorded_cwd",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = crate::fork_guard::output(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(MODE, "child")
+                .current_dir(daemon.repo.join("sub")),
+        )
+        .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap();
+    let fixture = Fixture::without_repository();
+    fixture.create_session("one");
+    let (before, _) = fixture.list("one").await;
+    assert_eq!(before["scope"]["path"], cwd.to_str().unwrap());
+    assert_eq!(row(&before, "note.txt")["worktree_status"], "M");
+    assert_eq!(row(&before, "new.txt")["untracked"], true);
+
+    let index_changes = || {
+        Fixture::git_at(
+            &cwd,
+            &[],
+            &["diff", "--cached", "--name-status", "--no-relative", "-z"],
+        )
+    };
+    assert!(index_changes().is_empty());
+    let staged = fixture.update_index("stage", &before, &["note.txt"]).await;
+    assert_ne!(staged["revision"], before["revision"]);
+    assert_eq!(staged, fixture.list("one").await.0);
+    assert_eq!(row(&staged, "note.txt")["staged_status"], "M");
+    assert!(row(&staged, "note.txt")["worktree_status"].is_null());
+    assert_eq!(row(&staged, "new.txt")["untracked"], true);
+    assert_eq!(index_changes(), b"M\0sub/note.txt\0");
+
+    let staged = fixture.update_index("stage", &staged, &["new.txt"]).await;
+    assert_eq!(row(&staged, "new.txt")["staged_status"], "A");
+    assert!(row(&staged, "new.txt")["worktree_status"].is_null());
+    let unstaged = fixture.update_index("unstage", &staged, &["note.txt"]).await;
+    assert_eq!(row(&unstaged, "note.txt")["worktree_status"], "M");
+    assert!(row(&unstaged, "note.txt")["staged_status"].is_null());
+    assert_eq!(index_changes(), b"A\0sub/new.txt\0");
+
+    fixture.create_session("other");
+    fixture.session("missing", cwd.join("removed"));
+    let (fallback, _) = fixture.list("missing").await;
+    assert_eq!(fallback["scope"]["path"], before["scope"]["path"]);
+    for (id, list, code) in [
+        ("other", &unstaged, "changes_stale"),
+        ("missing", &fallback, "cwd_unresolved"),
+    ] {
+        let (status, reply, _) = fixture
+            .request(
+                "POST",
+                &format!("/sessions/{id}/changes/stage"),
+                true,
+                Some(serde_json::json!({
+                    "scope": list["scope"]["id"],
+                    "revision": list["revision"],
+                    "paths": ["note.txt"],
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply["code"], code, "{reply}");
+        assert_eq!(index_changes(), b"A\0sub/new.txt\0");
+    }
+}
+
+#[tokio::test]
+async fn changes_stage_preserves_git_racy_index_detection() {
+    let fixture = Fixture::new();
+    let path = fixture.repo.join("note.txt");
+    let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    fixture.git(&["config", "core.trustctime", "false"]);
+    fixture.file("note.txt", "before\n");
+    File::open(&path).unwrap().set_modified(timestamp).unwrap();
+    fixture.commit();
+    fixture.file("note.txt", "edited\n");
+    File::open(path).unwrap().set_modified(timestamp).unwrap();
+    // Matching cached stats still require a content check when the file and
+    // index have the same mtime.
+    File::open(fixture.repo.join(".git/index"))
+        .unwrap()
+        .set_modified(timestamp)
+        .unwrap();
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["status", "--porcelain", "--", "note.txt"]),
+        b" M note.txt\n"
+    );
+    fixture.session("one", fixture.repo.clone());
+
+    let (before, _) = fixture.list("one").await;
+    assert_eq!(row(&before, "note.txt")["worktree_status"], "M");
+    let staged = fixture.update_index("stage", &before, &["note.txt"]).await;
+    assert_eq!(row(&staged, "note.txt")["staged_status"], "M");
+    assert!(row(&staged, "note.txt")["worktree_status"].is_null());
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["show", ":note.txt"]),
+        b"edited\n"
+    );
+}
+
+#[tokio::test]
+async fn changes_stage_batch_handles_modifications_deletions_and_new_literal_paths() {
+    let fixture = Fixture::new();
+    fixture.file("deleted.txt", "before deletion\n");
+    fixture.file("modified.txt", "before modification\n");
+    fixture.commit();
+    fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
+    fixture.file("modified.txt", "modified\n");
+    let literal = ":(glob)*[test]?.txt";
+    fixture.file(literal, "literal special characters\n");
+    fixture.file(":(glob)xxtesta.txt", "not requested\n");
+    fixture.file("--all", "not an option\n");
+    fixture.session("one", fixture.repo.clone());
+
+    let (inventory, _) = fixture.list("one").await;
+    let (status, staged, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/stage",
+            true,
+            Some(serde_json::json!({
+                "revision": inventory["revision"],
+                "paths": ["modified.txt", literal, "deleted.txt", "--all"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    assert_eq!(staged, fixture.list("one").await.0);
+    for (path, status) in [
+        ("modified.txt", "M"),
+        ("deleted.txt", "D"),
+        (literal, "A"),
+        ("--all", "A"),
+    ] {
+        let entry = row(&staged, path);
+        assert_eq!(entry["staged_status"], status);
+        assert!(entry["worktree_status"].is_null());
+        assert_eq!(entry["untracked"], false);
+    }
+    assert_eq!(row(&staged, ":(glob)xxtesta.txt")["untracked"], true);
+    assert_eq!(
+        Fixture::git_at(
+            &fixture.repo,
+            &[],
+            &["diff", "--cached", "--name-status", "-z", "--no-renames"]
+        ),
+        b"A\0--all\0A\0:(glob)*[test]?.txt\0D\0deleted.txt\0M\0modified.txt\0"
+    );
+}
+
+#[tokio::test]
+async fn changes_index_rejects_unknown_and_hidden_paths_without_partial_changes() {
+    let fixture = Fixture::new();
+    fixture.file("a-staged.txt", "staged\n");
+    fixture.git(&["add", "--", "a-staged.txt"]);
+    fixture.file("b-unstaged.txt", "unstaged\n");
+    for index in 0..FILE_LIMIT {
+        fixture.file(&format!("z{index:03}.txt"), "untracked\n");
+    }
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    let hidden = format!("z{:03}.txt", FILE_LIMIT - 1);
+    assert_eq!(inventory["truncated"], true);
+    assert!(!rows(&inventory).iter().any(|row| row["path"] == hidden));
+    assert!(fixture.repo.join(&hidden).is_file());
+    let index = fixture.repo.join(".git/index");
+    let before = fs::read(&index).unwrap();
+
+    for (operation, valid, invalid) in [
+        ("stage", "b-unstaged.txt", "not-a-row.txt"),
+        ("stage", "b-unstaged.txt", hidden.as_str()),
+        ("unstage", "a-staged.txt", "."),
+    ] {
+        let (status, reply, _) = fixture
+            .request(
+                "POST",
+                &format!("/sessions/one/changes/{operation}"),
+                true,
+                Some(serde_json::json!({"revision": inventory["revision"], "paths": [valid, invalid]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{operation}: {reply}");
+        assert_eq!(reply["code"], "unknown_changes_path");
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn changes_index_rejects_stale_revisions() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "before\n");
+    fixture.commit();
+    fixture.file("note.txt", "staged\n");
+    fixture.git(&["add", "--", "note.txt"]);
+    fixture.file("note.txt", "first edit\n");
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    fixture.file("note.txt", "second edit with the same Git status\n");
+    assert_ne!(
+        fixture.list("one").await.0["revision"],
+        inventory["revision"]
+    );
+    let index = fixture.repo.join(".git/index");
+    let before = fs::read(&index).unwrap();
+
+    for operation in ["stage", "unstage"] {
+        let (status, reply, _) = fixture
+            .request(
+                "POST",
+                &format!("/sessions/one/changes/{operation}"),
+                true,
+                Some(serde_json::json!({"revision": inventory["revision"], "paths": ["note.txt"]})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{operation}: {reply}");
+        assert_eq!(reply["code"], "changes_stale");
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
+}
+
+#[tokio::test]
+async fn changes_index_requires_authentication_and_valid_input() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "untracked\n");
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    let revision = &inventory["revision"];
+    let valid = serde_json::json!({"revision": revision, "paths": ["note.txt"]});
+
+    for operation in ["stage", "unstage"] {
+        let uri = format!("/sessions/one/changes/{operation}");
+        for (auth, input, expected, code) in [
+            (
+                false,
+                valid.clone(),
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ),
+            (
+                true,
+                serde_json::json!({"paths": ["note.txt"]}),
+                StatusCode::BAD_REQUEST,
+                "invalid_changes_request",
+            ),
+            (
+                true,
+                serde_json::json!({"revision": revision, "paths": []}),
+                StatusCode::BAD_REQUEST,
+                "empty_changes_paths",
+            ),
+            (
+                true,
+                serde_json::json!({"revision": revision, "paths": vec!["note.txt"; FILE_LIMIT + 1]}),
+                StatusCode::BAD_REQUEST,
+                "too_many_changes_paths",
+            ),
+            (
+                true,
+                serde_json::json!({"scope": "/tmp", "revision": revision, "paths": ["note.txt"]}),
+                StatusCode::BAD_REQUEST,
+                "unknown_scope",
+            ),
+        ] {
+            let (status, reply, _) = fixture.request("POST", &uri, auth, Some(input)).await;
+            assert_eq!(status, expected, "{operation}: {reply}");
+            assert_eq!(reply["code"], code);
+        }
+        assert!(!fixture.repo.join(".git/index").exists());
+    }
+}
+
+#[tokio::test]
+async fn changes_index_requires_a_recorded_git_worktree() {
+    let fixture = Fixture::without_repository();
+    fixture.file("note.txt", "plain file\n");
+    fixture.session("one", fixture.repo.clone());
+    fixture.session("missing", fixture.repo.join("removed"));
+    fixture.create_session("unset");
+    let (plain, _) = fixture.list("one").await;
+    assert_eq!(plain["source"], "plain");
+
+    for operation in ["stage", "unstage"] {
+        for (id, code) in [
+            ("one", "git_unavailable"),
+            ("missing", "cwd_unresolved"),
+            ("unset", "cwd_unresolved"),
+        ] {
+            let (status, reply, _) = fixture
+                .request(
+                    "POST",
+                    &format!("/sessions/{id}/changes/{operation}"),
+                    true,
+                    Some(serde_json::json!({"revision": plain["revision"], "paths": ["note.txt"]})),
+                )
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{id}/{operation}: {reply}");
+            assert_eq!(reply["code"], code);
+            if id == "one" {
+                assert_eq!(reply["reason"], "not_a_repository");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn changes_index_updates_only_the_selected_linked_worktree() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "base\n");
+    fixture.commit();
+    let linked = fixture.worktree(fixture.repo.join(".worktrees/linked"));
+    fs::write(linked.join("note.txt"), "linked edit\n").unwrap();
+    fixture.file("note.txt", "main edit\n");
+    fixture.session("one", fixture.repo.clone());
+    let scope = worktree_scope_id(&linked);
+    let uri = format!("/sessions/one/changes?scope={scope}");
+    let (status, inventory, _) = fixture.get(&uri, true).await;
+    assert_eq!(status, StatusCode::OK, "{inventory}");
+    let (status, reply, _) = fixture.request(
+        "POST", "/sessions/one/changes/stage", true,
+        Some(serde_json::json!({"scope": "current", "revision": inventory["revision"], "paths": ["note.txt"]})),
+    ).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "changes_stale");
+
+    let staged = fixture
+        .update_index("stage", &inventory, &["note.txt"])
+        .await;
+    assert_eq!(staged, fixture.get(&uri, true).await.1);
+    assert_eq!(row(&staged, "note.txt")["staged_status"], "M");
+    assert_eq!(
+        Fixture::git_at(&linked, &[], &["show", ":note.txt"]),
+        b"linked edit\n"
+    );
+    let unstaged = fixture
+        .update_index("unstage", &staged, &["note.txt"])
+        .await;
+    assert_eq!(unstaged, fixture.get(&uri, true).await.1);
+    assert_eq!(
+        Fixture::git_at(&linked, &[], &["show", ":note.txt"]),
+        b"base\n"
+    );
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["show", ":note.txt"]),
+        b"base\n"
+    );
+    assert_eq!(
+        fs::read(fixture.repo.join("note.txt")).unwrap(),
+        b"main edit\n"
+    );
+}
+
+#[tokio::test]
+async fn changes_stage_does_not_implicitly_stage_directory_children_or_remove_index_ancestors() {
+    let fixture = Fixture::new();
+    fixture.file("item", "tracked file\n");
+    fixture.commit();
+    fs::remove_file(fixture.repo.join("item")).unwrap();
+    fixture.file("item/child", "untracked file\n");
+    fixture.session("one", fixture.repo.clone());
+    fixture.session("nested", fixture.repo.join("item"));
+    let (nested, _) = fixture.list("nested").await;
+    assert_eq!(rows(&nested).len(), 1);
+    assert_eq!(row(&nested, "child")["untracked"], true);
+
+    let (status, reply, _) = fixture
+        .request(
+            "POST",
+            "/sessions/nested/changes/stage",
+            true,
+            Some(serde_json::json!({"revision": nested["revision"], "paths": ["child"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "changes_path_conflict");
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["ls-files", "-z"]),
+        b"item\0"
+    );
+
+    let (inventory, _) = fixture.list("one").await;
+    let staged = fixture.update_index("stage", &inventory, &["item"]).await;
+    assert_eq!(row(&staged, "item")["staged_status"], "D");
+    assert_eq!(row(&staged, "item/child")["untracked"], true);
+    assert!(Fixture::git_at(&fixture.repo, &[], &["ls-files", "-z"]).is_empty());
+
+    let staged = fixture
+        .update_index("stage", &staged, &["item/child"])
+        .await;
+    let (status, reply, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/unstage",
+            true,
+            Some(serde_json::json!({"revision": staged["revision"], "paths": ["item"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "changes_path_conflict");
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["ls-files", "-z"]),
+        b"item/child\0"
+    );
+}
+
+#[tokio::test]
+async fn changes_unstage_removes_both_index_halves_of_a_visible_rename() {
+    let fixture = Fixture::new();
+    fixture.file("before.txt", "rename contents\n");
+    fixture.commit();
+    fixture.git(&["mv", "--", "before.txt", "after.txt"]);
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    assert_eq!(row(&inventory, "after.txt")["staged_status"], "R");
+    assert_eq!(row(&inventory, "after.txt")["old_path"], "before.txt");
+
+    let unstaged = fixture
+        .update_index("unstage", &inventory, &["after.txt"])
+        .await;
+    assert_eq!(row(&unstaged, "after.txt")["untracked"], true);
+    assert_eq!(row(&unstaged, "before.txt")["worktree_status"], "D");
+    assert!(Fixture::git_at(&fixture.repo, &[], &["diff", "--cached", "--name-only"]).is_empty());
+    assert_eq!(
+        fs::read(fixture.repo.join("after.txt")).unwrap(),
+        b"rename contents\n"
+    );
+    assert!(!fixture.repo.join("before.txt").exists());
+}
+
+#[tokio::test]
+async fn changes_unstage_on_an_unborn_head_preserves_other_entries_and_worktree() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "new\n");
+    fixture.file("keep.txt", "keep staged\n");
+    fixture.git(&["add", "--", "keep.txt", "note.txt"]);
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    assert_eq!(row(&inventory, "note.txt")["staged_status"], "A");
+
+    let unstaged = fixture
+        .update_index("unstage", &inventory, &["note.txt"])
+        .await;
+    assert_eq!(row(&unstaged, "note.txt")["untracked"], true);
+    assert_eq!(row(&unstaged, "keep.txt")["staged_status"], "A");
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["ls-files", "-z"]),
+        b"keep.txt\0"
+    );
+    assert_eq!(fs::read(fixture.repo.join("note.txt")).unwrap(), b"new\n");
+}
+
+#[tokio::test]
+async fn changes_unstage_falls_back_only_when_git_does_not_support_restore() {
+    const LOG: &str = "A_SERVE_CHANGES_RESTORE_LOG";
+    const REAL_PATH: &str = "A_SERVE_CHANGES_RESTORE_REAL_PATH";
+    if std::env::var_os(LOG).is_none() {
+        // Isolate the fake Git wrapper from other tests. All commands except
+        // restore still run against a real checkout.
+        let scratch = Scratch::new("a-serve-changes-restore-test-").unwrap();
+        let marker = scratch.0.join("commands");
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(scratch.0.join("git"))
+            .unwrap()
+            .write_all(
+                br#"#!/bin/sh
+case "$*" in
+  *' restore --staged -- '*)
+    printf 'restore\n' >> "$A_SERVE_CHANGES_RESTORE_LOG"
+    if [ -f "$A_SERVE_CHANGES_RESTORE_LOG.failure" ]; then
+      printf 'fatal: simulated index lock\n' >&2
+      exit 128
+    fi
+    printf "git: 'restore' is not a git command. See 'git --help'.\n" >&2
+    exit 1
+    ;;
+  *' reset -q HEAD -- '*)
+    printf 'reset\n' >> "$A_SERVE_CHANGES_RESTORE_LOG"
+    ;;
+esac
+PATH="$A_SERVE_CHANGES_RESTORE_REAL_PATH" exec git "$@"
+"#,
+            )
+            .unwrap();
+        let test = format!(
+            "{}::changes_unstage_falls_back_only_when_git_does_not_support_restore",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = crate::fork_guard::output(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(LOG, marker)
+                .env(REAL_PATH, std::env::var_os("PATH").unwrap())
+                .env("PATH", &scratch.0),
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "before\n");
+    fixture.commit();
+    fixture.file("note.txt", "modified\n");
+    fixture.git(&["add", "--", "note.txt"]);
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    let marker = PathBuf::from(std::env::var_os(LOG).unwrap());
+    let failure = marker.with_extension("failure");
+    fs::write(&failure, "").unwrap();
+    let (status, reply, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/unstage",
+            true,
+            Some(serde_json::json!({"revision": inventory["revision"], "paths": ["note.txt"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["code"], "changes_update_failed");
+    assert_eq!(fs::read(&marker).unwrap(), b"restore\n");
+    assert_eq!(fixture.list("one").await.0, inventory);
+
+    fs::remove_file(failure).unwrap();
+    let unstaged = fixture
+        .update_index("unstage", &inventory, &["note.txt"])
+        .await;
+    assert_eq!(fs::read(marker).unwrap(), b"restore\nrestore\nreset\n");
+    assert_eq!(row(&unstaged, "note.txt")["worktree_status"], "M");
+    assert!(row(&unstaged, "note.txt")["staged_status"].is_null());
 }
 
 #[tokio::test]

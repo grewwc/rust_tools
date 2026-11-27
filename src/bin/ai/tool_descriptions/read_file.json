@@ -1,12 +1,12 @@
 {
   "name": "read_file",
-  "description": "Read a line-numbered excerpt from a local file (regular files only). Page large files with offset/limit and follow the truncation notice to continue. use_line_numbers=false returns raw content without line prefixes (e.g. for copy into apply_patch). Archive paths are historical; read current source for edits.",
+  "description": "Read an excerpt from a regular file or a returned `session-asset:` alias. Supported image paths are redirected to image handling, not read as text. Page with `offset`/`limit` and follow the truncation notice. Output is line-numbered by default; set `use_line_numbers=false` for unprefixed text, e.g. for `apply_patch`. Archived `read_file` snapshots ignore this flag and keep their stored numbering; read current source for edits.",
   "parameters": {
     "type": "object",
     "properties": {
       "file_path": {
         "type": "string",
-        "description": "Path to a regular file, absolute or relative to the effective working directory (directories unsupported; some sensitive paths are blocked)."
+        "description": "Path to a regular file, absolute or relative to the effective working directory, or a returned `session-asset:` alias for this session. Directories are unsupported; some sensitive paths are blocked."
       },
       "offset": {
         "type": "integer",

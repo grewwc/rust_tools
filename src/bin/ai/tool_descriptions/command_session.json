@@ -1,7 +1,7 @@
 {
   "name": "command_session",
-  "description": "Control a persistent command session started by `execute_command` with `yield_time_ms` (poll/write/close; see `action`). Each poll is one full model round, so poll only when the process needs to be supervised. Session ids are scoped to the agent session that created them.",
-  "first_use_guidance": "Guidance for later command_session calls in this turn:\n- Reuse the exact `session_id` printed as `[session ...]` by `execute_command`; never invent or reuse an id from another session.\n- An id can refer to a process that already exited but still has buffered output to read; one poll drains it. A session that exited and drained its output is removed automatically, and a later poll reports an unknown session.\n- Polling is deliberately slow: do not poll in a tight loop, and do not add `sleep` to wait for output.",
+  "description": "Poll, write to, or close a persistent session started by `execute_command` with `yield_time_ms`. Follow the returned continuation. IDs are scoped to the creating agent session. Each poll costs a model round; poll only when the process needs supervision.",
+  "first_use_guidance": "Guidance for later command_session calls in this turn:\n- Reuse the exact `session_id` printed as `[session ...]` by `execute_command`. Do not invent an ID or reuse one from another session.\n- An exited process can still have buffered output. Poll again if the continuation says more is pending. After exit and drain, the session closes automatically; later polls report an unknown session.\n- Do not poll in a tight loop or add `sleep` to wait for output.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -12,20 +12,20 @@
           "write",
           "close"
         ],
-        "description": "Required operation: `poll` waits for new output, `write` sends `write_stdin` then waits, `close` terminates the session."
+        "description": "`poll`: Collect output over the yield window or until exit/interruption. `write`: send `write_stdin`, then collect the same way. `close`: terminate and remove the session."
       },
       "session_id": {
         "type": "string",
-        "description": "Required id returned by `execute_command` when the process is still running or has buffered output left to read."
+        "description": "Required ID returned by `execute_command` for a running process or one with buffered output left to read."
       },
       "write_stdin": {
         "type": "string",
-        "description": "Bytes written verbatim to the session's stdin. Required for action=write; a non-empty value is rejected for action=poll/close, while an empty string is treated as omitted. Include a trailing newline for line-oriented prompts. For sessions started with `execute_command` `pty=true`, EOF is not implied by ending the write: send `\\u0004` (Ctrl-D) if the program waits for EOF. Do not send secrets; the text becomes part of the tool call history.",
+        "description": "UTF-8 text written verbatim to stdin (max 16 KiB in bytes). Required and nonempty for `write`; omit for `poll` or `close`. An empty string counts as omitted. Include a trailing newline for line-oriented prompts. With `pty=true`, ending the write does not send EOF; send `\\u0004` (Ctrl-D) if the program waits for EOF. Do not send secrets; input is recorded in tool call history.",
         "maxLength": 16384
       },
       "yield_time_ms": {
         "type": "integer",
-        "description": "Milliseconds to wait for new output after polling or writing (5000-60000, default 30000). Ignored by action=close.",
+        "description": "Output collection window for `poll` or `write` in milliseconds (5000-60000, default 30000); may end early on exit or interruption. Ignored for `close`.",
         "minimum": 5000,
         "maximum": 60000
       }

@@ -53,7 +53,7 @@ function dom() {
       querySelectorAll(selector) {
         if (selector === ".msg.md") return [];
         const selectors = selector.split(", ");
-        assert.ok(selectors.every((part) => ["button", "select", "textarea", '[tabindex="0"]'].includes(part)));
+        assert.ok(selectors.every((part) => ["button", "input", "select", "textarea", '[tabindex="0"]'].includes(part)));
         return this.children.flatMap((child) => [
           ...(selectors.includes(child.tagName) || child.getAttribute("tabindex") === "0" ? [child] : []),
           ...child.querySelectorAll(selector),
@@ -130,6 +130,7 @@ function dom() {
       for (const [, key, value] of attrs.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
         if (key === "id") elements.set(value, element);
         else if (key === "hidden") element.hidden = true;
+        else if (key === "disabled") element.disabled = true;
         else if (key === "class") element.className = value;
         else element.setAttribute(key, value ?? "");
       }
@@ -1056,6 +1057,165 @@ test("the file list and unified diff use literal text and the authenticated enco
   assert.deepEqual(h.calls.slice(1).map((call) => call.cache), ["no-store", "no-store", "no-store"]);
 });
 
+const changesWrapKey = "serve.changesWrap";
+function assertChangesWrap(h, wrapped) {
+  const button = h.$("changes-wrap");
+  assert.ok(button, "the diff pane has a Wrap button");
+  assert.equal(button.getAttribute("aria-pressed"), String(wrapped));
+  assert.equal(h.$("changes-detail-scroll").className.split(/\s+/).includes("wrap-diff"), wrapped);
+  return button;
+}
+
+test("Changes wrap: sits after the path in the non-draggable diff pane header", async () => {
+  const saved = JSON.stringify({ x: 36, y: 22 });
+  const storage = new Map([[changesPositionKey, saved]]), h = await opened({ storage });
+  await settle();
+  const button = assertChangesWrap(h, false), path = h.$("changes-path");
+  const head = path.closest(".changes-pane-head");
+  assert.equal(head.parentNode, h.$("changes-detail"));
+  assert.ok(head.contains(button), "Wrap belongs to the diff pane header");
+  assert.equal(changesHeader(h).contains(button), false);
+  assert.equal(button.parentNode, path.parentNode);
+  assert.ok(path.parentNode.children.indexOf(path) < path.parentNode.children.indexOf(button));
+
+  const send = changesMovePointer(head);
+  assert.equal(send("pointerdown").defaultPrevented, undefined);
+  assert.equal(send("pointermove", 24, 12).defaultPrevented, undefined);
+  assert.equal(changesHeader(h).hasPointerCapture(7), false);
+  assert.equal(send("pointerup", 24, 12).target, head);
+  assert.equal(panelOffset(h), "36px 22px");
+  assert.equal(storage.get(changesPositionKey), saved);
+});
+
+test("Changes wrap: starts off and toggles without rebuilding diff rows", async () => {
+  const item = file("one", "settings.json"), list = manifest([item]);
+  const raw = `@@ -1 +1 @@\n-  "description": "${"long phrase ".repeat(40)}"\n+  "description": "${"x".repeat(480)}"\n`;
+  const h = await opened({ list, respond: ({ path }) => path === detailPath(list, item) ? reply(diff(list, item, { diff: raw })) : undefined });
+  await settle();
+  h.rows()[0].dispatch("click");
+  await settle();
+  const button = assertChangesWrap(h, false), scroll = h.$("changes-detail-scroll"), body = h.$("changes-diff");
+  assert.equal(button.textContent, "Wrap");
+  assert.equal(button.getAttribute("type"), "button");
+  assert.match(button.className, /\bchanges-control\b/);
+  assert.equal(button.getAttribute("aria-controls"), "changes-diff");
+  assert.equal(button.getAttribute("title"), "Wrap long diff lines");
+  const rows = [...body.children], requests = h.calls.length;
+  assert.deepEqual(rows.filter((row) => row.tagName === "span").map((row) => row.className),
+    ["changes-line hunk", "changes-line del", "changes-line add"]);
+  scroll.scrollLeft = 180;
+  button.dispatch("click");
+  assertChangesWrap(h, true);
+  assert.equal(scroll.scrollLeft, 0);
+  assert.equal(body.textContent, raw);
+  assert.ok(body.children.length === rows.length && body.children.every((row, i) => row === rows[i]));
+  button.dispatch("click");
+  assertChangesWrap(h, false);
+  assert.equal(h.calls.length, requests, "wrapping does not fetch a new diff");
+});
+
+test("Changes wrap: only wrapped diff rows constrain horizontal overflow", () => {
+  // The DOM fixture does not compute layout; verify the scoped CSS for each state.
+  const css = between('<style id="changes-style">', '</style>', html);
+  assert.match(css, /\.changes-scroll\s*\{[^}]*overflow:auto/);
+  assert.match(css, /#changes-diff\s*\{[^}]*width:max-content;[^}]*white-space:pre;/);
+  assert.match(css, /#changes-detail-scroll\.wrap-diff\s*\{[^}]*overflow-x:hidden/);
+  assert.match(css, /#changes-detail-scroll\.wrap-diff #changes-diff\s*\{[^}]*width:100%/);
+  const rows = css.match(/#changes-detail-scroll\.wrap-diff \.changes-line\s*\{([^}]+)\}/)?.[1] ?? "";
+  assert.match(rows, /width:100%/);
+  assert.match(rows, /white-space:break-spaces/);
+  assert.match(rows, /overflow-wrap:anywhere/);
+});
+
+test("Changes wrap: restores both states after reopen, reload, and session switch", async () => {
+  const storage = new Map(), h = await opened({ storage });
+  assertChangesWrap(h, false).dispatch("click");
+  assert.equal(storage.get(changesWrapKey), "true");
+  h.click("changes-close");
+  h.flushHistory();
+  h.click("changesbtn");
+  assertChangesWrap(h, true);
+
+  h.context.switchSession("other", false);
+  assert.equal(h.$("changes").hidden, true);
+  h.flushHistory();
+  h.click("changesbtn");
+  assert.equal(h.calls.at(-1).path, listPath("other"));
+  assertChangesWrap(h, true);
+
+  const reloaded = await opened({ storage, sid: "other" });
+  assertChangesWrap(reloaded, true).dispatch("click");
+  assertChangesWrap(reloaded, false);
+  assert.equal(storage.has(changesWrapKey), false);
+  assertChangesWrap(await opened({ storage }), false);
+});
+
+test("Changes wrap: the 320px diff header keeps Wrap reachable beside a long path", async () => {
+  const item = file("one", "src/" + "long".repeat(80) + "/first.txt", { staged_status: null, worktree_status: "M" });
+  const list = manifest([item]);
+  const h = harness({ phone: true, list, respond: ({ path }) => path === sideDetailPath(list, item, "worktree")
+    ? reply(diff(list, item, { side: "worktree", diff: "+long line\n" })) : undefined });
+  h.window.innerWidth = 320;
+  await h.info();
+  h.click("changesbtn");
+  await settle();
+  const button = assertChangesWrap(h, false), heading = h.$("changes-path");
+  assert.equal(button.closest("[hidden]"), h.$("changes-detail"), "Wrap is hidden in the single-pane file list");
+  assert.equal(changesHeader(h).onpointerdown, null);
+  for (const edge of ["right", "bottom", "corner"]) assert.equal(grip(h, edge).hidden, true);
+  sideRows(h, "unstaged")[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-back").hidden, false);
+  assert.equal(heading.textContent, item.path);
+  assert.equal(h.$("changes-diff-side").textContent, "Unstaged");
+  assert.equal(button.parentNode, heading.parentNode);
+  assert.equal(button.closest("[hidden]"), null);
+  button.dispatch("click");
+  assertChangesWrap(h, true);
+
+  const css = between('<style id="changes-style">', '</style>', html);
+  const mobile = css.slice(css.indexOf("@media (max-width:700px)"));
+  assert.match(mobile, /#changes-panel\s*\{[^}]*width:100%/);
+  assert.match(mobile, /\.changes-refresh-label\s*\{[^}]*display:none/);
+  assert.match(css, /\.changes-head\s*\{[^}]*flex-wrap:wrap/);
+  assert.match(css, /\.changes-head-actions\s*\{[^}]*flex-wrap:wrap/);
+  assert.match(css, /\.changes-diff-heading\s*\{[^}]*display:flex;[^}]*min-width:0/);
+  assert.match(css, /\.changes-pane-head h3\s*\{[^}]*min-width:0/);
+  assert.match(css, /#changes-path, \.changes-file-path\s*\{[^}]*-webkit-line-clamp:2;[^}]*overflow:hidden/);
+  assert.match(css, /#changes-wrap\s*\{[^}]*flex:none;[^}]*margin-inline-start:auto/);
+});
+
+test("Changes wrap: clicks do not move the dialog or disturb Cmd/Ctrl+I", async () => {
+  const saved = JSON.stringify({ x: 36, y: 22 });
+  const storage = new Map([[changesPositionKey, saved]]), h = await opened({ storage });
+  await settle();
+  const button = assertChangesWrap(h, false), head = changesHeader(h);
+  h.$("changes-detail-scroll").focus();
+  assert.equal(h.key("Tab", { shiftKey: true }).defaultPrevented, true);
+  assert.equal(h.document.activeElement, button);
+  const send = changesMovePointer(button.children[0]);
+  send("pointerdown");
+  assert.equal(send("pointermove", 15, 10).defaultPrevented, undefined);
+  assert.equal(head.hasPointerCapture(7), false);
+  assert.equal(send("pointerup", 15, 10).target, button.children[0]);
+  button.dispatch("click", { detail: 1 });
+  assertChangesWrap(h, true);
+  assert.equal(panelOffset(h), "36px 22px");
+  assert.equal(storage.get(changesPositionKey), saved);
+
+  const history = h.history.state, requests = h.calls.length;
+  for (const flags of [{ ctrlKey: true }, { metaKey: true }]) {
+    assert.equal(h.key("i", flags).defaultPrevented, undefined);
+    assert.equal(h.history.state, history);
+    assert.equal(h.calls.length, requests);
+    assertChangesWrap(h, true);
+  }
+  assert.equal(h.key("Escape").defaultPrevented, true);
+  h.flushHistory();
+  assert.equal(h.key("i", { metaKey: true }).defaultPrevented, true);
+  assertChangesWrap(h, true);
+});
+
 test("file row line counts use the API values and leave the path text unchanged", async () => {
   const files = [
     file("changed", "src/bin/ai/serve/<draft> & notes.md", { additions: 14, deletions: 2 }),
@@ -1199,40 +1359,63 @@ test("binary, symlink, and truncated responses show the corresponding plain-text
   assert.match(h.$("changes-diff").textContent, /\+preview/);
 });
 
-test("the complete Changes directory is visible in both mobile panes without a scope selector", async () => {
+test("the compact Changes header keeps the title, modes, scope details and controls on mobile", async () => {
   const current = { ...mainScope, path: "/checkout/" + "x".repeat(180) + "/<worktree> & docs" };
   const item = file("one", "first.txt"), list = scopedManifest(current, [item]);
-  const h = await opened({ phone: true, list, respond: ({ path }) => path === detailPath(list, item) ? reply(diff(list, item)) : undefined });
+  const h = await opened({ phone: true, list, respond: ({ path }) => {
+    if (path === detailPath(list, item)) return reply(diff(list, item));
+    if (path === commitsPath(current)) return reply(commitHistory(current, [headCommit]));
+  } }, commitsEnabled);
   await settle();
-  const row = h.$("changes-directory"), directory = h.$("changes-directory-path");
-  assert.equal(row.parent, h.$("changes-panel"), "directory is outside the header and the switchable panes");
-  assert.match(row.textContent, /^Directory:/);
-  assert.equal(directory.textContent, current.path);
-  assert.equal(directory.closest("[hidden]"), null);
+  const title = h.$("changes-title"), modes = h.$("changes-modes"), origin = h.$("changes-origin-label");
+  const directory = h.$("changes-directory"), coverage = h.$("changes-coverage");
+  assert.equal(modes.parentNode, title.parentNode, "the modes share the title row");
+  assert.equal(directory.parentNode, origin.parentNode, "the directory shares the subtitle row");
+  assert.equal(h.$("changes-root").parentNode, origin.parentNode);
+  assert.match(directory.textContent, /^Directory:/);
+  assert.equal(h.$("changes-directory-path").textContent, current.path);
+  assert.equal(directory.title, current.path);
+  assert.equal(coverage.parentNode.tagName, "footer");
+  assert.equal(h.$("changes-panel").getAttribute("aria-describedby"), "changes-coverage");
+  assert.match(coverage.textContent, /uncommitted working-tree changes/);
+  for (const node of [title, modes, origin, directory, coverage, h.$("changes-root"), h.$("changes-refresh"), h.$("changes-close")]) {
+    assert.equal(node.closest("[hidden]"), null);
+  }
   assert.equal(h.$("changes-scope-control").hidden, true);
-  assert.match(between('<style id="changes-style">', '</style>', html), /#changes-directory\s*\{[^}]*overflow-wrap:anywhere/);
+
   h.rows()[0].dispatch("click");
   assert.equal(h.$("changes-listpane").hidden, true);
   assert.equal(directory.closest("[hidden]"), null);
-  assert.equal(directory.textContent, current.path);
+  assert.equal(directory.title, current.path);
+  assert.equal(coverage.closest("[hidden]"), null);
+  assert.equal(h.$("changes-wrap").closest("[hidden]"), null);
   await settle();
+  await openCommitList(h);
+  h.flushHistory();
+  assert.match(origin.textContent, /^Committed/);
+  assert.match(coverage.textContent, /first-parent commits/);
+  assert.equal(directory.title, current.path);
+  assert.equal(h.$("changes-mode-committed").getAttribute("aria-pressed"), "true");
 });
 
-for (const phone of [true, false]) test("a 3,740-character " + (phone ? "mobile" : "desktop") + " directory scrolls independently of the Changes body", async () => {
+for (const phone of [true, false]) test("a 3,740-character " + (phone ? "mobile" : "desktop") + " directory stays on one line with its full title", async () => {
   const path = "/" + "x".repeat(3735) + "/end";
   const h = await opened({ phone, list: scopedManifest({ ...mainScope, path }, [file("one", "first.txt")]) });
   await settle();
   const directory = h.$("changes-directory"), body = h.$("changes-body");
   assert.equal(h.$("changes-directory-path").textContent, path);
-  assert.equal(directory.parent, body.parent, "the path and body must be independent flex items");
+  assert.equal(directory.title, path);
+  assert.ok(changesHeader(h).contains(directory));
   assert.equal(body.closest("[hidden]"), null);
   const css = between('<style id="changes-style">', '</style>', html);
-  const base = css.slice(0, css.indexOf("@media (max-width:700px)"));
-  const pathRules = base.match(/#changes-directory\s*\{([^}]+)\}/)?.[1] ?? "";
-  assert.match(pathRules, /max-height:\s*4\.5em/);
-  assert.match(pathRules, /overflow-y:\s*auto/);
-  assert.match(pathRules, /overflow-wrap:\s*anywhere/);
-  assert.match(base, /#changes-body\s*\{[^}]*flex:1;[^}]*min-height:0/);
+  const pathRules = css.match(/#changes-directory\s*\{([^}]+)\}/)?.[1] ?? "";
+  assert.match(pathRules, /overflow:hidden/);
+  assert.match(pathRules, /text-overflow:ellipsis/);
+  assert.match(pathRules, /white-space:nowrap/);
+  assert.match(pathRules, /monospace/);
+  assert.match(css, /#changes-body\s*\{[^}]*flex:1;[^}]*min-height:0/);
+  assert.equal(h.key("Tab").defaultPrevented, true);
+  assert.equal(h.document.activeElement, h.$("changes-root"));
   assert.equal(h.key("Tab").defaultPrevented, true);
   assert.equal(h.document.activeElement, directory);
 });
@@ -1246,20 +1429,23 @@ test("the directory follows scope selection, the returned path and a reopened vi
     if (path === scopedListPath(linked)) return pending.promise;
   } });
   await settle();
-  const directory = h.$("changes-directory-path");
-  assert.equal(directory.textContent, mainScope.path);
+  const assertDirectory = (path) => {
+    assert.equal(h.$("changes-directory-path").textContent, path);
+    assert.equal(h.$("changes-directory").title, path);
+  };
+  assertDirectory(mainScope.path);
   h.setScope(linked);
-  assert.equal(directory.textContent, linked.path, "the directory updates while the new listing loads");
+  assertDirectory(linked.path);
   pending.resolve(reply(scopedManifest(listed, [currentFile])));
   await settle();
-  assert.equal(directory.textContent, listed.path);
+  assertDirectory(listed.path);
   h.click("changes-close");
   h.flushHistory();
   h.click("changesbtn");
-  assert.equal(directory.textContent, "—", "the new viewer does not show a stale path");
+  assertDirectory("—");
   await settle();
   assert.deepEqual(h.calls.slice(-2).map((call) => call.path), [scopesPath(), scopedListPath(linked)]);
-  assert.equal(directory.textContent, listed.path);
+  assertDirectory(listed.path);
 });
 
 const changesScopeKey = (sid = defaultId) => "serve.changesScope." + encodeURIComponent(sid);
@@ -1495,6 +1681,8 @@ test("Escape from mobile detail and close from loading desktop abort and restore
   assert.equal(desktop.key("Tab").defaultPrevented, true);
   assert.equal(desktop.document.activeElement, desktop.$("changes-directory"));
   assert.equal(desktop.key("Tab").defaultPrevented, true);
+  assert.equal(desktop.document.activeElement, desktop.$("changes-wrap"));
+  assert.equal(desktop.key("Tab").defaultPrevented, true);
   assert.equal(desktop.document.activeElement, desktop.$("changes-detail-scroll"));
   desktop.click("changes-close");
   assert.equal(desktop.calls.at(-1).signal.aborted, true);
@@ -1582,10 +1770,10 @@ test("multiple dirty worktrees are offered as keyboard-reachable empty-state cho
   assert.match(h.$("changes-list-status").textContent, /Choose a worktree with changes/);
   const buttons = choices.children.map((row) => row.children[0]);
   assert.deepEqual(buttons.map((button) => button.textContent), [first.label, second.label]);
-  h.key("Tab");
-  h.key("Tab");
-  h.key("Tab");
-  assert.equal(h.document.activeElement, buttons[0]);
+  for (const stop of [h.$("changes-root"), h.$("changes-directory"), h.$("changes-scope"), buttons[0]]) {
+    h.key("Tab");
+    assert.equal(h.document.activeElement, stop);
+  }
   h.key("Tab");
   assert.equal(h.document.activeElement, buttons[1]);
   h.document.activeElement.dispatch("click");
@@ -1689,18 +1877,14 @@ test("the labeled scope picker is in the desktop Tab loop", async () => {
   await settle();
   const picker = h.$("changes-scope");
   assert.equal(h.$("changes-scope-label").getAttribute("for"), "changes-scope");
-  assert.equal(h.key("Tab").defaultPrevented, true);
-  assert.equal(h.document.activeElement, h.$("changes-directory"));
-  assert.equal(h.key("Tab").defaultPrevented, true);
-  assert.equal(h.document.activeElement, picker);
-  h.key("Tab");
-  assert.equal(h.document.activeElement, h.rows()[0]);
-  h.key("Tab", { shiftKey: true });
-  assert.equal(h.document.activeElement, picker);
-  h.key("Tab", { shiftKey: true });
-  assert.equal(h.document.activeElement, h.$("changes-directory"));
-  h.key("Tab", { shiftKey: true });
-  assert.equal(h.document.activeElement, h.$("changes-close"));
+  for (const stop of [h.$("changes-root"), h.$("changes-directory"), picker, h.rows()[0]]) {
+    assert.equal(h.key("Tab").defaultPrevented, true);
+    assert.equal(h.document.activeElement, stop);
+  }
+  for (const stop of [picker, h.$("changes-directory"), h.$("changes-root"), h.$("changes-close")]) {
+    h.key("Tab", { shiftKey: true });
+    assert.equal(h.document.activeElement, stop);
+  }
 });
 
 test("slow or failed scope discovery does not block a nonempty list or its diff", async () => {
@@ -1829,7 +2013,7 @@ test("a 503 on refresh invalidates cached choices and Retry only rediscovers wor
   assert.equal(status.getAttribute("role"), "status");
   assert.match(status.textContent, /Could not discover worktrees.*503.*temporarily unavailable/);
   assert.equal(retry.getAttribute("aria-describedby"), "changes-scopes-status");
-  h.$("changes-close").focus();
+  h.$("changes-root").focus();
   assert.equal(h.key("Tab").defaultPrevented, true);
   assert.equal(h.document.activeElement, h.$("changes-directory"));
   assert.equal(h.key("Tab").defaultPrevented, true);
@@ -1883,11 +2067,7 @@ test("Committed lists the selected worktree's commits with local times, subject,
   assert.equal(h.$("changes-modes").hidden, false);
   h.setScope(worktree);
   await settle();
-  h.$("changes-close").focus();
-  h.key("Tab");
-  assert.equal(h.document.activeElement, h.$("changes-directory"));
-  h.key("Tab");
-  assert.equal(h.document.activeElement, h.$("changes-mode-working"));
+  h.$("changes-mode-working").focus();
   h.key("Tab");
   const committed = h.$("changes-mode-committed");
   assert.equal(h.document.activeElement, committed);
@@ -1929,6 +2109,7 @@ test("a commit ID opens the full-OID unified diff and Back restores the existing
   await openCommitList(h);
   const before = [...h.commitRows()], id = before[0].children[0];
   assert.equal(h.calls.some((call) => call.path === commitPath(mainScope, headCommit)), false);
+  h.$("changes-directory").focus();
   h.key("Tab");
   assert.equal(h.document.activeElement, h.$("changes-branch"));
   h.key("Tab");
@@ -1949,11 +2130,13 @@ test("a commit ID opens the full-OID unified diff and Back restores the existing
     ["changes-line meta", "changes-line meta", "changes-line meta", "changes-line hunk", "changes-line del", "changes-line add",
       "changes-line meta", "changes-line meta", "changes-line meta", "changes-line hunk", "changes-line add"]);
   h.key("Tab");
+  assert.equal(h.document.activeElement, h.$("changes-wrap"));
+  h.key("Tab");
   assert.equal(h.document.activeElement, h.$("changes-detail-scroll"));
-  h.key("Tab");
-  assert.equal(h.document.activeElement, h.$("changes-root"));
-  h.key("Tab");
-  assert.equal(h.document.activeElement, h.$("changes-refresh"));
+  for (const stop of [h.$("changes-mode-working"), h.$("changes-mode-committed"), h.$("changes-refresh")]) {
+    h.key("Tab");
+    assert.equal(h.document.activeElement, stop);
+  }
   const requests = h.calls.length;
   h.click("changes-commits-back");
   h.flushHistory();
@@ -2189,8 +2372,8 @@ test("phone Back restores commit paging and a failed next page retries the same 
   await settle();
   await openCommitList(h);
   const modes = h.$("changes-modes"), more = h.$("changes-load-more"), scroll = h.$("changes-list-scroll");
-  assert.notEqual(modes.parent, h.$("changes-refresh").parent);
-  assert.match(between('<style id="changes-style">', '</style>', html), /#changes-modes\s*\{[^}]*flex-wrap:wrap/);
+  assert.equal(modes.parent, h.$("changes-title").parent);
+  assert.match(between('<style id="changes-style">', '</style>', html), /\.changes-heading\s*\{[^}]*flex-wrap:wrap/);
   scroll.scrollTop = 80;
   h.click("changes-load-more");
   const previousPage = h.calls.at(-1), id = h.commitRows()[0].children[0];
@@ -2518,6 +2701,8 @@ test("Changes file column: keyboard resizing clamps to both limits without losin
   assert.equal(separator.getAttribute("aria-label"), "Resize changed files column");
   h.$("changes-detail-scroll").focus();
   h.key("Tab", { shiftKey: true });
+  assert.equal(h.document.activeElement, h.$("changes-wrap"));
+  h.key("Tab", { shiftKey: true });
   assert.equal(h.document.activeElement, separator);
   assert.equal(h.key("ArrowRight").defaultPrevented, true);
   assert.equal(columnWidth(h), "326px");
@@ -2568,7 +2753,7 @@ test("Changes file column: phones and coarse pointers have no separator, and ver
   assert.equal(h.$("changes-listpane").hidden, false);
 });
 
-const sideRows = (h, side) => h.$(`changes-${side}-files`).children.map((item) => item.children[0]);
+const sideRows = (h, side) => h.$(`changes-${side}-files`).children.map((item) => item.children.find((node) => node.className === "changes-file"));
 const sideDetailPath = (list, item, side) => listPath() + "/" + encodeURIComponent(item.id) + "?revision="
   + encodeURIComponent(list.revision) + "&side=" + side + (list.scope ? "&scope=" + encodeURIComponent(list.scope.id) : "");
 const stagedFile = (id = "both/α", name = "new/name.txt", overrides = {}) => file(id, name, {
@@ -2612,6 +2797,45 @@ test("Changes file sides: grouped rows use their own badges, counts, and diff UR
   assert.equal(h.$("changes-diff").textContent, "unstaged content\n");
 });
 
+test("Changes wrap: stays on through file, side, worktree, and Refresh requests", async () => {
+  const linked = scope("linked", "linked worktree"), both = stagedFile();
+  const other = file("next", "next.txt", { staged_status: null, worktree_status: "M" });
+  const main = scopedManifest(mainScope, [both, other]), alternate = scopedManifest(linked, [other]);
+  const patches = new Map();
+  const h = await opened({ list: main, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope, linked));
+    if (path === scopedListPath(linked)) return reply(alternate);
+    return patches.get(path);
+  } });
+  await settle();
+  assertChangesWrap(h, false).dispatch("click");
+
+  async function show(row, list, item, side, line) {
+    const path = sideDetailPath(list, item, side), raw = `@@ -0,0 +1 @@\n+${line}\n`;
+    patches.set(path, reply(diff(list, item, { side, diff: raw })));
+    row.dispatch("click");
+    assert.equal(h.calls.at(-1).path, path);
+    await settle();
+    assert.equal(h.$("changes-diff").textContent, raw);
+    assertChangesWrap(h, true);
+    return path;
+  }
+  await show(sideRows(h, "staged")[0], main, both, "staged", "staged change");
+  await show(sideRows(h, "unstaged")[0], main, both, "worktree", "unstaged change");
+  const selected = await show(sideRows(h, "unstaged")[1], main, other, "worktree", "another file");
+
+  const requests = h.calls.length;
+  h.click("changes-refresh");
+  await settle();
+  assert.ok(h.calls.slice(requests).some(({ path }) => path === selected));
+  assert.match(h.$("changes-diff").textContent, /\+another file/);
+  assertChangesWrap(h, true);
+
+  h.setScope(linked);
+  await settle();
+  await show(sideRows(h, "unstaged")[0], alternate, other, "worktree", "linked worktree change");
+});
+
 test("Changes file sides: Refresh retains only the selected side across new file IDs", async () => {
   const both = stagedFile();
   const list = manifest([both]), fresh = stagedFile("new-id"), worktreeOnly = { ...fresh, staged_status: null };
@@ -2646,9 +2870,587 @@ test("Changes file sides: older manifests stay flat and retain the old diff cont
   assert.equal(h.$("changes-file-groups").hidden, true);
   assert.equal(h.$("changes-commit-toggle").hidden, true);
   assert.deepEqual(h.rows().map((row) => row.title), [item.path, partial.path]);
+  assert.ok(h.rows().every((row) => row.parentNode.children.length === 1), "flat rows have neither a checkbox nor a write action");
   h.rows()[0].dispatch("click");
   assert.equal(h.calls.at(-1).path, detailPath(list, item));
   assert.equal(h.$("changes-diff-side").hidden, true);
+});
+
+const stagePath = (action) => listPath() + "/" + action;
+const stageAll = (h, section) => h.$(`changes-${section}-select-all`);
+const stageBulk = (h, section) => h.$(`changes-${section}-apply`);
+function stageRow(h, section, index = 0) {
+  const row = sideRows(h, section)[index], [check, , action] = row.parentNode.children;
+  return { row, check, action };
+}
+function checkStageRow(check, value = true) {
+  check.checked = value;
+  check.dispatch("change");
+}
+function assertStageRequest(h, operation, body, count = 1) {
+  const posts = h.calls.filter(({ method }) => method === "POST");
+  assert.equal(posts.length, count);
+  const request = posts.at(-1);
+  assert.equal(request.url, base + stagePath(operation));
+  assert.equal(request.headers.Authorization, "Bearer " + token);
+  assert.equal(request.headers["Content-Type"], "application/json");
+  assert.deepEqual(JSON.parse(request.body), body);
+}
+
+test("Changes staging: a row adds only its literal path and Unstage uses the returned revision", async () => {
+  const linked = scope("linked/α?+%", "feature"), other = file("other", "other.txt", { staged_status: null, worktree_status: "M" });
+  const item = stagedFile("one", "new/name <α> & docs.txt", { staged_status: null, worktree_status: "R" });
+  const listed = scopedManifest(linked, [item, other]);
+  const added = scopedManifest(linked, [{ ...item, id: "after stage", staged_status: "R", worktree_status: null }, other], { revision: "after stage" });
+  const reverted = scopedManifest(linked, [{ ...item, id: "after unstage" }, other], { revision: "after unstage" });
+  const h = await opened({ list: scopedManifest(mainScope, [other]), respond: ({ path, method }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope, linked));
+    if (path === scopedListPath(linked)) return reply(listed);
+    if (method === "POST" && path === stagePath("stage")) return reply(added);
+    if (method === "POST" && path === stagePath("unstage")) return reply(reverted);
+  } });
+  await settle();
+  h.setScope(linked);
+  await settle();
+  const { action, check, row } = stageRow(h, "unstaged");
+  assert.equal(action.textContent, "Add");
+  assert.equal(action.getAttribute("aria-label"), "Add " + item.path);
+  assert.equal(check.type, "checkbox");
+  assert.equal(check.getAttribute("aria-label"), "Select unstaged file: " + item.path);
+  assert.equal(stageAll(h, "unstaged").getAttribute("aria-label"), "Select all unstaged files");
+  checkStageRow(stageRow(h, "unstaged", 1).check);
+  stageAll(h, "unstaged").focus();
+  for (const stop of [stageBulk(h, "unstaged"), check, row, action]) {
+    assert.equal(h.key("Tab").defaultPrevented, true);
+    assert.equal(h.document.activeElement, stop);
+  }
+  assert.equal(h.key("Enter").defaultPrevented, undefined);
+  const before = h.calls.length;
+  action.dispatch("click", { detail: 0 });
+  assertStageRequest(h, "stage", { scope: linked.id, revision: listed.revision, paths: [item.path] });
+  await settle();
+  assert.deepEqual(h.calls.slice(before).map(({ path }) => path), [stagePath("stage")]);
+  assert.deepEqual(sideRows(h, "unstaged").map((row) => row.title), [other.path]);
+  assert.equal(stageRow(h, "unstaged").check.checked, false);
+  assert.equal(stageBulk(h, "unstaged").textContent, "Add (0)");
+
+  const unstage = stageRow(h, "staged").action;
+  assert.equal(unstage.textContent, "Unstage");
+  assert.equal(unstage.getAttribute("aria-label"), "Unstage " + item.path);
+  unstage.dispatch("click");
+  assertStageRequest(h, "unstage", { scope: linked.id, revision: added.revision, paths: [item.path] }, 2);
+  await settle();
+  assert.equal(sideRows(h, "staged").length, 0);
+  assert.equal(h.$("changes-unstaged-count").textContent, "2");
+  assert.equal(h.$("changes-stage-status").hidden, true);
+});
+
+for (const [section, otherSection, operation, verb, otherVerb] of [
+  ["unstaged", "staged", "stage", "Add", "Unstage"],
+  ["staged", "unstaged", "unstage", "Unstage", "Add"],
+]) test(`Changes staging: Select all ${section} sends one ${operation} batch and clears selection`, async () => {
+  const both = stagedFile("both", "shared.txt", { status: "modified", staged_status: "M" });
+  const extra = file("extra", "nested/extra.txt", { staged_status: section === "staged" ? "M" : null,
+    worktree_status: section === "unstaged" ? "M" : null });
+  const list = manifest([both, extra]);
+  const refreshed = manifest([both, extra].map((item) => ({ ...item, staged_status: section === "staged" ? null : "M",
+    worktree_status: section === "unstaged" ? null : "M" })), { revision: "batch result" });
+  const h = await opened({ list, respond: ({ path }) => path === stagePath(operation) ? reply(refreshed) : undefined });
+  await settle();
+  const all = stageAll(h, section), otherAll = stageAll(h, otherSection), bulk = stageBulk(h, section);
+  const other = stageRow(h, otherSection).check;
+  assert.equal(bulk.disabled, true);
+  assert.equal(stageRow(h, section).action.textContent, verb);
+  assert.equal(stageRow(h, otherSection).action.textContent, otherVerb);
+  checkStageRow(stageRow(h, section).check);
+  assert.equal(all.indeterminate, true);
+  assert.equal(all.checked, false);
+  assert.equal(other.checked, false, "the same path on the other side is independent");
+  checkStageRow(other);
+  checkStageRow(all);
+  assert.equal(all.indeterminate, false);
+  assert.equal(all.checked, true);
+  assert.equal(stageRow(h, section, 1).check.checked, true);
+  assert.equal(bulk.textContent, `${verb} (2)`);
+  assert.equal(otherAll.checked, true);
+  assert.equal(stageBulk(h, otherSection).textContent, `${otherVerb} (1)`);
+  const before = h.calls.length;
+  bulk.dispatch("click");
+  assertStageRequest(h, operation, { revision: list.revision, paths: [both.path, extra.path] });
+  await settle();
+  assert.deepEqual(h.calls.slice(before).map(({ method }) => method), ["POST"]);
+  assert.equal(bulk.textContent, `${verb} (0)`);
+  assert.equal(stageBulk(h, otherSection).textContent, `${otherVerb} (1)`);
+  assert.equal(otherAll.checked, false);
+  assert.equal(otherAll.indeterminate, true);
+  assert.equal(stageRow(h, otherSection).check.checked, true);
+  assert.equal(stageRow(h, otherSection, 1).check.checked, false);
+});
+
+test("Changes staging: one in-flight mutation disables both groups and an error preserves selection", async () => {
+  const result = deferred(), both = stagedFile(), list = manifest([both]);
+  const h = await opened({ list, respond: ({ path }) => path === stagePath("stage") ? result.promise : undefined }, commitWriteEnabled);
+  const draft = await openCommitPanel(h);
+  setCommitDraft(draft, "Keep this draft");
+  const submit = h.$("changes-commit-submit"), generate = h.$("changes-commit-generate");
+  h.click("changes-commit-submit");
+  assert.equal(submit.textContent, "确认提交？");
+  const [unstaged, staged] = [stageRow(h, "unstaged"), stageRow(h, "staged")];
+  const add = stageBulk(h, "unstaged"), unstage = stageBulk(h, "staged"), status = h.$("changes-stage-status");
+  checkStageRow(unstaged.check);
+  checkStageRow(staged.check);
+  add.focus();
+  add.dispatch("click");
+  assert.equal(h.document.activeElement, h.$("changes-refresh"));
+  assert.match(status.textContent, /Staging/);
+  for (const node of [add, unstage, staged.action, unstaged.action, staged.check, unstaged.check,
+    stageAll(h, "staged"), stageAll(h, "unstaged"), submit, generate]) {
+    assert.equal(node.disabled, true);
+    node.dispatch("click");
+  }
+  assertStageRequest(h, "stage", { revision: list.revision, paths: [both.path] });
+  result.resolve(reply({ message: "The index is busy." }, 503));
+  await settle();
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /Could not stage files.*The index is busy/);
+  assert.match(status.className, /\berror\b/);
+  for (const row of [unstaged, staged]) {
+    assert.equal(row.check.checked, true);
+    assert.equal(row.check.disabled, false);
+    assert.equal(row.action.disabled, false);
+  }
+  assert.equal(add.disabled, false);
+  assert.equal(unstage.disabled, false);
+  assert.equal(add.textContent, "Add (1)");
+  assert.equal(draft.value, "Keep this draft");
+  assert.equal(submit.disabled, false);
+  assert.equal(submit.textContent, "提交", "the draft is retained but must be confirmed again");
+});
+
+test("Changes staging: 409 reloads the scoped inventory, preserves remaining checks, and never replays the POST", async () => {
+  const result = deferred(), reload = deferred();
+  const one = file("one", "a.txt", { staged_status: null, worktree_status: "M" });
+  const two = file("two", "b.txt", { staged_status: null, worktree_status: "M" });
+  const list = scopedManifest(mainScope, [one, two]);
+  const fresh = scopedManifest(mainScope, [{ ...two, id: "fresh ID" }], { revision: "fresh revision" });
+  const added = scopedManifest(mainScope, [{ ...two, staged_status: "M", worktree_status: null }], { revision: "after retry" });
+  let writes = 0;
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === stagePath("stage")) return writes++ ? reply(added) : result.promise;
+    if (path === scopedListPath(mainScope)) return reload.promise;
+  } });
+  await settle();
+  const all = stageAll(h, "unstaged"), bulk = stageBulk(h, "unstaged"), status = h.$("changes-stage-status");
+  checkStageRow(all);
+  const before = h.calls.length;
+  bulk.dispatch("click");
+  result.resolve(reply({ code: "stale_revision" }, 409));
+  await settle();
+  assert.equal(status.hidden, false);
+  assert.match(status.textContent, /working tree changed/i);
+  assert.deepEqual(h.calls.slice(before).map(({ method, path }) => [method, path]), [
+    ["POST", stagePath("stage")], ["GET", scopedListPath(mainScope)],
+  ]);
+  assert.equal(bulk.disabled, true);
+  reload.resolve(reply(fresh));
+  await settle();
+  assert.equal(status.hidden, false);
+  assert.equal(stageRow(h, "unstaged").check.checked, true);
+  assert.equal(bulk.textContent, "Add (1)");
+  assert.equal(bulk.disabled, false);
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, paths: [one.path, two.path] });
+  bulk.dispatch("click");
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: fresh.revision, paths: [two.path] }, 2);
+  await settle();
+  assert.equal(status.hidden, true);
+  assert.equal(bulk.textContent, "Add (0)");
+});
+
+test("Changes staging: a cwd conflict shows the server error after reloading", async () => {
+  const item = file("one", "note.txt", { staged_status: null, worktree_status: "M" });
+  const list = scopedManifest(mainScope, [item]);
+  const h = await opened({ list, respond: ({ path, method }) => {
+    if (method === "POST" && path === stagePath("stage")) {
+      return reply({ code: "cwd_unresolved", message: "Use /cd to set the session directory." }, 409);
+    }
+    if (path === scopedListPath(mainScope)) return reply(list);
+  } });
+  await settle();
+  const before = h.calls.length;
+  stageRow(h, "unstaged").action.dispatch("click");
+  await settle();
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, paths: [item.path] });
+  assert.deepEqual(h.calls.slice(before).map(({ method, path }) => [method, path]), [
+    ["POST", stagePath("stage")], ["GET", scopedListPath(mainScope)],
+  ]);
+  const status = h.$("changes-stage-status");
+  assert.match(status.textContent, /Could not stage files.*Use \/cd/);
+  assert.match(status.className, /\berror\b/);
+  assert.equal(stageRow(h, "unstaged").row.title, item.path);
+  assert.equal(stageRow(h, "unstaged").action.disabled, false);
+});
+
+test("Changes staging: a late write cannot replace another worktree's inventory", async () => {
+  const result = deferred(), linked = scope("other", "other worktree");
+  const main = stagedFile(), other = file("other", "only-here.txt", { staged_status: null, worktree_status: "M" });
+  const list = scopedManifest(mainScope, [main]), alternate = scopedManifest(linked, [other]);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope, linked));
+    if (path === scopedListPath(linked)) return reply(alternate);
+    if (path === stagePath("stage")) return result.promise;
+  } });
+  await settle();
+  stageRow(h, "unstaged").action.dispatch("click");
+  h.setScope(linked);
+  await settle();
+  assert.equal(stageRow(h, "unstaged").action.disabled, true);
+  const requests = h.calls.length;
+  result.resolve(reply(scopedManifest(mainScope, [], { revision: "done" })));
+  await settle();
+  assert.equal(h.calls.length, requests);
+  assert.equal(h.$("changes-directory").title, linked.path);
+  assert.equal(stageRow(h, "unstaged").row.title, other.path);
+  assert.equal(stageRow(h, "unstaged").action.disabled, false);
+  assert.equal(h.$("changes-stage-status").hidden, true);
+});
+
+function selectableChangesFiles(section, names) {
+  return names.map((name) => file(section + "/" + name, name + ".txt", {
+    staged_status: section === "staged" ? "M" : null, worktree_status: section === "unstaged" ? "M" : null,
+  }));
+}
+function clickChangesFileRow(h, section, index, modifiers = {}) {
+  return stageRow(h, section, index).row.dispatch("click", modifiers);
+}
+function selectedChangesPaths(h, section) {
+  return sideRows(h, section).filter((row) => row.parentNode.children[0].checked).map((row) => row.title);
+}
+
+const changesPickSections = ["staged", "unstaged"];
+const changesPickCheck = ".changes-stage-check";
+const changesPickStyle = between('<style id="changes-style">', '</style>', html).replace(/\/\*[\s\S]*?\*\//g, "");
+// The DOM fixture does not resolve CSS. Check the rules paired with rendered state and focus.
+function changesPickRule(selector, css = changesPickStyle.split("@media", 1)[0]) {
+  for (const [, selectors, declarations] of css.matchAll(/([^{}]+)\{([^{}]+)\}/g)) {
+    if (selectors.split(",").some((item) => item.trim() === selector)) return declarations.trim();
+  }
+  return "";
+}
+function assertChangesPickReveal(selector, css) {
+  assert.match(changesPickRule(selector, css), /^--changes-stage-pick:\s*1;$/, `${selector} reveals the checkbox without changing layout`);
+}
+async function openedChangesPick(phone = false) {
+  const list = manifest(changesPickSections.flatMap((section) => selectableChangesFiles(section, ["a", "b"])));
+  const h = await opened({ phone, list });
+  await settle();
+  return h;
+}
+
+test("Changes pick: idle row and select-all checkboxes are hidden on desktop and phone", async () => {
+  for (const phone of [false, true]) {
+    const h = await openedChangesPick(phone);
+    for (const section of changesPickSections) {
+      const rows = sideRows(h, section);
+      assert.equal(rows.length, 2);
+      for (const check of [stageAll(h, section), ...rows.map((row) => row.parentNode.firstElementChild)]) {
+        assert.equal(check.closest(changesPickCheck), check);
+        assert.equal(check.closest("[hidden]"), null, "the checkbox is still present in the list");
+        assert.equal(check.checked, false);
+        assert.notEqual(check.indeterminate, true);
+      }
+    }
+    assert.equal(h.document.activeElement, h.$("changes-close"));
+  }
+  assert.match(changesPickRule(changesPickCheck), /\bopacity:\s*var\(--changes-stage-pick,\s*0\);/,
+    "idle checkboxes are transparent outside media queries");
+});
+
+test("Changes pick: hover reveals only the checkbox in the hovered row or header", () => {
+  const hover = changesPickStyle.match(/@media\s*\(any-hover:\s*hover\)\s*\{((?:[^{}]|\{[^{}]*\})*)\}/)?.[1] ?? "";
+  for (const owner of [".changes-stage-row", ".changes-stage-head"]) {
+    assertChangesPickReveal(`${owner}:hover`, hover);
+  }
+});
+
+test("Changes pick: selected rows and select-all show until the selection clears", async () => {
+  const h = await openedChangesPick();
+  for (const section of changesPickSections) {
+    const all = stageAll(h, section), first = stageRow(h, section).check, second = stageRow(h, section, 1).check;
+    clickChangesFileRow(h, section, 0, { ctrlKey: true });
+    assert.deepEqual([first.checked, second.checked, all.checked, all.indeterminate], [true, false, false, true]);
+    assertChangesPickReveal(`${changesPickCheck}:indeterminate`);
+    assertChangesPickReveal(`${changesPickCheck}:indeterminate + *`);
+    checkStageRow(all);
+    assert.deepEqual([first.checked, second.checked, all.checked, all.indeterminate], [true, true, true, false]);
+    assertChangesPickReveal(`${changesPickCheck}:checked`);
+    assertChangesPickReveal(`${changesPickCheck}:checked + *`);
+    checkStageRow(all, false);
+    assert.deepEqual([first.checked, second.checked, all.checked, all.indeterminate], [false, false, false, false]);
+  }
+  assert.equal(h.document.activeElement, h.$("changes-close"), "nothing is focused within a row or section header");
+  assert.match(changesPickRule(changesPickCheck), /\bopacity:\s*var\(--changes-stage-pick,\s*0\);/, "clearing returns to the idle style");
+});
+
+test("Changes pick: Tab reaches unchecked checkboxes in order and focus reveals them", async () => {
+  for (const phone of [false, true]) {
+    const h = await openedChangesPick(phone);
+    h.$("changes-directory").focus();
+    for (const section of changesPickSections) {
+      const all = stageAll(h, section), stops = [all];
+      for (const index of sideRows(h, section).keys()) {
+        const { check, row, action } = stageRow(h, section, index);
+        stops.push(check, row, action);
+      }
+      for (const stop of stops) {
+        assert.equal(h.key("Tab").defaultPrevented, true);
+        assert.equal(h.document.activeElement, stop);
+        assert.notEqual(stop.checked, true);
+      }
+    }
+  }
+  assertChangesPickReveal(`${changesPickCheck}:focus-visible`);
+  for (const owner of [".changes-stage-row", ".changes-stage-head"]) {
+    assertChangesPickReveal(`${owner}:focus-within`);
+  }
+});
+
+test("Changes pick: revealing a checkbox preserves its hit area and sibling positions", async () => {
+  const h = await openedChangesPick();
+  for (const section of changesPickSections) {
+    const all = stageAll(h, section), { check, row, action } = stageRow(h, section);
+    for (const selected of [false, true, false]) {
+      checkStageRow(all, selected);
+      assert.equal(row.dataset.stageSelected, String(selected));
+      assert.equal(check.closest(changesPickCheck), check);
+      assert.equal(all.closest(changesPickCheck), all);
+      assert.deepEqual(check.closest(".changes-stage-row").children, [check, row, action]);
+      assert.deepEqual(all.closest(".changes-stage-head").children.filter((child) => child.tagName !== "#text").slice(0, 3),
+        [all, h.$(`changes-${section}-title`), stageBulk(h, section)]);
+    }
+    assert.ok(check.title, "the status remains available when the checkbox replaces its badge");
+    assert.equal(check.title, row.children[0].title);
+    assert.equal(all.title, `2 ${section} files`);
+  }
+  const rule = changesPickRule(changesPickCheck);
+  assert.match(rule, /\binline-size:\s*18px;\s*block-size:\s*18px;\s*margin:\s*auto 0;/);
+  assert.doesNotMatch(rule, /\b(?:display|visibility|transform|translate|scale|pointer-events)\s*:/);
+  assert.match(rule, /\bopacity:\s*var\(--changes-stage-pick,\s*0\);/, "hiding changes paint, not the control box");
+  assertChangesPickReveal(`${changesPickCheck}:checked`);
+});
+
+test("Changes pick: the checkbox gutter is absent from file and section header layout", () => {
+  assert.match(changesPickRule(changesPickCheck), /\bposition:\s*absolute;/, "the checkbox cannot take up an inline track");
+  for (const owner of [".changes-stage-row", ".changes-stage-head"]) {
+    const rule = changesPickRule(owner);
+    assert.match(rule, /\bposition:\s*relative;/);
+    assert.match(rule, /\bgrid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/, `${owner} only lays out its label and action`);
+  }
+});
+
+test("Changes pick: the overlay shares the leading markers and stays above a visible limit note", () => {
+  assert.match(changesPickRule(changesPickCheck), /\bgrid-area:\s*1 \/ 1 \/ 2 \/ 2;/, "the checkbox stays on the first grid row");
+  assert.match(changesPickRule(".changes-stage-head .changes-stage-limit"), /\bgrid-column:\s*1 \/ -1;/);
+  assert.match(changesPickRule(".changes-stage-head h4 > .changes-count"), /\border:\s*-1;/);
+  for (const marker of [".changes-stage-row .changes-badge", ".changes-stage-head .changes-count"]) {
+    assert.match(changesPickRule(marker), /^opacity:\s*calc\(1 - var\(--changes-stage-pick,\s*0\)\);$/,
+      "the leading marker stays in layout but does not paint behind its revealed checkbox");
+  }
+});
+
+test("Changes row selection: Shift ranges forward and backward in rendered order with a fixed anchor", async () => {
+  const files = selectableChangesFiles("unstaged", ["a", "d", "b", "e", "c"]), list = manifest(files);
+  const originalDiff = sideDetailPath(list, files[2], "worktree");
+  const h = await opened({ list, respond: ({ path }) => path === originalDiff
+    ? reply(diff(list, files[2], { side: "worktree", diff: "selected diff\n" })) : undefined });
+  await settle();
+  checkStageRow(stageAll(h, "unstaged"));
+  clickChangesFileRow(h, "unstaged", 2);
+  await settle();
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["b.txt"]);
+  assert.equal(h.calls.at(-1).path, originalDiff);
+  assert.equal(h.$("changes-diff").textContent, "selected diff\n");
+  const requests = h.calls.length;
+  for (const [index, paths] of [[4, ["b", "e", "c"]], [0, ["a", "d", "b"]], [3, ["b", "e"]], [2, ["b"]]]) {
+    clickChangesFileRow(h, "unstaged", index, { shiftKey: true });
+    assert.deepEqual(selectedChangesPaths(h, "unstaged"), paths.map((path) => path + ".txt"));
+    assert.equal(stageBulk(h, "unstaged").textContent, `Add (${paths.length})`);
+  }
+  assert.equal(h.calls.length, requests, "an anchored range does not open another diff");
+});
+
+test("Changes row selection: a cross-section Shift click acts as a plain diff click", async () => {
+  const a = selectableChangesFiles("unstaged", ["a", "b", "c"]), b = selectableChangesFiles("staged", ["a", "staged-only"]);
+  const list = manifest([{ ...a[0], staged_status: "M" }, ...a.slice(1), b[1]]);
+  const h = await opened({ list });
+  await settle();
+  clickChangesFileRow(h, "unstaged", 0);
+  clickChangesFileRow(h, "unstaged", 2, { shiftKey: true });
+  clickChangesFileRow(h, "staged", 1, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "staged"), ["staged-only.txt"]);
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), [], "a cross-section range must not mix rows");
+  assert.equal(h.calls.at(-1).path, sideDetailPath(list, b[1], "staged"));
+  const requests = h.calls.length;
+  clickChangesFileRow(h, "staged", 0, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "staged"), ["a.txt", "staged-only.txt"]);
+  assert.equal(stageAll(h, "staged").checked, true);
+  assert.equal(h.calls.length, requests, "the cross-section click set a new anchor");
+});
+
+test("Changes row selection: Cmd and Ctrl toggle on and off and update the range anchor", async () => {
+  const list = manifest(selectableChangesFiles("unstaged", ["a", "b", "c", "d", "e"]));
+  const h = await opened({ list });
+  await settle();
+  clickChangesFileRow(h, "unstaged", 0);
+  const requests = h.calls.length;
+  for (const [index, key, names] of [
+    [2, "metaKey", ["a", "c"]], [2, "metaKey", ["a"]], [4, "shiftKey", ["c", "d", "e"]],
+    [1, "ctrlKey", ["b", "c", "d", "e"]], [3, "ctrlKey", ["b", "c", "e"]], [4, "shiftKey", ["d", "e"]],
+  ]) {
+    clickChangesFileRow(h, "unstaged", index, { [key]: true });
+    assert.deepEqual(selectedChangesPaths(h, "unstaged"), names.map((name) => name + ".txt"));
+  }
+  assert.equal(h.calls.length, requests);
+  assert.equal(stageAll(h, "unstaged").indeterminate, true);
+});
+
+test("Changes row selection: select-all keeps a range anchor and clearing all resets it", async () => {
+  const files = selectableChangesFiles("unstaged", ["a", "b", "c", "d"]), list = manifest(files);
+  const h = await opened({ list });
+  await settle();
+  const all = stageAll(h, "unstaged");
+  clickChangesFileRow(h, "unstaged", 1);
+  checkStageRow(all);
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), files.map(({ path }) => path));
+  clickChangesFileRow(h, "unstaged", 2, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["b.txt", "c.txt"]);
+  assert.equal(all.checked, false);
+  assert.equal(all.indeterminate, true);
+  checkStageRow(all);
+  checkStageRow(all, false);
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), []);
+  assert.equal(all.indeterminate, false);
+  clickChangesFileRow(h, "unstaged", 3, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["d.txt"]);
+  assert.equal(h.calls.at(-1).path, sideDetailPath(list, files[3], "worktree"));
+});
+
+test("Changes row selection: Shift+Space extends the range from a focused row", async () => {
+  const list = manifest(selectableChangesFiles("unstaged", ["a", "b", "c"]));
+  const h = await opened({ list });
+  await settle();
+  const [first, second, third] = [0, 1, 2].map((index) => stageRow(h, "unstaged", index));
+  stageAll(h, "unstaged").focus();
+  for (const stop of [first.check, first.row]) {
+    assert.equal(h.key("Tab").defaultPrevented, true);
+    assert.equal(h.document.activeElement, stop);
+  }
+  assert.equal(h.key("Enter").defaultPrevented, undefined);
+  first.row.dispatch("click", { detail: 0 }); // Native Enter activation in the browser.
+  for (const stop of [first.action, second.check, second.row, second.action, third.check, third.row]) {
+    h.key("Tab");
+    assert.equal(h.document.activeElement, stop);
+  }
+  const requests = h.calls.length;
+  assert.equal(h.key(" ", { shiftKey: true }).defaultPrevented, true);
+  assert.equal(third.row.getAttribute("aria-keyshortcuts"), "Shift+Space");
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt", "b.txt", "c.txt"]);
+  assert.equal(h.document.activeElement, third.row);
+  assert.equal(h.calls.length, requests);
+});
+
+for (const [section, otherSection, side, operation] of [
+  ["unstaged", "staged", "worktree", "stage"],
+  ["staged", "unstaged", "staged", "unstage"],
+]) test(`Changes row selection: one Shift-range ${operation} clears only its own section and anchor`, async () => {
+  const files = selectableChangesFiles(section, ["src/a", "src/b space", "docs/α", "outside"]);
+  const [other] = selectableChangesFiles(otherSection, ["already selected"]);
+  const list = scopedManifest(mainScope, [...files, other], { revision: "range revision" });
+  // Keep the anchor on this side so losing the row cannot hide a stale anchor.
+  const fresh = scopedManifest(mainScope, [files[0], files[3], other], { revision: "after range" });
+  const h = await opened({ list, respond: ({ path }) => path === stagePath(operation) ? reply(fresh) : undefined });
+  await settle();
+  clickChangesFileRow(h, section, 0);
+  clickChangesFileRow(h, section, 2, { shiftKey: true });
+  checkStageRow(stageAll(h, otherSection));
+  stageBulk(h, section).dispatch("click");
+  assertStageRequest(h, operation, { scope: mainScope.id, revision: list.revision, paths: files.slice(0, 3).map(({ path }) => path) });
+  await settle();
+  assert.deepEqual(selectedChangesPaths(h, section), []);
+  assert.deepEqual(selectedChangesPaths(h, otherSection), [other.path]);
+  assert.equal(stageBulk(h, section).disabled, true);
+  assert.equal(stageAll(h, section).indeterminate, false);
+  assert.ok(!h.calls.some(({ path }) => path === scopedListPath(mainScope)), "the write supplied the fresh inventory");
+  clickChangesFileRow(h, section, 1, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, section), [files[3].path]);
+  assert.equal(h.calls.at(-1).path, sideDetailPath(fresh, files[3], side));
+});
+
+test("Changes row selection: a failed batch freezes gestures during flight and retains selection and anchor", async () => {
+  const pending = deferred(), files = selectableChangesFiles("unstaged", ["a", "b", "c", "d"]), list = manifest(files);
+  const h = await opened({ list, respond: ({ path }) => path === stagePath("stage") ? pending.promise : undefined });
+  await settle();
+  clickChangesFileRow(h, "unstaged", 1);
+  clickChangesFileRow(h, "unstaged", 3, { shiftKey: true });
+  stageBulk(h, "unstaged").dispatch("click");
+  assertStageRequest(h, "stage", { revision: list.revision, paths: ["b.txt", "c.txt", "d.txt"] });
+  clickChangesFileRow(h, "unstaged", 0, { metaKey: true });
+  clickChangesFileRow(h, "unstaged", 3, { ctrlKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["b.txt", "c.txt", "d.txt"]);
+  pending.resolve(reply({ message: "Index busy." }, 503));
+  await settle();
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["b.txt", "c.txt", "d.txt"]);
+  assert.match(h.$("changes-stage-status").textContent, /Index busy/);
+  clickChangesFileRow(h, "unstaged", 0, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt", "b.txt"]);
+  assert.equal(h.calls.filter(({ method }) => method === "POST").length, 1);
+});
+
+test("Changes row selection: 409 drops moved rows and invalidates their old anchor", async () => {
+  const files = selectableChangesFiles("unstaged", ["a", "b", "c", "d"]), list = scopedManifest(mainScope, files);
+  const [a, b, c] = files;
+  const fresh = scopedManifest(mainScope, [a, { ...b, staged_status: "M", worktree_status: null }, { ...c, id: "changed ID" }], { revision: "fresh after stale" });
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === stagePath("stage")) return reply({ code: "stale_revision" }, 409);
+    if (path === scopedListPath(mainScope)) return reply(fresh);
+  } });
+  await settle();
+  clickChangesFileRow(h, "unstaged", 1);
+  clickChangesFileRow(h, "unstaged", 3, { shiftKey: true });
+  stageBulk(h, "unstaged").dispatch("click");
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, paths: ["b.txt", "c.txt", "d.txt"] });
+  await settle();
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["c.txt"]);
+  assert.deepEqual(selectedChangesPaths(h, "staged"), []);
+  assert.match(h.$("changes-stage-status").textContent, /working tree changed/i);
+  clickChangesFileRow(h, "unstaged", 0, { shiftKey: true });
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt"]);
+  assert.equal(h.calls.at(-1).path, sideDetailPath(fresh, a, "worktree"));
+  assert.equal(h.calls.filter(({ method }) => method === "POST").length, 1);
+});
+
+test("Changes row selection: 201 selected files send nothing; exactly 200 send one batch", async () => {
+  const files = selectableChangesFiles("unstaged", Array.from({ length: 201 }, (_, index) => `file-${index}`));
+  const list = manifest(files), fresh = manifest([], { revision: "after 200" });
+  const h = await opened({ list, respond: ({ path }) => path === stagePath("stage") ? reply(fresh) : undefined });
+  await settle();
+  const bulk = stageBulk(h, "unstaged");
+  checkStageRow(stageAll(h, "unstaged"));
+  assert.equal(bulk.textContent, "Add (201)");
+  assert.equal(bulk.disabled, true);
+  const limit = h.$("changes-unstaged-selection-limit");
+  assert.equal(limit.hidden, false);
+  assert.match(limit.textContent, /200.*201 selected/i);
+  assert.equal(stageRow(h, "unstaged").action.disabled, false);
+  const requests = h.calls.length;
+  bulk.dispatch("click");
+  assert.equal(h.calls.length, requests, "even a synthetic click may not bypass the cap");
+  clickChangesFileRow(h, "unstaged", 200, { ctrlKey: true });
+  assert.equal(limit.hidden, true);
+  assert.equal(bulk.disabled, false);
+  assert.equal(bulk.textContent, "Add (200)");
+  bulk.dispatch("click");
+  assertStageRequest(h, "stage", { revision: list.revision, paths: files.slice(0, 200).map(({ path }) => path) });
+  await settle();
 });
 
 const commitWriteEnabled = { features: { changes: true, changes_commits: true, changes_commit: true } };

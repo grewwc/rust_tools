@@ -827,9 +827,18 @@ fn build_skill_file_content(args: &Value) -> Result<String, String> {
     let system_prompt = args["system_prompt"].as_str().unwrap_or("").trim();
     let priority = args["priority"].as_i64().unwrap_or(0);
     let parent = args["parent"].as_str().unwrap_or("").trim();
+    let delegation = args["delegation"].as_str().unwrap_or("");
     let tools = parse_string_array(&args["tools"]);
     let tool_groups = parse_string_array(&args["tool_groups"]);
     let mcp_servers = parse_string_array(&args["mcp_servers"]);
+    let excludes: Vec<String> = args["excludes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect();
 
     let mut out = String::new();
     out.push_str("---\n");
@@ -848,9 +857,22 @@ fn build_skill_file_content(args: &Value) -> Result<String, String> {
     if priority != 0 {
         out.push_str(&format!("priority: {priority}\n"));
     }
+    if args["model_invocable"].as_bool() == Some(false) {
+        out.push_str("model_invocable: false\n");
+    }
+    if !delegation.trim().is_empty() {
+        out.push_str(&format!("delegation: {}\n", yaml_quote(delegation)));
+    }
+    if args["disable_builtin_tools"].as_bool() == Some(true) {
+        out.push_str("disable_builtin_tools: true\n");
+    }
+    if args["disable_mcp_tools"].as_bool() == Some(true) {
+        out.push_str("disable_mcp_tools: true\n");
+    }
     render_string_list_field(&mut out, "tools", &tools);
     render_string_list_field(&mut out, "tool_groups", &tool_groups);
     render_string_list_field(&mut out, "mcp_servers", &mcp_servers);
+    render_string_list_field(&mut out, "excludes", &excludes);
     out.push_str("---\n\n");
     out.push_str(prompt);
     out.push('\n');
@@ -1495,6 +1517,21 @@ fn merge_skill_args_for_update(existing: &SkillManifest, args: &Value) -> Value 
             &existing.mcp_servers,
         )),
     );
+    for (key, stored_value) in [
+        ("model_invocable", Value::Bool(existing.model_invocable)),
+        ("delegation", serde_json::json!(existing.delegation)),
+        (
+            "disable_builtin_tools",
+            Value::Bool(existing.disable_builtin_tools),
+        ),
+        ("disable_mcp_tools", Value::Bool(existing.disable_mcp_tools)),
+        ("excludes", serde_json::json!(existing.excludes)),
+    ] {
+        merged.insert(
+            key.to_string(),
+            args.get(key).cloned().unwrap_or(stored_value),
+        );
+    }
     for key in [
         "file_name",
         "overwrite",
@@ -1754,8 +1791,13 @@ fn execute_save_skill_package_merge(
     if legacy_file.exists() {
         let _ = fs::remove_file(legacy_file);
     }
+    let manifest_action = if effective_args["overwrite"].as_bool() == Some(true) {
+        "replaced"
+    } else {
+        "merged"
+    };
     let mut msg = format!(
-        "Skill package updated: {}\nSkill name: {name}\nManifest: SKILL.md (merged)",
+        "Skill package updated: {}\nSkill name: {name}\nManifest: SKILL.md ({manifest_action})",
         package_dir.display(),
     );
     if !resource_plan.is_empty() {
@@ -1805,24 +1847,27 @@ pub(crate) fn execute_save_skill(args: &Value) -> Result<String, String> {
         .unwrap_or(false);
     let has_package_features = !resources.is_empty() || !subskills.is_empty();
     let resource_plan = plan_resource_files(&resources)?;
-    let overwrite = args["overwrite"].as_bool().unwrap_or(true);
-    // Incremental update: when the skill already exists, omitted manifest
-    // fields keep their stored values so a caller can patch one field
-    // without resending the whole skill.
-    let existing = load_existing_skill_manifest(&package_dir, &legacy_file);
-    let effective_args: Value = match &existing {
+    let overwrite_arg = args["overwrite"].as_bool();
+    let overwrite = overwrite_arg.unwrap_or(true);
+    // An omitted overwrite flag allows writing, but only explicit true replaces the manifest.
+    let replace_manifest = overwrite_arg == Some(true);
+    let existing = if replace_manifest {
+        None
+    } else {
+        load_existing_skill_manifest(&package_dir, &legacy_file)
+    };
+    let effective_args = match &existing {
         Some(stored) => merge_skill_args_for_update(stored, args),
         None => args.clone(),
     };
-    if existing.is_none() {
-        let prompt = effective_args
-            .get("prompt")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
-        if prompt.is_empty() {
-            return Err("prompt is required when creating a new skill".to_string());
-        }
+    let prompt_is_empty = args["prompt"].as_str().unwrap_or("").trim().is_empty();
+    if existing.is_none() && prompt_is_empty {
+        let reason = if replace_manifest {
+            "prompt is required when replacing a skill manifest"
+        } else {
+            "prompt is required when creating a new skill"
+        };
+        return Err(reason.to_string());
     }
     // Preview mode: validate and render without writing, so a session-distilled
     // draft can be iterated into a generic skill before saving.
@@ -1848,8 +1893,7 @@ pub(crate) fn execute_save_skill(args: &Value) -> Result<String, String> {
         let no_content_change =
             !has_package_features && remove_paths.is_empty() && remove_subskills.is_empty();
         if no_content_change {
-            // Manifest-only update: omitted fields were already merged over
-            // the stored manifest, so this patches one field at a time.
+            // Keep an existing package when only its manifest changes.
             let content = build_skill_file_content(&effective_args)?;
             let manifest = package_dir.join("SKILL.md");
             fs::write(&manifest, content).map_err(|e| {
@@ -3095,6 +3139,63 @@ mod tests {
             let manifest = std::fs::read_to_string(skills.join("merge-demo.skill")).unwrap();
             assert!(!manifest.contains("read_file"), "{manifest}");
             assert!(manifest.contains("original prompt"), "{manifest}");
+        });
+    }
+
+    #[test]
+    fn save_skill_update_preserves_manifest_controls_unless_replacing() {
+        with_temp_skills_dir("manifest-controls", |skills| {
+            let path = skills.join("manual-demo.skill");
+            fs::write(
+                &path,
+                "\
+---
+name: manual-demo
+description: Original description
+model_invocable: false
+delegation: \"never\"
+disable_builtin_tools: true
+disable_mcp_tools: true
+excludes:
+  - \"write_file\"
+  - \"execute_command\"
+---
+Original prompt
+",
+            )
+            .unwrap();
+            let read_manifest = || {
+                let content = fs::read_to_string(&path).unwrap();
+                crate::ai::skills::parse_skill_front_matter(&content).unwrap()
+            };
+
+            execute_save_skill(&serde_json::json!({
+                "name": "manual-demo",
+                "prompt": "Updated prompt",
+            }))
+            .unwrap();
+            let updated = read_manifest();
+            assert_eq!(updated.prompt, "Updated prompt");
+            assert!(!updated.model_invocable);
+            assert_eq!(updated.delegation.as_deref(), Some("never"));
+            assert!(updated.disable_builtin_tools);
+            assert!(updated.disable_mcp_tools);
+            assert_eq!(updated.excludes, ["write_file", "execute_command"]);
+
+            execute_save_skill(&serde_json::json!({
+                "name": "manual-demo",
+                "prompt": "Replacement prompt",
+                "overwrite": true,
+            }))
+            .unwrap();
+            let replaced = read_manifest();
+            assert_eq!(replaced.prompt, "Replacement prompt");
+            assert!(replaced.description.is_empty());
+            assert!(replaced.model_invocable);
+            assert!(replaced.delegation.is_none());
+            assert!(!replaced.disable_builtin_tools);
+            assert!(!replaced.disable_mcp_tools);
+            assert!(replaced.excludes.is_empty());
         });
     }
 

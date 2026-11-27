@@ -1,6 +1,6 @@
 {
   "name": "tree",
-  "description": "Display directory tree structure with depth control, respecting .gitignore-style skip directories. Use this to quickly understand project layout without reading individual files.",
+  "description": "Show directory structure to a chosen depth. Skips a fixed set of directory names (e.g. `.git`, `node_modules`, `target`), not project `.gitignore` rules. Root listing failures return an error; descendant listing failures return a partial tree with a leading warning.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -16,7 +16,7 @@
       },
       "show_hidden": {
         "type": "boolean",
-        "description": "Include hidden files/directories (default: false)."
+        "description": "Include dot-prefixed files and directories (default: false). The fixed directory exclusions still apply."
       },
       "dirs_only": {
         "type": "boolean",
@@ -24,7 +24,7 @@
       },
       "file_pattern": {
         "type": "string",
-        "description": "Optional glob filter for files (e.g. \"*.rs\"). Directories are always shown for structure."
+        "description": "Optional glob filter for file names (e.g. \"*.rs\"); does not filter directories."
       }
     }
   },

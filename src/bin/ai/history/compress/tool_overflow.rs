@@ -1527,11 +1527,27 @@ fn read_file_range_summary(args: &Value) -> Option<(&'static str, String)> {
     match (offset, limit) {
         (Some(offset), Some(limit)) if limit > 0 => Some((
             "lines",
-            format!("{offset}..{}", offset + limit.saturating_sub(1)),
+            format!("{offset}..{}", offset.saturating_add(limit.saturating_sub(1))),
         )),
         (Some(offset), _) => Some(("offset", offset.to_string())),
         _ => None,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn read_file_range_saturates_in_overflow_recall() {
+    let recall = build_tool_overflow_recall_lines(
+        "read_file",
+        r#"{"file_path":"src/lib.rs","offset":5,"limit":18446744073709551615}"#,
+    );
+    assert_eq!(
+        recall,
+        [
+            "- original_file_path: src/lib.rs",
+            "- original_range: lines=5..18446744073709551615"
+        ]
+    );
 }
 
 /// Maximum character count accepted as a preserved stub. Anything larger is

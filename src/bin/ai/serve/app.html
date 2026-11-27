@@ -1663,27 +1663,35 @@ button:active:not(:disabled) { filter:brightness(.96); }
   border:1px solid var(--line); border-radius:var(--radius-card); background:var(--panel);
   box-shadow:var(--shadow-panel); color:var(--fg);
 }
-.changes-head { display:flex; align-items:center; flex:none; gap:8px; padding:16px 18px 10px; }
-.changes-heading { flex:1; min-width:0; }
+.changes-head { display:flex; flex-wrap:wrap; align-items:center; flex:none; gap:2px 8px; padding:4px 12px 5px; }
+.changes-heading { display:flex; flex:1 1 0; flex-wrap:wrap; align-items:center; gap:4px 8px; min-width:0; }
+.changes-head-actions { display:flex; flex:none; flex-wrap:wrap; justify-content:flex-end; gap:inherit; }
 #changes-title { margin:0; font-size:22px; line-height:1.2; letter-spacing:-.02em; }
-.changes-origin { display:flex; flex-wrap:wrap; align-items:center; gap:3px 8px; margin:4px 0 0; font-size:12px; color:var(--dim); }
+.changes-origin {
+  display:flex; flex:1 0 100%; align-items:center; gap:6px; min-width:0;
+  margin:0; font-size:12px; line-height:1.3; color:var(--dim);
+}
+#changes-origin-label { flex:none; }
 #changes-root {
-  min-width:0; max-width:100%; padding:0 6px; border:1px solid var(--line); border-radius:6px;
+  flex:0 1 auto; min-width:0; max-width:min(26%, 16rem); padding:0 6px; border:1px solid var(--line); border-radius:6px;
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; background:var(--surface-2); color:var(--fg);
 }
+#changes-directory {
+  flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+  font:11px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+#changes-directory-path { color:var(--fg); font:inherit; }
 .changes-control {
   display:inline-flex; align-items:center; justify-content:center; gap:6px;
   min-width:44px; min-height:44px; padding:0 10px; border-radius:10px;
   background:var(--surface-2); color:var(--fg); font:inherit; font-size:13px; touch-action:manipulation;
 }
 #changesbtn:focus-visible, #changes :focus-visible { outline:2px solid var(--acc-focus); outline-offset:-2px; }
-#changes-directory {
-  min-width:0; margin:0; padding:0 18px 10px; color:var(--dim); font-size:12px; overflow-wrap:anywhere;
-  max-height:4.5em; overflow-y:auto; overscroll-behavior-y:contain;
-}
-#changes-directory-path { color:var(--fg); white-space:pre-wrap; }
-#changes-modes { display:flex; flex:none; flex-wrap:wrap; gap:6px; padding:0 18px 10px; }
-#changes-coverage { margin:0; padding:0 18px 12px; color:var(--dim); font-size:12px; }
+#changes-modes { display:flex; flex:none; gap:6px; margin-inline-start:auto; }
+#changes-modes .changes-control { min-height:36px; padding:0 8px; white-space:nowrap; }
+.changes-footer { flex:none; display:flex; flex-wrap:wrap; gap:2px 12px; padding:3px 12px; border-top:1px solid var(--line); }
+#changes-coverage, #changes-stage-status { margin:0; color:var(--dim); font-size:11px; line-height:1.3; }
+#changes-stage-status.error { color:var(--err); }
 #changes-body { flex:1; min-height:0; display:grid; grid-template-columns:clamp(280px,29vw,310px) minmax(0,1fr); border-top:1px solid var(--line); }
 #changes-body[data-mode="committed"], #changes-body[data-mode="plain"] { grid-template-columns:minmax(0,1fr); }
 .changes-pane { display:flex; flex-direction:column; min-width:0; min-height:0; }
@@ -1695,10 +1703,12 @@ button:active:not(:disabled) { filter:brightness(.96); }
   border-bottom:1px solid var(--line); background:var(--surface-2);
 }
 .changes-pane-head h3 { margin:0; min-width:0; font-size:13px; line-height:1.35; }
-#changes-listpane .changes-pane-head, #changes-body[data-mode="committed"] #changes-detail .changes-pane-head { flex-wrap:wrap; }
-#changes-body[data-mode="committed"] #changes-path { flex:1 1 12rem; }
+#changes .changes-pane-head { flex-wrap:wrap; }
+/* Let Back wrap independently of the diff heading and its control. */
+.changes-diff-heading { display:flex; flex:1 1 14rem; align-items:center; gap:inherit; min-width:0; }
+#changes-wrap { flex:none; margin-inline-start:auto; }
 #changes-branch, #changes-commit-base, #changes-diff-side { font-size:12px; color:var(--dim); overflow-wrap:anywhere; }
-#changes-diff-side { flex:none; }
+#changes-commit-base, #changes-diff-side { flex:none; }
 #changes-branch { flex:1 0 100%; min-width:0; }
 #changes-scope-control {
   position:relative; display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px;
@@ -1746,8 +1756,33 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
 #changes-files, #changes-commits, .changes-file-group ul { list-style:none; margin:0; padding:6px; }
 .changes-file-group h4 {
-  display:flex; align-items:center; gap:8px; margin:0; padding:7px 14px 0;
+  display:flex; align-items:center; gap:6px; margin:0; padding:7px 14px 0;
   color:var(--dim); font-size:12px; font-weight:600;
+}
+.changes-stage-head, .changes-stage-row {
+  position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center;
+}
+.changes-stage-head { gap:4px 6px; padding:4px 11px 0; }
+.changes-stage-head h4 { padding:0; }
+.changes-stage-head h4 > .changes-count { order:-1; min-inline-size:24px; text-align:center; }
+.changes-stage-head .changes-stage-limit { grid-column:1 / -1; margin:0; font-size:11px; }
+.changes-stage-row { gap:3px; }
+.changes-stage-row .changes-file { gap:5px; padding-inline:4px; }
+/* Share the leading badge or count slot without moving labels or losing touch and Tab targets. */
+.changes-stage-check {
+  position:absolute; z-index:1; grid-area:1 / 1 / 2 / 2; inset-block:0; inset-inline-start:3px;
+  inline-size:18px; block-size:18px; margin:auto 0; accent-color:var(--acc); cursor:pointer;
+  opacity:var(--changes-stage-pick, 0);
+}
+.changes-stage-row > .changes-stage-check { inset-inline-start:8px; }
+.changes-stage-check:disabled { pointer-events:none; }
+.changes-stage-check:checked, .changes-stage-check:indeterminate, .changes-stage-check:focus-visible,
+.changes-stage-check:checked + *, .changes-stage-check:indeterminate + *,
+.changes-stage-row:focus-within, .changes-stage-head:focus-within { --changes-stage-pick:1; }
+.changes-stage-row .changes-badge, .changes-stage-head .changes-count { opacity:calc(1 - var(--changes-stage-pick, 0)); }
+.changes-stage-action { min-height:30px; padding:0 6px; border-radius:6px; font-size:12px; white-space:nowrap; }
+@media (any-hover:hover) {
+  .changes-stage-row:hover, .changes-stage-head:hover { --changes-stage-pick:1; }
 }
 #changes-commit-toggle { margin-inline-start:auto; }
 #changes-commit-panel {
@@ -1774,7 +1809,9 @@ button:active:not(:disabled) { filter:brightness(.96); }
   padding:7px 8px; border-bottom:1px solid var(--line); font-size:13px; line-height:1.35;
   white-space:pre-wrap; overflow-wrap:anywhere;
 }
-.changes-file[aria-current="true"], #changes-modes [aria-pressed="true"], #changes-scope-options [aria-selected="true"] {
+.changes-file[data-stage-selected="true"] { background:var(--surface-2); border-color:var(--line-2); }
+.changes-file[aria-current="true"], #changes-modes [aria-pressed="true"], #changes-scope-options [aria-selected="true"],
+#changes-wrap[aria-pressed="true"] {
   background:var(--session-selected-bg); border-color:var(--session-selected-edge); color:var(--session-selected-fg, var(--fg));
 }
 @media (hover:hover) {
@@ -1806,6 +1843,11 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-line { display:inline-block; vertical-align:top; min-width:100%; padding:0 14px; }
 .changes-line.hunk { color:var(--diff-hunk-fg); background:var(--diff-hunk-bg); }
 .changes-line.meta { color:var(--dim); }
+#changes-detail-scroll.wrap-diff { overflow-x:hidden; }
+#changes-detail-scroll.wrap-diff #changes-diff { width:100%; }
+#changes-detail-scroll.wrap-diff .changes-line { width:100%; white-space:break-spaces; overflow-wrap:anywhere; }
+/* Keep in-hunk continuations aligned after the leading diff marker. */
+#changes-detail-scroll.wrap-diff .changes-line:not(.meta, .hunk) { padding-inline-start:calc(14px + 1ch); text-indent:-1ch; }
 .changes-resize-grip { display:none; }
 #changes-column-resize { display:none; }
 /* Move and resize only above the phone breakpoint and with a fine primary pointer. */
@@ -1824,7 +1866,6 @@ button:active:not(:disabled) { filter:brightness(.96); }
   }
   #changes-head { cursor:grab; }
   #changes-head.moving { cursor:grabbing; }
-  #changes-title, .changes-origin { width:fit-content; max-width:100%; }
   #changes-body { grid-template-columns:min(clamp(280px,29vw,310px), 50%) minmax(0,1fr); }
   #changes-body[data-columns="single"] { grid-template-columns:minmax(0,1fr); }
   #changes-body[data-columns="split"] { grid-template-columns:var(--changes-file-width) var(--changes-column-gap) minmax(0,1fr); }
@@ -1855,10 +1896,12 @@ button:active:not(:disabled) { filter:brightness(.96); }
     width:100%; height:100%; border:0; border-radius:0;
     padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
   }
-  .changes-head { padding:8px 10px; gap:5px; }
+  .changes-head { padding-inline:8px; column-gap:5px; }
+  .changes-heading, #changes-modes { column-gap:5px; }
   #changes-title { font-size:20px; }
+  #changes-modes .changes-control { min-height:40px; padding-inline:5px; font-size:12px; }
   .changes-refresh-label { display:none; }
-  #changes-directory, #changes-modes, #changes-coverage { padding:0 12px 8px; }
+  .changes-stage-action { min-height:36px; }
   #changes-body { grid-template-columns:minmax(0,1fr); }
   #changes-listpane { border-right:0; }
   #changes-scope, #changes-scope-options button { min-height:44px; font-size:16px; }
@@ -2117,23 +2160,22 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="changes-scrim" aria-hidden="true"></div>
 <section id="changes-panel" role="dialog" aria-modal="true" aria-labelledby="changes-title" aria-describedby="changes-coverage">
 <div id="changes-head" class="changes-head">
-<button id="changes-back" class="changes-control" type="button" aria-label="Back to changed files" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>Back</button>
 <div id="changes-heading" class="changes-heading">
 <h2 id="changes-title">Changes</h2>
-<p class="changes-origin"><span id="changes-origin-label">Working tree · uncommitted</span><span id="changes-root" tabindex="0" hidden></span></p>
+<div id="changes-modes" role="group" aria-label="Changes mode" hidden>
+<button id="changes-mode-working" class="changes-control" type="button" aria-pressed="true">Working tree</button>
+<button id="changes-mode-committed" class="changes-control" type="button" aria-pressed="false">Committed</button>
 </div>
+</div>
+<div class="changes-head-actions">
 <button id="changes-refresh" class="changes-control" type="button" aria-label="Refresh changes" title="Refresh changes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-4a8 8 0 0 1 13-3l2 2M4 17l2 2a8 8 0 0 0 13-3"/></svg><span class="changes-refresh-label">Refresh</span></button>
 <span id="changes-resize-right" class="changes-resize-grip" aria-hidden="true" hidden></span>
 <span id="changes-resize-bottom" class="changes-resize-grip" aria-hidden="true" hidden></span>
 <button id="changes-resize-corner" class="changes-resize-grip" type="button" aria-controls="changes-panel" aria-label="Resize Changes: arrow keys resize, Shift for larger steps; Enter or double-click resets the size" title="Drag to resize; double-click to reset" hidden><svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 13 9-9m-3 10 4-4"/></svg></button>
 <button id="changes-close" class="changes-control" type="button" aria-label="Close changes" title="Close changes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
 </div>
-<p id="changes-directory" tabindex="0">Directory: <code id="changes-directory-path">—</code></p>
-<div id="changes-modes" role="group" aria-label="Changes mode" hidden>
-<button id="changes-mode-working" class="changes-control" type="button" aria-pressed="true">Working tree</button>
-<button id="changes-mode-committed" class="changes-control" type="button" aria-pressed="false">Committed</button>
+<p class="changes-origin"><span id="changes-origin-label">Working tree · uncommitted</span><span id="changes-root" tabindex="0" hidden></span><span id="changes-directory" tabindex="0" title="—">Directory: <code id="changes-directory-path">—</code></span></p>
 </div>
-<p id="changes-coverage">Showing only uncommitted working-tree changes.</p>
 <div id="changes-body">
 <section id="changes-listpane" class="changes-pane" aria-labelledby="changes-list-title">
 <div class="changes-pane-head">
@@ -2176,11 +2218,21 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <ul id="changes-conflicts-files"></ul>
 </section>
 <section class="changes-file-group" aria-labelledby="changes-staged-title">
+<div class="changes-stage-head">
+<input id="changes-staged-select-all" class="changes-stage-check" type="checkbox" aria-label="Select all staged files" disabled />
 <h4 id="changes-staged-title">Staged <span id="changes-staged-count" class="changes-count"></span></h4>
+<button id="changes-staged-apply" class="changes-control changes-stage-action" type="button" aria-describedby="changes-staged-selection-limit" disabled>Unstage (0)</button>
+<p id="changes-staged-selection-limit" class="changes-stage-limit changes-notice error" role="status" hidden></p>
+</div>
 <ul id="changes-staged-files"></ul>
 </section>
 <section class="changes-file-group" aria-labelledby="changes-unstaged-title">
+<div class="changes-stage-head">
+<input id="changes-unstaged-select-all" class="changes-stage-check" type="checkbox" aria-label="Select all unstaged files" disabled />
 <h4 id="changes-unstaged-title">Unstaged <span id="changes-unstaged-count" class="changes-count"></span></h4>
+<button id="changes-unstaged-apply" class="changes-control changes-stage-action" type="button" aria-describedby="changes-unstaged-selection-limit" disabled>Add (0)</button>
+<p id="changes-unstaged-selection-limit" class="changes-stage-limit changes-notice error" role="status" hidden></p>
+</div>
 <ul id="changes-unstaged-files"></ul>
 </section>
 </div>
@@ -2194,8 +2246,12 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="changes-column-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="changes-listpane" aria-label="Resize changed files column" title="Drag or use arrow keys to resize; double-click to reset" hidden></div>
 <section id="changes-detail" class="changes-pane" aria-labelledby="changes-path changes-diff-side">
 <div class="changes-pane-head">
+<button id="changes-back" class="changes-control" type="button" aria-label="Back to changed files" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>Back</button>
 <button id="changes-commits-back" class="changes-control" type="button" hidden>Back to commits</button>
+<div class="changes-diff-heading">
 <h3 id="changes-path">File diff</h3><span id="changes-diff-side" hidden></span><span id="changes-commit-base" hidden></span>
+<button id="changes-wrap" class="changes-control" type="button" aria-pressed="false" aria-controls="changes-diff" title="Wrap long diff lines">Wrap</button>
+</div>
 </div>
 <div id="changes-detail-scroll" class="changes-scroll" role="region" aria-label="Diff content" tabindex="0">
 <p id="changes-detail-status" class="changes-notice" role="status" hidden></p>
@@ -2205,6 +2261,10 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 </section>
 </div>
+<footer class="changes-footer">
+<p id="changes-coverage">Showing only uncommitted working-tree changes.</p>
+<p id="changes-stage-status" class="changes-notice" role="status" hidden></p>
+</footer>
 <button id="changes-copy-ref" class="changes-control" type="button" hidden>Copy name</button>
 <p id="changes-copy-status" role="status"></p>
 </section>
@@ -2352,10 +2412,12 @@ let runEpoch = 0; // bumped every time this page starts a stream: a poll sent
 // `stopBusy` and `sideNoteBusy` are execution model request locks.
 let noteTimer = null; // pending auto-clear of the transient #connstat note
 let infoRetryTimer = null; // retries GET /info after a transient failure
+let infoRetryPending = false; // survives a pause while hidden or offline
 let resumeBusy = false; // one foreground/network resync at a time
-let booted = false; // boot() finished; resume handlers may refresh now
-let bootComplete = false; // boot() also loaded sessions, history and picks
-let bootCompleting = false; // one completeBoot() at a time
+let resumeAgain = false, resumeRefresh = false, resumeReloadInfo = false;
+let bootProbeSeq = 0;
+let booted = false; // the startup probe settled; resume handlers may refresh now
+let bootComplete = false; // the current session has been synchronized
 let pendingImages = []; // {filename, data_base64}
 // A turn stream that dies on the wire (page backgrounded, network switched) is
 // not a failed turn: the turn child keeps running server-side and only this
@@ -2368,7 +2430,7 @@ let staleBox = null; // live turn box to update if the server confirms it ended
 let staleTimer = null; // follow-up reload timer while the reply is pending
 let staleTries = 0; // bounded follow-ups: an idle page must not ask forever
 let staleIdleTries = 0; // bounded grace while a finished turn's final row lands
-let staleBusy = false; // one history fetch at a time; ticks may overlap a slow one
+let staleBusy = false; // one stale follow-up at a time
 let lastHistoryEndsUnanswered = false; // loaded history has no reply after its user turn
 const STALE_FOLLOW_MS = 1500; // follow-up reload interval: a finished reply must land at once
 const STALE_FOLLOW_TRIES = 800; // ~20 min of visible following, then ↻ takes over
@@ -2799,12 +2861,51 @@ async function api(path, opts) {
   }
   return res;
 }
+const NETWORK_READ_TIMEOUT_MS = 5000;
+const INFO_RETRY_MS = 10000;
+const CONFIRM_POLL_MS = 2000;
+const CONFIRM_READ_TIMEOUT_MS = 7000; // allow several ticks without outliving the running-sample TTL
+async function withReadDeadline(path, timeoutMs, read, cancel) {
+  if (cancel?.aborted) throw new Error(path + " request cancelled");
+  const controller = new AbortController();
+  let timer, abort;
+  const deadline = new Promise((_, reject) => {
+    abort = () => {
+      reject(new Error(path + " request cancelled"));
+      controller.abort();
+    };
+    cancel?.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => {
+      reject(new Error(path + " request timed out"));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    // Cover both headers and the reader, including an error body, even when
+    // the transport does not promptly settle in response to abort.
+    return await Promise.race([read(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+    cancel?.removeEventListener("abort", abort);
+  }
+}
+function readJsonWithDeadline(path, timeoutMs, cancel) {
+  return withReadDeadline(path, timeoutMs, async (signal) => (await api(path, { signal, cache: "no-store" })).json(), cancel);
+}
+function canRetryNetworkReads() {
+  return document.visibilityState === "visible" && (typeof navigator === "undefined" || navigator.onLine !== false);
+}
 const esc = (s) => s.replace(/[&<>"]/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 // BEGIN working-tree changes
 let changesConnection = null, changesInfoSeq = 0, changesButton = null;
 let changesView = null, changesOpenSeq = 0, changesHistoryPending = "";
-let changesCopyTarget = null, changesCommitRequest = null;
+let changesCopyTarget = null, changesCommitRequest = null, changesStageBusy = false;
+const CHANGES_STAGE_BATCH_LIMIT = 200;
+const changesStageGroups = new Map([
+  ["staged", { section: "staged", action: "unstage", label: "Unstage" }],
+  ["worktree", { section: "unstaged", action: "stage", label: "Add" }],
+]);
 const changesBadges = new Map([
   ["modified", ["M", "Modified"]], ["added", ["A", "Added"]],
   ["deleted", ["D", "Deleted"]], ["renamed", ["R", "Renamed"]],
@@ -2946,7 +3047,10 @@ function setChangesGitInfo(view, available, reason = null) {
   const changed = view.gitAvailable !== available || view.gitUnavailableReason !== reason;
   view.gitAvailable = available;
   view.gitUnavailableReason = reason;
-  if (!available) resetChangesCommitPanel(view);
+  if (!available) {
+    clearChangesStageSelection(view);
+    resetChangesCommitPanel(view);
+  }
   if (!available && view.mode === "committed") resetChangesMode(view, "working");
   else if (changed) {
     renderChangesMode(view);
@@ -3056,12 +3160,9 @@ function activeChangesScope(view) { return view.scope || view.scopes.find((scope
 function changesScopeName(scope) { return scope.label + (scope.current ? " (current)" : ""); }
 function renderChangesScopePicker(view) {
   const picker = $("changes-scope"), control = $("changes-scope-control"), options = $("changes-scope-options");
-  const active = activeChangesScope(view), directory = $("changes-directory-path");
+  const active = activeChangesScope(view);
   const path = (active?.current === false ? active.path : view.currentPath || active?.path) || "—";
-  if (directory.textContent !== path) {
-    directory.textContent = path;
-    $("changes-directory").scrollTop = 0;
-  }
+  $("changes-directory-path").textContent = $("changes-directory").title = path;
   const catalogSelection = active && view.scopes.find((scope) => scope.id === active.id);
   const scopes = active && !catalogSelection ? [...view.scopes, active] : view.scopes;
   const selected = catalogSelection || active;
@@ -3105,6 +3206,8 @@ function selectChangesScope(view, scope, notice = "", showCurrent = false, refre
   if (view.detail) backToChangesList(view);
   view.file = view.lastFile = null;
   view.scope = scope;
+  clearChangesStageSelection(view);
+  setChangesStageNotice("");
   resetChangesCommitPanel(view);
   if (view.mode === "working") renderChangesSelection(view);
   renderChangesScopePicker(view);
@@ -3274,12 +3377,19 @@ function renderChangesFiles(view, files) {
     $("changes-conflicts-count").textContent = String(view.conflictCount);
     $("changes-staged-count").textContent = String(staged.length);
     $("changes-unstaged-count").textContent = String(worktree.length);
-    renderChangesFileRows(view, conflicts, $("changes-conflicts-files"));
-    renderChangesFileRows(view, staged, $("changes-staged-files"));
-    renderChangesFileRows(view, worktree, $("changes-unstaged-files"));
   }
+  view.rows.clear();
+  for (const { rows } of view.stageGroups.values()) rows.clear();
+  renderChangesFileRows(view, conflicts, $("changes-conflicts-files"));
+  renderChangesFileRows(view, staged, $("changes-staged-files"));
+  renderChangesFileRows(view, worktree, $("changes-unstaged-files"));
   renderChangesFileRows(view, legacy, $("changes-files"));
-  syncChangesCommitPanel(view);
+  for (const [side, { selected, rows }] of view.stageGroups) {
+    const keys = new Set([...rows.keys()].map(changesStageSelectionKey));
+    for (const key of selected) if (!keys.has(key)) selected.delete(key);
+    if (view.stageAnchor?.side === side && !keys.has(view.stageAnchor.key)) view.stageAnchor = null;
+  }
+  syncChangesWriteControls(view);
 }
 function hasChangesLineCounts(file) {
   return [file.additions, file.deletions].every((count) => Number.isSafeInteger(count) && count >= 0);
@@ -3322,11 +3432,174 @@ function renderChangesFileRows(view, files, target) {
     }
     const side = file.side ? changesSideLabels[file.side] + " — " : "";
     if (side || stats) row.setAttribute("aria-label", `${side}${statusLabel}: ${path.title}.${stats}`);
-    row.onclick = () => selectChangesFile(view, file);
-    item.appendChild(row);
+    const group = changesStageGroups.get(file.side);
+    if (group && hasChangesStageRevision(view)) {
+      const { rows } = view.stageGroups.get(file.side);
+      row.onclick = (event) => activateChangesStageRow(view, file, event);
+      row.setAttribute("aria-keyshortcuts", "Shift+Space");
+      row.onkeydown = (event) => {
+        if (event.key !== " " || !event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+        event.preventDefault();
+        if (!event.repeat) return activateChangesStageRow(view, file, event);
+      };
+      const check = document.createElement("input"), action = document.createElement("button");
+      check.type = "checkbox";
+      check.className = "changes-stage-check";
+      check.title = statusLabel;
+      check.setAttribute("aria-label", `Select ${group.section} file: ${file.path}`);
+      check.onchange = () => {
+        if (!currentChangesView(view) || !changesStageReady(view) || !rows.has(file)) return;
+        setChangesStageRowSelection(view, file, check.checked);
+      };
+      action.type = "button";
+      action.className = "changes-control changes-stage-action";
+      action.textContent = group.label;
+      action.setAttribute("aria-label", `${group.label} ${file.path}`);
+      action.onclick = () => submitChangesStage(view, file.side, file);
+      rows.set(file, { row, check, action });
+      item.className = "changes-stage-row";
+      item.append(check, row, action);
+    } else {
+      row.onclick = () => selectChangesFile(view, file);
+      item.appendChild(row);
+    }
     view.rows.set(file, row);
   }
-  target.appendChild(fragment);
+  target.replaceChildren(fragment);
+}
+function changesStageSelectionKey(file) {
+  // As with diff retention, do not match a lossy display path across revisions.
+  return file.path.includes("\uFFFD") ? "id:" + file.id : "path:" + file.path;
+}
+function hasChangesStageRevision(view) {
+  return typeof view.list?.revision === "string" && !!view.list.revision;
+}
+function changesStageReady(view) {
+  return view.mode === "working" && view.gitAvailable === true && hasChangesStageRevision(view) && !changesStageBusy && !changesCommitRequest;
+}
+function setChangesStageRowSelection(view, file, checked) {
+  const { selected } = view.stageGroups.get(file.side), key = changesStageSelectionKey(file);
+  if (checked) selected.add(key);
+  else selected.delete(key);
+  view.stageAnchor = { side: file.side, key };
+  syncChangesStageControls(view);
+}
+function activateChangesStageRow(view, file, { shiftKey, metaKey, ctrlKey }) {
+  if (!currentChangesView(view) || changesHistoryPending) return;
+  const toggle = metaKey || ctrlKey;
+  if (!changesStageReady(view)) {
+    // Viewing a diff is still safe while an index write owns the selection.
+    if (!shiftKey && !toggle) return selectChangesFile(view, file);
+    return;
+  }
+  const { rows, selected } = view.stageGroups.get(file.side), anchor = view.stageAnchor;
+  if (!rows.has(file)) return;
+  if (shiftKey && anchor?.side === file.side) {
+    const keys = [...rows.keys()].map(changesStageSelectionKey);
+    const start = keys.indexOf(anchor.key), end = keys.indexOf(changesStageSelectionKey(file));
+    if (start >= 0) {
+      selected.clear();
+      for (const key of keys.slice(Math.min(start, end), Math.max(start, end) + 1)) selected.add(key);
+      syncChangesStageControls(view);
+      return;
+    }
+  }
+  if (!shiftKey && toggle) return setChangesStageRowSelection(view, file, !selected.has(changesStageSelectionKey(file)));
+  clearChangesStageSelection(view);
+  setChangesStageRowSelection(view, file, true);
+  return selectChangesFile(view, file);
+}
+function syncChangesStageControls(view) {
+  const ready = changesStageReady(view);
+  for (const [side, { section, label }] of changesStageGroups) {
+    const { selected, rows } = view.stageGroups.get(side), count = selected.size;
+    const all = $("changes-" + section + "-select-all"), apply = $("changes-" + section + "-apply");
+    const overLimit = count > CHANGES_STAGE_BATCH_LIMIT;
+    all.checked = rows.size > 0 && count === rows.size;
+    all.indeterminate = count > 0 && !all.checked;
+    all.disabled = !ready || !rows.size;
+    all.title = `${rows.size} ${section} ${rows.size === 1 ? "file" : "files"}`;
+    apply.disabled = !ready || !count || overLimit;
+    apply.textContent = `${label} (${count})`;
+    apply.setAttribute("aria-label", `${label} selected ${section} files (${count} selected)`);
+    changesText("changes-" + section + "-selection-limit", overLimit
+      ? `Select at most ${CHANGES_STAGE_BATCH_LIMIT} files at once. ${count} selected.` : "");
+    for (const [file, { row, check, action }] of rows) {
+      check.checked = selected.has(changesStageSelectionKey(file));
+      row.dataset.stageSelected = String(check.checked);
+      check.disabled = action.disabled = !ready;
+    }
+  }
+}
+function syncChangesWriteControls(view) {
+  syncChangesStageControls(view);
+  syncChangesCommitPanel(view);
+}
+function clearChangesStageSelection(view, side = null) {
+  if (side) view.stageGroups.get(side).selected.clear();
+  else for (const { selected } of view.stageGroups.values()) selected.clear();
+  if (!side || view.stageAnchor?.side === side) view.stageAnchor = null;
+}
+function setChangesStageNotice(text, error = false) {
+  changesText("changes-stage-status", text);
+  $("changes-stage-status").classList.toggle("error", error);
+}
+function changesStageScope(view) {
+  return view.scope?.current === false ? view.scope.id : null;
+}
+async function submitChangesStage(view, side, file = null) {
+  if (!currentChangesView(view) || !changesStageReady(view)) return;
+  const { action } = changesStageGroups.get(side), { selected, rows } = view.stageGroups.get(side);
+  if (file && !rows.has(file)) return;
+  const targets = file ? [file] : [...rows.keys()].filter((row) => selected.has(changesStageSelectionKey(row)));
+  if (!targets.length || targets.length > CHANGES_STAGE_BATCH_LIMIT) return;
+  const paths = targets.map((row) => row.path);
+
+  const snapshot = view.list, scope = view.scope?.id, scopeKey = changesStageScope(view);
+  const scopePath = activeChangesScope(view)?.path;
+  changesStageBusy = true;
+  cancelChangesCommitPreparation(view);
+  if (document.activeElement?.closest(".changes-stage-action, .changes-stage-check")) {
+    $("changes-refresh").focus({ preventScroll: true });
+  }
+  const staging = action === "stage";
+  setChangesStageNotice(staging ? "Staging files…" : "Unstaging files…");
+  syncChangesWriteControls(view);
+  let inventory, failure;
+  try {
+    const result = await (await api(changesSessionPath(view) + "/changes/" + action, {
+      method: "POST", body: JSON.stringify({ scope, revision: snapshot.revision, paths }),
+    })).json();
+    if (!Array.isArray(result?.files) || typeof result.revision !== "string" || !result.revision) {
+      throw new Error("Invalid changes inventory.");
+    }
+    inventory = result;
+  } catch (error) { failure = error; }
+  changesStageBusy = false;
+
+  const active = changesView;
+  if (!currentChangesView(active)) return;
+  const activePath = activeChangesScope(active)?.path;
+  const sameTarget = active.sid === view.sid && active.connection === view.connection && active.mode === "working" &&
+    active.gitAvailable !== false && changesStageScope(active) === scopeKey && (!scopePath || !activePath || scopePath === activePath);
+  const conflict = failure?.status === 409;
+  const stale = conflict && (!failure.code || failure.code === "changes_stale" || failure.code === "stale_revision");
+  if (active === view) {
+    if (sameTarget && !inventory) {
+      setChangesStageNotice(stale ? "The working tree changed. Review the file list before retrying."
+        : `Could not ${action} files. ${failure?.message || "Request failed."}`, !stale);
+    } else setChangesStageNotice("");
+  }
+  if (sameTarget && (inventory || conflict)) {
+    if (inventory) clearChangesStageSelection(active, side);
+    if (inventory && active === view && active.list === snapshot) {
+      abortChangesRequest(active);
+      return renderChangesInventory(active, inventory);
+    }
+    // A refresh or reopen may have read the old index while the POST was in flight.
+    return loadChanges(active, !!active.scopesRequest);
+  }
+  syncChangesWriteControls(active);
 }
 function renderChangesSelection(view) {
   for (const [file, row] of view.rows) row.setAttribute("aria-current", String(view.file === file));
@@ -3396,19 +3669,25 @@ function retainChangesFile(view, previous) {
   }
   return samePath;
 }
+function moveChangesFileListFocus() {
+  const active = document.activeElement;
+  if ($("changes-files").contains(active) || $("changes-file-groups").contains(active)) {
+    $("changes-refresh").focus({ preventScroll: true });
+  } else if ($("changes-scope-choices").contains(active)) focusChangesScopePicker();
+}
 function clearChangesFileList(view) {
   const files = $("changes-files"), groups = $("changes-file-groups"), choices = $("changes-scope-choices");
   if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
-  if (files.contains(document.activeElement) || groups.contains(document.activeElement)) $("changes-refresh").focus({ preventScroll: true });
-  else if (choices.contains(document.activeElement)) focusChangesScopePicker();
+  moveChangesFileListFocus();
   view.list = null;
   view.conflictCount = 0;
   view.stagedFiles = [];
   view.rows.clear();
+  for (const { rows } of view.stageGroups.values()) rows.clear();
   for (const list of [files, $("changes-conflicts-files"), $("changes-staged-files"), $("changes-unstaged-files")]) list.textContent = "";
   groups.hidden = choices.hidden = true;
   choices.textContent = "";
-  syncChangesCommitPanel(view);
+  syncChangesWriteControls(view);
 }
 function setChangesRoot(label) {
   const root = $("changes-root");
@@ -3433,49 +3712,56 @@ function loadChanges(view, discoverScopes = true) {
   resetChangesDiff(view.gitAvailable === false ? "" : view.file ? "Refreshing changes…" : "Select a file to view its diff.");
   // Only a remembered selection needs discovery before the first list.
   if (view.restoreScopeId) return loadChangesScopes(view);
-  return requestChanges(view, "list", changesScopeParam(view, "?"), (data) => {
-    const plain = isChangesInventory(data);
-    view.currentPath = data.current_path || ((plain || data.scope?.current) && data.scope?.path) || view.currentPath;
-    if (plain) {
-      // Older daemons return an unavailability notice instead of a file inventory.
-      if (data.source === "working_tree" && !data.files.length && (data.reason === "not_a_repository" || data.reason === "git_unavailable")) {
-        showChangesGitUnavailable(view, data.reason);
-        if (discoverScopes) void loadChangesScopes(view);
-        return;
-      }
-      setChangesGitInfo(view, false, data.reason);
-      setChangesScopeNotice("");
-    } else {
-      if (data.git_available === true) setChangesGitInfo(view, true);
-      const previousScope = activeChangesScope(view);
-      if (data.scope && previousScope && (data.scope.id !== previousScope.id || data.scope.path !== previousScope.path)) {
-        resetChangesCommitPanel(view);
-      }
-      view.scope = data.scope || view.scope;
+  return requestChanges(view, "list", changesScopeParam(view, "?"), (data) => renderChangesInventory(view, data, discoverScopes));
+}
+function renderChangesInventory(view, data, discoverScopes = false) {
+  const plain = isChangesInventory(data);
+  view.currentPath = data.current_path || ((plain || data.scope?.current) && data.scope?.path) || view.currentPath;
+  if (plain) {
+    // Older daemons return an unavailability notice instead of a file inventory.
+    if (data.source === "working_tree" && !data.files.length && (data.reason === "not_a_repository" || data.reason === "git_unavailable")) {
+      showChangesGitUnavailable(view, data.reason);
+      if (discoverScopes) void loadChangesScopes(view);
+      return;
     }
-    const autoSelect = view.autoSelectScope;
-    view.autoSelectScope = false;
-    view.list = data;
-    renderChangesScopePicker(view);
-    if (!plain) setChangesRoot(data.root_label);
-    changesText("changes-count", String(data.files.length) + (data.truncated ? "+" : ""));
-    if (data.truncated) changesText("changes-list-warning", changesNote("File list truncated.", data.reason));
-    const empty = !data.files.length && !data.truncated;
-    if (!plain && empty && !discoverScopes) renderChangesEmptyList(view);
-    else setChangesStatus("list", data.files.length ? "" : !empty ? "No files could be listed."
-      : plain ? "No files in this directory." : "No uncommitted changes");
-    renderChangesFiles(view, data.files);
-    // A refresh can issue new file IDs. Keep the selected path only if it is listed in the new snapshot.
-    const file = retainChangesFile(view, view.file);
-    if (file) void loadChangesDiff(view, file);
-    else if (view.detail) backToChangesList(view);
-    else {
-      view.file = null;
-      renderChangesSelection(view);
-      resetChangesDiff(plain ? "" : "Select a file to view its diff.");
+    setChangesGitInfo(view, false, data.reason);
+    setChangesScopeNotice("");
+  } else {
+    if (data.git_available === true) setChangesGitInfo(view, true);
+    const previousScope = activeChangesScope(view);
+    if (data.scope && previousScope && (data.scope.id !== previousScope.id || data.scope.path !== previousScope.path)) {
+      clearChangesStageSelection(view);
+      resetChangesCommitPanel(view);
     }
-    if (discoverScopes) void loadChangesScopes(view, autoSelect && !plain);
-  });
+    view.scope = data.scope || view.scope;
+  }
+  const autoSelect = view.autoSelectScope;
+  view.autoSelectScope = false;
+  view.list = data;
+  renderChangesScopePicker(view);
+  setChangesRoot(plain ? "" : data.root_label);
+  changesText("changes-count", String(data.files.length) + (data.truncated ? "+" : ""));
+  changesText("changes-list-warning", data.truncated ? changesNote("File list truncated.", data.reason) : "");
+  const empty = !data.files.length && !data.truncated;
+  const choices = $("changes-scope-choices");
+  if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
+  moveChangesFileListFocus();
+  choices.hidden = true;
+  choices.textContent = "";
+  if (!plain && empty && !discoverScopes) renderChangesEmptyList(view);
+  else setChangesStatus("list", data.files.length ? "" : !empty ? "No files could be listed."
+    : plain ? "No files in this directory." : "No uncommitted changes");
+  renderChangesFiles(view, data.files);
+  // A refresh can issue new file IDs. Keep the selected path only if it is listed in the new snapshot.
+  const file = retainChangesFile(view, view.file);
+  if (file) void loadChangesDiff(view, file);
+  else if (view.detail) backToChangesList(view);
+  else {
+    view.file = null;
+    renderChangesSelection(view);
+    resetChangesDiff(plain ? "" : "Select a file to view its diff.");
+  }
+  if (discoverScopes) void loadChangesScopes(view, autoSelect && !plain && empty);
 }
 function changesCommitScopeId(view) { return activeChangesScope(view)?.id ?? "current"; }
 function changesCommitPanelAvailable(view) {
@@ -3503,7 +3789,7 @@ function syncChangesCommitPanel(view) {
   panel.hidden = !open;
   if (!open) return;
   const committing = changesCommitRequest?.panel === state;
-  const busy = !!(changesCommitRequest || state.generation), ready = !!view.list && !busy;
+  const busy = !!(changesCommitRequest || changesStageBusy || state.generation), ready = !!view.list && !busy;
   const summary = $("changes-staged-summary"), text = stagedChangesSummary(view);
   if (summary.textContent !== text) summary.textContent = text;
   const conflicted = view.conflictCount > 0;
@@ -3550,7 +3836,7 @@ function changesCommitErrorCode(error) {
 async function generateChangesCommitMessage(view) {
   const panel = view?.commitPanel;
   if (!currentChangesView(view) || !changesCommitPanelAvailable(view) || !panel?.open ||
-      !view.list || changesCommitRequest || panel.generation) return;
+      !view.list || changesCommitRequest || changesStageBusy || panel.generation) return;
   const scope = changesCommitScopeId(view), controller = new AbortController();
   panel.armed = null;
   panel.notice = "";
@@ -3587,7 +3873,7 @@ async function generateChangesCommitMessage(view) {
 async function submitChangesCommit(view) {
   const panel = view?.commitPanel;
   if (!currentChangesView(view) || !changesCommitPanelAvailable(view) || !panel?.open ||
-      !view.list || view.conflictCount > 0 || changesCommitRequest || panel.generation) return;
+      !view.list || view.conflictCount > 0 || changesCommitRequest || changesStageBusy || panel.generation) return;
   const textarea = $("changes-commit-message"), message = textarea.value, scope = changesCommitScopeId(view);
   if (!message.trim()) return;
   if (panel.armed?.message !== message || panel.armed.scope !== scope) {
@@ -3599,7 +3885,7 @@ async function submitChangesCommit(view) {
   panel.notice = "";
   panel.error = false;
   changesCommitRequest = { panel };
-  syncChangesCommitPanel(view);
+  syncChangesWriteControls(view);
   const current = () => currentChangesCommitPanel(view, panel, scope);
   let refresh = false;
   try {
@@ -3630,7 +3916,7 @@ async function submitChangesCommit(view) {
   } finally {
     changesCommitRequest = null;
     if (refresh && current()) void loadChanges(view, false);
-    else if (changesView) syncChangesCommitPanel(changesView);
+    else if (changesView) syncChangesWriteControls(changesView);
   }
 }
 function isChangesOid(value) {
@@ -3794,6 +4080,8 @@ function renderChangesMode(view) {
 function resetChangesMode(view, mode) {
   if (view.detail) backToChangesList(view);
   cancelChangesCommitPreparation(view);
+  clearChangesStageSelection(view);
+  setChangesStageNotice("");
   view.file = view.lastFile = null;
   setChangesScopeNotice("");
   view.mode = mode;
@@ -3895,6 +4183,7 @@ function backToChangesList(view, fromHistory = false) {
 }
 const CHANGES_SIZE_KEY = "serve.changesSize", CHANGES_POSITION_KEY = "serve.changesPosition";
 const CHANGES_COLUMN_WIDTH_KEY = "serve.changesColumnWidth", CHANGES_PANE_MIN = 240, CHANGES_COLUMN_GAP = 10;
+const CHANGES_WRAP_KEY = "serve.changesWrap";
 const CHANGES_MOVE_THRESHOLD = 4;
 const CHANGES_SCOPE_PREFIX = "serve.changesScope.";
 const changesDesktopMedia = window.matchMedia?.("(min-width:701px) and (pointer:fine)");
@@ -3927,6 +4216,12 @@ function readChangesPosition() {
 function readChangesColumnWidth() {
   const width = readChangesPreference(CHANGES_COLUMN_WIDTH_KEY);
   return Number.isFinite(width) && width > 0 ? width : null;
+}
+function syncChangesWrap(view) {
+  const scroll = $("changes-detail-scroll");
+  $("changes-wrap").setAttribute("aria-pressed", String(view.wrapDiff));
+  scroll.classList.toggle("wrap-diff", view.wrapDiff);
+  if (view.wrapDiff) scroll.scrollLeft = 0;
 }
 function applyChangesColumnWidth(view, preferred) {
   const defaultWidth = Math.max(280, Math.min(310, Math.round(window.innerWidth * .29)));
@@ -4245,17 +4540,22 @@ function openChanges() {
     key: Date.now() + ":" + (++changesOpenSeq), sid: sessionId, connection: changesConnection,
     requestSeq: 0, request: null, mode: "working", detail: false,
     rows: new Map(), list: null, file: null, lastFile: null, autoSelectScope: !restoreScopeId, stagedFiles: [], conflictCount: 0,
+    stageAnchor: null,
+    stageGroups: new Map([...changesStageGroups.keys()].map((side) => [side, { selected: new Set(), rows: new Map() }])),
     commitRows: new Map(), commitHead: null, nextCursor: null, commit: null, commitPanel: null,
     gitAvailable: null, gitUnavailableReason: null, currentPath: "", scope: null, scopes: [], scopesRequest: null, restoreScopeId,
     copySeq: 0, copyTimer: null, resizeSize: readChangesSize(), position: readChangesPosition(), columnWidth: readChangesColumnWidth(),
+    wrapDiff: readChangesPreference(CHANGES_WRAP_KEY) === true,
   };
   $("changes").hidden = false;
   $("changesbtn").setAttribute("aria-expanded", "true");
+  syncChangesWrap(view);
   renderChangesMode(view);
   syncChangesGeometry(view);
   renderChangesSelection(view);
   renderChangesScopePicker(view);
   setChangesScopeNotice("");
+  setChangesStageNotice("");
   $("changes-close").focus({ preventScroll: true });
   pushChangesHistory(view.key, 1);
   return loadChanges(view);
@@ -4319,6 +4619,13 @@ function wireChanges() {
     event.stopPropagation();
     openChanges();
   }, true);
+  $("changes-wrap").onclick = () => {
+    const view = changesView;
+    if (!view) return;
+    view.wrapDiff = !view.wrapDiff;
+    syncChangesWrap(view);
+    saveChangesPreference(CHANGES_WRAP_KEY, view.wrapDiff);
+  };
   $("changes-mode-working").onclick = () => selectChangesMode(changesView, "working");
   $("changes-mode-committed").onclick = () => selectChangesMode(changesView, "committed");
   $("changes-back").onclick = $("changes-commits-back").onclick = () => { if (changesView?.detail) backToChangesList(changesView); };
@@ -4326,6 +4633,19 @@ function wireChanges() {
   $("changes-commit-toggle").onclick = () => toggleChangesCommitPanel(changesView);
   $("changes-commit-generate").onclick = () => generateChangesCommitMessage(changesView);
   $("changes-commit-submit").onclick = () => submitChangesCommit(changesView);
+  for (const [side, { section }] of changesStageGroups) {
+    const all = $("changes-" + section + "-select-all");
+    all.onchange = () => {
+      const view = changesView;
+      if (!currentChangesView(view) || !changesStageReady(view) || all.disabled) return;
+      const { selected, rows } = view.stageGroups.get(side);
+      if (all.checked) {
+        for (const file of rows.keys()) selected.add(changesStageSelectionKey(file));
+      } else clearChangesStageSelection(view, side);
+      syncChangesStageControls(view);
+    };
+    $("changes-" + section + "-apply").onclick = () => submitChangesStage(changesView, side);
+  }
   const textarea = $("changes-commit-message");
   textarea.oninput = () => {
     const view = changesView, state = view?.commitPanel;
@@ -4337,7 +4657,10 @@ function wireChanges() {
   };
   $("changes-refresh").onclick = $("changes-list-retry").onclick = $("changes-detail-retry").onclick = () => {
     const view = changesView;
-    if (view?.mode !== "committed") return loadChanges(view);
+    if (view?.mode !== "committed") {
+      if (!changesStageBusy) setChangesStageNotice("");
+      return loadChanges(view);
+    }
     return view.detail ? loadChangesCommitDiff(view, view.commit) : loadChangesCommitHistory(view);
   };
   $("changes-commits-retry").onclick = () => {
@@ -4403,7 +4726,7 @@ function wireChanges() {
     } else if (event.key === "Tab") {
       closeChangesRefMenu();
       closeChangesScopePicker();
-      const stops = [...panel.querySelectorAll('button, textarea, [tabindex="0"]')]
+      const stops = [...panel.querySelectorAll('button, input, textarea, [tabindex="0"]')]
         .filter((node) => !node.disabled && !node.closest("[hidden]"));
       const index = stops.indexOf(document.activeElement);
       if (stops.length) {
@@ -6774,6 +7097,7 @@ function switchSession(nextId, saveCurrent = true) {
   eventStreamEnded = false;
   eventStreamFailed = false;
   sessionId = nextId;
+  if (typeof resetPickConfig === "function") resetPickConfig();
   if (typeof syncChangesSession === "function") syncChangesSession();
   updateExecutionModel({ kind: "select" });
   ensureTranscriptOwner(nextId);
@@ -9284,16 +9608,62 @@ function wireTeamMode() {
 // changes; a fetch that lost the session switch is dropped instead of painting
 // another session's picks onto this one.
 // BEGIN session config hydration
-async function loadSessionConfig({ teamOnly = false } = {}) {
-  const sid = sessionId, base = store.base;
+let pickConfig = { pending: 0, retries: 0, timer: null };
+let pickOptionsPending = false; // connection reset invalidates retained options
+function setPickConfigWaiting(waiting) {
+  for (const id of ["omodel", "oagent", "oeffort"]) $(id).disabled = waiting;
+  syncModelTrigger();
+  syncPickTrigger("agent");
+  syncPickTrigger("effort");
+}
+function clearPickConfigRetry() {
+  if (pickConfig.timer !== null) clearTimeout(pickConfig.timer);
+  pickConfig.timer = null;
+}
+function resetPickConfig(connection = false) {
+  clearPickConfigRetry();
+  pickConfig = { pending: 0, retries: 0, timer: null };
+  if (connection) pickOptionsPending = true;
+  setPickConfigWaiting(!!sessionId);
+}
+function canRestorePicks() {
+  return !pickOptionsPending && !!$("omodel")?.options?.length;
+}
+function needsPickConfig() {
+  return !!sessionId && canRestorePicks() && $("omodel").disabled;
+}
+// The full restore owns its retry budget; a team-only success cannot unlock
+// the picks or end this retry. A foreground wake skips the remaining backoff.
+function retryPickConfig(wake = false) {
+  if (!needsPickConfig()) return false;
+  if (!pickConfig.pending && canRetryNetworkReads() && (wake || pickConfig.timer === null)) {
+    clearPickConfigRetry();
+    void loadSessionConfig({ timeoutMs: NETWORK_READ_TIMEOUT_MS });
+  }
+  return true;
+}
+function schedulePickConfigRetry(state) {
+  if (!needsPickConfig() || state.timer !== null || !canRetryNetworkReads()) return;
+  const delay = CONFIG_RETRY_DELAYS_MS[Math.min(state.retries++, CONFIG_RETRY_DELAYS_MS.length - 1)];
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    if (state === pickConfig) retryPickConfig();
+  }, delay);
+}
+async function loadSessionConfig({ teamOnly = false, timeoutMs = 0 } = {}) {
+  const sid = sessionId, base = store.base, token = store.token, state = pickConfig;
   if (!sid) { if (teamOnly) syncTeamTrigger(); else resetPicks(); return; }
+  const current = () => sid === sessionId && base === store.base && token === store.token;
   const team = teamPickState(sid, base), teamRevision = team.revision, epoch = ++team.loadEpoch;
   // Team-only reads cannot supersede a full restore of the three overrides.
   // Team fields independently retain the newest successfully applied read.
   const fullEpoch = teamOnly ? 0 : ++team.fullLoadEpoch;
+  if (!teamOnly) state.pending = fullEpoch;
   try {
-    const cfg = await (await api("/sessions/" + sid + "/config")).json();
-    if (sid !== sessionId || base !== store.base) return;
+    const path = "/sessions/" + sid + "/config";
+    const timeout = timeoutMs || (!teamOnly && $("omodel")?.disabled ? NETWORK_READ_TIMEOUT_MS : 0);
+    const cfg = timeout ? await readJsonWithDeadline(path, timeout) : await (await api(path)).json();
+    if (!current()) return;
     // A successful read answers the failure the chip shows, even when the
     // value is discarded below because a newer local intent owns this state.
     clearConfigRetry(team);
@@ -9302,22 +9672,32 @@ async function loadSessionConfig({ teamOnly = false } = {}) {
       team.errorSource = "";
       syncTeamTrigger();
     }
-    if (!teamOnly && fullEpoch === team.fullLoadEpoch) applySessionConfig(cfg, { teamRevision, teamLoadEpoch: epoch });
-    else {
+    if (!teamOnly && fullEpoch === team.fullLoadEpoch) {
+      applySessionConfig(cfg, { teamRevision, teamLoadEpoch: epoch });
+      if (canRestorePicks()) {
+        clearPickConfigRetry();
+        setPickConfigWaiting(false);
+      }
+    } else {
       hydrateSessionSkills(cfg, epoch);
       hydrateTeamConfig(cfg, teamRevision, epoch);
     }
   } catch (e) {
-    if (sid !== sessionId || base !== store.base) return;
+    if (!current()) return;
     if (epoch !== team.loadEpoch && (teamOnly || fullEpoch !== team.fullLoadEpoch)) return;
     if (epoch === team.loadEpoch && !team.pending && !team.saving && team.revision === teamRevision) {
       team.error = "读取对话模式失败，请重试：" + e.message;
       team.errorSource = "read";
       syncTeamTrigger();
-      scheduleConfigRetry(team, sid, base);
+      if (!needsPickConfig()) scheduleConfigRetry(team, sid, base);
       if (teamDraft && teamDraft.key === teamPickKey()) renderTeamSheet();
     }
     note("loading session config failed: " + e.message);
+  } finally {
+    if (!teamOnly && state.pending === fullEpoch) {
+      state.pending = 0;
+      if (state === pickConfig && current()) schedulePickConfigRetry(state);
+    }
   }
 }
 // Assigning a value no option carries reads back as "" (the default); a pick
@@ -9344,6 +9724,8 @@ function resetPicks() {
 // after the session is created.
 async function persistPicks() {
   if (!sessionId) return;
+  // Blank values clear stored overrides. Never write the unhydrated form.
+  if ($("omodel").disabled) { note("session config is still loading; try again when it reconnects"); return; }
   const body = { model: $("omodel").value, agent: $("oagent").value, reasoning_effort: $("oeffort").value };
   try { await api("/sessions/" + sessionId + "/config", { method: "POST", body: JSON.stringify(body) }); }
   catch (e) { note("saving session config failed: " + e.message); }
@@ -9395,7 +9777,7 @@ function syncPickTrigger(kind) {
   const text = option ? option.textContent : "";
   label.textContent = text || kind + ": default";
   btn.title = text;
-  btn.disabled = sel.options.length === 0;
+  btn.disabled = sel.disabled || sel.options.length === 0;
 }
 function renderPickPop() {
   const sel = pickSelect(pickPopKind), list = $("pickpoplist");
@@ -9475,7 +9857,7 @@ function syncModelTrigger() {
   const text = option ? option.textContent : "";
   label.textContent = !sel.options.length ? "model: loading…"
     : (sel.value ? "model: " + text : (text || "model: default"));
-  btn.disabled = sel.options.length === 0;
+  btn.disabled = sel.disabled || sel.options.length === 0;
   btn.setAttribute("aria-label", sel.options.length
     ? "model override: " + (sel.value ? text : "default")
     : "model override: loading");
@@ -10234,6 +10616,10 @@ function runDesktopModelCommand(text, options = {}) {
   const command = sent ? sent.command : desktopModelCommandLine(text, options.caret);
   if (!command) return false;
   const applied = desktopModelCommandApplies(command);
+  if (applied && $("omodel").disabled) {
+    note("session config is still loading; try again when it reconnects");
+    return true;
+  }
   const selector = (command.args[0] || "").toLowerCase();
   if (selector === "effort") {
     const level = (command.args[1] || "").toLowerCase(), sel = $("oeffort");
@@ -10638,10 +11024,14 @@ function commandNavigationTarget(active, step, matches) {
   return active < 0 ? (step > 0 ? 0 : matches.length - 1) : active + step;
 }
 async function loadInfo() {
+  clearInfoRetry();
+  infoRetryPending = false;
   const changesSeq = ++changesInfoSeq, base = store.base, token = store.token;
+  const current = () => changesSeq === changesInfoSeq && base === store.base && token === store.token;
   try {
-    const info = await (await api("/info")).json();
-    if (changesSeq === changesInfoSeq && base === store.base && token === store.token) applyChangesInfo(info.features, base, token);
+    const info = await readJsonWithDeadline("/info", NETWORK_READ_TIMEOUT_MS);
+    if (!current()) return;
+    applyChangesInfo(info.features, base, token);
     replyReferenceVersion = info.reply_reference_version === 1 ? 1 : 0;
     $("msgs").querySelectorAll(".msg.md").forEach(updateAnswerReference);
     const parts = [info.model_label || info.model, info.agent, info.reasoning_effort].filter(Boolean);
@@ -10655,16 +11045,23 @@ async function loadInfo() {
     // The three picks are per-session and live on the server; loadSessionConfig
     // mirrors them into these selects once the current session is known.
     syncOvrSummary();
-    if (infoRetryTimer !== null) { clearTimeout(infoRetryTimer); infoRetryTimer = null; }
+    clearInfoRetry();
+    infoRetryPending = false;
     $("info").title = "";
-    // A boot that stopped at the health check still has sessions, history and
-    // per-session picks to load; a successful retry is the moment to finish it.
-    if (booted && !bootComplete) void completeBoot();
+    // Options must exist before the session's saved picks are restored, but
+    // neither optional read should delay restoring history or the live feed.
+    if (booted) {
+      pickOptionsPending = false;
+      retryPickConfig();
+    }
+    if (booted && !bootComplete && !resumeBusy) void resumeSync(false, false);
   } catch (e) {
+    if (!current()) return;
     let msg = "offline: " + e.message;
     if (/401/.test(e.message)) {
       msg += " (re-save the token; serve reads ai.serve.token only at startup, so restart it after changing the token)";
-      if (infoRetryTimer !== null) { clearTimeout(infoRetryTimer); infoRetryTimer = null; }
+      clearInfoRetry();
+      infoRetryPending = false;
       $("info").textContent = msg;
       $("info").title = msg;
       return;
@@ -10674,10 +11071,20 @@ async function loadInfo() {
     // until it succeeds (online/foreground recovery triggers an immediate one).
     $("info").textContent = "offline — retrying…";
     $("info").title = msg;
-    if (infoRetryTimer === null) {
-      infoRetryTimer = setTimeout(() => { infoRetryTimer = null; void loadInfo(); }, 10000);
-    }
+    scheduleInfoRetry();
   }
+}
+function clearInfoRetry() {
+  if (infoRetryTimer !== null) clearTimeout(infoRetryTimer);
+  infoRetryTimer = null;
+}
+function scheduleInfoRetry() {
+  infoRetryPending = true;
+  if (infoRetryTimer !== null || !canRetryNetworkReads()) return;
+  infoRetryTimer = setTimeout(() => {
+    infoRetryTimer = null;
+    if (canRetryNetworkReads()) void loadInfo();
+  }, INFO_RETRY_MS);
 }
 // The drawer only highlights the current session while open, so mirror it
 // into a persistent bar under the header: title plus short id, disk size,
@@ -11131,7 +11538,7 @@ function syncSessionCreationControls() {
     control.setAttribute("aria-busy", String(sessionCreationPending));
   }
 }
-async function loadSessionGroups() {
+async function loadSessionGroups({ timeoutMs = 0 } = {}) {
   const base = store.base, seq = ++sessionGroupsLoadSeq;
   if (sessionGroupsBase !== base) {
     sessionGroupsBase = base;
@@ -11140,7 +11547,7 @@ async function loadSessionGroups() {
     resetTemporarySessionGroups();
   }
   try {
-    const result = await (await api("/session-groups")).json();
+    const result = timeoutMs ? await readJsonWithDeadline("/session-groups", timeoutMs) : await (await api("/session-groups")).json();
     if (base !== store.base || seq !== sessionGroupsLoadSeq) return false;
     sessionGroups = (Array.isArray(result.groups) ? result.groups : []).filter((group) =>
       typeof group?.id === "string" && typeof group.name === "string").map((group) => ({ ...group, hidden: group.hidden === true }));
@@ -11690,12 +12097,12 @@ async function createSessionInGroup(groupId = null) {
     commitExecutionView(newId, executionBase());
     if (typeof mountTranscriptScroll === "function") mountTranscriptScroll(newId, true);
     syncStopButton();
+    void loadSessionConfig();
     await loadSessionGroups();
     await loadSessions({ preserveSelection: true });
     if (sessionViewMode === "group" && sessionGroupPages.has(sessionGroupPageKey(groupId)) && sessionGroupPageRevealed(groupId)) {
       await loadSessionGroupPage(groupId, false);
     }
-    loadSessionConfig();
   } catch (e) {
     if (base === store.base) addMsg("err", "create session failed: " + e.message, "asst err");
   } finally {
@@ -12514,20 +12921,21 @@ function sessionPageHasMore(sessionsPageOffset, sessionsTotal, page, pageSize) {
   return typeof sessionsTotal === "number"
     ? sessionsPageOffset < sessionsTotal : page.pageSize === pageSize;
 }
-async function fetchSessionPage(offset, limit, includeSelected = false, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter()) {
+async function fetchSessionPage(offset, limit, includeSelected = false, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter(), timeoutMs = 0) {
   let path = "/sessions?newest=true&limit=" + limit + "&offset=" + offset;
   if (query) path += "&query=" + encodeURIComponent(query);
   else if (!markedOnly && includeSelected && sessionId && (!sessionListItem(sessionId) || sessionMatchesArchive(sessionListItem(sessionId), archived))) path += "&include=" + encodeURIComponent(sessionId);
   if (markedOnly) path += "&marked=true";
   path += "&archived=" + archived;
-  const response = await api(path);
-  const value = await response.json();
-  const items = sessionPageItems(value);
-  const header = (name) => response.headers && typeof response.headers.get === "function"
-    ? response.headers.get(name) : null;
-  const totalHeader = header("x-sessions-total");
-  const pageHeader = header("x-sessions-page-size");
-  return sessionPageProjection(items, totalHeader, pageHeader, limit);
+  const read = async (signal) => {
+    const response = await api(path, signal ? { signal } : undefined);
+    const value = await response.json();
+    const items = sessionPageItems(value);
+    const header = (name) => response.headers && typeof response.headers.get === "function"
+      ? response.headers.get(name) : null;
+    return sessionPageProjection(items, header("x-sessions-total"), header("x-sessions-page-size"), limit);
+  };
+  return timeoutMs ? withReadDeadline(path, timeoutMs, read) : read();
 }
 async function loadOlderSessions() {
   if (sessionsLoadingMore || !sessionsHasMore) return;
@@ -12569,20 +12977,21 @@ if ($("sesslist") && typeof $("sesslist").addEventListener === "function") {
     if (event.deltaY > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight) loadOlderSessions();
   }, { passive: true });
 }
-async function loadSessions({ preserveSelection = false } = {}) {
+async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHydration = false } = {}) {
   const loadId = ++sessionsLoadSeq, forSession = sessionId, base = store.base, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter();
   sessionsLoadingMore = false;
   const activityRevisions = snapshotSessionActivityRevisions();
   let items, total, offset, hasMore;
   try {
     const requested = sessionRefreshLimit(sessionsPageOffset, SESSION_PAGE_SIZE);
-    const page = await fetchSessionPage(0, requested, !query && !markedOnly, query, markedOnly, archived);
+    const page = await fetchSessionPage(0, requested, !query && !markedOnly, query, markedOnly, archived, timeoutMs);
     if (loadId !== sessionsLoadSeq || forSession !== sessionId || base !== store.base || query !== sessFilter.trim() || markedOnly !== sessionMarkedFilter() || archived !== sessionArchiveFilter()) return;
     if (!query && !markedOnly && typeof page.total !== "number") {
       // A running daemon from before paged ordering has no total/order headers.
       // Preserve its legacy full-list behavior until that daemon is restarted;
       // otherwise its oldest first page would be mistaken for the newest one.
-      const legacy = await (await api("/sessions?archived=" + archived)).json();
+      const path = "/sessions?archived=" + archived;
+      const legacy = timeoutMs ? await readJsonWithDeadline(path, timeoutMs) : await (await api(path)).json();
       items = legacySessionItems(legacy).filter((s) => sessionMatchesArchive(s, archived)).reverse();
       total = items.length;
       offset = items.length;
@@ -12632,7 +13041,7 @@ async function loadSessions({ preserveSelection = false } = {}) {
       // A running sample from the previous session must not leak onto the new
       // one; re-derive below (the id exists, so a poll is safe here).
       turnRunning = false;
-      pollConfirm();
+      if (!deferHydration) void pollConfirm();
       hydrate = true;
     }
   }
@@ -12644,12 +13053,13 @@ async function loadSessions({ preserveSelection = false } = {}) {
   });
   renderSessionBar();
   void pollSessionActivity();
-  if (hydrate) {
+  if (hydrate && !deferHydration) {
     const selectedId = sessionId;
     await loadHistory();
     if (selectedId !== sessionId || base !== store.base) return;
-    await loadSessionConfig();
+    await loadSessionConfig({ timeoutMs });
   }
+  return true;
 }
 // History is append-only, so "the transcript changed" is one fingerprint of its
 // newest row, and a newest row that is a non-empty assistant message is the
@@ -13816,11 +14226,10 @@ async function rewindTo(index, preview, targetSession = sessionId) {
 // app must not keep asking) and gives up after a bounded number of tries.
 async function reloadStale() {
   if (!staleSession || staleSession !== sessionId || staleTries >= STALE_FOLLOW_TRIES) { stopStaleFollow(); return; }
-  if (document.visibilityState !== "visible" || staleBusy) return;
-  // A live event stream owns the truth again: it delivers the reply itself,
-  // and a history refresh would take its view down with it.
-  if (eventActive) return;
-  const forSession = sessionId, epoch = runEpoch;
+  if (document.visibilityState !== "visible" || eventActive || staleBusy) return;
+  const forSession = sessionId, base = executionBase(), epoch = runEpoch;
+  const current = () => staleSession === forSession && sessionId === forSession && base === executionBase()
+    && epoch === runEpoch && !eventActive && document.visibilityState === "visible";
   staleBusy = true;
   try {
     staleTries += 1;
@@ -13830,23 +14239,22 @@ async function reloadStale() {
     // "reply landed" exit below, because a question can stay pending while the
     // transcript already ends in an assistant message.
     const running = await pollConfirm();
-    if (sessionId !== forSession || runEpoch !== epoch || eventActive) return;
+    if (!current()) return;
     if (running !== false) staleIdleTries = 0;
     if (staleDone && running === false) { stopStaleFollow(); return; }
-    const loadId = ++historyLoadSeq;
-    let msgs;
-    let histTotal = 0;
-    try {
-      const res = await api("/sessions/" + forSession + "/history?limit=201");
-      histTotal = Number(res.headers.get("x-history-total")) || 0;
-      msgs = await res.json();
+    // A follow-up is only a probe until it has rows to commit. Don't supersede
+    // the canonical load already fetching this session's transcript.
+    const loadId = historyLoadSeq, state = historyLoadStates.get(forSession);
+    if (state?.loading && state.loading === loadId) return;
+    let snapshot;
+    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history?limit=201"); }
+    catch (_) { return; } // retry on the next tick, or a pending lifecycle wake
+    // The fetch can outlive the follow it belongs to: re-check before rendering.
+    if (!current() || loadId !== historyLoadSeq) return;
+    if (histKey(snapshot.messages) !== staleKey || state?.failure) {
+      await loadHistory({ ...snapshot, sessionId: forSession, appendOnly: true }, current);
     }
-    catch (_) { return; } // transient (hidden mid-flight, server restarting): retry next tick
-    // The fetch can outlive the follow it belongs to (a new turn or another
-    // session stops it, the page goes hidden): re-check before re-rendering.
-    if (!staleSession || staleSession !== forSession || sessionId !== forSession
-        || runEpoch !== epoch || loadId !== historyLoadSeq || eventActive || document.visibilityState !== "visible") return;
-    if (histKey(msgs) !== staleKey || historyLoadStates.get(forSession)?.failure) await loadHistory({ sessionId: forSession, messages: msgs, histTotal, appendOnly: true });
+    if (!current()) return;
     if (staleDone && running === false) { stopStaleFollow(); return; }
     // A successful server poll is authoritative. If it says the turn no longer
     // exists and history still has no final reply, a daemon restart or crash
@@ -13865,8 +14273,15 @@ async function reloadStale() {
       note("turn ended before a final reply; you can send again");
       checkInterruptedTurn();
     }
-  } finally { staleBusy = false; }
+  } finally {
+    staleBusy = false;
+    if (staleAgain) {
+      staleAgain = false;
+      void reloadStale();
+    }
+  }
 }
+let staleAgain = false; // a lifecycle wake arrived during a stale follow-up
 // A restart can end a turn between two page loads: the transcript then ends
 // with the user's message and the server reports nothing running. Say so
 // explicitly instead of leaving a blank-looking conversation.
@@ -13877,75 +14292,90 @@ function checkInterruptedTurn() {
   if (root.querySelector(".turn-interrupted")) return;
   addMsg("err", "这条消息没有收到回复：上一轮可能被服务重启中断。可以重新发送。", "asst err turn-interrupted");
 }
-// boot() returns early when its health check fails, before loading sessions,
-// history or the session's picks. A later online/foreground resume (or the
-// /info retry) calls this once the server is reachable again, so recovery ends
-// in the same fully initialized page as a normal boot instead of a bare stream.
-async function completeBoot() {
-  if (bootComplete || bootCompleting) return;
-  bootCompleting = true;
-  try {
-    void loadSkills();
-    void loadCommands();
-    await loadSessionGroups();
-    await loadSessions();
-    if (!sessionId) { bootComplete = true; return; }
-    if (historyLoadStates.get(sessionId)?.failure) await retryHistory();
-    else if (historySession !== sessionId) await loadHistory();
-    await loadSessionConfig();
-    const running = await pollConfirm();
-    checkInterruptedTurn();
-    if (running !== null) bootComplete = true;
-  } finally {
-    bootCompleting = false;
-  }
+async function refreshSessionIndex() {
+  const base = store.base, token = store.token;
+  await loadSessionGroups({ timeoutMs: NETWORK_READ_TIMEOUT_MS });
+  if (base === store.base && token === store.token) await loadSessions({ timeoutMs: NETWORK_READ_TIMEOUT_MS });
 }
-// A phone that backgrounded the page or changed networks cannot trust its old
-// socket. On return, ask the server for the authoritative running state, then
-// either reattach the retained event stream or rebuild the transcript once.
-// This does not wait for a stale mark, whose own timer may have been suspended
-// while the page was hidden.
-async function resumeSync() {
-  if (!booted || resumeBusy) return;
-  resumeBusy = true;
-  try {
-    void loadInfo();
-    if (!bootComplete) {
-      await completeBoot();
-      if (!bootComplete) startStaleFollow();
+// The selected session does not have to wait for optional catalogs or picker
+// options. With no saved ID, only the session list is needed to select one.
+async function completeBoot(refresh) {
+  const base = store.base, token = store.token, probe = bootProbeSeq;
+  const current = () => base === store.base && token === store.token && probe === bootProbeSeq;
+  const hadSelection = !!sessionId;
+  if (!hadSelection) {
+    const listed = await loadSessions({ timeoutMs: NETWORK_READ_TIMEOUT_MS, deferHydration: true });
+    if (!current()) return;
+    if (!listed && !sessionId) { scheduleInfoRetry(); return; }
+    retryPickConfig();
+  }
+  const sid = sessionId, epoch = runEpoch;
+  const history = historyLoadStates.get(sid)?.failure ? retryHistory()
+    : (refresh || !sid || historySession !== sid) ? loadHistory() : null;
+  const [running] = await Promise.all([pollConfirm(), history]);
+  if (!current() || sid !== sessionId || epoch !== runEpoch) return;
+  if (running === false) checkInterruptedTurn();
+  if (!sid || running !== null) bootComplete = true;
+  if (hadSelection) void refreshSessionIndex();
+  else void loadSessionGroups({ timeoutMs: NETWORK_READ_TIMEOUT_MS });
+  void loadSkills();
+  void loadCommands();
+}
+// A lifecycle wake checks wall-clock stream deadlines before waiting for the
+// server. New wakes during a bounded pass share one subsequent pass.
+async function resumeSync(refresh = false, refreshInfo = true) {
+  if (!booted) return;
+  if (resumeBusy) {
+    // A cold pass that still owes the transcript already handles this read.
+    // Once history has loaded, a pending status probe cannot satisfy Refresh.
+    if (refresh && !bootComplete && (!sessionId || historySession !== sessionId)) {
+      resetTemporarySessionGroups();
       return;
     }
-    void loadSessionConfig({ teamOnly: true });
-    const sid = sessionId, epoch = runEpoch;
-    // Check the watchdog before any network wait: its timer may have been
-    // suspended while the page was hidden. Recovery obtains a fresh sample.
-    if (turns.get(sid)?.recoverIfOverdue?.()) return;
-    const hadEvents = eventActive;
-    const failedHistory = !!historyLoadStates.get(sid)?.failure;
-    if (failedHistory) await retryHistory();
-    if (sid !== sessionId || epoch !== runEpoch) return;
+    resumeAgain = true;
+    resumeRefresh ||= refresh;
+    resumeReloadInfo ||= refreshInfo;
+    return;
+  }
+  resumeBusy = true;
+  const sid = sessionId, base = executionBase(), epoch = runEpoch;
+  const current = () => sid === sessionId && base === executionBase() && epoch === runEpoch;
+  const refreshIndex = refresh && bootComplete;
+  try {
+    if (refresh) resetTemporarySessionGroups();
+    const recoveringLive = turns.get(sid)?.recoverIfOverdue?.();
+    retireOverdueReplay();
+    if (refreshInfo && canRetryNetworkReads()) void loadInfo();
+    if (!bootComplete) {
+      await completeBoot(refresh);
+      if (!bootComplete && current()) wakeStaleFollow();
+      return;
+    }
+    if (!retryPickConfig() && canRetryNetworkReads()) void loadSessionConfig({ teamOnly: true, timeoutMs: NETWORK_READ_TIMEOUT_MS });
+    if (recoveringLive) return;
+    const hadEvents = eventActive, failedHistory = !!historyLoadStates.get(sid)?.failure;
+    const following = !!sid && staleSession === sid && !refresh;
+    if (following || (refresh && staleSession === sid && staleBusy)) wakeStaleFollow();
     const running = await pollConfirm();
-    if (sid !== sessionId || epoch !== runEpoch) return;
-    checkInterruptedTurn();
-    if (!sid) return;
+    if (!current()) return;
     const live = turns.get(sid);
     if (live?.recoverIfOverdue?.()) return;
-    if (running === true) {
-      if (!live && !eventActive && !isRemoteTurn()) void attachEvents();
-      startStaleFollow();
-    } else if (running === false) {
-      if (live) {
-        // An idle sample before headers may predate acceptance. Only a known
-        // accepted turn can be recovered as ended without waiting for a timeout.
-        if (live.accepted) live.recover("server reports the turn ended");
-      } else if (!hadEvents && !eventActive && !failedHistory) {
-        // The reply may have landed while the page was hidden or offline.
-        await loadHistory();
-      }
-    } else {
-      startStaleFollow();
+    if (running === false && live?.accepted) {
+      // An idle sample before headers may predate acceptance.
+      live.recover("server reports the turn ended");
     }
-  } finally { resumeBusy = false; }
+    if (failedHistory && !following) await retryHistory();
+    else if (refresh || (sid && running === false && !live && !hadEvents && !eventActive && !following)) await loadHistory();
+    if (current() && running === false) checkInterruptedTurn();
+  } finally {
+    if (refreshIndex && current()) void refreshSessionIndex();
+    resumeBusy = false;
+    if (resumeAgain) {
+      const refreshAgain = resumeRefresh, reloadInfo = resumeReloadInfo;
+      resumeAgain = resumeRefresh = resumeReloadInfo = false;
+      if (refreshAgain || canRetryNetworkReads()) void resumeSync(refreshAgain, reloadInfo);
+    }
+  }
 }
 function stopStaleFollow() {
   if (staleTimer !== null) { clearInterval(staleTimer); staleTimer = null; }
@@ -13957,11 +14387,17 @@ function stopStaleFollow() {
 }
 function startStaleFollow() {
   if (!staleSession || staleSession !== sessionId || staleTimer !== null) return;
-  if (document.visibilityState !== "visible") return; // becoming visible again is the other trigger
+  if (document.visibilityState !== "visible") return;
   staleIdleTries = 0;
   staleTimer = setInterval(reloadStale, STALE_FOLLOW_MS);
-  reloadStale();
+  wakeStaleFollow();
   syncStopButton();
+}
+function wakeStaleFollow() {
+  if (staleTimer === null) { startStaleFollow(); return; }
+  // Timer ticks keep their cadence. A lifecycle wake queues one immediate retry.
+  if (staleBusy) staleAgain = true;
+  else void reloadStale();
 }
 
 // --- turn confirmation ----------------------------------------------------
@@ -14024,13 +14460,12 @@ function ensureConfirmPoll() {
   if (confirmPollTimer !== null) return;
   confirmPollTimer = setInterval(async () => {
     if (document.visibilityState !== "visible") return;
-    // Idle pages must discover a turn started by another tab or terminal on
-    // the same cadence as running pages; local belief can lag the server.
+    // Idle pages have no stream to discover a turn from another tab or terminal.
     const sid = sessionId, epoch = runEpoch;
-    await pollConfirm();
+    await pollConfirm({ idleTick: true });
     if (sid !== sessionId || epoch !== runEpoch) return;
     if (!sessionId) stopConfirmPoll();
-  }, 2000); // fallback only; the reattached event stream is the primary path
+  }, CONFIRM_POLL_MS); // fallback only; the reattached event stream is the primary path
 }
 function stopConfirmPoll() {
   if (confirmPollTimer === null) return;
@@ -14536,10 +14971,15 @@ function clearEventWarnings(sid, epoch) {
   }
 }
 
+function retireOverdueReplay() {
+  if (replayWatchdog?.overdue()) abortEvents();
+}
+
 // Reattach to the running turn's retained event stream. This is the primary
 // path after a reload: it replays progress and delivers a pending native or
 // confirmation request without waiting for a poll interval.
-async function attachEvents() {
+async function attachEvents({ replaceOverdue = false } = {}) {
+  if (replaceOverdue) retireOverdueReplay();
   if (!sessionId || eventActive || eventStreamEnded || turns.has(sessionId) || eventFailures >= 5) return;
   const sid = sessionId;
   const base = executionBase();
@@ -14557,10 +14997,15 @@ async function attachEvents() {
   view.phase("Reconnecting…");
   let finished = false;
   let timedOut = false, waiting = false;
-  let silenceTimer = null, progressTimer = null;
+  let silenceTimer = null, progressTimer = null, lastByteAt;
   const ownsStream = () => sid === sessionId && base === executionBase() && epoch === runEpoch && eventAbort === controller;
+  const watchdog = replayWatchdog = {
+    overdue: () => ownsStream() && Date.now() - lastByteAt >= LIVE_STALL_MS,
+    clear() { clearTimeout(silenceTimer); clearTimeout(progressTimer); },
+  };
   const expire = () => { if (ownsStream()) { timedOut = true; controller.abort(); } };
   const armSilence = () => {
+    lastByteAt = Date.now();
     clearTimeout(silenceTimer);
     silenceTimer = setTimeout(expire, LIVE_STALL_MS);
   };
@@ -14646,8 +15091,8 @@ async function attachEvents() {
       showEventWarning(sid, epoch, kind);
     }
   } finally {
-    clearTimeout(silenceTimer);
-    clearTimeout(progressTimer);
+    watchdog.clear();
+    if (replayWatchdog === watchdog) replayWatchdog = null;
     const owned = ownsStream();
     view.remove();
     if (recoveredView === view) recoveredView = null;
@@ -14669,6 +15114,8 @@ async function attachEvents() {
 function abortEvents() {
   clearEventWarnings(eventSession || sessionId, runEpoch);
   eventFailures = 0;
+  replayWatchdog?.clear();
+  replayWatchdog = null;
   if (eventAbort) { eventAbort.abort(); eventAbort = null; }
   eventActive = false;
   eventSession = "";
@@ -14676,6 +15123,7 @@ function abortEvents() {
   eventStreamFailed = false;
   if (recoveredView) { recoveredView.remove(); recoveredView = null; }
 }
+let replayWatchdog = null; // wall-clock deadline of the owning replay
 
 async function pollConfirm() {
   if (!sessionId || confirmBusy) return null;
@@ -14683,7 +15131,7 @@ async function pollConfirm() {
   // begin after this page finished booting, and this poll is the only
   // cross-process way to notice it.
   ensureConfirmPoll();
-  const seq = ++confirmPollSeq;
+  const readSeq = confirmPollSeq;
   const sid = sessionId;
   const base = executionBase();
   const epoch = runEpoch;
@@ -14691,12 +15139,14 @@ async function pollConfirm() {
   const sampleGeneration = executionState(sid, base).sampleGeneration;
   const activityRevisions = typeof snapshotSessionActivityRevisions === "function" ? snapshotSessionActivityRevisions() : null;
   let body;
-  try { body = await (await api("/sessions/" + sid + "/confirm")).json(); }
-  catch (_) { return null; } // transient (hidden mid-flight, server restarting): retry next tick
+  try {
+    const cancel = (confirmNetwork ||= new AbortController()).signal;
+    body = await readJsonWithDeadline("/sessions/" + sid + "/confirm", CONFIRM_READ_TIMEOUT_MS, cancel);
+  } catch (_) { return null; } // lack of a sample is not evidence the turn ended
   // The fetch can outlive what it describes (answered while it was in flight,
   // session switched, newer turn started): re-check before touching anything.
   if (confirmBusy || sid !== sessionId || base !== executionBase()) return null;
-  if (epoch !== runEpoch || seq !== confirmPollSeq) return null;
+  if (epoch !== runEpoch || readSeq !== confirmPollSeq) return null;
   if (sampleGeneration !== executionState(sid, base).sampleGeneration) return null;
   // The same poll reports a live turn for this session: the server is the only
   // source that survives this page losing the stream. A missing field means an
@@ -14718,6 +15168,9 @@ async function pollConfirm() {
     if (!accepted.has(sid)) return null;
   } else if (!updateExecutionModel({ kind: "observation", sample: { ...sample, at: startedAt, source: "confirm" },
       transport, generation: sampleGeneration }, sid, base)) return null;
+  // Retire competing reads on acceptance, not on start: if every reply takes
+  // more than one idle tick, a new request must not discard it preemptively.
+  const seq = ++confirmPollSeq;
   if (turnRunning) {
     // A successful server sample can reopen a retry budget exhausted offline.
     // Keep the existing bounded burst while allowing recovery without reload.
@@ -14737,7 +15190,9 @@ async function pollConfirm() {
       eventStreamEnded = false;
       eventStreamFailed = false;
     }
-    if (!eventStreamEnded) void attachEvents();
+    // A current running sample proves the route works, even if the VPN
+    // switch never fired an online event. Replace only an overdue attachment.
+    if (!eventStreamEnded) void attachEvents({ replaceOverdue: true });
   }
   else if (remote) {
     // Another process owns this turn: there is no local event log to attach
@@ -14749,14 +15204,12 @@ async function pollConfirm() {
   }
   else {
     eventStreamEnded = false;
-    if ((eventActive && eventSession === sid) || eventFailures > 0) {
-      abortEvents();
+    const lostReplay = (eventActive && eventSession === sid) || eventFailures > 0;
+    if (lostReplay) abortEvents();
+    if (lostReplay || wasRemote) {
       await loadHistory();
       if (sid !== sessionId || base !== executionBase() || epoch !== runEpoch || seq !== confirmPollSeq) return null;
-    }
-    if (wasRemote) {
-      await loadHistory();
-      void loadSessions();
+      if (wasRemote) void loadSessions();
     }
     // The cadence stays alive while a session is open so a later turn can
     // be discovered without waiting for any local execution event.
@@ -14778,6 +15231,31 @@ async function pollConfirm() {
   if (!confirmShown || confirmShown.token !== pending.token) showConfirm(pending.id, pending.prompt, pending.token, pending.input);
   return turnRunning || isRemoteTurn();
 }
+// Share the whole sample, including its one set of guarded side effects.
+let confirmNetwork = null;
+pollConfirm = (() => {
+  const sample = pollConfirm, flights = new Map();
+  const poll = ({ idleTick = false } = {}) => {
+    if (!sessionId || confirmBusy || (typeof navigator !== "undefined" && navigator.onLine === false)) return Promise.resolve(null);
+    const key = JSON.stringify([sessionId, executionBase(), runEpoch]);
+    const startedAt = Date.now(), previous = flights.get(key);
+    // Only the idle discovery cadence can sample past a slow read. Other
+    // callers join the latest flight; the deadline still bounds each read.
+    if (previous && (!idleTick || startedAt - previous.startedAt < CONFIRM_POLL_MS
+        || executionIsRunning(executionState()))) return previous.promise;
+    const flight = { startedAt, promise: sample().finally(() => { if (flights.get(key) === flight) flights.delete(key); }) };
+    flights.set(key, flight);
+    return flight.promise;
+  };
+  poll.invalidate = () => {
+    // A route or foreground change retires the sample, not the turn or its SSE.
+    confirmPollSeq++;
+    flights.clear();
+    confirmNetwork?.abort();
+    confirmNetwork = null;
+  };
+  return poll;
+})();
 
 // Live streams, replay streams, unresolved recovery and fresh server samples
 // cover different running states. History can end in provisional assistant
@@ -15321,6 +15799,7 @@ async function runTransferCommand(text) {
       switchSession(out.id);
       if (typeof lastMsgCount !== "undefined") lastMsgCount = null;
       if (typeof loadHistory === "function") Promise.resolve(loadHistory()).catch(() => {});
+      if (typeof loadSessionConfig === "function") void loadSessionConfig();
       if (typeof loadSessions === "function") loadSessions();
       addMsg("asst", "已导入会话 " + out.id, "asst");
     } catch (e) {
@@ -15471,9 +15950,11 @@ async function send() {
   const body = { prompt, confirm: true };
   const skillSelection = captureSkillPick();
   if (skillSelection.skills.length) body.skills = skillSelection.skills;
-  if ($("omodel").value.trim()) body.model = $("omodel").value.trim();
-  if ($("oagent").value.trim()) body.agent = $("oagent").value.trim();
-  if ($("oeffort").value.trim()) body.reasoning_effort = $("oeffort").value.trim();
+  if (!$("omodel").disabled) {
+    if ($("omodel").value.trim()) body.model = $("omodel").value.trim();
+    if ($("oagent").value.trim()) body.agent = $("oagent").value.trim();
+    if ($("oeffort").value.trim()) body.reasoning_effort = $("oeffort").value.trim();
+  }
   if (images.length) body.images = images;
   pendingImages = [];
   setPromptValue("", true); // the user asked for this write, so it goes through
@@ -16259,10 +16740,26 @@ function wire() {
   // A question the turn is blocked on survives a reconnect, so coming back to
   // the page is also where the confirm dialog has to be rebuilt.
   // BEGIN history resume events
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") void resumeSync(); });
-  window.addEventListener("pageshow", () => { void resumeSync(); }); // bfcache restore fires no visibility change
-  window.addEventListener("online", () => { void resumeSync(); });
+  const networkChanged = () => {
+    pollConfirm.invalidate();
+    if (!canRetryNetworkReads()) {
+      clearInfoRetry();
+      clearPickConfigRetry();
+      return;
+    }
+    if (!booted) return;
+    // Optional metadata retries need not wait for a pending transcript load.
+    const retryInfo = infoRetryPending;
+    if (retryInfo) void loadInfo();
+    retryPickConfig(true);
+    void resumeSync(false, !retryInfo);
+  };
+  document.addEventListener("visibilitychange", networkChanged);
+  // A visible bfcache restore can fire without a visibility change.
+  window.addEventListener("pageshow", () => { if (canRetryNetworkReads()) void resumeSync(); });
+  window.addEventListener("online", networkChanged);
   window.addEventListener("offline", () => {
+    networkChanged();
     $("info").textContent = "offline — waiting for network…";
     $("info").title = "The browser reports no network connection";
   });
@@ -16493,7 +16990,7 @@ function wire() {
     await boot();
   };
   $("newbtn").onclick = () => createSessionInGroup(sessionCreationGroupId());
-  $("refresh").onclick = async () => { resetTemporarySessionGroups(); await loadSessionGroups(); await loadSessions(); await loadHistory(); await loadSessionConfig({ teamOnly: true }); };
+  $("refresh").onclick = () => resumeSync(true);
   $("fork").onclick = () => forkSession(sessionId);
   $("del").onclick = () => deleteSession(sessionId);
   $("img").onclick = () => $("file").click();
@@ -16514,24 +17011,23 @@ async function boot() {
   wire();
   invalidateDesktopCompletion();
   restoreTeamPick();
-  try { await api("/healthz"); } catch (e) {
+  const base = store.base, token = store.token, probe = ++bootProbeSeq;
+  const current = () => base === store.base && token === store.token && probe === bootProbeSeq;
+  bootComplete = false;
+  clearInfoRetry();
+  infoRetryPending = false;
+  resetPickConfig(true);
+  try { await readJsonWithDeadline("/healthz", NETWORK_READ_TIMEOUT_MS); }
+  catch (e) {
+    if (!current()) return;
     $("info").textContent = "offline — retrying…";
     $("info").title = "cannot reach server: " + e.message;
-    booted = true; // let online/foreground recovery run even though boot stopped early
-    void loadInfo(); // shares the same base/token and arms the retry timer
-    return;
   }
-  await loadInfo();
-  loadSkills(); // Optional catalog must not delay history or the composer.
-  loadCommands();
-  await loadSessionGroups();
-  await loadSessions();
-  await loadHistory();
-  await loadSessionConfig(); // restore this session's picks from the server
-  await pollConfirm(); // cold boot mid-turn (or a remote turn) has no live event; derive once
-  checkInterruptedTurn();
-  bootComplete = true;
+  if (!current()) return;
   booted = true;
+  // /info is the retry probe when initial health is unknown. The session's
+  // own reads can still succeed without waiting for metadata to arrive.
+  await resumeSync();
 }
 boot();
 </script>

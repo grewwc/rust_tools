@@ -413,6 +413,11 @@ function replayHarness(options) {
   };
 }
 
+function loadNetworkReadHelpers(context) {
+  const from = script.indexOf("const NETWORK_READ_TIMEOUT_MS");
+  if (from >= 0) vm.runInContext(script.slice(from, script.indexOf("const esc =", from)), context);
+}
+
 function attachmentHarness(headersOnly = false, options) {
   const h = replayHarness(options), c = h.context, timers = new Map(), requests = [];
   h.view.remove();
@@ -451,9 +456,11 @@ function attachmentHarness(headersOnly = false, options) {
   c.$("msgs")._transcriptOwner = { sessionId: c.sessionId, base: c.executionBase() };
   vm.runInContext(script.slice(script.indexOf("function parseBlock("), script.indexOf("async function send()")), c);
   vm.runInContext(script.slice(script.indexOf("function stopStaleFollow()"), script.indexOf("function startStaleFollow()")), c);
+  loadNetworkReadHelpers(c);
   const settle = async () => { for (let i = 0; i < 8; i++) await Promise.resolve(); };
   return {
     c, requests, timers, settle, storage: h.storage, polls: () => polls, loads: () => loads,
+    elapse: h.ageOutput,
     advance(ms) {
       h.ageOutput(ms);
       for (const [id, timer] of [...timers]) if (timer.at <= c.Date.now()) { timers.delete(id); timer.fn(); }
@@ -3207,6 +3214,7 @@ test("a finished event stream is not re-attached on every poll, but a new turn i
     turnRunning: false, turnRunningAt: 0, turns: new Map(), staleSession: "",
     turnRunningPid: 0, endedTurnPid: 0,
     remoteTurnPid: "", remoteTurnAt: 0, REMOTE_RUNNING_TTL_MS: 30000,
+    AbortController, setTimeout, clearTimeout,
     confirmShown: null, eventStreamEnded: false, NATIVE_PREFIX: "@@",
     api: async () => ({ json: async () => ({ running: true, turn: 1, pending: null }) }),
     armHistoryFollow() {}, ensureConfirmPoll() {}, stopConfirmPoll() {},
@@ -3217,6 +3225,7 @@ test("a finished event stream is not re-attached on every poll, but a new turn i
   const end = script.indexOf("function isTurnRunning()", start);
   assert.ok(start > 0 && end > start);
   vm.runInContext(script.slice(script.indexOf("// BEGIN execution model"), script.indexOf("// END execution model")), context);
+  loadNetworkReadHelpers(context);
   vm.runInContext(script.slice(start, end), context);
   // The server reports a running turn: the page attaches to the event stream.
   await vm.runInContext("pollConfirm()", context);
@@ -3240,7 +3249,7 @@ test("the terminal marker ends the reattach loop instead of rescheduling it", ()
   assert.match(terminal, /source = JSON.parse\(block.payload\)/);
   assert.match(terminal, /view\.finish\("ended", source\);\s+endedTurnPid = turnRunningPid;\s+finished = true; eventStreamEnded = true; eventFailures = 0; confirmPollSeq\+\+;\s+stopStaleFollow\(\);\s+break;\s+\}/);
   assert.doesNotMatch(terminal, /attachEvents\(/);
-  assert.match(script, /if \(!eventStreamEnded\) void attachEvents\(\);/);
+  assert.match(script, /if \(!eventStreamEnded\) void attachEvents\((?:\{ replaceOverdue: true \})?\);/);
 });
 
 test("a terminal replay leaves no running view or retry timers", async () => {
@@ -3499,6 +3508,16 @@ test("a different child pid after a terminal event shows the stop button", async
   assert.equal(elements.send.title, "stop this turn");
 });
 
+function loadHistoryReader(c) {
+  const from = script.indexOf("// BEGIN history retry");
+  vm.runInContext(script.slice(from, script.indexOf("const HISTORY_RETRY_DELAYS_MS", from)), c);
+}
+
+function loadStaleReload(c) {
+  loadHistoryReader(c);
+  vm.runInContext(script.slice(script.indexOf("async function reloadStale()"), script.indexOf("// A restart can end a turn")), c);
+}
+
 for (const running of [true, null, false]) test(`assistant-ending stale history resolves only on an idle server poll (running=${running})`, async () => {
   const h = attachmentHarness(), c = h.c, elements = runningComposer(c);
   Object.assign(c, {
@@ -3508,7 +3527,7 @@ for (const running of [true, null, false]) test(`assistant-ending stale history 
     api: async () => ({ headers: { get: () => "1" }, json: async () => [{ role: "assistant", content: "early answer" }] }),
   });
   c.document.visibilityState = "visible";
-  vm.runInContext(script.slice(script.indexOf("async function reloadStale()"), script.indexOf("// A restart can end a turn")), c);
+  loadStaleReload(c);
   await c.reloadStale();
   c.syncStopButton();
   assert.equal(c.staleSession, running === false ? "" : "s");
@@ -3526,7 +3545,7 @@ test("a finished remote turn keeps following history for its final body", async 
     api: async () => ({ headers: { get: () => "1" }, json: async () => [{ role: "user", content: "question" }] }),
   });
   c.document.visibilityState = "visible";
-  vm.runInContext(script.slice(script.indexOf("async function reloadStale()"), script.indexOf("// A restart can end a turn")), c);
+  loadStaleReload(c);
   await c.reloadStale();
   assert.equal(c.staleSession, "s", "an idle sample must not end history follow before the final row lands");
   assert.equal(c.staleIdleTries, 1);
@@ -3553,7 +3572,7 @@ test("a final assistant row landing during the idle grace ends the follow", asyn
     loadHistory: async () => { c.staleDone = true; },
   });
   c.document.visibilityState = "visible";
-  vm.runInContext(script.slice(script.indexOf("async function reloadStale()"), script.indexOf("// A restart can end a turn")), c);
+  loadStaleReload(c);
   await c.reloadStale();
   assert.equal(c.staleSession, "s", "the first idle sample only starts the grace");
   await c.reloadStale();
@@ -3581,7 +3600,9 @@ test("a stale running sample cannot undo a newer idle sample", async () => {
     api: () => new Promise((resolve) => responses.push((body) => resolve({ json: async () => body }))),
   });
   vm.runInContext(script.slice(script.indexOf("async function pollConfirm()"), script.indexOf("function isTurnRunning()")), c);
-  const old = c.pollConfirm(), fresh = c.pollConfirm();
+  const old = c.pollConfirm();
+  c.runEpoch++; // The prior turn's request must not suppress a sample for this one.
+  const fresh = c.pollConfirm();
   responses[1]({ running: false, pending: null });
   await fresh;
   responses[0]({ running: true, pending: null });
@@ -3663,7 +3684,9 @@ function originatingPostHarness(running) {
   const settle = async () => { for (let i = 0; i < 48; i++) await Promise.resolve(); };
   let now = 1000;
   Object.assign(c, {
-    Date: { now: () => now }, booted: true, bootComplete: true, resumeBusy: false, confirmBusy: false,
+    Date: { now: () => now }, booted: true, bootComplete: true, resumeBusy: false,
+    resumeAgain: false, resumeRefresh: false, resumeReloadInfo: false, confirmBusy: false,
+    retryPickConfig: () => false,
     LIVE_STALL_MS: Number(/const LIVE_STALL_MS = (\d+)/.exec(script)[1]), staleKey: "",
     REPLAY_TAIL_EVENTS: Number(/const REPLAY_TAIL_EVENTS = (\d+)/.exec(script)[1]),
     refreshSideNotes() {},
@@ -3769,6 +3792,449 @@ test("originating POST foreground resume enforces the byte deadline even when ti
   assert.equal(h.signal().aborted, true);
   assert.deepEqual(h.recoveryRequests(), ["POST /turns/stream", "GET /confirm", "GET /confirm", "GET /events"]);
   await h.dispose();
+});
+
+function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = false, realConfig = false } = {}) {
+  const h = realHistory ? retainedHistoryHarness([]) : attachmentHarness(headersOnly), c = h.c, eventFetch = c.fetch;
+  const calls = [], intervals = new Map(), listeners = new Map(), routes = new Map();
+  const histories = [], questions = [], effects = [], info = {}, refresh = {};
+  const picks = Object.fromEntries(["omodel", "oagent", "oeffort"].map((id) => [id, { value: "", options: [] }]));
+  const lookup = c.$;
+  const reply = (body) => ({ ok: true, headers: { get: () => String(body.length || 0) }, json: async () => body });
+  const saved = [{ role: "user", content: "saved question" }, { role: "assistant", content: "saved answer" }];
+  let intervalId = 0;
+  const listen = (type, fn) => listeners.set(type, [...(listeners.get(type) || []), fn]);
+  c.document.visibilityState = "visible";
+  c.document.addEventListener = c.window.addEventListener = listen;
+  Object.assign(c, {
+    booted: !cold, bootComplete: !cold, bootProbeSeq: 0, infoReady: !cold,
+    resumeBusy: false, resumeAgain: false, resumeRefresh: false, resumeReloadInfo: false,
+    infoRetryTimer: null, infoRetryPending: false, changesInfoSeq: 0,
+    confirmBusy: false, confirmPollTimer: null, staleBusy: false, staleIdleTries: 0, staleKey: "", historySession: "",
+    STALE_FOLLOW_TRIES: 800, STALE_FOLLOW_MS: 1500, STALE_IDLE_TRIES: 8, historyLoadStates: new Map(),
+    replyReferenceVersion: 0, lastHistoryEndsUnanswered: false, turnRunningAt: c.Date.now(),
+    navigator: { onLine: true },
+    $: (id) => id === "info" ? info : id === "refresh" ? refresh : picks[id] || lookup(id),
+    setInterval(fn, delay) { const id = ++intervalId; intervals.set(id, { fn, delay }); return id; },
+    clearInterval(id) { intervals.delete(id); },
+    fetch(url, options = {}) {
+      const { pathname, search } = new URL(url);
+      const call = { path: pathname, search, method: options.method || "GET", signal: options.signal, cache: options.cache,
+        body: options.body && JSON.parse(options.body) };
+      calls.push(call);
+      if (routes.has(pathname)) return routes.get(pathname)(call);
+      if (pathname.endsWith("/events")) return eventFetch(url, options);
+      const data = { "/healthz": { ok: true }, "/info": { model: "reachable" },
+        "/sessions/s/confirm": { running: true, turn: 17 }, "/sessions/s/history": saved };
+      assert.ok(Object.hasOwn(data, pathname), `unexpected request: ${pathname}`);
+      return Promise.resolve(reply(data[pathname]));
+    },
+    ...(!realHistory ? {
+      async loadHistory(snapshot) {
+        histories.push(snapshot || await c.readHistorySnapshot("/sessions/s/history?limit=801"));
+        c.historySession = c.sessionId;
+      },
+      armHistoryFollow() {},
+    } : { isTurnRunning: () => c.turnRunning || c.isRemoteTurn() }),
+    histKey: JSON.stringify,
+    showConfirm(id, prompt, token) { c.confirmShown = { id, prompt, token }; questions.push(token); },
+    hideConfirm() { c.confirmShown = null; },
+    loadSessionGroups() { effects.push("groups"); return Promise.resolve(true); },
+    loadSessions() { effects.push("sessions"); return Promise.resolve(true); },
+    loadSkills() { effects.push("skills"); }, loadCommands() { effects.push("commands"); },
+    resetTemporarySessionGroups() { effects.push("refresh"); },
+    registerAppServiceWorker() {}, wire() {}, invalidateDesktopCompletion() {}, restoreTeamPick() {},
+    applyChangesInfo() {}, updateAnswerReference() {}, hydrateSessionSkills() {}, note() {},
+    fillSelect(sel, entries) { sel.options = [{ value: "" }, ...entries.map(([value]) => ({ value }))]; },
+    syncModelTrigger() {}, syncPickTrigger() {}, syncOvrSummary() {},
+    holdLayout: (_key, fn) => fn(),
+  });
+  if (!realHistory) loadHistoryReader(c);
+  for (const [start, end] of [
+    ["// BEGIN mobile team mode", "async function ensureTeamConfig("],
+    ["// BEGIN session config hydration", "// END session config hydration"],
+    ["async function persistPicks()", "function fillSelect("],
+    ["async function api(", script.includes("const NETWORK_READ_TIMEOUT_MS") ? "const NETWORK_READ_TIMEOUT_MS" : "const esc ="],
+    ["async function pollConfirm()", "// Live streams, replay streams"],
+    ["function isRemoteTurn()", "function isTurnRunning()"],
+    ["async function reloadStale()", "// --- turn confirmation"],
+    ["function ensureConfirmPoll()", "// A pick is the moment"],
+    ["async function loadInfo()", "// The drawer only highlights"],
+    ["async function boot()", "\nboot();"],
+    ["// BEGIN history resume events", "// END history resume events"],
+    ['$("refresh").onclick =', '$("fork").onclick ='],
+  ]) {
+    const from = script.indexOf(start), to = script.indexOf(end, from);
+    assert.ok(from >= 0 && to > from, `missing page slice: ${start}`);
+    vm.runInContext(script.slice(from, to), c);
+  }
+  c.syncTeamTrigger = () => {};
+  if (!realConfig) c.loadSessionConfig = (options) => { effects.push(options?.teamOnly ? "team" : "picks"); };
+  return { ...h, reply, histories, questions, effects, info, refresh, calls, picks,
+    defer() { let resolve; const promise = new Promise((yes) => { resolve = yes; }); return { resolve, promise }; },
+    route(path, fn) { routes.set(path, fn); },
+    reads(path) { return calls.filter((call) => call.path === path); },
+    fireEvent(type) { for (const fn of listeners.get(type) || []) fn(); },
+    confirmTick() {
+      const timer = [...intervals.values()].find(({ delay }) => delay === 2000);
+      assert.ok(timer, "the foreground status poll is armed");
+      return timer.fn();
+    },
+    settle: () => new Promise(setImmediate),
+  };
+}
+
+test("weak-network: slow confirm shares one sample across foreground ticks", async () => {
+  const h = weakNetworkHarness(), delayed = h.defer();
+  h.route("/sessions/s/confirm", () => delayed.promise);
+  const first = h.c.pollConfirm();
+  h.elapse(2000);
+  const tick = h.confirmTick();
+  h.elapse(2000);
+  const nextTick = h.confirmTick(), joined = h.c.pollConfirm();
+  assert.equal(h.reads("/sessions/s/confirm").length, 1, "two interval ticks cannot supersede a slow read");
+  assert.equal(joined, first, "direct callers share the same promise too");
+  assert.equal(h.reads("/sessions/s/confirm")[0].cache, "no-store", "a sample must prove current reachability");
+  delayed.resolve(h.reply({ running: true, turn: 17, pending: { id: 1, prompt: "Allow this?", token: "shared" } }));
+  assert.equal(await first, true);
+  await Promise.all([tick, nextTick]);
+  assert.deepEqual(h.questions, ["shared"]);
+  assert.equal(h.requests.length, 1);
+  h.c.abortEvents();
+});
+
+for (const stage of ["headers", "JSON body"]) {
+  test(`weak-network: confirm ${stage} timeout is unknown, not idle`, async () => {
+    const h = weakNetworkHarness(), late = h.defer();
+    h.route("/sessions/s/confirm", () => stage === "headers" ? late.promise : { ...h.reply({}), json: () => late.promise });
+    const replay = h.c.attachEvents();
+    h.c.confirmShown = { id: 1, token: "keep" };
+    let running = "pending";
+    void h.c.pollConfirm().then((value) => { running = value; });
+    await h.settle();
+    h.advance(7000);
+    await h.settle();
+    assert.equal(running, null, "a hung read must settle without publishing idle");
+    assert.equal(h.reads("/sessions/s/confirm")[0].signal.aborted, true);
+    assert.equal(h.requests[0].signal.aborted, false);
+    assert.equal(h.c.confirmShown.token, "keep");
+    assert.equal(h.c.turnRunning, true);
+    assert.equal(h.reads("/sessions/s/history").length, 0);
+    const idle = { running: false };
+    late.resolve(stage === "headers" ? h.reply(idle) : idle);
+    await h.settle();
+    assert.equal(h.c.turnRunning, true, "a late body cannot publish the timed-out result");
+    h.route("/sessions/s/confirm", () => h.reply({ running: true }));
+    assert.equal(await h.c.pollConfirm(), true, "a fresh read can take the freed slot");
+    h.c.abortEvents();
+    await replay;
+  });
+}
+
+test("weak-network: stale history timeout wakes one queued follow-up", async () => {
+  const h = weakNetworkHarness(), previous = h.defer();
+  let attempts = 0;
+  h.route("/sessions/s/confirm", () => h.reply({ remote: "42", running: false }));
+  h.route("/sessions/s/history", () => ++attempts === 1
+    ? { ...h.reply([]), json: () => previous.promise }
+    : h.reply([{ role: "assistant", content: "recovered history" }]));
+  h.c.staleSession = "s";
+  h.c.startStaleFollow();
+  await h.settle();
+  assert.equal(attempts, 1);
+  assert.equal(h.c.staleBusy, true);
+  await h.c.reloadStale(); // ordinary timer ticks do not queue an eager retry
+  h.fireEvent("online");
+  h.fireEvent("pageshow");
+  await h.settle();
+  h.advance(4999);
+  assert.equal(attempts, 1, "a wake cannot start a competing history read");
+  h.advance(1);
+  await h.settle();
+  assert.equal(attempts, 2, "one queued wake retries as soon as the old read gives up");
+  const [first, second] = h.reads("/sessions/s/history");
+  assert.equal(first.signal.aborted, true);
+  assert.equal(first.search, "?limit=201");
+  assert.equal(second.search, first.search);
+  assert.equal(h.c.staleTries, 2);
+  assert.equal(h.c.staleBusy, false);
+  previous.resolve([{ role: "assistant", content: "expired history" }]);
+  await h.settle();
+  assert.deepEqual(h.histories.map(({ messages }) => messages[0].content), ["recovered history"]);
+  h.c.stopStaleFollow();
+});
+
+test("weak-network: resume retires overdue replay headers before the running sample", async () => {
+  const h = weakNetworkHarness({ headersOnly: true }), status = h.defer();
+  h.route("/sessions/s/confirm", () => status.promise);
+  const first = h.c.attachEvents();
+  h.elapse(25000); // Suspend watchdog callbacks, as a backgrounded page can.
+  const resume = h.c.resumeSync();
+  assert.equal(h.requests[0].signal.aborted, true, "resume enforces wall time before entering the network wait");
+  assert.equal(h.requests.length, 1, "do not reattach before a fresh running sample");
+  status.resolve(h.reply({ running: true, turn: 17 }));
+  await Promise.all([first, resume]);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.c.eventAbort.signal, h.requests[1].signal, "obsolete cleanup cannot clear the replacement");
+  assert.equal(h.requests[1].signal.aborted, false);
+  h.c.abortEvents();
+});
+
+test("weak-network: busy resume coalesces online, pageshow and Refresh into one rerun", async () => {
+  const h = weakNetworkHarness(), first = h.defer();
+  let confirms = 0;
+  h.route("/sessions/s/confirm", () => ++confirms === 1 ? first.promise : h.reply({ running: true, turn: 17 }));
+  h.fireEvent("online");
+  h.fireEvent("pageshow");
+  h.refresh.onclick();
+  h.fireEvent("online");
+  first.resolve(h.reply({ running: true, turn: 17 }));
+  await h.settle();
+  assert.equal(confirms, 2, "events arriving after the first pass starts request one subsequent pass");
+  assert.equal(h.effects.filter((effect) => effect === "refresh").length, 1);
+  assert.equal(h.effects.filter((effect) => effect === "groups").length, 1);
+  assert.equal(h.requests.length, 1, "both samples share the healthy replacement replay");
+  assert.equal(h.c.resumeBusy, false);
+  h.c.abortEvents();
+});
+
+test("weak-network: a queued lifecycle wake survives a confirm deadline", async () => {
+  const h = weakNetworkHarness(), stalled = h.defer();
+  let confirms = 0;
+  h.route("/sessions/s/confirm", () => ++confirms === 1 ? stalled.promise : h.reply({ running: true, turn: 17 }));
+  h.fireEvent("online");
+  h.fireEvent("pageshow");
+  assert.equal(h.c.resumeBusy, true);
+  assert.equal(confirms, 1);
+  h.advance(7000);
+  await h.settle();
+  assert.equal(confirms, 2, "the queued pass samples the recovered route without another event");
+  assert.equal(h.reads("/sessions/s/confirm")[0].signal.aborted, true);
+  assert.equal(h.c.resumeBusy, false);
+  assert.equal(h.requests.length, 1);
+  h.c.abortEvents();
+});
+
+test("weak-network: cold boot recovers the saved session after healthz timeout", async () => {
+  const h = weakNetworkHarness({ cold: true }), health = h.defer(), status = h.defer();
+  h.route("/healthz", () => health.promise);
+  h.route("/sessions/s/confirm", () => status.promise);
+  const boot = h.c.boot();
+  h.advance(5000);
+  await h.settle();
+  assert.equal(h.c.booted, true, "a silent liveness probe cannot strand cold boot");
+  assert.equal(h.reads("/healthz")[0].signal.aborted, true);
+  assert.equal(h.reads("/sessions/s/history").length, 1);
+  assert.equal(h.reads("/sessions/s/confirm").length, 1);
+  assert.ok(!h.effects.includes("skills") && !h.effects.includes("groups"), "catalogs cannot precede current-session recovery");
+  status.resolve(h.reply({ running: true, turn: 17 }));
+  await boot;
+  assert.equal(h.c.bootComplete, true);
+  assert.equal(h.requests.length, 1);
+  assert.ok(h.effects.includes("groups") && h.effects.includes("skills"));
+  h.c.abortEvents();
+});
+
+test("weak-network: cold info body timeout retries in ten seconds without holding resume", async () => {
+  const h = weakNetworkHarness({ cold: true }), oldInfo = h.defer();
+  let infos = 0;
+  h.route("/info", () => ++infos === 1
+    ? { ...h.reply({}), json: () => oldInfo.promise }
+    : h.reply({ model: "recovered metadata" }));
+  const boot = h.c.boot();
+  await h.settle();
+  assert.equal(h.requests.length, 1, "the session reattaches before the initial info body arrives");
+  await boot;
+  assert.equal(h.c.resumeBusy, false);
+  assert.ok(!h.effects.includes("picks"), "picks still depend on the options from info");
+  h.advance(5000);
+  await h.settle();
+  assert.equal(h.reads("/info")[0].signal.aborted, true);
+  assert.equal(h.info.textContent, "offline — retrying…");
+  h.advance(9999);
+  assert.equal(infos, 1);
+  h.advance(1);
+  await h.settle();
+  assert.equal(infos, 2);
+  assert.match(h.info.textContent, /recovered metadata/);
+  assert.ok(h.effects.includes("picks"));
+  oldInfo.resolve({ model: "expired metadata" });
+  await h.settle();
+  assert.match(h.info.textContent, /recovered metadata/);
+  assert.equal(h.requests.length, 1);
+  h.c.abortEvents();
+});
+
+test("weak-network: successful status reattaches silent replay without a lifecycle event", async () => {
+  const h = weakNetworkHarness(), first = h.c.attachEvents();
+  await h.settle();
+  h.elapse(15000);
+  await h.frame(": keep-alive\n\n");
+  h.elapse(24999);
+  await h.confirmTick();
+  assert.equal(h.requests.length, 1, "a recent heartbeat keeps the old attachment healthy");
+  assert.equal(h.requests[0].signal.aborted, false);
+  await h.frame(""); // An empty read is not a heartbeat.
+  h.elapse(1);
+  await h.confirmTick();
+  await h.settle();
+  assert.equal(h.requests[0].signal.aborted, true);
+  assert.equal(h.requests.length, 2, "foreground status alone triggers a replacement");
+  assert.equal(h.c.eventAbort.signal, h.requests[1].signal);
+  assert.ok(h.calls.every(({ method }) => method === "GET"), "recovery never retries a write");
+  h.c.abortEvents();
+  await first;
+});
+
+for (const wake of ["online", "visibilitychange"]) {
+  test(`weak-network audit P2-1: ${wake} retires the status read from before a drop`, async () => {
+    const h = weakNetworkHarness(), oldStatus = h.defer();
+    let attempts = 0;
+    h.route("/sessions/s/confirm", () => ++attempts === 1 ? oldStatus.promise : h.reply({ running: false }));
+    const replay = h.c.attachEvents();
+    await h.settle();
+    const priorResume = h.c.resumeSync();
+    assert.equal(attempts, 1);
+    if (wake === "online") {
+      h.c.navigator.onLine = false;
+      h.fireEvent("offline");
+      h.c.navigator.onLine = true;
+    } else {
+      h.c.document.visibilityState = "hidden";
+      h.fireEvent(wake);
+      h.c.document.visibilityState = "visible";
+    }
+    h.fireEvent(wake);
+    await h.settle();
+    assert.equal(attempts, 2, "the fresh route is sampled before the old read's deadline");
+    assert.equal(h.reads("/sessions/s/confirm")[0].signal.aborted, true);
+    assert.equal(h.c.turnRunning, false);
+    assert.equal(h.requests[0].signal.aborted, true, "the fresh idle sample retires the old replay");
+    assert.equal(h.histories.at(-1)?.messages.at(-1).content, "saved answer");
+    await Promise.all([priorResume, replay]);
+    oldStatus.resolve(h.reply({ running: true, pending: { id: 1, prompt: "obsolete", token: "old" } }));
+    await h.settle();
+    assert.equal(h.c.turnRunning, false, "an old response cannot revive the finished turn");
+    assert.deepEqual(h.questions, []);
+  });
+}
+
+test("weak-network audit P2-2: timed-out config cannot clear picks and retries the full config", async () => {
+  const h = weakNetworkHarness({ cold: true, realConfig: true }), oldConfig = h.defer();
+  const path = "/sessions/s/config", saved = { model: "saved-model", agent: "saved-agent", reasoning_effort: "high" };
+  let reads = 0;
+  h.route("/info", () => h.reply({ models: [{ id: "saved-model" }], agents: ["saved-agent", "new-agent"], efforts: ["high"] }));
+  h.route(path, ({ method }) => {
+    if (method === "POST") return h.reply(saved);
+    if (++reads === 1) return { ...h.reply(saved), json: () => oldConfig.promise };
+    if (reads === 2) return Promise.reject(new Error("still disconnected"));
+    return h.reply(saved);
+  });
+  const writes = () => h.reads(path).filter(({ method }) => method === "POST");
+  await h.c.boot();
+  assert.equal(reads, 1);
+  h.advance(5000);
+  await h.settle();
+  assert.equal(h.reads(path)[0].signal.aborted, true);
+  h.picks.oagent.value = "new-agent";
+  h.c.savePick();
+  assert.equal(writes().length, 0, "a change cannot post blank model or effort before the full config is known");
+  h.advance(999);
+  assert.equal(reads, 1, "the config failure backs off instead of spinning");
+  h.advance(1);
+  await h.settle();
+  assert.equal(reads, 2, "the full read automatically retries in the foreground");
+  h.c.document.visibilityState = "hidden";
+  h.fireEvent("visibilitychange");
+  h.advance(8000);
+  await h.settle();
+  assert.equal(reads, 2, "hidden retries are paused");
+  h.c.navigator.onLine = false;
+  h.fireEvent("offline");
+  h.c.document.visibilityState = "visible";
+  h.fireEvent("visibilitychange");
+  await h.settle();
+  assert.equal(reads, 2, "a visible but offline page does not retry");
+  h.c.navigator.onLine = true;
+  h.fireEvent("online");
+  await h.settle();
+  assert.equal(reads, 3, "reconnect immediately retries the full read once");
+  oldConfig.resolve({ model: "", agent: "", reasoning_effort: "" });
+  await h.settle();
+  assert.deepEqual(Object.values(h.picks).map(({ value }) => value), Object.values(saved));
+  h.picks.oagent.value = "new-agent";
+  h.c.savePick();
+  assert.deepEqual(writes().map(({ body }) => body), [{ ...saved, agent: "new-agent" }]);
+  h.c.abortEvents();
+});
+
+test("weak-network audit P3-1: cold history still commits when the stale follow starts", async () => {
+  const h = weakNetworkHarness({ cold: true, realHistory: true }), history = h.defer(), follow = h.defer();
+  h.route("/sessions/s/confirm", () => h.reply({ remote: "42", running: false }));
+  h.route("/sessions/s/history", ({ search }) => search === "?limit=201" ? follow.promise : history.promise);
+  const boot = h.c.boot();
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/history")[0]?.search, "?limit=801");
+  assert.equal(h.c.staleSession, "s", "the status read started the stale follower before history arrived");
+  history.resolve(h.reply([{ role: "assistant", content: "cold snapshot answer" }]));
+  await boot;
+  assert.equal(h.root.querySelector(".msg.asst.md")?.textContent, "cold snapshot answer");
+  assert.equal(h.reads("/sessions/s/history").length, 1, "the follower leaves the pending transcript read in charge");
+  h.c.stopStaleFollow();
+});
+
+test("weak-network audit P3-2: Refresh shares a pending cold-start history read", async () => {
+  const h = weakNetworkHarness({ cold: true }), history = h.defer();
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  h.route("/sessions/s/history", () => history.promise);
+  const boot = h.c.boot();
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/history").length, 1);
+  h.refresh.onclick();
+  history.resolve(h.reply([{ role: "assistant", content: "cold snapshot answer" }]));
+  await boot;
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/history").length, 1, "initial sync already fetched the requested transcript");
+  assert.equal(h.effects.filter((effect) => effect === "refresh").length, 1);
+  await h.refresh.onclick();
+  assert.equal(h.reads("/sessions/s/history").length, 2, "a later Refresh still reads the transcript again");
+});
+
+test("weak-network audit P3-3: info retry pauses hidden or offline and wakes promptly", async () => {
+  const h = weakNetworkHarness();
+  let attempts = 0;
+  h.route("/info", () => ++attempts < 3 ? Promise.reject(new Error("unreachable")) : h.reply({ model: "recovered" }));
+  await h.c.loadInfo();
+  assert.equal(h.info.textContent, "offline — retrying…");
+  h.c.document.visibilityState = "hidden";
+  h.fireEvent("visibilitychange");
+  h.advance(10000);
+  await h.settle();
+  assert.equal(attempts, 1, "an already-armed retry cannot read while hidden");
+  h.c.navigator.onLine = false;
+  h.fireEvent("offline");
+  h.c.document.visibilityState = "visible";
+  h.fireEvent("visibilitychange");
+  h.advance(10000);
+  await h.settle();
+  assert.equal(attempts, 1, "becoming visible offline cannot read info");
+  h.c.navigator.onLine = true;
+  h.fireEvent("online");
+  await h.settle();
+  assert.equal(attempts, 2, "online retries without waiting for the next timer");
+  h.c.navigator.onLine = false; // The timer also checks when no offline event arrives.
+  h.advance(10000);
+  await h.settle();
+  assert.equal(attempts, 2, "an already-armed retry cannot read while offline");
+  h.c.document.visibilityState = "hidden";
+  h.fireEvent("visibilitychange");
+  h.c.navigator.onLine = true;
+  h.c.document.visibilityState = "visible";
+  h.fireEvent("visibilitychange");
+  await h.settle();
+  assert.equal(attempts, 3, "foregrounding also retries without waiting for the next timer");
+  assert.match(h.info.textContent, /recovered/);
+  h.c.abortEvents();
 });
 
 test("a collapsed fold hides its task rows even though they set their own display", () => {

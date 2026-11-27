@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
 use std::sync::LazyLock;
@@ -24,6 +25,7 @@ const MAX_PROVIDERS: usize = 8;
 const MAX_QUERY_CHARS: usize = 1_000;
 const MAX_URL_CHARS: usize = 8_192;
 const MAX_DOWNLOAD_BYTES: usize = 1_000_000;
+const HTML_SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_CONTENT_CHARS: usize = 30_000;
 const MAX_ERROR_CHARS: usize = 2_000;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) \
@@ -97,8 +99,7 @@ fn execute_web_fetch(args: &Value) -> Result<String, String> {
     let raw_url = required_text(args, "url", MAX_URL_CHARS)?;
     let target = validate_target_url(raw_url)?;
     let providers = provider_list(AiConfig::WEB_READER_PROVIDERS, JINA_READER_BASE);
-    let allow_direct =
-        configw::get_config(AiConfig::WEB_DIRECT_FETCH_FALLBACK, "true") != "false";
+    let allow_direct = configw::get_config(AiConfig::WEB_DIRECT_FETCH_FALLBACK, "true") != "false";
     fetch_with_providers_and_direct(&target, &providers, allow_direct)
 }
 
@@ -171,7 +172,10 @@ fn parse_provider(entry: &str) -> Option<SearchProvider> {
             template: template.to_string(),
         });
     }
-    let base = entry.strip_prefix(PROVIDER_PREFIX_JINA).unwrap_or(entry).trim();
+    let base = entry
+        .strip_prefix(PROVIDER_PREFIX_JINA)
+        .unwrap_or(entry)
+        .trim();
     if base.is_empty() {
         return None;
     }
@@ -187,39 +191,36 @@ fn execute_web_search_with_provider(
 ) -> Result<String, String> {
     match provider.kind {
         ProviderKind::Jina => execute_web_search_with_base(query, &provider.template, true),
-        ProviderKind::Html => execute_html_search(query, &provider.template),
+        ProviderKind::Html => execute_html_search(query, &provider.template, HTML_SEARCH_TIMEOUT),
     }
 }
 
 /// Run a configured HTML search endpoint and turn its result page into
 /// markdown entries.
-fn execute_html_search(query: &str, template: &str) -> Result<String, String> {
+fn execute_html_search(query: &str, template: &str, timeout: Duration) -> Result<String, String> {
     if !template.contains(SEARCH_QUERY_PLACEHOLDER) {
         return Err(format!(
             "html search provider template must contain {SEARCH_QUERY_PLACEHOLDER}"
         ));
     }
     let url = template.replace(SEARCH_QUERY_PLACEHOLDER, &percent_encode_component(query));
-    let html = fetch_html_document(&url)?;
-    let results = extract_search_results(&html);
-    if results.is_empty() {
-        return Err("no search results found in the response".to_string());
+    let mut body = fetch_html_document(&url, timeout)?;
+    body.text = extract_search_results(&body.text);
+    if body.text.is_empty() {
+        return Err(if let Some(limit) = body.incomplete {
+            format!("no search results found in the downloaded prefix (scan incomplete: {limit})")
+        } else {
+            "no search results found in the response".to_string()
+        });
     }
-    Ok(format_external_output(
-        &format!("Query: {query}"),
-        DownloadedBody {
-            text: results,
-            download_incomplete: false,
-        },
-    ))
+    Ok(format_external_output(&format!("Query: {query}"), body))
 }
 
 /// Fetch an HTML document with a browser user agent.
-fn fetch_html_document(url: &str) -> Result<String, String> {
+fn fetch_html_document(url: &str, timeout: Duration) -> Result<DownloadedBody, String> {
     let target = Url::parse(url).map_err(|err| format!("invalid search url: {err}"))?;
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::limited(3))
         .build()
         .map_err(|err| format!("failed to initialize web client: {err}"))?;
@@ -227,21 +228,16 @@ fn fetch_html_document(url: &str) -> Result<String, String> {
         .get(target)
         .header(USER_AGENT, BROWSER_USER_AGENT)
         .header(ACCEPT, "text/html,application/xhtml+xml")
+        // A request timeout covers headers and the entire body, unlike the
+        // blocking client's timeout, which restarts on each read.
+        .timeout(timeout)
         .send()
         .map_err(|err| format!("web request failed: {err}"))?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
     }
-    let bytes = response
-        .bytes()
-        .map_err(|err| format!("failed to read web response: {err}"))?;
-    let bytes = if bytes.len() > MAX_DOWNLOAD_BYTES {
-        bytes.slice(..MAX_DOWNLOAD_BYTES)
-    } else {
-        bytes
-    };
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    read_bounded_body(response, Some(timeout))
 }
 
 /// Percent-encode a query for use in a URL query string.
@@ -361,7 +357,7 @@ fn decode_bing_redirect(url: &str) -> String {
                 || ch == '+'
                 || ch == '/')
         })
- .unwrap_or(rest.len());
+        .unwrap_or(rest.len());
     let encoded = rest[..end].trim_end_matches('=');
     if encoded.is_empty() {
         return url.to_string();
@@ -546,7 +542,23 @@ fn request_markdown(endpoint: Url, include_api_key: bool) -> Result<DownloadedBo
 
 struct DownloadedBody {
     text: String,
-    download_incomplete: bool,
+    incomplete: Option<DownloadLimit>,
+}
+
+enum DownloadLimit {
+    Bytes,
+    Deadline(Duration),
+}
+
+impl fmt::Display for DownloadLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bytes => write!(f, "download exceeded {MAX_DOWNLOAD_BYTES} bytes"),
+            Self::Deadline(timeout) => {
+                write!(f, "download reached the {timeout:?} request deadline")
+            }
+        }
+    }
 }
 
 /// Validate the initial target before fetching and converting HTML to text.
@@ -645,17 +657,10 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
 
 fn read_response(response: Response, auth_hint: bool) -> Result<DownloadedBody, String> {
     let status = response.status();
-    let mut bytes = Vec::new();
-    response
-        .take((MAX_DOWNLOAD_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|err| format!("failed to read web response: {err}"))?;
-    let download_incomplete = bytes.len() > MAX_DOWNLOAD_BYTES;
-    bytes.truncate(MAX_DOWNLOAD_BYTES);
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let body = read_bounded_body(response, None)?;
 
     if !status.is_success() {
-        let detail: String = text.chars().take(MAX_ERROR_CHARS).collect();
+        let detail: String = body.text.chars().take(MAX_ERROR_CHARS).collect();
         let hint = (auth_hint && matches!(status.as_u16(), 401 | 403 | 429))
             .then_some(" Set JINA_API_KEY for authenticated access or retry later.")
             .unwrap_or_default();
@@ -663,21 +668,47 @@ fn read_response(response: Response, auth_hint: bool) -> Result<DownloadedBody, 
             "web service returned HTTP {status}.{hint}\nUpstream response (untrusted):\n{detail}"
         ));
     }
-    if text.trim().is_empty() {
+    if body.text.trim().is_empty() {
         return Err("web service returned an empty response".to_string());
     }
+    Ok(body)
+}
+
+fn read_bounded_body(
+    response: Response,
+    request_timeout: Option<Duration>,
+) -> Result<DownloadedBody, String> {
+    let mut bytes = Vec::new();
+    let incomplete = match response
+        .take((MAX_DOWNLOAD_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+    {
+        Ok(_) => (bytes.len() > MAX_DOWNLOAD_BYTES).then_some(DownloadLimit::Bytes),
+        // read_to_end leaves the prefix in `bytes` even when the read fails.
+        Err(err) => {
+            let Some(timeout) = request_timeout.filter(|_| {
+                err.get_ref()
+                    .and_then(|cause| cause.downcast_ref::<reqwest::Error>())
+                    .is_some_and(reqwest::Error::is_timeout)
+            }) else {
+                return Err(format!("failed to read web response: {err}"));
+            };
+            Some(DownloadLimit::Deadline(timeout))
+        }
+    };
+    bytes.truncate(MAX_DOWNLOAD_BYTES);
     Ok(DownloadedBody {
-        text,
-        download_incomplete,
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        incomplete,
     })
 }
 
 fn format_external_output(subject: &str, body: DownloadedBody) -> String {
     let total_chars = body.text.chars().count();
     let content: String = body.text.chars().take(MAX_CONTENT_CHARS).collect();
-    let status = if body.download_incomplete {
+    let status = if let Some(limit) = body.incomplete {
         format!(
-            "[incomplete: download exceeded {MAX_DOWNLOAD_BYTES} bytes; showing {} characters from the downloaded prefix; total size unknown]",
+            "[incomplete: {limit}; showing {} characters from the downloaded prefix; total size unknown]",
             content.chars().count()
         )
     } else if total_chars > MAX_CONTENT_CHARS {
@@ -774,7 +805,10 @@ fn classify_tag(tag: &str) -> (&str, bool) {
 }
 
 fn is_skip_element(name: &str) -> bool {
-    matches!(name, "script" | "style" | "noscript" | "template" | "svg" | "iframe")
+    matches!(
+        name,
+        "script" | "style" | "noscript" | "template" | "svg" | "iframe"
+    )
 }
 
 fn is_block_element(name: &str) -> bool {
@@ -888,21 +922,32 @@ fn decode_entity(entity: &str) -> Option<char> {
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::mpsc::{self, RecvTimeoutError};
     use std::thread;
+    use std::time::Duration;
 
     use reqwest::Url;
     use serde_json::json;
 
+    use super::provider_list;
     use super::{
-        char_prefix, execute_web_fetch, execute_web_search, execute_web_search_with_base,
+        JINA_SEARCH_BASE, MAX_DOWNLOAD_BYTES, ProviderKind, SNIPPET_LOOKAHEAD_CHARS, char_prefix,
+        execute_html_search, execute_web_fetch, execute_web_search, execute_web_search_with_base,
         execute_web_search_with_providers, extract_search_results, fetch_and_strip,
         fetch_with_providers_and_direct_with, html_to_text, parse_provider, validate_direct_target,
-        validate_target_url, ProviderKind, JINA_SEARCH_BASE, SNIPPET_LOOKAHEAD_CHARS,
+        validate_target_url,
     };
     use crate::ai::config_schema::AiConfig;
-    use super::provider_list;
 
     fn mock_server(status: &str, body: &str) -> (String, thread::JoinHandle<String>) {
+        mock_server_with_content_length(status, body, body.len())
+    }
+
+    fn mock_server_with_content_length(
+        status: &str,
+        body: &str,
+        content_length: usize,
+    ) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let address = listener.local_addr().expect("mock server address");
         let status = status.to_string();
@@ -914,8 +959,7 @@ mod tests {
             let request = String::from_utf8_lossy(&request[..bytes_read]).into_owned();
             write!(
                 stream,
-                "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{body}"
             )
             .expect("write response");
             request
@@ -984,7 +1028,10 @@ mod tests {
 
     #[test]
     fn search_reports_every_failed_provider() {
-        let providers = vec!["http://127.0.0.1:1/".to_string(), "http://127.0.0.1:2/".to_string()];
+        let providers = vec![
+            "http://127.0.0.1:1/".to_string(),
+            "http://127.0.0.1:2/".to_string(),
+        ];
         let error = execute_web_search_with_providers("rust", &providers).unwrap_err();
 
         assert!(error.contains("web_search failed after 2 attempt(s)"));
@@ -1013,11 +1060,13 @@ mod tests {
 
     #[test]
     fn fetch_falls_back_to_direct_when_all_readers_fail() {
-        let (base, server) = mock_server("200 OK", "<html><body><p>hello weather</p></body></html>");
+        let (base, server) =
+            mock_server("200 OK", "<html><body><p>hello weather</p></body></html>");
         let target = Url::parse(&base).expect("mock url");
         let providers = vec!["http://127.0.0.1:1/".to_string()];
-        let output = fetch_with_providers_and_direct_with(&target, &providers, true, fetch_and_strip)
-            .expect("direct fallback succeeds");
+        let output =
+            fetch_with_providers_and_direct_with(&target, &providers, true, fetch_and_strip)
+                .expect("direct fallback succeeds");
         let _ = server.join();
 
         assert!(output.contains("direct fetch; HTML stripped to text"));
@@ -1088,7 +1137,8 @@ mod tests {
         assert_eq!(explicit.kind, ProviderKind::Jina);
         assert_eq!(explicit.template, "https://mirror.example/");
 
-        let html = parse_provider("html:https://example.com/search?q={query}").expect("html parses");
+        let html =
+            parse_provider("html:https://example.com/search?q={query}").expect("html parses");
         assert_eq!(html.kind, ProviderKind::Html);
         assert_eq!(html.template, "https://example.com/search?q={query}");
 
@@ -1103,9 +1153,15 @@ mod tests {
             <li class=\"b_algo\"><h2><a href=\"https://example.com/b\">Second</a></h2>\
             <p>Another snippet.</p></li></ol></body></html>";
         let results = extract_search_results(html);
-        assert!(results.contains("[First & best](https://example.com/a)"), "{results}");
+        assert!(
+            results.contains("[First & best](https://example.com/a)"),
+            "{results}"
+        );
         assert!(results.contains("Snippet one here."), "{results}");
-        assert!(results.contains("[Second](https://example.com/b)"), "{results}");
+        assert!(
+            results.contains("[Second](https://example.com/b)"),
+            "{results}"
+        );
         assert!(results.contains("Another snippet."), "{results}");
     }
 
@@ -1126,38 +1182,121 @@ mod tests {
 
     #[test]
     fn html_search_provider_uses_the_query_template() {
-        let (base, server) = mock_server(
-            "200 OK",
-            "<html><body><h2><a href=\"https://example.com/hit\">Hit</a></h2>\
-             <p>Result body.</p></body></html>",
+        let html = "<html><body><h2><a href=\"https://example.com/hit\">Hit</a></h2>\
+                    <p>Result body.</p></body></html>";
+        for (len, expected_status) in [
+            (html.len(), "[complete:"),
+            (MAX_DOWNLOAD_BYTES, "[complete:"),
+            (MAX_DOWNLOAD_BYTES + 1, "[incomplete: download exceeded"),
+        ] {
+            let body = format!("{html}{}", " ".repeat(len - html.len()));
+            let (base, server) = mock_server("200 OK", &body);
+            let providers = [format!("html:{base}search?q={{query}}")];
+            let output = execute_web_search_with_providers("rust lang", &providers)
+                .expect("html search succeeds");
+            let request = server.join().expect("mock server finished");
+            assert!(
+                request.contains("q=rust%20lang"),
+                "query not encoded: {request}"
+            );
+            assert!(
+                output.contains("[Hit](https://example.com/hit)"),
+                "{output}"
+            );
+            assert!(output.contains("Result body."), "{output}");
+            assert!(output.contains(expected_status), "{output}");
+        }
+    }
+
+    #[test]
+    fn html_search_provider_stops_a_slow_body_at_the_request_deadline() {
+        let timeout = Duration::from_millis(750);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow mock server");
+        let address = listener.local_addr().expect("mock server address");
+        let (done, stop) = mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept request");
+            let mut request = [0_u8; 8_192];
+            stream.read(&mut request).expect("read request");
+            let prefix = "<h2><a href=\"https://example.com/hit\">Hit</a></h2>";
+            let content_length = prefix.len() + 3;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n{prefix}"
+            )
+            .expect("write prefix");
+            // Every gap is shorter than the timeout, but the last byte arrives after it.
+            for delay in [timeout / 3, timeout / 3, timeout * 2 / 3] {
+                if stop.recv_timeout(delay) != Err(RecvTimeoutError::Timeout) {
+                    return false;
+                }
+                stream.write_all(b" ").expect("write body byte");
+            }
+            true
+        });
+
+        let output =
+            execute_html_search("rust", &format!("http://{address}/?q={{query}}"), timeout);
+        drop(done);
+        let sent_entire_body = server.join().expect("slow mock server finished");
+        let output = output.expect("the body prefix contains a search result");
+        assert!(
+            output.contains("[Hit](https://example.com/hit)"),
+            "{output}"
         );
-        let template = format!("{base}search?q={{query}}");
-        let output = execute_web_search_with_providers(
-            "rust lang",
-            &[format!("html:{template}")],
-        )
-        .expect("html search succeeds");
-        let request = server.join().expect("mock server finished");
-        assert!(request.contains("q=rust%20lang"), "query not encoded: {request}");
-        assert!(output.contains("[Hit](https://example.com/hit)"), "{output}");
-        assert!(output.contains("Result body."), "{output}");
+        assert!(
+            output.contains("[incomplete: download reached the 750ms request deadline;"),
+            "{output}"
+        );
+        assert!(!sent_entire_body, "search waited for the last body byte");
+    }
+
+    #[test]
+    fn html_search_provider_reports_incomplete_scan_without_results() {
+        let heading = "<h2><a href=\"https://example.com/hit\">Hit</a></h2>";
+        // The heading closes one byte past the cap. The advertised tail is
+        // never sent, so a full-body read fails instead of reporting the scan.
+        let body = format!(
+            "{}{heading}",
+            " ".repeat(MAX_DOWNLOAD_BYTES + 1 - heading.len())
+        );
+        let (base, server) = mock_server_with_content_length("200 OK", &body, body.len() + 1);
+        let providers = [format!("html:{base}search?q={{query}}")];
+        let error = execute_web_search_with_providers("rust", &providers).unwrap_err();
+        server.join().expect("mock server finished");
+
+        assert!(
+            error.contains("no search results found in the downloaded prefix"),
+            "{error}"
+        );
+        assert!(error.contains("scan incomplete"), "{error}");
+    }
+
+    #[test]
+    fn html_search_provider_falls_back_on_a_failed_body_read() {
+        let prefix = "<h2><a href=\"https://example.com/hit\">Hit</a></h2>";
+        let (base, server) = mock_server_with_content_length("200 OK", prefix, prefix.len() + 1);
+        let (fallback, fallback_server) = mock_server("200 OK", "# Fallback result");
+        let providers = [format!("html:{base}search?q={{query}}"), fallback];
+        let output = execute_web_search_with_providers("rust", &providers)
+            .expect("the next provider succeeds");
+        server.join().expect("mock server finished");
+
+        assert!(output.contains("# Fallback result"), "{output}");
+        assert!(!output.contains("https://example.com/hit"), "{output}");
+        fallback_server.join().expect("fallback server finished");
     }
 
     #[test]
     fn reader_direct_entry_skips_the_reader_services() {
         let target = Url::parse("https://example.com/page").expect("parse url");
         let providers = vec!["direct".to_string()];
-        let output = fetch_with_providers_and_direct_with(
-            &target,
-            &providers,
-            true,
-            |_url| {
-                Ok(super::DownloadedBody {
-                    text: "direct body".to_string(),
-                    download_incomplete: false,
-                })
-            },
-        )
+        let output = fetch_with_providers_and_direct_with(&target, &providers, true, |_url| {
+            Ok(super::DownloadedBody {
+                text: "direct body".to_string(),
+                incomplete: None,
+            })
+        })
         .expect("direct fetch succeeds");
         assert!(output.contains("direct body"), "{output}");
     }
@@ -1210,7 +1349,10 @@ mod tests {
         );
 
         let results = extract_search_results(&html);
-        assert!(results.contains("[标题](https://example.com/a)"), "{results}");
+        assert!(
+            results.contains("[标题](https://example.com/a)"),
+            "{results}"
+        );
         assert!(results.contains("小"), "{results}");
     }
 }

@@ -32,7 +32,7 @@
         "minimum": 1,
         "maximum": 10,
         "default": 3,
-        "description": "Whole number of rounds before forced close (default 3)."
+        "description": "Round limit (default 3). At the limit, further broadcasts are refused; close explicitly with `discuss_end`."
       },
       "room": {
         "type": "string",

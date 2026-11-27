@@ -1,7 +1,7 @@
 {
   "name": "session_read",
-  "description": "Read another session's context (read-only). Default digest mode shows a header (title, first prompt, message count, checkpoints) plus messages; raw mode renders messages only, adding a 'reasoning:' line when the message carries model reasoning (runtime bookkeeping notes are not shown as reasoning). Sessions are identified by their id from session_list.",
-  "first_use_guidance": "Guidance for later session_read calls in this turn:\n- The result does not report the page's index range; `from: 0` reads the oldest page.",
+  "description": "Read another session's messages by ID from session_list (read-only). Digest adds a header with the title, first prompt and checkpoints; raw omits that header. Both truncate long excerpts and overall output. A truncated page may omit the message counts; reduce `limit`. The 'reasoning:' line shows model reasoning, not runtime metadata. Use session_search for bounded asset search.",
+  "first_use_guidance": "Guidance for later session_read calls in this turn:\n- The result does not report the page's index range. Use `from: 0` for the oldest page; lower `limit` if the overall page is truncated.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -15,7 +15,7 @@
           "digest",
           "raw"
         ],
-        "description": "digest (default): header + recent messages; raw: messages only."
+        "description": "`digest` (default) adds the session details header; `raw` omits it. Paging and truncation apply in both modes."
       },
       "limit": {
         "type": "integer",

@@ -26,7 +26,7 @@
         "minimum": 1,
         "maximum": 10,
         "default": 5,
-        "description": "Whole number of rounds before forced close (default 5). Rework assignments consume rounds."
+        "description": "Room-wide round limit (default 5). First assignments keep the current round. Rework consumes a round and is refused at the limit; close explicitly with `task_close`."
       },
       "room": {
         "type": "string",

@@ -1379,7 +1379,7 @@ fn describe_tool_call(tool_call: &ToolCall) -> String {
                     "(file={}, lines={}..{})",
                     path,
                     offset,
-                    offset + limit.saturating_sub(1)
+                    offset.saturating_add(limit.saturating_sub(1))
                 )
             } else {
                 format!("(file={path})")
@@ -2309,6 +2309,20 @@ mod tests {
         assert_eq!(
             canonical_assistant.reasoning_content.as_deref(),
             Some("fallback reasoning state")
+        );
+    }
+
+    #[test]
+    fn read_file_range_saturates_in_inspection_memory() {
+        let call = tool_call(
+            "1",
+            "read_file",
+            serde_json::json!({"file_path": "src/lib.rs", "offset": 5, "limit": u64::MAX}),
+        );
+
+        assert_eq!(
+            describe_tool_call(&call),
+            "(file=src/lib.rs, lines=5..18446744073709551615)"
         );
     }
 

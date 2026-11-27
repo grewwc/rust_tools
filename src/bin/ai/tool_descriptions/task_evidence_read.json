@@ -1,12 +1,12 @@
 {
   "name": "task_evidence_read",
-  "description": "Read evidence for one task. source=progress (default) returns its live phase/checkpoint snapshot. source=delivered is read-only: with agent-team optimizations enabled, defaults to a summary of at most 2 KiB including payload preview, verification availability, and advisory assessment; otherwise defaults to raw. Full persisted payload: task_evidence_read(source=\"delivered\", view=\"raw\", exact task_id), omitting fields/max_chars/cursor; fields selects metadata and cursor/max_chars page it. Explicit parameters work regardless of the optimization switch. Top-level verification is normalized and assessment is runtime-derived advisory requiring parent review; body-authored assessment values remain unverified worker content in payload/output; limits remain 8 KiB and 16 checks. Reading never collects or integrates. Use task_audit for recorded IDs.",
+  "description": "Read a task's phase/checkpoint snapshot (`progress`, default) or persisted result (`delivered`, read-only). Neither collects nor integrates a result. Delivered defaults to summary with agent-team optimizations on, raw otherwise. Full payload: task_evidence_read(source=\"delivered\", view=\"raw\", exact task_id), omitting fields/max_chars/cursor. Explicit options work with optimizations on or off. Top-level verification is normalized (max 8 KiB, 16 checks); the runtime's advisory assessment needs parent review. Worker-authored assessments stay unverified in payload/output. Use `task_audit` for recorded IDs.",
   "parameters": {
     "type": "object",
     "properties": {
       "task_id": {
         "type": "string",
-        "description": "Exact task_id returned by task_spawn or listed by task_audit. Delivered lookup preserves the ID verbatim."
+        "description": "Task ID from `task_spawn` or `task_audit`. Delivered lookup uses it verbatim."
       },
       "source": {
         "type": "string",
@@ -15,7 +15,7 @@
           "delivered"
         ],
         "default": "progress",
-        "description": "progress preserves the existing live snapshot behavior; delivered performs a read-only lookup of a previously delivered result."
+        "description": "`progress` refreshes the saved snapshot when live state is available; `delivered` only looks up existing evidence."
       },
       "fields": {
         "type": "array",
@@ -24,12 +24,12 @@
           "type": "string",
           "minLength": 1
         },
-        "description": "Select top-level evidence fields, including verification and assessment when available. Unavailable names list available fields. With pagination, payload is serialized selected JSON; repeat identical fields for continuation. Explicit selection works with optimizations disabled."
+        "description": "Select top-level fields, including verification and assessment when present. Unknown fields report the available names. Pages serialize the selected JSON."
       },
       "max_chars": {
         "type": "integer",
         "minimum": 0,
-        "description": "Limit raw payload or serialized selected JSON per page in Unicode scalar values. Metadata is outside this limit; verification/assessment remain visible. Returns cursor, shown_chars, total_chars, truncated, next_cursor, and a recovery hint. 0 returns metadata and an empty payload; increase max_chars to advance. Explicit limits work with optimizations disabled."
+        "description": "Payload or selected JSON characters per page (Unicode scalars). Metadata, including available verification and assessment, is outside this limit. Returns cursor, shown_chars, total_chars, truncated, next_cursor, and a recovery hint. 0 returns metadata and an empty payload; increase the limit to advance."
       },
       "view": {
         "type": "string",
@@ -37,12 +37,12 @@
           "summary",
           "raw"
         ],
-        "description": "Delivered view: summary returns at most 2 KiB with preview and metadata discovery; raw returns the full original envelope when fields, max_chars, and cursor are omitted. Default is summary with agent-team optimizations enabled, raw otherwise. Projection parameters imply raw; explicit summary cannot be combined with them. Progress supports raw only."
+        "description": "Delivered summary: up to 2 KiB with payload preview, verification availability, and advisory assessment. Raw without projection returns the full envelope. fields, max_chars, or cursor imply raw and cannot be used with summary. Progress only supports raw."
       },
       "cursor": {
         "type": "integer",
         "minimum": 0,
-        "description": "Raw page start as a Unicode scalar offset, default 0. Pass next_cursor and identical fields to continue. Without max_chars, a cursor requests a 2048-character page. Cursor equal to total_chars returns an empty complete page; larger offsets error. Full evidence: task_evidence_read(source=\"delivered\", view=\"raw\", exact task_id), omitting fields/max_chars/cursor."
+        "description": "Raw page offset in Unicode scalars (default 0). Use next_cursor and the same fields to continue. With no max_chars, a cursor requests a 2048-character page. At total_chars the page is empty and complete; larger offsets error. Full evidence: task_evidence_read(source=\"delivered\", view=\"raw\", exact task_id), omitting fields/max_chars/cursor."
       }
     },
     "required": [

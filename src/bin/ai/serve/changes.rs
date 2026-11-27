@@ -1,4 +1,4 @@
-//! Git changes, index commits, and plain file inventories in eligible serve scopes.
+//! Git changes, index updates, commits, and plain file inventories in eligible serve scopes.
 
 use std::{
     collections::BinaryHeap,
@@ -56,7 +56,7 @@ const INDEX_LIMIT: u64 = 32 * 1024 * 1024;
 const PROBE_LIMIT: usize = 8192;
 const UNTRACKED_STAT_LIMIT: usize = 4 * 1024 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
-const COMMIT_TIME_LIMIT: Duration = Duration::from_secs(120);
+const WRITE_TIME_LIMIT: Duration = Duration::from_secs(120);
 const COMMIT_STDERR_LIMIT: usize = 4096;
 const WORKTREE_LIMIT: usize = 32;
 const WORKTREE_LIST_LIMIT: usize = 1024 * 1024;
@@ -65,6 +65,7 @@ const WORKTREE_RECENCY_TIME_LIMIT: Duration = Duration::from_millis(50);
 const RENAME_SCAN_TIME_LIMIT: Duration = Duration::from_millis(250);
 const SCAN_RESPONSE_MARGIN: Duration = Duration::from_millis(250);
 const CURRENT_SCOPE: &str = "current";
+const PLAIN_REVISION_PREFIX: &str = "plain:";
 const SCRATCH_PREFIX: &str = ".a-serve-changes-";
 const LIST_TRUNCATED: &str = "file list limit reached";
 const PLAIN_INCOMPLETE: &str = "file inventory could not be read completely";
@@ -73,12 +74,14 @@ const SCOPES_TRUNCATED: &str = "worktree scope limit reached";
 const SCOPES_TIMEOUT: &str = "worktree scan timed out";
 const SCOPES_FAILED: &str = "worktree discovery failed";
 static CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-static COMMIT_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+static INDEX_WRITE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 static REVISION_KEY: LazyLock<Uuid> = LazyLock::new(Uuid::new_v4);
 
 pub(super) fn routes(app: Router<ServeState>) -> Router<ServeState> {
     app.route("/sessions/{id}/changes", get(list_changes))
         .route("/sessions/{id}/changes/scopes", get(changes_scopes))
+        .route("/sessions/{id}/changes/stage", post(stage_changes))
+        .route("/sessions/{id}/changes/unstage", post(unstage_changes))
         .route("/sessions/{id}/changes/{file_id}", get(file_change))
         .route("/sessions/{id}/changes/commits", get(list_commits))
         .route(
@@ -89,6 +92,7 @@ pub(super) fn routes(app: Router<ServeState>) -> Router<ServeState> {
 }
 
 type ParsedQuery<T> = std::result::Result<Query<T>, QueryRejection>;
+type ParsedJson<T> = std::result::Result<Json<T>, JsonRejection>;
 
 #[derive(Deserialize)]
 struct ScopeQuery {
@@ -124,9 +128,23 @@ struct CreateCommit {
     scope: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct IndexUpdate {
+    scope: Option<String>,
+    revision: String,
+    paths: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum IndexOperation {
+    Stage,
+    Unstage,
+}
+
 enum ChangesRequest {
     Read(ReadChanges),
     CreateCommit(Result<CreateCommit>),
+    UpdateIndex(IndexOperation, Result<IndexUpdate>),
 }
 
 enum ReadChanges {
@@ -297,11 +315,39 @@ async fn commit_change(
     .await
 }
 
+async fn stage_changes(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    body: ParsedJson<IndexUpdate>,
+) -> Response {
+    changes(state, headers, id, IndexOperation::Stage.request(body)).await
+}
+
+async fn unstage_changes(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    body: ParsedJson<IndexUpdate>,
+) -> Response {
+    changes(state, headers, id, IndexOperation::Unstage.request(body)).await
+}
+
+impl IndexOperation {
+    fn request(self, body: ParsedJson<IndexUpdate>) -> ChangesRequest {
+        ChangesRequest::UpdateIndex(
+            self,
+            body.map(|Json(input)| input)
+                .map_err(|_| Failure::IndexInput),
+        )
+    }
+}
+
 async fn create_commit(
     State(state): State<ServeState>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
-    body: std::result::Result<Json<CreateCommit>, JsonRejection>,
+    body: ParsedJson<CreateCommit>,
 ) -> Response {
     changes(
         state,
@@ -321,7 +367,8 @@ async fn changes(
     id: String,
     request: ChangesRequest,
 ) -> Response {
-    let writing = matches!(request, ChangesRequest::CreateCommit(_));
+    let committing = matches!(request, ChangesRequest::CreateCommit(_));
+    let writing = !matches!(request, ChangesRequest::Read(_));
     if let Err((status, Json(body))) = check_auth(&state, &headers) {
         return if writing {
             error_response(
@@ -343,7 +390,7 @@ async fn changes(
     };
     let deadline = Instant::now()
         + if writing {
-            COMMIT_TIME_LIMIT
+            WRITE_TIME_LIMIT
         } else {
             TIME_LIMIT
         };
@@ -357,9 +404,12 @@ async fn changes(
         match request {
             ChangesRequest::Read(request) => request.respond(git, &state, &store, &id),
             ChangesRequest::CreateCommit(input) => write_commit(git, &state, &store, &id, input?),
+            ChangesRequest::UpdateIndex(operation, input) => {
+                update_index(git, &state, &store, &id, operation, input?)
+            }
         }
     });
-    // Let the bounded Git runner reap the commit before reporting a timeout.
+    // Let the bounded Git runner reap the write before reporting a timeout.
     let response_deadline = if writing {
         deadline + SCAN_RESPONSE_MARGIN
     } else {
@@ -368,7 +418,8 @@ async fn changes(
     let mut response = match tokio::time::timeout_at(response_deadline.into(), job).await {
         Ok(Ok(Ok(response))) => response,
         Ok(Ok(Err(error))) => error.response(writing),
-        Ok(Err(_)) | Err(_) if writing => Failure::CommitOutcomeUnknown.response(writing),
+        Ok(Err(_)) | Err(_) if committing => Failure::CommitOutcomeUnknown.response(writing),
+        Ok(Err(_)) | Err(_) if writing => Failure::ChangesUpdateOutcomeUnknown.response(writing),
         Ok(Err(_)) => Failure::Git.response(writing),
         Err(_) => Failure::Timeout.response(writing),
     };
@@ -431,6 +482,14 @@ enum Failure {
     Stale,
     UnknownSide,
     DiffSideUnavailable,
+    IndexInput,
+    EmptyChangesPaths,
+    TooManyChangesPaths,
+    UnknownChangesPath,
+    ChangesPathConflict,
+    ChangesUpdateFailed(String),
+    ChangesUpdateOutcomeUnknown,
+    ChangesRefreshUnavailable,
     CommitInput,
     CommitMessage,
     NothingStaged,
@@ -519,6 +578,44 @@ impl Failure {
                     true,
                 );
             }
+            Self::IndexInput => (
+                StatusCode::BAD_REQUEST,
+                "invalid_changes_request",
+                "expected a JSON changes revision, paths array, and optional scope",
+            ),
+            Self::EmptyChangesPaths => (
+                StatusCode::BAD_REQUEST,
+                "empty_changes_paths",
+                "at least one change path is required",
+            ),
+            Self::TooManyChangesPaths => (
+                StatusCode::BAD_REQUEST,
+                "too_many_changes_paths",
+                "change path batch exceeds the file list limit",
+            ),
+            Self::UnknownChangesPath => (
+                StatusCode::BAD_REQUEST,
+                "unknown_changes_path",
+                "a requested path is not unique in the current changes inventory",
+            ),
+            Self::ChangesPathConflict => (
+                StatusCode::CONFLICT,
+                "changes_path_conflict",
+                "Git cannot update these paths without changing another index entry",
+            ),
+            Self::ChangesUpdateFailed(stderr) => {
+                return coded(StatusCode::CONFLICT, "changes_update_failed", &stderr);
+            }
+            Self::ChangesUpdateOutcomeUnknown => (
+                StatusCode::CONFLICT,
+                "changes_update_outcome_unknown",
+                "Git did not report an index update result; refresh Changes before retrying",
+            ),
+            Self::ChangesRefreshUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "changes_refresh_unavailable",
+                "Git updated the index, but Changes could not be refreshed; refresh before retrying",
+            ),
             Self::CommitInput => (
                 StatusCode::BAD_REQUEST,
                 "invalid_commit_request",
@@ -542,7 +639,7 @@ impl Failure {
             Self::CommitBusy => (
                 StatusCode::CONFLICT,
                 "commit_busy",
-                "a commit is already in progress",
+                "a Git index write is already in progress",
             ),
             Self::CommitFailed(stderr) => {
                 return coded(StatusCode::CONFLICT, "commit_failed", &stderr);
@@ -641,6 +738,7 @@ fn error_response(
 enum CwdPolicy {
     Effective,
     Recorded,
+    RecordedOrDefault,
 }
 
 struct Scope {
@@ -664,18 +762,25 @@ struct ScopeInfo {
 
 impl Scope {
     fn cwd(state: &ServeState, id: &str, policy: CwdPolicy) -> Result<(PathBuf, PathBuf)> {
-        // Reads follow `/pwd`. Writes use the same recorded path but cannot
-        // fall back to the daemon's directory or use it to resolve a relative path.
+        // Reads follow `/pwd`. A write must never fall back from a broken
+        // recorded path or resolve a relative path against the daemon's cwd.
         let resolved = match policy {
             CwdPolicy::Effective => super::session_cwd(state, id),
-            CwdPolicy::Recorded => state
-                .cwds
-                .lock()
-                .map_err(|_| Failure::Cwd)?
-                .get(id)
-                .map(|entry| entry.current.clone())
-                .filter(|path| path.is_absolute())
-                .ok_or(Failure::Cwd)?,
+            CwdPolicy::Recorded | CwdPolicy::RecordedOrDefault => {
+                let recorded = state
+                    .cwds
+                    .lock()
+                    .map_err(|_| Failure::Cwd)?
+                    .get(id)
+                    .map(|entry| entry.current.clone());
+                match recorded {
+                    Some(path) if path.is_absolute() => path,
+                    None if matches!(policy, CwdPolicy::RecordedOrDefault) => {
+                        std::env::current_dir().map_err(|_| Failure::Cwd)?
+                    }
+                    _ => return Err(Failure::Cwd),
+                }
+            }
         };
         let canonical = resolved.canonicalize().map_err(|_| Failure::Cwd)?;
         Ok((resolved, canonical))
@@ -1202,17 +1307,26 @@ impl Git {
     }
 
     fn run_with_stderr(&self, command: &mut Command) -> Result<GitOutput> {
+        self.run_write(command, |error| {
+            Failure::CommitFailed(format!("could not start Git: {error}"))
+        })
+    }
+
+    fn run_write(
+        &self,
+        command: &mut Command,
+        start_failure: impl FnOnce(io::Error) -> Failure,
+    ) -> Result<GitOutput> {
         self.remaining()?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .process_group(0);
-        let mut child = crate::fork_guard::spawn(command)
-            .map_err(|error| Failure::CommitFailed(format!("could not start Git: {error}")))?;
+        let mut child = crate::fork_guard::spawn(command).map_err(start_failure)?;
         let output = (|| {
             let (data, _) = self.read_pipe(
-                child.stderr.take().ok_or(Failure::CommitOutcomeUnknown)?,
+                child.stderr.take().ok_or(Failure::Git)?,
                 COMMIT_STDERR_LIMIT,
                 true,
                 |_| false,
@@ -1221,8 +1335,8 @@ impl Git {
             Ok(GitOutput { status, data })
         })();
         if output.is_err() {
-            // SAFETY: Git was started as its own process group. Kill its
-            // hooks as well so they cannot keep the command alive after timeout.
+            // SAFETY: Git was started as its own process group. Kill any
+            // helpers as well so they cannot keep the command alive after timeout.
             unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
             let _ = child.wait();
         }
@@ -2122,6 +2236,8 @@ fn copy_index(
     let mut copy = scratch.file(name)?;
     let copied = io::copy(&mut source.take(*budget + 1), &mut copy)?;
     *budget = budget.checked_sub(copied).ok_or(Failure::InventoryLimit)?;
+    // Git rechecks cached entries whose mtime is as new as the index.
+    copy.set_modified(meta.modified()?)?;
     Ok(())
 }
 
@@ -2532,6 +2648,168 @@ fn with_scope<T>(
     Ok(result)
 }
 
+fn update_index(
+    git: Git,
+    state: &ServeState,
+    store: &SessionStore,
+    session_id: &str,
+    operation: IndexOperation,
+    input: IndexUpdate,
+) -> Result<Response> {
+    if input.paths.is_empty() {
+        return Err(Failure::EmptyChangesPaths);
+    }
+    if input.paths.len() > FILE_LIMIT {
+        return Err(Failure::TooManyChangesPaths);
+    }
+    let scope_id = parse_scope(input.scope)?;
+    // Only a matching Git revision can bind an index write to the default cwd.
+    let policy = if input.revision.starts_with(PLAIN_REVISION_PREFIX) {
+        CwdPolicy::Recorded
+    } else {
+        CwdPolicy::RecordedOrDefault
+    };
+    let mut current = Scope::new(state, store, session_id, policy)?;
+    let _permit = INDEX_WRITE_CAPACITY
+        .try_acquire()
+        .map_err(|_| Failure::Busy)?;
+    let probe = git.limited(TIME_LIMIT);
+    let layout = RepoLayout::read(probe, &mut current)?;
+    let (selected, layout) = repo_scope(probe, &current, layout, scope_id.as_deref())?;
+    let scope = selected.as_ref().unwrap_or(&current);
+    let verify_scope = || -> Result<()> {
+        current.verify(state, store, session_id)?;
+        if let Some(scope) = &selected {
+            scope.verify_directory()?;
+        }
+        Ok(())
+    };
+    let snapshot = Snapshot::read(scope, &layout, session_id, probe)?;
+    snapshot.require_revision(Some(&input.revision))?;
+    let (list, visible) = snapshot.list();
+    let side = match operation {
+        IndexOperation::Stage => DiffSide::Worktree,
+        IndexOperation::Unstage => DiffSide::Staged,
+    };
+    let targets = index_targets(&visible, &input.paths, side)?;
+    if targets.is_empty() {
+        verify_scope()?;
+        return Ok(Json(list).into_response());
+    }
+    snapshot.verify_index_targets(&targets)?;
+    for (entry, _) in &visible {
+        if targets.contains(entry.path.as_path())
+            && scope.inspect(&entry.path)?.kind() != entry.kind
+        {
+            return Err(Failure::Stale);
+        }
+    }
+    let has_head = !snapshot.repo.head.is_empty();
+    let pathspecs: Vec<_> = targets.into_iter().map(exact_index_pathspec).collect();
+    drop(snapshot);
+
+    verify_scope()?;
+    operation.run(git, scope, has_head, &pathspecs)?;
+    let refresh = || -> Result<Response> {
+        let snapshot = Snapshot::read(scope, &layout, session_id, git.limited(TIME_LIMIT))?;
+        let response = snapshot.respond(None)?;
+        verify_scope()?;
+        Ok(response)
+    };
+    refresh().map_err(|_| Failure::ChangesRefreshUnavailable)
+}
+
+fn index_targets<'a>(
+    visible: &[(&'a Entry, SideStats)],
+    requested: &[String],
+    side: DiffSide,
+) -> Result<FastSet<&'a Path>> {
+    let mut targets = FastSet::default();
+    for path in requested {
+        let mut matching = visible
+            .iter()
+            .map(|(entry, _)| *entry)
+            .filter(|entry| entry.display == *path);
+        let entry = matching.next().ok_or(Failure::UnknownChangesPath)?;
+        // The wire path is a lossy UTF-8 display name. Never choose between
+        // distinct Git paths with the same display name.
+        if matching.next().is_some() {
+            return Err(Failure::UnknownChangesPath);
+        }
+        if entry.status(side).is_some() || entry.unmerged {
+            targets.insert(entry.path.as_path());
+        }
+        if entry.status(side) == Some("R")
+            && let Some(source) = entry.old_path.as_deref()
+        {
+            targets.insert(source);
+        }
+    }
+    Ok(targets)
+}
+
+fn exact_index_pathspec(path: &Path) -> Vec<u8> {
+    // Even a literal pathspec can match descendants. Escape the last byte to
+    // force Git's glob matcher, then quote all actual wildcard bytes.
+    let path = path.as_os_str().as_bytes();
+    let mut pattern = b":(glob)".to_vec();
+    for (i, byte) in path.iter().copied().enumerate() {
+        if i + 1 == path.len() || matches!(byte, b'*' | b'?' | b'[' | b'\\') {
+            pattern.push(b'\\');
+        }
+        pattern.push(byte);
+    }
+    pattern
+}
+
+impl IndexOperation {
+    fn run(self, git: Git, scope: &Scope, has_head: bool, pathspecs: &[Vec<u8>]) -> Result<()> {
+        let run = |args: &[&str]| {
+            git.run_write(
+                git.command(&scope.cwd)
+                    .arg("--no-literal-pathspecs")
+                    .args(args)
+                    .arg("--")
+                    .args(pathspecs.iter().map(|path| OsStr::from_bytes(path))),
+                |error| match error.kind() {
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                        Failure::Unavailable(Unavailable::Git)
+                    }
+                    _ => Failure::ChangesUpdateFailed(format!("could not start Git: {error}")),
+                },
+            )
+            .map_err(|error| match error {
+                Failure::Unavailable(_) | Failure::ChangesUpdateFailed(_) => error,
+                _ => Failure::ChangesUpdateOutcomeUnknown,
+            })
+        };
+        let output = match self {
+            Self::Stage => run(&["add", "-A", "--no-ignore-errors"])?,
+            // Without an explicit HEAD, path-limited reset uses the empty tree
+            // on an unborn branch and leaves the working files alone.
+            Self::Unstage if !has_head => run(&["reset", "-q"])?,
+            Self::Unstage => {
+                let output = run(&["restore", "--staged"])?;
+                if output.code() == Some(1)
+                    && output
+                        .data
+                        .bytes
+                        .starts_with(b"git: 'restore' is not a git command.")
+                {
+                    run(&["reset", "-q", "HEAD"])?
+                } else {
+                    output
+                }
+            }
+        };
+        match output.code() {
+            Some(0) => Ok(()),
+            Some(_) => Err(Failure::ChangesUpdateFailed(git_failure_message(output))),
+            None => Err(Failure::ChangesUpdateOutcomeUnknown),
+        }
+    }
+}
+
 fn write_commit(
     git: Git,
     state: &ServeState,
@@ -2545,7 +2823,7 @@ fn write_commit(
     let scope_id = parse_scope(input.scope)?;
     let mut current = Scope::new(state, store, session_id, CwdPolicy::Recorded)?;
     // Keep this service's writes from racing each other's HEAD readback.
-    let _permit = COMMIT_CAPACITY
+    let _permit = INDEX_WRITE_CAPACITY
         .try_acquire()
         .map_err(|_| Failure::CommitBusy)?;
     let probe = git.limited(TIME_LIMIT);
@@ -2606,17 +2884,20 @@ fn write_commit(
 }
 
 fn commit_failure(output: GitOutput) -> Failure {
+    Failure::CommitFailed(git_failure_message(output))
+}
+
+fn git_failure_message(output: GitOutput) -> String {
     let stderr = String::from_utf8_lossy(&output.data.bytes);
     let stderr = stderr.trim();
-    let message = if stderr.is_empty() {
+    if stderr.is_empty() {
         match output.status {
             Some(status) => format!("Git failed: {status}"),
             None => "Git failed".to_string(),
         }
     } else {
         stderr[..stderr.floor_char_boundary(COMMIT_STDERR_LIMIT)].to_string()
-    };
-    Failure::CommitFailed(message)
+    }
 }
 
 #[derive(Serialize)]
@@ -3600,7 +3881,7 @@ impl ListReply {
             scope: info,
             git_available: false,
             // Reserve the maximum response overhead before adding rows.
-            revision: format!("plain:{:064x}", 0),
+            revision: format!("{PLAIN_REVISION_PREFIX}{:064x}", 0),
             files: Vec::new(),
             conflict_count: None,
             truncated: true,
@@ -3672,7 +3953,7 @@ impl ListReply {
         };
         reply.reason = Some(reason);
         hash_piece(&mut digest, reason.as_bytes());
-        reply.revision.truncate("plain:".len());
+        reply.revision.truncate(PLAIN_REVISION_PREFIX.len());
         use std::fmt::Write as _;
         for byte in digest.finalize() {
             write!(reply.revision, "{byte:02x}").expect("writing to a String cannot fail");
@@ -4050,10 +4331,60 @@ impl<'a> Snapshot<'a> {
         (list, entries)
     }
 
-    fn detail(&self, request: DetailRequest) -> Result<Json<DetailReply>> {
-        if request.revision.as_deref() != Some(&self.revision) {
+    fn require_revision(&self, revision: Option<&str>) -> Result<()> {
+        if revision != Some(self.revision.as_str()) {
             return Err(Failure::Stale);
         }
+        Ok(())
+    }
+
+    fn verify_index_targets(&self, targets: &FastSet<&Path>) -> Result<()> {
+        // Git will evict index entries involved in a file/directory conflict,
+        // even with exact pathspecs. Check the pinned index, including parents
+        // above a nested session cwd, for implicit changes to unselected paths.
+        let prefix = self
+            .scope
+            .cwd
+            .strip_prefix(&self.repo.root)
+            .map_err(|_| Failure::Cwd)?;
+        let paths: FastSet<_> = targets.iter().map(|path| prefix.join(path)).collect();
+        let ancestors: FastSet<_> = paths
+            .iter()
+            .flat_map(|path| path.ancestors().skip(1))
+            .collect();
+        let prefixes: FastSet<_> = paths.iter().filter_map(|path| path.iter().next()).collect();
+        let tracked = self.repo.git.run(
+            self.repo
+                .command(&self.repo.root)
+                .args(["ls-files", "--cached", "-z", "--"])
+                .args(prefixes),
+            STATUS_LIMIT,
+        )?;
+        if tracked.data.capped {
+            return Err(Failure::InventoryLimit);
+        }
+        if tracked.code() != Some(0) {
+            return Err(Failure::Git);
+        }
+        for record in tracked.data.bytes.split_inclusive(|byte| *byte == 0) {
+            let path = Path::new(OsStr::from_bytes(
+                record.strip_suffix(b"\0").ok_or(Failure::Git)?,
+            ));
+            if !paths.contains(path)
+                && (ancestors.contains(path)
+                    || path
+                        .ancestors()
+                        .skip(1)
+                        .any(|parent| paths.contains(parent)))
+            {
+                return Err(Failure::ChangesPathConflict);
+            }
+        }
+        Ok(())
+    }
+
+    fn detail(&self, request: DetailRequest) -> Result<Json<DetailReply>> {
+        self.require_revision(request.revision.as_deref())?;
         let (list, entries) = self.list();
         let Some((row, (entry, stats))) = list
             .files

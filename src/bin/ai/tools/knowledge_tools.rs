@@ -576,16 +576,15 @@ fn execute_consolidation(args: &Value) -> Result<String, String> {
         });
     }
 
-    if preserved_count > 0 {
-        report.push_str(&format!(
-            "   Preserved full original content from {preserved_count} source entr{} (lossless merge)\n",
-            if preserved_count == 1 { "y" } else { "ies" }
-        ));
-    }
-
     let id_refs: Vec<&str> = delete_ids.iter().map(String::as_str).collect();
     let (deleted_count, saved_count) = match store.apply_batch_update(&id_refs, &new_entries) {
         Ok(result) => {
+            if preserved_count > 0 {
+                report.push_str(&format!(
+                    "   Appended note text from {preserved_count} source entr{} (surrounding whitespace trimmed)\n",
+                    if preserved_count == 1 { "y" } else { "ies" }
+                ));
+            }
             if !delete_ids.is_empty() {
                 report.push_str(&format!("   Deleted: {} entries\n", result.deleted));
             }
@@ -1128,7 +1127,7 @@ mod tests {
         }
         std::fs::write(&path, buf).unwrap();
 
-        // Source IDs alone replace the original entries with the lossless merge.
+        // Source IDs alone cause the merged entry to replace the originals.
         let report = execute_consolidation(&serde_json::json!({
             "save_entries": [{
                 "content": "合并后的简短摘要",
@@ -1142,7 +1141,11 @@ mod tests {
 
         assert!(report.contains("Deleted: 2 entries"));
         assert!(report.contains("Saved: 1 new entries"));
-        assert!(report.contains("lossless merge"));
+        assert!(
+            report.contains(
+                "Appended note text from 2 source entries (surrounding whitespace trimmed)"
+            )
+        );
 
         let entries: Vec<AgentMemoryEntry> = std::fs::read_to_string(&path)
             .unwrap()
@@ -1150,7 +1153,7 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<AgentMemoryEntry>(line.trim()).ok())
             .collect();
         assert_eq!(entries.len(), 1);
-        // 无损：新条目必须包含全部源条目的完整原文，而不是只有模型重写的摘要。
+        // The merged note includes the source text, not just the summary.
         assert!(entries[0].note.contains(long_note_1.as_str()));
         assert!(entries[0].note.contains(long_note_2));
         assert!(entries[0].note.contains("--- 原文保留（合并来源）---"));

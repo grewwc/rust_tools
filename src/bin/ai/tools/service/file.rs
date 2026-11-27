@@ -319,7 +319,7 @@ to read the last line.]"
         ));
     }
     let start = offset.saturating_sub(1);
-    let end = (start + limit).min(total);
+    let end = start.saturating_add(limit).min(total);
     let first_line_chars = lines[start].chars().count();
     if char_offset > first_line_chars {
         return Err(format!(
@@ -1666,7 +1666,14 @@ mod tests {
         assert!(output.contains("line 10"));
         assert!(!output.contains("line 11"));
 
+        let full_window = execute_read_file(&serde_json::json!({
+            "file_path": path.to_string_lossy(),
+            "offset": 5,
+            "limit": u64::MAX,
+            "use_line_numbers": false,
+        }));
         let _ = fs::remove_file(&path);
+        assert_eq!(full_window.unwrap(), lines[4..].join("\n"));
     }
 
     #[test]

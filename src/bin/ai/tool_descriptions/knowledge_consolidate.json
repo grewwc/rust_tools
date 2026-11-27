@@ -1,6 +1,6 @@
 {
   "name": "knowledge_consolidate",
-  "description": "Two-phase consolidation: call with action=\"read_all\" to fetch all entries, then action=\"execute\" with delete_ids and/or save_entries to apply the plan. Lossless: read_all previews are truncated, so when merging entries ALWAYS list the sources in save_entries[].source_ids — the tool appends each source's full original text to the merged entry and deletes those sources automatically. Only ids in delete_ids (or auto-added from source_ids) are ever removed.",
+  "description": "Review available entries with `action=read_all`, then apply `delete_ids`, `save_entries`, or both with `action=execute`. For merges, list each source in `save_entries[].source_ids`. In one batch, the tool appends each known source's original nonblank note text to the merged note, with surrounding whitespace trimmed, and removes the source entries. Only `delete_ids` and known `source_ids` target deletions. Do not rely on `read_all`, `knowledge_list`, or `knowledge_search` previews as backups; they can truncate notes.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -10,7 +10,7 @@
           "read_all",
           "execute"
         ],
-        "description": "\"read_all\" returns every entry for analysis; \"execute\" applies deletions and saves."
+        "description": "`read_all` lists entries in the consolidation view; `execute` applies the plan."
       },
       "delete_ids": {
         "type": "array",
@@ -33,7 +33,7 @@
               "items": {
                 "type": "string"
               },
-              "description": "IDs of existing entries being consolidated into this new entry. The tool appends the FULL original content of each listed source to the saved note and automatically deletes those source entries (replaced by this merged entry). Always list source_ids when merging existing entries so no content is lost."
+              "description": "IDs from `read_all` to merge and replace. Blank notes are skipped; unknown source IDs are reported and not added to deletions."
             },
             "category": {
               "type": "string",
@@ -61,7 +61,7 @@
             "content"
           ]
         },
-        "description": "New entries to save (only used when action=\"execute\"). Saved after deletions."
+        "description": "New entries to save in the same batch as deletions (only with `action=execute`)."
       }
     },
     "required": [

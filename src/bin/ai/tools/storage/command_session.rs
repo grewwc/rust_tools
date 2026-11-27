@@ -10,10 +10,17 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::{Duration, Instant};
+#[cfg(target_os = "linux")]
+use std::{
+    fs::File,
+    io::{self, BufRead, PipeReader},
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::process::ExitStatusExt,
+};
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -93,12 +100,15 @@ impl StreamBuffer {
     }
 }
 
+type SessionInput = Box<dyn Write + Send>;
+
 struct Session {
     child: Child,
     pgid: u32,
     owner_session_id: String,
+    #[cfg(target_os = "linux")]
     pty: bool,
-    stdin: Option<ChildStdin>,
+    stdin: Option<SessionInput>,
     stdout: Arc<Mutex<StreamBuffer>>,
     stderr: Arc<Mutex<StreamBuffer>>,
     readers: Arc<AtomicUsize>,
@@ -146,26 +156,22 @@ impl Session {
 
         let mut out = String::new();
         match status {
-            Some(status) if !status.success() => {
-                // Match the one-shot runner's canonical failure marker. Every
-                // consumer (completion gate, progress classifier, checkpoints)
-                // already treats a leading `Exit code:` as a failed command;
-                // a session header must not invent a second dialect.
-                out.push_str(&format!("Exit code: {}\n", status.code().unwrap_or(-1)));
-                out.push_str(&format!(
-                    "[command session exited: {}]\n",
-                    status
-                        .code()
-                        .map(|code| format!("exit code {code}"))
-                        .unwrap_or_else(|| "terminated by signal".to_string())
-                ));
-            }
             Some(status) => {
+                let code = status.code();
+                // Preserve the exit status that `script -e` exposed on Linux.
+                #[cfg(target_os = "linux")]
+                let code = if self.pty {
+                    code.or_else(|| status.signal().map(|signal| 128 + signal))
+                } else {
+                    code
+                };
+                if !status.success() {
+                    // Match the one-shot runner's canonical failure marker.
+                    out.push_str(&format!("Exit code: {}\n", code.unwrap_or(-1)));
+                }
                 out.push_str(&format!(
                     "[command session exited: {}]\n",
-                    status
-                        .code()
-                        .map(|code| format!("exit code {code}"))
+                    code.map(|code| format!("exit code {code}"))
                         .unwrap_or_else(|| "terminated by signal".to_string())
                 ));
             }
@@ -213,6 +219,7 @@ impl Session {
             libc::kill(-(self.pgid as libc::pid_t), libc::SIGKILL);
         }
         let _ = self.child.kill();
+        self.stop_pty_relay();
         self.wait_bounded(TERMINATE_WAIT);
     }
 
@@ -231,10 +238,20 @@ impl Session {
         }
     }
 
-    fn drain_readers(&self) {
+    fn drain_readers(&mut self) {
         let deadline = Instant::now() + Duration::from_millis(250);
         while self.readers.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
+        }
+        self.stop_pty_relay();
+    }
+
+    fn stop_pty_relay(&mut self) {
+        #[cfg(target_os = "linux")]
+        if self.pty {
+            // The pipe hangup stops the relay even if a descendant still has
+            // the slave open, so it cannot keep the master or thread alive.
+            self.stdin = None;
         }
     }
 }
@@ -332,42 +349,64 @@ pub(crate) fn start(
     }
 
     let mut cmd = if pty {
-        // macOS `script` allocates a PTY while keeping the child's stdin/stdout
-        // available to the session reader/writer threads. Use the same `sh -c`
-        // shape as the one-shot runner; `bash -lc` additionally sources login
-        // profiles and silently changes PATH/aliases between the two paths.
-        let mut cmd = Command::new("script");
-        cmd.arg("-q")
-            .arg("/dev/null")
-            .arg("sh")
-            .arg("-c")
-            .arg(command);
-        cmd
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        return Err("Persistent PTY sessions are unavailable on this platform".to_string());
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = Command::new("script");
+            cmd.args(["-q", "/dev/null", "sh", "-c", command]);
+            cmd
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // util-linux `script` starts its command in a separate session.
+            // Spawn the shell directly so its PTY group is the one we own.
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg0("sh").args(["-c", command]).env("SHELL", "/bin/sh");
+            cmd
+        }
     } else {
         crate::cmd::run::build_session_command(command, cwd)
             .map_err(|err| format!("Command session failed to build command: {err}"))?
     };
-    // The non-PTY builder already applied `cwd`; `script` is the wrapper that
-    // needs it on the outer process.
+    // The non-PTY builder already applied `cwd`.
     if pty && let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let stdout_buf = Arc::new(Mutex::new(StreamBuffer::default()));
+    let stderr_buf = Arc::new(Mutex::new(StreamBuffer::default()));
+    let pty_io = match pty {
+        #[cfg(target_os = "linux")]
+        true => Some(
+            wire_linux_pty(&mut cmd, Arc::clone(&stdout_buf))
+                .map_err(|err| format!("Command session PTY setup failed: {err}"))?,
+        ),
+        _ => {
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            None
+        }
+    };
     // Same environment contract as the one-shot runner: default non-interactive
     // (pager/editor/prompt suppression), PTY keeps terminal capabilities.
     crate::cmd::run::apply_session_env_policy(&mut cmd, pty);
     cmd.env(crate::ai::write_roots::AGENT_COMMAND_ENV, "1");
     #[cfg(unix)]
     unsafe {
-        // Give each session its own process group so reaping is transitive.
-        cmd.pre_exec(|| {
+        // Give each session its own process group so teardown reaches the
+        // command and any descendants that stay in that group.
+        cmd.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(std::io::Error::last_os_error());
             }
             #[cfg(target_os = "linux")]
-            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            {
+                let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                if pty && libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
             #[cfg(target_os = "macos")]
             let _ = proc_setpcontrol(PROC_SETPC_TERMINATE);
             Ok(())
@@ -381,32 +420,40 @@ pub(crate) fn start(
     // thread initializes Objective-C classes crashes the child.
     let mut child = crate::fork_guard::spawn(&mut cmd)
         .map_err(|err| format!("Command session failed to start: {err}"))?;
+    // Release the builder's slave fds so they cannot keep the PTY open.
+    drop(cmd);
     // `setsid()` in `pre_exec` makes the child a session leader, so its pid is
     // also its process-group id; `spawn` fails rather than silently continuing
     // when `setsid` fails.
     let pgid = child.id();
-    let stdin = child.stdin.take();
-    let stdout = match child.stdout.take() {
-        Some(stdout) => stdout,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Command session missing stdout pipe".to_string());
-        }
+    let (stdin, readers) = if let Some((stdin, readers)) = pty_io {
+        (Some(stdin), readers)
+    } else {
+        let stdin = child
+            .stdin
+            .take()
+            .map(|stdin| Box::new(stdin) as SessionInput);
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Command session missing stdout pipe".to_string());
+            }
+        };
+        let stderr = match child.stderr.take() {
+            Some(stderr) => stderr,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Command session missing stderr pipe".to_string());
+            }
+        };
+        let readers = Arc::new(AtomicUsize::new(2));
+        spawn_reader(stdout, Arc::clone(&stdout_buf), Arc::clone(&readers));
+        spawn_reader(stderr, Arc::clone(&stderr_buf), Arc::clone(&readers));
+        (stdin, readers)
     };
-    let stderr = match child.stderr.take() {
-        Some(stderr) => stderr,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("Command session missing stderr pipe".to_string());
-        }
-    };
-    let stdout_buf = Arc::new(Mutex::new(StreamBuffer::default()));
-    let stderr_buf = Arc::new(Mutex::new(StreamBuffer::default()));
-    let readers = Arc::new(AtomicUsize::new(2));
-    spawn_reader(stdout, Arc::clone(&stdout_buf), Arc::clone(&readers));
-    spawn_reader(stderr, Arc::clone(&stderr_buf), Arc::clone(&readers));
 
     let id = format!(
         "cmd-{}-{}",
@@ -417,6 +464,7 @@ pub(crate) fn start(
         child,
         pgid,
         owner_session_id: crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
+        #[cfg(target_os = "linux")]
         pty,
         stdin,
         stdout: stdout_buf,
@@ -587,6 +635,117 @@ pub(crate) fn shutdown_all_best_effort() {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn wire_linux_pty(
+    cmd: &mut Command,
+    stdout: Arc<Mutex<StreamBuffer>>,
+) -> io::Result<(SessionInput, Arc<AtomicUsize>)> {
+    // Set close-on-exec when opening both ends: a concurrent spawn must not
+    // inherit a PTY fd that could delay hangup or EOF.
+    let (master, slave) = unsafe {
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let master = libc::posix_openpt(flags | libc::O_NONBLOCK);
+        if master == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let master = File::from_raw_fd(master);
+        let fd = master.as_raw_fd();
+        if libc::grantpt(fd) == -1 || libc::unlockpt(fd) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut name = [0; libc::PATH_MAX as usize];
+        let err = libc::ptsname_r(fd, name.as_mut_ptr(), name.len());
+        if err != 0 {
+            return Err(io::Error::from_raw_os_error(err));
+        }
+        let slave = libc::open(name.as_ptr(), flags);
+        if slave == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        (master, File::from_raw_fd(slave))
+    };
+    cmd.stdin(slave.try_clone()?)
+        .stdout(slave.try_clone()?)
+        .stderr(slave);
+
+    // Retain the old pipe buffering: a write can fill more than the terminal
+    // queue can accept at once, especially while the command isn't reading.
+    let (input, writer) = io::pipe()?;
+    let readers = Arc::new(AtomicUsize::new(1));
+    let relay_readers = Arc::clone(&readers);
+    std::thread::Builder::new()
+        .name("command-session-pty".to_string())
+        .spawn(move || {
+            relay_linux_pty(master, input, &stdout);
+            relay_readers.fetch_sub(1, Ordering::Release);
+        })?;
+    Ok((Box::new(writer), readers))
+}
+
+#[cfg(target_os = "linux")]
+fn relay_linux_pty(mut master: File, input: PipeReader, stdout: &Mutex<StreamBuffer>) {
+    use io::ErrorKind::{Interrupted, WouldBlock};
+
+    let mut input = io::BufReader::new(input);
+    let mut fds = [
+        libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: 0,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: input.get_ref().as_raw_fd(),
+            events: 0,
+            revents: 0,
+        },
+    ];
+    let mut output = [0; 8192];
+    loop {
+        let pending = !input.buffer().is_empty();
+        fds[0].events = libc::POLLIN | if pending { libc::POLLOUT } else { 0 };
+        fds[1].events = if pending { 0 } else { libc::POLLIN };
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } == -1 {
+            if io::Error::last_os_error().kind() == Interrupted {
+                continue;
+            }
+            break;
+        }
+        if fds[1].revents & libc::POLLHUP != 0 {
+            break;
+        }
+        let ready = fds[0].revents;
+        let hung_up = ready & (libc::POLLHUP | libc::POLLERR) != 0;
+        if ready & libc::POLLIN != 0 || hung_up {
+            // Drain pending output on hangup; Linux reports EIO once the
+            // slave has closed and there are no more bytes to read.
+            match master.read(&mut output) {
+                Ok(0) => break,
+                Ok(n) => lock_or_recover(stdout).append(&output[..n]),
+                Err(err) if err.kind() == Interrupted => continue,
+                Err(err) if err.kind() == WouldBlock && !hung_up => (),
+                Err(_) => break,
+            }
+        }
+        if hung_up {
+            continue;
+        }
+        if fds[1].revents & libc::POLLIN != 0 {
+            match input.fill_buf() {
+                Ok(bytes) if !bytes.is_empty() => (),
+                Err(err) if err.kind() == Interrupted => continue,
+                _ => break,
+            }
+        }
+        if ready & libc::POLLOUT != 0 {
+            match master.write(input.buffer()) {
+                Ok(n) if n > 0 => input.consume(n),
+                Err(err) if matches!(err.kind(), Interrupted | WouldBlock) => (),
+                _ => break,
+            }
+        }
+    }
+}
+
 fn spawn_reader<R>(mut reader: R, buffer: Arc<Mutex<StreamBuffer>>, readers: Arc<AtomicUsize>)
 where
     R: Read + Send + 'static,
@@ -728,6 +887,127 @@ pub(crate) mod tests {
             combined.push_str(&poll_until(&id, "session closed", 10_000));
         }
         assert!(combined.contains("session closed"), "out: {combined}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pty_session_round_trips_input_and_exit_status() {
+        let _guard = test_guard();
+        let started = start(
+            "test -t 0 && test -t 1 && IFS= read -r line || exit 2\n\
+             printf 'GOT:<%s>\\n' \"$line\"\n\
+             exit 7",
+            None,
+            true,
+            None,
+            500,
+        )
+        .unwrap();
+        assert!(
+            started.contains("[command session running]"),
+            "out: {started}"
+        );
+        let id = session_id_of(&started);
+        let result = write_stdin(&id, "hello 'with spaces'\n", 5_000);
+        let _ = close(&id);
+        let out = result.unwrap();
+        assert!(out.starts_with("Exit code: 7\n"), "out: {out}");
+        assert!(out.contains("GOT:<hello 'with spaces'>"), "out: {out}");
+        assert!(out.contains("[session closed;"), "out: {out}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pty_session_accepts_input_limit_and_reports_signal_exit() {
+        let _guard = test_guard();
+        let mut out = start(
+            "test -t 2 && stty raw -echo || exit 2\n\
+             printf 'READING\\n'\n\
+             dd bs=16384 count=1 iflag=fullblock status=none | wc -c\n\
+             kill -TERM \"$$\"",
+            None,
+            true,
+            None,
+            0,
+        )
+        .unwrap();
+        let id = session_id_of(&out);
+        if !out.contains("READING") {
+            out.push_str(&poll_until(&id, "READING", 10_000));
+        }
+        assert!(out.contains("READING"), "out: {out}");
+
+        let mut input = "x".repeat(16 * 1024 + 1);
+        let error = write_stdin(&id, &input, 0).unwrap_err();
+        assert!(error.contains("16 KiB limit"), "error: {error}");
+        input.pop();
+        let out = write_stdin(&id, &input, 5_000).unwrap();
+        assert!(out.starts_with("Exit code: 143\n"), "out: {out}");
+        assert!(out.contains("16384"), "out: {out}");
+        assert!(out.contains("[session closed;"), "out: {out}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pty_close_kills_command_group_even_if_it_ignores_hangup() {
+        use std::io::Seek;
+
+        let _guard = test_guard();
+        let marker = format!("PTY_READY_{}", std::process::id());
+        // Closing a PTY master sends SIGHUP. Ignore it so the test proves
+        // process-group teardown, rather than relying on the terminal hangup.
+        let command = format!(
+            "trap '' HUP; sleep 30 & worker=$!; \
+             printf '{marker} %s %s\\n' \"$$\" \"$worker\"; wait \"$worker\""
+        );
+        let mut out = start(&command, None, true, None, 0).unwrap();
+        assert!(out.contains("[command session running]"), "out: {out}");
+        let id = session_id_of(&out);
+        if !out.contains(&marker) {
+            out.push_str(&poll_until(&id, &marker, 10_000));
+        }
+        let mut pids = out
+            .lines()
+            .find_map(|line| line.strip_prefix(&marker))
+            .unwrap_or_else(|| panic!("PTY command never reported readiness: {out}"))
+            .split_ascii_whitespace()
+            .map(|pid| pid.parse::<u32>().unwrap());
+        let launcher = lock_or_recover(&lookup_owned(&id).unwrap()).child.id();
+        let pids = [launcher, pids.next().unwrap(), pids.next().unwrap()];
+        // Keep the procfs descriptors open so polling cannot mistake a reused
+        // numeric PID for one of these processes.
+        let mut stats = pids.map(|pid| std::fs::File::open(format!("/proc/{pid}/stat")).unwrap());
+        let running_stat = |file: &mut std::fs::File| {
+            let mut stat = String::new();
+            match file.rewind().and_then(|()| file.read_to_string(&mut stat)) {
+                Ok(_) => {
+                    let (_, fields) = stat.rsplit_once(") ").unwrap();
+                    // A zombie is already dead; its adopter owns the reap.
+                    (!matches!(fields.as_bytes()[0], b'Z' | b'X')).then_some(stat)
+                }
+                Err(err) if err.raw_os_error() == Some(libc::ESRCH) => None,
+                Err(err) => panic!("could not read process status: {err}"),
+            }
+        };
+        let before = stats.each_mut().map(running_stat);
+        assert!(
+            before.iter().all(Option::is_some),
+            "not running: {before:?}"
+        );
+
+        assert!(close(&id).unwrap().contains("closed"));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let after = stats.each_mut().map(running_stat);
+            if after.iter().all(Option::is_none) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "PTY processes still running after close (PIDs {pids:?}): before {before:?}, after {after:?}"
+            );
+            std::thread::sleep(POLL_INTERVAL);
+        }
     }
 
     #[test]

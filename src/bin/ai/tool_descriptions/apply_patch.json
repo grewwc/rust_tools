@@ -1,17 +1,17 @@
 {
   "name": "apply_patch",
-  "description": "Apply SMALL localized edits to existing files (one file, a few hunks per call; batch hunks only when each anchor is unique). Supports line replacement, patch envelopes, and unified diffs. Never pass an archive path as patch_file; read current source.",
+  "description": "Prefer small, anchored edits (one file, a few hunks per call; batch hunks only when each anchor is unique). Supports line replacement, envelopes that update/add/delete files, and unified diffs (no file deletion). Targets can be absolute or relative to the effective working directory. Read current source; never use an archive as `patch_file`.",
   "first_use_guidance": "Guidance for later patches in this turn:\n- Keep each patch focused: one file, a few hunks, minimal context. When one file needs several localized edits, read the span once and batch them into ONE call only when every hunk has a unique anchor; for structurally similar blocks, patch one at a time with a distinctive anchor. Split larger edits into sequential calls; never batch unrelated files or hunks to 'save rounds'.\n- Copy source text exactly without `read_file` line prefixes; context lines must match.\n- For a single-line change prefer `*** Replace in line: <path>` (top-level section, fields per schema).\n- When a hunk fails to match, the error echoes the current file text in a `<<<PATCH_TEXT` block; rebuild the patch from that block instead of re-reading the file.\n- `*** Add File:` takes `+`-prefixed content; every `*** ...` header opens a new top-level section and is never nested.\n- Multi-file unified diffs split automatically, but unified diffs cannot delete files.",
   "parameters": {
     "type": "object",
     "properties": {
       "file_path": {
         "type": "string",
-        "description": "Absolute target for a single-file unified diff when its headers omit the file; `path` is an alias."
+        "description": "Absolute or cwd-relative target for a unified diff; `path` is an alias. If the diff has exactly one section with a header target, an explicit `file_path` must match that target. With multiple sections, each uses its own header target and `file_path` is ignored, even if all sections target the same path."
       },
       "patch": {
         "type": "string",
-      "description": "Inline edit in exactly one form: `*** Replace in line:` inside a `*** Begin Patch` envelope; an envelope with `*** Update/Add/Delete File:` sections and `@@` hunks; or a unified diff. No Markdown fences or no-op edits. `*** Replace in line:` takes three single-line fields: `anchor:` (unique substring of the target line), `old:` (exact substring to replace), `new:` (replacement; empty deletes `old`); for whole-line edits use a `*** Update File:` hunk with `@@`. Limit 8000 chars - split larger edits or pass a large patch via `patch_file`."
+      "description": "Inline patch: a unified diff or a `*** Begin Patch` / `*** End Patch` envelope with `*** Update File:`, `*** Add File:`, `*** Delete File:`, or `*** Replace in line:` sections. No Markdown fences or no-op edits. Use `@@` hunks for updates and `+`-prefixed content for adds. `*** Replace in line:` takes three single-line fields: `anchor:` (unique substring of the target line), `old:` (exact substring to replace), `new:` (replacement; empty deletes `old`). For whole-line edits use an update hunk. Limit 8000 chars; split larger edits or use `patch_file`."
       },
       "patch_file": {
         "type": "string",

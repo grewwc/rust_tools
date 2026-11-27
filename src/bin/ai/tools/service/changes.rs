@@ -847,15 +847,38 @@ pub(crate) fn handle_open_diff(args: &Value) -> Value {
 
     // An explicit patch path overrides the session-assets destination.
     if let Some(custom) = patch_file_arg {
-        let dest = std::path::PathBuf::from(custom);
-        // Require a writable root or registered isolated temporary file,
-        // matching FileStore::validate_write_access.
-        let in_allowed = crate::ai::tools::storage::file_store::path_within_allowed_roots(&dest);
+        let custom = std::path::Path::new(custom);
+        let dest = cwd.join(custom);
+        let kind = if editor_str.eq_ignore_ascii_case("auto") {
+            changes::configured_editor()
+        } else {
+            EditorKind::from_str(editor_str).unwrap_or_else(changes::configured_editor)
+        };
+        let (mut viewer, command) = match prepare_custom_patch_viewer(&dest, &kind) {
+            Ok(viewer) => viewer,
+            Err(error) => {
+                return json!({
+                    "ok": false,
+                    "error": error,
+                    "editor": kind.label(),
+                    "is_git_repo": is_git_repo,
+                });
+            }
+        };
+
+        // If the effective cwd is itself relative, let the root checker join
+        // the original request against it rather than adding the cwd twice.
+        let root_check_path = if dest.is_absolute() {
+            dest.as_path()
+        } else {
+            custom
+        };
+        let in_allowed =
+            crate::ai::tools::storage::file_store::path_within_allowed_roots(root_check_path);
         let is_registered =
             crate::ai::tools::storage::temp_registry::is_registered(&dest.display().to_string());
-        // Root validation resolves relative paths through effective_cwd. Absolute
-        // paths within the runtime temp directory are also authorized scratch.
-        let in_session_tmp = dest.is_absolute()
+        // Keep the scratch exception limited to explicitly absolute paths.
+        let in_session_tmp = custom.is_absolute()
             && dest.starts_with(
                 crate::ai::driver::runtime_ctx::temp_dir().unwrap_or_else(|_| std::env::temp_dir()),
             );
@@ -884,30 +907,21 @@ pub(crate) fn handle_open_diff(args: &Value) -> Value {
                 "is_git_repo": is_git_repo,
             });
         }
-        let kind = if editor_str.eq_ignore_ascii_case("auto") {
-            changes::configured_editor()
-        } else {
-            let normalized = if editor_str.eq_ignore_ascii_case("vscode") {
-                "code"
-            } else {
-                editor_str
-            };
-            EditorKind::from_str(normalized).unwrap_or_else(changes::configured_editor)
-        };
-        // Open directly because open_changes would ignore the explicit path.
-        let open_res = open_patch_path_with_editor(&dest, &kind);
-        return match open_res {
-            Ok(cmd) => json!({
+        return match viewer.spawn() {
+            Ok(_) => json!({
                 "ok": true,
                 "patch_file": dest.display().to_string(),
                 "editor": kind.label(),
                 "requested_editor": editor_str,
-                "command": cmd,
+                "command": command,
                 "is_git_repo": is_git_repo,
             }),
             Err(e) => json!({
                 "ok": false,
-                "error": e,
+                "error": format!(
+                    "failed to launch editor '{}': {e}",
+                    viewer.get_program().to_string_lossy(),
+                ),
                 "patch_file": dest.display().to_string(),
                 "editor": kind.label(),
                 "is_git_repo": is_git_repo,
@@ -1567,6 +1581,108 @@ mod snapshot_tests {
         std::fs::write(path, content).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn open_diff_resolves_relative_patch_against_task_cwd() {
+        const CHILD: &str = "RUST_TOOLS_OPEN_DIFF_CWD_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            with_change_session("open-diff-relative", |root| {
+                let path = root.join("file.rs");
+                write_mutation_log(&[test_entry(1, "t", path.to_str().unwrap(), None, None)]);
+                let patch = changes::combined_patch().unwrap();
+                let relative = "exports/changes.patch";
+                let dest = root.join(relative);
+                let result = handle_open_diff(&json!({
+                    "editor": "code",
+                    "patch_file": relative,
+                    "as_patch": true,
+                }));
+                assert!(
+                    !std::path::Path::new(relative).exists(),
+                    "patch was written under the process cwd: {result}"
+                );
+                assert_eq!(result["ok"], true, "{result}");
+                assert_eq!(result["patch_file"], dest.to_str().unwrap());
+                assert_eq!(result["command"], format!("code {}", dest.display()));
+                assert_eq!(std::fs::read_to_string(&dest).unwrap(), patch);
+
+                let config = std::env::var_os("CONFIGW_PATH").unwrap();
+                std::fs::write(
+                    config,
+                    format!("ai.sandbox.allowed_roots={}\n", dest.parent().unwrap().display()),
+                )
+                .unwrap();
+                crate::commonw::configw::refresh();
+                let result = handle_open_diff(&json!({
+                    "editor": "code",
+                    "patch_file": "outside.patch",
+                    "as_patch": true,
+                }));
+                assert_eq!(result["ok"], false, "{result}");
+                assert!(!root.join("outside.patch").exists());
+                assert!(!std::path::Path::new("outside.patch").exists());
+            });
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        // Isolate the process cwd, config, and viewer from the rest of the test suite.
+        let output = with_change_session("open-diff-process", |root| {
+            let viewer = root.join("code");
+            std::fs::write(&viewer, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&viewer, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let config = root.join("test.configw");
+            std::fs::write(&config, "").unwrap();
+            let test = format!(
+                "{}::open_diff_resolves_relative_patch_against_task_cwd",
+                module_path!().split_once("::").unwrap().1
+            );
+            crate::fork_guard::output(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", &test])
+                    .env(CHILD, "1")
+                    .env("CONFIGW_PATH", config)
+                    .env("PATH", root)
+                    .env("TMPDIR", root)
+                    .current_dir(root),
+            )
+            .unwrap()
+        });
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn open_diff_rejects_git_viewer_without_overwriting_custom_patch() {
+        with_change_session("open-diff-git-viewer", |root| {
+            let path = root.join("file.rs");
+            write_mutation_log(&[test_entry(1, "t", path.to_str().unwrap(), None, None)]);
+            let temp = crate::ai::driver::runtime_ctx::temp_dir().unwrap();
+            let dest = temp.join("existing.patch");
+            let original = "existing patch\n";
+            std::fs::write(&dest, original).unwrap();
+
+            let result = handle_open_diff(&json!({
+                "editor": "git",
+                "patch_file": dest,
+                "as_patch": true,
+            }));
+            assert_eq!(result["ok"], false, "{result}");
+            assert_eq!(std::fs::read_to_string(&dest).unwrap(), original);
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("git difftool cannot open a custom patch"),
+                "{result}"
+            );
+        });
+    }
+
     #[test]
     fn show_changes_window_filters_by_seq_time_path_and_provenance() {
         with_change_session("window", |root| {
@@ -1746,46 +1862,35 @@ mod snapshot_tests {
     }
 }
 
-fn open_patch_path_with_editor(
+fn prepare_custom_patch_viewer(
     patch_path: &std::path::Path,
     kind: &EditorKind,
-) -> Result<String, String> {
-    // Match storage::changes::open_patch while allowing an explicit path.
-    let patch_str = patch_path.display().to_string();
-    let (prog, args): (&str, Vec<String>) = match kind {
-        EditorKind::Vscode => ("code", vec![patch_str.clone()]),
-        EditorKind::Cursor => ("cursor", vec![patch_str.clone()]),
-        EditorKind::Idea => ("idea", vec!["diff".to_string(), patch_str.clone()]),
+) -> Result<(std::process::Command, String), &'static str> {
+    let (prog, subcommand) = match kind {
+        EditorKind::Vscode => ("code", None),
+        EditorKind::Cursor => ("cursor", None),
+        EditorKind::Idea => ("idea", Some("diff")),
         EditorKind::Git => {
-            return Err("git difftool requires a git work tree; use code/cursor/open".to_string());
+            return Err("git difftool cannot open a custom patch; use code/cursor/open");
         }
-        EditorKind::SystemOpen => {
-            #[cfg(target_os = "macos")]
-            {
-                ("open", vec![patch_str.clone()])
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                ("xdg-open", vec![patch_str.clone()])
-            }
-        }
-        EditorKind::Auto => {
-            #[cfg(target_os = "macos")]
-            {
-                ("open", vec![patch_str.clone()])
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                ("xdg-open", vec![patch_str.clone()])
-            }
+        EditorKind::SystemOpen | EditorKind::Auto => {
+            let prog = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            (prog, None)
         }
     };
-    let cmd_display = format!("{} {}", prog, args.join(" "));
-    std::process::Command::new(prog)
-        .args(&args)
+    let mut viewer = std::process::Command::new(prog);
+    viewer
+        .args(subcommand)
+        .arg(patch_path)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| format!("failed to launch editor '{}': {e}", prog))?;
-    Ok(cmd_display)
+        .stderr(std::process::Stdio::null());
+    let command = match subcommand {
+        Some(subcommand) => format!("{prog} {subcommand} {}", patch_path.display()),
+        None => format!("{prog} {}", patch_path.display()),
+    };
+    Ok((viewer, command))
 }

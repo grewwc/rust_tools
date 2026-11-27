@@ -80,7 +80,7 @@ fn read_file_status_target(args: &Value) -> Option<String> {
             "{}  lines {}..{}",
             short,
             offset,
-            offset + limit.saturating_sub(1)
+            offset.saturating_add(limit.saturating_sub(1))
         ));
     }
     Some(short)
@@ -96,6 +96,16 @@ inventory::submit!(ToolDisplayRegistration {
         status_target: Some(read_file_status_target),
     },
 });
+
+#[cfg(test)]
+#[test]
+fn read_file_range_saturates_in_terminal_status() {
+    let args = serde_json::json!({"file_path": "src/lib.rs", "offset": 5, "limit": u64::MAX});
+    assert_eq!(
+        read_file_status_target(&args).as_deref(),
+        Some("src/lib.rs  lines 5..18446744073709551615")
+    );
+}
 
 fn write_file_status_target(args: &Value) -> Option<String> {
     args.get("file_path")

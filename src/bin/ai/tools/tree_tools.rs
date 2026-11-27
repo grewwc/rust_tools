@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -39,11 +40,23 @@ inventory::submit!(ToolRegistration {
 });
 
 pub(crate) fn execute_tree(args: &Value) -> Result<String, String> {
+    execute_tree_with_reader(args, |dir| fs::read_dir(dir))
+}
+
+fn execute_tree_with_reader<I>(
+    args: &Value,
+    read_dir: impl Fn(&Path) -> io::Result<I>,
+) -> Result<String, String>
+where
+    I: Iterator<Item = io::Result<fs::DirEntry>>,
+{
     let path = args["path"].as_str().unwrap_or(".");
-    let max_depth = args["max_depth"].as_u64().unwrap_or(3).min(6) as usize;
-    let show_hidden = args["show_hidden"].as_bool().unwrap_or(false);
-    let dirs_only = args["dirs_only"].as_bool().unwrap_or(false);
-    let file_pattern = args["file_pattern"].as_str();
+    let options = TreeOptions {
+        max_depth: args["max_depth"].as_u64().unwrap_or(3).min(6) as usize,
+        show_hidden: args["show_hidden"].as_bool().unwrap_or(false),
+        dirs_only: args["dirs_only"].as_bool().unwrap_or(false),
+        glob_matcher: args["file_pattern"].as_str().map(GlobFilter::new),
+    };
 
     let cwd = crate::ai::driver::runtime_ctx::effective_cwd()
         .map_err(|e| format!("Failed to get cwd: {}", e))?;
@@ -58,8 +71,6 @@ pub(crate) fn execute_tree(args: &Value) -> Result<String, String> {
     if !root.is_dir() {
         return Err(format!("Not a directory: {}", root.display()));
     }
-
-    let glob_matcher = file_pattern.map(|pat| GlobFilter::new(pat));
 
     let mut output = String::new();
     let display_root = root
@@ -76,20 +87,10 @@ pub(crate) fn execute_tree(args: &Value) -> Result<String, String> {
     output.push('\n');
 
     let mut stats = TreeStats::default();
-    build_tree(
-        &root,
-        "",
-        0,
-        max_depth,
-        show_hidden,
-        dirs_only,
-        &glob_matcher,
-        &mut output,
-        &mut stats,
-    );
+    build_tree(&root, "", 0, &options, &read_dir, &mut output, &mut stats)?;
 
     output.push('\n');
-    if dirs_only {
+    if options.dirs_only {
         output.push_str(&format!("{} directories", stats.dir_count));
     } else {
         output.push_str(&format!(
@@ -100,8 +101,22 @@ pub(crate) fn execute_tree(args: &Value) -> Result<String, String> {
     if stats.truncated {
         output.push_str(" (truncated, too many entries)");
     }
+    if stats.incomplete {
+        // Keep the warning in the retained prefix when the tree is truncated.
+        output.insert_str(
+            0,
+            "[incomplete: some directories or entries could not be listed; counts are partial]\n",
+        );
+    }
 
     Ok(truncate_output(&output, MAX_OUTPUT_CHARS))
+}
+
+struct TreeOptions {
+    max_depth: usize,
+    show_hidden: bool,
+    dirs_only: bool,
+    glob_matcher: Option<GlobFilter>,
 }
 
 #[derive(Default)]
@@ -110,59 +125,73 @@ struct TreeStats {
     file_count: usize,
     total_entries: usize,
     truncated: bool,
+    incomplete: bool,
 }
 
-fn build_tree(
+fn build_tree<I>(
     dir: &Path,
     prefix: &str,
     depth: usize,
-    max_depth: usize,
-    show_hidden: bool,
-    dirs_only: bool,
-    glob_matcher: &Option<GlobFilter>,
+    options: &TreeOptions,
+    read_dir: &impl Fn(&Path) -> io::Result<I>,
     output: &mut String,
     stats: &mut TreeStats,
-) {
-    if depth >= max_depth || stats.total_entries >= MAX_ENTRIES {
+) -> Result<(), String>
+where
+    I: Iterator<Item = io::Result<fs::DirEntry>>,
+{
+    if depth >= options.max_depth || stats.total_entries >= MAX_ENTRIES {
         if stats.total_entries >= MAX_ENTRIES {
             stats.truncated = true;
         }
-        return;
+        return Ok(());
     }
 
-    let mut entries: Vec<DirEntry> = match fs::read_dir(dir) {
-        Ok(rd) => rd
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                let is_dir = e.path().is_dir();
-
-                if !show_hidden && name.starts_with('.') {
-                    return None;
-                }
-                if is_dir && SKIP_DIRS.contains(&name.as_str()) {
-                    return None;
-                }
-                if dirs_only && !is_dir {
-                    return None;
-                }
-                if !is_dir {
-                    if let Some(matcher) = glob_matcher {
-                        if !matcher.matches(&name) {
-                            return None;
-                        }
-                    }
-                }
-
-                Some(DirEntry {
-                    name,
-                    is_dir,
-                    path: e.path(),
-                })
-            })
-            .collect(),
-        Err(_) => return,
+    let mut listing_error = |error| {
+        if depth == 0 {
+            return Err(format!(
+                "Failed to list directory {}: {error}",
+                dir.display()
+            ));
+        }
+        stats.incomplete = true;
+        Ok(())
     };
+    let listing = match read_dir(dir) {
+        Ok(listing) => listing,
+        Err(error) => return listing_error(error),
+    };
+    let mut entries = Vec::new();
+    for entry in listing {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                listing_error(error)?;
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        let is_dir = path.is_dir();
+
+        if !options.show_hidden && name.starts_with('.') {
+            continue;
+        }
+        if is_dir && SKIP_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if options.dirs_only && !is_dir {
+            continue;
+        }
+        if !is_dir
+            && let Some(matcher) = &options.glob_matcher
+            && !matcher.matches(&name)
+        {
+            continue;
+        }
+
+        entries.push(DirEntry { name, is_dir, path });
+    }
 
     entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
         (true, false) => std::cmp::Ordering::Less,
@@ -190,18 +219,17 @@ fn build_tree(
                 &entry.path,
                 &format!("{}{}", prefix, child_prefix),
                 depth + 1,
-                max_depth,
-                show_hidden,
-                dirs_only,
-                glob_matcher,
+                options,
+                read_dir,
                 output,
                 stats,
-            );
+            )?;
         } else {
             stats.file_count += 1;
             output.push_str(&format!("{}{}{}\n", prefix, connector, entry.name));
         }
     }
+    Ok(())
 }
 
 struct DirEntry {
@@ -272,6 +300,74 @@ mod tests {
         assert!(output.contains("4 files"), "should count 4 files");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_tree_reports_root_listing_errors() {
+        let dir = make_temp_dir("root_error");
+        let args = serde_json::json!({"path": dir});
+        let results = [true, false].map(|fail_to_open| {
+            execute_tree_with_reader(&args, |path| {
+                assert_eq!(path, dir);
+                let error = io::Error::new(io::ErrorKind::PermissionDenied, "listing denied");
+                if fail_to_open {
+                    Err(error)
+                } else {
+                    Ok(std::iter::once(Err(error)))
+                }
+            })
+        });
+        let no_listing = execute_tree_with_reader(
+            &serde_json::json!({"path": dir, "max_depth": 0}),
+            |_| -> io::Result<fs::ReadDir> { panic!("max_depth=0 must not attempt a listing") },
+        );
+        fs::remove_dir_all(&dir).unwrap();
+
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(error.contains(&dir.display().to_string()), "{error}");
+            assert!(error.contains("listing denied"), "{error}");
+        }
+        assert!(no_listing.unwrap().ends_with("0 directories, 0 files"));
+    }
+
+    #[test]
+    fn test_tree_reports_subtree_listing_errors_even_when_output_is_truncated() {
+        let dir = make_temp_dir("subtree_error");
+        let partial = dir.join("partial");
+        let readable = dir.join("readable");
+        fs::create_dir(&partial).unwrap();
+        fs::create_dir(&readable).unwrap();
+        fs::write(partial.join("partial-child.txt"), "").unwrap();
+        fs::write(readable.join("readable-child.txt"), "").unwrap();
+        let padding = "x".repeat(200);
+        for i in 0..=MAX_OUTPUT_CHARS / padding.len() {
+            fs::write(dir.join(format!("{padding}{i}")), "").unwrap();
+        }
+
+        let args = serde_json::json!({"path": dir});
+        let outputs = [true, false].map(|fail_to_open| {
+            execute_tree_with_reader(&args, |path| {
+                if path == partial && fail_to_open {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                let mut entries: Vec<_> = fs::read_dir(path)?.collect();
+                if path == partial {
+                    entries.insert(0, Err(io::ErrorKind::PermissionDenied.into()));
+                }
+                Ok(entries.into_iter())
+            })
+        });
+        fs::remove_dir_all(&dir).unwrap();
+
+        for (fail_to_open, output) in [true, false].into_iter().zip(outputs) {
+            let output = output.unwrap();
+            assert!(output.starts_with("[incomplete:"));
+            assert!(output.ends_with("\n... (output truncated)"));
+            assert!(output.contains("partial/"));
+            assert!(output.contains("readable-child.txt"));
+            assert_eq!(output.contains("partial-child.txt"), !fail_to_open);
+        }
     }
 
     #[test]

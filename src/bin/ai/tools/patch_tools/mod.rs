@@ -481,9 +481,10 @@ fn execute_apply_patch_impl(args: &Value, mut emit: impl FnMut(&str)) -> Result<
         Err(err) if header_target.paths.len() > 1 => {
             return Err(format!("multi-file unified diff could not be split: {err}"));
         }
-        Err(_) => None, // 无文件头（裸 hunks 靠 file_path 定位）：单文件路径
+        Err(_) => None, // Bare hunks use the single-file path with file_path.
     };
     if let Some(sections) = multi_file_sections {
+        // Split diffs use each section's header target and ignore file_path.
         emit(&format!(
             "parsing multi-file unified diff ({} file(s))",
             sections.len()

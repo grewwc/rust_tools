@@ -1,6 +1,6 @@
 {
   "name": "delete_skill",
-  "description": "Delete one user skill by name from the configured skills directory (single .skill file or directory package). Builtin skills are compiled in and cannot be removed. If both `<name>.skill` and the `<name>/` package exist, both are removed permanently. Fails when no matching skill exists.",
+  "description": "Permanently delete a user skill from the configured skills directory. Removes both `<name>.skill` and `<name>/` if present; fails if neither exists. Builtin skills cannot be removed. First obtain a fresh `decision_receipt` with `target_tool=delete_skill` and exact `target_args={\"name\":\"<name>\"}`, omitting `source_path`. Pass the receipt ID as `decision_receipt_id`.",
   "parameters": {
     "type": "object",
     "properties": {

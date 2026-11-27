@@ -1,6 +1,6 @@
 {
   "name": "task_cancel",
-  "description": "Cancel one or more still-running asynchronously spawned subagent tasks (from task_spawn). Preflights the whole batch: if any active task has live progress within the last 60 seconds, rejects the call and cancels nothing unless force is true. Check task_status and keep waiting while progress advances. Use force only for superseded or no-longer-needed work, never to shorten a wait. Terminates the subagent process and fills its result slot with a 'cancelled' terminal result carrying cancel_reason separately from error and preserving available partial output. Collect that result with task_wait or task_status before integration and resource cleanup.",
+  "description": "Cancel running async tasks from `task_spawn`. Without `force`, one active task with progress less than 60 seconds old blocks the entire batch. Check `task_status` and keep waiting while progress advances. Cancellation terminates the task and publishes a `cancelled` result with available partial output and `cancel_reason` instead of `error`. Collect it with `task_wait` or `task_status` to release resources before integration.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -9,7 +9,7 @@
         "items": {
           "type": "string"
         },
-        "description": "Array of async subagent task ids (from task_spawn) to cancel."
+        "description": "IDs from `task_spawn` to cancel."
       },
       "reason": {
         "type": "string",
@@ -18,7 +18,7 @@
       "force": {
         "type": "boolean",
         "default": false,
-        "description": "Bypass the recent-progress guard only when work is superseded or no longer needed. Never use force to shorten a wait. Without force, one active task with progress less than 60 seconds old rejects the entire batch."
+        "description": "Bypass the recent-progress guard only for superseded or no-longer-needed work, never to shorten a wait."
       }
     },
     "required": [

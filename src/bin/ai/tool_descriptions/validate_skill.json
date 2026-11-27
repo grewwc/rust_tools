@@ -1,6 +1,6 @@
 {
   "name": "validate_skill",
-  "description": "Validate a skill definition without saving anything. Pass the exact arguments you intend to give save_skill; returns valid plus warnings, or an error listing every problem. Checks package paths and `from` import sources, but not target conflicts (an existing file or package at the target, `overwrite=false`), which `save_skill` reports itself.",
+  "description": "Validate a complete skill definition with `name` and `prompt` without writing or inheriting stored fields. Returns success with any warnings or lists validation errors. Checks package paths and `from` imports, not target conflicts such as an existing target with `overwrite=false`. Preview partial updates with `save_skill(dry_run=true)`.",
   "parameters": {
     "type": "object",
     "properties": {

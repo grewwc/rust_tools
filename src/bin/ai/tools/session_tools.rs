@@ -10,6 +10,7 @@
 //! group is loaded on demand.
 
 use std::io::Read;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -190,28 +191,54 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…(+{} chars)", &s[..end], s[end..].chars().count())
 }
 
-/// Excerpt around the first match of a lowercase `needle`, with more context
-/// after the match; the window uses byte offsets adjusted to UTF-8 boundaries.
-fn snippet_around(text: &str, needle: &str) -> String {
-    let lower = text.to_lowercase();
-    match lower.find(needle) {
-        Some(pos) => {
-            let start = pos.saturating_sub(SNIPPET_WINDOW / 3);
-            let end = (pos + needle.len() + SNIPPET_WINDOW).min(text.len());
-            let start = (0..=start).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
-            let end = (end..=text.len()).find(|&i| text.is_char_boundary(i)).unwrap_or(text.len());
-            let mut out = String::new();
-            if start > 0 {
-                out.push('…');
-            }
-            out.push_str(&text[start..end]);
-            if end < text.len() {
-                out.push('…');
-            }
-            out
-        }
-        None => truncate(text, SNIPPET_WINDOW),
+fn matching_snippet(text: &str, needle: &str) -> Option<String> {
+    text.to_lowercase()
+        .find(needle)
+        .map(|start| snippet_around(text, start..start + needle.len()))
+}
+
+/// Map a non-empty match in `text.to_lowercase()` back to the original text,
+/// including the whole original character when a match covers only part of its lowercase form.
+fn original_match_range(text: &str, lower_match: Range<usize>) -> Range<usize> {
+    if text
+        .as_bytes()
+        .get(..lower_match.end)
+        .is_some_and(|prefix| prefix.is_ascii())
+    {
+        return lower_match;
     }
+
+    let mut start = 0;
+    let mut lower_end = 0;
+    for (offset, ch) in text.char_indices() {
+        if lower_end <= lower_match.start {
+            start = offset;
+        }
+        // The contextual final-sigma mapping in str::to_lowercase has the
+        // same byte width as char::to_lowercase; only the widths matter here.
+        lower_end += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if lower_end >= lower_match.end {
+            return start..offset + ch.len_utf8();
+        }
+    }
+    unreachable!("match range must be within the lowercase text");
+}
+
+/// Excerpt around a lowercase match, with more context after it. The window
+/// is measured in original-text bytes and adjusted to UTF-8 boundaries.
+fn snippet_around(text: &str, lower_match: Range<usize>) -> String {
+    let matched = original_match_range(text, lower_match);
+    let start = text.floor_char_boundary(matched.start.saturating_sub(SNIPPET_WINDOW / 3));
+    let end = text.ceil_char_boundary((matched.end + SNIPPET_WINDOW).min(text.len()));
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(&text[start..end]);
+    if end < text.len() {
+        out.push('…');
+    }
+    out
 }
 
 fn truncate_output(out: &str) -> String {
@@ -279,9 +306,23 @@ fn is_textish(path: &Path) -> bool {
     }
 }
 
+type AssetHit = (String, usize, String);
+
+fn search_assets(root: &Path, needle: &str) -> Vec<AssetHit> {
+    let mut hits = Vec::new();
+    collect_asset_hits(root, root, needle, 0, &mut hits);
+    hits
+}
+
 /// Walk `<session>.assets/` (depth- and size-bounded) and collect text files
 /// containing `needle`, with per-file hit counts for ranking.
-fn collect_asset_hits(root: &Path, dir: &Path, needle: &str, depth: usize, hits: &mut Vec<(String, usize, String)>) {
+fn collect_asset_hits(
+    root: &Path,
+    dir: &Path,
+    needle: &str,
+    depth: usize,
+    hits: &mut Vec<AssetHit>,
+) {
     if depth > MAX_ASSET_DEPTH || hits.len() >= MAX_ASSET_FILES {
         return;
     }
@@ -315,14 +356,16 @@ fn collect_asset_hits(root: &Path, dir: &Path, needle: &str, depth: usize, hits:
                 continue;
             }
             let text = String::from_utf8_lossy(&buf);
-            let count = text.to_lowercase().matches(needle).count();
-            if count > 0 {
+            let lower = text.to_lowercase();
+            let mut matches = lower.match_indices(needle);
+            if let Some((start, matched)) = matches.next() {
                 let rel = path
                     .strip_prefix(root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .to_string();
-                hits.push((rel, count, snippet_around(&text, needle)));
+                let snippet = snippet_around(&text, start..start + matched.len());
+                hits.push((rel, 1 + matches.count(), snippet));
             }
         }
     }
@@ -503,53 +546,63 @@ fn execute_session_search(args: &Value) -> Result<String, String> {
         .ok_or("Missing 'session_id' parameter")?;
     let query = args["query"].as_str().ok_or("Missing 'query' parameter")?;
     let max_results = args["max_results"].as_u64().unwrap_or(20).min(100) as usize;
-    let needle = query.to_lowercase();
-    if needle.is_empty() {
+    if query.is_empty() {
         return Err("'query' must not be empty".to_string());
     }
 
     let store = current_store()?;
-    let file = resolve_session_file(&store, session_id)?;
+    search_session(&store, session_id, query, max_results, search_assets)
+}
+
+fn search_session(
+    store: &SessionStore,
+    session_id: &str,
+    query: &str,
+    max_results: usize,
+    load_asset_hits: impl FnOnce(&Path, &str) -> Vec<AssetHit>,
+) -> Result<String, String> {
+    let file = resolve_session_file(store, session_id)?;
+    if max_results == 0 {
+        return Ok(wrap_session_snapshot(
+            "session_search",
+            session_id,
+            "-- 0 match(es) shown (max_results=0; search not run)",
+        ));
+    }
+
+    let needle = query.to_lowercase();
     let mut out = String::new();
     let mut count = 0usize;
-
     let messages = read_all_messages_sqlite_read_only(&file).map_err(|e| e.to_string())?;
     for (index, message) in messages.iter().enumerate().rev() {
         if count >= max_results {
             break;
         }
         let text = content_to_text(&message.content);
-        let reasoning = model_reasoning(message);
-        let body_hit = text.to_lowercase().contains(&needle);
-        let reasoning_hit =
-            !body_hit && reasoning.is_some_and(|r| r.to_lowercase().contains(&needle));
-        if body_hit || reasoning_hit {
-            let snippet = if body_hit {
-                snippet_around(&text, &needle)
-            } else {
-                snippet_around(reasoning.unwrap_or(""), &needle)
-            };
-            let tag = if reasoning_hit { " reasoning" } else { "" };
-            out.push_str(&format!(
-                "canonical #{index} [{}{}]: {}\n",
-                message.role,
-                tag,
-                snippet
-            ));
-            count += 1;
-        }
+        let (snippet, tag) = if let Some(snippet) = matching_snippet(&text, &needle) {
+            (snippet, "")
+        } else if let Some(snippet) =
+            model_reasoning(message).and_then(|reasoning| matching_snippet(reasoning, &needle))
+        {
+            (snippet, " reasoning")
+        } else {
+            continue;
+        };
+        out.push_str(&format!(
+            "canonical #{index} [{}{tag}]: {snippet}\n",
+            message.role
+        ));
+        count += 1;
     }
 
-    let assets = store.session_assets_dir(session_id);
-    let mut asset_hits: Vec<(String, usize, String)> = Vec::new();
-    collect_asset_hits(&assets, &assets, &needle, 0, &mut asset_hits);
-    asset_hits.sort_by(|a, b| b.1.cmp(&a.1));
-    for (path, hits, snippet) in asset_hits {
-        if count >= max_results {
-            break;
+    if count < max_results {
+        let assets = store.session_assets_dir(session_id);
+        let mut asset_hits = load_asset_hits(&assets, &needle);
+        asset_hits.sort_by(|a, b| b.1.cmp(&a.1));
+        for (path, hits, snippet) in asset_hits.into_iter().take(max_results - count) {
+            out.push_str(&format!("assets {path} ({hits} hit(s)): {snippet}\n"));
+            count += 1;
         }
-        out.push_str(&format!("assets {path} ({hits} hit(s)): {snippet}\n"));
-        count += 1;
     }
 
     if count == 0 {
@@ -613,10 +666,113 @@ mod tests {
             "a".repeat(SNIPPET_WINDOW * 3),
             "b".repeat(SNIPPET_WINDOW * 3)
         );
-        let snippet = snippet_around(&text, "dddd");
+        let snippet = matching_snippet(&text, "dddd").unwrap();
         assert!(snippet.contains("dddd"));
         assert!(snippet.starts_with('…'), "long text must be cut on the left");
         assert!(snippet.ends_with('…'), "long text must be cut on the right");
+    }
+
+    #[test]
+    fn snippet_around_maps_expanding_lowercase_offsets() {
+        let text = format!("{}TARGET{}", "İ".repeat(120), "b".repeat(200));
+        let expected = format!("…{}TARGET{}…", "İ".repeat(20), "b".repeat(120));
+        assert_eq!(matching_snippet(&text, "target").unwrap(), expected);
+
+        // A match can also start inside the lowercase expansion of one character.
+        let text = format!("{}İ{}", "a".repeat(80), "b".repeat(200));
+        let expected = format!("…{}İ{}…", "a".repeat(40), "b".repeat(120));
+        assert_eq!(matching_snippet(&text, "\u{0307}").unwrap(), expected);
+
+        // Matching still uses whole-string lowercasing, including final sigma.
+        let text = format!("{} ΟΣ end", "İ".repeat(120));
+        assert!(matching_snippet(&text, "ος").unwrap().contains("ΟΣ"));
+        assert!(matching_snippet(&text, "οσ").is_none());
+    }
+
+    fn search_test_store() -> (PathBuf, SessionStore) {
+        let root =
+            std::env::temp_dir().join(format!("session_search_test_{}", uuid::Uuid::new_v4()));
+        let store = SessionStore::new(&root.join("history-file"));
+        store.ensure_root_dir().unwrap();
+        (root, store)
+    }
+
+    #[test]
+    fn session_search_zero_stops_after_validating_reference() {
+        let (root, store) = search_test_store();
+        // The existing file resolves successfully but cannot supply canonical messages.
+        std::fs::write(store.session_history_file("present"), b"not a database").unwrap();
+        let no_assets = |_: &Path, _: &str| panic!("zero results must not scan assets");
+        let missing = search_session(&store, "missing", "needle", 0, no_assets);
+        let invalid = search_session(&store, "../invalid", "needle", 0, no_assets);
+        let zero = search_session(&store, "present", "needle", 0, no_assets);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(missing.unwrap_err().contains("does not exist"));
+        assert!(invalid.unwrap_err().contains("session id must contain"));
+        assert_eq!(
+            zero.unwrap(),
+            wrap_session_snapshot(
+                "session_search",
+                "present",
+                "-- 0 match(es) shown (max_results=0; search not run)",
+            )
+        );
+    }
+
+    #[test]
+    fn session_search_full_page_skips_asset_scan() {
+        let (root, store) = search_test_store();
+        let messages = serde_json::from_value::<Vec<crate::ai::history::Message>>(serde_json::json!([
+            {"role": "assistant", "content": "older", "reasoning_content": "NEEDLE reason"},
+            {"role": "assistant", "content": "newest <NEEDLE>", "reasoning_content": "needle unused"},
+        ]))
+        .unwrap();
+        crate::ai::history::append_history_messages(
+            &store.session_history_file("present"),
+            &messages,
+        )
+        .unwrap();
+        let assets = store.session_assets_dir("present");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(
+            assets.join("hit.txt"),
+            format!("{}NEEDLE needle", "İ".repeat(120)),
+        )
+        .unwrap();
+
+        let scans = std::cell::Cell::new(0);
+        let load_assets = |path: &Path, needle: &str| {
+            scans.set(scans.get() + 1);
+            search_assets(path, needle)
+        };
+        let full = search_session(&store, "present", "Needle", 1, load_assets);
+        let scans_at_full = scans.get();
+        let partial = search_session(&store, "present", "Needle", 3, load_assets);
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(
+            scans_at_full, 0,
+            "a full canonical page must not scan assets"
+        );
+        assert_eq!(
+            scans.get(),
+            1,
+            "scan assets only to fill the rest of a page"
+        );
+        assert_eq!(
+            full.unwrap(),
+            wrap_session_snapshot(
+                "session_search",
+                "present",
+                "canonical #1 [assistant]: newest <NEEDLE>\n-- 1 match(es)",
+            )
+        );
+        let partial = partial.unwrap();
+        assert!(partial.contains("canonical #0 [assistant reasoning]: NEEDLE reason"));
+        let (before_asset, asset) = partial.split_once("assets hit.txt (2 hit(s)):").unwrap();
+        assert!(before_asset.contains("canonical #0"));
+        assert!(asset.contains("NEEDLE needle"), "{asset}");
     }
 
     #[test]

@@ -1,20 +1,20 @@
 {
   "name": "open_diff",
-  "description": "Open the current session's diffs in an external editor: `git diff` plus the session mutation log in a git repo, the patch file alone otherwise. Returns the patch file path and the editor command used.",
+  "description": "Open a diff in an external editor. Prefer a nonempty session mutation patch, otherwise fall back to Git. A patch containing only unavailable-snapshot notices still counts as nonempty and suppresses the Git fallback. Returns the editor command and patch path, if applicable.",
   "parameters": {
     "type": "object",
     "properties": {
       "editor": {
         "type": "string",
-        "description": "Preferred editor. 'auto' (default) auto-detects: code → cursor → git difftool (in a git repo) → open. Examples: 'code', 'cursor', 'idea', 'git', 'open', 'auto'."
+        "description": "Viewer: `code`, `cursor`, `idea`, `git`, or `open`. `auto` (default) uses the configured viewer if set. Otherwise, a custom patch uses the system viewer; default-path detection tries code, cursor, Git difftool in a worktree, then the system viewer. Git difftool compares the working tree with the index (unstaged changes only), not the exported patch. It does not show staged-only changes even if the patch contains them."
       },
       "patch_file": {
         "type": "string",
-        "description": "Optional custom output path for the combined patch file. When omitted a file under the session assets directory is created."
+        "description": "Custom patch destination; overwrites an existing file. Relative paths resolve against the effective working directory. Use a writable root, an absolute session-temp path, or a registered temp file. Defaults to session assets (runtime temp without a session). Ignored if a before/after comparison opens. Git difftool cannot open custom patches."
       },
       "as_patch": {
         "type": "boolean",
-        "description": "When true, open the single combined patch file (default: from config ai.diff.open_patch_file). When false, attempt per-file before/after `code --diff` panes (only for VS Code/Cursor)."
+        "description": "Defaults to `ai.diff.open_patch_file` when set. Set false to try a before/after comparison for one changed session file with complete snapshots and VS Code or Cursor explicitly selected or configured. With the default patch path, VS Code can still compare one file even when true."
       }
     },
     "required": []

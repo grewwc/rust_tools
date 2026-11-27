@@ -1,6 +1,6 @@
 {
   "name": "send_side_note",
-  "description": "Send guidance to any running subagent owned by the current process and session. Notes are queued without interrupting the active run, then injected before its next model iteration or prepended to the next follow-up prompt that resumes its session. Notes awaiting a resume survive completion or cancellation until that continuation.",
+  "description": "Queue guidance without interrupting the subagent. Live backends inject it before the next model iteration or drop it if the task ends first. Only deferred-continuation backends retain notes after completion or cancellation, prepending them on the next `task_spawn` resume via `backend_continue_from`.",
   "parameters": {
     "type": "object",
     "properties": {

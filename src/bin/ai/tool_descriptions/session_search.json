@@ -1,6 +1,6 @@
 {
   "name": "session_search",
-  "description": "Search one session's context (read-only): canonical messages (newest first; `reasoning_content` is searched too, and reported as 'reasoning' unless the body itself matches) plus text files under its assets directory (overflow archives, checkpoints). Returns snippets around matches. Use to check whether a topic, tool, or fact appears in another session before reading it in full. `max_results` is a single budget shared by canonical messages and asset files, and canonical matches are counted first — when it is exhausted, no further matches are printed, even though the asset files are still scanned.",
+  "description": "Find snippets in one session (read-only). Search canonical messages newest first. If slots remain under `max_results`, scan text assets such as overflow archives with limited traversal depth, skipping files whose metadata reports a size above the limit. Matches in model reasoning are labeled 'reasoning' only if the message body does not match. Results are quoted with `| ` prefixes and `<` escaped as `\\u003C`.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -10,11 +10,11 @@
       },
       "query": {
         "type": "string",
-        "description": "Substring to search for (case-insensitive)."
+        "description": "Nonempty, case-insensitive substring."
       },
       "max_results": {
         "type": "integer",
-        "description": "Maximum matches to return (default 20, max 100; 0 stops immediately).",
+        "description": "Maximum hits to return (default 20, max 100). At 0, validate the session reference and return no hits without searching.",
         "minimum": 0,
         "maximum": 100
       }
