@@ -2482,6 +2482,67 @@ fn search_overflow_description_stays_in_sync_with_implementation() {
         "is_regex description must state the case-insensitive default: {is_regex_desc}"
     );
 
+    // The documented recipes must name the roots the implementation actually
+    // searches. `summary-sources/` holds originals an incremental summary
+    // removed, so the "recent original result" recipe (`kind:'evidence'`) only
+    // works if the kind description files it under evidence; listing it under
+    // derived alone sends the model down a zero-hit path.
+    let kind_desc = schema["parameters"]["properties"]["kind"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    let (evidence_desc, derived_desc) = kind_desc
+        .split_once("derived:")
+        .expect("kind description must list evidence then derived");
+    assert!(
+        evidence_desc.contains("evidence:") && evidence_desc.contains("summary-sources/"),
+        "kind description must file summary-sources/ under evidence: {kind_desc}"
+    );
+    assert!(
+        derived_desc.contains("pruned-folds/"),
+        "kind description must list pruned-folds/ under derived: {kind_desc}"
+    );
+
+    // scope=history must advertise the preserved user turns it searches, and
+    // file_pattern must document the glob grammar it accepts and the syntax it
+    // rejects, so a zero-hit result is never blamed on a pattern the tool
+    // silently treated as a literal.
+    let scope_desc = schema["parameters"]["properties"]["scope"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    let (history_desc, _) = scope_desc
+        .split_once("tool_outputs:")
+        .expect("scope description must list history then tool_outputs");
+    assert!(
+        history_desc.contains("history:")
+            && history_desc.contains("user-overflow-preserved/")
+            && history_desc.contains("summary-sources/"),
+        "scope description must list the history roots: {scope_desc}"
+    );
+    let file_pattern_desc = schema["parameters"]["properties"]["file_pattern"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        file_pattern_desc.contains("**")
+            && file_pattern_desc.contains("[...]")
+            && file_pattern_desc.contains("{...}"),
+        "file_pattern description must document '**' and the rejected '[...]'/{{...}}': {file_pattern_desc}"
+    );
+    let guidance = schema["first_use_guidance"].as_str().unwrap_or_default();
+    assert!(
+        guidance.contains("could not be read"),
+        "first_use_guidance must say the footer discloses unreadable files: {guidance}"
+    );
+    // The footer names each failed phase separately; a refused directory must
+    // not be described as one unreadable file, so the guidance has to say so.
+    assert!(
+        guidance.contains("could not be opened") && guidance.contains("inspected"),
+        "first_use_guidance must say the footer discloses unopenable paths and uninspected entries: {guidance}"
+    );
+    assert!(
+        guidance.contains("directories") && guidance.contains("not searched"),
+        "first_use_guidance must say refused directories leave their contents unsearched: {guidance}"
+    );
+
     // The parameter set is a stable model-facing contract: silently adding or
     // removing a parameter must fail this test rather than change the surface
     // the model can call.

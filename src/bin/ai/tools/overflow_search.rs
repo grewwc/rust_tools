@@ -11,6 +11,9 @@
 //! - `folded-tool-groups/`: request-projection copies of wholly folded tool-call
 //!   groups (high-precision tool results appear as spill stubs or as full-text
 //!   copies kept verbatim at fold time; lossy results may be reduced to a summary)
+//! - `pruned-folds/`: exact copies of folded tool-round notes taken right before
+//!   an explicit prune (projection copies; written by
+//!   `history/compress/folded_prune.rs`)
 //! - `internal-note-overflow/`: internal context notes trimmed by budget
 //! - `context-checkpoints/`: assistant-derived checkpoint bodies (unverified)
 //! - `tool-overflow/`: verbatim oversized live tool results
@@ -81,6 +84,14 @@ fn read_archive_text(archive: &archive_files::ArchiveRoot, path: &Path) -> Optio
     read_archive_text_versioned(archive, path, true).map(|(content, _)| content)
 }
 
+/// One verified read of an archive file. `content` is `None` for a non-UTF-8
+/// body; `hash` is set only by a hashed read.
+struct ArchiveBody {
+    content: Option<Arc<str>>,
+    version: overflow_cache::FileVersion,
+    hash: Option<[u8; 32]>,
+}
+
 /// Same as `read_archive_text`, plus the file/session-root version the content
 /// corresponds to — the identity observed on the safe-open descriptor. A cache
 /// hit only ever returns a body stored under exactly this version, so the
@@ -90,12 +101,28 @@ fn read_archive_text_versioned(
     path: &Path,
     use_cache: bool,
 ) -> Option<(Arc<str>, overflow_cache::FileVersion)> {
-    // Always open through the session-bound safe path (O_NOFOLLOW on every
-    // component) before touching the cache: a body must never be served for a
-    // path the safe reader would refuse, so a symlink swap can never bypass
-    // the boundary through a cached copy. The descriptor also yields the
-    // version the cache is keyed on, tying the body to the file actually
-    // opened.
+    let ArchiveBody {
+        content, version, ..
+    } = read_archive_body(archive, path, use_cache, false)?;
+    Some((content?, version))
+}
+
+/// Always open through the session-bound safe path (O_NOFOLLOW on every
+/// component) before touching the cache: a body must never be served for a
+/// path the safe reader would refuse, so a symlink swap can never bypass
+/// the boundary through a cached copy. The descriptor also yields the
+/// version the cache is keyed on, tying the body to the file actually
+/// opened.
+///
+/// A hashed read never consults the cache and additionally returns the SHA-256
+/// of the raw bytes, including for a non-UTF-8 body. Cursor snapshots use it so
+/// one read serves both the scan and the archive fingerprint.
+fn read_archive_body(
+    archive: &archive_files::ArchiveRoot,
+    path: &Path,
+    use_cache: bool,
+    hash_content: bool,
+) -> Option<ArchiveBody> {
     // A concurrent rewrite can tear the read, mixing old and new content that
     // the pre-read identity would mislabel. Retry a bounded number of times,
     // then treat the file as unreadable instead of returning a mislabeled body.
@@ -114,24 +141,36 @@ fn read_archive_text_versioned(
         };
         // Cursor snapshots read fresh bodies: rapid rewrites can share every
         // metadata field on filesystems whose timestamp updates are coalesced.
-        if use_cache {
-            if let Some(cached) = overflow_cache::cached_text(path, version) {
-                return Some((cached, version));
-            }
+        if use_cache && let Some(cached) = overflow_cache::cached_text(path, version) {
+            return Some(ArchiveBody {
+                content: Some(cached),
+                version,
+                hash: None,
+            });
         }
         // Preserve full-file manual search semantics. Output is bounded
         // separately; scan work and resident hit metadata are not bounded by
         // automatic-recall limits. A fresh budget on each read prevents earlier
         // files hiding later ones.
         let mut remaining_bytes = usize::MAX;
-        let Some((content, after)) =
-            archive.read_opened_text(file, usize::MAX, &mut remaining_bytes)
+        let Some((bytes, after)) =
+            archive.read_opened_bytes(file, usize::MAX, &mut remaining_bytes)
         else {
             return None;
         };
         if after != before {
             continue;
         }
+        let hash = hash_content.then(|| Sha256::digest(&bytes).into());
+        #[cfg(test)]
+        FULL_READS.with(|count| count.set(count.get() + 1));
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Some(ArchiveBody {
+                content: None,
+                version,
+                hash,
+            });
+        };
         // Test-only seam: let a test rewrite the file inside the read-to-store
         // window, proving the cache binds a body only to the identity observed on
         // the descriptor that produced it.
@@ -141,10 +180,22 @@ fn read_archive_text_versioned(
                 hook();
             }
         });
-        overflow_cache::store_text(path, version, &content);
-        return Some((Arc::from(content.as_str()), version));
+        overflow_cache::store_text(path, version, &text);
+        return Some(ArchiveBody {
+            content: Some(Arc::from(text.as_str())),
+            version,
+            hash,
+        });
     }
     None
+}
+
+// Test-only: full body reads performed on this thread, so a test can pin how
+// often one request re-reads the corpus. Thread-local like the hooks below;
+// fixtures stay below the parallel-scan threshold so every read lands here.
+#[cfg(test)]
+thread_local! {
+    static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Test-only seam: a hook fired once after pass A/B completes and before
@@ -227,8 +278,9 @@ const SURROUNDING_CONTEXT_HINT: &str =
 enum SearchScope {
     /// All session archive content.
     All,
-    /// Folded message archives: overflow-history.md and the raw records behind
-    /// compressed summary increments (summary-sources/).
+    /// Original messages: overflow-history.md, the raw records behind
+    /// compressed summary increments (summary-sources/), and preserved user
+    /// turns (user-overflow-preserved/).
     History,
     /// Tool snapshots, folded groups, internal notes, and checkpoint bodies.
     ToolOutputs,
@@ -341,18 +393,32 @@ const ARCHIVE_SOURCES: &[(&str, ArchiveSource)] = &[
     ("user-overflow-preserved", ArchiveSource::Preserved),
     ("image-overflow-preserved", ArchiveSource::Preserved),
     ("folded-tool-groups", ArchiveSource::Folded),
+    ("pruned-folds", ArchiveSource::Folded),
     ("internal-note-overflow", ArchiveSource::InternalNote),
     (SOURCE_DIR, ArchiveSource::Summary),
     ("context-checkpoints", ArchiveSource::Checkpoint),
 ];
 
 impl ArchiveSource {
-    fn kind(self) -> SearchKind {
-        match self {
-            Self::ToolOutput | Self::History | Self::Preserved => SearchKind::Evidence,
-            Self::Folded | Self::InternalNote | Self::Summary | Self::Checkpoint => {
-                SearchKind::Derived
-            }
+    /// Whether files of this source are searchable under `kind`.
+    ///
+    /// `summary-sources/` holds the raw messages an incremental summary removed,
+    /// so it is original evidence that happens to sit behind a derived summary.
+    /// It answers to both kinds: classifying it as derived only made the
+    /// documented "recent original result" recipe (`kind:'evidence'`) miss every
+    /// original that path had archived.
+    fn matches_kind(self, kind: SearchKind) -> bool {
+        match (self, kind) {
+            (_, SearchKind::All) => true,
+            (
+                Self::ToolOutput | Self::History | Self::Preserved | Self::Summary,
+                SearchKind::Evidence,
+            ) => true,
+            (
+                Self::Folded | Self::InternalNote | Self::Summary | Self::Checkpoint,
+                SearchKind::Derived,
+            ) => true,
+            _ => false,
         }
     }
 
@@ -552,6 +618,12 @@ fn parse_search_params<'a>(args: &'a Value) -> Result<OverflowSearchParams<'a>, 
     if options.match_mode == MatchMode::Phrase && args["is_regex"].as_bool().unwrap_or(false) {
         return Err("match='phrase' requires is_regex=false; use match='any' for a regex.".into());
     }
+    let file_pattern = args["file_pattern"].as_str();
+    // Reject an unsupported glob before any archive access, like the other
+    // parameter errors, instead of letting it exclude every file silently.
+    if let Some(pattern) = file_pattern.map(str::trim).filter(|p| !p.is_empty()) {
+        glob_to_regex(pattern)?;
+    }
     Ok(OverflowSearchParams {
         query,
         is_regex: args["is_regex"].as_bool().unwrap_or(false),
@@ -563,7 +635,7 @@ fn parse_search_params<'a>(args: &'a Value) -> Result<OverflowSearchParams<'a>, 
             .as_u64()
             .unwrap_or(50)
             .clamp(1, MAX_MATCHES as u64) as usize,
-        file_pattern: args["file_pattern"].as_str(),
+        file_pattern,
         scope: match args["scope"].as_str() {
             None => SearchScope::All,
             Some(raw) => SearchScope::parse(raw)?,
@@ -821,18 +893,36 @@ fn add_cjk_bigram_patterns(
     Ok(())
 }
 
-/// Minimal glob → regex translation for `file_pattern` ("*", "?", literals).
-fn glob_to_regex(glob: &str) -> Regex {
+/// Glob → regex translation for `file_pattern`.
+///
+/// `*` and `**` both match across directory separators (the archive-relative
+/// path is matched whole, so a single `*` already reaches into subdirectories)
+/// and `?` matches one character. Character classes and brace groups are not
+/// supported and are rejected: matching them literally made a pattern such as
+/// `f[0-9].txt` exclude every file while looking like a filter that merely had
+/// no hits.
+fn glob_to_regex(glob: &str) -> Result<Regex, String> {
     let mut body = String::from("^");
-    for ch in glob.chars() {
+    let mut chars = glob.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            '*' => body.push_str(".*"),
+            '*' => {
+                while chars.peek() == Some(&'*') {
+                    chars.next();
+                }
+                body.push_str(".*");
+            }
             '?' => body.push('.'),
+            '[' | '{' => {
+                return Err(format!(
+                    "Invalid file_pattern '{glob}': character classes [...] and brace groups {{...}} are not supported; use '*' or '**' (both match across directories) and '?' instead."
+                ));
+            }
             c => body.push_str(&regex::escape(&c.to_string())),
         }
     }
     body.push('$');
-    Regex::new(&body).expect("glob_to_regex always builds a valid regex")
+    Regex::new(&body).map_err(|error| format!("Invalid file_pattern '{glob}': {error}"))
 }
 
 // ─── Scanning & scoring ──────────────────────────────────────────────────────
@@ -887,8 +977,13 @@ struct ScoredFile {
 }
 
 /// Iterates concrete archive files without automatic-recall candidate/depth caps.
+/// The result also lists enumerated paths that could not be opened or classified;
+/// the corpus builder discloses the ones the caller's filters would have selected.
 #[cfg(unix)]
-fn collect_files(archive: &archive_files::ArchiveRoot, root: &Path) -> Vec<PathBuf> {
+fn collect_files(
+    archive: &archive_files::ArchiveRoot,
+    root: &Path,
+) -> archive_files::CollectedFiles {
     // Enumeration and content reads share the held session directory boundary;
     // checking a canonical path before read_dir would still allow symlink swaps.
     archive.collect_files_unbounded(root)
@@ -897,17 +992,30 @@ fn collect_files(archive: &archive_files::ArchiveRoot, root: &Path) -> Vec<PathB
 // Preserve the path-based fallback on platforms without the Unix directory
 // descriptor primitives. Containment here is best-effort, not race-safe.
 #[cfg(not(unix))]
-fn collect_files(archive: &archive_files::ArchiveRoot, root: &Path) -> Vec<PathBuf> {
+fn collect_files(
+    archive: &archive_files::ArchiveRoot,
+    root: &Path,
+) -> archive_files::CollectedFiles {
+    use archive_files::{ChildEntry, CollectedFiles, EntryKind};
+    let mut collected = CollectedFiles::default();
     let Ok(metadata) = fs::symlink_metadata(root) else {
-        return Vec::new();
+        return collected;
     };
     if metadata.file_type().is_symlink() {
-        return Vec::new();
+        collected.unopened.push(ChildEntry {
+            path: root.to_path_buf(),
+            kind: EntryKind::Other,
+        });
+        return collected;
     }
     if metadata.is_file() {
-        return vec![root.to_path_buf()];
+        collected.files.push(root.to_path_buf());
+        return collected;
     }
-    let mut out: Vec<PathBuf> = Vec::new();
+    if !metadata.is_dir() {
+        collected.uninspected.push(root.to_path_buf());
+        return collected;
+    }
     let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
     let mut visited: FxHashSet<PathBuf> = FxHashSet::default();
     while let Some(dir) = stack.pop() {
@@ -925,17 +1033,28 @@ fn collect_files(archive: &archive_files::ArchiveRoot, root: &Path) -> Vec<PathB
         names.sort();
         for path in names {
             let Ok(metadata) = fs::symlink_metadata(&path) else {
+                collected.unopened.push(ChildEntry {
+                    path,
+                    kind: EntryKind::Unknown,
+                });
                 continue;
             };
-            if metadata.is_dir() {
+            if metadata.file_type().is_symlink() {
+                collected.unopened.push(ChildEntry {
+                    path,
+                    kind: EntryKind::Other,
+                });
+            } else if metadata.is_dir() {
                 stack.push(path);
             } else if metadata.is_file() {
-                out.push(path);
+                collected.files.push(path);
+            } else {
+                collected.uninspected.push(path);
             }
         }
     }
-    out.sort();
-    out
+    collected.files.sort();
+    collected
 }
 
 fn path_matches_glob(path: &Path, root: &Path, archive_root: &Path, glob: Option<&Regex>) -> bool {
@@ -983,10 +1102,13 @@ fn scan_thread_count() -> usize {
 /// unreadable or held no matching line; `df_contrib` carries the per-pattern
 /// hit flags that feed document frequencies (only when the file had hits);
 /// `unreadable` keeps the zero-hit answer honest about what was probed.
+/// `fingerprint` is the version and content hash observed by a hashed (cursor)
+/// read, including for a non-UTF-8 body the scan could not search.
 struct PerFileScan {
     scan: Option<FileScan>,
     df_contrib: Option<Vec<bool>>,
     unreadable: bool,
+    fingerprint: Option<(overflow_cache::FileVersion, [u8; 32])>,
 }
 
 /// Test view of `compute_hits_for_source` with preserved-evidence provenance.
@@ -1147,20 +1269,34 @@ fn compute_hits_for_source(
 /// Scans one candidate archive file. A worker holds at most one full file body
 /// at a time; raw hits retain metadata and interned normalized matching text
 /// for exact duplicate comparisons after the body is released.
+///
+/// With `hashed` (cursor mode) the read is fresh and yields the version and
+/// content hash the archive fingerprint needs, so the fingerprint costs no
+/// second full read of every candidate.
 fn scan_one_file(
     archive: &archive_files::ArchiveRoot,
     root_idx: usize,
     file: &Path,
     query: &CompiledQuery,
-    use_cache: bool,
+    hashed: bool,
 ) -> PerFileScan {
     // Unreadable, unsafe, or non-UTF-8 files were not searched;
     // exclude them from the corpus size used by IDF.
-    let Some((content, version)) = read_archive_text_versioned(archive, file, use_cache) else {
+    let Some(body) = read_archive_body(archive, file, !hashed, hashed) else {
         return PerFileScan {
             scan: None,
             df_contrib: None,
             unreadable: true,
+            fingerprint: None,
+        };
+    };
+    let fingerprint = body.hash.map(|hash| (body.version, hash));
+    let Some(content) = body.content else {
+        return PerFileScan {
+            scan: None,
+            df_contrib: None,
+            unreadable: true,
+            fingerprint,
         };
     };
     let source = archive_source(file, archive.path());
@@ -1170,6 +1306,7 @@ fn scan_one_file(
             scan: None,
             df_contrib: None,
             unreadable: false,
+            fingerprint,
         };
     }
     PerFileScan {
@@ -1177,12 +1314,13 @@ fn scan_one_file(
             root_idx,
             source,
             display_path: file.to_string_lossy().to_string(),
-            version,
+            version: body.version,
             hits,
             total_lines,
         }),
         df_contrib: Some(file_term_hits),
         unreadable: false,
+        fingerprint,
     }
 }
 
@@ -1192,6 +1330,9 @@ struct ScanAggregate {
     df: Vec<usize>,
     files_seen: usize,
     files_unreadable: usize,
+    /// Per-candidate version and content hash, aligned with the candidate
+    /// list; collected only for a hashed (cursor) scan, `None` otherwise.
+    fingerprints: Option<Vec<Option<(overflow_cache::FileVersion, [u8; 32])>>>,
 }
 
 fn fold_scan_result(aggregate: &mut ScanAggregate, result: PerFileScan) {
@@ -1199,6 +1340,9 @@ fn fold_scan_result(aggregate: &mut ScanAggregate, result: PerFileScan) {
         aggregate.files_unreadable += 1;
     } else {
         aggregate.files_seen += 1;
+    }
+    if let Some(fingerprints) = &mut aggregate.fingerprints {
+        fingerprints.push(result.fingerprint);
     }
     let Some(scan) = result.scan else { return };
     if let Some(contrib) = result.df_contrib {
@@ -1222,19 +1366,20 @@ fn scan_candidates(
     candidates: &[(usize, PathBuf)],
     query: &CompiledQuery,
     parallel: bool,
-    use_cache: bool,
+    hashed: bool,
 ) -> ScanAggregate {
     let mut aggregate = ScanAggregate {
         scans: Vec::new(),
         df: vec![0; query.patterns.len()],
         files_seen: 0,
         files_unreadable: 0,
+        fingerprints: hashed.then(Vec::new),
     };
     if !parallel || candidates.len() <= 1 {
         for &(root_idx, ref file) in candidates {
             fold_scan_result(
                 &mut aggregate,
-                scan_one_file(archive, root_idx, file, query, use_cache),
+                scan_one_file(archive, root_idx, file, query, hashed),
             );
         }
         return aggregate;
@@ -1249,7 +1394,7 @@ fn scan_candidates(
                     chunk
                         .iter()
                         .map(|&(root_idx, ref file)| {
-                            scan_one_file(archive, root_idx, file, query, use_cache)
+                            scan_one_file(archive, root_idx, file, query, hashed)
                         })
                         .collect::<Vec<PerFileScan>>()
                 })
@@ -1273,17 +1418,39 @@ fn run_overflow_search(
     run_overflow_search_inner(assets_dir, params, None)
 }
 
+/// What the search did not read, so an absence claim is bounded by the part of
+/// the corpus that was actually searched. Every count covers only paths the
+/// caller's filters would have selected, so the disclosure describes this
+/// search rather than the whole tree. Each field names the phase that failed:
+/// a refused directory must never be reported as one unreadable file.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct SearchDisclosure {
+    /// Candidates that opened but whose body could not be read as text.
+    files_unreadable: usize,
+    /// Enumerated paths whose open failed; includes `dirs_unopenable`.
+    paths_unopenable: usize,
+    /// Unopenable paths the parent listing reported as directories. Their
+    /// contents were never enumerated, so the number of missed files is unknown.
+    dirs_unopenable: usize,
+    /// Paths that opened but could not be classified: descriptor metadata
+    /// failed, or the entry is neither a regular file nor a directory.
+    files_uninspected: usize,
+}
+
 struct CandidateCorpus {
     roots: Vec<(usize, PathBuf)>,
     candidates: Vec<(usize, PathBuf)>,
     files_excluded_by_pattern: usize,
     files_excluded_by_kind: usize,
+    /// Enumerated paths the caller's filters would have selected but that never
+    /// became readable candidates, split by the phase that failed.
+    disclosure: SearchDisclosure,
 }
 
 fn collect_candidate_corpus(
     archive: &archive_files::ArchiveRoot,
     params: &OverflowSearchParams<'_>,
-) -> CandidateCorpus {
+) -> Result<CandidateCorpus, String> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if params.scope != SearchScope::ToolOutputs {
         roots.push(archive.path().join("overflow-history.md"));
@@ -1294,6 +1461,10 @@ fn collect_candidate_corpus(
         // name comes from the writer, so renaming it cannot silently hide the
         // directory again.
         roots.push(archive.path().join(SOURCE_DIR));
+        // Preserved user turns are the user's original wording. A search for
+        // what the user asked must not miss them merely because the turn was
+        // preserved instead of folded into overflow-history.md.
+        roots.push(archive.path().join("user-overflow-preserved"));
     }
     if params.scope != SearchScope::History {
         roots.extend(
@@ -1301,12 +1472,12 @@ fn collect_candidate_corpus(
                 .iter()
                 .map(|name| archive.path().join(name)),
         );
+        // Exact pre-prune copies of folded tool-round notes: projection text
+        // of tool activity, so they sit with the other folded groups.
+        roots.push(archive.path().join("pruned-folds"));
     }
     if params.scope == SearchScope::All {
-        roots.extend(
-            ["user-overflow-preserved", "image-overflow-preserved"]
-                .map(|name| archive.path().join(name)),
-        );
+        roots.push(archive.path().join("image-overflow-preserved"));
     }
     let roots: Vec<(usize, PathBuf)> = roots
         .into_iter()
@@ -1318,35 +1489,61 @@ fn collect_candidate_corpus(
     // empty, filtered away, or unreadable instead of implying absence.
     let mut files_excluded_by_pattern: usize = 0;
     let mut files_excluded_by_kind: usize = 0;
+    let mut disclosure = SearchDisclosure::default();
 
     // Compiled once: the glob is fixed for the whole search. A pattern that
     // trims to empty is treated as "no filter" — an empty glob would only match
     // a bare relative path "" (the History scope's file root) and silently
     // exclude every file under a directory root.
     let pattern_filter = params.file_pattern.map(str::trim).filter(|p| !p.is_empty());
-    let glob = pattern_filter.map(glob_to_regex);
+    let glob = pattern_filter.map(glob_to_regex).transpose()?;
+    // Whether a path the caller never got to read would have been selected.
+    let would_select = |path: &Path, root: &Path| {
+        path_matches_glob(path, root, archive.path(), glob.as_ref())
+            && (params.options.kind == SearchKind::All
+                || archive_source(path, archive.path()).matches_kind(params.options.kind))
+    };
 
     for (root_idx, root) in &roots {
-        for file in collect_files(&archive, root) {
+        let collected = collect_files(&archive, root);
+        for file in collected.files {
             if !path_matches_glob(&file, root, archive.path(), glob.as_ref()) {
                 files_excluded_by_pattern += 1;
                 continue;
             }
             if params.options.kind != SearchKind::All
-                && archive_source(&file, archive.path()).kind() != params.options.kind
+                && !archive_source(&file, archive.path()).matches_kind(params.options.kind)
             {
                 files_excluded_by_kind += 1;
                 continue;
             }
             candidates.push((*root_idx, file));
         }
+        // A path that could not be opened never became a candidate. Count it
+        // only when the caller's filters would have selected it, and keep the
+        // listed kind so a refused directory is disclosed as one.
+        for entry in collected.unopened {
+            if !would_select(&entry.path, root) {
+                continue;
+            }
+            disclosure.paths_unopenable += 1;
+            disclosure.dirs_unopenable +=
+                usize::from(entry.kind == archive_files::EntryKind::Directory);
+        }
+        for path in collected.uninspected {
+            if !would_select(&path, root) {
+                continue;
+            }
+            disclosure.files_uninspected += 1;
+        }
     }
-    CandidateCorpus {
+    Ok(CandidateCorpus {
         roots,
         candidates,
         files_excluded_by_pattern,
         files_excluded_by_kind,
-    }
+        disclosure,
+    })
 }
 
 fn fingerprint_bytes(hash: &mut Sha256, bytes: &[u8]) {
@@ -1354,15 +1551,35 @@ fn fingerprint_bytes(hash: &mut Sha256, bytes: &[u8]) {
     hash.update(bytes);
 }
 
-/// Hash every filtered candidate's safe-open version and fresh content, even
-/// when it has no hits or is not UTF-8. Content hashes distinguish rewrites
-/// whose timestamps alias. Refuse pagination when a candidate cannot be read.
-/// Repeating discovery/versioning after rendering detects additions, removals,
-/// and changes during the request without retaining archive bodies or state.
-fn archive_fingerprint(
-    archive: &archive_files::ArchiveRoot,
-    corpus: &CandidateCorpus,
-) -> Result<[u8; 32], String> {
+/// Folds one candidate's path, safe-open version, and content hash into the
+/// archive fingerprint. Shared by the scan-derived and the fresh re-read paths
+/// so both hash the same bytes for the same archive state.
+fn fingerprint_candidate(
+    hash: &mut Sha256,
+    root_idx: usize,
+    path: &Path,
+    version: &overflow_cache::FileVersion,
+    content_hash: [u8; 32],
+) {
+    hash.update((root_idx as u64).to_le_bytes());
+    fingerprint_bytes(hash, path.as_os_str().as_encoded_bytes());
+    hash.update(version.len.to_le_bytes());
+    let (negative, duration) = match version.mtime.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => (false, duration),
+        Err(error) => (true, error.duration()),
+    };
+    hash.update([u8::from(negative)]);
+    hash.update(duration.as_secs().to_le_bytes());
+    hash.update(duration.subsec_nanos().to_le_bytes());
+    hash.update(version.dev.to_le_bytes());
+    hash.update(version.ino.to_le_bytes());
+    hash.update(version.ctime_sec.to_le_bytes());
+    hash.update(version.ctime_nsec.to_le_bytes());
+    hash.update(content_hash);
+}
+
+/// Archive identity and root list, shared by both fingerprint paths.
+fn fingerprint_preamble(archive: &archive_files::ArchiveRoot, corpus: &CandidateCorpus) -> Sha256 {
     let mut hash = Sha256::new();
     fingerprint_bytes(&mut hash, archive.path().as_os_str().as_encoded_bytes());
     let (root_dev, root_ino) = archive.root_identity();
@@ -1373,25 +1590,56 @@ fn archive_fingerprint(
         hash.update((*index as u64).to_le_bytes());
         fingerprint_bytes(&mut hash, root.as_os_str().as_encoded_bytes());
     }
-    let mut candidates: Vec<_> = corpus.candidates.iter().collect();
-    candidates.sort();
-    hash.update((candidates.len() as u64).to_le_bytes());
-    for (root_idx, path) in candidates {
-        hash.update((*root_idx as u64).to_le_bytes());
-        fingerprint_bytes(&mut hash, path.as_os_str().as_encoded_bytes());
-        let (file, version) = archive.open_versioned(path).ok_or(STALE_CURSOR)?;
-        hash.update(version.len.to_le_bytes());
-        let (negative, duration) = match version.mtime.duration_since(std::time::UNIX_EPOCH) {
-            Ok(duration) => (false, duration),
-            Err(error) => (true, error.duration()),
-        };
-        hash.update([u8::from(negative)]);
-        hash.update(duration.as_secs().to_le_bytes());
-        hash.update(duration.subsec_nanos().to_le_bytes());
-        hash.update(version.dev.to_le_bytes());
-        hash.update(version.ino.to_le_bytes());
-        hash.update(version.ctime_sec.to_le_bytes());
-        hash.update(version.ctime_nsec.to_le_bytes());
+    hash
+}
+
+/// Candidate indices in root-then-path order: the order both fingerprint
+/// paths hash in, independent of how the corpus was collected.
+fn sorted_candidate_indices(corpus: &CandidateCorpus) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..corpus.candidates.len()).collect();
+    order.sort_unstable_by(|&a, &b| corpus.candidates[a].cmp(&corpus.candidates[b]));
+    order
+}
+
+/// Archive fingerprint derived from the hashed scan pass: every filtered
+/// candidate's safe-open version and content, including zero-hit and non-UTF-8
+/// files. Refuse pagination when a candidate could not be read.
+fn archive_fingerprint_from_scan(
+    archive: &archive_files::ArchiveRoot,
+    corpus: &CandidateCorpus,
+    fingerprints: &[Option<(overflow_cache::FileVersion, [u8; 32])>],
+) -> Result<[u8; 32], String> {
+    let mut hash = fingerprint_preamble(archive, corpus);
+    let order = sorted_candidate_indices(corpus);
+    hash.update((order.len() as u64).to_le_bytes());
+    for index in order {
+        let (root_idx, path) = &corpus.candidates[index];
+        let (version, content_hash) = fingerprints
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or(STALE_CURSOR)?;
+        fingerprint_candidate(&mut hash, *root_idx, path, version, *content_hash);
+    }
+    Ok(hash.finalize().into())
+}
+
+/// Fresh re-read of every filtered candidate's safe-open version and content,
+/// even when it has no hits or is not UTF-8. Content hashes distinguish
+/// rewrites whose timestamps alias. Refuse pagination when a candidate cannot
+/// be read. Repeating discovery/versioning after rendering detects additions,
+/// removals, and changes during the request without retaining archive bodies
+/// or state.
+fn archive_fingerprint(
+    archive: &archive_files::ArchiveRoot,
+    corpus: &CandidateCorpus,
+) -> Result<[u8; 32], String> {
+    let mut hash = fingerprint_preamble(archive, corpus);
+    let (root_dev, root_ino) = archive.root_identity();
+    let order = sorted_candidate_indices(corpus);
+    hash.update((order.len() as u64).to_le_bytes());
+    for index in order {
+        let (root_idx, path) = &corpus.candidates[index];
+        let (file, before) = archive.open_versioned(path).ok_or(STALE_CURSOR)?;
         if !file.metadata().map_err(|_| STALE_CURSOR)?.is_file() {
             return Err(STALE_CURSOR.into());
         }
@@ -1400,7 +1648,7 @@ fn archive_fingerprint(
         let mut bytes_read = 0u64;
         // Concurrent appends must invalidate the snapshot rather than extend
         // hashing indefinitely beyond the descriptor's observed length.
-        let mut reader = file.take(version.len.saturating_add(1));
+        let mut reader = file.take(before.len.saturating_add(1));
         loop {
             let count = reader.read(&mut buffer).map_err(|_| STALE_CURSOR)?;
             if count == 0 {
@@ -1410,10 +1658,28 @@ fn archive_fingerprint(
             content_hash.update(&buffer[..count]);
         }
         let (_, after) = archive.open_versioned(path).ok_or(STALE_CURSOR)?;
-        if after != version || bytes_read != version.len {
+        if after != before || bytes_read != before.len {
             return Err(STALE_CURSOR.into());
         }
-        hash.update(content_hash.finalize());
+        #[cfg(test)]
+        FULL_READS.with(|count| count.set(count.get() + 1));
+        let version = overflow_cache::FileVersion {
+            len: before.len,
+            mtime: before.mtime,
+            dev: before.dev,
+            ino: before.ino,
+            ctime_sec: before.ctime_sec,
+            ctime_nsec: before.ctime_nsec,
+            root_dev,
+            root_ino,
+        };
+        fingerprint_candidate(
+            &mut hash,
+            *root_idx,
+            path,
+            &version,
+            content_hash.finalize().into(),
+        );
     }
     Ok(hash.finalize().into())
 }
@@ -1424,7 +1690,7 @@ fn verify_archive_fingerprint(
     expected: [u8; 32],
 ) -> Result<(), String> {
     let archive = archive_files::ArchiveRoot::new(assets_dir).ok_or(STALE_CURSOR)?;
-    let corpus = collect_candidate_corpus(&archive, params);
+    let corpus = collect_candidate_corpus(&archive, params)?;
     if archive_fingerprint(&archive, &corpus)? != expected {
         return Err(STALE_CURSOR.into());
     }
@@ -1453,11 +1719,20 @@ fn run_overflow_search_inner(
             params,
             format!(
                 "No matches found: the session archive root is missing or unavailable; nothing was scanned.\n{}",
-                search_footer(&[], params, 0, 0, 0, assets_dir, false)
+                search_footer(
+                    &[],
+                    params,
+                    0,
+                    0,
+                    0,
+                    SearchDisclosure::default(),
+                    assets_dir,
+                    false
+                )
             ),
         ));
     };
-    let corpus = collect_candidate_corpus(&archive, params);
+    let corpus = collect_candidate_corpus(&archive, params)?;
     if corpus.roots.is_empty() {
         if matches!(params.cursor, Some(CursorInput::Resume(_))) {
             return Err(STALE_CURSOR.into());
@@ -1467,44 +1742,62 @@ fn run_overflow_search_inner(
             format!(
                 "No matches found in the session archive for query: '{}'. Nothing was scanned: this session has no archive content yet, since files appear here only after content is moved out of context.\n{}",
                 params.query,
-                search_footer(&[], params, 0, 0, 0, archive.path(), false)
+                search_footer(
+                    &[],
+                    params,
+                    0,
+                    0,
+                    0,
+                    SearchDisclosure::default(),
+                    archive.path(),
+                    false
+                )
             ),
         ));
     }
-    let archive_hash = if params.cursor.is_some() {
-        Some(archive_fingerprint(&archive, &corpus)?)
-    } else {
-        None
-    };
-    if let Some(CursorInput::Resume(cursor)) = &params.cursor {
-        if Some(cursor.archive) != archive_hash {
-            return Err(STALE_CURSOR.into());
-        }
-    }
-    let CandidateCorpus {
-        roots,
-        candidates,
-        files_excluded_by_pattern,
-        files_excluded_by_kind,
-    } = corpus;
     let pattern_filter = params.file_pattern.map(str::trim).filter(|p| !p.is_empty());
     let query = CompiledQuery::compile(params)?;
     let patterns = &query.patterns;
 
     // Pass A scans the full corpus; cursors limit selection/rendering only.
-    let parallel = force_parallel.unwrap_or_else(|| parallel_scan_enabled(candidates.len()));
+    // In cursor mode the same fresh read yields each candidate's version and
+    // content hash, so the archive fingerprint needs no separate full read.
+    let cursor_mode = params.cursor.is_some();
+    let parallel = force_parallel.unwrap_or_else(|| parallel_scan_enabled(corpus.candidates.len()));
     let ScanAggregate {
         mut scans,
         df,
         files_seen,
         files_unreadable,
-    } = scan_candidates(
-        &archive,
-        &candidates,
-        &query,
-        parallel,
-        params.cursor.is_none(),
-    );
+        fingerprints,
+    } = scan_candidates(&archive, &corpus.candidates, &query, parallel, cursor_mode);
+    // Enumeration-phase gaps were counted before the scan; read-phase gaps
+    // come from it. Both are disclosed the same way, by the phase that failed.
+    let mut disclosure = corpus.disclosure;
+    disclosure.files_unreadable = files_unreadable;
+
+    let archive_hash = if cursor_mode {
+        let hash = archive_fingerprint_from_scan(
+            &archive,
+            &corpus,
+            &fingerprints.expect("a hashed scan collects fingerprints"),
+        )?;
+        if let Some(CursorInput::Resume(cursor)) = &params.cursor {
+            if cursor.archive != hash {
+                return Err(STALE_CURSOR.into());
+            }
+        }
+        Some(hash)
+    } else {
+        None
+    };
+    let CandidateCorpus {
+        roots,
+        candidates: _,
+        files_excluded_by_pattern,
+        files_excluded_by_kind,
+        disclosure: _,
+    } = corpus;
 
     if scans.is_empty() {
         if matches!(params.cursor, Some(CursorInput::Resume(_))) {
@@ -1533,11 +1826,9 @@ fn run_overflow_search_inner(
             }
             None => String::new(),
         };
-        let unreadable_note = if files_unreadable > 0 {
-            format!("; {files_unreadable} file(s) were unreadable or unsafe to read")
-        } else {
-            String::new()
-        };
+        // Unreadable, unopenable, and uninspected paths are disclosed once, by
+        // the footer below; repeating them in the body would double the count
+        // in a reader's eye.
         let kind_note = if files_excluded_by_kind > 0 {
             format!(
                 "; kind={} excluded {files_excluded_by_kind} file(s)",
@@ -1557,9 +1848,18 @@ fn run_overflow_search_inner(
             return Ok(complete_output(
                 params,
                 format!(
-                    "No matches found in the session archive for query: '{}'. Nothing was scanned: 0 archive file(s) under the probed roots ({probed}){pattern_note}{kind_note}{unreadable_note}{scope_note}. Archived files appear only after content is moved out of context; canonical session history is not searched here.\n{}",
+                    "No matches found in the session archive for query: '{}'. Nothing was scanned: 0 archive file(s) under the probed roots ({probed}){pattern_note}{kind_note}{scope_note}. Archived files appear only after content is moved out of context; canonical session history is not searched here.\n{}",
                     params.query,
-                    search_footer(&[], params, 0, 0, files_seen, archive.path(), false)
+                    search_footer(
+                        &[],
+                        params,
+                        0,
+                        0,
+                        files_seen,
+                        disclosure,
+                        archive.path(),
+                        false
+                    )
                 ),
             ));
         }
@@ -1622,9 +1922,18 @@ fn run_overflow_search_inner(
         return Ok(complete_output(
             params,
             format!(
-                "No matches found in the session archive for query: '{}'. {files_seen} file(s) were searched and {match_note} (terms: {listed}{expansion_note}{pattern_note}{kind_note}{unreadable_note}{scope_note}).{case_note} This archive holds only content moved out of context; canonical session history is not searched here.\n{}",
+                "No matches found in the session archive for query: '{}'. {files_seen} file(s) were searched and {match_note} (terms: {listed}{expansion_note}{pattern_note}{kind_note}{scope_note}).{case_note} This archive holds only content moved out of context; canonical session history is not searched here.\n{}",
                 params.query,
-                search_footer(&[], params, 0, 0, files_seen, archive.path(), false)
+                search_footer(
+                    &[],
+                    params,
+                    0,
+                    0,
+                    files_seen,
+                    disclosure,
+                    archive.path(),
+                    false
+                )
             ),
         ));
     }
@@ -1729,7 +2038,14 @@ fn run_overflow_search_inner(
     });
 
     collapse_duplicate_lines(&mut scored_files);
-    let rendered = render_selection(scored_files, params, &query, files_seen, &archive)?;
+    let rendered = render_selection(
+        scored_files,
+        params,
+        &query,
+        files_seen,
+        disclosure,
+        &archive,
+    )?;
     let Some(archive_hash) = archive_hash else {
         return Ok(rendered.output);
     };
@@ -1837,12 +2153,71 @@ fn footer_path(path: &str, byte_limit: usize) -> String {
     format!("{}…{}", &path[..head], &path[tail..])
 }
 
+/// Disclosure for candidates that were selected but never searched. Absence
+/// claims are only as strong as the part of the corpus that was actually read,
+/// so this is reported next to the accounting whether or not lines matched.
+/// The footer is the single place these sentences appear: the zero-hit body
+/// relies on it too, so a count is never printed twice.
+fn unreadable_note(files_unreadable: usize) -> String {
+    format!("{files_unreadable} file(s) could not be read and were not searched")
+}
+
+/// Open failures are counted as paths, not files, because the parent listing
+/// may have reported a directory: its contents were never enumerated, so the
+/// number of files missed is unknown and must not be guessed.
+fn unopened_note(paths_unopenable: usize, dirs_unopenable: usize) -> String {
+    if dirs_unopenable == 0 {
+        return format!("{paths_unopenable} path(s) could not be opened and were not searched");
+    }
+    let directory = if dirs_unopenable == 1 {
+        "directory"
+    } else {
+        "directories"
+    };
+    format!(
+        "{paths_unopenable} path(s) could not be opened ({dirs_unopenable} {directory}; their contents were not searched)"
+    )
+}
+
+/// Entries that opened but could not be classified: descriptor metadata
+/// failed, or the entry is neither a regular file nor a directory.
+fn uninspected_note(files_uninspected: usize) -> String {
+    format!("{files_uninspected} file(s) could not be inspected and were not searched")
+}
+
+/// Every disclosure sentence for this call, each present only when its count
+/// is non-zero. Shared by the footer and by the excerpt budget, which must
+/// reserve exactly this many bytes because the sentences are never trimmed.
+fn disclosure_notes(disclosure: SearchDisclosure) -> String {
+    let mut notes = String::new();
+    if disclosure.paths_unopenable > 0 {
+        notes.push_str(&format!(
+            "{}. ",
+            unopened_note(disclosure.paths_unopenable, disclosure.dirs_unopenable)
+        ));
+    }
+    if disclosure.files_unreadable > 0 {
+        notes.push_str(&format!(
+            "{}. ",
+            unreadable_note(disclosure.files_unreadable)
+        ));
+    }
+    if disclosure.files_uninspected > 0 {
+        notes.push_str(&format!(
+            "{}. ",
+            uninspected_note(disclosure.files_uninspected)
+        ));
+    }
+    notes
+}
+
 fn search_footer(
     files: &[ScoredFile],
     params: &OverflowSearchParams<'_>,
     shown: usize,
     shown_files: usize,
     files_seen: usize,
+    disclosure: SearchDisclosure,
     archive_root: &Path,
     budget_exhausted: bool,
 ) -> String {
@@ -1852,6 +2227,7 @@ fn search_footer(
         shown,
         shown_files,
         files_seen,
+        disclosure,
         archive_root,
         budget_exhausted,
         MAX_FOOTER_BYTES,
@@ -1864,6 +2240,7 @@ fn search_footer_with_budget(
     shown: usize,
     shown_files: usize,
     files_seen: usize,
+    disclosure: SearchDisclosure,
     archive_root: &Path,
     budget_exhausted: bool,
     byte_limit: usize,
@@ -1879,6 +2256,11 @@ fn search_footer_with_budget(
         params.options.match_mode.as_str(),
         params.options.kind.as_str(),
     );
+    // The accounting line, every disclosure sentence, and the kind hint form
+    // a mandatory prefix: an absence claim is only as strong as what was read,
+    // so none of this is trimmed to fit a budget. Only the narrowing hints and
+    // the top-files list below are optional and yield to the budget.
+    footer.push_str(&disclosure_notes(disclosure));
     if total == 0 && params.options.kind != SearchKind::All {
         footer.push_str(&format!(
             "kind={} left 0 matching lines; retry with kind=all. ",
@@ -1910,6 +2292,11 @@ fn search_footer_with_budget(
             "read_file: surrounding context.\n"
         };
     footer.push_str(context_hint);
+    // Room left for the optional tail. When the budget is smaller than the
+    // mandatory prefix this is zero, and the tail is dropped rather than
+    // pushing the footer past what the caller can hold.
+    let prefix_len = footer.len();
+    let optional_budget = byte_limit.saturating_sub(prefix_len);
     let mut suggestions = Vec::new();
     let mut suggest = |key: &str, value: &str| {
         let mut edits = serde_json::Map::new();
@@ -1933,13 +2320,16 @@ fn search_footer_with_budget(
             suggest("match", "all");
         }
     }
+    // The narrowing hint is only useful when `kind=evidence` would really drop
+    // something: a source that answers to both kinds (summary-sources/) never
+    // triggers it on its own.
     let evidence_present = files
         .iter()
-        .any(|file| file.total_matches > 0 && file.scan.source.kind() == SearchKind::Evidence);
-    let derived_present = files
+        .any(|file| file.total_matches > 0 && file.scan.source.matches_kind(SearchKind::Evidence));
+    let derived_only_present = files
         .iter()
-        .any(|file| file.total_matches > 0 && file.scan.source.kind() == SearchKind::Derived);
-    if params.options.kind == SearchKind::All && evidence_present && derived_present {
+        .any(|file| file.total_matches > 0 && !file.scan.source.matches_kind(SearchKind::Evidence));
+    if params.options.kind == SearchKind::All && evidence_present && derived_only_present {
         suggest("kind", "evidence");
     }
     if let Some(file) = top.first().filter(|file| file.total_matches * 2 >= total) {
@@ -1963,7 +2353,7 @@ fn search_footer_with_budget(
     for (full, compact) in suggestions {
         if let Some(next) = [full, compact]
             .into_iter()
-            .find(|next| footer.len() + minimum_top_bytes + calls.len() + next.len() <= byte_limit)
+            .find(|next| minimum_top_bytes + calls.len() + next.len() <= optional_budget)
         {
             calls.push_str(&next);
             if calls.lines().count() == 2 {
@@ -1972,8 +2362,8 @@ fn search_footer_with_budget(
         }
     }
     if !top.is_empty() {
-        let label_budget = byte_limit
-            .saturating_sub(footer.len() + calls.len() + "top files: \n".len() + counts_bytes)
+        let label_budget = optional_budget
+            .saturating_sub(calls.len() + "top files: \n".len() + counts_bytes)
             / top.len();
         let labels: Vec<String> = top
             .iter()
@@ -1989,10 +2379,18 @@ fn search_footer_with_budget(
                 )
             })
             .collect();
-        footer.push_str(&format!("top files: {}\n", labels.join("; ")));
+        let section = format!("top files: {}\n", labels.join("; "));
+        // Labels shrink to fit, but even empty labels have a floor; past it the
+        // list is dropped instead of overflowing the budget.
+        if section.len() <= optional_budget.saturating_sub(calls.len()) {
+            footer.push_str(&section);
+        }
     }
     footer.push_str(&calls);
-    debug_assert!(footer.len() <= byte_limit);
+    // The optional tail never exceeds the budget; the mandatory prefix may,
+    // by exactly its own length, when the budget is smaller than it. Callers
+    // that need the whole footer inside a bound must reserve the prefix first.
+    debug_assert!(footer.len() <= byte_limit.max(prefix_len));
     footer
 }
 
@@ -2165,6 +2563,7 @@ fn render_with_context(
     params: &OverflowSearchParams<'_>,
     query: &CompiledQuery,
     files_seen: usize,
+    disclosure: SearchDisclosure,
     archive: &archive_files::ArchiveRoot,
     context_lines: usize,
 ) -> Result<RenderedSearch, String> {
@@ -2356,8 +2755,12 @@ fn render_with_context(
     let mut shown_matches = 0usize;
     let mut shown_files = 0usize;
     // Excerpt rendering stops before the truncation notice and the footer would
-    // no longer fit.
-    let render_budget = MAX_OUTPUT_CHARS.saturating_sub(FOOTER_RESERVE_CHARS);
+    // no longer fit. The disclosure sentences are part of the footer's
+    // mandatory prefix and are never trimmed, so their exact size is reserved
+    // here; otherwise a full excerpt budget could leave the footer less room
+    // than its prefix needs.
+    let disclosure_bytes = disclosure_notes(disclosure).len();
+    let render_budget = MAX_OUTPUT_CHARS.saturating_sub(FOOTER_RESERVE_CHARS + disclosure_bytes);
     let cursor_mode = params.cursor.is_some();
     let output_len = |s: &str| {
         if cursor_mode {
@@ -2622,6 +3025,7 @@ fn render_with_context(
         shown_matches,
         shown_files,
         files_seen,
+        disclosure,
         archive.path(),
         budget_exhausted,
         footer_budget,
@@ -2651,6 +3055,7 @@ fn render_selection(
     params: &OverflowSearchParams<'_>,
     query: &CompiledQuery,
     files_seen: usize,
+    disclosure: SearchDisclosure,
     archive: &archive_files::ArchiveRoot,
 ) -> Result<RenderedSearch, String> {
     let rendered = render_with_context(
@@ -2658,13 +3063,16 @@ fn render_selection(
         params,
         query,
         files_seen,
+        disclosure,
         archive,
         params.context_lines,
     )?;
     if !rendered.budget_exhausted || params.context_lines == 0 {
         return Ok(rendered);
     }
-    let mut bare = render_with_context(&mut files, params, query, files_seen, archive, 0)?;
+    let mut bare = render_with_context(
+        &mut files, params, query, files_seen, disclosure, archive, 0,
+    )?;
     bare.output.push_str(CONTEXT_DROP_NOTE);
     Ok(bare)
 }
@@ -2772,6 +3180,12 @@ mod search_overflow_tests {
             .and_then(|(_, rest)| rest.split_whitespace().next())
             .and_then(|value| value.parse().ok())
             .expect("footer must report how many lines were shown")
+    }
+
+    /// Number of times `needle` occurs in `haystack`, so a disclosure can be
+    /// asserted to appear exactly once rather than merely somewhere.
+    fn occurrences(haystack: &str, needle: &str) -> usize {
+        haystack.matches(needle).count()
     }
 
     /// Count of rendered lines whose gutter carries a hit marker (`>>`/`>t`/
@@ -3348,8 +3762,12 @@ mod search_overflow_tests {
         }
         let args = serde_json::json!({"query": "needle", "kind": "evidence", "context_lines": 1});
         let out = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
-        assert_eq!(shown_count(&out), 6, "{out}");
+        // summary-sources/ holds the raw messages an incremental summary
+        // removed, so it is evidence alongside the other originals.
+        assert_eq!(shown_count(&out), 7, "{out}");
         assert!(out.contains("genuine raw output"), "{out}");
+        assert!(out.contains("summary-sources/source.txt"), "{out}");
+        assert!(out.contains("needle summary source"), "{out}");
         assert!(
             out.contains("ordinary needle mentions assistant_checkpoint:"),
             "{out}"
@@ -3361,7 +3779,6 @@ mod search_overflow_tests {
         for root in [
             "folded-tool-groups",
             "internal-note-overflow",
-            "summary-sources",
             "context-checkpoints",
         ] {
             assert!(!out.contains(root), "{root}: {out}");
@@ -3861,9 +4278,43 @@ mod search_overflow_tests {
 
         let archive = archive_files::ArchiveRoot::new(&dir).unwrap();
         for _ in 0..2 {
+            let collected = collect_files(&archive, &snapshots);
+            assert_eq!(collected.files, vec![first.clone(), second.clone()]);
+            // Refused links are reported as unopened rather than silently
+            // dropped, so a search over this root can disclose that they were
+            // not searched. The listing labels them as neither file nor
+            // directory, so they are never counted as a refused directory.
+            let mut refused: Vec<(String, archive_files::EntryKind)> = collected
+                .unopened
+                .iter()
+                .map(|entry| {
+                    (
+                        entry
+                            .path
+                            .file_name()
+                            .unwrap()
+                            .to_string_lossy()
+                            .to_string(),
+                        entry.kind,
+                    )
+                })
+                .collect();
+            refused.sort();
             assert_eq!(
-                collect_files(&archive, &snapshots),
-                vec![first.clone(), second.clone()]
+                refused,
+                [
+                    (
+                        "directory-link".to_string(),
+                        archive_files::EntryKind::Other
+                    ),
+                    ("file-link.txt".to_string(), archive_files::EntryKind::Other),
+                    ("loop".to_string(), archive_files::EntryKind::Other),
+                ]
+            );
+            assert!(
+                collected.uninspected.is_empty(),
+                "{:?}",
+                collected.uninspected
             );
         }
         let out = run_overflow_search(&dir, &params("nested_keyword")).unwrap();
@@ -3943,9 +4394,16 @@ mod search_overflow_tests {
         std::os::unix::fs::symlink(outside.join("external.md"), &path).unwrap();
         let needle = params("needle");
         let query = CompiledQuery::compile(&needle).unwrap();
-        let out = render_selection(vec![file], &needle, &query, 1, &archive)
-            .unwrap()
-            .output;
+        let out = render_selection(
+            vec![file],
+            &needle,
+            &query,
+            1,
+            SearchDisclosure::default(),
+            &archive,
+        )
+        .unwrap()
+        .output;
         assert!(!out.contains("external_secret_body"), "{out}");
         assert!(
             out.contains("file unreadable during excerpt rendering"),
@@ -5226,5 +5684,676 @@ mod search_overflow_tests {
             "whole-word plus lead: {}",
             whole[0].local_score
         );
+    }
+
+    #[test]
+    fn kind_evidence_recovers_originals_archived_only_by_incremental_summary() {
+        // The incremental-summary path archives the removed span *only* under
+        // summary-sources/. The documented recipe for a recent original result
+        // is `order:'recent', kind:'evidence', match:'phrase'`, so classifying
+        // that root as derived only turned every such original into a false
+        // zero hit.
+        let dir = make_temp_dir();
+        let source_dir = dir.join("summary-sources");
+        fs::create_dir_all(&source_dir).unwrap();
+        let wording = "please keep the retry budget at three attempts";
+        let record = serde_json::json!({"role": "user", "content": wording});
+        fs::write(source_dir.join("deadbeef.jsonl"), format!("{record}\n")).unwrap();
+        let args = serde_json::json!({
+            "query": wording,
+            "order": "recent",
+            "kind": "evidence",
+            "match": "phrase",
+            "context_lines": 0,
+        });
+        let out = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
+        assert_eq!(shown_count(&out), 1, "{out}");
+        assert!(out.contains("summary-sources/deadbeef.jsonl"), "{out}");
+        assert!(out.contains(wording), "{out}");
+        assert!(out.contains("kind=evidence"), "{out}");
+        // No regression for the derived view: the same root stays reachable.
+        let mut derived = args.clone();
+        derived["kind"] = "derived".into();
+        let out = run_overflow_search(&dir, &parse_search_params(&derived).unwrap()).unwrap();
+        assert_eq!(shown_count(&out), 1, "{out}");
+        assert!(out.contains(wording), "{out}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn history_scope_includes_preserved_user_turns_but_not_images() {
+        let dir = make_temp_dir();
+        for (root, file, body) in [
+            (
+                "user-overflow-preserved",
+                "turn.md",
+                "preserved_user_keyword original wording\n",
+            ),
+            (
+                "image-overflow-preserved",
+                "shot.md",
+                "preserved_image_keyword context\n",
+            ),
+            (
+                "tool-overflow-compressed",
+                "run.txt",
+                "preserved_tool_keyword output\n",
+            ),
+        ] {
+            fs::create_dir_all(dir.join(root)).unwrap();
+            fs::write(dir.join(root).join(file), body).unwrap();
+        }
+        let mut p = params("preserved_user_keyword");
+        p.scope = SearchScope::History;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("user-overflow-preserved/turn.md"), "{out}");
+        assert!(out.contains("files scanned 1"), "{out}");
+        // Images stay exclusive to scope=all; tool outputs stay out of history.
+        p.query = "preserved_image_keyword";
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("No matches found"), "{out}");
+        p.query = "preserved_tool_keyword";
+        assert!(
+            run_overflow_search(&dir, &p)
+                .unwrap()
+                .contains("No matches found")
+        );
+        // scope=all still covers both preserved roots.
+        p.query = "preserved_image_keyword";
+        p.scope = SearchScope::All;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("image-overflow-preserved/shot.md"), "{out}");
+        // tool_outputs is unchanged: neither preserved root is searched.
+        p.query = "preserved_user_keyword";
+        p.scope = SearchScope::ToolOutputs;
+        assert!(
+            run_overflow_search(&dir, &p)
+                .unwrap()
+                .contains("No matches found")
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn file_pattern_double_star_crosses_directories_and_classes_are_rejected() {
+        let dir = make_temp_dir();
+        let deep = dir.join("context-checkpoints/a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("target.md"), "deep_target_keyword checkpoint\n").unwrap();
+        fs::create_dir_all(dir.join("tool-overflow-compressed")).unwrap();
+        fs::write(
+            dir.join("tool-overflow-compressed/other.md"),
+            "deep_target_keyword tool\n",
+        )
+        .unwrap();
+        let mut p = params("deep_target_keyword");
+        p.context_lines = 0;
+        p.file_pattern = Some("**/target.md");
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("context-checkpoints/a/b/c/target.md"), "{out}");
+        assert!(!out.contains("other.md"), "{out}");
+        assert!(out.contains("files scanned 1"), "{out}");
+        // A class or brace group is a parameter error, never a silent miss.
+        for pattern in ["f[0-9].txt", "*.{md,txt}", "[!a]*"] {
+            let args = serde_json::json!({"query": "x", "file_pattern": pattern});
+            let err = parse_search_params(&args).err().unwrap();
+            assert!(err.contains("Invalid file_pattern"), "{pattern}: {err}");
+            assert!(err.contains("not supported"), "{pattern}: {err}");
+            // Direct callers get the same error instead of an empty corpus.
+            let mut p = params("deep_target_keyword");
+            p.file_pattern = Some(pattern);
+            let err = run_overflow_search(&dir, &p).unwrap_err();
+            assert!(err.contains("Invalid file_pattern"), "{pattern}: {err}");
+        }
+        // `?` still matches exactly one character.
+        let mut p = params("deep_target_keyword");
+        p.context_lines = 0;
+        p.file_pattern = Some("targe?.md");
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("a/b/c/target.md"), "{out}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unreadable_candidates_are_disclosed_even_when_lines_match() {
+        // Absence claims rest on what was actually read, so an unreadable
+        // candidate is reported next to the accounting whether or not other
+        // files matched — not only on a zero-hit answer.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("hit.txt"), "unreadable_probe_keyword found\n").unwrap();
+        fs::write(tools.join("binary.txt"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let mut p = params("unreadable_probe_keyword");
+        p.context_lines = 0;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert_eq!(shown_count(&out), 1, "{out}");
+        assert!(out.contains("files scanned 1"), "{out}");
+        assert_eq!(
+            occurrences(&out, "1 file(s) could not be read and were not searched"),
+            1,
+            "{out}"
+        );
+        // The same disclosure on a zero-hit answer, still exactly once: the
+        // footer is the only place it is printed, never the body as well.
+        p.query = "zzz_absent";
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("No matches found"), "{out}");
+        let (body, footer) = out.split_once("[archive search] showed ").unwrap();
+        assert!(
+            !body.contains("could not be read"),
+            "body must not repeat the footer's disclosure: {body}"
+        );
+        assert_eq!(
+            occurrences(footer, "1 file(s) could not be read and were not searched"),
+            1,
+            "{footer}"
+        );
+        assert_eq!(
+            occurrences(&out, "1 file(s) could not be read and were not searched"),
+            1,
+            "{out}"
+        );
+        // A clean corpus keeps the footer unchanged.
+        fs::remove_file(tools.join("binary.txt")).unwrap();
+        p.query = "unreadable_probe_keyword";
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(!out.contains("could not be read"), "{out}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn zero_hit_discloses_unreadable_candidates_exactly_once() {
+        // Regression: the zero-hit body used to repeat the footer's unreadable
+        // sentence, so one skipped file read as two disclosures. The footer is
+        // emitted before any budget-dependent section, so it is the single
+        // reliable place for the count; both zero-hit branches are covered.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("binary.txt"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        let mut p = params("zzz_absent");
+        p.context_lines = 0;
+        // Nothing else was readable: the "Nothing was scanned" branch.
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(
+            out.contains("Nothing was scanned: 0 archive file(s)"),
+            "{out}"
+        );
+        let (body, footer) = out.split_once("[archive search] showed ").unwrap();
+        assert!(!body.contains("could not be read"), "{body}");
+        assert_eq!(
+            occurrences(footer, "1 file(s) could not be read and were not searched"),
+            1,
+            "{footer}"
+        );
+        // With a readable file that simply did not match: the "N file(s) were
+        // searched" branch.
+        fs::write(tools.join("clean.txt"), "nothing relevant\n").unwrap();
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("1 file(s) were searched"), "{out}");
+        let (body, footer) = out.split_once("[archive search] showed ").unwrap();
+        assert!(!body.contains("could not be read"), "{body}");
+        assert_eq!(
+            occurrences(footer, "1 file(s) could not be read and were not searched"),
+            1,
+            "{footer}"
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_candidate_is_disclosed_as_unopenable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("hit.txt"), "denied_probe_keyword found\n").unwrap();
+        let denied = tools.join("denied.txt");
+        fs::write(&denied, "denied_probe_keyword secret body\n").unwrap();
+        fs::set_permissions(&denied, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&denied).is_ok() {
+            // Privileged runners (root) bypass mode bits; nothing to assert.
+            fs::remove_dir_all(dir).ok();
+            return;
+        }
+        // A file the enumerator cannot open never becomes a candidate; it must
+        // still be disclosed rather than silently dropped before counting. The
+        // failure was at open, so it is reported as an unopenable path, not as
+        // a file that was read and found unreadable.
+        let mut p = params("denied_probe_keyword");
+        p.context_lines = 0;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert_eq!(shown_count(&out), 1, "{out}");
+        assert!(out.contains("files scanned 1"), "{out}");
+        assert!(
+            out.contains("1 path(s) could not be opened and were not searched"),
+            "{out}"
+        );
+        assert!(!out.contains("could not be read"), "{out}");
+        assert!(!out.contains("directory"), "{out}");
+        assert!(!out.contains("secret body"), "{out}");
+        // A filter that would not have selected the denied file does not report it.
+        p.file_pattern = Some("hit.txt");
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(!out.contains("could not be opened"), "{out}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unopenable_directory_is_disclosed_with_its_contents_not_searched() {
+        use std::os::unix::fs::PermissionsExt;
+        // Real mode bits are only meaningful for an unprivileged runner; root
+        // bypasses them, and `disclosure_counts_each_failed_phase_separately`
+        // covers the wording in that environment.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        let locked = tools.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(
+            locked.join("hidden.txt"),
+            "locked_probe_keyword never read\n",
+        )
+        .unwrap();
+        fs::write(tools.join("hit.txt"), "locked_probe_keyword found\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            fs::remove_dir_all(dir).ok();
+            return;
+        }
+        let mut p = params("locked_probe_keyword");
+        p.context_lines = 0;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert_eq!(shown_count(&out), 1, "{out}");
+        assert!(out.contains("files scanned 1"), "{out}");
+        // The refused directory is named as one, with its contents explicitly
+        // unsearched; it is not folded into a file count.
+        assert!(
+            out.contains(
+                "1 path(s) could not be opened (1 directory; their contents were not searched)"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("could not be read"), "{out}");
+        assert!(!out.contains("hidden.txt"), "{out}");
+        assert!(!out.contains("never read"), "{out}");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_entries_are_disclosed_as_uninspected_not_dropped() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("hit.txt"), "special_probe_keyword found\n").unwrap();
+        let pipe = tools.join("pipe");
+        let pipe_c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe_c.as_ptr(), 0o600) }, 0);
+        let mut p = params("special_probe_keyword");
+        p.context_lines = 0;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert_eq!(shown_count(&out), 1, "{out}");
+        assert!(out.contains("files scanned 1"), "{out}");
+        // The FIFO opened but is neither a file nor a directory; it used to be
+        // dropped without a trace.
+        assert!(
+            out.contains("1 file(s) could not be inspected and were not searched"),
+            "{out}"
+        );
+        assert!(!out.contains("could not be opened"), "{out}");
+        assert!(!out.contains("could not be read"), "{out}");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn disclosure_counts_each_failed_phase_separately() {
+        // Constructed counts: a descriptor-metadata failure cannot be produced
+        // portably, so the wording is checked against the aggregate the corpus
+        // builder hands the footer.
+        let p = params("needle");
+        let root = Path::new("/archive");
+        let footer =
+            |disclosure: SearchDisclosure| search_footer(&[], &p, 0, 0, 0, disclosure, root, false);
+        // Nothing failed: no disclosure sentence at all.
+        let clean = footer(SearchDisclosure::default());
+        assert!(!clean.contains("could not be"), "{clean}");
+
+        // One refused directory and two refused files: one sentence, counted as
+        // paths, with the directory share named and its contents unsearched.
+        let mixed = footer(SearchDisclosure {
+            paths_unopenable: 3,
+            dirs_unopenable: 1,
+            ..SearchDisclosure::default()
+        });
+        assert!(
+            mixed.contains(
+                "3 path(s) could not be opened (1 directory; their contents were not searched). "
+            ),
+            "{mixed}"
+        );
+        assert_eq!(occurrences(&mixed, "could not be opened"), 1, "{mixed}");
+        assert!(!mixed.contains("directories;"), "{mixed}");
+
+        // Several refused directories use the plural.
+        let many_dirs = footer(SearchDisclosure {
+            paths_unopenable: 5,
+            dirs_unopenable: 2,
+            ..SearchDisclosure::default()
+        });
+        assert!(
+            many_dirs.contains(
+                "5 path(s) could not be opened (2 directories; their contents were not searched). "
+            ),
+            "{many_dirs}"
+        );
+
+        // Only files were refused: no directory clause, and never "file(s)"
+        // for what the listing could not prove was a file.
+        let files_only = footer(SearchDisclosure {
+            paths_unopenable: 2,
+            ..SearchDisclosure::default()
+        });
+        assert!(
+            files_only.contains("2 path(s) could not be opened and were not searched. "),
+            "{files_only}"
+        );
+        assert!(!files_only.contains("directory"), "{files_only}");
+
+        // Read failures and inspection failures are separate sentences, so a
+        // refused directory is never absorbed into a file count.
+        let all = footer(SearchDisclosure {
+            files_unreadable: 4,
+            paths_unopenable: 3,
+            dirs_unopenable: 1,
+            files_uninspected: 2,
+        });
+        assert!(
+            all.contains(
+                "3 path(s) could not be opened (1 directory; their contents were not searched). "
+            ),
+            "{all}"
+        );
+        assert!(
+            all.contains("4 file(s) could not be read and were not searched. "),
+            "{all}"
+        );
+        assert!(
+            all.contains("2 file(s) could not be inspected and were not searched. "),
+            "{all}"
+        );
+        assert_eq!(occurrences(&all, "were not searched"), 3, "{all}");
+        assert!(all.len() <= MAX_FOOTER_BYTES, "{} {all}", all.len());
+    }
+
+    #[test]
+    fn footer_keeps_every_disclosure_when_the_budget_is_tight() {
+        // Regression: the three disclosure sentences are mandatory and are
+        // emitted before any budget-dependent section, so a footer budget
+        // smaller than that prefix used to trip the final debug assertion.
+        let p = params("needle");
+        let root = Path::new("/archive");
+        let disclosure = SearchDisclosure {
+            files_unreadable: 1,
+            paths_unopenable: 1,
+            dirs_unopenable: 1,
+            files_uninspected: 1,
+        };
+        let sentences = [
+            "1 path(s) could not be opened (1 directory; their contents were not searched). ",
+            "1 file(s) could not be read and were not searched. ",
+            "1 file(s) could not be inspected and were not searched. ",
+        ];
+        // A matching file gives the footer a top-files entry and a narrowing
+        // hint, so the optional tail is exercised too.
+        let file = ScoredFile {
+            root_idx: 0,
+            scan: FileScan {
+                root_idx: 0,
+                source: ArchiveSource::ToolOutput,
+                display_path: "/archive/tool-overflow-compressed/hit.txt".into(),
+                version: overflow_cache::FileVersion {
+                    len: 0,
+                    mtime: std::time::SystemTime::UNIX_EPOCH,
+                    dev: 0,
+                    ino: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                    root_dev: 0,
+                    root_ino: 0,
+                },
+                hits: Vec::new(),
+                total_lines: 1,
+            },
+            file_score: 1.0,
+            scored: vec![(0, 1.0)],
+            total_matches: 60,
+            duplicates_collapsed: 0,
+        };
+        // `budget_exhausted` forces the detailed-tail path, which is the one
+        // that carries the final budget assertion.
+        let render = |byte_limit: usize| {
+            search_footer_with_budget(
+                std::slice::from_ref(&file),
+                &p,
+                0,
+                0,
+                1,
+                disclosure,
+                root,
+                true,
+                byte_limit,
+            )
+        };
+        // A zero budget yields exactly the mandatory prefix: nothing optional
+        // is added, and nothing mandatory is trimmed.
+        let prefix = render(0);
+        for sentence in &sentences {
+            assert!(prefix.contains(sentence), "{sentence}: {prefix}");
+        }
+        assert!(
+            prefix.ends_with("read_file: surrounding context.\n"),
+            "{prefix}"
+        );
+        assert!(!prefix.contains("top files:"), "{prefix}");
+        assert!(!prefix.contains("try "), "{prefix}");
+        for byte_limit in [0usize, 1, 100, 414, 500] {
+            let footer = render(byte_limit);
+            for sentence in &sentences {
+                assert!(
+                    footer.contains(sentence),
+                    "{byte_limit}: {sentence}: {footer}"
+                );
+            }
+            // Replacement invariant: the optional tail fits the budget; the
+            // mandatory prefix may exceed it by exactly its own length.
+            assert!(
+                footer.len() <= byte_limit.max(prefix.len()),
+                "{byte_limit}: {} bytes vs bound {}",
+                footer.len(),
+                byte_limit.max(prefix.len())
+            );
+            if byte_limit > prefix.len() {
+                assert!(footer.len() <= byte_limit, "{byte_limit}: {footer}");
+            }
+        }
+        // With room beyond the prefix the optional tail comes back and still
+        // fits inside the budget.
+        let roomy = render(MAX_FOOTER_BYTES);
+        assert!(roomy.contains("top files: "), "{roomy}");
+        assert!(roomy.contains("try "), "{roomy}");
+        assert!(roomy.len() <= MAX_FOOTER_BYTES, "{roomy}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exhausted_excerpt_budget_keeps_every_disclosure_within_the_output_limit() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+        // Regression for the whole budget chain: excerpts fill the render
+        // budget, so the footer only gets what the notice and legend leave of
+        // the output limit. The disclosure sentences are mandatory and never
+        // trimmed, so their size must be reserved from the excerpt budget;
+        // otherwise the footer's prefix exceeds its share and trips the footer
+        // and output assertions in debug builds. The line length is chosen so
+        // the excerpts end inside that reserve.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let body: String = (0..100)
+            .map(|index| format!("budget_probe_keyword {index:03} {}\n", "x".repeat(543)))
+            .collect();
+        fs::write(tools.join("hit.txt"), body).unwrap();
+        // Opens, but the body is not text.
+        fs::write(tools.join("binary.txt"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        // Opens, but is neither a file nor a directory.
+        let pipe = tools.join("pipe");
+        let pipe_c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe_c.as_ptr(), 0o600) }, 0);
+        // Refused at open. Privileged runners bypass mode bits; the directory
+        // is then searched (it is empty) and carries no disclosure.
+        let locked = tools.join("locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let locked_is_refused = fs::read_dir(&locked).is_err();
+        // Context lines exhaust the budget on the first pass, so the renderer
+        // retries without them and appends the drop note after the output
+        // assertion: the reserve must cover that note as well.
+        let p = params("budget_probe_keyword");
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("output truncated at character limit"), "{out}");
+        assert!(out.contains(CONTEXT_DROP_NOTE), "{out}");
+        assert!(
+            out.contains("1 file(s) could not be read and were not searched"),
+            "{out}"
+        );
+        assert!(
+            out.contains("1 file(s) could not be inspected and were not searched"),
+            "{out}"
+        );
+        if locked_is_refused {
+            assert!(
+                out.contains(
+                    "1 path(s) could not be opened (1 directory; their contents were not searched)"
+                ),
+                "{out}"
+            );
+        } else {
+            assert!(!out.contains("could not be opened"), "{out}");
+        }
+        assert!(out.len() <= MAX_OUTPUT_CHARS, "{}", out.len());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn pruned_fold_notes_are_searched_as_derived_tool_output() {
+        // `folded_prune::offload` preserves the exact folded note as plain
+        // text under pruned-folds/<digest>.txt before replacing it with a
+        // stub; the writer had no search root, so those notes were unreachable.
+        let dir = make_temp_dir();
+        fs::create_dir_all(dir.join("pruned-folds")).unwrap();
+        fs::write(
+            dir.join("pruned-folds/abc123.txt"),
+            "compressed_tool_round: 2 tool calls (explicitly offloaded; recoverable)\nassistant_checkpoint: pruned_fold_keyword decision from the folded round\n",
+        )
+        .unwrap();
+        let mut p = params("pruned_fold_keyword");
+        p.context_lines = 0;
+        for scope in [SearchScope::All, SearchScope::ToolOutputs] {
+            p.scope = scope;
+            let out = run_overflow_search(&dir, &p).unwrap();
+            assert!(out.contains("pruned-folds/abc123.txt"), "{scope:?}: {out}");
+            assert!(out.contains("pruned_fold_keyword"), "{out}");
+        }
+        // It is a projection of a folded tool round: derived, not evidence,
+        // and outside the original-message scope.
+        p.scope = SearchScope::All;
+        p.options.kind = SearchKind::Derived;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("pruned-folds/abc123.txt"), "{out}");
+        p.options.kind = SearchKind::Evidence;
+        let out = run_overflow_search(&dir, &p).unwrap();
+        assert!(out.contains("No matches found"), "{out}");
+        assert!(out.contains("kind=evidence excluded 1 file(s)"), "{out}");
+        p.options.kind = SearchKind::All;
+        p.scope = SearchScope::History;
+        assert!(
+            run_overflow_search(&dir, &p)
+                .unwrap()
+                .contains("No matches found")
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn cursor_stales_when_the_archive_changes_between_pages() {
+        // The fingerprint is derived from the hashed scan read rather than a
+        // separate pre-scan pass; a change between two pages must still be
+        // rejected for a rewritten zero-hit file, an added file, and a removed
+        // file alike, while an unchanged archive serves the next page.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(
+            dir.join("overflow-history.md"),
+            "alpha one\nalpha two\nalpha three\n",
+        )
+        .unwrap();
+        let zero_hit = tools.join("zero.txt");
+        fs::write(&zero_hit, "nothing here\n").unwrap();
+        let added = tools.join("new.txt");
+        let mut args = serde_json::json!({"query": "alpha", "context_lines": 0, "max_results": 2, "cursor": "start"});
+        let first = cursor_page(&dir, &args);
+        assert_eq!(first["has_more"], true);
+        args["cursor"] = first["next_cursor"].as_str().unwrap().into();
+        let second = cursor_page(&dir, &args);
+        assert_eq!(second["has_more"], false);
+        for change in 0..3 {
+            args["cursor"] = first["next_cursor"].as_str().unwrap().into();
+            match change {
+                0 => fs::write(&zero_hit, "missing data\n").unwrap(),
+                1 => fs::write(&added, "also absent\n").unwrap(),
+                _ => fs::remove_file(&zero_hit).unwrap(),
+            }
+            assert_eq!(
+                run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap_err(),
+                STALE_CURSOR,
+                "change {change}"
+            );
+            match change {
+                0 => fs::write(&zero_hit, "nothing here\n").unwrap(),
+                1 => fs::remove_file(&added).unwrap(),
+                _ => fs::write(&zero_hit, "nothing here\n").unwrap(),
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cursor_page_reads_each_candidate_at_most_twice() {
+        // Before the scan-derived fingerprint, a cursor page read every
+        // candidate three times (pre-scan fingerprint, scan, post-render
+        // verification). The scan read now doubles as the fingerprint read, so
+        // only the verification pass re-reads the corpus; the one hit file is
+        // read once more for excerpt rendering.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(tools.join("hit.txt"), "read_count_keyword found\n").unwrap();
+        for name in ["zero-a.txt", "zero-b.txt"] {
+            fs::write(tools.join(name), "nothing here\n").unwrap();
+        }
+        let args = serde_json::json!({"query": "read_count_keyword", "context_lines": 0, "cursor": "start"});
+        FULL_READS.with(|count| count.set(0));
+        let page = cursor_page(&dir, &args);
+        assert_eq!(page["has_more"], false);
+        // 3 candidates scanned + 1 hit re-read for rendering + 3 verified.
+        assert_eq!(FULL_READS.with(std::cell::Cell::get), 7);
+        fs::remove_dir_all(dir).ok();
     }
 }

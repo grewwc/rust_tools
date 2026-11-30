@@ -740,12 +740,15 @@ test("Changes moving: cancelling or closing a drag releases pointer capture", as
 });
 
 test("worktree search: ranks fuzzy labels, paths and the current marker without changing scope", async () => {
-  const fuzzy = scope("fuzzy", "FeatureLong-UserProfile-Identity");
-  const prefixZ = scope("prefix-z", "Fui-z"), prefixA = scope("prefix-a", "fui-a");
-  const inArchive = { ...scope("archive", fuzzy.label + "-archive"), path: "/archive/FUI/" + fuzzy.label + "-archive" };
-  const accented = scope("accented", "éclat");
-  const branchOnly = { ...scope("branch-only", "wt-clean"), branch: "topic/zz-branch-only" };
-  const all = [mainScope, fuzzy, prefixZ, inArchive, prefixA, accented, branchOnly];
+  const fuzzy = { ...scope("fuzzy", "FeatureLong-UserProfile-Identity"), updated_at: 8 };
+  const prefixZ = { ...scope("prefix-z", "Fui-z"), updated_at: 7 };
+  const prefixA = { ...scope("prefix-a", "fui-a"), updated_at: 5 };
+  const inArchive = { ...scope("archive", fuzzy.label + "-archive"), path: "/archive/FUI/" + fuzzy.label + "-archive", updated_at: 6 };
+  const accented = { ...scope("accented", "éclat"), updated_at: 4 };
+  const branchOnly = { ...scope("branch-only", "wt-clean"), branch: "topic/zz-branch-only", updated_at: 3 };
+  const eleven = { ...scope("eleven", "wt-eleven"), branch: "feat/11-release", updated_at: 2 };
+  const scattered = { ...scope("scattered", "wt-scattered"), branch: "feat/1-x-1", updated_at: 1 };
+  const all = [mainScope, fuzzy, prefixZ, inArchive, prefixA, accented, branchOnly, eleven, scattered];
   const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) =>
     path === scopesPath() ? reply(catalog(...all)) : undefined });
   await settle();
@@ -764,12 +767,14 @@ test("worktree search: ranks fuzzy labels, paths and the current marker without 
   const type = (value) => { search.value = value; search.dispatch("input"); };
   assert.deepEqual(ids(), all.map((item) => item.id));
   type("fUi");
-  assert.deepEqual(ids(), [prefixZ.id, prefixA.id, inArchive.id, fuzzy.id], "prefix ties keep catalog order; the best field ranks each fuzzy hit");
+  assert.deepEqual(ids(), [prefixZ.id, prefixA.id, inArchive.id], "contiguous prefix hits keep catalog order and exclude scattered-character matches");
   type("/ArCh");
   assert.deepEqual(ids(), [inArchive.id]);
   type("zz-branch");
   assert.deepEqual(ids(), [branchOnly.id], "the picker searches branch names too");
   assert.equal(h.scopeOptions()[0].children[1].textContent, "topic/zz-branch-only");
+  type("11");
+  assert.deepEqual(ids(), [eleven.id], "a contiguous hit excludes branches with only scattered 1 characters");
   type("CuR");
   assert.deepEqual(ids(), [mainScope.id]);
   type("Eclat");
@@ -789,8 +794,9 @@ test("worktree search: ranks fuzzy labels, paths and the current marker without 
 });
 
 test("worktree search: keyboard selects only visible options and resets on selection, Escape and Tab", async () => {
-  const storage = new Map(), first = scope("first", "feature-z"), last = scope("last", "feature-a");
-  const other = scope("other", "unrelated");
+  const storage = new Map(), first = { ...scope("first", "feature-z"), updated_at: 2 };
+  const last = { ...scope("last", "feature-a"), updated_at: 0 };
+  const other = { ...scope("other", "unrelated"), updated_at: 1 };
   const files = [file("one", "changed.txt")];
   const h = await opened({ storage, list: scopedManifest(mainScope, files), respond: ({ path }) => {
     if (path === scopesPath()) return reply(catalog(mainScope, first, other, last));
@@ -867,7 +873,7 @@ test("worktree search: stays usable through a phone keyboard resize and resets o
   assert.equal(h.document.activeElement, picker, "opening by touch does not summon the soft keyboard until the input is tapped");
   assert.equal(popup.className, "");
   search.focus();
-  search.value = "f-n";
+  search.value = "feat";
   search.dispatch("input");
   assert.deepEqual(h.scopeOptions().map((option) => option.value), [linked.id]);
   h.window.visualViewport.height = h.window.innerHeight = panel.bounds.bottom = 140;
@@ -877,7 +883,7 @@ test("worktree search: stays usable through a phone keyboard resize and resets o
   h.window.dispatch("resize");
   assert.equal(popup.hidden, false);
   assert.equal(h.document.activeElement, search);
-  assert.equal(search.value, "f-n");
+  assert.equal(search.value, "feat");
   h.context.switchSession(nextId, false);
   assert.equal(h.$("changes").hidden, true);
   assert.equal(popup.hidden, true);

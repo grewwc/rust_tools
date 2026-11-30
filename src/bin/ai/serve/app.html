@@ -2248,7 +2248,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <span id="changes-branch" hidden></span>
 <div id="changes-scope-control" hidden>
 <label id="changes-scope-label" for="changes-scope">Worktree</label>
-<button id="changes-scope" type="button" aria-haspopup="listbox" aria-controls="changes-scope-options" aria-expanded="false" aria-labelledby="changes-scope-label changes-scope-name"><span id="changes-scope-name"></span><span aria-hidden="true">▾</span></button>
+<button id="changes-scope" type="button" aria-haspopup="listbox" aria-controls="changes-scope-options" aria-expanded="false" aria-labelledby="changes-scope-label changes-scope-name"><span id="changes-scope-name"></span><span id="changes-scope-branch" class="changes-scope-branch" hidden></span><span aria-hidden="true">▾</span></button>
 <div id="changes-scope-popup" hidden>
 <input id="changes-scope-search" type="search" aria-label="Search branches or worktrees" placeholder="Search branches or worktrees…" aria-controls="changes-scope-options" autocomplete="off" autocapitalize="none" spellcheck="false"/>
 <div id="changes-scope-options" role="listbox" aria-labelledby="changes-scope-label"></div>
@@ -3269,20 +3269,48 @@ function updateChangesCurrentScopePath(view, path) {
 }
 function changesScopePickerEntries(view, active = activeChangesScope(view)) {
   const catalogSelection = active && view.scopes.find((scope) => scope.id === active.id);
-  return {
-    scopes: active && !catalogSelection ? [...view.scopes, active] : view.scopes,
-    selected: catalogSelection || active,
-  };
+  const scopes = active && !catalogSelection ? [...view.scopes, active] : view.scopes;
+  const freeBranches = (view.branches || []).filter((branch) => !branch.worktree).map((branch) => ({
+    id: "branch:" + branch.name,
+    label: branch.name,
+    path: "",
+    branch: branch.name,
+    branchOnly: true,
+    current: false,
+    updated_at: Number(branch.updated_at) || 0,
+  }));
+  const selected = catalogSelection || active;
+  const all = [...scopes, ...freeBranches];
+  all.sort((a, b) => {
+    const aCurrent = a.current ? 1 : 0;
+    const bCurrent = b.current ? 1 : 0;
+    const aSelected = selected && a.id === selected.id ? 1 : 0;
+    const bSelected = selected && b.id === selected.id ? 1 : 0;
+    return bCurrent - aCurrent
+      || bSelected - aSelected
+      || (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0)
+      || String(a.label).localeCompare(String(b.label));
+  });
+  return { scopes: all, selected };
 }
 function rankChangesScopes(scopes, query) {
-  if (!query) return scopes;
+  const tokens = String(query || "").toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return scopes;
   const matches = [];
   for (const [order, scope] of scopes.entries()) {
-    const fields = [scope.label, scope.path];
-    if (scope.branch) fields.push(scope.branch);
-    if (scope.current) fields.push("current");
-    const ranks = fields.map((field) => argumentNameMatchRank(query, field)).filter((rank) => rank >= 0);
-    if (ranks.length) matches.push({ scope, rank: Math.min(...ranks), order });
+    const fields = [scope.label, scope.path, scope.branch, scope.current ? "current" : ""]
+      .filter(Boolean).map((field) => field.toLowerCase());
+    let score = 0, matched = true;
+    for (const token of tokens) {
+      let best = Infinity;
+      for (const field of fields) {
+        const at = field.indexOf(token);
+        if (at >= 0) best = Math.min(best, at);
+      }
+      if (best === Infinity) { matched = false; break; }
+      score += best;
+    }
+    if (matched) matches.push({ scope, rank: score, order });
   }
   return matches.sort((a, b) => a.rank - b.rank || a.order - b.order).map(({ scope }) => scope);
 }
@@ -3300,7 +3328,8 @@ function renderChangesScopeOptions(view, { scopes, selected } = changesScopePick
     option.value = scope.id;
     option.textContent = "";
     option.append(changesSpan(changesScopeName(scope), "changes-scope-option-name"));
-    if (scope.branch) option.append(changesSpan(scope.branch, "changes-scope-branch"));
+    if (scope.branchOnly) option.append(changesSpan("Switch branch", "changes-scope-branch"));
+    else if (scope.branch) option.append(changesSpan(scope.branch, "changes-scope-branch"));
     option.title = [scope.current ? view.currentScopePath || scope.path : scope.path, scope.branch].filter(Boolean).join("\n");
     setChangesRefName(option, scope.label);
     option.onclick = () => {
@@ -3329,6 +3358,10 @@ function renderChangesScopePicker(view) {
   picker.title = active ? path : "";
   const selected = entries.selected;
   $("changes-scope-name").textContent = selected ? changesScopeName(selected) : "";
+  const selectedBranch = selected?.branch || "";
+  const branchLabel = $("changes-scope-branch");
+  branchLabel.textContent = selectedBranch;
+  branchLabel.hidden = !selectedBranch;
   setChangesRefName(picker, selected?.label);
 }
 function setChangesScopeNotice(text, showCurrent = false) {
@@ -3363,6 +3396,7 @@ function selectChangesScope(view, scope, notice = "", showCurrent = false, refre
 }
 function pickChangesScope(view, scope) {
   if (!currentChangesView(view)) return;
+  if (scope?.branchOnly) return switchChangesBranch(view, scope.branch);
   saveChangesPreference(changesScopeKey(view.sid), scope?.id ?? "current");
   if (scope?.id !== $("changes-scope").value) return selectChangesScope(view, scope);
 }
@@ -3414,6 +3448,7 @@ async function loadChangesScopes(view, autoSelect = false) {
   view.restoreScopeId = null;
   if (loadError) {
     view.scopes = [];
+    view.branches = [];
     renderChangesScopePicker(view);
     if (view.gitAvailable !== false) setChangesStatus("scopes", changesNote("Could not discover worktrees.", loadError.message), true);
     if (restoreId) return loadChanges(view, false);
@@ -3426,6 +3461,7 @@ async function loadChangesScopes(view, autoSelect = false) {
   if (restoreId) {
     const gitCatalog = !isChangesInventory(catalog);
     view.scopes = gitCatalog ? catalog.scopes : [];
+    view.branches = gitCatalog && Array.isArray(catalog.branches) ? catalog.branches : [];
     const scope = view.scopes.find((scope) => scope.id === restoreId);
     if (complete && gitCatalog && !scope) forgetChangesScope(view.sid, restoreId);
     view.scope = scope?.current === false ? scope : null;
@@ -3449,6 +3485,7 @@ async function loadChangesScopes(view, autoSelect = false) {
   if (catalog.git_available === false) return showChangesGitUnavailable(view, catalog.reason);
   if (catalog.git_available === true) setChangesGitInfo(view, true);
   view.scopes = catalog.scopes;
+  view.branches = Array.isArray(catalog.branches) ? catalog.branches : [];
   setChangesStatus("scopes", status);
   if (complete && view.scope?.current === false && !view.scopes.some((scope) => scope.id === view.scope.id)) {
     return fallbackChangesScope(view);
@@ -3970,6 +4007,7 @@ function renderChangesInventory(view, data, discoverScopes = false) {
       resetChangesCommitPanel(view);
     }
     view.scope = data.scope || view.scope;
+    setChangesBranch(data.branch || data.scope?.branch, "detached HEAD");
   }
   const autoSelect = view.autoSelectScope;
   view.autoSelectScope = false;
@@ -4220,6 +4258,33 @@ async function syncChanges(view) {
     if (reload && currentChangesView(view) && view.syncRequest === token) {
       void loadChanges(view, false);
     }
+  }
+}
+async function switchChangesBranch(view, branch) {
+  if (!currentChangesView(view) || view.mode !== "working" || !view.list?.revision) return;
+  const revision = view.list.revision;
+  const scopeId = view.scope?.id;
+  closeChangesScopePicker();
+  setChangesStatus("list", "Switching to " + branch + "…");
+  try {
+    const data = await (await api(changesSessionPath(view) + "/changes/branch", {
+      method: "POST",
+      body: JSON.stringify({ scope: scopeId, revision, branch }),
+    })).json();
+    if (!currentChangesView(view)) return;
+    if (typeof data?.branch !== "string") throw new Error("Invalid branch switch response.");
+    setChangesBranch(data.branch);
+    if (view.scope) view.scope.branch = data.branch;
+    clearChangesStageSelection(view);
+    resetChangesCommitPanel(view);
+    view.file = null;
+    view.commitHistoryStale = true;
+    setChangesStatus("list", "Switched to " + data.branch + ".");
+    if (!view.dir) await loadChangesScopes(view);
+    await loadChanges(view, false);
+  } catch (error) {
+    if (!currentChangesView(view)) return;
+    setChangesStatus("list", "Could not switch branches. " + (error.message || ""), true);
   }
 }
 function isChangesOid(value) {

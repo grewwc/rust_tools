@@ -1,7 +1,7 @@
 {
   "name": "search_overflow",
   "description": "Search archived session content; return verbatim excerpts with paths and line numbers. For a recent original result, use order:'recent', kind:'evidence', match:'phrase' and text from that result. Use cursor:'start' for JSON pages, then pass next_cursor with the same query, filters and max_results.",
-  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicate lines collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, active controls, duplicates and hidden lines. Complete answers keep a one-line footer. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Zero kind hits: retry kind:'all'. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated ordering can differ from a larger call. A miss means not found under these filters, not proof it never existed.",
+  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicate lines collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep a one-line footer. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Zero kind hits: retry kind:'all'. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated ordering can differ from a larger call. A miss means not found under these filters, not proof it never existed.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -25,7 +25,7 @@
         "type": "string",
         "enum": ["all", "evidence", "derived"],
         "default": "all",
-        "description": "Default all. evidence: raw tool snapshots, overflow-history.md, preserved user/image content. derived: folded groups, internal notes, summary-sources/, checkpoints. This labels storage sources, not verified truth."
+        "description": "Default all. evidence: raw tool snapshots, overflow-history.md, preserved user/image content, summary-sources/ (raw inputs a summary removed). derived: folded groups, pruned-folds/, internal notes, summary-sources/, checkpoints. This labels storage sources, not verified truth."
       },
       "scope": {
         "type": "string",
@@ -34,11 +34,11 @@
           "history",
           "tool_outputs"
         ],
-        "description": "Default all: both scopes plus preserved user/image content. history: overflow-history.md + summary-sources/ (raw summary inputs). tool_outputs: tool snapshots, folded groups, internal notes and checkpoints."
+        "description": "Default all: both scopes plus preserved image content. history: overflow-history.md + summary-sources/ (raw summary inputs) + user-overflow-preserved/. tool_outputs: tool snapshots, folded groups, pruned-folds/, internal notes and checkpoints."
       },
       "file_pattern": {
         "type": "string",
-        "description": "Optional glob on archive-relative path, scope-root-relative path or filename; e.g. '*execute_command*' or '*internal-note-overflow*'."
+        "description": "Optional glob on archive-relative path, scope-root-relative path or filename; e.g. '*execute_command*' or '*internal-note-overflow*'. '*' and '**' both match across directories; '?' matches one character. '[...]' and '{...}' are rejected with an error; use '*' or '?' instead."
       },
       "is_regex": {
         "type": "boolean",

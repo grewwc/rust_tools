@@ -914,6 +914,17 @@ async fn changes_scope_discovers_filtered_counts() {
     assert_eq!(response["current_path"], scopes[0]["path"]);
     assert_eq!(response["truncated"], false);
     assert!(response["reason"].is_null());
+    assert!(scopes
+        .iter()
+        .all(|scope| scope["updated_at"].as_u64().is_some()), "{response}");
+    let scopes: Vec<_> = scopes
+        .iter()
+        .cloned()
+        .map(|mut scope| {
+            scope.as_object_mut().unwrap().remove("updated_at");
+            scope
+        })
+        .collect();
     assert_eq!(scopes.len(), 2, "{response}");
     assert_eq!(
         scopes[0],
@@ -987,6 +998,7 @@ fn changes_scope_orders_unknown_recency_last() {
         files: 0,
         branch: None,
         updated_at,
+        updated_epoch: None,
     };
     let mut scopes = [
         row("wt-2", "unknown", None),
@@ -4437,4 +4449,38 @@ async fn changes_sync_rejects_subdirectory_and_unsafe_config() {
     let (status, body) = fixture.sync(revision).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "unsafe_git_config");
+}
+
+#[tokio::test]
+async fn changes_branch_lists_and_switches_local_branches() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.git(&["branch", "feature"]);
+    fixture.session("one", fixture.repo.clone());
+
+    let (status, catalog, _) = fixture.get("/sessions/one/changes/scopes", true).await;
+    assert_eq!(status, StatusCode::OK, "{catalog}");
+    let branches = catalog["branches"].as_array().unwrap();
+    assert!(branches
+        .iter()
+        .any(|branch| branch["name"] == "feature" && branch["worktree"].is_null()), "{catalog}");
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/branch",
+            true,
+            Some(serde_json::json!({
+                "scope": inventory["scope"]["id"],
+                "revision": inventory["revision"],
+                "branch": "feature",
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "feature");
+    let head = Fixture::git_at(&fixture.repo, &[], &["symbolic-ref", "--short", "HEAD"]);
+    assert_eq!(String::from_utf8_lossy(&head).trim(), "feature");
 }

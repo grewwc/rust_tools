@@ -77,6 +77,41 @@ pub(super) struct ArchiveRoot {
     directory: File,
 }
 
+/// Entry kind as reported by the parent directory listing, before any open.
+/// It lets a failed open be disclosed by kind without a second, path-based
+/// stat that would bypass the held-directory boundary.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub(super) enum EntryKind {
+    File,
+    Directory,
+    /// Symbolic link, FIFO, socket, or device node.
+    Other,
+    /// The filesystem reported no type, or the path is a traversal root that
+    /// no parent listing described.
+    Unknown,
+}
+
+/// One traversal entry: a listed child with the kind its parent reported, or
+/// the synthesized root with `EntryKind::Unknown`.
+#[derive(Debug)]
+pub(super) struct ChildEntry {
+    pub path: PathBuf,
+    pub kind: EntryKind,
+}
+
+/// Outcome of one traversal. Only `files` are read; the other two lists exist
+/// so the caller can disclose what never became a candidate.
+#[derive(Debug, Default)]
+pub(super) struct CollectedFiles {
+    /// Regular files confirmed by the opened descriptor's metadata.
+    pub files: Vec<PathBuf>,
+    /// Paths whose open failed, with the kind the parent listing reported.
+    pub unopened: Vec<ChildEntry>,
+    /// Paths that opened but could not be classified: descriptor metadata
+    /// failed, or the entry is neither a regular file nor a directory.
+    pub uninspected: Vec<PathBuf>,
+}
+
 impl ArchiveRoot {
     pub(super) fn new(path: &Path) -> Option<Self> {
         // The root comes from runtime session identity, never from an archived
@@ -239,17 +274,18 @@ impl ArchiveRoot {
         Some((file, identity_of(&metadata, len, mtime)))
     }
 
-    /// Reads an already-open descriptor with the same size limit and UTF-8
-    /// validation as `read_text`, and returns the content plus the file
-    /// identity observed on the same descriptor after the read. Callers must
-    /// compare the before/after identities and reject the read when they
-    /// differ: the content may be torn by a concurrent rewrite.
-    pub(super) fn read_opened_text(
+    /// Reads an already-open descriptor and returns the raw bytes plus the
+    /// file identity observed on the same descriptor after the read. Callers
+    /// must compare the before/after identities and reject the read when they
+    /// differ: the content may be torn by a concurrent rewrite. Unlike
+    /// `read_opened_text` this also yields non-UTF-8 bodies, so a caller can
+    /// fingerprint a file it cannot search.
+    pub(super) fn read_opened_bytes(
         &self,
         file: File,
         max_file_bytes: usize,
         remaining_bytes: &mut usize,
-    ) -> Option<(String, FileIdentity)> {
+    ) -> Option<(Vec<u8>, FileIdentity)> {
         if *remaining_bytes == 0 {
             return None;
         }
@@ -264,11 +300,26 @@ impl ArchiveRoot {
         if result.is_err() || bytes.len() > limit {
             return None;
         }
-        let content = String::from_utf8(bytes).ok()?;
         let after = file.metadata().ok()?;
         let after_mtime = after.modified().ok()?;
         let after_len = after.len();
-        Some((content, identity_of(&after, after_len, after_mtime)))
+        Some((bytes, identity_of(&after, after_len, after_mtime)))
+    }
+
+    /// Reads an already-open descriptor with the same size limit and UTF-8
+    /// validation as `read_text`, and returns the content plus the file
+    /// identity observed on the same descriptor after the read. Callers must
+    /// compare the before/after identities and reject the read when they
+    /// differ: the content may be torn by a concurrent rewrite.
+    pub(super) fn read_opened_text(
+        &self,
+        file: File,
+        max_file_bytes: usize,
+        remaining_bytes: &mut usize,
+    ) -> Option<(String, FileIdentity)> {
+        let (bytes, after) = self.read_opened_bytes(file, max_file_bytes, remaining_bytes)?;
+        let content = String::from_utf8(bytes).ok()?;
+        Some((content, after))
     }
 
     #[cfg(unix)]
@@ -277,7 +328,7 @@ impl ArchiveRoot {
         directory: File,
         path: &Path,
         remaining: &mut usize,
-    ) -> Option<Vec<PathBuf>> {
+    ) -> Option<Vec<ChildEntry>> {
         use std::{ffi::CStr, os::fd::IntoRawFd, os::unix::ffi::OsStrExt};
         if !directory.metadata().ok()?.is_dir() {
             return None;
@@ -290,7 +341,7 @@ impl ArchiveRoot {
             unsafe { libc::close(fd) };
             return None;
         }
-        let mut paths = Vec::new();
+        let mut entries = Vec::new();
         while *remaining > 0 {
             let entry = unsafe { libc::readdir(stream) };
             if entry.is_null() {
@@ -299,12 +350,23 @@ impl ArchiveRoot {
             *remaining -= 1;
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
             if name != b"." && name != b".." {
-                paths.push(path.join(std::ffi::OsStr::from_bytes(name)));
+                // The listed type only labels a later failed open; what is
+                // searched is still decided by the opened descriptor's metadata.
+                let kind = match unsafe { (*entry).d_type } {
+                    libc::DT_REG => EntryKind::File,
+                    libc::DT_DIR => EntryKind::Directory,
+                    libc::DT_UNKNOWN => EntryKind::Unknown,
+                    _ => EntryKind::Other,
+                };
+                entries.push(ChildEntry {
+                    path: path.join(std::ffi::OsStr::from_bytes(name)),
+                    kind,
+                });
             }
         }
         unsafe { libc::closedir(stream) };
-        paths.sort();
-        Some(paths)
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Some(entries)
     }
 
     #[cfg(not(unix))]
@@ -313,19 +375,28 @@ impl ArchiveRoot {
         _directory: File,
         path: &Path,
         remaining: &mut usize,
-    ) -> Option<Vec<PathBuf>> {
+    ) -> Option<Vec<ChildEntry>> {
         // Non-Unix retains the existing path-based fallback; only Unix offers
         // descriptor-anchored enumeration and component-by-component no-follow.
         self.open(path)?;
-        let mut paths = Vec::new();
+        let mut entries = Vec::new();
         for entry in fs::read_dir(path).ok()?.take(*remaining) {
             *remaining = remaining.saturating_sub(1);
             if let Ok(entry) = entry {
-                paths.push(entry.path());
+                let kind = match entry.file_type() {
+                    Ok(file_type) if file_type.is_file() => EntryKind::File,
+                    Ok(file_type) if file_type.is_dir() => EntryKind::Directory,
+                    Ok(_) => EntryKind::Other,
+                    Err(_) => EntryKind::Unknown,
+                };
+                entries.push(ChildEntry {
+                    path: entry.path(),
+                    kind,
+                });
             }
         }
-        paths.sort();
-        Some(paths)
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Some(entries)
     }
 
     /// Returns only regular files. Traversal is bounded even for directories
@@ -337,12 +408,16 @@ impl ArchiveRoot {
         remaining_entries: &mut usize,
     ) -> Vec<PathBuf> {
         self.collect_files_with_depth(root, max_files, remaining_entries, 8)
+            .files
     }
 
     /// Manual search shares the filesystem boundary, not automatic recall's
     /// candidate, entry, or depth limits: late and deep paths remain searchable.
+    /// Besides the files, the result lists every enumerated path that did not
+    /// become a candidate, so the caller can disclose it instead of silently
+    /// dropping it from the corpus.
     #[cfg(unix)]
-    pub(super) fn collect_files_unbounded(&self, root: &Path) -> Vec<PathBuf> {
+    pub(super) fn collect_files_unbounded(&self, root: &Path) -> CollectedFiles {
         let mut remaining_entries = usize::MAX;
         self.collect_files_with_depth(root, usize::MAX, &mut remaining_entries, usize::MAX)
     }
@@ -353,31 +428,53 @@ impl ArchiveRoot {
         max_files: usize,
         remaining_entries: &mut usize,
         max_depth: usize,
-    ) -> Vec<PathBuf> {
+    ) -> CollectedFiles {
         let mut files = Vec::new();
-        let mut stack = vec![(root.to_path_buf(), 0usize)];
-        while let Some((path, depth)) = stack.pop() {
+        let mut unopened = Vec::new();
+        let mut uninspected = Vec::new();
+        // The root has no parent listing, so a failed open cannot be labeled.
+        let mut stack = vec![(
+            ChildEntry {
+                path: root.to_path_buf(),
+                kind: EntryKind::Unknown,
+            },
+            0usize,
+        )];
+        while let Some((entry, depth)) = stack.pop() {
             if files.len() >= max_files {
                 break;
             }
+            let ChildEntry { path, kind } = entry;
             let Some(file) = self.open(&path) else {
+                unopened.push(ChildEntry { path, kind });
                 continue;
             };
             let Ok(metadata) = file.metadata() else {
+                uninspected.push(path);
                 continue;
             };
             if metadata.is_file() {
                 files.push(path);
-            } else if metadata.is_dir() && depth < max_depth && *remaining_entries > 0 {
-                // On Unix, enumerate the inspected directory descriptor so a rename
-                // cannot redirect traversal through a replacement path.
-                if let Some(children) = self.children(file, &path, remaining_entries) {
-                    stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+            } else if metadata.is_dir() {
+                if depth < max_depth && *remaining_entries > 0 {
+                    // On Unix, enumerate the inspected directory descriptor so a rename
+                    // cannot redirect traversal through a replacement path.
+                    if let Some(children) = self.children(file, &path, remaining_entries) {
+                        stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
+                    }
                 }
+            } else {
+                // A FIFO, socket, or device node is neither searched nor a
+                // directory whose contents were skipped; disclose it.
+                uninspected.push(path);
             }
         }
         files.sort();
-        files
+        CollectedFiles {
+            files,
+            unopened,
+            uninspected,
+        }
     }
 }
 
@@ -402,9 +499,14 @@ mod tests {
         // A pathname-based listing would now return external.md instead.
         fs::rename(&nested, assets.join("saved")).unwrap();
         std::os::unix::fs::symlink(&outside, &nested).unwrap();
-        let paths = root.children(held, &nested, &mut 64).unwrap();
+        let paths: Vec<PathBuf> = root
+            .children(held, &nested, &mut 64)
+            .unwrap()
+            .into_iter()
+            .map(|child| child.path)
+            .collect();
         assert_eq!(paths, vec![nested.join("inside.md")]);
-        assert!(root.collect_files_unbounded(&nested).is_empty());
+        assert!(root.collect_files_unbounded(&nested).files.is_empty());
         assert!(root.collect_files(&nested, 4, &mut 64).is_empty());
         assert!(root.read_text(&paths[0], 128, &mut 256).is_none());
         fs::remove_dir_all(fixture).unwrap();
@@ -421,15 +523,22 @@ mod tests {
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("external.md"), "external body").unwrap();
         let root = ArchiveRoot::new(&assets).unwrap();
-        let discovered = root
+        let discovered: Vec<PathBuf> = root
             .children(root.open(&assets).unwrap(), &assets, &mut 64)
-            .unwrap();
+            .unwrap()
+            .into_iter()
+            .map(|child| child.path)
+            .collect();
         assert_eq!(discovered, vec![nested.clone()]);
 
         // The queued child is replaced before its component-wise open.
         fs::rename(&nested, assets.join("saved")).unwrap();
         std::os::unix::fs::symlink(&outside, &nested).unwrap();
-        assert!(root.collect_files_unbounded(&discovered[0]).is_empty());
+        assert!(
+            root.collect_files_unbounded(&discovered[0])
+                .files
+                .is_empty()
+        );
         assert!(root.collect_files(&discovered[0], 4, &mut 64).is_empty());
         fs::remove_dir_all(fixture).unwrap();
     }
@@ -446,7 +555,7 @@ mod tests {
         let root = ArchiveRoot::new(&assets).unwrap();
         for _ in 0..2 {
             assert_eq!(
-                root.collect_files_unbounded(&assets),
+                root.collect_files_unbounded(&assets).files,
                 vec![shallow_file.clone(), deep_file.clone()]
             );
             assert_eq!(
@@ -506,5 +615,72 @@ mod tests {
         assert!(ArchiveRoot::new(&link).is_none());
         fs::remove_file(link).unwrap();
         fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn bounded_archive_reader_labels_unopened_and_uninspected_entries_by_kind() {
+        use std::os::unix::ffi::OsStrExt;
+        let assets = std::env::temp_dir().join(format!("archive_kinds_{}", uuid::Uuid::new_v4()));
+        let nested = assets.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let regular = assets.join("regular.md");
+        fs::write(&regular, "regular body").unwrap();
+        fs::write(nested.join("inner.md"), "inner body").unwrap();
+        let link = assets.join("link.md");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        let pipe = assets.join("pipe");
+        let pipe_c = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(pipe_c.as_ptr(), 0o600) }, 0);
+        let root = ArchiveRoot::new(&assets).unwrap();
+
+        // The listing itself carries each child's kind.
+        let listed: Vec<(String, EntryKind)> = root
+            .children(root.open(&assets).unwrap(), &assets, &mut 64)
+            .unwrap()
+            .into_iter()
+            .map(|child| {
+                (
+                    child
+                        .path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                    child.kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("link.md".to_string(), EntryKind::Other),
+                ("nested".to_string(), EntryKind::Directory),
+                ("pipe".to_string(), EntryKind::Other),
+                ("regular.md".to_string(), EntryKind::File),
+            ]
+        );
+
+        let collected = root.collect_files_unbounded(&assets);
+        assert_eq!(
+            collected.files,
+            vec![nested.join("inner.md"), regular.clone()]
+        );
+        // The refused link never opened, so it is reported with its listed kind.
+        assert_eq!(
+            collected
+                .unopened
+                .iter()
+                .map(|entry| (entry.path.as_path(), entry.kind))
+                .collect::<Vec<_>>(),
+            vec![(link.as_path(), EntryKind::Other)]
+        );
+        // The FIFO opened non-blocking but is neither a file nor a directory.
+        assert_eq!(collected.uninspected, vec![pipe.clone()]);
+        // Automatic recall keeps taking only the files.
+        assert_eq!(
+            root.collect_files(&assets, 16, &mut 128),
+            vec![nested.join("inner.md"), regular.clone()]
+        );
+        fs::remove_dir_all(assets).unwrap();
     }
 }

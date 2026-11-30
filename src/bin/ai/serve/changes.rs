@@ -88,6 +88,7 @@ pub(super) fn routes(app: Router<ServeState>) -> Router<ServeState> {
         .route("/sessions/{id}/changes/stage", post(stage_changes))
         .route("/sessions/{id}/changes/unstage", post(unstage_changes))
         .route("/sessions/{id}/changes/sync", post(sync_changes))
+        .route("/sessions/{id}/changes/branch", post(switch_branch))
         .route("/sessions/{id}/changes/{file_id}", get(file_change))
         .route("/sessions/{id}/changes/commits", get(list_commits))
         .route(
@@ -147,6 +148,13 @@ struct SyncChanges {
     revision: String,
 }
 
+#[derive(Deserialize)]
+struct SwitchBranch {
+    scope: Option<String>,
+    revision: String,
+    branch: String,
+}
+
 #[derive(Serialize)]
 struct SyncReport {
     status: &'static str,
@@ -155,6 +163,11 @@ struct SyncReport {
     ahead: usize,
     behind: usize,
     detail: String,
+}
+
+#[derive(Serialize)]
+struct SwitchReply {
+    branch: String,
 }
 
 #[derive(Deserialize)]
@@ -182,6 +195,7 @@ enum ChangesRequest {
     CreateCommit(Result<CreateCommit>),
     UpdateIndex(IndexOperation, Result<IndexUpdate>),
     Sync(Result<SyncChanges>),
+    Switch(Result<SwitchBranch>),
 }
 
 enum ReadChanges {
@@ -417,6 +431,21 @@ async fn sync_changes(
     .await
 }
 
+async fn switch_branch(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    body: ParsedJson<SwitchBranch>,
+) -> Response {
+    changes(
+        state,
+        headers,
+        id,
+        ChangesRequest::Switch(body.map(|Json(body)| body).map_err(|_| Failure::BranchInput)),
+    )
+    .await
+}
+
 impl IndexOperation {
     fn request(self, body: ParsedJson<IndexUpdate>) -> ChangesRequest {
         ChangesRequest::UpdateIndex(
@@ -492,6 +521,7 @@ async fn changes(
             ChangesRequest::Read(request) => request.respond(git, &state, &store, &id),
             ChangesRequest::CreateCommit(input) => write_commit(git, &state, &store, &id, input?),
             ChangesRequest::Sync(input) => write_sync(git, &state, &store, &id, input?),
+            ChangesRequest::Switch(input) => write_switch(git, &state, &store, &id, input?),
             ChangesRequest::UpdateIndex(operation, input) => {
                 update_index(git, &state, &store, &id, operation, input?)
             }
@@ -604,6 +634,9 @@ enum Failure {
     SyncOutcomeUnknown,
     BranchChanged,
     UnsafeGitConfig(String),
+    BranchInput,
+    BranchNotFound,
+    BranchSwitchFailed(String),
     CommitQuery,
     CommitId,
     CommitNotFound,
@@ -816,6 +849,19 @@ impl Failure {
             ),
             Self::UnsafeGitConfig(key) => {
                 return coded(StatusCode::CONFLICT, "unsafe_git_config", &key);
+            }
+            Self::BranchInput => (
+                StatusCode::BAD_REQUEST,
+                "branch_input",
+                "invalid branch switch request",
+            ),
+            Self::BranchNotFound => (
+                StatusCode::CONFLICT,
+                "branch_not_found",
+                "branch not found",
+            ),
+            Self::BranchSwitchFailed(message) => {
+                return coded(StatusCode::CONFLICT, "branch_switch_failed", &message);
             }
             Self::CommitQuery => (
                 StatusCode::BAD_REQUEST,
@@ -2786,6 +2832,8 @@ struct ScopeRow {
     branch: Option<String>,
     #[serde(skip)]
     updated_at: Option<SystemTime>,
+    #[serde(rename = "updated_at")]
+    updated_epoch: Option<u64>,
 }
 
 impl ScopeRow {
@@ -2806,12 +2854,16 @@ impl ScopeRow {
         } else {
             snapshot.repo.head_commit_time()
         };
+        let updated_epoch = updated_at
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs());
         Ok(Self {
             scope: scope.info(),
             changed: files != 0,
             files,
             branch,
             updated_at,
+            updated_epoch,
         })
     }
 
@@ -2852,11 +2904,20 @@ struct PlainScopeRow {
 }
 
 #[derive(Serialize)]
+struct BranchRow {
+    name: String,
+    worktree: Option<String>,
+    current: bool,
+    updated_at: u64,
+}
+
+#[derive(Serialize)]
 struct ScopesReply<Row> {
     source: &'static str,
     git_available: bool,
     current_path: String,
     scopes: Vec<Row>,
+    branches: Vec<BranchRow>,
     truncated: bool,
     reason: Option<&'static str>,
 }
@@ -2897,6 +2958,7 @@ fn list_scopes(git: Git, current: &mut Scope, session_id: &str) -> Result<Respon
                     dirty: false,
                     file_count: list.files.len(),
                 }],
+                branches: Vec::new(),
                 truncated: list.truncated,
                 reason: list.reason,
             })
@@ -2910,6 +2972,7 @@ fn list_scopes(git: Git, current: &mut Scope, session_id: &str) -> Result<Respon
         git_available: true,
         current_path: row.scope.path.clone(),
         scopes: vec![row],
+        branches: Vec::new(),
         truncated: false,
         reason: None,
     };
@@ -2952,7 +3015,71 @@ fn list_scopes(git: Git, current: &mut Scope, session_id: &str) -> Result<Respon
         }
     }
     ScopeRow::sort_by_recency(&mut reply.scopes[1..]);
+    match read_branches(git, &layout, &reply.scopes) {
+        Ok((branches, truncated)) => {
+            reply.branches = branches;
+            if truncated {
+                reply.truncate("branch list truncated");
+            }
+        }
+        Err(Failure::Timeout) => reply.truncate(SCOPES_TIMEOUT),
+        Err(_) => reply.truncate(SCOPES_FAILED),
+    }
     Ok(Json(reply).into_response())
+}
+
+fn read_branches(
+    git: Git,
+    layout: &RepoLayout,
+    scopes: &[ScopeRow],
+) -> Result<(Vec<BranchRow>, bool)> {
+    const BRANCH_LIMIT: usize = 500;
+    let output = git.run(
+        git.in_directory(&layout.root_directory)
+            .args([
+                "for-each-ref",
+                "--format=%(refname:short)%00%(committerdate:unix)",
+                "refs/heads",
+            ]),
+        LIST_LIMIT,
+    )?;
+    if output.code() != Some(0) {
+        return Err(Failure::Git);
+    }
+    let mut branches = Vec::new();
+    let mut truncated = output.data.capped;
+    for line in output.data.bytes.split(|byte| *byte == b'\n') {
+        let Some(separator) = line.iter().rposition(|byte| *byte == 0) else {
+            continue;
+        };
+        let name = String::from_utf8_lossy(&line[..separator]);
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if branches.len() == BRANCH_LIMIT {
+            truncated = true;
+            break;
+        }
+        let checked_out = scopes
+            .iter()
+            .find(|row| row.branch.as_deref() == Some(name));
+        branches.push(BranchRow {
+            name: name.to_string(),
+            worktree: checked_out.map(|row| row.scope.path.clone()),
+            current: checked_out.is_some_and(|row| row.scope.current),
+            updated_at: std::str::from_utf8(&line[separator + 1..])
+                .ok()
+                .and_then(|timestamp| timestamp.trim().parse().ok())
+                .unwrap_or(0),
+        });
+    }
+    branches.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok((branches, truncated))
 }
 
 fn read_changes(
@@ -3713,6 +3840,80 @@ fn write_sync(
         detail,
     })
     .into_response())
+}
+
+fn write_switch(
+    git: Git,
+    state: &ServeState,
+    store: &SessionStore,
+    session_id: &str,
+    input: SwitchBranch,
+) -> Result<Response> {
+    let branch = input.branch;
+    if branch.is_empty()
+        || branch.starts_with('-')
+        || branch.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Failure::BranchNotFound);
+    }
+    let scope_id = Selection::new(input.scope, None)?.scope_id;
+    let mut current = Scope::new(state, store, session_id, CwdPolicy::RecordedOrDefault)?;
+    let _permit = INDEX_WRITE_CAPACITY
+        .try_acquire()
+        .map_err(|_| Failure::Busy)?;
+    let probe = git.limited(TIME_LIMIT);
+    let layout = RepoLayout::read(probe, &mut current).map_err(|error| match error {
+        Failure::Unavailable(Unavailable::Worktree) => Failure::NotGitRepository,
+        error => error,
+    })?;
+    let (selected, layout) = repo_scope(probe, &current, layout, scope_id.as_deref())?;
+    let scope = selected.as_ref().unwrap_or(&current);
+    let snapshot = Snapshot::read(scope, &layout, session_id, probe)?;
+    snapshot.require_revision(Some(&input.revision))?;
+    let verify_scope = || -> Result<()> {
+        current.verify(state, store, session_id)?;
+        if let Some(scope) = &selected {
+            scope.verify_directory()?;
+        }
+        layout.verify_root()
+    };
+    verify_scope()?;
+    let mut check = git.in_directory(&layout.root_directory);
+    check.args(["check-ref-format", "--branch", branch.as_str()]);
+    let checked = git.run(&mut check, PROBE_LIMIT)?;
+    if checked.code() != Some(0) {
+        return Err(Failure::BranchNotFound);
+    }
+    let refname = format!("refs/heads/{branch}");
+    let mut exists = git.in_directory(&layout.root_directory);
+    exists.args(["show-ref", "--verify", refname.as_str()]);
+    let exists = git.run(&mut exists, PROBE_LIMIT)?;
+    if exists.code() != Some(0) {
+        return Err(Failure::BranchNotFound);
+    }
+    verify_scope()?;
+    let mut switch = git.in_directory(&layout.root_directory);
+    switch.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "switch",
+        "--no-guess",
+        branch.as_str(),
+    ]);
+    let switched = git.run(&mut switch, LIST_LIMIT)?;
+    if switched.code() != Some(0) {
+        return Err(Failure::BranchSwitchFailed(sync_error("switch", &switched)));
+    }
+    verify_scope()?;
+    let mut head = git.in_directory(&layout.root_directory);
+    head.args(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let head = git.run(&mut head, PROBE_LIMIT)?;
+    if head.code() != Some(0) || head.data.text().map(str::trim) != Some(branch.as_str()) {
+        return Err(Failure::BranchSwitchFailed(
+            "branch did not change after switch".into(),
+        ));
+    }
+    Ok(Json(SwitchReply { branch }).into_response())
 }
 
 fn write_commit(
