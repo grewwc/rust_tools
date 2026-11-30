@@ -4041,13 +4041,13 @@ test("Changes conflicts: a clipped list blocks commit until Refresh shows resolu
   assert.equal(h.calls.some(({ method }) => method === "POST"), false);
 });
 
-test("Changes commit: two-step confirmation posts the exact scoped draft once and refreshes on success", async () => {
+test("Changes commit: two-step confirmation posts the exact scoped draft once and opens Committed on success", async () => {
   const item = stagedFile(), list = scopedManifest(mainScope, [item]);
-  const updated = scopedManifest(mainScope, [{ ...item, staged_status: null }], { revision: "after" });
-  const result = deferred(), refresh = deferred();
+  const result = deferred();
   const h = await opened({ list, respond: ({ path }) => {
     if (path === commitSubmitPath) return result.promise;
-    if (path === scopedListPath(mainScope)) return refresh.promise;
+    if (path === scopesPath()) return reply(catalog(mainScope));
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit], { branch: "main" }));
   } }, commitWriteEnabled);
   const message = await openCommitPanel(h), submit = h.$("changes-commit-submit"), generate = h.$("changes-commit-generate");
   const summary = h.$("changes-staged-summary"), postCalls = () => h.calls.filter(({ method }) => method === "POST");
@@ -4083,19 +4083,14 @@ test("Changes commit: two-step confirmation posts the exact scoped draft once an
   h.click("changes-commit-submit");
   assert.equal(postCalls().length, 1);
   result.resolve(reply({ commit: { id: headCommit.id, short_id: "ab123cd", branch: "main" } }));
-  await settle();
-  assert.equal(h.calls.at(-1).path, scopedListPath(mainScope));
-  assert.equal(sideRows(h, "staged").length, 0);
+  for (let round = 0; round < 3; round += 1) await settle();
+  assert.equal(h.calls.at(-1).path, commitsPath(mainScope));
+  assert.equal(h.$("changes-mode-committed").getAttribute("aria-pressed"), "true");
+  assert.equal(h.$("changes-mode-working").getAttribute("aria-pressed"), "false");
+  assert.equal(h.$("changes-files").hidden, true);
+  assert.equal(h.commitRows().length, 1);
+  assert.equal(h.$("changes-commit-panel").hidden, true);
   assert.equal(message.value, "");
-  assert.equal(h.$("changes-commit-panel").hidden, false);
-  assert.equal(h.$("changes-commit-status").textContent, "Committed ab123cd");
-  refresh.resolve(reply(updated));
-  await settle();
-  assert.equal(summary.textContent, "0 files staged, +0 −0");
-  assert.equal(h.$("changes-staged-count").textContent, "0");
-  assert.equal(sideRows(h, "unstaged").length, 1);
-  assert.equal(h.$("changes-commit-panel").hidden, false);
-  assert.equal(submit.disabled, true);
   assert.equal(postCalls().length, 1);
 });
 

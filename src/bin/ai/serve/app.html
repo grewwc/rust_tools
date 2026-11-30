@@ -4109,6 +4109,7 @@ async function submitChangesCommit(view) {
   syncChangesWriteControls(view);
   const current = () => currentChangesCommitPanel(view, panel, scope);
   let refresh = false;
+  let showCommitted = false;
   try {
     const { commit } = await (await api(changesSessionPath(view) + "/commit", {
       method: "POST", body: JSON.stringify({ scope, message }),
@@ -4120,6 +4121,7 @@ async function submitChangesCommit(view) {
     textarea.value = "";
     panel.model = "";
     panel.notice = "Committed " + commit.short_id;
+    showCommitted = true;
     refresh = true;
   } catch (error) {
     if (!current()) return;
@@ -4136,7 +4138,8 @@ async function submitChangesCommit(view) {
     }
   } finally {
     changesCommitRequest = null;
-    if (refresh && current()) void loadChanges(view, false);
+    if (showCommitted && current() && changesCommitsAvailable(view)) selectChangesMode(view, "committed");
+    else if (refresh && current()) void loadChanges(view, false);
     else if (changesView) syncChangesWriteControls(changesView);
   }
 }
