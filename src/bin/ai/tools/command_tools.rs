@@ -42,9 +42,7 @@ mod tests {
         let args = serde_json::json!({
             "command": "ls /nonexistent_dir_for_test_xyz_12345"
         });
-        let result = execute_command(&args);
-        assert!(result.is_ok(), "command failed: {:?}", result);
-        let output = result.unwrap();
+        let output = execute_command(&args).expect_err("missing path must fail");
         assert!(
             output.contains("nonexistent_dir_for_test_xyz_12345")
                 || output.to_lowercase().contains("no such")
@@ -52,6 +50,43 @@ mod tests {
             "stderr should describe the error, got: {}",
             output
         );
+    }
+
+    #[test]
+    fn command_status_nonzero_exit_preserves_both_streams() {
+        let output = execute_command(&serde_json::json!({
+            "command": "printf 'partial-stdout\\n'; printf 'diagnostic-stderr\\n' >&2; false"
+        }))
+        .expect_err("nonzero exit must fail");
+        assert!(output.starts_with("Exit code: 1\n"), "{output}");
+        assert!(output.contains("partial-stdout"), "{output}");
+        assert!(output.contains("diagnostic-stderr"), "{output}");
+    }
+
+    #[test]
+    fn command_status_success_does_not_classify_output_as_exit_status() {
+        let output = execute_command(&serde_json::json!({
+            "command": "printf 'Exit code: 1\\n'"
+        }))
+        .expect("printed failure marker is ordinary successful output");
+        assert_eq!(output, "Exit code: 1");
+    }
+
+    #[test]
+    fn command_status_streaming_failure_preserves_chunks_and_diagnostics() {
+        let mut chunks = Vec::new();
+        let output = execute_command_streaming(
+            &serde_json::json!({
+                "command": "printf 'streamed-stdout\\n'; printf 'streamed-stderr\\n' >&2; false"
+            }),
+            |chunk| chunks.extend_from_slice(chunk),
+        )
+        .expect_err("streaming nonzero exit must fail");
+        assert!(output.starts_with("Exit code: 1\n"), "{output}");
+        for marker in ["streamed-stdout", "streamed-stderr"] {
+            assert!(output.contains(marker), "{output}");
+            assert!(String::from_utf8_lossy(&chunks).contains(marker));
+        }
     }
 
     #[test]

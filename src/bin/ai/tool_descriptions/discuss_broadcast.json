@@ -1,6 +1,6 @@
 {
   "name": "discuss_broadcast",
-  "description": "Advance a discussion room to the next round: sends your round summary plus next prompt to all members. Refused past max_rounds (close with discuss_end instead).",
+  "description": "Advance a discussion room to the next round: sends your round summary plus next prompt to all members. Refused once max_rounds is reached (close with discuss_end instead).",
   "parameters": {
     "type": "object",
     "properties": {

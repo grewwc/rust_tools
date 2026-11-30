@@ -150,6 +150,7 @@ const base = "https://example.invalid", token = "mock-token";
 const defaultId = "s/α+%";
 const enabled = { features: { changes: true } };
 const commitsEnabled = { features: { changes: true, changes_commits: true } };
+const syncEnabled = { features: { changes: true, changes_commits: true, changes_commit: true, changes_sync: true } };
 const file = (id, path, overrides = {}) => ({ id, path, old_path: null, status: "modified", additions: 3, deletions: 1, binary: false, ...overrides });
 const manifest = (files = [], overrides = {}) => ({ source: "working_tree", git_available: true,
   root_label: "sample repo", revision: "rev/α?= +%", files, truncated: false, reason: null, ...overrides });
@@ -2513,6 +2514,7 @@ test("a commit ID opens the full-OID unified diff and Back restores the existing
     h.key("Tab");
     assert.equal(h.document.activeElement, stop);
   }
+  assert.equal(h.$("changes-sync").hidden, true);
   const requests = h.calls.length;
   h.click("changes-commits-back");
   h.flushHistory();

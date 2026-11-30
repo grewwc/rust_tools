@@ -16,7 +16,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 65536,
-        "description": "Maximum UTF-8 bytes to return (default and maximum: 65536). Longer content is truncated with a paging hint."
+        "description": "Maximum UTF-8 bytes to return (default: 65536). Longer content is truncated with a paging hint."
       }
     },
     "required": [

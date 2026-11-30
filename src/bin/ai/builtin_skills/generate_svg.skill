@@ -69,7 +69,8 @@ image, say so and do not force SVG.
 
 ## Verification checklist
 
-- File exists at the reported path and `xmllint --noout` passes.
+- File exists at the reported path and is well-formed XML (`xmllint --noout` or an
+  equivalent parse).
 - No external references; all `id`/`url(#...)` pairs resolve to local `defs`.
 - Text fits its container; arrows touch shapes at the edge, not floating or
   buried.

@@ -1,6 +1,6 @@
 {
   "name": "validate_skill",
-  "description": "Validate a complete skill definition with `name` and `prompt` without writing or inheriting stored fields. Returns success with any warnings or lists validation errors. Checks package paths and `from` imports, not target conflicts such as an existing target with `overwrite=false`. Preview partial updates with `save_skill(dry_run=true)`.",
+  "description": "Validate a complete skill definition with `name` and `prompt` without writing or inheriting stored fields. Returns success with any warnings or lists validation errors. Checks package paths and `from` imports, not target conflicts such as an existing target with `overwrite=false`.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -32,7 +32,7 @@
         "items": {
           "type": "string"
         },
-        "description": "Tool groups that the skill is allowed to use (e.g. builtin, executor)."
+        "description": "Tool groups that the skill is allowed to use (e.g. skills, executor, knowledge)."
       },
       "mcp_servers": {
         "type": "array",

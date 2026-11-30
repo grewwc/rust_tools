@@ -62,7 +62,7 @@
       },
       "include_git": {
         "type": "boolean",
-        "description": "When true (default), include Git inventory. The Git diff fallback is used only when the session mutation log is empty. Time/seq/provenance filters suppress it; a path-only filter still applies to the Git inventory and fallback by substring. With a time/seq filter, Git paths are marked by coverage.git_scope and are not time-filtered."
+        "description": "When true (default), include Git inventory. The Git diff fallback is used only when the session mutation log is empty. Time/seq/turn/task filters suppress it; a path-only filter still applies to the Git inventory and fallback by substring. With a time/seq filter, Git paths are marked by coverage.git_scope and are not time-filtered."
       },
       "limit_snippet": {
         "type": "integer",

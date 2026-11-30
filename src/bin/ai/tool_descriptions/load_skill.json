@@ -1,6 +1,6 @@
 {
   "name": "load_skill",
-  "description": "Inspect a skill by name without activating it or changing tools. Shows the prompt body, any system prompt, and source and resource paths when available. To copy it, read the source manifest and pass the fields you want to keep: the display omits `tools`, `tool_groups`, `mcp_servers`, and `priority`. When updating an existing manifest found by name, `save_skill` inherits omitted supported fields; preview partial updates with `save_skill(dry_run=true)`. `save_skill` does not write `disable_builtin_tools`, `disable_mcp_tools`, or `excludes`.",
+  "description": "Inspect a skill by name without activating it or changing tools. Shows the prompt body, any system prompt, and source and resource paths when available. To copy it, read the source manifest and pass the fields you want to keep: the display omits `tools`, `tool_groups`, `mcp_servers`, and `priority`. When updating an existing manifest found by name, `save_skill` inherits omitted supported fields, including `model_invocable`, `delegation`, `disable_builtin_tools`, `disable_mcp_tools`, and `excludes`, which it cannot set or clear.",
   "parameters": {
     "type": "object",
     "properties": {

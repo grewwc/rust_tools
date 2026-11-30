@@ -1,6 +1,6 @@
 {
   "name": "activate_skill",
-  "description": "Add a listed skill for this turn. Active skills merge prompts and tools as equal peers, regardless of order. Activate only for a clear, material benefit beyond generic work, keyword overlap, or routine code/file/terminal investigation. Use `list_skills` for a concrete specialized need or on request. If the turn ends normally after `request_user_input`, the skill may be restored for the immediately following normal user message unless an explicit skill selection or session default overrides the handoff.",
+  "description": "Add a listed skill for this turn. Active skills merge prompts and tools as equal peers, regardless of order. Activate only for a clear, material benefit beyond generic work, keyword overlap, or routine code/file/terminal investigation. Use `list_skills` for a concrete specialized need or on request.",
   "parameters": {
     "type": "object",
     "properties": {

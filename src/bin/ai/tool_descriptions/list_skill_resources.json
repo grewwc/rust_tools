@@ -22,7 +22,7 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 200,
-        "description": "Maximum files to list (default: 80)."
+        "description": "Maximum files to list (default: 80; capped at 120 per call)."
       }
     },
     "required": [

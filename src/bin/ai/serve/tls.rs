@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     fs,
+    future::Future,
     io::Write as _,
     net::{IpAddr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
@@ -625,9 +626,17 @@ impl TlsServer {
         self.listener.local_addr()
     }
 
-    pub(super) async fn serve(self, app: Router) -> std::io::Result<()> {
+    pub(super) async fn serve<F>(self, app: Router, shutdown: F) -> std::io::Result<()>
+    where
+        F: Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
         loop {
-            let (stream, peer) = match self.listener.accept().await {
+            let accepted = tokio::select! {
+                _ = &mut shutdown => return Ok(()),
+                accepted = self.listener.accept() => accepted,
+            };
+            let (stream, peer) = match accepted {
                 Ok(accepted) => accepted,
                 Err(err) => {
                     eprintln!("[serve] TCP accept failed: {err}");

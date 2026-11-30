@@ -119,7 +119,7 @@ pub(super) fn format_wakeup_prompt(pid: u64, goal: &str, messages: &[String]) ->
         messages[0].clone()
     } else {
         format!(
-            "[Process {} Woke Up] Original goal: {}\nNew mailbox messages:\n{}\n\nWake-up handling rules:\n- Call only tools present in the current schema. Mailbox tool recommendations are conditional on those tools being available.\n- If a required tool is missing, use an available tool-loading facility to restore access; if none is available, report the missing capability.\n- A cooperative scheduler yield is normal waiting, not a stall. Preserve unfinished subagent tasks.\n- Prefer continuing reasoning immediately when the wake-up messages already identify the relevant finished tasks.\n\nResume execution based on the goal and these messages.",
+            "[Process {} Woke Up] Original goal: {}\nNew mailbox messages:\n{}\n\nWake-up handling rules:\n- Call only tools present in the current schema. Mailbox tool recommendations are conditional on those tools being available.\n- If a required tool is missing, call `enable_tools` if present to restore access; if it is unavailable, report the missing capability.\n- A cooperative scheduler yield is normal waiting, not a stall. Preserve unfinished subagent tasks.\n- Prefer continuing reasoning immediately when the wake-up messages already identify the relevant finished tasks.\n\nResume execution based on the goal and these messages.",
             pid,
             goal,
             messages.join("\n---\n")

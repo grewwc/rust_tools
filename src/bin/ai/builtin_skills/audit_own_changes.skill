@@ -1,7 +1,7 @@
 ---
 name: audit_own_changes
 version: 1.1.0
-description: "Review before save: use before committing code, publishing a document, applying config, importing data, saving a prompt/skill, sending a message, deploying, deleting, or otherwise making a change durable, shared, or hard to reverse — and for user-requested audits or mandatory full audits. Build a self-contained review prompt and start `audit` with `task_spawn`+`task_wait`+`task_integrate` (scoped fan-out for independent subsystems); review all artifacts, not only code. Ordinary low-risk agent-team deliveries with closed acceptance evidence need no extra audit; `audit-fast` is optional only when full audit is not required. If the whole task family is hidden, report the missing review or hand the user the prompt for `/audit`. Verify findings and fix confirmed issues."
+description: "Review before save: use before committing code, publishing a document, applying config, importing data, saving a prompt/skill, sending a message, deploying, deleting, or otherwise making a change durable, shared, or hard to reverse — and for user-requested audits or mandatory full audits. Build a self-contained audit prompt and start `audit` per the procedure below."
 author: rust_tools
 priority: 0
 tool_groups:
@@ -12,7 +12,7 @@ tool_groups:
 
 ## When to use
 
-Activate for a user-requested audit, a mandatory full audit, or an unresolved review criterion. Also activate before a save — any action that makes a change durable, shared, published, or hard to reverse (`git commit`/`git push`, final file write, config apply, data import, prompt/skill save, message send, deployment, deletion, permission change). Editing a working draft is not a save. Review first, then save; only the depth is risk-based. This covers every artifact, not only code (documents, config, data, prompts/skills, messages, operations). If the save already happened, say so explicitly: that is a post-hoc audit, not a pre-save review.
+Activate for a user-requested audit, a mandatory full audit, or an unresolved review criterion. Also activate before a save — any action that makes a change durable, shared, published, or hard to reverse (`git commit`/`git push`, final file write, config apply, data import, prompt/skill save, message send, deployment, deletion, permission change). Editing a working draft is not a save. Review first, then save; only the depth is risk-based. This covers every artifact, not only code (documents, config, data, prompts/skills, messages, operations).
 
 In agent-team mode, ordinary low-risk deliveries whose exact final artifacts and evidence close the acceptance criteria may be accepted by the parent without audit-fast. This exception never waives an explicit `/audit` or mandatory full audit. Audit only the changes made for this request, including its delegated writes.
 
@@ -59,5 +59,5 @@ After the audit subagent returns, continue the work rather than forwarding its r
 - Treat subagent output as evidence, not authority: a clean audit is not sufficient proof, and a reported issue is not automatically correct.
 - Never use a vague audit prompt such as "review my changes". Include the changed-artifact list and concrete verification goals so the auditor can distinguish your changes from unrelated work.
 - Never commit first and audit afterwards. If the save already happened, say so explicitly and audit the saved artifact, not only the draft.
-- Select review depth by error consequences, reversibility, affected scope, and decisive evidence gaps, not task type, file extension, diff size, or producer confidence. Safety, persistence, concurrency, security, critical shared-code contracts, prompt-contract changes, external side effects, or anything hard to reverse always get a full `audit`, split by scope when useful. Never downgrade an audit the user asked for; existing sufficient checks need not be repeated.
+- Select review depth by error consequences, reversibility, affected scope, and decisive evidence gaps, not task type, file extension, diff size, or producer confidence. Safety, persistence, concurrency, security, critical shared-code contracts, prompt-contract changes, external side effects, or anything hard to reverse always get a full `audit`, split by scope when useful. Never downgrade an audit the user asked for.
 - Review is a precondition, not a substitute for runtime confirmation gates, permissions, backups, or the final save check: verify the exact bytes, recipients, or state that were saved, not a stale draft.

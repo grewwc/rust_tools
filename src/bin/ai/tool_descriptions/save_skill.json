@@ -33,7 +33,7 @@
         "items": {
           "type": "string"
         },
-        "description": "Tool groups that the skill is allowed to use (e.g. builtin, executor)."
+        "description": "Tool groups that the skill is allowed to use (e.g. skills, executor, knowledge)."
       },
       "mcp_servers": {
         "type": "array",
@@ -60,7 +60,7 @@
       },
       "overwrite": {
         "type": "boolean",
-        "description": "Whether to overwrite an existing file/directory at the target path (default: true; set false to fail instead of overwriting). Overwriting is permanent — the previous version is deleted, not kept as a backup."
+        "description": "Whether to overwrite an existing file/directory at the target path. Omitted: write and merge inherited fields; explicit true: replace the manifest without inheriting; false: fail on conflict. Overwriting is permanent — the previous version is deleted, not kept as a backup."
       },
       "dry_run": {
         "type": "boolean",

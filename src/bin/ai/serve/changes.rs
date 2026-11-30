@@ -58,7 +58,11 @@ const PROBE_LIMIT: usize = 8192;
 const UNTRACKED_STAT_LIMIT: usize = 4 * 1024 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 const WRITE_TIME_LIMIT: Duration = Duration::from_secs(120);
+const SYNC_TIME_LIMIT: Duration = Duration::from_secs(180);
+const SYNC_FETCH_TIME_LIMIT: Duration = Duration::from_secs(60);
+const SYNC_PUSH_TIME_LIMIT: Duration = Duration::from_secs(45);
 const COMMIT_STDERR_LIMIT: usize = 4096;
+const SYNC_STDERR_LIMIT: usize = 4096;
 const WORKTREE_LIMIT: usize = 32;
 const WORKTREE_LIST_LIMIT: usize = 1024 * 1024;
 const WORKTREE_TIME_LIMIT: Duration = Duration::from_millis(500);
@@ -83,6 +87,7 @@ pub(super) fn routes(app: Router<ServeState>) -> Router<ServeState> {
         .route("/sessions/{id}/changes/scopes", get(changes_scopes))
         .route("/sessions/{id}/changes/stage", post(stage_changes))
         .route("/sessions/{id}/changes/unstage", post(unstage_changes))
+        .route("/sessions/{id}/changes/sync", post(sync_changes))
         .route("/sessions/{id}/changes/{file_id}", get(file_change))
         .route("/sessions/{id}/changes/commits", get(list_commits))
         .route(
@@ -136,6 +141,23 @@ struct CreateCommit {
 }
 
 #[derive(Deserialize)]
+struct SyncChanges {
+    scope: Option<String>,
+    dir: Option<String>,
+    revision: String,
+}
+
+#[derive(Serialize)]
+struct SyncReport {
+    status: &'static str,
+    branch: String,
+    upstream: String,
+    ahead: usize,
+    behind: usize,
+    detail: String,
+}
+
+#[derive(Deserialize)]
 struct IndexUpdate {
     scope: Option<String>,
     dir: Option<String>,
@@ -159,6 +181,7 @@ enum ChangesRequest {
     Read(ReadChanges),
     CreateCommit(Result<CreateCommit>),
     UpdateIndex(IndexOperation, Result<IndexUpdate>),
+    Sync(Result<SyncChanges>),
 }
 
 enum ReadChanges {
@@ -379,6 +402,21 @@ async fn unstage_changes(
     changes(state, headers, id, IndexOperation::Unstage.request(body)).await
 }
 
+async fn sync_changes(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    body: ParsedJson<SyncChanges>,
+) -> Response {
+    changes(
+        state,
+        headers,
+        id,
+        ChangesRequest::Sync(body.map(|Json(body)| body).map_err(|_| Failure::SyncInput)),
+    )
+    .await
+}
+
 impl IndexOperation {
     fn request(self, body: ParsedJson<IndexUpdate>) -> ChangesRequest {
         ChangesRequest::UpdateIndex(
@@ -414,6 +452,7 @@ async fn changes(
     request: ChangesRequest,
 ) -> Response {
     let committing = matches!(request, ChangesRequest::CreateCommit(_));
+    let syncing = matches!(request, ChangesRequest::Sync(_));
     let writing = !matches!(request, ChangesRequest::Read(_));
     if let Err((status, Json(body))) = check_auth(&state, &headers) {
         return if writing {
@@ -435,7 +474,9 @@ async fn changes(
         return Failure::Busy.response(writing);
     };
     let deadline = Instant::now()
-        + if writing {
+        + if syncing {
+            SYNC_TIME_LIMIT
+        } else if writing {
             WRITE_TIME_LIMIT
         } else {
             TIME_LIMIT
@@ -450,6 +491,7 @@ async fn changes(
         match request {
             ChangesRequest::Read(request) => request.respond(git, &state, &store, &id),
             ChangesRequest::CreateCommit(input) => write_commit(git, &state, &store, &id, input?),
+            ChangesRequest::Sync(input) => write_sync(git, &state, &store, &id, input?),
             ChangesRequest::UpdateIndex(operation, input) => {
                 update_index(git, &state, &store, &id, operation, input?)
             }
@@ -463,8 +505,12 @@ async fn changes(
     };
     let mut response = match tokio::time::timeout_at(response_deadline.into(), job).await {
         Ok(Ok(Ok(response))) => response,
+        Ok(Ok(Err(Failure::Timeout))) if syncing => {
+            Failure::SyncOutcomeUnknown.response(writing)
+        }
         Ok(Ok(Err(error))) => error.response(writing),
         Ok(Err(_)) | Err(_) if committing => Failure::CommitOutcomeUnknown.response(writing),
+        Ok(Err(_)) | Err(_) if syncing => Failure::SyncOutcomeUnknown.response(writing),
         Ok(Err(_)) | Err(_) if writing => Failure::ChangesUpdateOutcomeUnknown.response(writing),
         Ok(Err(_)) => Failure::Git.response(writing),
         Err(_) => Failure::Timeout.response(writing),
@@ -549,6 +595,15 @@ enum Failure {
     CommitFailed(String),
     CommitOutcomeUnknown,
     CommitSummaryUnavailable,
+    SyncInput,
+    NoUpstream,
+    DetachedHead,
+    Diverged,
+    DirtyWorktree,
+    SyncFailed(String),
+    SyncOutcomeUnknown,
+    BranchChanged,
+    UnsafeGitConfig(String),
     CommitQuery,
     CommitId,
     CommitNotFound,
@@ -721,6 +776,47 @@ impl Failure {
                 "commit_summary_unavailable",
                 "Git committed successfully but the summary could not be read; check HEAD before retrying",
             ),
+            Self::SyncInput => (
+                StatusCode::BAD_REQUEST,
+                "invalid_sync_request",
+                "expected a JSON revision and optional scope",
+            ),
+            Self::NoUpstream => (
+                StatusCode::CONFLICT,
+                "no_upstream",
+                "current branch has no upstream; set one with git branch --set-upstream-to",
+            ),
+            Self::DetachedHead => (
+                StatusCode::CONFLICT,
+                "detached_head",
+                "cannot sync a detached HEAD",
+            ),
+            Self::Diverged => (
+                StatusCode::CONFLICT,
+                "diverged",
+                "local and upstream branches have diverged; merge or rebase manually",
+            ),
+            Self::DirtyWorktree => (
+                StatusCode::CONFLICT,
+                "dirty_worktree",
+                "commit or stash local changes before pulling",
+            ),
+            Self::SyncFailed(stderr) => {
+                return coded(StatusCode::CONFLICT, "sync_failed", &stderr);
+            }
+            Self::SyncOutcomeUnknown => (
+                StatusCode::CONFLICT,
+                "sync_outcome_unknown",
+                "sync did not finish; check the branch state before retrying",
+            ),
+            Self::BranchChanged => (
+                StatusCode::CONFLICT,
+                "branch_changed",
+                "the checked-out branch changed during sync; review the branch before retrying",
+            ),
+            Self::UnsafeGitConfig(key) => {
+                return coded(StatusCode::CONFLICT, "unsafe_git_config", &key);
+            }
             Self::CommitQuery => (
                 StatusCode::BAD_REQUEST,
                 "invalid_commit_query",
@@ -1423,6 +1519,48 @@ impl Git {
             });
         }
         command
+    }
+
+    fn network_command_in(&self, directory: &Arc<File>) -> Command {
+        let mut command = self.in_directory(directory);
+        // Fetch and push read repository configuration. Keep the transport
+        // surface small: no hooks, no repository-selected SSH command, no
+        // credential helpers, no checkout filters, and no ext:: transport.
+        command
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.sshCommand=ssh",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "fetch.pruneTags=false",
+                "-c",
+                "push.followTags=false",
+                "-c",
+                "merge.ff=only",
+                "-c",
+                "pull.ff=only",
+                "-c",
+                "core.askPass=",
+                "-c",
+                "core.fsmonitor=",
+                "-c",
+                "submodule.recurse=false",
+            ])
+            .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+            .env("GIT_MERGE_AUTOEDIT", "no")
+            .env("GIT_EDITOR", "true");
+        command
+    }
+
+    fn run_sync(&self, command: &mut Command) -> Result<GitOutput> {
+        self.run_write(command, |error| {
+            Failure::SyncFailed(format!("could not start Git: {error}"))
+        })
     }
 
     fn remaining(&self) -> Result<Duration> {
@@ -3122,6 +3260,459 @@ impl IndexOperation {
             None => Err(Failure::ChangesUpdateOutcomeUnknown),
         }
     }
+}
+
+struct SyncTarget {
+    branch: String,
+    remote: String,
+    merge_ref: String,
+    upstream_ref: String,
+    upstream_label: String,
+}
+
+fn sync_target(git: Git, directory: &Arc<File>) -> Result<SyncTarget> {
+    let branch = git.run(
+        git.in_directory(directory)
+            .args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
+        PROBE_LIMIT,
+    )?;
+    match branch.code() {
+        Some(0) => {}
+        Some(1) => return Err(Failure::DetachedHead),
+        _ => return Err(Failure::Git),
+    }
+    let branch = branch
+        .data
+        .text()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or(Failure::Git)?
+        .to_string();
+    let remote_key = format!("branch.{branch}.remote");
+    let remote = git.run(
+        git.in_directory(directory).args(["config", "--get", remote_key.as_str()]),
+        PROBE_LIMIT,
+    )?;
+    if remote.code() != Some(0) {
+        return Err(Failure::NoUpstream);
+    }
+    let remote = remote
+        .data
+        .text()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or(Failure::NoUpstream)?
+        .to_string();
+    let merge_key = format!("branch.{branch}.merge");
+    let merge = git.run(
+        git.in_directory(directory).args(["config", "--get-all", merge_key.as_str()]),
+        PROBE_LIMIT,
+    )?;
+    if merge.code() != Some(0) {
+        return Err(Failure::NoUpstream);
+    }
+    let merge_ref = merge
+        .data
+        .text()
+        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+        .filter(|name| name.starts_with("refs/heads/"))
+        .ok_or(Failure::NoUpstream)?
+        .to_string();
+    if remote.starts_with('-')
+        || remote
+            .chars()
+            .any(|value| value.is_control() || value.is_whitespace())
+        || merge_ref
+            .chars()
+            .any(|value| value.is_control() || value.is_whitespace())
+    {
+        return Err(Failure::NoUpstream);
+    }
+    let short = merge_ref
+        .strip_prefix("refs/heads/")
+        .ok_or(Failure::NoUpstream)?;
+    let (upstream_ref, upstream_label) = if remote == "." {
+        (merge_ref.clone(), merge_ref.clone())
+    } else {
+        (
+            format!("refs/remotes/{remote}/{short}"),
+            format!("{remote}/{short}"),
+        )
+    };
+    Ok(SyncTarget {
+        branch,
+        remote,
+        merge_ref,
+        upstream_ref,
+        upstream_label,
+    })
+}
+
+fn sync_head(git: Git, directory: &Arc<File>) -> Result<String> {
+    let head = git.run(
+        git.in_directory(directory)
+            .args(["rev-parse", "--verify", "HEAD"]),
+        PROBE_LIMIT,
+    )?;
+    if head.code() != Some(0) {
+        return Err(Failure::SyncFailed(
+            "current branch has no commits".to_string(),
+        ));
+    }
+    let head = head
+        .data
+        .text()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or(Failure::Git)?;
+    if !head.bytes().all(|value| value.is_ascii_hexdigit()) {
+        return Err(Failure::Git);
+    }
+    Ok(head.to_string())
+}
+
+fn sync_counts(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<(usize, usize)> {
+    let range = format!("HEAD...{upstream_ref}");
+    let output = git.run(
+        git.in_directory(directory).args([
+            "rev-list",
+            "--left-right",
+            "--count",
+            range.as_str(),
+        ]),
+        PROBE_LIMIT,
+    )?;
+    if output.code() != Some(0) {
+        return Err(Failure::SyncFailed(
+            "upstream ref is unavailable".to_string(),
+        ));
+    }
+    let text = output.data.text().ok_or(Failure::Git)?;
+    let mut fields = text.split_whitespace();
+    let ahead = fields.next().and_then(|value| value.parse().ok()).ok_or(Failure::Git)?;
+    let behind = fields.next().and_then(|value| value.parse().ok()).ok_or(Failure::Git)?;
+    Ok((ahead, behind))
+}
+
+fn sync_worktree_clean(
+    git: Git,
+    directory: &Arc<File>,
+    upstream_ref: &str,
+) -> Result<bool> {
+    let tracked = git.run(
+        git.in_directory(directory).args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=no",
+        ]),
+        PROBE_LIMIT,
+    )?;
+    if tracked.code() != Some(0) {
+        return Err(Failure::Git);
+    }
+    if !tracked.data.bytes.is_empty() {
+        return Ok(false);
+    }
+    let untracked = git.run(
+        git.in_directory(directory)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"]),
+        PROBE_LIMIT,
+    )?;
+    if untracked.code() != Some(0) {
+        return Err(Failure::Git);
+    }
+    if untracked.data.bytes.is_empty() {
+        return Ok(true);
+    }
+    let range = format!("HEAD..{upstream_ref}");
+    let incoming = git.run(
+        git.in_directory(directory).args([
+            "diff",
+            "--name-only",
+            "-z",
+            "--no-relative",
+            range.as_str(),
+        ]),
+        PROBE_LIMIT,
+    )?;
+    if incoming.code() != Some(0) {
+        return Err(Failure::Git);
+    }
+    if incoming.data.capped {
+        return Ok(false);
+    }
+    let mut untracked_paths: Vec<&[u8]> = untracked
+        .data
+        .bytes
+        .split(|value| *value == 0)
+        .filter(|path| !path.is_empty())
+        .collect();
+    untracked_paths.sort_unstable();
+    let blocked = incoming
+        .data
+        .bytes
+        .split(|value| *value == 0)
+        .filter(|path| !path.is_empty())
+        .any(|path| untracked_paths.binary_search(&path).is_ok());
+    Ok(!blocked)
+}
+
+fn sync_repo_config_safe(
+    git: Git,
+    directory: &Arc<File>,
+    target: &SyncTarget,
+) -> Result<()> {
+    let filters = git.run(
+        git.in_directory(directory)
+            .args(["config", "--get-regexp", "^filter\\."]),
+        PROBE_LIMIT,
+    )?;
+    match filters.code() {
+        Some(0) => {
+            let text = filters.data.text().unwrap_or_default();
+            if text.lines().any(|line| {
+                let key = line.split_whitespace().next().unwrap_or_default();
+                key.ends_with(".clean")
+                    || key.ends_with(".smudge")
+                    || key.ends_with(".process")
+                    || key.ends_with(".required")
+            }) {
+                return Err(Failure::UnsafeGitConfig("filter.*".to_string()));
+            }
+        }
+        Some(1) => {}
+        _ => return Err(Failure::Git),
+    }
+    let uploadpack_key = format!("remote.{}.uploadpack", target.remote);
+    let receivepack_key = format!("remote.{}.receivepack", target.remote);
+    let checks: [(&str, Option<&str>); 4] = [
+        ("core.askPass", None),
+        ("core.fsmonitor", Some("false")),
+        (uploadpack_key.as_str(), Some("git-upload-pack")),
+        (receivepack_key.as_str(), Some("git-receive-pack")),
+    ];
+    for (key, allowed) in checks {
+        let value = git.run(
+            git.in_directory(directory).args(["config", "--get", key]),
+            PROBE_LIMIT,
+        )?;
+        if value.code() == Some(0) {
+            let value = value.data.text().unwrap_or_default().trim();
+            if !value.is_empty() && Some(value) != allowed {
+                return Err(Failure::UnsafeGitConfig(key.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sync_fetch(git: Git, directory: &Arc<File>, target: &SyncTarget) -> Result<GitOutput> {
+    let fetch = git.limited(SYNC_FETCH_TIME_LIMIT);
+    let mut command = fetch.network_command_in(directory);
+    let uploadpack = format!("remote.{}.uploadpack=git-upload-pack", target.remote);
+    command.args(["-c", uploadpack.as_str()]);
+    command.args(["fetch", "--prune", "--no-recurse-submodules"]);
+    fetch.run_sync(&mut command)
+}
+
+fn sync_merge(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<GitOutput> {
+    let merge = git.limited(SYNC_FETCH_TIME_LIMIT);
+    let mut command = merge.network_command_in(directory);
+    command.args(["merge", "--ff-only", upstream_ref]);
+    merge.run_sync(&mut command)
+}
+
+fn sync_push(
+    git: Git,
+    directory: &Arc<File>,
+    target: &SyncTarget,
+    oid: &str,
+) -> Result<GitOutput> {
+    let push = git.limited(SYNC_PUSH_TIME_LIMIT);
+    let mut command = push.network_command_in(directory);
+    let receivepack = format!("remote.{}.receivepack=git-receive-pack", target.remote);
+    command.args(["-c", receivepack.as_str()]);
+    let refspec = format!("{oid}:{}", target.merge_ref);
+    command.args([
+        "push",
+        "--no-verify",
+        "--",
+        target.remote.as_str(),
+        refspec.as_str(),
+    ]);
+    push.run_sync(&mut command)
+}
+
+fn sync_error(operation: &str, output: &GitOutput) -> String {
+    let raw = output
+        .data
+        .text()
+        .map(str::to_owned)
+        .unwrap_or_else(|| String::from_utf8_lossy(&output.data.bytes).into_owned());
+    let redacted = redact_credentials(&raw);
+    let text: String = redacted
+        .trim()
+        .chars()
+        .filter(|value| *value == '\n' || !value.is_control())
+        .take(SYNC_STDERR_LIMIT)
+        .collect();
+    let mut message = format!("{operation} failed");
+    if let Some(code) = output.code() {
+        message.push_str(&format!(" (Git exit {code})"));
+    }
+    if !text.is_empty() {
+        message.push_str(": ");
+        message.push_str(&text);
+    }
+    message
+}
+
+fn redact_credentials(input: &str) -> String {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(position) = rest.find("://") {
+        let (prefix, after) = rest.split_at(position + 3);
+        output.push_str(prefix);
+        rest = after;
+        let end = rest
+            .find(|value: char| value == '/' || value.is_whitespace())
+            .unwrap_or(rest.len());
+        let authority = &rest[..end];
+        if let Some(at) = authority.find('@') {
+            output.push_str("***@");
+            rest = &rest[at + 1..];
+        } else if end == rest.len() {
+            // The captured message ended inside the authority. A userinfo
+            // segment may have been truncated before its '@', so mask it.
+            output.push_str("***");
+            rest = "";
+        }
+    }
+    output.push_str(rest);
+    output
+}
+
+fn write_sync(
+    git: Git,
+    state: &ServeState,
+    store: &SessionStore,
+    session_id: &str,
+    input: SyncChanges,
+) -> Result<Response> {
+    if input.dir.as_deref().is_some_and(|dir| !dir.is_empty()) {
+        return Err(Failure::DirectoryUnsupported(
+            "sync is only available at the repository root",
+        ));
+    }
+    let scope_id = Selection::new(input.scope, None)?.scope_id;
+    let mut current = Scope::new(state, store, session_id, CwdPolicy::RecordedOrDefault)?;
+    let _permit = INDEX_WRITE_CAPACITY
+        .try_acquire()
+        .map_err(|_| Failure::Busy)?;
+    let probe = git.limited(TIME_LIMIT);
+    let layout = RepoLayout::read(probe, &mut current).map_err(|error| match error {
+        Failure::Unavailable(Unavailable::Worktree) => Failure::NotGitRepository,
+        error => error,
+    })?;
+    let (selected, layout) = repo_scope(probe, &current, layout, scope_id.as_deref())?;
+    let scope = selected.as_ref().unwrap_or(&current);
+    let snapshot = Snapshot::read(scope, &layout, session_id, probe)?;
+    snapshot.require_revision(Some(&input.revision))?;
+    let verify_scope = || -> Result<()> {
+        current.verify(state, store, session_id)?;
+        if let Some(scope) = &selected {
+            scope.verify_directory()?;
+        }
+        layout.verify_root()
+    };
+    verify_scope()?;
+    let sync = git.limited(SYNC_TIME_LIMIT);
+    let target = sync_target(sync, &layout.root_directory)?;
+    sync_repo_config_safe(sync, &layout.root_directory, &target)?;
+    let head = sync_head(sync, &layout.root_directory)?;
+    let fetched = sync_fetch(sync, &layout.root_directory, &target)?;
+    if fetched.code() != Some(0) {
+        return Err(Failure::SyncFailed(sync_error("fetch", &fetched)));
+    }
+    verify_scope()?;
+    let after_fetch = sync_target(sync, &layout.root_directory)?;
+    if after_fetch.branch != target.branch || after_fetch.upstream_ref != target.upstream_ref {
+        return Err(Failure::BranchChanged);
+    }
+    if sync_head(sync, &layout.root_directory)? != head {
+        return Err(Failure::BranchChanged);
+    }
+    let (ahead, behind) = sync_counts(sync, &layout.root_directory, &target.upstream_ref)?;
+    if ahead > 0 && behind > 0 {
+        return Err(Failure::Diverged);
+    }
+    let mut status = "up_to_date";
+    let mut head_after = head;
+    if behind > 0 {
+        if !sync_worktree_clean(sync, &layout.root_directory, &target.upstream_ref)? {
+            return Err(Failure::DirtyWorktree);
+        }
+        verify_scope()?;
+        let merged = sync_merge(sync, &layout.root_directory, &target.upstream_ref)?;
+        if merged.code() != Some(0) {
+            return Err(Failure::SyncFailed(sync_error("fast-forward", &merged)));
+        }
+        verify_scope()?;
+        let after_merge = sync_target(sync, &layout.root_directory)?;
+        if after_merge.branch != target.branch
+            || after_merge.upstream_ref != target.upstream_ref
+        {
+            return Err(Failure::BranchChanged);
+        }
+        let (ahead_after, behind_after) =
+            sync_counts(sync, &layout.root_directory, &target.upstream_ref)?;
+        if ahead_after != 0 || behind_after != 0 {
+            return Err(Failure::SyncFailed(
+                "fast-forward did not reach upstream".to_string(),
+            ));
+        }
+        head_after = sync_head(sync, &layout.root_directory)?;
+        status = "pulled";
+    }
+    if ahead > 0 {
+        verify_scope()?;
+        let after_push = sync_target(sync, &layout.root_directory)?;
+        if after_push.branch != target.branch || after_push.upstream_ref != target.upstream_ref {
+            return Err(Failure::BranchChanged);
+        }
+        if sync_head(sync, &layout.root_directory)? != head_after {
+            return Err(Failure::BranchChanged);
+        }
+        let pushed = sync_push(sync, &layout.root_directory, &target, &head_after)?;
+        if pushed.code() != Some(0) {
+            return Err(Failure::SyncFailed(sync_error("push", &pushed)));
+        }
+        status = "pushed";
+    }
+    let (ahead, behind) = sync_counts(sync, &layout.root_directory, &target.upstream_ref)?;
+    if ahead != 0 || behind != 0 {
+        return Err(Failure::SyncFailed(
+            "sync completed but upstream is not synchronized".to_string(),
+        ));
+    }
+    let detail = match status {
+        "pulled" => format!(
+            "Fast-forwarded {} to {}.",
+            target.branch, target.upstream_label
+        ),
+        "pushed" => format!("Pushed {} to {}.", target.branch, target.upstream_label),
+        _ => format!("Already up to date with {}.", target.upstream_label),
+    };
+    Ok(Json(SyncReport {
+        status,
+        branch: target.branch,
+        upstream: target.upstream_label,
+        ahead,
+        behind,
+        detail,
+    })
+    .into_response())
 }
 
 fn write_commit(

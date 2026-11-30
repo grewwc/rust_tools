@@ -46,6 +46,8 @@ impl Fixture {
             locks: Default::default(),
             open_sessions: Default::default(),
             active_turns: Default::default(),
+            active_turns_file: None,
+            adopted_turns: Default::default(),
             confirms: Default::default(),
             events: Default::default(),
         };
@@ -184,6 +186,40 @@ impl Fixture {
             .await;
         assert_eq!(status, StatusCode::OK, "{reply}");
         reply
+    }
+
+    async fn sync(&self, revision: &str) -> (StatusCode, Value) {
+        let (status, body, _) = self
+            .request(
+                "POST",
+                "/sessions/one/changes/sync",
+                true,
+                Some(serde_json::json!({ "revision": revision })),
+            )
+            .await;
+        (status, body)
+    }
+
+    fn git_remote(&self, args: &[&str]) {
+        Self::git_at(&self.repo, &[("GIT_ALLOW_PROTOCOL", "file")], args);
+    }
+
+    fn remote(&self) -> PathBuf {
+        let remote = self.scratch.0.join("remote.git");
+        Self::git_at(
+            &self.scratch.0,
+            &[],
+            &[
+                "init",
+                "--quiet",
+                "--bare",
+                "--initial-branch=main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        self.git_remote(&["remote", "add", "origin", remote.to_str().unwrap()]);
+        self.git_remote(&["push", "-u", "origin", "HEAD:main"]);
+        remote
     }
 
     async fn request(
@@ -4260,4 +4296,145 @@ async fn changes_verifier_reports_stale_cursor_with_the_current_head() {
     assert_eq!(body["next_cursor"], Value::Null);
     assert_eq!(body["truncated"], false);
     assert!(body["reason"].is_string());
+}
+
+#[tokio::test]
+async fn changes_sync_pushes_ahead_and_fast_forwards_behind() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.file("other.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.session("one", fixture.repo.clone());
+    let remote = fixture.remote();
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "up_to_date");
+
+    fixture.file("note.txt", "local\n");
+    fixture.git(&["add", "note.txt"]);
+    fixture.git(&["commit", "--quiet", "-m", "local"]);
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pushed");
+    let remote_head = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    assert_eq!(trimmed_line(&remote_head), fixture.oid("HEAD").as_bytes());
+
+    let peer = fixture.scratch.0.join("peer");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(peer.join("note.txt"), "peer\n").unwrap();
+    Fixture::git_at(&peer, &[], &["add", "note.txt"]);
+    Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
+    Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
+    fixture.git(&["config", "--add", "branch.master.merge", "refs/heads/other"]);
+    fixture.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+    let before = fixture.oid("HEAD");
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pulled");
+    assert_ne!(fixture.oid("HEAD"), before);
+    let remote_head = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    assert_eq!(trimmed_line(&remote_head), fixture.oid("HEAD").as_bytes());
+    let tracking = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["rev-parse", "refs/remotes/origin/main"],
+    );
+    assert_eq!(trimmed_line(&tracking), fixture.oid("HEAD").as_bytes());
+}
+
+#[tokio::test]
+async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.file("other.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.session("one", fixture.repo.clone());
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "no_upstream");
+
+    let remote = fixture.remote();
+    let peer = fixture.scratch.0.join("peer");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(peer.join("note.txt"), "peer\n").unwrap();
+    Fixture::git_at(&peer, &[], &["add", "note.txt"]);
+    Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
+    Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
+
+    fs::write(fixture.repo.join("other.txt"), "dirty\n").unwrap();
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "dirty_worktree");
+
+    fs::write(fixture.repo.join("other.txt"), "local\n").unwrap();
+    fixture.git(&["add", "other.txt"]);
+    fixture.git(&["commit", "--quiet", "-m", "local"]);
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "diverged");
+}
+
+#[tokio::test]
+async fn changes_sync_rejects_subdirectory_and_unsafe_config() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.session("one", fixture.repo.clone());
+    let _remote = fixture.remote();
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let revision = inventory["revision"].as_str().unwrap();
+
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/sync",
+            true,
+            Some(serde_json::json!({ "revision": revision, "dir": "src" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "unsupported_changes_directory");
+
+    fixture.git(&["config", "filter.evil.smudge", "cat"]);
+    let (status, body) = fixture.sync(revision).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "unsafe_git_config");
 }

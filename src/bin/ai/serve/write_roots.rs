@@ -140,6 +140,8 @@ mod tests {
                 locks: Default::default(),
                 open_sessions: Default::default(),
                 active_turns: Default::default(),
+                active_turns_file: None,
+                adopted_turns: Default::default(),
                 confirms: Default::default(),
                 events: Default::default(),
             }

@@ -1,6 +1,6 @@
 {
   "name": "enable_tools",
-  "description": "List or activate tools not loaded by default. 'list' shows unloaded tools plus group shortcuts; 'enable' takes tool names or a group name, expanding to that group's members ('builtin' is only an enable-ability flag and never expands). Enabled tools become available in subsequent calls — knowledge, skills, process/IPC primitives, MCP servers, and the lazy subagent orchestration family.",
+  "description": "List or activate tools not loaded by default. 'list' shows unloaded tools plus group shortcuts; 'enable' takes tool names or a group name, expanding to that group's members ('builtin' is only an enable-ability flag and never expands). Enabled tools become available in subsequent calls — knowledge, skills, MCP servers, and the lazy subagent orchestration family.",
   "parameters": {
     "type": "object",
     "properties": {

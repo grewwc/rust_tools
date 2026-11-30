@@ -307,10 +307,23 @@ fn probe_lease(history_file: &Path, suffix: &str) -> TurnLeaseProbe {
 /// and a held lock only reports its owner. Non-Unix targets always report no
 /// owner because the lease itself is unsupported there.
 pub(in crate::ai) fn turn_lease_owner(history_file: &Path) -> Option<String> {
+    lease_owner(history_file, "turn.lock")
+}
+
+/// Read-only probe for a work lease held by another live process.
+///
+/// A foreground loop releases the turn lease while it waits for background
+/// work but keeps this lease, so the owner identifies a turn that is parked
+/// between model rounds rather than idle.
+pub(in crate::ai) fn session_work_lease_owner(history_file: &Path) -> Option<String> {
+    lease_owner(history_file, "work.lock")
+}
+
+fn lease_owner(history_file: &Path, suffix: &str) -> Option<String> {
     if !crate::ai::history::is_sqlite_path(history_file) {
         return None;
     }
-    let path = history_file.with_extension("turn.lock");
+    let path = history_file.with_extension(suffix);
     let file = open_existing_lock_file(&path).ok()?;
     match try_lock_exclusive(&file) {
         Ok(()) => None,

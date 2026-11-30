@@ -1,4 +1,4 @@
-{INSTRUCTION_TAG} The original image is sent only this turn (token control) and never again, so this answer must carry an "image digest" in the fixed format below with everything the task needs: UI structure, visible text, code, numbers, colors, layout, positional relations. Record only what is visible and never guess: mark unreadable text, numbers, or code as <illegible> or unclear instead of inventing a plausible value, and prefix anything inferred rather than read with inferred:. This digest is all you will have afterwards:
+{INSTRUCTION_TAG} The original image is sent only this turn (token control) unless re-attached through `read_file`, so this answer must carry an "image digest" in the fixed format below with everything the task needs: UI structure, visible text, code, numbers, colors, layout, positional relations. Record only what is visible and never guess: mark unreadable text, numbers, or code as <illegible> or unclear instead of inventing a plausible value, and prefix anything inferred rather than read with inferred:. This digest is all you will have afterwards:
 {DIGEST_BEGIN}
 (write the image digest here)
 {DIGEST_END}

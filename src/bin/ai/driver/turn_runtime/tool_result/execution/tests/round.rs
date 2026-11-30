@@ -4,6 +4,114 @@ use super::super::*;
 use super::common::*;
 
 #[test]
+fn command_status_nonzero_exit_persists_failure_and_wire_error() {
+    use crate::ai::request::messages_wire_for_test;
+    use crate::ai::types::{StreamOutcome, StreamResult};
+    use serde_json::json;
+
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("command-status-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let mut app = test_app_with_tools(&["execute_command"]);
+    app.config.history_file = root.join("history.sqlite");
+    app.session_history_file = root.join("command-status.sqlite");
+    let mcp = McpClient::new();
+    let shared_mcp = Arc::new(std::sync::Mutex::new(McpClient::new()));
+    let mut messages = Vec::new();
+    let mut turn_messages = Vec::new();
+    let mut persisted = 0;
+    let mut had_error = false;
+    handle_tool_call_round(
+        &mut app,
+        "",
+        &mcp,
+        &shared_mcp,
+        &ToolCallExecution {
+            stream_result: StreamResult {
+                outcome: StreamOutcome::ToolCall,
+                tool_calls: vec![test_tool_call(
+                    "nonzero",
+                    "execute_command",
+                    json!({
+                        "command": "printf 'partial-stdout\\n'; printf 'diagnostic-stderr\\n' >&2; false"
+                    }),
+                )],
+                assistant_text: String::new(),
+                hidden_meta: String::new(),
+                reasoning_text: String::new(),
+                reasoning_items: Vec::new(),
+                skip_response_drain: true,
+                truncated_by_length: false,
+                stream_error: false,
+                dropped_malformed_tool_call: false,
+                response_incomplete: false,
+                response_reconciled: false,
+                response_server_mismatch: false,
+                finish_reason_value: None,
+                usage_prompt_tokens: 0,
+                usage_cached_prompt_tokens: 0,
+                usage_completion_tokens: 0,
+                usage_reasoning_tokens: 0,
+            },
+            allowed_tool_names: ["execute_command".to_string()].into_iter().collect(),
+        },
+        &mut messages,
+        &mut turn_messages,
+        false,
+        &mut persisted,
+        1,
+        None,
+        &HashMap::new(),
+        &mut had_error,
+    )
+    .unwrap();
+    assert!(had_error);
+    assert_eq!(persisted, turn_messages.len());
+    let history = crate::ai::history::read_all_messages_sqlite(&app.session_history_file).unwrap();
+    assert_eq!(history, turn_messages);
+    let outcomes =
+        crate::ai::history::read_tool_execution_outcomes_sqlite(&app.session_history_file).unwrap();
+    assert_eq!(outcomes.len(), 1, "failed command must execute only once");
+    let outcome = &outcomes[0];
+    assert!(!outcome.succeeded);
+    assert!(history.iter().any(|message| {
+        message
+            .tool_calls
+            .iter()
+            .flatten()
+            .any(|call| call.id == outcome.tool_call_id && call.function.name == "execute_command")
+    }));
+    let stored = history
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some(outcome.tool_call_id.as_str()))
+        .expect("failed command output must be durable");
+    for marker in ["Exit code: 1", "partial-stdout", "diagnostic-stderr"] {
+        assert!(
+            stored.content.as_str().unwrap().contains(marker),
+            "{stored:?}"
+        );
+    }
+    let wire: serde_json::Value =
+        serde_json::from_slice(&messages_wire_for_test(&messages, &app.turn_tool_errors)).unwrap();
+    let result = wire["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["content"].as_array().into_iter().flatten())
+        .find(|block| {
+            block["type"] == "tool_result" && block["tool_use_id"] == outcome.tool_call_id.as_str()
+        })
+        .expect("failed command must keep its tool result on the wire");
+    assert_eq!(result["is_error"], true);
+    for marker in ["Exit code: 1", "partial-stdout", "diagnostic-stderr"] {
+        assert!(result["content"].as_str().unwrap().contains(marker));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn decision_receipt_gate_sets_messages_wire_error_without_persisting_an_outcome() {
     use crate::ai::request::messages_wire_for_test;
     use crate::ai::types::{StreamOutcome, StreamResult};
@@ -494,6 +602,8 @@ fn reused_tool_call_id_real_dispatch_matches_mutation_and_check_locators() {
                 }
                 let outcomes = crate::ai::history::read_tool_execution_outcomes_sqlite(&app.session_history_file).unwrap();
                 assert!(outcomes.iter().all(|outcome| persisted_calls.contains(&outcome.tool_call_id)));
+                assert!(!outcomes.iter().find(|outcome| outcome.tool_call_id == poll_old).unwrap().succeeded);
+                assert!(outcomes.iter().find(|outcome| outcome.tool_call_id == poll_new).unwrap().succeeded);
             })
         })
     });

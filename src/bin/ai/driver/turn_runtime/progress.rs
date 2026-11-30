@@ -28,6 +28,14 @@ fn command_result_payload(mut text: &str) -> &str {
 pub(in crate::ai::driver::turn_runtime) fn command_session_result(
     text: &str,
 ) -> Option<(Option<&str>, ToolResultProgressStatus)> {
+    // Registry check recording and dispatcher persistence wrap Err bodies.
+    // Keep session identity available for failures with unread buffered output.
+    let text = text.trim_start();
+    let text = text
+        .strip_prefix("Error: execute_command failed: ")
+        .or_else(|| text.strip_prefix("Error: command_session failed: "))
+        .or_else(|| text.strip_prefix("Error: "))
+        .unwrap_or(text);
     let mut lines = command_result_payload(text).lines();
     let mut header = lines.next()?;
     let failed_exit = header.starts_with("Exit code:");
@@ -56,6 +64,47 @@ pub(in crate::ai::driver::turn_runtime) fn command_session_result(
         return None;
     };
     Some((id, outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_status_dispatcher_errors_preserve_session_identity() {
+        for prefix in [
+            "Error: execute_command failed: ",
+            "Error: command_session failed: ",
+            "Error: ",
+        ] {
+            let text = format!(
+                "{prefix}Note: command guidance\n\
+                 Exit code: 7\n[session cmd-failed]\n\
+                 [command session exited: exit code 7]\nstdout:\npartial\n\
+                 [session exited; more buffered output pending; poll again]\n"
+            );
+            assert_eq!(
+                command_session_result(&text),
+                Some((Some("cmd-failed"), ToolResultProgressStatus::Failure))
+            );
+            assert_eq!(
+                classify_tool_result_progress(&text),
+                ToolResultProgressStatus::Failure
+            );
+
+            let blocked = format!("{prefix}Command blocked: timeout");
+            assert_eq!(command_session_result(&blocked), None);
+            assert_eq!(
+                classify_tool_result_progress(&blocked),
+                ToolResultProgressStatus::Failure
+            );
+            assert_eq!(
+                command_session_result(&format!("stdout:\n{text}")),
+                None,
+                "stdout must not impersonate a dispatcher envelope"
+            );
+        }
+    }
 }
 
 pub(crate) fn classify_tool_result_progress(text: &str) -> ToolResultProgressStatus {

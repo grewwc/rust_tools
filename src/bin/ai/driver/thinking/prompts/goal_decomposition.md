@@ -12,4 +12,4 @@ Rules:
 - Maximum {} levels of decomposition
 
 Output STRICT JSON array: [{{"description":"...","depends_on_indices":[0],"priority":8}}]
-Use empty array for depends_on_indices if no dependencies. depends_on_indices uses 0-based index of previously listed sub-goals.
+Use empty array for depends_on_indices if no dependencies.

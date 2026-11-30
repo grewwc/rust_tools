@@ -131,6 +131,8 @@ fn lifecycle_test_state() -> super::ServeState {
         locks: Default::default(),
         open_sessions: Default::default(),
         active_turns: Default::default(),
+        active_turns_file: None,
+        adopted_turns: Default::default(),
         confirms: Default::default(),
         events: Default::default(),
     }
@@ -943,6 +945,8 @@ fn web_open_slot_allows_owner_reattach_and_rejects_a_second_client() {
         locks: Default::default(),
         open_sessions: Default::default(),
         active_turns: Default::default(),
+        active_turns_file: None,
+        adopted_turns: Default::default(),
         confirms: Default::default(),
         events: Default::default(),
     };
@@ -1121,6 +1125,8 @@ async fn file_route_serves_images_and_guards_access() {
         locks: Default::default(),
         open_sessions: Default::default(),
         active_turns: Default::default(),
+        active_turns_file: None,
+        adopted_turns: Default::default(),
         confirms: Default::default(),
         events: Default::default(),
     };
@@ -1663,6 +1669,162 @@ async fn confirm_reports_a_remote_turn_owner_from_the_turn_lease() {
     assert_eq!(view["remote"], serde_json::Value::Null);
 }
 
+/// A foreground loop parked on background work holds only the work lease.
+/// `/confirm` must still report its owner so the page can show progress.
+#[cfg(unix)]
+#[tokio::test]
+async fn confirm_reports_a_remote_turn_owner_from_the_work_lease() {
+    use axum::{
+        extract::{Path, State},
+        http::HeaderMap,
+        response::IntoResponse,
+    };
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(state.history_file.as_path());
+    let history = store.session_history_file("sid");
+    if let Some(parent) = history.parent() {
+        std::fs::create_dir_all(parent).expect("create history root");
+    }
+    std::fs::write(&history, b"").expect("create history file");
+    let lease = crate::ai::history::turn_lease::SessionWorkLease::acquire(&history, "sid")
+        .expect("parked work lease");
+
+    let read = super::get_confirm(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path("sid".to_string()),
+    )
+    .await
+    .into_response();
+    let body = axum::body::to_bytes(read.into_body(), 4096)
+        .await
+        .expect("body");
+    let view: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(view["running"], false);
+    assert_eq!(view["remote"], std::process::id().to_string());
+    assert_eq!(view["adopted"], false);
+
+    drop(lease);
+}
+
+/// A child inherited from a previous daemon has no local stream or confirm
+/// pipe, but its pid is still interruptible. The page needs both facts.
+#[cfg(unix)]
+#[tokio::test]
+async fn confirm_reports_an_adopted_turn_as_remote_with_its_pid() {
+    use axum::{
+        extract::{Path, State},
+        http::HeaderMap,
+        response::IntoResponse,
+    };
+    let state = lifecycle_test_state();
+    state
+        .active_turns
+        .lock()
+        .expect("turns")
+        .insert("sid".to_string(), 4242);
+    state
+        .adopted_turns
+        .lock()
+        .expect("adopted")
+        .insert("sid".to_string());
+
+    let read = super::get_confirm(State(state), HeaderMap::new(), Path("sid".to_string()))
+        .await
+        .into_response();
+    let body = axum::body::to_bytes(read.into_body(), 4096)
+        .await
+        .expect("body");
+    let view: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(view["running"], false);
+    assert_eq!(view["turn"], 0);
+    assert_eq!(view["remote"], "4242");
+    assert_eq!(view["adopted"], true);
+}
+
+/// The durable map is only a recovery hint: a pid is adopted only while it
+/// still owns the session's turn or work lease.
+#[cfg(unix)]
+#[test]
+fn active_turns_persist_and_restore_only_a_lease_owner() {
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(state.history_file.as_path());
+    let history = store.session_history_file("sid");
+    if let Some(parent) = history.parent() {
+        std::fs::create_dir_all(parent).expect("create history root");
+    }
+    std::fs::write(&history, b"").expect("create history file");
+    let path = state.history_file.parent().expect("root").join("active-turns.json");
+    let pid = std::process::id();
+    let lease = crate::ai::history::turn_lease::TurnLease::acquire(&history, "sid")
+        .expect("turn lease");
+    let mut persisted = std::collections::HashMap::new();
+    persisted.insert("sid".to_string(), pid);
+    super::turn::persist_active_turns(&path, &persisted);
+
+    let (turns, adopted) = super::restore_active_turns(&state.history_file, Some(&path));
+    assert_eq!(turns.get("sid"), Some(&pid));
+    assert!(adopted.contains("sid"));
+
+    drop(lease);
+    let (turns, adopted) = super::restore_active_turns(&state.history_file, Some(&path));
+    assert!(turns.is_empty());
+    assert!(adopted.is_empty());
+    assert!(!path.exists(), "stale entries must not survive a restart");
+}
+
+/// A guard writes its pid while the child runs and removes it on reap.
+#[cfg(unix)]
+#[test]
+fn active_turn_guard_mirrors_its_registry_to_disk() {
+    let state = lifecycle_test_state();
+    let path = state.history_file.parent().expect("root").join("guard.json");
+    {
+        let _guard = super::ActiveTurnGuard::register(
+            &state.active_turns,
+            "s1",
+            4242,
+            Some(&path),
+        );
+        let persisted = super::turn::load_active_turns(&path);
+        assert_eq!(persisted.get("s1"), Some(&4242));
+    }
+    assert!(super::turn::load_active_turns(&path).is_empty());
+}
+
+/// Shutdown signal delivery targets adopted children too, and the drain waits
+/// only while their lease can still be observed.
+#[cfg(unix)]
+#[tokio::test]
+async fn drain_interrupts_and_reaps_an_adopted_turn() {
+    let state = lifecycle_test_state();
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("synthetic turn child");
+    let pid = child.id();
+    let waiter = std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    state
+        .active_turns
+        .lock()
+        .expect("turns")
+        .insert("sid".to_string(), pid);
+    state
+        .adopted_turns
+        .lock()
+        .expect("adopted")
+        .insert("sid".to_string());
+
+    super::drain_active_turns(&state).await;
+    assert!(
+        state.active_turns.lock().expect("turns").is_empty(),
+        "a drained adopted child must leave the registry"
+    );
+    let _ = waiter.join();
+}
+
 #[cfg(unix)]
 #[test]
 fn session_activity_mapping_prefers_active_turns_and_preserves_unknown() {
@@ -2067,6 +2229,7 @@ fn session_activity_reaping_and_draining_releases_registration_before_cleanup() 
         &state.active_turns,
         "drained",
         child.id(),
+        None,
     ));
     let (status, ()) = reap_and_drain_turn_child(&mut child, &mut active, || {
         assert_eq!(
@@ -6133,7 +6296,7 @@ fn interrupt_active_turn_signals_the_registered_child() {
 fn active_turn_guard_clears_its_registry_entry() {
     let active = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     {
-        let _guard = super::ActiveTurnGuard::register(&active, "s1", 4242);
+        let _guard = super::ActiveTurnGuard::register(&active, "s1", 4242, None);
         assert_eq!(active.lock().expect("lock").get("s1").copied(), Some(4242));
     }
     assert!(

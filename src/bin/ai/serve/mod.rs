@@ -6,7 +6,12 @@
 //! omitted only for a loopback bind.
 
 #[cfg(feature = "serve")]
-use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    process::Stdio,
+    sync::Arc,
+};
 
 #[cfg(feature = "serve")]
 use axum::{
@@ -112,6 +117,13 @@ pub(crate) use types::*;
 /// never floods the API response.
 const MAX_TURN_ERROR_CHARS: usize = 4096;
 const APP_ENTRY_PATHS: [&str; 3] = ["/", "/app", "/app/"];
+/// Durable mirror of the in-process active-turn table. A daemon that is
+/// restarted (or killed) leaves this behind for the next daemon to adopt.
+#[cfg(feature = "serve")]
+const ACTIVE_TURNS_FILE: &str = "active-turns.json";
+/// Bound on how long a shutdown waits for signalled turn children to finalize.
+#[cfg(feature = "serve")]
+const TURN_DRAIN_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 /// Cap for one forwarded child-output line so a single tool dump cannot blow
 /// up the SSE frame budget.
 const MAX_SSE_LINE_CHARS: usize = 8192;
@@ -484,6 +496,7 @@ async fn post_turn_sse(
     let bus_session = id.clone();
     let session_id = id.clone();
     let active_turns = Arc::clone(&state.active_turns);
+    let active_turns_file = state.active_turns_file.clone();
     let confirms = Arc::clone(&state.confirms);
     // Remote confirmation needs both halves of the handoff: a live FIFO to
     // publish the question and a client that can answer it. Without either,
@@ -541,6 +554,7 @@ async fn post_turn_sse(
                 tx,
                 live_fifo,
                 active_turns,
+                active_turns_file,
                 confirms,
                 confirm_enabled,
                 native_client,
@@ -635,6 +649,7 @@ fn stream_child_turn(
     tx: TurnEventSink,
     mut live_fifo: Option<LiveFifo>,
     active_turns: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    active_turns_file: Option<PathBuf>,
     confirms: Arc<std::sync::Mutex<HashMap<String, Arc<std::sync::Mutex<ConfirmSlot>>>>>,
     confirm_enabled: bool,
     native_client: bool,
@@ -714,6 +729,7 @@ fn stream_child_turn(
         &active_turns,
         &session_id,
         child.id(),
+        active_turns_file.as_deref(),
     ));
     // Registered before the FIFO pump starts so an early question is never
     // dropped; the child's stdin moves into the slot, where the `/confirm`
@@ -2037,6 +2053,217 @@ fn resolve_serve_history_file(
     ))
 }
 
+/// Rebuild the interrupt table from the previous daemon's durable file.
+///
+/// Only a pid that still owns the session's turn or work lease is adopted: the
+/// file is a recovery hint, and a stale pid must never become a signal target.
+/// The file is rewritten so an unadoptable entry cannot survive another
+/// restart.
+#[cfg(feature = "serve")]
+fn restore_active_turns(
+    history_file: &std::path::Path,
+    path: Option<&std::path::Path>,
+) -> (HashMap<String, u32>, HashSet<String>) {
+    let Some(path) = path else {
+        return (HashMap::new(), HashSet::new());
+    };
+    let store = SessionStore::new(history_file);
+    let mut turns = HashMap::new();
+    let mut adopted = HashSet::new();
+    for (id, pid) in turn::load_active_turns(path) {
+        if SessionStore::validate_session_id(&id).is_err() {
+            continue;
+        }
+        let history = store.session_history_file(&id);
+        if turn_lease_owns_pid(&history, pid) {
+            turns.insert(id.clone(), pid);
+            adopted.insert(id);
+        }
+    }
+    turn::persist_active_turns(path, &turns);
+    (turns, adopted)
+}
+
+#[cfg(feature = "serve")]
+fn turn_lease_owns_pid(history: &std::path::Path, pid: u32) -> bool {
+    let owner = crate::ai::history::turn_lease::turn_lease_owner(history)
+        .or_else(|| crate::ai::history::turn_lease::session_work_lease_owner(history));
+    owner.as_deref() == Some(pid.to_string().as_str())
+}
+
+#[cfg(all(feature = "serve", unix))]
+fn turn_pid_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only probes whether the pid exists; it delivers nothing.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+#[cfg(all(feature = "serve", not(unix)))]
+fn turn_pid_alive(_pid: u32) -> bool {
+    false
+}
+
+/// Drop adopted entries once their child is gone or no longer owns either
+/// lease. Existing live turns remove themselves through `ActiveTurnGuard`;
+/// only inherited pids need this poller.
+#[cfg(feature = "serve")]
+fn spawn_adopted_turn_reaper(state: &ServeState) {
+    let empty = state
+        .adopted_turns
+        .lock()
+        .map(|turns| turns.is_empty())
+        .unwrap_or(true);
+    if empty {
+        return;
+    }
+    let state = state.clone();
+    tokio::spawn(async move {
+        let mut misses: HashMap<String, u8> = HashMap::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let adopted: Vec<String> = state
+                .adopted_turns
+                .lock()
+                .map(|turns| turns.iter().cloned().collect())
+                .unwrap_or_default();
+            if adopted.is_empty() {
+                break;
+            }
+            let store = SessionStore::new(&state.history_file);
+            for id in adopted {
+                let pid = state
+                    .active_turns
+                    .lock()
+                    .ok()
+                    .and_then(|turns| turns.get(&id).copied());
+                let Some(pid) = pid else {
+                    if let Ok(mut turns) = state.adopted_turns.lock() {
+                        turns.remove(&id);
+                    }
+                    continue;
+                };
+                let history = store.session_history_file(&id);
+                if turn_pid_alive(pid) && turn_lease_owns_pid(&history, pid) {
+                    misses.remove(&id);
+                    continue;
+                }
+                let miss = misses.entry(id.clone()).or_default();
+                *miss += 1;
+                // Two extra samples tolerate the short gap between releasing
+                // the turn lease and taking the work lease.
+                if turn_pid_alive(pid) && *miss < 3 {
+                    continue;
+                }
+                if let Ok(mut turns) = state.active_turns.lock() {
+                    if turns.get(&id).copied() == Some(pid) {
+                        turns.remove(&id);
+                    }
+                }
+                if let Ok(mut turns) = state.adopted_turns.lock() {
+                    turns.remove(&id);
+                }
+                misses.remove(&id);
+                turn::persist_active_turn_map(
+                    state.active_turns_file.as_deref(),
+                    &state.active_turns,
+                );
+            }
+        }
+    });
+}
+
+/// Interrupt every local turn child and wait for its reaper to clear the
+/// registry. A daemon exit that skipped this left children holding leases and
+/// made the next daemon report their sessions as remote work.
+#[cfg(feature = "serve")]
+async fn drain_active_turns(state: &ServeState) {
+    let turns: Vec<(String, u32)> = state
+        .active_turns
+        .lock()
+        .map(|turns| turns.iter().map(|(id, pid)| (id.clone(), *pid)).collect())
+        .unwrap_or_default();
+    if turns.is_empty() {
+        return;
+    }
+    eprintln!(
+        "[serve] shutdown: interrupting {} active turn(s)",
+        turns.len()
+    );
+    #[cfg(unix)]
+    for (id, pid) in &turns {
+        // A child parked on a confirmation question is blocked on stdin, which
+        // SIGINT does not unblock. Closing its pipe lets it take the canceled
+        // path and finalize before the graceful HTTP shutdown waits on its SSE.
+        dismiss_pending_confirm(&state.confirms, id);
+        // SAFETY: SIGINT only targets a pid this daemon registered as its child.
+        unsafe {
+            libc::kill(*pid as libc::pid_t, libc::SIGINT);
+        }
+    }
+    #[cfg(not(unix))]
+    for (id, _) in &turns {
+        dismiss_pending_confirm(&state.confirms, id);
+    }
+    let deadline = std::time::Instant::now() + TURN_DRAIN_WAIT;
+    while std::time::Instant::now() < deadline {
+        // Adopted children have no reaper in this process; drop entries whose
+        // process is already gone so the wait reflects real work.
+        if let Ok(mut turns) = state.active_turns.lock() {
+            let adopted = state.adopted_turns.lock().ok();
+            turns.retain(|id, pid| {
+                !adopted
+                    .as_ref()
+                    .is_some_and(|adopted| adopted.contains(id))
+                    || turn_pid_alive(*pid)
+            });
+        }
+        let empty = state
+            .active_turns
+            .lock()
+            .map(|turns| turns.is_empty())
+            .unwrap_or(true);
+        if empty {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let remaining = state
+        .active_turns
+        .lock()
+        .map(|turns| turns.len())
+        .unwrap_or(0);
+    if remaining > 0 {
+        eprintln!("[serve] shutdown: {remaining} turn(s) still active after drain");
+    }
+}
+
+#[cfg(all(feature = "serve", unix))]
+async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let Ok(mut term) = signal(SignalKind::terminate()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    let Ok(mut int) = signal(SignalKind::interrupt()) else {
+        let _ = tokio::signal::ctrl_c().await;
+        return;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+}
+
+#[cfg(all(feature = "serve", not(unix)))]
+async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(feature = "serve")]
+async fn shutdown_signal(state: ServeState) {
+    wait_for_shutdown_signal().await;
+    drain_active_turns(&state).await;
+}
+
 #[cfg(feature = "serve")]
 pub(in crate::ai) async fn run_serve(
     cli: super::cli::ParsedCli,
@@ -2085,6 +2312,17 @@ pub(in crate::ai) async fn run_serve(
         "[serve] restored {} persisted session working directories",
         restored_cwds.len()
     );
+    let active_turns_file = ctl::state_dir()
+        .ok()
+        .map(|dir| dir.join(ACTIVE_TURNS_FILE));
+    let (restored_active_turns, adopted_turns) =
+        restore_active_turns(&history_file, active_turns_file.as_deref());
+    if !restored_active_turns.is_empty() {
+        eprintln!(
+            "[serve] adopted {} turn(s) from a previous daemon",
+            restored_active_turns.len()
+        );
+    }
     let state = ServeState {
         history_file,
         token,
@@ -2094,10 +2332,13 @@ pub(in crate::ai) async fn run_serve(
         // One entry per touched session; bounded by session count in practice.
         locks: Arc::new(Mutex::new(HashMap::new())),
         open_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        active_turns: Arc::new(std::sync::Mutex::new(restored_active_turns)),
+        active_turns_file,
+        adopted_turns: Arc::new(std::sync::Mutex::new(adopted_turns)),
         confirms: Arc::new(std::sync::Mutex::new(HashMap::new())),
         events: Arc::new(SessionEventBus::default()),
     };
+    spawn_adopted_turn_reaper(&state);
     // Browser open claims are renewed by the page; a tab that vanished without
     // releasing must not pin its session forever.
     let reaper_sessions = Arc::clone(&state.open_sessions);
@@ -2209,6 +2450,7 @@ pub(in crate::ai) async fn run_serve(
         );
     #[cfg(unix)]
     let app = commit_message::routes(changes::routes(app));
+    let shutdown_state = state.clone();
     let app = app
         .with_state(state)
         .layer(axum::middleware::from_fn(compression::gzip));
@@ -2218,12 +2460,14 @@ pub(in crate::ai) async fn run_serve(
         // `--serve-status` and `--serve-stop` see a foreground server too.
         ctl::note_foreground_serve(&bind, Some(tls), &default_add_dirs);
         eprintln!("[serve] listening on https://{bind}");
-        server.serve(app).await?;
+        server.serve(app, shutdown_signal(shutdown_state)).await?;
     } else {
         let listener = tokio::net::TcpListener::bind(&bind).await?;
         ctl::note_foreground_serve(&bind, None, &default_add_dirs);
         eprintln!("[serve] listening on http://{bind}");
-        axum::serve(listener, app).await?;
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_signal(shutdown_state))
+            .await?;
     }
     // The listener shut down cleanly; drop our claim so a later status does
     // not report a stale pid. (A signal-killed server leaves a stale file

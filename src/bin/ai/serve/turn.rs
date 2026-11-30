@@ -108,12 +108,64 @@ pub(crate) async fn post_interrupt(
         .into_response()
 }
 
+/// Read the durable active-turn map. A missing or malformed file is treated as
+/// empty: it is a recovery hint, never session truth.
+pub(crate) fn load_active_turns(
+    path: &std::path::Path,
+) -> std::collections::HashMap<String, u32> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|body| serde_json::from_slice(&body).ok())
+        .unwrap_or_default()
+}
+
+/// Replace the durable active-turn map. The write is best-effort: a failure
+/// must never fail a turn, so the in-memory registry stays authoritative.
+pub(crate) fn persist_active_turns(
+    path: &std::path::Path,
+    turns: &std::collections::HashMap<String, u32>,
+) {
+    if turns.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Ok(body) = serde_json::to_vec(turns) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+static ACTIVE_TURNS_PERSIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn persist_active_turn_map(
+    path: Option<&std::path::Path>,
+    turns: &Arc<std::sync::Mutex<HashMap<String, u32>>>,
+) {
+    let Some(path) = path else {
+        return;
+    };
+    // Serialize the snapshot-and-write pair: a concurrent register/drop must
+    // not let an older snapshot overwrite a newer one.
+    let _serial = ACTIVE_TURNS_PERSIST_LOCK.lock().ok();
+    let snapshot = turns.lock().ok().map(|turns| turns.clone());
+    if let Some(snapshot) = snapshot {
+        persist_active_turns(path, &snapshot);
+    }
+}
+
 /// Removes this turn's registry entry after the child is reaped and its output
 /// is drained, so completed turns no longer remain interrupt targets.
 pub(crate) struct ActiveTurnGuard {
     map: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     session_id: String,
     pid: u32,
+    path: Option<PathBuf>,
 }
 
 impl ActiveTurnGuard {
@@ -121,14 +173,17 @@ impl ActiveTurnGuard {
         map: &Arc<std::sync::Mutex<HashMap<String, u32>>>,
         session_id: &str,
         pid: u32,
+        path: Option<&std::path::Path>,
     ) -> Self {
         if let Ok(mut turns) = map.lock() {
             turns.insert(session_id.to_string(), pid);
         }
+        persist_active_turn_map(path, map);
         Self {
             map: Arc::clone(map),
             session_id: session_id.to_string(),
             pid,
+            path: path.map(std::path::Path::to_path_buf),
         }
     }
 }
@@ -142,6 +197,7 @@ impl Drop for ActiveTurnGuard {
                 turns.remove(&self.session_id);
             }
         }
+        persist_active_turn_map(self.path.as_deref(), &self.map);
     }
 }
 
@@ -319,24 +375,51 @@ pub(crate) async fn get_confirm(
         return bad_request(format!("invalid session id: {id}")).into_response();
     }
     let pending = confirm_slot(&state, &id).and_then(|slot| slot.lock().ok()?.pending.clone());
-    let turn = state
+    let local_turn = state
         .active_turns
         .lock()
         .ok()
         .and_then(|turns| turns.get(&id).copied());
-    let running = turn.is_some();
-    let turn = turn.unwrap_or(0);
+    let adopted = state
+        .adopted_turns
+        .lock()
+        .ok()
+        .is_some_and(|turns| turns.contains(&id));
+    // An adopted child belongs to a previous daemon: this process has neither
+    // its event stream nor its confirmation pipe, so it must stay on the
+    // remote path even though `/interrupt` can still signal its pid.
+    let running = local_turn.is_some() && !adopted;
+    let turn = if running { local_turn.unwrap_or(0) } else { 0 };
     // Probe the cross-process lease only when this daemon owns no turn. A web
     // turn child holds that lease too, and its pid is already in `active_turns`,
     // so this keeps the probe off the normal served-turn path.
-    let remote = if running {
+    let remote = if adopted {
+        let pid = local_turn
+            .map(|pid| serde_json::Value::String(pid.to_string()))
+            .or_else(|| {
+                let store = SessionStore::new(state.history_file.as_path());
+                let history = store.session_history_file(&id);
+                crate::ai::history::turn_lease::session_work_lease_owner(&history)
+                    .or_else(|| crate::ai::history::turn_lease::turn_lease_owner(&history))
+                    .map(serde_json::Value::String)
+            })
+            .unwrap_or(serde_json::Value::Bool(true));
+        Some(pid)
+    } else if running {
         None
     } else {
         let store = SessionStore::new(state.history_file.as_path());
         if session_activity(&state, &store, &id) == SessionActivity::Running {
             // The shared lease verdict proves activity; a PID is only diagnostic data.
             Some(
-                crate::ai::history::turn_lease::turn_lease_owner(&store.session_history_file(&id))
+                crate::ai::history::turn_lease::session_work_lease_owner(
+                    &store.session_history_file(&id),
+                )
+                    .or_else(|| {
+                        crate::ai::history::turn_lease::turn_lease_owner(
+                            &store.session_history_file(&id),
+                        )
+                    })
                     .map(serde_json::Value::String)
                     .unwrap_or(serde_json::Value::Bool(true)),
             )
@@ -356,6 +439,7 @@ pub(crate) async fn get_confirm(
                 "running": running,
                 "turn": turn,
                 "remote": remote,
+                "adopted": adopted,
             })
         }
         None => serde_json::json!({
@@ -363,6 +447,7 @@ pub(crate) async fn get_confirm(
             "running": running,
             "turn": turn,
             "remote": remote,
+            "adopted": adopted,
         }),
     };
     (StatusCode::OK, Json(body)).into_response()

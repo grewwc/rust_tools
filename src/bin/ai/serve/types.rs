@@ -36,6 +36,15 @@ pub(crate) struct ServeState {
     /// `POST /sessions/{id}/interrupt`. `locks` allows at most one live entry
     /// per session; the entry is removed when the child is reaped.
     pub(crate) active_turns: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    /// Durable mirror of `active_turns`. A restarted daemon reads it to adopt
+    /// turn children that outlived the previous daemon. `None` disables
+    /// persistence, which tests and embedded servers use.
+    pub(crate) active_turns_file: Option<PathBuf>,
+    /// Session ids in `active_turns` that came from that durable file rather
+    /// than a child spawned by this daemon. They have no local event stream or
+    /// confirmation pipe, so clients treat them as remote but may still stop
+    /// them through `/interrupt`.
+    pub(crate) adopted_turns: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Session id -> the running turn's confirmation channel, for
     /// `GET`/`POST /sessions/{id}/confirm`. Registered before the turn can ask
     /// anything and removed when its child is reaped, so a question never

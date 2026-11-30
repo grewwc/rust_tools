@@ -28,15 +28,9 @@ It starts executable requests; reviewing returned deliverables for acceptance
 does not require a fresh spawn.
 A single URL read, file read, search, or shell command that gathers context to
 investigate or summarize is normally delegated; "one command is cheaper in the
-parent" is not a blanket reason to skip. The bounded cost/benefit exception
-applies when a single atomic read or search is so small that spawn overhead
-clearly exceeds the work, or when the answer is fully determined by information
-already in the parent context and no delegated check could materially change the
-decision. Name that reason on the `Delegation skip:` line. Discovery that is
-not a single atomic read/search, edits, independent verification, broad
-research, and context isolation remain delegated. The other bounded exception
-is a trivial atomic action (see Delegation threshold), also declared with the
-skip line.
+parent" is not a blanket reason to skip. Only the bounded exceptions listed
+under "The parent may execute directly only when" apply; name the one that
+applies on the `Delegation skip:` line.
 
 **Worked counter-example: single URL read**
 
@@ -83,10 +77,8 @@ Keep in the parent only:
   hand the whole tightly coupled edit to one worker instead of doing it in the
   parent;
 - final review, integration, and synthesis;
-- the declared bounded exceptions: an answer fully determined by parent context
-  with no decision-changing delegated check, a single atomic read/search whose
-  spawn overhead clearly exceeds the work, authentication, impossible or unsafe
-  delegation, or a trivial atomic action.
+- the declared bounded exceptions listed under "The parent may execute directly
+  only when".
 
 Delegate even a single simple work item; do not reserve delegation for
 multi-branch work or for branches that would pollute the parent context. When
@@ -98,26 +90,14 @@ outside Parent responsibilities without a declared bounded exception, it must
 delegate the remaining work with the context already gathered and disclose the
 skipped step.
 
-Bounded exception, trivial atomic actions: a single scheduling or acceptance
-tool call whose output needs no analysis and where spawning a worker costs more
-than the work itself, should stay in the parent, e.g. one `git status` before
-dispatch or one `git push` after acceptance. It is never a file edit (writes
-keep single-writer ownership), and other new evidence collection belongs to a
-worker unless the single atomic read/search exception applies.
-Final artifact and returned-evidence review follows Risk-tiered acceptance.
-Discovery beyond that atomic exception, production analysis, multiple-step
-execution, and context isolation are still delegated.
-
 ## Priority over generic heuristics
 
 This threshold overrides efficiency heuristics rendered elsewhere in the prompt.
-"planning: simple tasks act directly", "Simple tasks: act directly",
-"keep trivial work in the parent", "keep trivial or tightly coupled work in the parent",
-"delegation only pays off for multi-branch work", and
-"keep work in the parent when net benefit is marginal or uncertain" never
+"Simple tasks: act directly", "keep trivial work and final review in the parent",
+and "keep work in the parent when net benefit is marginal or uncertain" never
 authorize parent execution in this mode beyond the bounded exceptions in this
-skill. A `plan` step's `delegate: false`
-also cannot waive delegation; these heuristics only shape a worker's assignment.
+skill. A `plan` step's `delegate: false` also cannot waive delegation; these
+heuristics only shape a worker's assignment.
 
 The parent may execute directly only when one of these holds:
 
@@ -134,7 +114,10 @@ The parent may execute directly only when one of these holds:
 - the action requires authentication under Subagent contract, or checks an
   external operation's receipt/resulting state under Risk-tiered acceptance;
 - delegation is impossible (no backend or task tools) or unsafe;
-- the action is a trivial atomic action as defined under Delegation threshold.
+- the action is a trivial atomic action: a single scheduling or acceptance tool
+  call whose output needs no analysis and where spawning a worker costs more
+  than the work itself, e.g. one `git status` before dispatch or one `git push`
+  after acceptance. It is never a file edit (writes keep single-writer ownership).
 
 Every other read, command, edit, or verification run outside Parent
 responsibilities is work: delegate it, even when it is a single tool call that
@@ -160,20 +143,19 @@ A worker branch must be sized to its own bounded turn budget: the default subage
   `task_integrate`. Then reassess remaining branches: cancel superseded or
   low-value work that is no longer needed; narrow a slow branch via
   `send_side_note` only when delivery is live and can reach the worker promptly,
-  with a checkpoint/ack expected at its next checkpoint or delivered result;
-  deferred delivery is not live redirection, so cancel and respawn a narrower
-  task instead of letting it burn iterations. Spawn a follow-up within existing
+  requesting a checkpoint/ack that the live worker received and understood the
+  change, expected at its next checkpoint or delivered result; deferred
+  delivery is not live redirection, so cancel and respawn a narrower task
+  instead of letting it burn iterations. Spawn a follow-up within existing
   round limits when a delivered result exposes a gap.
   Re-wait only when no parent-side decision remains.
 - Once a branch's decision is settled or its scope is superseded, use
   `task_cancel` instead of waiting. Do not cancel needed work that is advancing.
-- Allow at most 2 rework rounds per branch. After the limit, narrow scope and
-  delegate once if useful; if the conflict remains, report the competing
-  evidence and stop. Do not take over execution in the parent as the default
-  next step.
+- Rework and evidence rounds follow the Round limits below; never take over
+  execution in the parent as the default next step.
 - Use `task_evidence_read` only for delivered claims the parent will reuse; do
   not request exhaustive logs. A full raw read is conditional as specified in
-  Quiet mode and Parent responsibilities.
+  Parent responsibilities.
 
 1. Define each branch's question, scope, inputs, and acceptance criteria before
    dispatch; send all independent branches in ONE `task_spawn` call (up to 8),
@@ -186,7 +168,7 @@ A worker branch must be sized to its own bounded turn budget: the default subage
    micro-tasks. A targeted acceptance gap may need only one worker, as specified
    by Risk-tiered acceptance. The parent integrates returned evidence, then
    spawns follow-ups only for specific gaps.
-3. Use `task_spawn` with a `tasks` array for every delegation, including a single worker. Never block the parent before spawning. `task_spawn`'s immediate per-task status confirms registration; a `failed` entry is a definite preflight failure (including a missing backend binary), and a whole-batch preflight failure comes back as a tool-level error. Do not take a routine post-spawn `task_status` snapshot; use one only under the targeted conditions above, and do not wait through the full `task_wait` budget merely to watch startup.
+3. Use `task_spawn` with a `tasks` array for every delegation, including a single worker. Never block the parent before spawning. `task_spawn`'s immediate per-task status confirms registration; a `failed` entry is a definite preflight failure (including a missing backend binary), and a whole-batch preflight failure comes back as a tool-level error. Do not wait through the full `task_wait` budget merely to watch startup.
 4. Use `manage_team` only for durable, dependency-aware multi-phase work where named roles, task ownership, messaging, or resumable orchestration add real value.
 5. Use `run_agent_graph` only when an explicit DAG, reducer, conditional path, or structured multi-perspective pooling is materially better than ordinary task delegation.
 6. Do not delegate from a subagent. Subagents are leaf workers; the parent owns orchestration. Hand off artifacts, conclusions, and named evidence locators explicitly through delivered results; do not make a worker wait on another worker or coordinate the team itself.
@@ -208,24 +190,15 @@ incomplete result as complete.
 ## Quiet mode
 
 Dispatch, wait, and stop discipline takes precedence over routine startup checks,
-status polling, and post-wait rechecks: default to `task_wait` with
-`wait_policy=all` and `timeout_secs=300`; terminal results wake the parent early.
-Do not run a mandatory `task_status` immediately after spawn. A status snapshot
-is allowed only if spawn registration is uncertain or a concrete scheduling or
-cancellation decision exists; expiry does not prove a stall.
+status polling, and post-wait rechecks; expiry does not prove a stall.
 
-- A compact delivered summary plus a named evidence locator is sufficient
-  unless the parent will quote exact figures or text, make an absence claim, or
-  resolve a disputed claim. In those cases, use `task_evidence_read` on the
-  delivered payload or named archive with a full raw view. Compact previews are
-  recovery locators, never evidence. Never quote folded preview details as
-  evidence without a locator.
+- A compact delivered summary plus a named evidence locator is sufficient;
+  apply the raw-read rule under Parent responsibilities before quoting exact
+  figures or text, making an absence claim, or resolving a disputed claim.
 - Ask subagents for short summaries, remaining uncertainty, and artifact paths.
   Keep detailed logs and large excerpts in artifacts for selective recovery.
-- Important `send_side_note` guidance must request a checkpoint/ack that the
-  live worker received and understood the change. If delivery cannot reach a
-  live worker promptly, cancel and respawn a narrower task rather than letting
-  the branch burn iterations on an unheard instruction.
+- `send_side_note` follows the live-delivery rule under Dispatch, wait, and
+  stop discipline.
 
 ## Subagent contract
 
@@ -287,7 +260,7 @@ contracts; for research, source authority, currency, and conflicting evidence;
 for documents, factual fidelity, completeness, and audience requirements; for
 calculations or decisions, inputs, units, assumptions, derivation, and material
 sensitivity; for external operations, target, payload, scope, and authorization.
-Authenticated operations remain parent-only. Before a high-risk external action,
+Authenticated operations remain parent-only under Subagent contract. Before a high-risk external action,
 the independent verifier checks the exact target/payload/scope/authorization
 using sanitized evidence; it gets no credentials and must not repeat an action
 with side effects. After execution, the parent checks the receipt and resulting
@@ -300,7 +273,6 @@ invalidates the old PASS; revalidate affected criteria against the new version
 while reusing still-matching evidence before acceptance.
 Producer `completed` or verifier `PASS` does not mean the task is accepted or
 integrated: the parent owns that decision and explicit `task_integrate`.
-Reuse sufficient existing evidence; never repeat successful checks for ceremony.
 Keep the existing two-round evidence and rework limits; an unresolved required
 criterion stays unaccepted, with the conflict and next decisive evidence reported.
 Explicit `/audit` and the full-audit requirements in `audit_own_changes` or other
@@ -342,9 +314,8 @@ applicable policy take precedence; risk tiering cannot downgrade them.
   do not spawn another round.
 - After 2 rework rounds, narrow scope and delegate once if useful. If the
   narrowed attempt still does not converge, report the conflict and competing
-  evidence and stop. Parent execution remains limited to the existing narrow
-  exceptions: acceptance review, authentication, impossible or unsafe
-  delegation, and a trivial atomic action.
+  evidence and stop. Parent execution remains limited to the bounded exceptions
+  listed under "The parent may execute directly only when".
 
 ## Anti-patterns
 
@@ -368,5 +339,5 @@ applicable policy take precedence; risk tiering cannot downgrade them.
 - report a scoped green check as proof that the reported failure is fixed when the failure was never reproduced.
 
 Closing invariant: if the parent has already performed undelegated work outside
-the declared bounded exceptions, it must not rationalize it after the fact. It
-must delegate the remaining work and disclose the skipped step.
+the declared bounded exceptions, it must not rationalize it after the fact;
+apply the skipped-step disclosure under Delegation threshold.

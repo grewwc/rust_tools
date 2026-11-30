@@ -1928,6 +1928,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #changes-title { font-size:20px; }
   #changes-modes .changes-control { min-height:40px; padding-inline:5px; font-size:12px; }
   .changes-refresh-label { display:none; }
+  .changes-sync-label { display:none; }
   .changes-stage-action, #changes-directory-nav .changes-control { min-height:36px; }
   #changes-body { grid-template-columns:minmax(0,1fr); }
   #changes-listpane { border-right:0; }
@@ -1961,6 +1962,13 @@ button:active:not(:disabled) { filter:brightness(.96); }
 }
 #changes-file-groups > .changes-file-group[data-side] .changes-stage-action:not(:disabled):hover {
   background:var(--changes-side); color:var(--bg);
+}
+</style>
+<style id="changes-sync-mobile-status">
+#changes-sync-status-mobile { display:none; }
+@media (max-width: 760px) {
+  #changes-sync-status { display:none; }
+  #changes-sync-status-mobile:not([hidden]) { display:block; }
 }
 </style>
 </head>
@@ -2223,6 +2231,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 </div>
 <div class="changes-head-actions">
+<button id="changes-sync" class="changes-control" type="button" aria-label="Sync changes with upstream" title="Fetch, fast-forward, and push the current branch" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 7h9l-3-3m3 13H8l3 3"/></svg><span class="changes-sync-label">Sync</span></button>
 <button id="changes-refresh" class="changes-control" type="button" aria-label="Refresh changes" title="Refresh changes"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5m-4-4a8 8 0 0 1 13-3l2 2M4 17l2 2a8 8 0 0 0 13-3"/></svg><span class="changes-refresh-label">Refresh</span></button>
 <span id="changes-resize-right" class="changes-resize-grip" aria-hidden="true" hidden></span>
 <span id="changes-resize-bottom" class="changes-resize-grip" aria-hidden="true" hidden></span>
@@ -2254,6 +2263,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <button id="changes-hidden" class="changes-control" type="button" aria-pressed="false" hidden>Show hidden</button>
 </nav>
 <div id="changes-list-scroll" class="changes-scroll">
+<p id="changes-sync-status" class="changes-notice" role="status" hidden></p>
 <p id="changes-list-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <p id="changes-directories-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <ul id="changes-directories" aria-label="Directories" hidden></ul>
@@ -2330,6 +2340,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 <footer class="changes-footer">
 <p id="changes-coverage">Showing only uncommitted working-tree changes.</p>
+<span id="changes-sync-status-mobile" class="changes-note" aria-live="polite" hidden></span>
 <p id="changes-stage-status" class="changes-notice" role="status" hidden></p>
 </footer>
 <button id="changes-copy-ref" class="changes-control" type="button" hidden>Copy name</button>
@@ -2549,7 +2560,8 @@ const executionModel = (() => {
   const freshServer = () => ({ sessions: new Map(), liveTurns: new Map(), pendingInputs: new Map() });
   const freshSession = () => ({ turn: 0, pid: 0, endedPid: 0, running: false, runningAt: 0,
     sampleGeneration: 0, idleSample: null, activitySample: null,
-    remoteActive: false, remotePid: "", remoteAt: 0, ended: false, failed: false, history: [], activities: new Map(),
+    remoteActive: false, remotePid: "", remoteAt: 0, remoteAdopted: false,
+    ended: false, failed: false, history: [], activities: new Map(),
     nextActivity: 0, taskStates: new Map(), taskBusy: null });
   const emptyServer = freshServer(), emptySession = freshSession();
   const serverFor = (base, create = false) => {
@@ -2585,7 +2597,7 @@ const executionModel = (() => {
     state.sampleGeneration++;
   };
   const clearRemote = (state) => {
-    state.remoteActive = false; state.remotePid = ""; state.remoteAt = 0;
+    state.remoteActive = false; state.remotePid = ""; state.remoteAt = 0; state.remoteAdopted = false;
   };
   const value = (name, sid, base) => {
     if (name in requests) return requests[name];
@@ -2679,6 +2691,7 @@ const executionModel = (() => {
       if (event.active && !state.running && !server.liveTurns.has(sid)) {
         invalidateIdleSample(state);
         state.remoteActive = true; state.remotePid = event.pid || ""; state.remoteAt = event.at;
+        state.remoteAdopted = event.adopted === true;
       } else clearRemote(state);
     } else if (event.kind === "observation") {
       // Accept once, before either the sidebar or composer consumes the sample.
@@ -2693,6 +2706,7 @@ const executionModel = (() => {
         clearRemote(state);
         if (event.transport.remote && !state.running && !server.liveTurns.has(sid)) {
           state.remoteActive = true; state.remotePid = event.transport.remotePid; state.remoteAt = sample.at;
+          state.remoteAdopted = event.transport.adopted === true;
         }
       } else if (sample.activity !== "running") {
         state.running = false; clearRemote(state);
@@ -2998,6 +3012,7 @@ function syncChangesModes(view) {
   const modes = $("changes-modes"), hidden = !changesCommitsAvailable(view);
   if (hidden && view && modes.contains(document.activeElement)) $("changes-close").focus({ preventScroll: true });
   modes.hidden = hidden;
+  syncChangesSyncButton(view);
 }
 function syncChangesSession() {
   const button = changesButton;
@@ -3015,6 +3030,7 @@ function applyChangesInfo(features, base, token) {
     if (changesConnection?.base !== base || changesConnection.token !== token) changesConnection = { base, token };
     changesConnection.commits = features.changes_commits === true;
     changesConnection.commitWrite = features.changes_commit === true;
+    changesConnection.sync = features.changes_sync === true;
   }
   syncChangesSession();
 }
@@ -3982,6 +3998,7 @@ function renderChangesInventory(view, data, discoverScopes = false) {
     renderChangesSelection(view);
     resetChangesDiff(plain ? "" : "Select a file to view its diff.");
   }
+  syncChangesSyncButton(view);
   if (discoverScopes) void loadChangesScopes(view, autoSelect && !plain && empty);
 }
 function changesCommitScopeId(view) { return activeChangesScope(view)?.id ?? "current"; }
@@ -4141,6 +4158,68 @@ async function submitChangesCommit(view) {
     if (showCommitted && current() && changesCommitsAvailable(view)) selectChangesMode(view, "committed");
     else if (refresh && current()) void loadChanges(view, false);
     else if (changesView) syncChangesWriteControls(changesView);
+  }
+}
+function changesSyncReady(view) {
+  return changesConnection?.sync === true && !!view?.list?.revision && view.mode === "working" &&
+    !view.dir && view.gitAvailable !== false && !view.syncing && !changesStageBusy && !changesCommitRequest;
+}
+function syncChangesSyncButton(view) {
+  const button = $("changes-sync");
+  button.hidden = changesConnection?.sync !== true || view?.mode !== "working" || !!view?.dir;
+  button.disabled = button.hidden || !changesSyncReady(view);
+  button.tabIndex = button.hidden ? -1 : 0;
+  button.setAttribute("aria-busy", view?.syncing ? "true" : "false");
+}
+function setChangesSyncStatus(text, error = false) {
+  for (const id of ["changes-sync-status", "changes-sync-status-mobile"]) {
+    const node = $(id);
+    if (!node) continue;
+    node.textContent = text || "";
+    node.hidden = !text;
+    node.classList.toggle("error", !!error);
+  }
+}
+async function syncChanges(view) {
+  if (!currentChangesView(view) || !changesSyncReady(view)) return;
+  const revision = view.list.revision;
+  const scopeId = view.scope?.id;
+  const dir = view.dir || "";
+  const mode = view.mode;
+  const token = (view.syncRequest = (view.syncRequest || 0) + 1);
+  view.syncing = true;
+  setChangesSyncStatus("Syncing with upstream…");
+  syncChangesSyncButton(view);
+  let reload = false;
+  try {
+    const data = await (await api(changesSessionPath(view) + "/changes/sync", {
+      method: "POST",
+      body: JSON.stringify({ scope: scopeId, dir: dir || undefined, revision }),
+    })).json();
+    if (!currentChangesView(view) || view.syncRequest !== token ||
+        view.scope?.id !== scopeId || (view.dir || "") !== dir || view.mode !== mode) return;
+    if (typeof data?.detail !== "string" || typeof data?.status !== "string") {
+      throw Object.assign(new Error("Invalid sync result."), { code: "invalid_response" });
+    }
+    setChangesSyncStatus(data.detail);
+    view.commitHistoryStale = true;
+    reload = true;
+  } catch (error) {
+    if (!currentChangesView(view) || view.syncRequest !== token ||
+        view.scope?.id !== scopeId || (view.dir || "") !== dir || view.mode !== mode) return;
+    const code = error.code || "sync_failed";
+    setChangesSyncStatus("Could not sync. (" + code + ") " + (error.message || ""), true);
+    reload = error.status === 409 && (code === "stale" || code === "changes_stale" ||
+      code === "sync_outcome_unknown" || code === "sync_failed" || code === "branch_changed");
+    if (reload) view.commitHistoryStale = true;
+  } finally {
+    if (view.syncRequest === token) {
+      view.syncing = false;
+      if (currentChangesView(view)) syncChangesSyncButton(view);
+    }
+    if (reload && currentChangesView(view) && view.syncRequest === token) {
+      void loadChanges(view, false);
+    }
   }
 }
 function isChangesOid(value) {
@@ -4323,6 +4402,7 @@ function resetChangesMode(view, mode) {
 function selectChangesMode(view, mode) {
   if (!currentChangesView(view) || view.mode === mode || (mode === "committed" && !changesCommitsAvailable(view))) return;
   resetChangesMode(view, mode);
+  if (mode === "committed") view.commitHistoryStale = false;
   const button = $("changes-mode-" + mode);
   (button.closest("[hidden]") ? $("changes-close") : button).focus({ preventScroll: true });
   return mode === "working" ? loadChanges(view) : loadChangesCommitHistory(view, !view.scopes.length || !!view.scopesRequest);
@@ -4764,7 +4844,7 @@ function openChanges() {
   const restoreScopeId = readChangesScopeId(sessionId);
   const view = changesView = {
     key: Date.now() + ":" + (++changesOpenSeq), sid: sessionId, connection: changesConnection,
-    requestSeq: 0, request: null, mode: "working", detail: false,
+    requestSeq: 0, request: null, mode: "working", detail: false, syncing: false,
     rows: new Map(), list: null, file: null, lastFile: null, autoSelectScope: !restoreScopeId, stagedFiles: [], conflictCount: 0,
     stageAnchor: null,
     stageGroups: new Map([...changesStageGroups.keys()].map((side) => [side, { selected: new Set(), rows: new Map() }])),
@@ -4784,6 +4864,8 @@ function openChanges() {
   renderChangesScopePicker(view);
   setChangesScopeNotice("");
   setChangesStageNotice("");
+  setChangesSyncStatus("");
+  syncChangesSyncButton(view);
   $("changes-close").focus({ preventScroll: true });
   pushChangesHistory(view.key, 1);
   return loadChanges(view);
@@ -4907,6 +4989,7 @@ function wireChanges() {
     }
     return view.detail ? loadChangesCommitDiff(view, view.commit) : loadChangesCommitHistory(view);
   };
+  $("changes-sync").onclick = () => syncChanges(changesView);
   $("changes-commits-retry").onclick = () => {
     const view = changesView;
     if (view?.nextCursor) return loadChangesCommitPage(view, view.nextCursor);
@@ -15426,6 +15509,7 @@ async function pollConfirm() {
   // source that survives this page losing the stream. A missing field means an
   // older server, treated as "not running".
   const remote = body.remote === true || (typeof body.remote === "string" && !!body.remote.trim());
+  const adopted = body.adopted === true && remote;
   // Every source crosses the same revision/freshness gate before side effects.
   const wasRunning = turnRunning, wasRemote = isRemoteTurn();
   const pid = Number(body.turn) || 0;
@@ -15435,7 +15519,7 @@ async function pollConfirm() {
   const sample = { id: sid, activity: body.running === true || remote ? "running" : "idle",
     waiting: pendingSample && !native ? pendingSample.input ? "input" : "confirm" : null,
     waiting_prompt: pendingSample && !native && typeof pendingSample.prompt === "string" ? pendingSample.prompt.split("\n")[0] : "" };
-  const transport = { running: body.running === true, pid, remote: remote && body.running !== true, remotePid };
+  const transport = { running: body.running === true, pid, remote: remote && body.running !== true, remotePid, adopted };
   if (typeof mergeSessionActivities === "function") {
     const accepted = mergeSessionActivities([sample], { base, revisions: activityRevisions, at: startedAt,
       source: "confirm", transport, generation: sampleGeneration });
@@ -15583,10 +15667,11 @@ function syncStopButton() {
   b.textContent = running ? "⏹" : "➤";
   b.classList.toggle("stop", running);
   const remote = typeof isRemoteTurn === "function" && isRemoteTurn();
-  b.disabled = running ? remote || state.stopBusy : !canSend();
+  const remoteStop = remote && state.remoteAdopted !== true;
+  b.disabled = running ? remoteStop || state.stopBusy : !canSend();
   b.setAttribute("aria-disabled", String(b.disabled));
   const label = remote
-    ? "running in another process"
+    ? (state.remoteAdopted ? "stop inherited turn" : "running in another process")
     : running ? "stop this turn" : "send";
   b.setAttribute("aria-label", label);
   b.title = label;
@@ -15749,7 +15834,7 @@ async function refreshSideNotes() {
 async function stopTurn() {
   const state = executionState();
   if (state.stopBusy || !state.sessionId) return;
-  if (typeof isRemoteTurn === "function" && isRemoteTurn()) {
+  if (typeof isRemoteTurn === "function" && isRemoteTurn() && state.remoteAdopted !== true) {
     if (typeof syncRemoteTurnNote === "function") syncRemoteTurnNote();
     return;
   }
@@ -16841,12 +16926,13 @@ function syncRemoteTurnNote({ create = false } = {}) {
     node = document.createElement("div");
     node.className = "msg asst pending remote-turn-note";
     node.setAttribute("role", "note");
-    node.setAttribute("aria-label", "其他进程中的运行状态");
+    node.setAttribute("aria-label", state.remoteAdopted ? "上一轮 serve 遗留的 turn" : "其他进程中的运行状态");
     node.setAttribute("aria-live", "off");
     root.appendChild(node);
   }
   if (!node) return;
-  const text = "正在另一个进程中运行" + (state.remotePid ? "（pid " + state.remotePid + "）" : "")
+  const text = (state.remoteAdopted ? "上一轮 serve 重启遗留的 turn 正在收尾" : "正在另一个进程中运行")
+    + (state.remotePid ? "（pid " + state.remotePid + "）" : "")
     + "；本轮结束后结果会自动出现在这里。";
   if (node.textContent !== text) node.textContent = text;
   remoteTurnNoteTimer = setTimeout(() => {

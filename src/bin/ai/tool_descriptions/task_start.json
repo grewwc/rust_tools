@@ -1,6 +1,6 @@
 {
   "name": "task_start",
-  "description": "Open a multi-worker task room as host: split a goal across worker sessions, send the round-1 task card to each worker's talk inbox, and report who is live vs inactive. Returns the room name for task_assign/collect/close. Pass exactly one of workers (existing session ids) or worker_count (auto-spawned sessions owned by this room); counts are integers.",
+  "description": "Open a multi-worker task room as host: split a goal across worker sessions, send the round-1 task card to each worker's talk inbox, and report who is live vs inactive. Returns the room name for task_assign/collect/close and task_room_status. Pass exactly one of workers (existing session ids) or worker_count (auto-spawned sessions owned by this room); counts are integers.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -26,7 +26,7 @@
         "minimum": 1,
         "maximum": 10,
         "default": 5,
-        "description": "Room-wide round limit (default 5). First assignments keep the current round. Rework consumes a round and is refused at the limit; close explicitly with `task_close`."
+        "description": "Room-wide round limit (default 5). First assignments keep the current round. Rework consumes a round and is refused once max_rounds is reached; close explicitly with `task_close`."
       },
       "room": {
         "type": "string",

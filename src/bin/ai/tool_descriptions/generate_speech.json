@@ -1,6 +1,6 @@
 {
   "name": "generate_speech",
-  "description": "Generate speech with Alibaba Cloud Model Studio (DashScope), save it as a current-session audio asset, and return the file name for serve-chat playback. This is separate from OpenCode Go, whose chat endpoint does not provide TTS.",
+  "description": "Generate speech with Alibaba Cloud Model Studio (DashScope), save it as a current-session audio asset, and return the file name for serve-chat playback.",
   "parameters": {
     "type": "object",
     "properties": {

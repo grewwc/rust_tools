@@ -119,7 +119,7 @@ struct Session {
 }
 
 impl Session {
-    fn snapshot(&mut self, wait: Duration) -> String {
+    fn snapshot(&mut self, wait: Duration) -> Result<String, String> {
         let deadline = Instant::now() + wait;
         loop {
             if is_cancel_requested() {
@@ -128,7 +128,7 @@ impl Session {
                 // whatever was produced so far.
                 let mut body = self.render(None);
                 body.push_str("\n[yield cancelled; session retained, poll again to resume]\n");
-                return body;
+                return Ok(body);
             }
             let status = self.child.try_wait().ok().flatten();
             if let Some(status) = status {
@@ -138,10 +138,15 @@ impl Session {
                 self.drain_readers();
                 self.stdout.lock().unwrap().exited = Some(status);
                 self.stderr.lock().unwrap().exited = Some(status);
-                return self.render(Some(status));
+                let body = self.render(Some(status));
+                return if status.success() {
+                    Ok(body)
+                } else {
+                    Err(body)
+                };
             }
             if Instant::now() >= deadline {
-                return self.render(None);
+                return Ok(self.render(None));
             }
             std::thread::sleep(POLL_INTERVAL);
         }
@@ -491,11 +496,11 @@ pub(crate) fn start(
     let drained = !session.has_pending_output();
     if exited && drained {
         let _ = session.child.wait();
-        return Ok(body);
+        return body;
     }
-    let rendered = render_with_id(&id, &body, exited, drained);
+    let rendered = render_with_id(&id, body, exited, drained);
     lock_registry().insert(id, Arc::new(Mutex::new(session)));
-    Ok(rendered)
+    rendered
 }
 
 /// Look up one session without holding the global lock across the wait.
@@ -549,7 +554,7 @@ pub(crate) fn poll(session_id: &str, yield_time_ms: u64) -> Result<String, Strin
         (body, exited, drained)
     };
     remove_if_drained(session_id, &handle);
-    Ok(render_with_id(session_id, &body, exited, drained))
+    render_with_id(session_id, body, exited, drained)
 }
 
 /// Write bytes to an existing session, then poll it.
@@ -579,7 +584,7 @@ pub(crate) fn write_stdin(
         (body, exited, drained)
     };
     remove_if_drained(session_id, &handle);
-    Ok(render_with_id(session_id, &body, exited, drained))
+    render_with_id(session_id, body, exited, drained)
 }
 
 /// Explicitly terminate and remove a session. Gives a stuck non-PTY process a
@@ -801,26 +806,37 @@ fn reap_idle() {
     }
 }
 
-fn render_with_id(id: &str, body: &str, exited: bool, drained: bool) -> String {
+fn render_with_id(
+    id: &str,
+    body: Result<String, String>,
+    exited: bool,
+    drained: bool,
+) -> Result<String, String> {
     // A failed command's `Exit code:` must be the first line, matching the
     // one-shot runner and every status classifier that consumes it. Session
     // metadata follows instead of pushing the failure marker below a header.
-    let mut out = match body.split_once('\n') {
-        Some((first, rest)) if first.starts_with("Exit code:") => {
-            format!("{first}\n[session {id}]\n{rest}")
+    let render = |body: &str| {
+        let mut out = match body.split_once('\n') {
+            Some((first, rest)) if first.starts_with("Exit code:") => {
+                format!("{first}\n[session {id}]\n{rest}")
+            }
+            _ => format!("[session {id}]\n{body}"),
+        };
+        if exited && drained {
+            out.push_str("\n[session closed; start a new command to continue]\n");
+        } else if exited {
+            out.push_str("\n[session exited; more buffered output pending; poll again]\n");
+        } else {
+            out.push_str(&format!(
+                "\n[continue with command_session: {{\"action\": \"write\", \"session_id\": \"{id}\", \"write_stdin\": \"...\"}} to send input, {{\"action\": \"poll\", \"session_id\": \"{id}\"}} to poll, or {{\"action\": \"close\", \"session_id\": \"{id}\"}} to terminate]\n"
+            ));
         }
-        _ => format!("[session {id}]\n{body}"),
+        out
     };
-    if exited && drained {
-        out.push_str("\n[session closed; start a new command to continue]\n");
-    } else if exited {
-        out.push_str("\n[session exited; more buffered output pending; poll again]\n");
-    } else {
-        out.push_str(&format!(
-            "\n[continue with command_session: {{\"action\": \"write\", \"session_id\": \"{id}\", \"write_stdin\": \"...\"}} to send input, {{\"action\": \"poll\", \"session_id\": \"{id}\"}} to poll, or {{\"action\": \"close\", \"session_id\": \"{id}\"}} to terminate]\n"
-        ));
+    match body {
+        Ok(body) => Ok(render(&body)),
+        Err(body) => Err(render(&body)),
     }
-    out
 }
 
 #[cfg(test)]
@@ -910,7 +926,7 @@ pub(crate) mod tests {
         let id = session_id_of(&started);
         let result = write_stdin(&id, "hello 'with spaces'\n", 5_000);
         let _ = close(&id);
-        let out = result.unwrap();
+        let out = result.expect_err("PTY exit 7 must fail");
         assert!(out.starts_with("Exit code: 7\n"), "out: {out}");
         assert!(out.contains("GOT:<hello 'with spaces'>"), "out: {out}");
         assert!(out.contains("[session closed;"), "out: {out}");
@@ -941,7 +957,7 @@ pub(crate) mod tests {
         let error = write_stdin(&id, &input, 0).unwrap_err();
         assert!(error.contains("16 KiB limit"), "error: {error}");
         input.pop();
-        let out = write_stdin(&id, &input, 5_000).unwrap();
+        let out = write_stdin(&id, &input, 5_000).expect_err("signal exit must fail");
         assert!(out.starts_with("Exit code: 143\n"), "out: {out}");
         assert!(out.contains("16384"), "out: {out}");
         assert!(out.contains("[session closed;"), "out: {out}");
@@ -1049,7 +1065,8 @@ pub(crate) mod tests {
     #[test]
     fn session_nonzero_exit_uses_canonical_exit_code_marker() {
         let _guard = test_guard();
-        let out = start("false", None, false, None, 2_000).unwrap();
+        let out =
+            start("false", None, false, None, 2_000).expect_err("nonzero session exit must fail");
         assert!(
             out.starts_with("Exit code: 1"),
             "session failure must use the shared marker: {out}"
@@ -1062,6 +1079,42 @@ pub(crate) mod tests {
             !out.contains("session closed"),
             "a never-registered session must not report a close: {out}"
         );
+    }
+
+    #[test]
+    fn command_status_failed_sessions_retain_buffered_output_until_drained() {
+        let _guard = test_guard();
+        let command = "read line; printf '%040000d\\nTAIL\\n' 0; \
+                       printf 'diagnostic-stderr\\n' >&2; exit 7";
+        for start_with_input in [true, false] {
+            let result = if start_with_input {
+                start(command, None, false, Some("go\n"), 5_000)
+            } else {
+                let started =
+                    start(command, None, false, None, 0).expect("command should wait for stdin");
+                let id = session_id_of(&started);
+                write_stdin(&id, "go\n", 5_000)
+            };
+            let mut out = result.expect_err("exit 7 must fail on start and write");
+            assert!(out.starts_with("Exit code: 7\n"), "{out}");
+            assert!(out.contains("diagnostic-stderr"), "{out}");
+            assert!(out.contains("more buffered output pending"), "{out}");
+            assert!(!out.contains("TAIL"), "tail must remain buffered");
+            let id = session_id_of(&out);
+            assert!(lookup_owned(&id).is_ok(), "pending output needs a session");
+            for _ in 0..10 {
+                if out.contains("session closed") {
+                    break;
+                }
+                let page = poll(&id, 1_000).expect_err("failed exit must survive polls");
+                assert!(page.starts_with("Exit code: 7\n"), "{page}");
+                out.push_str(&page);
+            }
+            assert!(out.contains("TAIL"), "tail output was lost: {out}");
+            assert!(out.contains("session closed"), "{out}");
+            let err = poll(&id, 0).expect_err("drained session must be removed");
+            assert!(err.contains("Unknown command session"), "{err}");
+        }
     }
 
     #[test]

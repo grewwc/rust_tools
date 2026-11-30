@@ -1118,43 +1118,41 @@ where
     // requests keep the shell path so a missing binary fails visibly.
     if !pseudo_terminal && input.is_none() {
         if let Some(result) = super::command_facade::try_run(&command, cwd, timeout) {
-            let rendered = result?;
+            let rendered = match &result {
+                Ok(rendered) | Err(rendered) => rendered,
+            };
             on_chunk(rendered.as_bytes());
-            return Ok(rendered);
+            return result;
         }
     }
 
-    if let Some(wait) = yield_ms {
-        let mut output = super::super::storage::command_session::start(
+    let result = if let Some(wait) = yield_ms {
+        super::super::storage::command_session::start(&command, cwd, pseudo_terminal, input, wait)
+    } else {
+        let output = command_runner::run_command_streaming(
             &command,
             cwd,
+            timeout,
             pseudo_terminal,
             input,
-            wait,
+            on_chunk,
         )?;
-        if contains_sleep(&command) {
-            output = format!("{SLEEP_WARNING}\n{output}");
+        let failed = output.timed_out
+            || output.cancelled
+            || output.stalled
+            || output.status.is_some_and(|status| !status.success());
+        let formatted = format_command_result(output, timeout);
+        if failed {
+            Err(formatted)
+        } else {
+            Ok(formatted)
         }
-        return Ok(output);
-    }
-
-    let output = command_runner::run_command_streaming(
-        &command,
-        cwd,
-        timeout,
-        pseudo_terminal,
-        input,
-        on_chunk,
-    )?;
-    let interrupted = output.timed_out || output.cancelled || output.stalled;
-    let mut formatted = format_command_result(output, timeout);
+    };
     if contains_sleep(&command) {
-        formatted = format!("{SLEEP_WARNING}\n{formatted}");
-    }
-    if interrupted {
-        Err(formatted)
+        let prepend = |output| format!("{SLEEP_WARNING}\n{output}");
+        result.map(&prepend).map_err(prepend)
     } else {
-        Ok(formatted)
+        result
     }
 }
 

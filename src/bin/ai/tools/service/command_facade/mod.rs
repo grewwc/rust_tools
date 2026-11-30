@@ -60,7 +60,7 @@ pub(crate) fn try_run(
             code,
             stdout,
             stderr,
-        } => Ok(render_failure(code, &stdout, &stderr)),
+        } => Err(render_failure(code, &stdout, &stderr)),
         InternalOutcome::TimedOut => Err(format!(
             "Command timed out after {timeout_secs}s and was terminated."
         )),
@@ -401,6 +401,17 @@ mod tests {
         unsafe { std::env::set_var("PATH", &empty_path) };
         let command = "zip -r bundle.zip a.txt".to_string();
         let result = try_run(&command, Some(dir.to_str().unwrap()), 30);
+        let failures = ["zip failed.zip missing.txt", "unzip missing.zip"].map(|command| {
+            let mut chunks = Vec::new();
+            let result = super::super::command::execute_command_streaming(
+                &serde_json::json!({
+                    "command": command,
+                    "cwd": dir,
+                }),
+                |chunk| chunks.extend_from_slice(chunk),
+            );
+            (result, chunks)
+        });
         match old_path {
             Some(value) => unsafe { std::env::set_var("PATH", value) },
             None => unsafe { std::env::remove_var("PATH") },
@@ -410,6 +421,12 @@ mod tests {
             .expect("internal zip should succeed");
         assert!(rendered.contains("adding: a.txt"), "{rendered}");
         assert!(dir.join("bundle.zip").exists());
+        for (result, chunks) in failures {
+            let error = result.expect_err("internal zip/unzip failures must propagate");
+            assert!(error.starts_with("Exit code: "), "{error}");
+            assert!(error.contains("missing"), "{error}");
+            assert_eq!(String::from_utf8_lossy(&chunks), error);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

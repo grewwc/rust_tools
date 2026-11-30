@@ -1,6 +1,6 @@
 {
   "name": "task_assign",
-  "description": "Assign (or rework) one worker's slice of the goal: sets its file boundary and acceptance bar and delivers the task card. The first dispatch keeps the round; every re-dispatch is rework and bumps the round, refused past max_rounds.",
+  "description": "Assign (or rework) one worker's slice of the goal: sets its file boundary and acceptance bar and delivers the task card. The first dispatch keeps the round; every re-dispatch is rework and bumps the round, refused once max_rounds is reached.",
   "parameters": {
     "type": "object",
     "properties": {

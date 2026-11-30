@@ -62,7 +62,7 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "read_cell",
-                "description": "Read a single cell value from an open workbook.",
+                "description": "Read a single cell value from a workbook (opened if needed).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -88,7 +88,7 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "write_cell",
-                "description": "Write a value into a single cell of an open workbook (in memory; use export_csv to persist to disk).",
+                "description": "Write a value into a single cell of a workbook, opened if needed (in memory; use export_csv to persist to disk).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

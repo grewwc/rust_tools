@@ -1727,7 +1727,7 @@ fn build_system_prompt(
         }
         if has_tool(available_tools, "spawn_process") {
             lines.push(
-                "Use `spawn_process` only for fire-and-forget background work whose result you do NOT need back (long-running processes, two-way IPC collaboration). It returns a PID, not a result.".to_string(),
+                "Use `spawn_process` for long-running background processes and two-way IPC collaboration; it returns a PID, not a result — collect outcomes via the IPC tools.".to_string(),
             );
         }
         let process_tools = available_tool_names_in_order(
@@ -1825,7 +1825,7 @@ fn build_system_prompt(
             "To run a script, dump intermediate data, or write a test fixture, create it with `write_file(temp=true)` first, then run it with `execute_command`. Prefer this over inline `python -c '...'` whenever the code is more than a few lines or you need to inspect/edit the file.".to_string(),
         );
         lines.push(
-            "Do NOT use `execute_command` to create temp files (e.g. `echo > /tmp/foo`, `python -c '...' > out.json`) — files created outside `write_file(temp=true)` will accumulate. `execute_command` may `rm` only inside the session temp directory; that is a command-policy blacklist, not a filesystem sandbox: allowed commands run directly against the real workspace.".to_string(),
+            "Do NOT use `execute_command` to create temp files (e.g. `echo > /tmp/foo`, `python -c '...' > out.json`) — files created outside `write_file(temp=true)` will accumulate. `execute_command` may `rm` only inside the session temp directory. Allowed commands run directly against the real workspace, not a sandbox.".to_string(),
         );
         lines.push(
             "Save content downloaded from the network in the session temp directory, not the current working directory. Reserve the destination with `write_file(temp=true)`, then pass the returned path to the downloader; use a project or user-selected path only when the user explicitly requests that destination.".to_string(),
@@ -2080,7 +2080,7 @@ fn build_skill_turn_guard(
             persona_prompt.push_str(app.active_persona.prompt.trim());
         }
         persona_prompt.push_str(
-            "\n\nApply this persona consistently across turns, but never let it override higher-priority agent, skill, policy, or user instructions.",
+            "\n\nApply this persona consistently across turns, but never let it override the correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, project-local instructions, or user instructions.",
         );
         builder.push_labeled(ContextKind::Identity, "persistent_persona", persona_prompt);
     }
@@ -2662,7 +2662,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 13_092_485_767_392_024_090;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 208_355_293_864_018_202;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

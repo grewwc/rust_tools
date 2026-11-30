@@ -1,6 +1,6 @@
 {
   "name": "knowledge_forget",
-  "description": "Delete an entry from the current knowledge file by ID, with no undo. Find the ID with `knowledge_list` or `knowledge_search`. Both can truncate notes; keep a full backup of anything you may still need before deleting.",
+  "description": "Delete an entry from the knowledge base by ID, with no undo. Find the ID with `knowledge_list` or `knowledge_search`. Both can truncate notes; keep a full backup of anything you may still need before deleting.",
   "parameters": {
     "type": "object",
     "properties": {

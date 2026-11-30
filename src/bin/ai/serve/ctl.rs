@@ -64,9 +64,11 @@ const STALE_COPY_TEMP_AGE: Duration = Duration::from_secs(600);
 /// How long `--serve-start` waits for `/healthz` before reporting success anyway.
 #[cfg(unix)]
 const STARTUP_WAIT: Duration = Duration::from_secs(6);
-/// SIGTERM grace period in `--serve-stop` before escalating to SIGKILL.
+/// SIGTERM grace period in `--serve-stop` before escalating to SIGKILL. The
+/// daemon spends part of this window interrupting its turn children, whose
+/// final history writes must finish before the process exits.
 #[cfg(unix)]
-const STOP_GRACE: Duration = Duration::from_secs(5);
+const STOP_GRACE: Duration = Duration::from_secs(15);
 /// Wait after SIGKILL before giving up in `--serve-stop`.
 #[cfg(unix)]
 const KILL_WAIT: Duration = Duration::from_secs(2);

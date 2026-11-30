@@ -229,6 +229,8 @@ mod tests {
             locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             open_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_turns_file: None,
+            adopted_turns: Default::default(),
             confirms: Arc::new(std::sync::Mutex::new(HashMap::new())),
             events: Arc::new(SessionEventBus::default()),
         }
@@ -392,6 +394,8 @@ mod tests {
             locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             open_sessions: Arc::new(std::sync::Mutex::new(HashMap::new())),
             active_turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_turns_file: None,
+            adopted_turns: Default::default(),
             confirms: Arc::new(std::sync::Mutex::new(HashMap::new())),
             events: Arc::new(SessionEventBus::default()),
         }
