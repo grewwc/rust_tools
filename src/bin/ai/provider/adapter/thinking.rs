@@ -98,7 +98,7 @@ pub(in crate::ai) trait ThinkingDialect: Sync {
     /// Maps a local reasoning-effort tier onto this vendor's wire value.
     ///
     /// The request layer resolves the tier (`low`..`max`, or `"none"` for the
-    /// force-off fallback) and hands the string here; the dialect owns the
+    /// runtime force-off override) and hands the string here; the dialect owns the
     /// per-vendor adaptation and the request layer never invents a value.
     /// Defaults to passthrough: gateways whose accepted value set is unverified
     /// keep the tier verbatim rather than guessing a mapping.
@@ -189,8 +189,8 @@ impl ThinkingDialect for DeepSeekThinkingDialect {
         // Default for models without a registry-declared `reasoning_effort_wire`:
         // low and max reasoning_effort both keep thinking on with no gradation —
         // thinking is a binary switch (the thinking object). Lowering effort on
-        // truncation retries is ineffective; thinking must be turned off
-        // directly. Registry-declared models (DeepSeek v4) are graded and
+        // truncation retries is ineffective; only the runtime force-off override
+        // can disable thinking directly. Registry-declared models (DeepSeek v4) are graded and
         // handled by models::reasoning_effort_reduces_thinking instead.
         false
     }
@@ -229,7 +229,7 @@ impl ThinkingDialect for NoThinkingDialect {
     fn thinking_off_capability(&self) -> ThinkingOffCapability {
         // Plain OpenAI-family / OpenRouter / Responses and other effort-only
         // gateways express off as `reasoning_effort: "none"` (the value the
-        // truncation force-off fallback already emits for this family).
+        // runtime force-off override already emits for this family).
         ThinkingOffCapability::EffortNone
     }
 }
@@ -239,7 +239,7 @@ impl ThinkingDialect for NoThinkingDialect {
 /// [`ThinkingOffCapability::Unsupported`], so the request layer never sends
 /// `reasoning_effort: "none"` for these models: `/effort off` omits the
 /// effort field (and the command handler reports the limitation honestly),
-/// and the truncation/recovery force-off fallback keeps the current tier.
+/// and the runtime force-off override keeps the current tier.
 /// Effort tiers pass through verbatim via the trait default `adapt_effort`.
 /// Covers the MiniMax M2.x family ("MiMo", e.g. mimo-v2.5-pro, whose
 /// always-on reasoning ignores or rejects "none") and beam (e.g. beam-free,
@@ -350,7 +350,10 @@ fn is_beam_model(model: &str) -> bool {
 /// The `thinking` object is valid on this wire regardless of the provider
 /// label under which the gateway is mounted.
 fn is_anthropic_messages_endpoint(endpoint: &str) -> bool {
-    endpoint.trim().to_ascii_lowercase().contains("/v1/messages")
+    endpoint
+        .trim()
+        .to_ascii_lowercase()
+        .contains("/v1/messages")
 }
 
 /// Selects thinking fields by endpoint, provider, and model.
@@ -554,11 +557,7 @@ mod tests {
             ThinkingOffCapability::EffortNone
         ));
         assert!(matches!(
-            thinking_off_capability_for(
-                ApiProvider::OpenCode,
-                "glm-5.3",
-                "https://opencode.ai/v1"
-            ),
+            thinking_off_capability_for(ApiProvider::OpenCode, "glm-5.3", "https://opencode.ai/v1"),
             ThinkingOffCapability::EffortNone
         ));
     }
@@ -642,20 +641,24 @@ mod tests {
         // there, and a meaningless value would only risk a gateway rejecting
         // non-standard tiers. Registry-declared models bypass adapt_effort in
         // resolve_reasoning_wire_controls (request/reasoning.rs).
-        assert!(thinking_dialect_for(
-            ApiProvider::Alibaba,
-            "qwen-max",
-            super::super::ALIBABA_DEFAULT_ENDPOINT
-        )
-        .adapt_effort(Some("max"))
-        .is_none());
-        assert!(thinking_dialect_for(
-            ApiProvider::Compatible,
-            "deepseek-flash",
-            "https://api.deepseek.com/chat/completions"
-        )
-        .adapt_effort(Some("high"))
-        .is_none());
+        assert!(
+            thinking_dialect_for(
+                ApiProvider::Alibaba,
+                "qwen-max",
+                super::super::ALIBABA_DEFAULT_ENDPOINT
+            )
+            .adapt_effort(Some("max"))
+            .is_none()
+        );
+        assert!(
+            thinking_dialect_for(
+                ApiProvider::Compatible,
+                "deepseek-flash",
+                "https://api.deepseek.com/chat/completions"
+            )
+            .adapt_effort(Some("high"))
+            .is_none()
+        );
         // Effort-only / OpenAI-family dialects pass the tier through verbatim:
         // their accepted value set is unverified, and guessing a mapping would
         // be worse than sending the tier.
@@ -734,12 +737,14 @@ mod tests {
     fn messages_endpoints_get_anthropic_dialect_other_wires_stay_unchanged() {
         // The same model on a chat-completions endpoint keeps the old dialect:
         // the Anthropic `thinking` object is only valid on the Messages wire.
-        assert!(thinking_dialect_for(
-            ApiProvider::OpenCode,
-            "claude-opus-5-5",
-            "https://opencode.ai/inference/go/v1/chat/completions"
-        )
-        .fields(true, Some("high"))
-        .is_empty());
+        assert!(
+            thinking_dialect_for(
+                ApiProvider::OpenCode,
+                "claude-opus-5-5",
+                "https://opencode.ai/inference/go/v1/chat/completions"
+            )
+            .fields(true, Some("high"))
+            .is_empty()
+        );
     }
 }

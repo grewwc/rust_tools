@@ -6,9 +6,7 @@ pub(in crate::ai) use crate::ai::request::ParsedStreamPayload;
 use crate::ai::{
     ports::stream::FilterChain,
     request::{DIGEST_BEGIN, DIGEST_END},
-    types::{
-        AUDIT_REPORT_CLOSE, AUDIT_REPORT_OPEN, FunctionCall, StreamResult, ToolCall,
-    },
+    types::{AUDIT_REPORT_CLOSE, AUDIT_REPORT_OPEN, FunctionCall, StreamResult, ToolCall},
 };
 
 use super::{
@@ -203,8 +201,7 @@ impl StreamRenderState {
 }
 
 /// Terminal notice written in place of a hidden `<audit_report>` envelope.
-pub(super) const AUDIT_REPORT_HIDDEN_NOTICE: &str =
-    "[audit report · machine-checked JSON hidden from the terminal; full text stays in session history]";
+pub(super) const AUDIT_REPORT_HIDDEN_NOTICE: &str = "[audit report · machine-checked JSON hidden from the terminal; full text stays in session history]";
 
 /// Hidden-region filter for terminal display: removes `begin ... end` ranges from
 /// **terminal output only**, correctly handling sentinels split across chunks;
@@ -840,7 +837,9 @@ mod tests {
     fn terminal_projection_hides_the_audit_envelope_end_to_end() {
         let mut render = super::StreamRenderState::new();
         let mut out = String::new();
-        out.push_str(&render.push_terminal_text("结论。\n<audit_report>{\"a\":1}</audit_report>\n完。"));
+        out.push_str(
+            &render.push_terminal_text("结论。\n<audit_report>{\"a\":1}</audit_report>\n完。"),
+        );
         out.push_str(&render.flush_terminal_text());
         assert!(!out.contains("<audit_report>"), "{out}");
         assert!(!out.contains("\"a\":1"), "{out}");
@@ -861,7 +860,10 @@ mod tests {
         // Divergent text (not a prefix): rephrasing/reordering is not
         // machine-decidable, so it must not trigger a retry.
         assert!(!response_server_text_mismatch("hello world", "hello there"));
-        assert!(!response_server_text_mismatch("longer client text", "short"));
+        assert!(!response_server_text_mismatch(
+            "longer client text",
+            "short"
+        ));
         // Empty client body carries no comparison signal.
         assert!(!response_server_text_mismatch("", "hello world"));
         assert!(!response_server_text_mismatch("   ", "hello world"));

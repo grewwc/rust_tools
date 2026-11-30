@@ -31,9 +31,8 @@ use super::error::{
     clear_stale_request_interrupt_before_request, config_forces_thinking,
     endpoint_for_request_model, is_cross_resource_replay_rejection, is_deterministic_status_error,
     is_retryable_reqwest_error, is_retryable_status_with_body, is_retryable_transport_error,
-    parse_retry_after,
-    request_retry_policy_for_current_context, retry_delay, retry_delay_429, should_retry_status,
-    should_rotate_key, sleep_with_cancel,
+    parse_retry_after, request_retry_policy_for_current_context, retry_delay, retry_delay_429,
+    should_retry_status, should_rotate_key, sleep_with_cancel,
 };
 use super::normalize::{
     agent_tools_for_request, fold_resolved_tool_failures, normalize_messages_for_model,
@@ -733,14 +732,14 @@ async fn prepare_request_projection(
     } else {
         core.reasoning_effort
     };
-    // Truncation-ladder force-off fallback (orchestrator.rs): after repeated truncation the
-    // ladder sets thinking_disabled_override to force thinking off. For EffortNone dialects
-    // (OpenAI family / Responses) resolve_thinking=false emits nothing on the wire
-    // (NoThinkingDialect sends no thinking field) and the ladder's Low effort keeps thinking on,
-    // making the fallback a no-op; map it to `reasoning_effort: "none"`, the only value that
-    // actually disables thinking there. Switch-based dialects keep their effort (their off-switch
-    // is already driven by enable_thinking=false), as do Unsupported dialects (MiniMax, beam),
-    // whose gateways reject "none".
+    // Runtime force-off override (`thinking_disabled_override`, set by the reasoning-only
+    // recovery; truncation never disables thinking). For EffortNone dialects (OpenAI family /
+    // Responses) resolve_thinking=false emits nothing on the wire (NoThinkingDialect sends no
+    // thinking field) and the ladder's Low effort keeps thinking on, making the override a
+    // no-op; map it to `reasoning_effort: "none"`, the only value that actually disables
+    // thinking there. Switch-based dialects keep their effort (their off-switch is already
+    // driven by enable_thinking=false), as do Unsupported dialects (MiniMax, beam), whose
+    // gateways reject "none".
     let reasoning_effort = apply_thinking_force_off_effort(
         app.cli.thinking_disabled_override,
         models::model_adapter(model),
@@ -1802,7 +1801,7 @@ mod budget_tests {
 
 pub(crate) fn print_info(app: &App, model: &str) {
     // The header must show what the wire actually carries. The user's explicit
-    // `/effort off` and the automatic force-off fallback both mean "thinking
+    // `/effort off` and the runtime force-off override both mean "thinking
     // off" — except on Unsupported dialects, where the wire keeps the tier
     // (no off mechanism exists) and the resolved effort is shown instead.
     let off_unsupported = matches!(
@@ -1819,7 +1818,7 @@ pub(crate) fn print_info(app: &App, model: &str) {
             "off"
         }
     } else if app.cli.thinking_disabled_override && !off_unsupported {
-        // The truncation/recovery force-off fallback turns thinking off (via
+        // The runtime force-off override (reasoning-only recovery) turns thinking off (via
         // the wire switch or `reasoning_effort:"none"`); label it explicitly
         // to avoid confusion with "auto / model default".
         "off"

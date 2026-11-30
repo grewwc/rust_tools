@@ -343,6 +343,7 @@ fn stream_response_discards_valid_tools_on_any_explicit_truncation_signal() {
         assert!(result.tool_calls.is_empty());
         assert_eq!(result.assistant_text, "partial output");
         assert_eq!(result.truncated_by_length, finish_reason == Some("length"));
+        assert_eq!(result.dropped_malformed_tool_call, malformed);
         assert!(!result.stream_error);
     }
 }

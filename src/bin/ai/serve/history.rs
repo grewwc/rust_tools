@@ -525,6 +525,19 @@ pub(super) fn serve_history_message(
     message: &Message,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let mut value = serde_json::to_value(message)?;
+    // The transcript is a display projection: an image digest is model-owned
+    // content, and the live committed body already strips it before the WebUI
+    // sees it. Replaying canonical history must strip it too, instead of
+    // printing the raw `<<<IMAGE_DIGEST>>>` block as assistant prose. Canonical
+    // storage keeps the original bytes.
+    if message.role == "assistant"
+        && let Some(content) = value.get("content").and_then(serde_json::Value::as_str)
+    {
+        let visible = crate::ai::request::strip_digest_blocks(content);
+        if visible != content {
+            value["content"] = serde_json::Value::String(visible);
+        }
+    }
     if let Some(report) = crate::ai::tools::task_tools::TaskReport::from_message(message) {
         value["task_report"] = serde_json::to_value(report)?;
     }

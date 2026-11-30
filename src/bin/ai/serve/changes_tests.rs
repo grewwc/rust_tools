@@ -163,16 +163,23 @@ impl Fixture {
     }
 
     async fn update_index(&self, operation: &str, inventory: &Value, paths: &[&str]) -> Value {
+        let mut input = serde_json::json!({
+            "scope": inventory["scope"]["id"],
+            "revision": inventory["revision"],
+            "paths": paths,
+        });
+        if let Some(dir) = inventory["current_path"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+        {
+            input["dir"] = dir.into();
+        }
         let (status, reply, _) = self
             .request(
                 "POST",
                 &format!("/sessions/one/changes/{operation}"),
                 true,
-                Some(serde_json::json!({
-                    "scope": inventory["scope"]["id"],
-                    "revision": inventory["revision"],
-                    "paths": paths,
-                })),
+                Some(input),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{reply}");
@@ -189,8 +196,10 @@ impl Fixture {
         // Concurrent fixtures share the route's process-wide request limit.
         static REQUEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _request = REQUEST.lock().await;
-        let app =
-            routes(Router::new().route("/info", get(server_info))).with_state(self.state.clone());
+        let app = super::super::commit_message::routes(routes(
+            Router::new().route("/info", get(server_info)),
+        ))
+        .with_state(self.state.clone());
         let mut request = Request::builder().method(method).uri(uri);
         if authenticated {
             request = request.header(header::AUTHORIZATION, "Bearer test-token");
@@ -225,7 +234,18 @@ impl Fixture {
     }
 
     async fn list(&self, id: &str) -> (Value, usize) {
-        let (status, value, size) = self.get(&format!("/sessions/{id}/changes"), true).await;
+        self.list_with_query(id, "").await
+    }
+
+    async fn list_dir(&self, id: &str, dir: &str) -> (Value, usize) {
+        self.list_with_query(id, &format!("?{}", dir_query(dir)))
+            .await
+    }
+
+    async fn list_with_query(&self, id: &str, query: &str) -> (Value, usize) {
+        let (status, value, size) = self
+            .get(&format!("/sessions/{id}/changes{query}"), true)
+            .await;
         assert_eq!(status, StatusCode::OK, "{value}");
         (value, size)
     }
@@ -241,10 +261,15 @@ impl Fixture {
         path: &str,
         query: &str,
     ) -> (Value, usize) {
+        let dir = list["current_path"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| format!("&{}", dir_query(dir)))
+            .unwrap_or_default();
         let (status, detail, size) = self
             .get(
                 &format!(
-                    "/sessions/{id}/changes/{}?revision={}{query}",
+                    "/sessions/{id}/changes/{}?revision={}{query}{dir}",
                     row(list, path)["id"].as_str().unwrap(),
                     list["revision"].as_str().unwrap(),
                 ),
@@ -259,6 +284,14 @@ impl Fixture {
     }
 }
 
+fn dir_query(dir: &str) -> String {
+    reqwest::Url::parse_with_params("http://localhost/", [("dir", dir)])
+        .unwrap()
+        .query()
+        .unwrap()
+        .to_owned()
+}
+
 fn rows(body: &Value) -> &[Value] {
     body["files"].as_array().unwrap()
 }
@@ -271,6 +304,561 @@ fn row<'a>(body: &'a Value, path: &str) -> &'a Value {
 }
 
 #[tokio::test]
+async fn changes_navigation_enters_a_repo_without_moving_the_session_cwd() {
+    let fixture = Fixture::new();
+    let home = &fixture.scratch.0;
+    fs::create_dir_all(home.join(".cargo/registry/cache")).unwrap();
+    for index in 0..=FILE_LIMIT {
+        fs::write(
+            home.join(format!(".cargo/registry/cache/{index:03}.crate")),
+            "",
+        )
+        .unwrap();
+    }
+    fs::write(home.join("profile.txt"), "home inventory\n").unwrap();
+    fixture.file("src/note.txt", "before\n");
+    let head = fixture.commit_named("child repository");
+    fixture.file("src/note.txt", "after\n");
+    #[cfg(target_os = "linux")]
+    {
+        fs::create_dir(home.join(OsStr::from_bytes(b"invalid-\xff"))).unwrap();
+        fs::write(
+            home.join(OsStr::from_bytes(b"omitted-\xff.txt")),
+            "ignored\n",
+        )
+        .unwrap();
+    }
+    fixture.session("one", home.clone());
+
+    let (root, _) = fixture.list("one").await;
+    assert_eq!(root["source"], "plain");
+    assert_eq!(root["current_path"], "");
+    assert_eq!(root["can_go_up"], false);
+    assert_eq!(root["truncated"], false);
+    assert_eq!(root["directories_truncated"], false);
+    assert_eq!(
+        root["directories"],
+        serde_json::json!([
+            {"name": ".cargo", "dir": ".cargo"}, {"name": "repo", "dir": "repo"},
+        ])
+    );
+    assert_eq!(rows(&root).len(), 1, "{root}");
+    row(&root, "profile.txt");
+
+    let (child, _) = fixture.list_dir("one", "repo").await;
+    assert_eq!(child["source"], "git");
+    assert_eq!(child["git_available"], true);
+    assert_eq!(child["scope"]["path"], fixture.repo.to_str().unwrap());
+    assert_eq!(child["current_path"], "repo");
+    assert_eq!(child["can_go_up"], true);
+    assert_eq!(
+        child["directories"],
+        serde_json::json!([{"name": "src", "dir": "repo/src"}])
+    );
+    assert_eq!(rows(&child).len(), 1, "{child}");
+    assert_eq!(row(&child, "src/note.txt")["worktree_status"], "M");
+    let (detail, _) = fixture.detail("one", &child, "src/note.txt").await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-before\n+after\n")
+    );
+    assert_eq!(fixture.commits("?dir=repo").await.0["head"], head);
+    let (status, body, _) = fixture
+        .get(
+            &format!(
+                "/sessions/one/changes/{}?revision={}",
+                detail["file_id"].as_str().unwrap(),
+                detail["revision"].as_str().unwrap()
+            ),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/stage",
+            true,
+            Some(serde_json::json!({"revision": child["revision"], "paths": ["src/note.txt"]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+
+    let (nested, _) = fixture.list_dir("one", "repo/src").await;
+    assert_eq!(nested["source"], "git");
+    assert_eq!(nested["current_path"], "repo/src");
+    assert_eq!(rows(&nested).len(), 1, "{nested}");
+    row(&nested, "note.txt");
+    let (cargo, _) = fixture.list_dir("one", ".cargo").await;
+    assert_eq!(cargo["source"], "plain");
+    assert!(rows(&cargo).is_empty(), "{cargo}");
+    assert_eq!(
+        cargo["directories"],
+        serde_json::json!([
+            {"name": "registry", "dir": ".cargo/registry"},
+        ])
+    );
+    assert_eq!(fixture.list_dir("one", "").await.0, root);
+    for command in ["/pwd", "/cd"] {
+        let shown = run_session_cd(&fixture.state, "one", command).unwrap();
+        assert!(shown.stderr.is_empty(), "{}", shown.stderr);
+        assert_eq!(
+            shown.stdout,
+            format!("Working directory: {}\n", home.display())
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn changes_navigation_keeps_raw_git_paths_for_diff_and_index_updates() {
+    let fixture = Fixture::new();
+    fixture.file("src/note.txt", "before\n");
+    fixture.commit();
+    fixture.file("src/note.txt", "after\n");
+    let raw = b"omitted-\xfe.txt";
+    let display = "omitted-\u{fffd}.txt";
+    fs::write(
+        fixture.repo.join(OsStr::from_bytes(raw)),
+        "first raw name\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.repo.join(OsStr::from_bytes(b"omitted-\xff.txt")),
+        "second raw name\n",
+    )
+    .unwrap();
+    fixture.file(display, "literal replacement character\n");
+    fixture.session("one", fixture.scratch.0.clone());
+    fixture.session("repo-root", fixture.repo.clone());
+
+    let (root, _) = fixture.list("repo-root").await;
+    let (child, _) = fixture.list_dir("one", "repo").await;
+    let mut selected_id = None;
+    for (session, inventory, dir) in [("repo-root", &root, ""), ("one", &child, "&dir=repo")] {
+        assert_eq!(rows(inventory).len(), 4, "{inventory}");
+        let mut ids = FastSet::default();
+        let mut patches = FastSet::default();
+        for file in rows(inventory)
+            .iter()
+            .filter(|file| file["path"] == display)
+        {
+            assert_eq!(file["untracked"], true);
+            let id = file["id"].as_str().unwrap();
+            assert!(ids.insert(id));
+            let revision = inventory["revision"].as_str().unwrap();
+            let uri = format!("/sessions/{session}/changes/{id}?revision={revision}{dir}");
+            let (status, detail, _) = fixture.get(&uri, true).await;
+            assert_eq!(status, StatusCode::OK, "{detail}");
+            assert_eq!(detail["file_id"], id);
+            assert_eq!(detail["path"], display);
+            assert_eq!(detail["format"], "unified");
+            let diff = detail["diff"].as_str().unwrap();
+            let content = diff.lines().last().unwrap();
+            patches.insert(content.to_owned());
+            if session == "one" && content == "+first raw name" {
+                assert!(diff.contains(r#"+++ "b/omitted-\376.txt""#), "{diff}");
+                selected_id = Some(id);
+            }
+        }
+        assert_eq!(ids.len(), 3);
+        for content in [
+            "+first raw name",
+            "+second raw name",
+            "+literal replacement character",
+        ] {
+            assert!(patches.contains(content), "{patches:?}");
+        }
+    }
+    let selected_id = selected_id.unwrap();
+    let index = fixture.repo.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let stage = "/sessions/one/changes/stage";
+    for input in [
+        serde_json::json!({"dir": "repo", "revision": child["revision"], "paths": [display]}),
+        serde_json::json!({"dir": "repo", "revision": child["revision"], "ids": ["unknown"], "paths": ["src/note.txt"]}),
+    ] {
+        let (status, reply, _) = fixture.request("POST", stage, true, Some(input)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+        assert_eq!(reply["code"], "unknown_changes_path");
+        assert_eq!(fs::read(&index).unwrap(), before);
+    }
+    let (status, staged, _) = fixture.request("POST", stage, true, Some(serde_json::json!({
+        "dir": "repo", "revision": child["revision"], "ids": [selected_id], "paths": ["src/note.txt"],
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{staged}");
+    let file = rows(&staged)
+        .iter()
+        .find(|file| file["staged_status"] == "A")
+        .unwrap();
+    assert_eq!(file["path"], display);
+    let staged_id = file["id"].as_str().unwrap();
+    let cached = || {
+        Fixture::git_at(
+            &fixture.repo,
+            &[],
+            &["diff", "--cached", "--name-only", "-z"],
+        )
+    };
+    assert_eq!(cached(), [raw.as_slice(), b"\0"].concat());
+    let revision = staged["revision"].as_str().unwrap();
+    let (status, detail, _) = fixture
+        .get(
+            &format!("/sessions/one/changes/{staged_id}?revision={revision}&dir=repo&side=staged"),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+first raw name\n"),
+        "{detail}"
+    );
+
+    let (status, unstaged, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/unstage",
+            true,
+            Some(serde_json::json!({
+                "dir": "repo", "revision": revision, "ids": [staged_id],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{unstaged}");
+    assert!(cached().is_empty());
+    assert_eq!(unstaged, child);
+}
+
+#[tokio::test]
+async fn changes_navigation_rejects_invalid_directories_on_each_route() {
+    let fixture = Fixture::new();
+    fixture.file("sub/note.txt", "file\n");
+    let head = fixture.commit_named("base");
+    let linked = fixture.worktree(fixture.repo.join("linked"));
+    fs::create_dir(fixture.repo.join(".agent_tmp")).unwrap();
+    fs::create_dir(fixture.repo.join(format!("{SCRATCH_PREFIX}private"))).unwrap();
+    symlink(fixture.repo.join("sub"), fixture.repo.join("alias")).unwrap();
+    fixture.session("one", fixture.repo.clone());
+    let path = "/sessions/one/changes";
+    let direct = format!("/commits/{head}");
+    for (dir, scope, code) in [
+        ("..", None, "invalid_changes_directory"),
+        ("sub/../sub", None, "invalid_changes_directory"),
+        (".", None, "invalid_changes_directory"),
+        ("./sub", None, "invalid_changes_directory"),
+        ("/tmp", None, "invalid_changes_directory"),
+        ("sub\0", None, "invalid_changes_directory"),
+        ("sub//nested", None, "invalid_changes_directory"),
+        (".git", None, "invalid_changes_directory"),
+        (".agent_tmp", None, "invalid_changes_directory"),
+        (
+            &format!("{SCRATCH_PREFIX}private"),
+            None,
+            "invalid_changes_directory",
+        ),
+        ("sub/note.txt", None, "invalid_changes_directory"),
+        ("alias", None, "invalid_changes_directory"),
+        ("alias/nested", None, "invalid_changes_directory"),
+        ("missing", None, "invalid_changes_directory"),
+        (
+            "sub",
+            Some(worktree_scope_id(&linked)),
+            "unsupported_changes_directory",
+        ),
+    ] {
+        let mut query = dir_query(dir);
+        if let Some(scope) = &scope {
+            query += &format!("&scope={scope}");
+        }
+        for suffix in ["", "/unused", "/commits", &direct] {
+            let (status, body, _) = fixture.get(&format!("{path}{suffix}?{query}"), true).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix} {dir:?}: {body}");
+            assert_eq!(body["code"], code, "{suffix} {dir:?}: {body}");
+        }
+        for operation in ["stage", "unstage"] {
+            let (status, body, _) = fixture.request(
+                "POST", &format!("{path}/{operation}"), true,
+                Some(serde_json::json!({"dir": dir, "scope": scope, "revision": "stale", "paths": ["note.txt"]})),
+            ).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{operation} {dir:?}: {body}"
+            );
+            assert_eq!(body["code"], code, "{operation} {dir:?}: {body}");
+        }
+    }
+    let (status, body, _) = fixture.get(&format!("{path}?dir=sub&dir="), true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_changes_directory");
+}
+
+#[tokio::test]
+async fn changes_navigation_stages_only_child_paths_and_binds_revisions() {
+    let fixture = Fixture::new();
+    fixture.file("alpha/note.txt", "base\n");
+    fixture.file("alpha/nested/clean.txt", "base\n");
+    fixture.file("beta/note.txt", "base\n");
+    fixture.file("root.txt", "base\n");
+    fixture.commit();
+    fixture.file("alpha/note.txt", "changed\n");
+    fixture.file("beta/note.txt", "changed\n");
+    fixture.file("root.txt", "staged outside the child\n");
+    fixture.git(&["add", "--", "root.txt"]);
+    fixture.session("one", fixture.repo.clone());
+    let (alpha, _) = fixture.list_dir("one", "alpha").await;
+    let (beta, _) = fixture.list_dir("one", "beta").await;
+    let cached = || {
+        Fixture::git_at(
+            &fixture.repo,
+            &[],
+            &["diff", "--cached", "--name-only", "-z"],
+        )
+    };
+    assert_ne!(alpha["revision"], beta["revision"]);
+    let file = row(&alpha, "note.txt")["id"].as_str().unwrap();
+    let revision = alpha["revision"].as_str().unwrap();
+    let path = "/sessions/one/changes";
+    let (status, body, _) = fixture
+        .get(&format!("{path}/{file}?revision={revision}&dir=beta"), true)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    for operation in ["stage", "unstage"] {
+        let (status, body, _) = fixture
+            .request(
+                "POST",
+                &format!("{path}/{operation}"),
+                true,
+                Some(
+                    serde_json::json!({"dir": "beta", "revision": revision, "paths": ["note.txt"]}),
+                ),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "changes_stale");
+        assert_eq!(cached(), b"root.txt\0");
+    }
+
+    let staged = fixture.update_index("stage", &alpha, &["note.txt"]).await;
+    assert_eq!(staged["current_path"], "alpha");
+    assert_eq!(staged["directories"], alpha["directories"]);
+    assert_eq!(rows(&staged).len(), 1, "{staged}");
+    assert_eq!(row(&staged, "note.txt")["staged_status"], "M");
+    assert_eq!(cached(), b"alpha/note.txt\0root.txt\0");
+    let unstaged = fixture
+        .update_index("unstage", &staged, &["note.txt"])
+        .await;
+    assert_eq!(unstaged["current_path"], "alpha");
+    assert_eq!(unstaged["directories"], alpha["directories"]);
+    assert_eq!(row(&unstaged, "note.txt")["worktree_status"], "M");
+    assert_eq!(row(&unstaged, "note.txt")["staged_status"], Value::Null);
+    assert_eq!(cached(), b"root.txt\0");
+    assert_eq!(
+        fixture
+            .update_index("unstage", &unstaged, &["note.txt"])
+            .await,
+        unstaged
+    );
+
+    // An explicit /cd can reach the very same inode, but uses a different base.
+    let outcome = run_session_cd(&fixture.state, "one", "/cd alpha").unwrap();
+    assert!(outcome.stderr.is_empty(), "{}", outcome.stderr);
+    let (root, _) = fixture.list("one").await;
+    assert_eq!(root["scope"]["path"], unstaged["scope"]["path"]);
+    assert_ne!(root["revision"], unstaged["revision"]);
+}
+
+#[tokio::test]
+async fn changes_navigation_does_not_retarget_stage_after_directory_rename() {
+    const REAL_PATH: &str = "A_SERVE_CHANGES_RENAME_REAL_PATH";
+    if std::env::var_os(REAL_PATH).is_none() {
+        // Rename after the child has entered its cwd, just before Git resolves the pathspec.
+        let scratch = Scratch::new("a-serve-changes-rename-test-").unwrap();
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(scratch.0.join("git"))
+            .unwrap()
+            .write_all(
+                br#"#!/bin/sh
+export PATH="$A_SERVE_CHANGES_RENAME_REAL_PATH"
+case "$*" in
+  *' add -A --no-ignore-errors -- '*)
+    repo=${GIT_INDEX_FILE%/.git/index}
+    mv "$repo/browse" "$repo/renamed" || exit 1
+    ;;
+esac
+exec git "$@"
+"#,
+            )
+            .unwrap();
+        let test = format!(
+            "{}::changes_navigation_does_not_retarget_stage_after_directory_rename",
+            module_path!().split_once("::").unwrap().1
+        );
+        let output = crate::fork_guard::output(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test])
+                .env(REAL_PATH, std::env::var_os("PATH").unwrap())
+                .env("PATH", &scratch.0),
+        )
+        .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let fixture = Fixture::new();
+    fixture.file("base.txt", "base\n");
+    fixture.commit();
+    fixture.file("browse/note.txt", "untracked\n");
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list_dir("one", "browse").await;
+    assert_eq!(row(&inventory, "note.txt")["untracked"], true);
+    let index = fixture.repo.join(".git/index");
+    let before = fs::read(&index).unwrap();
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/stage",
+            true,
+            Some(serde_json::json!({"dir": "browse", "revision": inventory["revision"], "paths": ["note.txt"]})),
+        )
+        .await;
+    assert!(fixture.repo.join("renamed/note.txt").is_file());
+    let cached = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["diff", "--cached", "--name-only", "-z"],
+    );
+    assert!(cached.is_empty(), "{body}: staged {cached:?}");
+    assert_eq!(fs::read(index).unwrap(), before);
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_update_failed");
+}
+
+#[test]
+fn changes_navigation_requires_both_pinned_directory_identities() {
+    let fixture = Fixture::without_repository();
+    fixture.file("base/sub/note.txt", "original\n");
+    let base = fixture.repo.join("base");
+    fixture.session("one", base.clone());
+    let store = SessionStore::new(&fixture.state.history_file);
+    let mut scope = Scope::new(&fixture.state, &store, "one", CwdPolicy::Effective).unwrap();
+    scope.navigate("sub".to_owned()).unwrap();
+    scope.verify_directory().unwrap();
+
+    fs::rename(base.join("sub"), base.join("moved")).unwrap();
+    fs::create_dir(base.join("sub")).unwrap();
+    assert!(matches!(scope.verify_directory(), Err(Failure::Stale)));
+
+    let moved_base = fixture.repo.join("moved-base");
+    fs::rename(&base, &moved_base).unwrap();
+    fs::create_dir(&base).unwrap();
+    fs::rename(moved_base.join("moved"), base.join("sub")).unwrap();
+    verify_inode(
+        &scope.directory,
+        &open_directory(&base.join("sub")).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(scope.verify_directory(), Err(Failure::Stale)));
+}
+
+#[tokio::test]
+async fn changes_navigation_scopes_history_and_committed_patches() {
+    let fixture = Fixture::new();
+    fixture.file("sub dir/local.txt", "base\n");
+    fixture.file("outside.txt", "root base\n");
+    let base = fixture.commit_named("base");
+    fixture.file("sub dir/local.txt", "inside change\n");
+    fixture.file("outside.txt", "outside change\n");
+    let inside = fixture.commit_named("inside and outside");
+    fixture.file("outside.txt", "latest outside change\n");
+    let outside = fixture.commit_named("outside only");
+    fixture.session("one", fixture.repo.clone());
+    let query = dir_query("sub dir");
+
+    assert_eq!(fixture.commits("").await.0["rows"][0]["id"], outside);
+    let (page, _) = fixture.commits(&format!("?{query}&limit=1")).await;
+    assert_eq!(page["head"], outside);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["rows"][0]["id"], inside);
+    assert_eq!(page["next_cursor"], inside);
+    let (next, _) = fixture
+        .commits(&format!("?{query}&limit=1&before={inside}"))
+        .await;
+    assert_eq!(next["rows"][0]["id"], base);
+    assert_eq!(next["next_cursor"], Value::Null);
+    let (status, body, _) = fixture
+        .get(
+            &format!("/sessions/one/changes/commits?{query}&before={outside}"),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "stale_cursor");
+    let (detail, _) = fixture.commits(&format!("/{inside}?{query}")).await;
+    let diff = detail["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("+++ b/local.txt\n") && diff.contains("+inside change\n"),
+        "{diff}"
+    );
+    assert!(
+        !diff.contains("sub dir") && !diff.contains("outside"),
+        "{diff}"
+    );
+}
+
+#[tokio::test]
+async fn changes_navigation_rejects_commit_and_message_generation() {
+    let fixture = Fixture::new();
+    fixture.file("sub/note.txt", "base\n");
+    let head = fixture.commit_named("base");
+    fixture.file("sub/note.txt", "staged change\n");
+    fixture.git(&["add", "--", "sub/note.txt"]);
+    fixture.session("one", fixture.repo.clone());
+    let index = fixture.repo.join(".git/index");
+    let staged = fs::read(&index).unwrap();
+    for suffix in ["/commit", "/changes/commit"] {
+        let (status, body, _) = fixture
+            .request(
+                "POST",
+                &format!("/sessions/one{suffix}"),
+                true,
+                Some(serde_json::json!({"dir": "sub", "message": "must not commit"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}: {body}");
+        assert_eq!(body["code"], "unsupported_changes_directory");
+    }
+    for suffix in ["/commit-message", "/changes/commit-message"] {
+        let (status, body, _) = fixture
+            .get(
+                &format!("/sessions/one{suffix}?scope=current&dir=sub"),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{suffix}: {body}");
+        assert_eq!(body["code"], "invalid_changes_query");
+    }
+    assert_eq!(fixture.oid("HEAD"), head);
+    assert_eq!(fs::read(&index).unwrap(), staged);
+}
+
+#[tokio::test]
 async fn changes_scope_discovers_filtered_counts() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "base\n");
@@ -280,6 +868,8 @@ async fn changes_scope_discovers_filtered_counts() {
     fs::write(linked.join("new.txt"), "untracked\n").unwrap();
     fixture.session("one", fixture.repo.clone());
 
+    let head = fs::read_to_string(fixture.repo.join(".git/HEAD")).unwrap();
+    let branch = head.strip_prefix("ref: refs/heads/").unwrap().trim();
     let uri = "/sessions/one/changes/scopes";
     let (status, response, _) = fixture.get(uri, true).await;
     assert_eq!(status, StatusCode::OK, "{response}");
@@ -293,7 +883,7 @@ async fn changes_scope_discovers_filtered_counts() {
         scopes[0],
         serde_json::json!({
             "id": "current", "label": "repo", "path": fixture.repo,
-            "current": true, "changed": false, "files": 0,
+            "current": true, "changed": false, "files": 0, "branch": branch,
         })
     );
     let scope_id = scopes[1]["id"].as_str().unwrap();
@@ -304,7 +894,7 @@ async fn changes_scope_discovers_filtered_counts() {
         scopes[1],
         serde_json::json!({
             "id": scope_id, "label": "feature branch", "path": linked,
-            "current": false, "changed": true, "files": 2,
+            "current": false, "changed": true, "files": 2, "branch": null,
         })
     );
     assert_eq!(fixture.get(uri, false).await.0, StatusCode::UNAUTHORIZED);
@@ -359,6 +949,7 @@ fn changes_scope_orders_unknown_recency_last() {
         },
         changed: false,
         files: 0,
+        branch: None,
         updated_at,
     };
     let mut scopes = [
@@ -679,8 +1270,13 @@ async fn changes_route_auth_and_revision_isolation() {
     assert_eq!(unavailable["source"], "plain");
     assert_eq!(unavailable["git_available"], false);
     assert_eq!(unavailable["reason"], "not_a_repository");
-    assert_eq!(rows(&unavailable).len(), 1, "{unavailable}");
-    row(&unavailable, "repo/note.txt");
+    assert!(rows(&unavailable).is_empty(), "{unavailable}");
+    assert_eq!(
+        unavailable["directories"],
+        serde_json::json!([
+            {"name": "alias", "dir": "alias"}, {"name": "repo", "dir": "repo"},
+        ])
+    );
     assert_eq!(
         fixture
             .get("/sessions/no-git/changes/no-id?revision=x", true)
@@ -1623,7 +2219,9 @@ async fn changes_index_updates_session_without_recorded_cwd() {
     let staged = fixture.update_index("stage", &staged, &["new.txt"]).await;
     assert_eq!(row(&staged, "new.txt")["staged_status"], "A");
     assert!(row(&staged, "new.txt")["worktree_status"].is_null());
-    let unstaged = fixture.update_index("unstage", &staged, &["note.txt"]).await;
+    let unstaged = fixture
+        .update_index("unstage", &staged, &["note.txt"])
+        .await;
     assert_eq!(row(&unstaged, "note.txt")["worktree_status"], "M");
     assert!(row(&unstaged, "note.txt")["staged_status"].is_null());
     assert_eq!(index_changes(), b"A\0sub/new.txt\0");
@@ -1672,7 +2270,11 @@ async fn changes_stage_preserves_git_racy_index_detection() {
         .set_modified(timestamp)
         .unwrap();
     assert_eq!(
-        Fixture::git_at(&fixture.repo, &[], &["status", "--porcelain", "--", "note.txt"]),
+        Fixture::git_at(
+            &fixture.repo,
+            &[],
+            &["status", "--porcelain", "--", "note.txt"]
+        ),
         b" M note.txt\n"
     );
     fixture.session("one", fixture.repo.clone());
@@ -2309,7 +2911,7 @@ async fn changes_commit_rejects_nothing_staged_and_empty_messages() {
 }
 
 #[tokio::test]
-async fn changes_commit_rejects_unresolved_session_cwd_before_running_git() {
+async fn changes_commit_rejects_invalid_recorded_cwd_before_running_git() {
     const GIT_LOG: &str = "A_SERVE_CHANGES_CWD_GIT_LOG";
     const REAL_PATH: &str = "A_SERVE_CHANGES_CWD_REAL_PATH";
     if std::env::var_os(GIT_LOG).is_none() {
@@ -2337,7 +2939,7 @@ async fn changes_commit_rejects_unresolved_session_cwd_before_running_git() {
             .write_all(format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"${GIT_LOG}\"\nPATH=\"${REAL_PATH}\" exec git \"$@\"\n").as_bytes())
             .unwrap();
         let test = format!(
-            "{}::changes_commit_rejects_unresolved_session_cwd_before_running_git",
+            "{}::changes_commit_rejects_invalid_recorded_cwd_before_running_git",
             module_path!().split_once("::").unwrap().1
         );
         let output = crate::fork_guard::output(
@@ -2367,8 +2969,10 @@ async fn changes_commit_rejects_unresolved_session_cwd_before_running_git() {
     fixture.session("missing", fixture.repo.join("removed"));
     fixture.session("file", fixture.repo.join("not-a-directory"));
     fixture.session("relative", PathBuf::from("."));
-    fixture.create_session("unset");
-    for id in ["missing", "file", "relative", "unset"] {
+    // A session that never ran /cd commits in the daemon cwd, matching the
+    // inventory and stage handlers; only a recorded but invalid path is
+    // rejected before Git runs.
+    for id in ["missing", "file", "relative"] {
         let (status, reply, _) = fixture
             .request(
                 "POST",
@@ -3251,6 +3855,13 @@ async fn changes_verifier_rejects_external_alternate_objects() {
         assert!(body.get("diff").is_none());
         assert!(!body.to_string().contains(&*alternate.to_string_lossy()));
     }
+    // Navigating from a shared parent must not authorize sibling alternates.
+    fixture.session("navigate-alt", fixture.scratch.0.clone());
+    let (status, body, _) = fixture
+        .get("/sessions/navigate-alt/changes?dir=shared+checkout", true)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "repository_unavailable");
 
     // Going through a local alternate (and C-style quoted path) must not make
     // a transitive target outside the canonical session cwd eligible.
@@ -3303,7 +3914,7 @@ async fn assert_plain_routes(fixture: &Fixture, cwd: &Path, reason: &str) {
         catalog["scopes"],
         serde_json::json!([{
             "id": "current", "path": cwd, "label": cwd.file_name().unwrap().to_str().unwrap(),
-            "is_current": true, "dirty": false, "file_count": 1,
+            "branch": null, "is_current": true, "dirty": false, "file_count": 1,
         }])
     );
     let (status, list, _) = fixture.get(&format!("{prefix}?scope=current"), true).await;
@@ -3370,7 +3981,15 @@ async fn changes_plain_inventory_is_sorted_and_cwd_bounded() {
         .iter()
         .map(|row| row["path"].as_str().unwrap())
         .collect();
-    assert_eq!(paths, ["a.txt", "a/child.txt", "z.bin"]);
+    assert_eq!(paths, ["a.txt", "z.bin"]);
+    assert_eq!(
+        list["directories"],
+        serde_json::json!([{"name": "a", "dir": "a"}])
+    );
+    let (child, _) = fixture.list_dir("one", "a").await;
+    assert_eq!(rows(&child).len(), 1, "{child}");
+    row(&child, "child.txt");
+    assert_eq!(child["directories"], serde_json::json!([]));
     let binary = row(&list, "z.bin");
     let id = binary["id"].as_str().unwrap();
     assert!(!id.is_empty());
@@ -3412,10 +4031,7 @@ async fn changes_plain_inventory_caps_files_and_wire_bytes() {
     let fixture = Fixture::without_repository();
     for index in (0..=FILE_LIMIT).rev() {
         fixture.file(&format!("count/file-{index:03}"), "");
-        fixture.file(
-            &format!("bytes/{}/{index:03}-{}", "\\".repeat(200), "\\".repeat(200)),
-            "",
-        );
+        fixture.file(&format!("bytes/{index:03}-{}", "\\".repeat(240)), "");
     }
     for (id, expected) in [("count", FILE_LIMIT), ("bytes", FILE_LIMIT - 1)] {
         fixture.session(id, fixture.repo.join(id));
@@ -3435,6 +4051,43 @@ async fn changes_plain_inventory_caps_files_and_wire_bytes() {
             assert!(bytes > LIST_LIMIT - 1500, "{bytes}");
         }
     }
+}
+
+#[tokio::test]
+async fn changes_navigation_retains_directories_when_files_truncate() {
+    let fixture = Fixture::without_repository();
+    for index in (0..=FILE_LIMIT).rev() {
+        fixture.file(&format!("{index:03}-{}", "\\".repeat(240)), "");
+    }
+    fs::create_dir(fixture.repo.join("folder")).unwrap();
+    fixture.session("one", fixture.repo.clone());
+    let (first, bytes) = fixture.list("one").await;
+    assert!(bytes <= LIST_LIMIT + DIRECTORY_LIST_LIMIT);
+    assert_eq!(first["truncated"], true);
+    assert!(rows(&first).len() < FILE_LIMIT);
+    assert_eq!(first["directories_truncated"], false);
+    assert_eq!(
+        first["directories"],
+        serde_json::json!([{"name": "folder", "dir": "folder"}])
+    );
+
+    for index in (0..=DIRECTORY_LIMIT).rev() {
+        fs::create_dir(
+            fixture
+                .repo
+                .join(format!("z{index:03}-{}", "\\".repeat(240))),
+        )
+        .unwrap();
+    }
+    let (second, bytes) = fixture.list("one").await;
+    assert!(bytes <= LIST_LIMIT + DIRECTORY_LIST_LIMIT);
+    assert_eq!(first["files"], second["files"]);
+    assert_eq!(first["revision"], second["revision"]);
+    assert_eq!(second["directories_truncated"], true);
+    let dirs = second["directories"].as_array().unwrap();
+    assert!(dirs.len() > 1 && dirs.len() < DIRECTORY_LIMIT);
+    assert_eq!(dirs[0]["name"], "folder");
+    assert!(dirs[1]["name"].as_str().unwrap().starts_with("z000-"));
 }
 
 #[tokio::test]

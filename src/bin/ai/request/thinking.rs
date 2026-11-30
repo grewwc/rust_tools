@@ -31,7 +31,8 @@ use super::routing::{extract_router_content, strip_json_fence};
 /// Resolve whether to enable thinking mode for this request.
 ///
 /// Decision order:
-/// 1. Truncation fallback (`thinking_disabled_override`) forces thinking off
+/// 1. Runtime force-off override (`thinking_disabled_override`, reasoning-only recovery)
+///    forces thinking off
 /// 2. Explicit user "effort off" (`/effort off`) turns thinking off on dialects
 ///    whose declared off capability is [`ThinkingOffCapability::RealSwitch`]
 ///    (DashScope `enable_thinking` / DeepSeek `thinking`)
@@ -103,10 +104,11 @@ pub(super) fn resolve_thinking_static(
     auto_enabled: bool,
     default_effort: Option<ReasoningEffort>,
 ) -> Option<bool> {
-    // Truncation-retry fallback: after repeated truncation, thinking is forcibly
-    // disabled with priority over everything (including force_thinking).
-    // The provider's off capability still determines the wire controls.
-    // Restored by the orchestrator at the end of the turn.
+    // Runtime force-off override: the reasoning-only recovery sets this when a final
+    // response contains only hidden reasoning. It takes priority over everything
+    // (including force_thinking). The provider's off capability still determines
+    // the wire controls. Restored by the orchestrator at the end of the turn.
+    // Truncation retries never set it; they only lower effort.
     if thinking_disabled_override {
         return Some(false);
     }

@@ -43,6 +43,8 @@ fn decision_receipt_gate_sets_messages_wire_error_without_persisting_an_outcome(
                 skip_response_drain: true,
                 truncated_by_length: false,
                 stream_error: false,
+                dropped_malformed_tool_call: false,
+                response_incomplete: false,
                 response_reconciled: false,
                 response_server_mismatch: false,
                 finish_reason_value: None,
@@ -84,7 +86,9 @@ fn decision_receipt_gate_sets_messages_wire_error_without_persisting_an_outcome(
         .unwrap()
         .iter()
         .flat_map(|message| message["content"].as_array().into_iter().flatten())
-        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == occurrence.id.as_str())
+        .find(|block| {
+            block["type"] == "tool_result" && block["tool_use_id"] == occurrence.id.as_str()
+        })
         .expect("the tool call retains its result slot on the wire");
     assert_eq!(result["is_error"], true);
     assert!(
@@ -349,6 +353,8 @@ fn reused_tool_call_id_real_dispatch_matches_mutation_and_check_locators() {
                                 skip_response_drain: true,
                                 truncated_by_length: false,
                                 stream_error: false,
+                                dropped_malformed_tool_call: false,
+                                response_incomplete: false,
                                 response_reconciled: false,
                                 response_server_mismatch: false,
                                 finish_reason_value: None,
@@ -919,6 +925,8 @@ fn evicted_tool_call_id_stays_reserved_by_canonical_turn_history() {
                 skip_response_drain: true,
                 truncated_by_length: false,
                 stream_error: false,
+                dropped_malformed_tool_call: false,
+                response_incomplete: false,
                 response_reconciled: false,
                 response_server_mismatch: false,
                 finish_reason_value: None,
@@ -1039,6 +1047,8 @@ fn ctrl_c_during_foreground_tool_round_cancels_without_shutdown() {
                     skip_response_drain: true,
                     truncated_by_length: false,
                     stream_error: false,
+                    dropped_malformed_tool_call: false,
+                    response_incomplete: false,
                     response_reconciled: false,
                     response_server_mismatch: false,
                     finish_reason_value: None,
@@ -1188,6 +1198,8 @@ fn registered_tool_middleware_intercepts_real_dispatch_round() {
                 skip_response_drain: true,
                 truncated_by_length: false,
                 stream_error: false,
+                dropped_malformed_tool_call: false,
+                response_incomplete: false,
                 response_reconciled: false,
                 response_server_mismatch: false,
                 finish_reason_value: None,
@@ -1317,6 +1329,8 @@ fn tool_round_releases_live_mcp_lock_before_dispatch() {
                 skip_response_drain: true,
                 truncated_by_length: false,
                 stream_error: false,
+                dropped_malformed_tool_call: false,
+                response_incomplete: false,
                 response_reconciled: false,
                 response_server_mismatch: false,
                 finish_reason_value: None,

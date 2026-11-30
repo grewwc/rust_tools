@@ -6246,6 +6246,36 @@ fn reply_reference_serve_identity_survives_missing_timestamp_and_requires_commit
     }
 }
 
+/// The WebUI transcript is a display projection: the model-owned image digest
+/// never renders there, matching the live committed body. Canonical storage
+/// keeps the original bytes.
+#[test]
+fn serve_history_strips_image_digest_blocks_from_assistant_content() {
+    let message = |role: &str, body: &str, id: i64| crate::ai::history::StoredMessage {
+        message: crate::ai::history::Message {
+            role: role.into(),
+            content: serde_json::json!(body),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        message_id: id,
+        created_at: None,
+    };
+    let digest = "<<<IMAGE_DIGEST>>>\nDark-theme Changes modal\n<<<END_IMAGE_DIGEST>>>";
+    let answer = format!("{digest}\n\n已修好，两个问题分开处理。");
+    let served = super::history::serve_stored_history_message(&message("assistant", &answer, 9))
+        .expect("assistant history serializes");
+    assert_eq!(served["content"], "\n\n已修好，两个问题分开处理。");
+    let digest_only =
+        super::history::serve_stored_history_message(&message("assistant", digest, 11))
+            .expect("digest-only assistant history serializes");
+    assert_eq!(digest_only["content"], "");
+    let user = super::history::serve_stored_history_message(&message("user", digest, 12))
+        .expect("user history serializes");
+    assert_eq!(user["content"], digest, "only assistant prose is projected");
+}
+
 /// Backpressure detaches a client permanently without delaying publication;
 /// even a client that later frees a slot cannot hold the turn open again.
 #[tokio::test]

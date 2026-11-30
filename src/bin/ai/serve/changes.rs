@@ -15,7 +15,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -39,8 +39,9 @@ use super::{ServeState, SessionStore, check_auth};
 
 const FILE_LIMIT: usize = 200;
 const LIST_LIMIT: usize = 64 * 1024;
-const PLAIN_SCAN_LIMIT: usize = 16 * 1024;
-const PLAIN_DEPTH_LIMIT: usize = 64;
+const DIRECTORY_LIMIT: usize = 200;
+const DIRECTORY_LIST_LIMIT: usize = 16 * 1024;
+const DIRECTORY_SCAN_LIMIT: usize = 16 * 1024;
 const DIFF_LINES: usize = 1000;
 const DETAIL_LIMIT: usize = 128 * 1024;
 const DIFF_INPUT_LIMIT: usize = 2 * 1024 * 1024;
@@ -100,6 +101,11 @@ struct ScopeQuery {
 }
 
 #[derive(Deserialize)]
+struct DirectoryQuery {
+    dir: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RevisionQuery {
     revision: Option<String>,
 }
@@ -126,13 +132,21 @@ struct DetailRequest {
 struct CreateCommit {
     message: String,
     scope: Option<String>,
+    dir: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct IndexUpdate {
     scope: Option<String>,
+    dir: Option<String>,
     revision: String,
-    paths: Vec<String>,
+    ids: Option<Vec<String>>,
+    paths: Option<Vec<String>>,
+}
+
+enum IndexKey {
+    Id,
+    Path,
 }
 
 #[derive(Clone, Copy)]
@@ -150,10 +164,33 @@ enum ChangesRequest {
 enum ReadChanges {
     Scopes,
     Snapshot {
-        scope_id: Result<Option<String>>,
+        selection: Result<Selection>,
         detail: Option<DetailRequest>,
     },
-    Commits(Result<(Option<String>, CommitRequest)>),
+    Commits(Result<(Selection, CommitRequest)>),
+}
+
+struct Selection {
+    scope_id: Option<String>,
+    dir: String,
+}
+
+impl Selection {
+    fn new(scope: Option<String>, dir: Option<String>) -> Result<Self> {
+        let scope_id = parse_scope(scope)?;
+        let dir = dir.unwrap_or_default();
+        if !dir.is_empty() {
+            if scope_id.is_some() {
+                return Err(Failure::DirectoryUnsupported(
+                    "directory navigation is not supported for linked worktree scopes",
+                ));
+            }
+            if !valid_relative_path(dir.as_bytes()) {
+                return Err(Failure::InvalidDirectory);
+            }
+        }
+        Ok(Self { scope_id, dir })
+    }
 }
 
 enum CommitRequest {
@@ -171,15 +208,18 @@ type CommitQuery = ParsedQuery<Vec<(String, String)>>;
 fn commit_selection(
     query: CommitQuery,
     commit_id: Option<String>,
-) -> Result<(Option<String>, CommitRequest)> {
+) -> Result<(Selection, CommitRequest)> {
     let Query(query) = query.map_err(|_| Failure::CommitQuery)?;
     let mut scope = None;
+    let mut dir = None;
     let mut limit = None;
     let mut before = None;
     for (key, value) in query {
         match key.as_str() {
             "scope" if scope.is_none() => scope = Some(value),
             "scope" => return Err(Failure::UnknownScope),
+            "dir" if dir.is_none() => dir = Some(value),
+            "dir" => return Err(Failure::InvalidDirectory),
             "before" if commit_id.is_none() && before.is_none() => before = Some(value),
             "limit" if commit_id.is_none() && limit.is_none() => {
                 limit = value
@@ -201,12 +241,16 @@ fn commit_selection(
             before,
         },
     };
-    Ok((parse_scope(scope)?, request))
+    Ok((Selection::new(scope, dir)?, request))
 }
 
-fn scope_selection(query: ParsedQuery<ScopeQuery>) -> Result<Option<String>> {
-    let Query(query) = query.map_err(|_| Failure::UnknownScope)?;
-    parse_scope(query.scope)
+fn scope_selection(
+    scope: ParsedQuery<ScopeQuery>,
+    dir: ParsedQuery<DirectoryQuery>,
+) -> Result<Selection> {
+    let Query(scope) = scope.map_err(|_| Failure::UnknownScope)?;
+    let Query(dir) = dir.map_err(|_| Failure::InvalidDirectory)?;
+    Selection::new(scope.scope, dir.dir)
 }
 
 fn parse_scope(scope: Option<String>) -> Result<Option<String>> {
@@ -228,14 +272,15 @@ async fn list_changes(
     State(state): State<ServeState>,
     headers: HeaderMap,
     RoutePath(id): RoutePath<String>,
-    query: ParsedQuery<ScopeQuery>,
+    scope: ParsedQuery<ScopeQuery>,
+    dir: ParsedQuery<DirectoryQuery>,
 ) -> Response {
     changes(
         state,
         headers,
         id,
         ChangesRequest::Read(ReadChanges::Snapshot {
-            scope_id: scope_selection(query),
+            selection: scope_selection(scope, dir),
             detail: None,
         }),
     )
@@ -261,6 +306,7 @@ async fn file_change(
     headers: HeaderMap,
     RoutePath((id, file_id)): RoutePath<(String, String)>,
     scope: ParsedQuery<ScopeQuery>,
+    dir: ParsedQuery<DirectoryQuery>,
     revision: ParsedQuery<RevisionQuery>,
     side: ParsedQuery<SideQuery>,
 ) -> Response {
@@ -269,7 +315,7 @@ async fn file_change(
         headers,
         id,
         ChangesRequest::Read(ReadChanges::Snapshot {
-            scope_id: scope_selection(scope),
+            selection: scope_selection(scope, dir),
             detail: Some(DetailRequest {
                 file_id,
                 revision: revision.ok().and_then(|Query(query)| query.revision),
@@ -441,11 +487,14 @@ impl ReadChanges {
         let mut current = Scope::new(state, store, id, CwdPolicy::Effective)?;
         let response = match self {
             Self::Scopes => list_scopes(git, &mut current, id),
-            Self::Snapshot { scope_id, detail } => {
-                read_changes(git, &mut current, id, scope_id?, detail)
+            Self::Snapshot { selection, detail } => {
+                let Selection { scope_id, dir } = selection?;
+                current.navigate(dir)?;
+                read_changes(git, &mut current, id, scope_id, detail)
             }
             Self::Commits(request) => {
-                let (scope_id, request) = request?;
+                let (Selection { scope_id, dir }, request) = request?;
+                current.navigate(dir)?;
                 read_commit_browser(git, &mut current, scope_id.as_deref(), request)
             }
         }?;
@@ -478,6 +527,8 @@ enum Failure {
     File,
     Cwd,
     UnknownScope,
+    InvalidDirectory,
+    DirectoryUnsupported(&'static str),
     NotGitRepository,
     Stale,
     UnknownSide,
@@ -554,6 +605,20 @@ impl Failure {
                     "unknown changes scope",
                 );
             }
+            Self::InvalidDirectory => {
+                return coded(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_changes_directory",
+                    "changes directory is invalid or unavailable",
+                );
+            }
+            Self::DirectoryUnsupported(message) => {
+                return coded(
+                    StatusCode::BAD_REQUEST,
+                    "unsupported_changes_directory",
+                    message,
+                );
+            }
             Self::NotGitRepository => {
                 return coded(
                     StatusCode::CONFLICT,
@@ -561,11 +626,13 @@ impl Failure {
                     "not a Git repository",
                 );
             }
-            Self::Stale => (
-                StatusCode::CONFLICT,
-                "changes_stale",
-                "changes revision is missing or stale",
-            ),
+            Self::Stale => {
+                return coded(
+                    StatusCode::CONFLICT,
+                    "changes_stale",
+                    "changes revision is missing or stale",
+                );
+            }
             Self::UnknownSide => {
                 return coded(StatusCode::BAD_REQUEST, "unknown_side", "unknown diff side");
             }
@@ -581,22 +648,22 @@ impl Failure {
             Self::IndexInput => (
                 StatusCode::BAD_REQUEST,
                 "invalid_changes_request",
-                "expected a JSON changes revision, paths array, and optional scope",
+                "expected a JSON changes revision, an ids or paths array, and optional scope and directory",
             ),
             Self::EmptyChangesPaths => (
                 StatusCode::BAD_REQUEST,
                 "empty_changes_paths",
-                "at least one change path is required",
+                "at least one change is required",
             ),
             Self::TooManyChangesPaths => (
                 StatusCode::BAD_REQUEST,
                 "too_many_changes_paths",
-                "change path batch exceeds the file list limit",
+                "change batch exceeds the file list limit",
             ),
             Self::UnknownChangesPath => (
                 StatusCode::BAD_REQUEST,
                 "unknown_changes_path",
-                "a requested path is not unique in the current changes inventory",
+                "a requested ID or path does not identify one file in the current changes inventory",
             ),
             Self::ChangesPathConflict => (
                 StatusCode::CONFLICT,
@@ -747,9 +814,15 @@ struct Scope {
     cwd: PathBuf,
     cwd_policy: CwdPolicy,
     session_root: PathBuf,
-    directory: File,
+    directory: Arc<File>,
+    navigation: Option<Navigation>,
     private: Vec<PathBuf>,
     sidecar_dir: PathBuf,
+}
+
+struct Navigation {
+    dir: String,
+    base_directory: Arc<File>,
 }
 
 #[derive(Serialize)]
@@ -802,7 +875,8 @@ impl Scope {
             session_root: cwd.clone(),
             cwd,
             cwd_policy,
-            directory,
+            directory: Arc::new(directory),
+            navigation: None,
             private: Vec::new(),
             sidecar_dir: sidecar_dir.canonicalize().unwrap_or(sidecar_dir),
         };
@@ -823,6 +897,47 @@ impl Scope {
         Ok(scope)
     }
 
+    fn navigate(&mut self, dir: String) -> Result<()> {
+        if dir.is_empty() {
+            return Ok(());
+        }
+        let path = self
+            .relative(&self.cwd, dir.as_bytes())
+            .ok_or(Failure::InvalidDirectory)?;
+        let cwd = self.cwd.join(path);
+        if cwd.as_os_str().len() >= libc::PATH_MAX as usize {
+            return Err(Failure::InvalidDirectory);
+        }
+        let directory =
+            open_descendant(&self.directory, &dir).map_err(|_| Failure::InvalidDirectory)?;
+        self.navigation = Some(Navigation {
+            dir,
+            base_directory: std::mem::replace(&mut self.directory, Arc::new(directory)),
+        });
+        self.cwd = cwd;
+        Ok(())
+    }
+
+    fn current_path(&self) -> &str {
+        self.navigation.as_ref().map_or("", |nav| nav.dir.as_str())
+    }
+
+    fn hash_directory(&self, digest: &mut Sha256) -> Result<()> {
+        hash_piece(digest, self.cwd.as_os_str().as_bytes());
+        hash_piece(digest, self.current_path().as_bytes());
+        for directory in self
+            .navigation
+            .iter()
+            .map(|nav| &nav.base_directory)
+            .chain(std::iter::once(&self.directory))
+        {
+            let meta = directory.metadata()?;
+            digest.update(meta.dev().to_le_bytes());
+            digest.update(meta.ino().to_le_bytes());
+        }
+        Ok(())
+    }
+
     fn worktree(&self, cwd: PathBuf) -> Result<Self> {
         let directory = open_directory(&cwd).map_err(|_| Failure::UnknownScope)?;
         Ok(Self {
@@ -831,7 +946,8 @@ impl Scope {
             cwd,
             session_root: self.session_root.clone(),
             cwd_policy: self.cwd_policy,
-            directory,
+            directory: Arc::new(directory),
+            navigation: None,
             private: self.private.clone(),
             sidecar_dir: self.sidecar_dir.clone(),
         })
@@ -853,7 +969,11 @@ impl Scope {
                 .unwrap_or(OsStr::new("/"))
                 .to_string_lossy()
                 .into_owned(),
-            path: self.resolved_cwd.display().to_string(),
+            path: if let Some(nav) = &self.navigation {
+                self.resolved_cwd.join(&nav.dir).display().to_string()
+            } else {
+                self.resolved_cwd.display().to_string()
+            },
             current: self.id == CURRENT_SCOPE,
         }
     }
@@ -874,15 +994,16 @@ impl Scope {
             return Err(Failure::Session);
         }
         let (resolved_cwd, cwd) = Self::cwd(state, id, self.cwd_policy)?;
-        if cwd != self.cwd || resolved_cwd.as_os_str() != self.resolved_cwd.as_os_str() {
+        if cwd != self.session_root || resolved_cwd.as_os_str() != self.resolved_cwd.as_os_str() {
             return Err(Failure::Stale);
         }
         self.verify_directory()
     }
 
-    fn check_worktree_candidate(&self, git: Git) -> Result<()> {
+    fn worktree_candidate(&self, git: Git) -> Result<(File, usize)> {
         let mut dir = self.directory.try_clone()?;
         let mut identity = dir.metadata()?;
+        let mut depth = 0;
         loop {
             git.remaining()?;
             match stat_at(&dir, c".git") {
@@ -891,7 +1012,7 @@ impl Scope {
                         let marker =
                             open_at(&dir, c".git", libc::O_DIRECTORY).map_err(|_| Failure::Cwd)?;
                         match stat_at(&marker, c"HEAD") {
-                            Ok(_) => return Ok(()),
+                            Ok(_) => return Ok((dir, depth)),
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                             Err(_) => return Err(Failure::Cwd),
                         }
@@ -903,7 +1024,7 @@ impl Scope {
                         }
                         let mut prefix = [0; b"gitdir: ".len()];
                         match marker.read_exact(&mut prefix) {
-                            Ok(()) if &prefix == b"gitdir: " => return Ok(()),
+                            Ok(()) if &prefix == b"gitdir: " => return Ok((dir, depth)),
                             Ok(()) => return Err(Failure::Unavailable(Unavailable::Worktree)),
                             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                                 return Err(Failure::Unavailable(Unavailable::Worktree));
@@ -925,25 +1046,23 @@ impl Scope {
             }
             dir = parent;
             identity = parent_identity;
+            depth += 1;
         }
     }
 
     fn verify_directory(&self) -> Result<()> {
-        let opened = self.directory.metadata()?;
-        let current = open_directory(&self.cwd)
-            .and_then(|dir| dir.metadata())
-            .map_err(|_| Failure::Cwd)?;
-        if opened.dev() != current.dev() || opened.ino() != current.ino() {
-            return Err(Failure::Stale);
-        }
-        Ok(())
+        let current = if let Some(nav) = &self.navigation {
+            let base = open_directory(&self.session_root).map_err(|_| Failure::Stale)?;
+            verify_inode(&nav.base_directory, &base)?;
+            open_descendant(&base, &nav.dir).map_err(|_| Failure::Stale)?
+        } else {
+            open_directory(&self.cwd).map_err(|_| Failure::Cwd)?
+        };
+        verify_inode(&self.directory, &current)
     }
 
     fn relative(&self, root: &Path, git_path: &[u8]) -> Option<PathBuf> {
-        if git_path
-            .split(|b| *b == b'/')
-            .any(|part| part.is_empty() || part == b"." || part == b".." || reserved(part))
-        {
+        if !valid_relative_path(git_path) {
             return None;
         }
         let absolute = root.join(OsStr::from_bytes(git_path));
@@ -968,7 +1087,11 @@ impl Scope {
     }
 
     fn inspect(&self, path: &Path) -> Result<Current> {
-        let mut dir = self.directory.try_clone()?;
+        Self::inspect_at(&self.directory, path)
+    }
+
+    fn inspect_at(base: &File, path: &Path) -> Result<Current> {
+        let mut dir = base.try_clone()?;
         let mut parts = path.components().peekable();
         while let Some(part) = parts.next() {
             let name = CString::new(part.as_os_str().as_bytes()).map_err(|_| Failure::Git)?;
@@ -1035,6 +1158,30 @@ fn reserved(part: &[u8]) -> bool {
         || part.starts_with(SCRATCH_PREFIX.as_bytes())
 }
 
+fn valid_relative_path(path: &[u8]) -> bool {
+    !path.contains(&0)
+        && path
+            .split(|byte| *byte == b'/')
+            .all(|part| !part.is_empty() && !matches!(part, b"." | b"..") && !reserved(part))
+}
+
+fn open_descendant(base: &File, path: &str) -> io::Result<File> {
+    let mut dir = base.try_clone()?;
+    for part in path.split('/') {
+        dir = open_at(&dir, &CString::new(part)?, libc::O_DIRECTORY)?;
+    }
+    Ok(dir)
+}
+
+fn verify_inode(pinned: &File, current: &File) -> Result<()> {
+    let pinned = pinned.metadata()?;
+    let current = current.metadata()?;
+    if pinned.dev() != current.dev() || pinned.ino() != current.ino() {
+        return Err(Failure::Stale);
+    }
+    Ok(())
+}
+
 fn open_directory(path: &Path) -> io::Result<File> {
     let mut dir = File::open("/")?;
     for part in path.components().skip(1) {
@@ -1082,7 +1229,8 @@ struct DirStream(*mut libc::DIR);
 
 impl DirStream {
     fn open(dir: &File) -> io::Result<Self> {
-        let fd = dir.try_clone()?.into_raw_fd();
+        // A duplicate would share the directory offset with subsequent scans.
+        let fd = open_at(dir, c".", libc::O_DIRECTORY)?.into_raw_fd();
         // SAFETY: fd is an open directory and ownership transfers on success.
         let stream = unsafe { libc::fdopendir(fd) };
         if stream.is_null() {
@@ -1245,6 +1393,35 @@ impl Git {
             ("GIT_NO_LAZY_FETCH", "1"),
             ("GIT_ALLOW_PROTOCOL", ""),
         ]);
+        command
+    }
+
+    fn in_directory(&self, directory: &Arc<File>) -> Command {
+        let mut command = self.command(Path::new("."));
+        // exec searches PATH after fchdir. Never resolve Git relative to a
+        // directory selected by a request.
+        let path = std::env::var_os("PATH").map_or_else(
+            || "/usr/bin:/bin".into(),
+            |path| {
+                std::env::join_paths(std::env::split_paths(&path).filter(|dir| dir.is_absolute()))
+                    .ok()
+                    .filter(|path| !path.is_empty())
+                    .unwrap_or_else(|| "/dev/null".into())
+            },
+        );
+        command.env("PATH", path);
+        let directory = Arc::clone(directory);
+        // SAFETY: the descriptor lives through spawn and fchdir is
+        // async-signal-safe. Only the child's cwd changes.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fchdir(directory.as_raw_fd()) == 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            });
+        }
         command
     }
 
@@ -1420,8 +1597,7 @@ impl Scratch {
             .open(self.0.join(name))
     }
 
-    fn object_command(&self, git: Git, cwd: &Path, worktree: &Path) -> Command {
-        let mut command = git.command(cwd);
+    fn object_command(&self, mut command: Command, worktree: &Path) -> Command {
         command
             .env("GIT_DIR", &self.0)
             .env("GIT_WORK_TREE", worktree)
@@ -1595,6 +1771,8 @@ fn alternate_path(line: &[u8]) -> Result<PathBuf> {
 
 struct RepoLayout {
     root: PathBuf,
+    root_directory: Arc<File>,
+    worktree: PathBuf,
     git_dir: PathBuf,
     common: PathBuf,
     index: PathBuf,
@@ -1606,9 +1784,10 @@ struct RepoLayout {
 impl RepoLayout {
     fn read(git: Git, scope: &mut Scope) -> Result<Self> {
         // Only ask Git to validate a checkout candidate, not a plain cwd.
-        scope.check_worktree_candidate(git)?;
+        scope.verify_directory()?;
+        let (root_directory, depth) = scope.worktree_candidate(git)?;
         let layout = git.run(
-            git.command(&scope.cwd).args([
+            git.in_directory(&scope.directory).args([
                 "rev-parse",
                 "--path-format=absolute",
                 "--show-toplevel",
@@ -1633,15 +1812,19 @@ impl RepoLayout {
         let [root, git_dir, common, index, objects, object_format] = fields.as_slice() else {
             return Err(Failure::Cwd);
         };
-        let root = absolute_git_path(root)?
-            .canonicalize()
-            .map_err(|_| Failure::Cwd)?;
-        if !scope.cwd.starts_with(&root) {
+        let root = absolute_git_path(root)?;
+        if scope.cwd.ancestors().nth(depth) != Some(&root) {
             return Err(Failure::Cwd);
         }
+        let worktree = if depth == 0 {
+            PathBuf::from(".")
+        } else {
+            std::iter::repeat_n("..", depth).collect()
+        };
         // Git recognizes a symlinked .git directory as another repository.
         // Allow a real directory or a normal worktree gitfile, not that alias.
         let root_dir = open_directory(&root).map_err(|_| Failure::Cwd)?;
+        verify_inode(&root_directory, &root_dir)?;
         let git_entry = stat_at(&root_dir, c".git").map_err(|_| Failure::Cwd)?;
         if !matches!(
             git_entry.st_mode & libc::S_IFMT,
@@ -1655,12 +1838,17 @@ impl RepoLayout {
             absolute_git_path(index)?,
             absolute_git_path(objects)?,
         );
-        let objects = ObjectStores::read(git, objects, &scope.session_root)?;
+        let alternate_root = if scope.navigation.is_some() {
+            &scope.cwd
+        } else {
+            &scope.session_root
+        };
+        let objects = ObjectStores::read(git, objects, alternate_root)?;
         for private in [&git_dir, &common].into_iter().chain(&objects.0) {
             scope.protect(private)?;
-            if scope.cwd.starts_with(private) {
-                return Err(Failure::Cwd);
-            }
+        }
+        if !scope.allows(&scope.cwd) {
+            return Err(Failure::Cwd);
         }
         let (oid_width, config) = match *object_format {
             b"sha1" => (40, b"[core]\nrepositoryformatversion = 0\n".as_slice()),
@@ -1673,6 +1861,8 @@ impl RepoLayout {
         };
         Ok(Self {
             root,
+            root_directory: Arc::new(root_directory),
+            worktree,
             git_dir,
             common,
             index,
@@ -1680,6 +1870,31 @@ impl RepoLayout {
             config,
             oid_width,
         })
+    }
+
+    fn verify_root(&self) -> Result<()> {
+        let current = open_directory(&self.root).map_err(|_| Failure::Stale)?;
+        verify_inode(&self.root_directory, &current)
+    }
+
+    fn live_command(&self, git: Git, scope: &Scope) -> Command {
+        self.command_in(git, &scope.directory, &self.worktree)
+    }
+
+    fn live_root_command(&self, git: Git) -> Command {
+        self.command_in(git, &self.root_directory, Path::new("."))
+    }
+
+    fn command_in(&self, git: Git, directory: &Arc<File>, worktree: &Path) -> Command {
+        let mut command = git.in_directory(directory);
+        // Use the discovered metadata rather than rediscovering a repository
+        // from an independently reopened cwd.
+        command
+            .env("GIT_DIR", &self.git_dir)
+            .env("GIT_COMMON_DIR", &self.common)
+            .env("GIT_INDEX_FILE", &self.index)
+            .env("GIT_WORK_TREE", worktree);
+        command
     }
 
     fn scratch(&self, git: Git, head: &[u8]) -> Result<Scratch> {
@@ -1710,6 +1925,8 @@ impl RepoLayout {
 struct Repo {
     git: Git,
     root: PathBuf,
+    root_directory: Arc<File>,
+    worktree: PathBuf,
     scratch: Scratch,
     head: Vec<u8>,
     settings: Vec<Vec<u8>>,
@@ -1725,7 +1942,8 @@ impl Repo {
             ..
         } = layout;
         let head = git.run(
-            git.command(&scope.cwd)
+            layout
+                .live_command(git, scope)
                 .args(["rev-parse", "--verify", "--quiet", "HEAD"]),
             256,
         )?;
@@ -1737,7 +1955,7 @@ impl Repo {
             _ => return Err(Failure::Git),
         };
         const SAFE_SETTINGS: &str = "^core\\.(filemode|ignorecase|symlinks|autocrlf|eol|checkstat|trustctime|sparsecheckout|sparsecheckoutcone|excludesfile|attributesfile)$";
-        let mut query = git.command(&scope.cwd);
+        let mut query = layout.live_command(git, scope);
         query
             .env_remove("GIT_CONFIG_NOSYSTEM")
             .env_remove("GIT_CONFIG_GLOBAL");
@@ -1791,18 +2009,30 @@ impl Repo {
         Ok(Self {
             git,
             root: root.clone(),
+            root_directory: Arc::clone(&layout.root_directory),
+            worktree: layout.worktree.clone(),
             scratch,
             head,
             settings,
         })
     }
 
-    fn command(&self, cwd: &Path) -> Command {
-        let mut command = self.scratch.object_command(self.git, cwd, &self.root);
+    fn command(&self, directory: &Arc<File>, worktree: &Path) -> Command {
+        let mut command = self
+            .scratch
+            .object_command(self.git.in_directory(directory), worktree);
         for setting in &self.settings {
             command.arg("-c").arg(OsStr::from_bytes(setting));
         }
         command
+    }
+
+    fn root_command(&self) -> Command {
+        self.command(&self.root_directory, Path::new("."))
+    }
+
+    fn scoped_command(&self, scope: &Scope) -> Command {
+        self.command(&scope.directory, &self.worktree)
     }
 
     fn head_commit_time(&self) -> Option<SystemTime> {
@@ -1811,14 +2041,8 @@ impl Repo {
             .git
             .limited(WORKTREE_RECENCY_TIME_LIMIT)
             .run(
-                self.command(&self.root).args([
-                    "log",
-                    "-1",
-                    "--no-walk",
-                    "--format=%ct",
-                    "HEAD",
-                    "--",
-                ]),
+                self.root_command()
+                    .args(["log", "-1", "--no-walk", "--format=%ct", "HEAD", "--"]),
                 32,
             )
             .ok()?;
@@ -1832,9 +2056,9 @@ impl Repo {
         SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
     }
 
-    fn status(&self, cwd: &Path) -> Result<Bounded> {
+    fn status(&self, scope: &Scope) -> Result<Bounded> {
         let output = self.git.run(
-            self.command(cwd).args([
+            self.scoped_command(scope).args([
                 "status",
                 "--porcelain=v2",
                 "-z",
@@ -1860,7 +2084,7 @@ impl Repo {
         // the pinned HEAD and copied index, without scanning worktree files
         // outside the selected directory, before using those index blobs.
         let output = self.git.limited(RENAME_SCAN_TIME_LIMIT).run(
-            self.command(&self.root).args([
+            self.root_command().args([
                 "diff",
                 "--cached",
                 "--name-status",
@@ -1906,7 +2130,7 @@ impl Repo {
         side: DiffSide,
         blobs: &FastSet<&[u8]>,
     ) -> Result<FastMap<&'a Path, LineStats>> {
-        let mut command = self.command(&scope.cwd);
+        let mut command = self.scoped_command(scope);
         command.args([
             "diff",
             "--numstat",
@@ -1995,7 +2219,7 @@ impl Repo {
             input.write_all(b"\n")?;
         }
         let output = git.run_with(
-            self.command(&self.root)
+            self.root_command()
                 .args(["cat-file", "--batch-check=%(objecttype)"]),
             oids.len() * (64 + b" missing\n".len()),
             Stdio::from(File::open(self.scratch.0.join("numstat-blobs"))?),
@@ -2021,7 +2245,7 @@ impl Repo {
     }
 
     fn blob(&self, oid: &[u8], limit: usize) -> Result<Bounded> {
-        read_blob(self.git, &mut self.command(&self.root), oid, limit)
+        read_blob(self.git, &mut self.root_command(), oid, limit)
     }
 
     fn hunks(&self, old: Option<&[u8]>, new: Option<&[u8]>) -> Result<Bounded> {
@@ -2093,7 +2317,8 @@ struct WorktreeList {
 impl WorktreeList {
     fn read(git: Git, current: &Scope, layout: &RepoLayout) -> Result<Self> {
         let output = git.run(
-            git.command(&current.cwd)
+            layout
+                .live_command(git, current)
                 .args(["worktree", "list", "--porcelain", "-z"]),
             WORKTREE_LIST_LIMIT,
         )?;
@@ -2278,9 +2503,14 @@ impl Bounded {
     }
 }
 
+struct RenameSource {
+    path: PathBuf,
+    kind: Kind,
+}
+
 struct Entry {
     path: PathBuf,
-    old_path: Option<PathBuf>,
+    source: Option<RenameSource>,
     display: String,
     head: Option<FileBlob>,
     index: Option<FileBlob>,
@@ -2343,7 +2573,7 @@ impl Entry {
 
     fn rename_source(&self, side: DiffSide) -> Option<&Path> {
         if matches!(self.status(side), Some("R" | "C")) {
-            self.old_path.as_deref()
+            self.source.as_ref().map(|source| source.path.as_path())
         } else {
             None
         }
@@ -2415,6 +2645,7 @@ struct ScopeRow {
     scope: ScopeInfo,
     changed: bool,
     files: usize,
+    branch: Option<String>,
     #[serde(skip)]
     updated_at: Option<SystemTime>,
 }
@@ -2426,6 +2657,7 @@ impl ScopeRow {
         let snapshot = Snapshot::read(scope, layout, session_id, git)?;
         let files = snapshot.entries.len();
         git.remaining()?;
+        let branch = scope_branch(git, scope);
         // A missing date does not invalidate a successfully read inventory.
         let updated_at = if snapshot.repo.head.is_empty() {
             scope
@@ -2440,6 +2672,7 @@ impl ScopeRow {
             scope: scope.info(),
             changed: files != 0,
             files,
+            branch,
             updated_at,
         })
     }
@@ -2454,11 +2687,27 @@ impl ScopeRow {
     }
 }
 
+fn scope_branch(git: Git, scope: &Scope) -> Option<String> {
+    let output = git
+        .run(
+            git.in_directory(&scope.directory)
+                .args(["symbolic-ref", "--short", "HEAD"]),
+            4 * 1024,
+        )
+        .ok()?;
+    if output.code() != Some(0) {
+        return None;
+    }
+    let branch = trimmed_line(&output.data.bytes);
+    (!branch.is_empty()).then(|| String::from_utf8_lossy(branch).into_owned())
+}
+
 #[derive(Serialize)]
 struct PlainScopeRow {
     id: String,
     label: String,
     path: String,
+    branch: Option<String>,
     is_current: bool,
     dirty: bool,
     file_count: usize,
@@ -2490,7 +2739,7 @@ fn list_scopes(git: Git, current: &mut Scope, session_id: &str) -> Result<Respon
     let layout = match RepoLayout::read(git, current) {
         Ok(layout) => layout,
         Err(Failure::Unavailable(unavailable)) => {
-            let list = ListReply::plain(current, unavailable, git.deadline);
+            let list = ListReply::plain(current, unavailable, git.deadline)?;
             let ScopeInfo {
                 id,
                 label,
@@ -2505,6 +2754,7 @@ fn list_scopes(git: Git, current: &mut Scope, session_id: &str) -> Result<Respon
                     id,
                     label,
                     path,
+                    branch: None,
                     is_current: current,
                     dirty: false,
                     file_count: list.files.len(),
@@ -2595,8 +2845,16 @@ fn read_changes(
                 scope,
                 unavailable,
                 git.deadline - SCAN_RESPONSE_MARGIN,
-            ))
+            )?)
             .into_response()),
+            ScopeSource::Plain(Unavailable::Worktree)
+                if detail
+                    .as_ref()
+                    .and_then(|request| request.revision.as_deref())
+                    .is_some_and(is_git_revision) =>
+            {
+                Err(Failure::Stale)
+            }
             ScopeSource::Plain(_) => Err(Failure::NotGitRepository),
         },
     )
@@ -2642,6 +2900,7 @@ fn with_scope<T>(
         Err(error) => return Err(error),
     };
     let result = read(scope.as_ref().unwrap_or(current), ScopeSource::Git(&layout))?;
+    layout.verify_root()?;
     if let Some(scope) = scope {
         scope.verify_directory()?;
     }
@@ -2656,13 +2915,18 @@ fn update_index(
     operation: IndexOperation,
     input: IndexUpdate,
 ) -> Result<Response> {
-    if input.paths.is_empty() {
+    let (key, requested) = match (input.ids.as_deref(), input.paths.as_deref()) {
+        (Some(ids), _) => (IndexKey::Id, ids),
+        (None, Some(paths)) => (IndexKey::Path, paths),
+        (None, None) => return Err(Failure::IndexInput),
+    };
+    if requested.is_empty() {
         return Err(Failure::EmptyChangesPaths);
     }
-    if input.paths.len() > FILE_LIMIT {
+    if requested.len() > FILE_LIMIT {
         return Err(Failure::TooManyChangesPaths);
     }
-    let scope_id = parse_scope(input.scope)?;
+    let Selection { scope_id, dir } = Selection::new(input.scope, input.dir)?;
     // Only a matching Git revision can bind an index write to the default cwd.
     let policy = if input.revision.starts_with(PLAIN_REVISION_PREFIX) {
         CwdPolicy::Recorded
@@ -2670,11 +2934,17 @@ fn update_index(
         CwdPolicy::RecordedOrDefault
     };
     let mut current = Scope::new(state, store, session_id, policy)?;
+    current.navigate(dir)?;
     let _permit = INDEX_WRITE_CAPACITY
         .try_acquire()
         .map_err(|_| Failure::Busy)?;
     let probe = git.limited(TIME_LIMIT);
-    let layout = RepoLayout::read(probe, &mut current)?;
+    let layout = RepoLayout::read(probe, &mut current).map_err(|error| match error {
+        Failure::Unavailable(Unavailable::Worktree) if is_git_revision(&input.revision) => {
+            Failure::Stale
+        }
+        error => error,
+    })?;
     let (selected, layout) = repo_scope(probe, &current, layout, scope_id.as_deref())?;
     let scope = selected.as_ref().unwrap_or(&current);
     let verify_scope = || -> Result<()> {
@@ -2682,34 +2952,49 @@ fn update_index(
         if let Some(scope) = &selected {
             scope.verify_directory()?;
         }
-        Ok(())
+        layout.verify_root()
     };
     let snapshot = Snapshot::read(scope, &layout, session_id, probe)?;
     snapshot.require_revision(Some(&input.revision))?;
-    let (list, visible) = snapshot.list();
+    let (list, visible) = snapshot.list(true);
     let side = match operation {
         IndexOperation::Stage => DiffSide::Worktree,
         IndexOperation::Unstage => DiffSide::Staged,
     };
-    let targets = index_targets(&visible, &input.paths, side)?;
+    let targets = index_targets(&list.files, &visible, requested, key, side)?;
     if targets.is_empty() {
         verify_scope()?;
         return Ok(Json(list).into_response());
     }
-    snapshot.verify_index_targets(&targets)?;
-    for (entry, _) in &visible {
-        if targets.contains(entry.path.as_path())
-            && scope.inspect(&entry.path)?.kind() != entry.kind
-        {
-            return Err(Failure::Stale);
-        }
-    }
+    // Bind every path to the pinned checkout, not the browsed directory's
+    // name when Git eventually starts resolving pathspecs.
+    let prefix = scope
+        .cwd
+        .strip_prefix(&layout.root)
+        .map_err(|_| Failure::Cwd)?;
+    let paths: FastMap<_, _> = targets
+        .into_iter()
+        .map(|(path, kind)| (prefix.join(path), kind))
+        .collect();
+    snapshot.verify_index_targets(&paths)?;
     let has_head = !snapshot.repo.head.is_empty();
-    let pathspecs: Vec<_> = targets.into_iter().map(exact_index_pathspec).collect();
+    let pathspecs: Vec<_> = paths
+        .keys()
+        .map(|path| exact_index_pathspec(path))
+        .collect();
     drop(snapshot);
 
-    verify_scope()?;
-    operation.run(git, scope, has_head, &pathspecs)?;
+    let verify_write = || {
+        // Inspect exact paths from the same root Git will use. A missing path
+        // is valid only if it was already missing in the selected snapshot.
+        for (path, expected) in &paths {
+            if Scope::inspect_at(&layout.root_directory, path)?.kind() != *expected {
+                return Err(Failure::Stale);
+            }
+        }
+        verify_scope()
+    };
+    operation.run(git, &layout, has_head, &pathspecs, verify_write)?;
     let refresh = || -> Result<Response> {
         let snapshot = Snapshot::read(scope, &layout, session_id, git.limited(TIME_LIMIT))?;
         let response = snapshot.respond(None)?;
@@ -2720,29 +3005,51 @@ fn update_index(
 }
 
 fn index_targets<'a>(
+    rows: &[FileRow],
     visible: &[(&'a Entry, SideStats)],
     requested: &[String],
+    key: IndexKey,
     side: DiffSide,
-) -> Result<FastSet<&'a Path>> {
-    let mut targets = FastSet::default();
-    for path in requested {
-        let mut matching = visible
-            .iter()
-            .map(|(entry, _)| *entry)
-            .filter(|entry| entry.display == *path);
+) -> Result<FastMap<&'a Path, Kind>> {
+    let mut targets = FastMap::default();
+    for value in requested {
+        // Legacy paths must be exact UTF-8 names, not aliases for raw paths.
+        // Reject even an exact match when the display name is ambiguous.
+        if matches!(key, IndexKey::Path)
+            && rows
+                .iter()
+                .filter(|row| row.path == *value)
+                .nth(1)
+                .is_some()
+        {
+            return Err(Failure::UnknownChangesPath);
+        }
+        let mut matching = visible.iter().zip(rows).filter_map(|((entry, _), row)| {
+            let matches = match key {
+                IndexKey::Id => row.id == *value,
+                IndexKey::Path => entry.path.as_os_str() == OsStr::new(value),
+            };
+            matches.then_some(*entry)
+        });
         let entry = matching.next().ok_or(Failure::UnknownChangesPath)?;
-        // The wire path is a lossy UTF-8 display name. Never choose between
-        // distinct Git paths with the same display name.
         if matching.next().is_some() {
             return Err(Failure::UnknownChangesPath);
         }
-        if entry.status(side).is_some() || entry.unmerged {
-            targets.insert(entry.path.as_path());
-        }
-        if entry.status(side) == Some("R")
-            && let Some(source) = entry.old_path.as_deref()
-        {
-            targets.insert(source);
+        let status = entry.status(side);
+        let destination =
+            (status.is_some() || entry.unmerged).then_some((entry.path.as_path(), entry.kind));
+        let source = entry
+            .source
+            .as_ref()
+            .filter(|_| status == Some("R"))
+            .map(|source| (source.path.as_path(), source.kind));
+        for (path, kind) in destination.into_iter().chain(source) {
+            if targets
+                .insert(path, kind)
+                .is_some_and(|prior| prior != kind)
+            {
+                return Err(Failure::Stale);
+            }
         }
     }
     Ok(targets)
@@ -2763,21 +3070,28 @@ fn exact_index_pathspec(path: &Path) -> Vec<u8> {
 }
 
 impl IndexOperation {
-    fn run(self, git: Git, scope: &Scope, has_head: bool, pathspecs: &[Vec<u8>]) -> Result<()> {
+    fn run(
+        self,
+        git: Git,
+        layout: &RepoLayout,
+        has_head: bool,
+        pathspecs: &[Vec<u8>],
+        verify_write: impl Fn() -> Result<()>,
+    ) -> Result<()> {
         let run = |args: &[&str]| {
-            git.run_write(
-                git.command(&scope.cwd)
-                    .arg("--no-literal-pathspecs")
-                    .args(args)
-                    .arg("--")
-                    .args(pathspecs.iter().map(|path| OsStr::from_bytes(path))),
-                |error| match error.kind() {
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
-                        Failure::Unavailable(Unavailable::Git)
-                    }
-                    _ => Failure::ChangesUpdateFailed(format!("could not start Git: {error}")),
-                },
-            )
+            let mut command = layout.live_root_command(git);
+            command
+                .arg("--no-literal-pathspecs")
+                .args(args)
+                .arg("--")
+                .args(pathspecs.iter().map(|path| OsStr::from_bytes(path)));
+            verify_write()?;
+            git.run_write(&mut command, |error| match error.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+                    Failure::Unavailable(Unavailable::Git)
+                }
+                _ => Failure::ChangesUpdateFailed(format!("could not start Git: {error}")),
+            })
             .map_err(|error| match error {
                 Failure::Unavailable(_) | Failure::ChangesUpdateFailed(_) => error,
                 _ => Failure::ChangesUpdateOutcomeUnknown,
@@ -2817,11 +3131,19 @@ fn write_commit(
     session_id: &str,
     input: CreateCommit,
 ) -> Result<Response> {
+    if input.dir.is_some_and(|dir| !dir.is_empty()) {
+        return Err(Failure::DirectoryUnsupported(
+            "committing is not supported in a navigated directory",
+        ));
+    }
     if input.message.trim().is_empty() || input.message.contains('\0') {
         return Err(Failure::CommitMessage);
     }
     let scope_id = parse_scope(input.scope)?;
-    let mut current = Scope::new(state, store, session_id, CwdPolicy::Recorded)?;
+    // Match the inventory and stage handlers: a session that never ran /cd
+    // commits in the daemon cwd, while a recorded but invalid path still
+    // fails in Scope::cwd instead of silently falling back.
+    let mut current = Scope::new(state, store, session_id, CwdPolicy::RecordedOrDefault)?;
     // Keep this service's writes from racing each other's HEAD readback.
     let _permit = INDEX_WRITE_CAPACITY
         .try_acquire()
@@ -2837,7 +3159,7 @@ fn write_commit(
     // list is rooted in a subdirectory. Only a single output byte is needed.
     let unmerged = probe.run(
         probe
-            .command(&layout.root)
+            .in_directory(&layout.root_directory)
             .args(["ls-files", "--unmerged", "-z", "--"]),
         1,
     )?;
@@ -2847,7 +3169,7 @@ fn write_commit(
     if unmerged.code() != Some(0) {
         return Err(Failure::Git);
     }
-    let staged = probe.run_with_stderr(git.command(&scope.cwd).args([
+    let staged = probe.run_with_stderr(layout.live_command(git, scope).args([
         "diff",
         "--cached",
         "--quiet",
@@ -2866,9 +3188,11 @@ fn write_commit(
     if let Some(scope) = &selected {
         scope.verify_directory()?;
     }
+    layout.verify_root()?;
     let output = git
         .run_with_stderr(
-            git.command(&scope.cwd)
+            layout
+                .live_command(git, scope)
                 .args(["commit", "-m", &input.message]),
         )
         .map_err(|error| match error {
@@ -2918,7 +3242,7 @@ struct NewCommitReply {
 
 fn read_new_commit(git: Git, scope: &Scope, layout: &RepoLayout) -> Result<NewCommitReply> {
     let show = || {
-        let mut command = git.command(&scope.cwd);
+        let mut command = layout.live_command(git, scope);
         command.env("GIT_NO_REPLACE_OBJECTS", "1").args([
             "show",
             "--no-notes",
@@ -2952,7 +3276,8 @@ fn read_new_commit(git: Git, scope: &Scope, layout: &RepoLayout) -> Result<NewCo
     }
     let id = as_git_str(id)?;
     let branch = git.run(
-        git.command(&scope.cwd)
+        layout
+            .live_command(git, scope)
             .args(["symbolic-ref", "--quiet", "HEAD"]),
         8192,
     )?;
@@ -3110,7 +3435,8 @@ impl<'a> CommitRepo<'a> {
     fn open(git: Git, scope: &Scope, layout: &'a RepoLayout) -> Result<Self> {
         let head_ref = || -> Result<Option<Vec<u8>>> {
             let output = git.run(
-                git.command(&scope.cwd)
+                layout
+                    .live_command(git, scope)
                     .args(["symbolic-ref", "--quiet", "HEAD"]),
                 8192,
             )?;
@@ -3126,7 +3452,7 @@ impl<'a> CommitRepo<'a> {
             .and_then(|name| name.strip_prefix(b"refs/heads/"))
             .map(|name| String::from_utf8_lossy(name).into_owned());
         let output = git.run(
-            git.command(&scope.cwd).args([
+            layout.live_command(git, scope).args([
                 "rev-parse",
                 "--verify",
                 "--quiet",
@@ -3164,7 +3490,7 @@ impl<'a> CommitRepo<'a> {
     fn command(&self) -> Command {
         let mut command = self
             .scratch
-            .object_command(self.git, &self.scratch.0, &self.scratch.0);
+            .object_command(self.git.command(&self.scratch.0), &self.scratch.0);
         // Prove ancestry from commit objects, not the source's cached graph.
         command.args(["-c", "core.commitGraph=false"]);
         command
@@ -3245,35 +3571,53 @@ impl<'a> CommitRepo<'a> {
         }
         // Read one extra ID independently of subjects so even byte clipping
         // can return a cursor iff there are more local rows.
-        let count = limit + 1;
+        let count = limit + 1 + usize::from(before.is_some());
         let start = before.unwrap_or(head);
-        let ids = self.git.run(
-            self.command()
-                .args(["rev-list", "--first-parent"])
-                .arg(format!("--max-count={count}"))
-                .arg(if before.is_some() {
-                    "--skip=1"
-                } else {
-                    "--skip=0"
-                })
-                .args(["--end-of-options", start, "--"]),
-            (self.layout.oid_width + 1) * count,
-        )?;
+        let mut command = self.command();
+        command
+            .args(["rev-list", "--first-parent"])
+            .arg(format!("--max-count={count}"))
+            .args(["--end-of-options", start, "--"]);
+        if scope.navigation.is_some() {
+            let relative = scope
+                .cwd
+                .strip_prefix(&self.layout.root)
+                .map_err(|_| Failure::Cwd)?;
+            if !relative.as_os_str().is_empty() {
+                // Match descendants, not an older file with the same name
+                // as the selected directory.
+                let mut path = relative.as_os_str().to_os_string();
+                path.push("/");
+                command.arg(path);
+            }
+        }
+        let ids = self
+            .git
+            .run(&mut command, (self.layout.oid_width + 1) * count)?;
         if ids.code() != Some(0) {
             return Err(Failure::Git);
         }
-        let ids: Vec<_> = as_git_str(&ids.data.bytes)?
+        let mut ids: Vec<_> = as_git_str(&ids.data.bytes)?
             .split_terminator('\n')
             .collect();
-        if ids.is_empty() {
-            return Ok(reply);
-        }
         if ids
             .iter()
             .any(|id| !self.layout.valid_commit_id(id.as_bytes()))
             || ids.len() > count
         {
             return Err(Failure::Git);
+        }
+        if let Some(cursor) = before {
+            if ids.first() != Some(&cursor) {
+                return Ok(reply.conflict(
+                    "stale_cursor",
+                    "commit cursor has no changes in the selected directory",
+                ));
+            }
+            ids.remove(0);
+        }
+        if ids.is_empty() {
+            return Ok(reply);
         }
         let page = &ids[..ids.len().min(limit)];
         let output = self.git.run(
@@ -3870,10 +4214,12 @@ struct ListReply {
     conflict_count: Option<usize>,
     truncated: bool,
     reason: Option<&'static str>,
+    #[serde(flatten)]
+    navigation: NavigationReply,
 }
 
 impl ListReply {
-    fn plain(scope: &Scope, unavailable: Unavailable, deadline: Instant) -> Self {
+    fn plain(scope: &Scope, unavailable: Unavailable, deadline: Instant) -> Result<Self> {
         let info = scope.info();
         let mut reply = Self {
             source: "plain",
@@ -3886,40 +4232,37 @@ impl ListReply {
             conflict_count: None,
             truncated: true,
             reason: Some(PLAIN_INCOMPLETE),
+            navigation: NavigationReply::empty(scope),
         };
-        let mut scan = PlainScan {
-            paths: BinaryHeap::new(),
-            remaining: PLAIN_SCAN_LIMIT,
-            deadline: deadline - SCAN_RESPONSE_MARGIN,
-            incomplete: false,
-        };
-        scan.walk(scope, &scope.directory, &mut PathBuf::new(), 0);
+        let scan = DirectoryScan::read(scope, deadline - SCAN_RESPONSE_MARGIN, true);
+        let mut incomplete = scan.incomplete;
         let scope_key = scope.cwd.as_os_str().as_bytes();
         let mut digest = Sha256::new();
-        hash_piece(&mut digest, scope_key);
+        scope.hash_directory(&mut digest)?;
         let mut size = wire_size(&reply);
         let mut clipped = false;
-        for (display, path) in scan.paths.into_sorted_vec() {
+        for name in scan.files.into_sorted_vec() {
             if reply.files.len() == FILE_LIMIT {
                 clipped = true;
                 break;
             }
             if Instant::now() >= deadline {
-                scan.incomplete = true;
+                incomplete = true;
                 break;
             }
-            let Ok(Current::Regular(stamp, file)) = scope.inspect(&path) else {
-                scan.incomplete = true;
+            let path = Path::new(&name);
+            let Ok(Current::Regular(stamp, file)) = scope.inspect(path) else {
+                incomplete = true;
                 continue;
             };
             let Ok(probe) = Bounded::read_file(file, stamp, PROBE_LIMIT) else {
-                scan.incomplete = true;
+                incomplete = true;
                 continue;
             };
             let binary = probe.text().is_none();
             let row = FileRow {
-                id: file_id(scope_key, &path),
-                path: display,
+                id: file_id(scope_key, path),
+                path: name,
                 old_path: None,
                 status: "file",
                 staged_status: None,
@@ -3938,13 +4281,13 @@ impl ListReply {
                 clipped = true;
                 break;
             }
-            hash_piece(&mut digest, path.as_os_str().as_bytes());
+            hash_piece(&mut digest, row.path.as_bytes());
             Kind::Regular(stamp).hash(&mut digest);
             digest.update([u8::from(binary)]);
             reply.files.push(row);
         }
-        reply.truncated = scan.incomplete || clipped;
-        let reason = if scan.incomplete {
+        reply.truncated = incomplete || clipped;
+        let reason = if incomplete {
             PLAIN_INCOMPLETE
         } else if clipped {
             LIST_TRUNCATED
@@ -3958,76 +4301,107 @@ impl ListReply {
         for byte in digest.finalize() {
             write!(reply.revision, "{byte:02x}").expect("writing to a String cannot fail");
         }
-        reply
+        reply.navigation.populate(scan.directories, scan.incomplete);
+        Ok(reply)
     }
 }
 
-struct PlainScan {
-    paths: BinaryHeap<(String, PathBuf)>,
-    remaining: usize,
-    deadline: Instant,
-    incomplete: bool,
+#[derive(Serialize)]
+struct NavigationReply {
+    current_path: String,
+    directories: Vec<DirectoryRow>,
+    directories_truncated: bool,
+    can_go_up: bool,
 }
 
-impl PlainScan {
-    fn walk(&mut self, scope: &Scope, directory: &File, path: &mut PathBuf, depth: usize) {
-        let Ok(mut entries) = DirStream::open(directory) else {
-            self.incomplete = true;
-            return;
-        };
-        loop {
-            if self.remaining == 0 || Instant::now() >= self.deadline {
-                self.incomplete = true;
-                return;
-            }
-            let name = match entries.next() {
-                Ok(Some(name)) => name,
-                Ok(None) => return,
-                Err(_) => {
-                    self.incomplete = true;
-                    return;
-                }
-            };
-            self.remaining -= 1;
-            let bytes = name.to_bytes();
-            if matches!(bytes, b"." | b"..") || reserved(bytes) {
-                continue;
-            }
-            path.push(OsStr::from_bytes(bytes));
-            if scope
-                .relative(&scope.cwd, path.as_os_str().as_bytes())
-                .is_some()
-            {
-                match stat_at(directory, name) {
-                    Ok(stat) => match stat.st_mode & libc::S_IFMT {
-                        libc::S_IFDIR => {
-                            if depth < PLAIN_DEPTH_LIMIT
-                                && let Ok(dir) = open_at(directory, name, libc::O_DIRECTORY)
-                            {
-                                self.walk(scope, &dir, path, depth + 1);
-                            } else {
-                                self.incomplete = true;
-                            }
-                        }
-                        libc::S_IFREG if stat.st_nlink == 1 => self.add(path),
-                        _ => {}
-                    },
-                    Err(_) => self.incomplete = true,
-                }
-            }
-            path.pop();
+#[derive(Serialize)]
+struct DirectoryRow {
+    name: String,
+    dir: String,
+}
+
+impl NavigationReply {
+    fn empty(scope: &Scope) -> Self {
+        Self {
+            current_path: scope.current_path().to_owned(),
+            directories: Vec::new(),
+            directories_truncated: false,
+            can_go_up: !scope.current_path().is_empty(),
         }
     }
 
-    fn add(&mut self, path: &Path) {
-        // Keep the first sorted page regardless of the directory's entry order.
-        let candidate = (path.to_string_lossy().into_owned(), path.to_path_buf());
-        if self.paths.len() <= FILE_LIMIT {
-            self.paths.push(candidate);
-        } else if let Some(mut largest) = self.paths.peek_mut()
-            && candidate < *largest
+    fn populate(&mut self, directories: BinaryHeap<String>, incomplete: bool) {
+        self.directories_truncated = incomplete;
+        let mut size = 0;
+        for name in directories.into_sorted_vec() {
+            let dir = if self.can_go_up {
+                format!("{}/{name}", self.current_path)
+            } else {
+                name.clone()
+            };
+            let row = DirectoryRow { name, dir };
+            size += wire_size(&row) + usize::from(!self.directories.is_empty());
+            if self.directories.len() == DIRECTORY_LIMIT || size > DIRECTORY_LIST_LIMIT {
+                self.directories_truncated = true;
+                break;
+            }
+            self.directories.push(row);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirectoryScan {
+    files: BinaryHeap<String>,
+    directories: BinaryHeap<String>,
+    incomplete: bool,
+}
+
+impl DirectoryScan {
+    fn read(scope: &Scope, deadline: Instant, include_files: bool) -> Self {
+        let mut scan = Self::default();
+        let Ok(mut entries) = DirStream::open(&scope.directory) else {
+            scan.incomplete = true;
+            return scan;
+        };
+        for _ in 0..DIRECTORY_SCAN_LIMIT {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let name = match entries.next() {
+                Ok(Some(name)) => name,
+                Ok(None) => return scan,
+                Err(_) => break,
+            };
+            let Ok(display) = name.to_str() else {
+                continue;
+            };
+            if scope.relative(&scope.cwd, name.to_bytes()).is_none() {
+                continue;
+            }
+            match stat_at(&scope.directory, name) {
+                Ok(stat) => match stat.st_mode & libc::S_IFMT {
+                    libc::S_IFDIR => Self::add(&mut scan.directories, DIRECTORY_LIMIT, display),
+                    libc::S_IFREG if include_files && stat.st_nlink == 1 => {
+                        Self::add(&mut scan.files, FILE_LIMIT, display);
+                    }
+                    _ => {}
+                },
+                Err(_) => scan.incomplete = true,
+            }
+        }
+        scan.incomplete = true;
+        scan
+    }
+
+    fn add(paths: &mut BinaryHeap<String>, limit: usize, name: &str) {
+        // Keep one extra entry to detect clipping, regardless of scan order.
+        if paths.len() <= limit {
+            paths.push(name.to_owned());
+        } else if let Some(mut largest) = paths.peek_mut()
+            && name < largest.as_str()
         {
-            *largest = candidate;
+            *largest = name.to_owned();
         }
     }
 }
@@ -4055,16 +4429,13 @@ struct Snapshot<'a> {
 impl<'a> Snapshot<'a> {
     fn read(scope: &'a Scope, layout: &RepoLayout, session_id: &str, git: Git) -> Result<Self> {
         let repo = Repo::new(git, scope, layout)?;
-        let status = repo.status(&scope.cwd)?;
+        let status = repo.status(scope)?;
         let mut digest = Sha256::new();
         digest.update(REVISION_KEY.as_bytes());
         hash_piece(&mut digest, session_id.as_bytes());
         hash_piece(&mut digest, scope.id.as_bytes());
-        hash_piece(&mut digest, scope.cwd.as_os_str().as_bytes());
+        scope.hash_directory(&mut digest)?;
         hash_piece(&mut digest, &repo.head);
-        let directory = scope.directory.metadata()?;
-        digest.update(directory.dev().to_le_bytes());
-        digest.update(directory.ino().to_le_bytes());
         let mut entries = Vec::new();
         let mut incoming = None;
         let mut records = status.bytes.split_inclusive(|b| *b == 0);
@@ -4141,19 +4512,15 @@ impl<'a> Snapshot<'a> {
             if kind == Kind::Outside || untracked && kind == Kind::Missing {
                 continue;
             }
-            let old_path = match old.and_then(|path| scope.relative(&repo.root, path)) {
-                Some(old_path)
-                    if matches!(
-                        scope.inspect(&old_path)?.kind(),
-                        Kind::Regular(_) | Kind::Missing
-                    ) =>
-                {
-                    Some(old_path)
-                }
-                _ => None,
+            let source = if let Some(path) = old.and_then(|path| scope.relative(&repo.root, path)) {
+                let kind = scope.inspect(&path)?.kind();
+                matches!(kind, Kind::Regular(_) | Kind::Missing)
+                    .then_some(RenameSource { path, kind })
+            } else {
+                None
             };
             let redacted_source = if old.is_some() {
-                old_path.is_none()
+                source.is_none()
             } else if staged_status == Some("A")
                 && worktree_status.is_some()
                 && scope.cwd != repo.root
@@ -4181,17 +4548,20 @@ impl<'a> Snapshot<'a> {
             hash_piece(&mut digest, record);
             hash_piece(
                 &mut digest,
-                old_path
-                    .as_deref()
-                    .map_or(b"".as_slice(), |p| p.as_os_str().as_bytes()),
+                source
+                    .as_ref()
+                    .map_or(b"".as_slice(), |source| source.path.as_os_str().as_bytes()),
             );
+            if let Some(source) = &source {
+                source.kind.hash(&mut digest);
+            }
             digest.update([u8::from(redacted_source)]);
             kind.hash(&mut digest);
             entries.push(Entry {
                 display: path.to_string_lossy().into_owned(),
                 path,
                 redacted_source,
-                old_path,
+                source,
                 head: FileBlob::parse(modes[0], oids[0]),
                 index: FileBlob::parse(modes[1], oids[1]),
                 worktree_mode: file_mode(modes[2]),
@@ -4239,9 +4609,9 @@ impl<'a> Snapshot<'a> {
             id: file_id(self.revision.as_bytes(), &entry.path),
             path: entry.display.clone(),
             old_path: entry
-                .old_path
+                .source
                 .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
+                .map(|source| source.path.to_string_lossy().into_owned()),
             status: entry.status,
             staged_status: entry.status(DiffSide::Staged),
             worktree_status: entry.status(DiffSide::Worktree),
@@ -4260,11 +4630,11 @@ impl<'a> Snapshot<'a> {
     fn respond(&self, detail: Option<DetailRequest>) -> Result<Response> {
         match detail {
             Some(request) => Ok(self.detail(request)?.into_response()),
-            None => Ok(Json(self.list().0).into_response()),
+            None => Ok(Json(self.list(true).0).into_response()),
         }
     }
 
-    fn list(&self) -> (ListReply, Vec<(&Entry, SideStats)>) {
+    fn list(&self, include_directories: bool) -> (ListReply, Vec<(&Entry, SideStats)>) {
         let scope = self.scope.info();
         let conflict_count = self
             .entries
@@ -4272,7 +4642,11 @@ impl<'a> Snapshot<'a> {
             .take_while(|entry| entry.unmerged)
             .count();
         let mut list = ListReply {
-            source: "working_tree",
+            source: if self.scope.navigation.is_some() {
+                "git"
+            } else {
+                "working_tree"
+            },
             root_label: scope.label.clone(),
             scope,
             git_available: true,
@@ -4281,11 +4655,14 @@ impl<'a> Snapshot<'a> {
             conflict_count: (conflict_count > 0).then_some(conflict_count),
             truncated: true,
             reason: Some(LIST_TRUNCATED),
+            navigation: NavigationReply::empty(self.scope),
         };
         // Stats are optional; reserve a margin to return the inventory if Git times out.
         let git = Git {
             deadline: self.repo.git.deadline - SCAN_RESPONSE_MARGIN,
         };
+        let scan =
+            include_directories.then(|| DirectoryScan::read(self.scope, git.deadline, false));
         let candidates = &self.entries[..self.entries.len().min(FILE_LIMIT)];
         let blobs = self
             .repo
@@ -4328,6 +4705,9 @@ impl<'a> Snapshot<'a> {
         }
         list.truncated = entries.len() < self.entries.len();
         list.reason = list.truncated.then_some(LIST_TRUNCATED);
+        if let Some(scan) = scan {
+            list.navigation.populate(scan.directories, scan.incomplete);
+        }
         (list, entries)
     }
 
@@ -4338,24 +4718,18 @@ impl<'a> Snapshot<'a> {
         Ok(())
     }
 
-    fn verify_index_targets(&self, targets: &FastSet<&Path>) -> Result<()> {
+    fn verify_index_targets(&self, paths: &FastMap<PathBuf, Kind>) -> Result<()> {
         // Git will evict index entries involved in a file/directory conflict,
         // even with exact pathspecs. Check the pinned index, including parents
         // above a nested session cwd, for implicit changes to unselected paths.
-        let prefix = self
-            .scope
-            .cwd
-            .strip_prefix(&self.repo.root)
-            .map_err(|_| Failure::Cwd)?;
-        let paths: FastSet<_> = targets.iter().map(|path| prefix.join(path)).collect();
         let ancestors: FastSet<_> = paths
-            .iter()
+            .keys()
             .flat_map(|path| path.ancestors().skip(1))
             .collect();
-        let prefixes: FastSet<_> = paths.iter().filter_map(|path| path.iter().next()).collect();
+        let prefixes: FastSet<_> = paths.keys().filter_map(|path| path.iter().next()).collect();
         let tracked = self.repo.git.run(
             self.repo
-                .command(&self.repo.root)
+                .root_command()
                 .args(["ls-files", "--cached", "-z", "--"])
                 .args(prefixes),
             STATUS_LIMIT,
@@ -4370,12 +4744,12 @@ impl<'a> Snapshot<'a> {
             let path = Path::new(OsStr::from_bytes(
                 record.strip_suffix(b"\0").ok_or(Failure::Git)?,
             ));
-            if !paths.contains(path)
+            if !paths.contains_key(path)
                 && (ancestors.contains(path)
                     || path
                         .ancestors()
                         .skip(1)
-                        .any(|parent| paths.contains(parent)))
+                        .any(|parent| paths.contains_key(parent)))
             {
                 return Err(Failure::ChangesPathConflict);
             }
@@ -4385,7 +4759,7 @@ impl<'a> Snapshot<'a> {
 
     fn detail(&self, request: DetailRequest) -> Result<Json<DetailReply>> {
         self.require_revision(request.revision.as_deref())?;
-        let (list, entries) = self.list();
+        let (list, entries) = self.list(false);
         let Some((row, (entry, stats))) = list
             .files
             .into_iter()
@@ -4631,6 +5005,11 @@ fn untracked_line_stats(mut file: File, stamp: Stamp, git: Git) -> Result<LineSt
         return Err(Failure::Stale);
     }
     Ok(stats)
+}
+
+fn is_git_revision(revision: &str) -> bool {
+    base64::encoded_len(32, false) == Some(revision.len())
+        && URL_SAFE_NO_PAD.decode(revision).is_ok()
 }
 
 fn file_id(scope_key: &[u8], path: &Path) -> String {

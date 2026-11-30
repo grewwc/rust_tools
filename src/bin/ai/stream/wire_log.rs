@@ -39,8 +39,7 @@ use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::ai::{
-    driver::runtime_ctx,
-    tools::storage::file_store::current_session_assets_dir,
+    driver::runtime_ctx, tools::storage::file_store::current_session_assets_dir,
     types::StreamOutcome,
 };
 
@@ -221,7 +220,10 @@ impl StreamWireLog {
             "response.output_item.added" => self.capture_item("added", payload),
             "response.output_item.done" => self.capture_item("done", payload),
             "response.output_text.done" => self.capture_output_text_done(payload),
-            "response.completed" | "response.incomplete" | "response.failed" | "response.error"
+            "response.completed"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.error"
             | "error" => {
                 if self.terminal.is_none() {
                     self.terminal = Some(RawNote {
@@ -309,7 +311,9 @@ impl StreamWireLog {
         line.push('\n');
         let _ = std::fs::create_dir_all(&dir);
         rotate_if_large(&path);
-        let _guard = APPEND_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = APPEND_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = file.write_all(line.as_bytes());
         }
@@ -384,7 +388,9 @@ impl StreamWireLog {
             let _ = std::fs::create_dir_all(parent);
         }
         rotate_if_large(&path);
-        let _guard = APPEND_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = APPEND_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             // One `write_all` per line, under O_APPEND, keeps records intact
             // when parallel sub-agent streams share the file.
@@ -484,7 +490,10 @@ impl ItemNote {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let status = item.get("status").and_then(Value::as_str).map(str::to_string);
+        let status = item
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let name = item.get("name").and_then(Value::as_str).map(str::to_string);
         let chars = match item_type.as_str() {
             "message" => item.get("content").and_then(Value::as_array).map(|parts| {
@@ -545,7 +554,11 @@ fn outcome_label(outcome: StreamOutcome) -> &'static str {
 fn is_terminal_event(label: &str) -> bool {
     matches!(
         label,
-        "response.completed" | "response.incomplete" | "response.failed" | "response.error" | "error"
+        "response.completed"
+            | "response.incomplete"
+            | "response.failed"
+            | "response.error"
+            | "error"
     )
 }
 
@@ -585,7 +598,10 @@ fn capture_terminal_fields(value: &Value, log: &mut StreamWireLog) {
         }
     }
     if log.terminal_details.is_none() {
-        if let Some(details) = body.get("incomplete_details").filter(|details| !details.is_null()) {
+        if let Some(details) = body
+            .get("incomplete_details")
+            .filter(|details| !details.is_null())
+        {
             log.terminal_details = Some(cap_text(&details.to_string(), MAX_DETAILS_BYTES));
         }
     }
@@ -597,9 +613,11 @@ fn capture_terminal_fields(value: &Value, log: &mut StreamWireLog) {
 }
 
 fn capture_usage(value: &Value, log: &mut StreamWireLog) {
-    let usage = value
-        .get("usage")
-        .or_else(|| value.get("response").and_then(|response| response.get("usage")));
+    let usage = value.get("usage").or_else(|| {
+        value
+            .get("response")
+            .and_then(|response| response.get("usage"))
+    });
     if let Some(usage) = usage.filter(|usage| !usage.is_null()) {
         log.usage = Some(usage.clone());
     }
@@ -711,7 +729,10 @@ mod tests {
             Some("response.output_item.added"),
             r#"{"output_index":0,"item":{"id":"rs_1","type":"reasoning","status":"in_progress"}}"#,
         );
-        log.observe(Some("response.reasoning_text.delta"), r#"{"delta":"think"}"#);
+        log.observe(
+            Some("response.reasoning_text.delta"),
+            r#"{"delta":"think"}"#,
+        );
         log.observe(
             Some("response.output_item.done"),
             r#"{"output_index":0,"item":{"id":"rs_1","type":"reasoning","status":"completed"}}"#,
@@ -729,7 +750,10 @@ mod tests {
         let value = log.to_value(1);
         assert_eq!(value["terminal"]["event"], "response.completed");
         assert!(
-            value["terminal"]["raw"].as_str().unwrap().contains("\"usage\""),
+            value["terminal"]["raw"]
+                .as_str()
+                .unwrap()
+                .contains("\"usage\""),
             "terminal raw must keep the usage block: {}",
             value["terminal"]["raw"]
         );
@@ -753,7 +777,10 @@ mod tests {
     #[test]
     fn unnamed_chat_chunks_are_classified_and_usage_captured() {
         let mut log = test_log();
-        log.observe(None, r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#);
+        log.observe(
+            None,
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+        );
         log.observe(
             None,
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0}]},"finish_reason":null}]}"#,
@@ -804,7 +831,11 @@ mod tests {
         log.observe(Some("response.completed"), &big);
         let value = log.to_value(3);
         let raw = value["terminal"]["raw"].as_str().unwrap();
-        assert!(raw.len() < 2 * MAX_TERMINAL_RAW_BYTES, "raw capped: {}", raw.len());
+        assert!(
+            raw.len() < 2 * MAX_TERMINAL_RAW_BYTES,
+            "raw capped: {}",
+            raw.len()
+        );
         assert!(raw.contains("truncated"));
     }
 
@@ -814,7 +845,9 @@ mod tests {
         for index in 0..(MAX_ITEMS + 5) {
             log.observe(
                 Some("response.output_item.added"),
-                &format!(r#"{{"output_index":{index},"item":{{"type":"function_call","name":"t"}}}}"#),
+                &format!(
+                    r#"{{"output_index":{index},"item":{{"type":"function_call","name":"t"}}}}"#
+                ),
             );
         }
         assert_eq!(log.items.len(), MAX_ITEMS);
@@ -827,7 +860,10 @@ mod tests {
     #[test]
     fn outcome_note_is_recorded_when_enabled() {
         let mut log = test_log();
-        log.observe(Some("response.completed"), r#"{"response":{"status":"completed"}}"#);
+        log.observe(
+            Some("response.completed"),
+            r#"{"response":{"status":"completed"}}"#,
+        );
         log.note_outcome(WireOutcomeNote {
             outcome: StreamOutcome::Completed,
             truncated_by_length: false,

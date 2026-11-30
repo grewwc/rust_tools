@@ -526,13 +526,11 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
   margin-top:5px; padding-top:6px; border-top:1px dashed var(--line);
 }
 .msg .task-output .task-error { color:var(--err); }
-/* The raw task-tool card keeps its Arguments and exact output, but hides the
-   duplicated structured preview when the dedicated subagents card follows. */
-.msg.asst[data-task-raw-tool="true"][data-task-merged="true"]:has(+ .msg.asst[data-subagents="true"]) > .task-output { display:none; }
-/* Desktop merges completed cards into .execution-items, so there the dedicated
-   card is a later sibling rather than an adjacent one; keep the hide scoped to
-   that one group so an unrelated card elsewhere never hides task details. */
-.execution-items > .msg.asst[data-task-raw-tool="true"][data-task-merged="true"]:has(~ .msg.asst[data-subagents="true"]) > .task-output { display:none; }
+/* The raw task-tool card keeps its Arguments and exact output. The structured
+   preview is only a duplicate of the dedicated subagents card, which is the
+   single progress display: it moves to the latest progress boundary and into
+   completed groups, so the hide must not depend on where that card sits now. */
+.msg.asst[data-task-raw-tool="true"][data-task-merged="true"] > .task-output { display:none; }
 /* A long raw payload stays fully reachable by scrolling instead of pushing the
    rest of the turn off-screen. */
 .msg.asst[data-task-raw-tool="true"] > details[open] > .prog {
@@ -1185,11 +1183,23 @@ button:active:not(:disabled) { filter:brightness(.96); }
   @media (hover:hover) {
     #sessions li:hover .mk { opacity:1; pointer-events:auto; }
   }
-  /* Reserved action space keeps group labels steady during hover and keyboard focus. */
+  /* Group actions appear on hover or focus and take no width while idle, so the
+     group name gets the whole row instead of being cut by invisible controls. */
   @media (hover:hover) and (pointer:fine) {
-    #sessions .session-group-new, #sessions .session-group-menu { opacity:0; pointer-events:none; }
+    #sessions .session-group-new, #sessions .session-group-menu {
+      width:0; min-width:0; padding-inline:0; border:0; overflow:hidden;
+      opacity:0; pointer-events:none;
+    }
     #sessions .session-group-head:hover .session-group-new, #sessions .session-group-head:hover .session-group-menu,
-    #sessions .session-group-head:focus-within .session-group-new, #sessions .session-group-head:focus-within .session-group-menu { opacity:1; pointer-events:auto; }
+    #sessions .session-group-head:focus-within .session-group-new, #sessions .session-group-head:focus-within .session-group-menu,
+    #sessions .session-group-new:focus-visible, #sessions .session-group-menu:focus-visible {
+      width:auto; padding:2px 4px; overflow:visible;
+      opacity:1; pointer-events:auto;
+    }
+    #sessions .session-group-head:hover .session-group-new,
+    #sessions .session-group-head:focus-within .session-group-new { min-width:44px; }
+    #sessions .session-group-head:hover .session-group-menu,
+    #sessions .session-group-head:focus-within .session-group-menu { min-width:24px; }
   }
   #sessionactionspanel {
     top:50%; bottom:auto; transform:translateY(-50%); padding:16px;
@@ -1720,16 +1730,23 @@ button:active:not(:disabled) { filter:brightness(.96); }
   background:var(--field); font-size:13px; text-align:start;
 }
 #changes-scope-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-#changes-scope-options {
-  position:absolute; z-index:1; inset-inline:0; top:calc(100% + 4px);
+/* Scroll the search and results together so both are reachable in a short popup. */
+#changes-scope-popup {
+  position:absolute; z-index:1; inset-inline:0; top:calc(100% + 4px); box-sizing:border-box;
   max-height:min(16rem, var(--scope-room, 100vh)); overflow-y:auto; overscroll-behavior:contain;
   padding:3px; border:1px solid var(--line); border-radius:8px; background:var(--panel); box-shadow:var(--shadow-panel);
 }
-#changes-scope-options.above { top:auto; bottom:calc(100% + 4px); }
+#changes-scope-popup.above { top:auto; bottom:calc(100% + 4px); }
+#changes-scope-search { display:block; width:100%; min-height:32px; margin-bottom:3px; padding:4px 8px; box-sizing:border-box; font-size:13px; }
+#changes-scope-empty { margin:0; }
+#changes-scope-empty:not(:empty) { padding:5px 8px; }
 #changes-scope-options button {
-  display:block; width:100%; min-height:32px; padding:5px 8px; border-color:transparent;
+  display:flex; flex-direction:column; align-items:flex-start; gap:1px;
+  width:100%; min-height:32px; padding:5px 8px; border-color:transparent;
   background:transparent; font-size:13px; text-align:start; overflow-wrap:anywhere;
 }
+.changes-scope-option-name, .changes-scope-branch { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.changes-scope-branch { color:var(--dim); font-size:11px; }
 #changes [data-changes-ref]:not(button) { cursor:context-menu; }
 #changes-copy-ref, #changes-copy-status {
   position:absolute; z-index:2; border-radius:8px; background:var(--panel); color:var(--fg); box-shadow:var(--shadow-panel);
@@ -1754,7 +1771,17 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-rename-arrow { flex:none; color:var(--acc-soft-2); }
 .changes-count { flex:none; padding:0 6px; border:1px solid var(--line); border-radius:999px; font-size:11px; color:var(--dim); font-variant-numeric:tabular-nums; }
 .changes-scroll { flex:1; min-height:0; overflow:auto; overscroll-behavior:contain; }
-#changes-files, #changes-commits, .changes-file-group ul { list-style:none; margin:0; padding:6px; }
+#changes-files, #changes-commits, #changes-directories, .changes-file-group ul { list-style:none; margin:0; padding:6px; }
+#changes-directory-nav {
+  display:flex; align-items:center; flex:none; flex-wrap:wrap; gap:6px; padding:3px 8px; border-bottom:1px solid var(--line);
+}
+#changes-breadcrumbs { display:flex; align-items:center; flex:1 1 auto; gap:3px; min-width:0; overflow-x:auto; }
+#changes-directory-nav .changes-control { min-height:30px; padding:0 6px; font-size:12px; }
+#changes-breadcrumbs .changes-control {
+  display:block; flex:none; max-width:14em; overflow:hidden; text-overflow:ellipsis; white-space:pre;
+}
+#changes-breadcrumbs .changes-control[aria-current="location"] { color:var(--acc-soft); }
+#changes-breadcrumbs > span { color:var(--dim); }
 .changes-file-group h4 {
   display:flex; align-items:center; gap:6px; margin:0; padding:7px 14px 0;
   color:var(--dim); font-size:12px; font-weight:600;
@@ -1901,11 +1928,39 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #changes-title { font-size:20px; }
   #changes-modes .changes-control { min-height:40px; padding-inline:5px; font-size:12px; }
   .changes-refresh-label { display:none; }
-  .changes-stage-action { min-height:36px; }
+  .changes-stage-action, #changes-directory-nav .changes-control { min-height:36px; }
   #changes-body { grid-template-columns:minmax(0,1fr); }
   #changes-listpane { border-right:0; }
-  #changes-scope, #changes-scope-options button { min-height:44px; font-size:16px; }
+  #changes-scope, #changes-scope-search, #changes-scope-options button { min-height:44px; font-size:16px; }
   #changes-commit-message { font-size:16px; }
+}
+</style>
+<style id="changes-stage-emphasis">
+/* Staged and unstaged sections need a visible side cue without changing their
+   labels or the compact list geometry. Tokens keep all three themes coherent. */
+#changes-file-groups > .changes-file-group[data-side] { border-top:1px solid var(--line); }
+#changes-file-groups > .changes-file-group[data-side]:first-of-type { border-top:0; }
+#changes-file-groups > .changes-file-group[data-side="staged"] { --changes-side:var(--ok); }
+#changes-file-groups > .changes-file-group[data-side="unstaged"] { --changes-side:var(--mark); }
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-head {
+  gap:2px 8px;
+  padding:9px 12px 7px;
+  border-inline-start:3px solid var(--changes-side);
+  background:linear-gradient(90deg, color-mix(in srgb, var(--changes-side) 14%, transparent), transparent 72%);
+}
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-head h4 {
+  color:var(--fg); font-size:13px; font-weight:700; letter-spacing:.01em;
+}
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-head h4 > .changes-count {
+  min-inline-size:26px; padding:1px 7px; border-color:var(--changes-side);
+  background:color-mix(in srgb, var(--changes-side) 16%, transparent);
+  color:var(--changes-side); font-size:11px; font-weight:700;
+}
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-action {
+  border-color:var(--changes-side); background:var(--surface-2); color:var(--fg); font-weight:600;
+}
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-action:not(:disabled):hover {
+  background:var(--changes-side); color:var(--bg);
 }
 </style>
 </head>
@@ -2185,11 +2240,23 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="changes-scope-control" hidden>
 <label id="changes-scope-label" for="changes-scope">Worktree</label>
 <button id="changes-scope" type="button" aria-haspopup="listbox" aria-controls="changes-scope-options" aria-expanded="false" aria-labelledby="changes-scope-label changes-scope-name"><span id="changes-scope-name"></span><span aria-hidden="true">▾</span></button>
-<div id="changes-scope-options" role="listbox" aria-labelledby="changes-scope-label" hidden></div>
+<div id="changes-scope-popup" hidden>
+<input id="changes-scope-search" type="search" aria-label="Search branches or worktrees" placeholder="Search branches or worktrees…" aria-controls="changes-scope-options" autocomplete="off" autocapitalize="none" spellcheck="false"/>
+<div id="changes-scope-options" role="listbox" aria-labelledby="changes-scope-label"></div>
+<p id="changes-scope-empty" role="status"></p>
 </div>
 </div>
+</div>
+<nav id="changes-directory-nav" aria-label="Changes directory" hidden>
+<button id="changes-up" class="changes-control" type="button" hidden>↑ Up</button>
+<div id="changes-breadcrumbs"></div>
+<button id="changes-folders" class="changes-control" type="button" aria-expanded="false" hidden>Folders</button>
+<button id="changes-hidden" class="changes-control" type="button" aria-pressed="false" hidden>Show hidden</button>
+</nav>
 <div id="changes-list-scroll" class="changes-scroll">
 <p id="changes-list-warning" class="changes-notice changes-warning" role="status" hidden></p>
+<p id="changes-directories-warning" class="changes-notice changes-warning" role="status" hidden></p>
+<ul id="changes-directories" aria-label="Directories" hidden></ul>
 <div id="changes-scope-notice" class="changes-notice changes-warning" hidden>
 <p id="changes-scope-note" role="status"></p>
 <button id="changes-show-current" class="changes-control" type="button" aria-describedby="changes-scope-note" hidden>Show current</button>
@@ -2217,7 +2284,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <h4 id="changes-conflicts-title">Conflicts <span id="changes-conflicts-count" class="changes-count"></span></h4>
 <ul id="changes-conflicts-files"></ul>
 </section>
-<section class="changes-file-group" aria-labelledby="changes-staged-title">
+<section class="changes-file-group" data-side="staged" aria-labelledby="changes-staged-title">
 <div class="changes-stage-head">
 <input id="changes-staged-select-all" class="changes-stage-check" type="checkbox" aria-label="Select all staged files" disabled />
 <h4 id="changes-staged-title">Staged <span id="changes-staged-count" class="changes-count"></span></h4>
@@ -2226,7 +2293,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 <ul id="changes-staged-files"></ul>
 </section>
-<section class="changes-file-group" aria-labelledby="changes-unstaged-title">
+<section class="changes-file-group" data-side="unstaged" aria-labelledby="changes-unstaged-title">
 <div class="changes-stage-head">
 <input id="changes-unstaged-select-all" class="changes-stage-check" type="checkbox" aria-label="Select all unstaged files" disabled />
 <h4 id="changes-unstaged-title">Unstaged <span id="changes-unstaged-count" class="changes-count"></span></h4>
@@ -2972,14 +3039,21 @@ function changesSessionPath(view) { return "/sessions/" + encodeURIComponent(vie
 async function fetchChanges(view, suffix, signal) {
   return (await api(changesSessionPath(view) + "/changes" + suffix, { signal, cache: "no-store" })).json();
 }
-function changesScopeParam(view, separator) {
-  return view.scope ? separator + "scope=" + encodeURIComponent(view.scope.id) : "";
+function changesDirParam(view, separator) {
+  return view.dir ? separator + "dir=" + encodeURIComponent(view.dir) : "";
+}
+function matchesChangesDirectory(data, dir) {
+  return Array.isArray(data?.directories) ? data.current_path === dir : !dir;
+}
+function changesSnapshotParams(view, separator) {
+  const scope = view.scope ? separator + "scope=" + encodeURIComponent(view.scope.id) : "";
+  return scope + changesDirParam(view, scope ? "&" : separator);
 }
 async function requestChanges(view, pane, suffix, render) {
   abortChangesRequest(view);
-  const seq = view.requestSeq, controller = new AbortController();
+  const seq = view.requestSeq, dir = view.dir, controller = new AbortController();
   view.request = { pane, controller };
-  const current = () => currentChangesView(view) && view.requestSeq === seq;
+  const current = () => currentChangesView(view) && view.requestSeq === seq && view.dir === dir;
   try {
     const data = await fetchChanges(view, suffix, controller.signal);
     if (!current()) return;
@@ -3004,7 +3078,7 @@ async function requestChanges(view, pane, suffix, render) {
       return;
     }
     if (pane === "list") {
-      if (view.scope && error.status === 400 && !error.code) {
+      if (!dir && view.scope && error.status === 400 && !error.code) {
         view.scopes = [];
         return fallbackChangesScope(view);
       }
@@ -3134,52 +3208,84 @@ function focusChangesScopePicker() {
   const picker = $("changes-scope");
   (picker.closest("[hidden]") ? $("changes-refresh") : picker).focus({ preventScroll: true });
 }
-function closeChangesScopePicker() {
-  const options = $("changes-scope-options");
-  if (options.hidden) return false;
-  if (options.contains(changesCopyTarget)) closeChangesRefMenu();
-  if (options.contains(document.activeElement)) focusChangesScopePicker();
-  options.hidden = true;
+function closeChangesScopePicker(restoreFocus = false) {
+  const popup = $("changes-scope-popup"), search = $("changes-scope-search");
+  if (popup.hidden) return false;
+  if (popup.contains(changesCopyTarget)) closeChangesRefMenu();
+  if (restoreFocus || popup.contains(document.activeElement)) focusChangesScopePicker();
+  popup.hidden = true;
   $("changes-scope").setAttribute("aria-expanded", "false");
+  if (search.value) {
+    search.value = "";
+    if (changesView) renderChangesScopeOptions(changesView);
+  }
   return true;
 }
-function openChangesScopePicker() {
-  const picker = $("changes-scope"), options = $("changes-scope-options");
-  if (!options.hidden || picker.closest("[hidden]")) return;
+function positionChangesScopePicker() {
+  const popup = $("changes-scope-popup");
+  if (popup.hidden) return;
   const panel = $("changes-panel").getBoundingClientRect(), control = $("changes-scope-control").getBoundingClientRect();
   const below = panel.bottom - control.bottom, above = control.top - panel.top;
-  options.style.removeProperty("--scope-room");
-  options.hidden = false;
-  const up = below < options.offsetHeight + 8 && above > below;
-  options.classList.toggle("above", up);
-  options.style.setProperty("--scope-room", Math.max(0, (up ? above : below) - 8) + "px");
+  popup.style.removeProperty("--scope-room");
+  const up = below < popup.offsetHeight + 8 && above > below;
+  popup.classList.toggle("above", up);
+  popup.style.setProperty("--scope-room", Math.max(0, (up ? above : below) - 8) + "px");
+}
+function openChangesScopePicker(focusSearch = true) {
+  const picker = $("changes-scope"), popup = $("changes-scope-popup");
+  if (!popup.hidden || picker.closest("[hidden]")) return;
+  popup.hidden = false;
+  positionChangesScopePicker();
+  popup.scrollTop = 0;
   picker.setAttribute("aria-expanded", "true");
-  ([...options.children].find((option) => option.value === picker.value) || options.firstElementChild)?.focus();
+  if (focusSearch) $("changes-scope-search").focus({ preventScroll: true });
 }
 function activeChangesScope(view) { return view.scope || view.scopes.find((scope) => scope.current); }
 function changesScopeName(scope) { return scope.label + (scope.current ? " (current)" : ""); }
-function renderChangesScopePicker(view) {
-  const picker = $("changes-scope"), control = $("changes-scope-control"), options = $("changes-scope-options");
-  const active = activeChangesScope(view);
-  const path = (active?.current === false ? active.path : view.currentPath || active?.path) || "—";
-  $("changes-directory-path").textContent = $("changes-directory").title = path;
+function updateChangesCurrentScopePath(view, path) {
+  if (!path) return;
+  if (!view.dir) view.currentScopePath = path;
+  else {
+    // ScopeInfo.path describes the selected directory; keep the session root separately.
+    const suffix = "/" + view.dir;
+    if (path.endsWith(suffix)) view.currentScopePath = path.slice(0, -suffix.length) || "/";
+  }
+}
+function changesScopePickerEntries(view, active = activeChangesScope(view)) {
   const catalogSelection = active && view.scopes.find((scope) => scope.id === active.id);
-  const scopes = active && !catalogSelection ? [...view.scopes, active] : view.scopes;
-  const selected = catalogSelection || active;
-  closeChangesScopePicker();
-  control.hidden = scopes.length < 2;
-  if (control.hidden && control.contains(changesCopyTarget)) closeChangesRefMenu();
-  if (control.hidden && document.activeElement === picker) focusChangesScopePicker();
+  return {
+    scopes: active && !catalogSelection ? [...view.scopes, active] : view.scopes,
+    selected: catalogSelection || active,
+  };
+}
+function rankChangesScopes(scopes, query) {
+  if (!query) return scopes;
+  const matches = [];
+  for (const [order, scope] of scopes.entries()) {
+    const fields = [scope.label, scope.path];
+    if (scope.branch) fields.push(scope.branch);
+    if (scope.current) fields.push("current");
+    const ranks = fields.map((field) => argumentNameMatchRank(query, field)).filter((rank) => rank >= 0);
+    if (ranks.length) matches.push({ scope, rank: Math.min(...ranks), order });
+  }
+  return matches.sort((a, b) => a.rank - b.rank || a.order - b.order).map(({ scope }) => scope);
+}
+function renderChangesScopeOptions(view, { scopes, selected } = changesScopePickerEntries(view)) {
+  const options = $("changes-scope-options");
+  const query = $("changes-scope-search").value.trim().replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const matches = rankChangesScopes(scopes, query);
   options.textContent = "";
-  for (const scope of scopes) {
+  for (const scope of matches) {
     const option = document.createElement("button");
     option.type = "button";
     option.tabIndex = -1;
     option.setAttribute("role", "option");
-    option.setAttribute("aria-selected", String(scope.id === active?.id));
+    option.setAttribute("aria-selected", String(scope.id === selected?.id));
     option.value = scope.id;
-    option.textContent = changesScopeName(scope);
-    option.title = scope.current ? view.currentPath || scope.path : scope.path;
+    option.textContent = "";
+    option.append(changesSpan(changesScopeName(scope), "changes-scope-option-name"));
+    if (scope.branch) option.append(changesSpan(scope.branch, "changes-scope-branch"));
+    option.title = [scope.current ? view.currentScopePath || scope.path : scope.path, scope.branch].filter(Boolean).join("\n");
     setChangesRefName(option, scope.label);
     option.onclick = () => {
       closeChangesScopePicker();
@@ -3187,8 +3293,25 @@ function renderChangesScopePicker(view) {
     };
     options.appendChild(option);
   }
+  options.hidden = !matches.length;
+  $("changes-scope-empty").textContent = query && !matches.length ? "No matching branches or worktrees" : "";
+}
+function renderChangesScopePicker(view) {
+  const picker = $("changes-scope"), control = $("changes-scope-control");
+  const active = activeChangesScope(view);
+  const rootPath = view.currentScopePath || (!view.dir && active?.path);
+  const browsedPath = view.dir && (rootPath ? rootPath.replace(/\/$/, "") + "/" : "./") + view.dir;
+  const path = (active?.current === false ? active.path : browsedPath || rootPath) || "—";
+  $("changes-directory-path").textContent = $("changes-directory").title = path;
+  const entries = changesScopePickerEntries(view, active);
+  closeChangesScopePicker();
+  control.hidden = entries.scopes.length < 2;
+  if (control.hidden && control.contains(changesCopyTarget)) closeChangesRefMenu();
+  if (control.hidden && document.activeElement === picker) focusChangesScopePicker();
+  renderChangesScopeOptions(view, entries);
   picker.value = active?.id || "";
   picker.title = active ? path : "";
+  const selected = entries.selected;
   $("changes-scope-name").textContent = selected ? changesScopeName(selected) : "";
   setChangesRefName(picker, selected?.label);
 }
@@ -3200,16 +3323,20 @@ function setChangesScopeNotice(text, showCurrent = false) {
   note.replaceChildren(...(Array.isArray(text) ? text : [text]));
   button.hidden = !showCurrent;
 }
-function selectChangesScope(view, scope, notice = "", showCurrent = false, refreshScopes = false) {
-  if (!currentChangesView(view) || scope?.id === view.scope?.id) return;
-  const keepPickerFocus = view.detail && document.activeElement === $("changes-scope");
+function clearChangesTargetState(view) {
   if (view.detail) backToChangesList(view);
   view.file = view.lastFile = null;
-  view.scope = scope;
   clearChangesStageSelection(view);
   setChangesStageNotice("");
   resetChangesCommitPanel(view);
   if (view.mode === "working") renderChangesSelection(view);
+}
+function selectChangesScope(view, scope, notice = "", showCurrent = false, refreshScopes = false) {
+  if (!currentChangesView(view) || scope?.id === view.scope?.id) return;
+  const keepPickerFocus = view.detail && document.activeElement === $("changes-scope");
+  view.scope = scope;
+  view.dir = "";
+  clearChangesTargetState(view);
   renderChangesScopePicker(view);
   if (keepPickerFocus) focusChangesScopePicker();
   setChangesScopeNotice(notice, showCurrent);
@@ -3230,7 +3357,7 @@ function fallbackChangesScope(view, refreshScopes = false) {
   return selectChangesScope(view, null, notice, false, refreshScopes);
 }
 function renderChangesEmptyList(view, autoSelect = false) {
-  const dirty = view.scope?.current === false ? [] : view.scopes.filter((scope) => !scope.current && scope.changed === true);
+  const dirty = view.dir || view.scope?.current === false ? [] : view.scopes.filter((scope) => !scope.current && scope.changed === true);
   const current = view.scope?.current ? view.scope : view.scopes.find((scope) => scope.current);
   if (autoSelect && current && dirty.length === 1) {
     const scope = dirty[0];
@@ -3255,7 +3382,8 @@ function renderChangesEmptyList(view, autoSelect = false) {
   choices.hidden = false;
 }
 async function loadChangesScopes(view, autoSelect = false) {
-  if (!currentChangesView(view) || view.scopesRequest) return;
+  // The catalog describes the session root, not the Git status of a browsed directory.
+  if (!currentChangesView(view) || view.dir || view.scopesRequest) return;
   // Discovery runs alongside selection without replacing the list/diff request.
   const controller = view.scopesRequest = new AbortController();
   setChangesStatus("scopes", view.gitAvailable === false ? "" : "Checking worktrees…");
@@ -3276,7 +3404,7 @@ async function loadChangesScopes(view, autoSelect = false) {
     return;
   }
   const current = catalog.scopes.find((scope) => scope.current || scope.is_current);
-  view.currentPath = catalog.current_path || current?.path || view.currentPath;
+  view.currentScopePath = catalog.current_path || current?.path || view.currentScopePath;
   const complete = catalog.truncated === false;
   const status = complete ? "" : changesNote("Worktree scan incomplete.", catalog.reason);
   if (restoreId) {
@@ -3319,6 +3447,91 @@ function changesSpan(text, className) {
   span.className = className;
   span.textContent = text;
   return span;
+}
+function canNavigateChangesDirectories(view) {
+  return view.directoryNavigation && view.mode === "working" && view.scope?.current !== false;
+}
+function selectChangesDirectory(view, dir) {
+  if (!currentChangesView(view) || !canNavigateChangesDirectories(view) || view.dir === dir) return;
+  view.directoriesOpen = false;
+  view.dir = dir;
+  clearChangesTargetState(view);
+  setChangesScopeNotice("");
+  renderChangesScopePicker(view);
+  const pending = loadChanges(view);
+  const breadcrumbs = $("changes-breadcrumbs").children;
+  breadcrumbs[breadcrumbs.length - 1]?.focus();
+  return pending;
+}
+function renderChangesDirectories(view) {
+  const nav = $("changes-directory-nav"), up = $("changes-up");
+  const breadcrumbs = $("changes-breadcrumbs"), rows = $("changes-directories");
+  const toggle = $("changes-folders"), hidden = $("changes-hidden");
+  const active = document.activeElement, activePrefix = breadcrumbs.contains(active) ? active.value : null;
+  const available = canNavigateChangesDirectories(view), directories = available ? view.list?.directories || [] : [];
+  if (!available && nav.contains(active)) $("changes-refresh").focus({ preventScroll: true });
+  nav.hidden = !available;
+  up.hidden = !available || !view.dir || view.list?.can_go_up === false;
+  breadcrumbs.textContent = "";
+  rows.textContent = "";
+  if (!available) {
+    rows.hidden = true;
+    toggle.hidden = true;
+    hidden.hidden = true;
+    changesText("changes-directories-warning", "");
+    return;
+  }
+
+  const hiddenTotal = directories.filter(({ name }) => name.startsWith(".")).length;
+  const visible = view.showHiddenDirectories ? directories : directories.filter(({ name }) => !name.startsWith("."));
+  toggle.hidden = !directories.length;
+  toggle.textContent = "Folders (" + visible.length + ")";
+  toggle.setAttribute("aria-expanded", String(view.directoriesOpen));
+  hidden.hidden = !view.directoriesOpen || hiddenTotal === 0;
+  hidden.textContent = (view.showHiddenDirectories ? "Hide hidden" : "Show hidden") + " (" + hiddenTotal + ")";
+  hidden.setAttribute("aria-pressed", String(view.showHiddenDirectories));
+  rows.hidden = !view.directoriesOpen || !visible.length;
+  changesText("changes-directories-warning", view.directoriesOpen && view.list?.directories_truncated ? "Directory list truncated." : "");
+
+  const buttons = [];
+  const parts = view.dir ? view.dir.split("/") : [];
+  for (const [index, name] of ["Root", ...parts].entries()) {
+    const button = document.createElement("button"), dir = parts.slice(0, index).join("/");
+    button.type = "button";
+    button.className = "changes-control";
+    button.textContent = name;
+    button.title = dir || name;
+    button.value = dir;
+    if (dir === view.dir) button.setAttribute("aria-current", "location");
+    button.onclick = () => selectChangesDirectory(view, dir);
+    if (index) {
+      const slash = changesSpan("/", "");
+      slash.setAttribute("aria-hidden", "true");
+      breadcrumbs.appendChild(slash);
+    }
+    breadcrumbs.appendChild(button);
+    buttons.push(button);
+  }
+  if (activePrefix !== null || (active === up && up.hidden)) {
+    (buttons.find((button) => button.value === activePrefix) || buttons.at(-1)).focus();
+  }
+  if (!view.directoriesOpen) return;
+  const fragment = document.createDocumentFragment();
+  for (const { name, dir } of visible) {
+    const item = document.createElement("li"), button = document.createElement("button");
+    button.type = "button";
+    button.className = "changes-file";
+    button.title = name;
+    button.setAttribute("aria-label", "Open directory " + name);
+    const icon = changesSpan("📁", ""), chevron = changesSpan("›", "");
+    icon.setAttribute("aria-hidden", "true");
+    chevron.setAttribute("aria-hidden", "true");
+    button.append(icon, changesSpan(name, "changes-file-path"), chevron);
+    button.onclick = () => selectChangesDirectory(view, dir);
+    item.appendChild(button);
+    fragment.appendChild(item);
+  }
+  rows.appendChild(fragment);
 }
 function changesRenameLine(path, arrow = "") {
   const line = changesSpan("", "changes-rename-line"), parts = changesSpan("", "changes-rename-parts");
@@ -3553,9 +3766,9 @@ async function submitChangesStage(view, side, file = null) {
   if (file && !rows.has(file)) return;
   const targets = file ? [file] : [...rows.keys()].filter((row) => selected.has(changesStageSelectionKey(row)));
   if (!targets.length || targets.length > CHANGES_STAGE_BATCH_LIMIT) return;
-  const paths = targets.map((row) => row.path);
+  const ids = targets.map((row) => row.id);
 
-  const snapshot = view.list, scope = view.scope?.id, scopeKey = changesStageScope(view);
+  const snapshot = view.list, scope = view.scope?.id, dir = view.dir, scopeKey = changesStageScope(view);
   const scopePath = activeChangesScope(view)?.path;
   changesStageBusy = true;
   cancelChangesCommitPreparation(view);
@@ -3568,9 +3781,10 @@ async function submitChangesStage(view, side, file = null) {
   let inventory, failure;
   try {
     const result = await (await api(changesSessionPath(view) + "/changes/" + action, {
-      method: "POST", body: JSON.stringify({ scope, revision: snapshot.revision, paths }),
+      method: "POST", body: JSON.stringify({ scope, dir: dir || undefined, revision: snapshot.revision, ids }),
     })).json();
-    if (!Array.isArray(result?.files) || typeof result.revision !== "string" || !result.revision) {
+    if (!Array.isArray(result?.files) || typeof result.revision !== "string" || !result.revision ||
+        !matchesChangesDirectory(result, dir)) {
       throw new Error("Invalid changes inventory.");
     }
     inventory = result;
@@ -3581,7 +3795,8 @@ async function submitChangesStage(view, side, file = null) {
   if (!currentChangesView(active)) return;
   const activePath = activeChangesScope(active)?.path;
   const sameTarget = active.sid === view.sid && active.connection === view.connection && active.mode === "working" &&
-    active.gitAvailable !== false && changesStageScope(active) === scopeKey && (!scopePath || !activePath || scopePath === activePath);
+    active.dir === dir && active.gitAvailable !== false && changesStageScope(active) === scopeKey &&
+    (!scopePath || !activePath || scopePath === activePath);
   const conflict = failure?.status === 409;
   const stale = conflict && (!failure.code || failure.code === "changes_stale" || failure.code === "stale_revision");
   if (active === view) {
@@ -3642,7 +3857,7 @@ function loadChangesDiff(view, file) {
   const revision = view.list.revision;
   resetChangesDiff("Loading diff…");
   const side = file.side ? "&side=" + file.side : "";
-  const suffix = "/" + encodeURIComponent(file.id) + "?revision=" + encodeURIComponent(revision) + side + changesScopeParam(view, "&");
+  const suffix = "/" + encodeURIComponent(file.id) + "?revision=" + encodeURIComponent(revision) + side + changesSnapshotParams(view, "&");
   return requestChanges(view, "detail", suffix, (data) => {
     if (data.revision !== revision || data.file_id !== file.id || (file.side && data.side && data.side !== file.side)) {
       setChangesStatus("detail", "Changes are unavailable for this session. Refresh to check the current working tree.", true);
@@ -3671,7 +3886,7 @@ function retainChangesFile(view, previous) {
 }
 function moveChangesFileListFocus() {
   const active = document.activeElement;
-  if ($("changes-files").contains(active) || $("changes-file-groups").contains(active)) {
+  if ($("changes-directories").contains(active) || $("changes-files").contains(active) || $("changes-file-groups").contains(active)) {
     $("changes-refresh").focus({ preventScroll: true });
   } else if ($("changes-scope-choices").contains(active)) focusChangesScopePicker();
 }
@@ -3687,6 +3902,7 @@ function clearChangesFileList(view) {
   for (const list of [files, $("changes-conflicts-files"), $("changes-staged-files"), $("changes-unstaged-files")]) list.textContent = "";
   groups.hidden = choices.hidden = true;
   choices.textContent = "";
+  renderChangesDirectories(view);
   syncChangesWriteControls(view);
 }
 function setChangesRoot(label) {
@@ -3712,11 +3928,15 @@ function loadChanges(view, discoverScopes = true) {
   resetChangesDiff(view.gitAvailable === false ? "" : view.file ? "Refreshing changes…" : "Select a file to view its diff.");
   // Only a remembered selection needs discovery before the first list.
   if (view.restoreScopeId) return loadChangesScopes(view);
-  return requestChanges(view, "list", changesScopeParam(view, "?"), (data) => renderChangesInventory(view, data, discoverScopes));
+  return requestChanges(view, "list", changesSnapshotParams(view, "?"), (data) => renderChangesInventory(view, data, discoverScopes && !view.dir));
 }
 function renderChangesInventory(view, data, discoverScopes = false) {
-  const plain = isChangesInventory(data);
-  view.currentPath = data.current_path || ((plain || data.scope?.current) && data.scope?.path) || view.currentPath;
+  const plain = isChangesInventory(data), directories = Array.isArray(data.directories);
+  if (!matchesChangesDirectory(data, view.dir)) throw new Error("Unexpected changes directory.");
+  view.directoryNavigation = directories;
+  // Older inventory responses could put an absolute path in current_path.
+  const path = (!directories && data.current_path) || ((plain || data.scope?.current) && data.scope?.path);
+  updateChangesCurrentScopePath(view, path);
   if (plain) {
     // Older daemons return an unavailability notice instead of a file inventory.
     if (data.source === "working_tree" && !data.files.length && (data.reason === "not_a_repository" || data.reason === "git_unavailable")) {
@@ -3746,11 +3966,12 @@ function renderChangesInventory(view, data, discoverScopes = false) {
   const choices = $("changes-scope-choices");
   if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
   moveChangesFileListFocus();
+  renderChangesDirectories(view);
   choices.hidden = true;
   choices.textContent = "";
   if (!plain && empty && !discoverScopes) renderChangesEmptyList(view);
   else setChangesStatus("list", data.files.length ? "" : !empty ? "No files could be listed."
-    : plain ? "No files in this directory." : "No uncommitted changes");
+    : plain ? (data.directories?.length ? "" : "No files in this directory.") : "No uncommitted changes");
   renderChangesFiles(view, data.files);
   // A refresh can issue new file IDs. Keep the selected path only if it is listed in the new snapshot.
   const file = retainChangesFile(view, view.file);
@@ -3765,7 +3986,7 @@ function renderChangesInventory(view, data, discoverScopes = false) {
 }
 function changesCommitScopeId(view) { return activeChangesScope(view)?.id ?? "current"; }
 function changesCommitPanelAvailable(view) {
-  return view.mode === "working" && view.gitAvailable === true && view.connection.commitWrite;
+  return view.mode === "working" && !view.dir && view.gitAvailable === true && view.connection.commitWrite;
 }
 function stagedChangesSummary(view) {
   let additions = 0, deletions = 0, partial = false;
@@ -3989,7 +4210,8 @@ function renderChangesCommits(view, commits, headId) {
 function loadChangesCommitPage(view, cursor = null, discoverScopes = false) {
   if (!currentChangesView(view) || !changesCommitsAvailable(view) || view.mode !== "committed" || view.detail || (cursor && view.request?.pane === "commits")) return;
   const scopeId = changesCommitScopeId(view);
-  const suffix = "/commits?scope=" + encodeURIComponent(scopeId) + "&limit=25" + (cursor ? "&before=" + encodeURIComponent(cursor) : "");
+  const suffix = "/commits?scope=" + encodeURIComponent(scopeId) + "&limit=25" +
+    (cursor ? "&before=" + encodeURIComponent(cursor) : "") + changesDirParam(view, "&");
   setChangesStatus("commits", cursor ? "Loading more commits…" : "Loading commits…");
   const pending = requestChanges(view, "commits", suffix, (data) => {
     if (!validChangesCommitPage(data, scopeId)) {
@@ -4002,7 +4224,7 @@ function loadChangesCommitPage(view, cursor = null, discoverScopes = false) {
       return restartChangesCommitHistory(view);
     }
     view.scope = data.scope;
-    if (data.scope.current) view.currentPath = data.scope.path;
+    if (data.scope.current) updateChangesCurrentScopePath(view, data.scope.path);
     view.commitHead = head;
     view.nextCursor = data.next_cursor;
     renderChangesScopePicker(view);
@@ -4048,7 +4270,7 @@ function loadChangesCommitDiff(view, commit) {
   renderChangesCommitHeading(commit);
   resetChangesDiff("Loading commit diff…");
   const scope = view.scope, oid = commit.id;
-  const suffix = "/commits/" + encodeURIComponent(oid) + "?scope=" + encodeURIComponent(changesCommitScopeId(view));
+  const suffix = "/commits/" + encodeURIComponent(oid) + "?scope=" + encodeURIComponent(changesCommitScopeId(view)) + changesDirParam(view, "&");
   return requestChanges(view, "detail", suffix, (data) => {
     if (data?.source !== "commit" || !isChangesOid(data.commit_id) || data.commit_id.toLowerCase() !== oid.toLowerCase() ||
         !sameChangesCommitScope(data.scope, scope) ||
@@ -4421,6 +4643,7 @@ function syncChangesGeometry(view) {
   }
   // A temporary viewport change clamps the display without overwriting either preference.
   applyChangesSize(view, view.resizeSize);
+  positionChangesScopePicker();
 }
 function wireChangesResize() {
   const panel = $("changes-panel"), corner = $("changes-resize-corner");
@@ -4543,7 +4766,9 @@ function openChanges() {
     stageAnchor: null,
     stageGroups: new Map([...changesStageGroups.keys()].map((side) => [side, { selected: new Set(), rows: new Map() }])),
     commitRows: new Map(), commitHead: null, nextCursor: null, commit: null, commitPanel: null,
-    gitAvailable: null, gitUnavailableReason: null, currentPath: "", scope: null, scopes: [], scopesRequest: null, restoreScopeId,
+    gitAvailable: null, gitUnavailableReason: null, currentScopePath: "", dir: "", directoryNavigation: false,
+    directoriesOpen: false, showHiddenDirectories: false,
+    scope: null, scopes: [], scopesRequest: null, restoreScopeId,
     copySeq: 0, copyTimer: null, resizeSize: readChangesSize(), position: readChangesPosition(), columnWidth: readChangesColumnWidth(),
     wrapDiff: readChangesPreference(CHANGES_WRAP_KEY) === true,
   };
@@ -4629,6 +4854,10 @@ function wireChanges() {
   $("changes-mode-working").onclick = () => selectChangesMode(changesView, "working");
   $("changes-mode-committed").onclick = () => selectChangesMode(changesView, "committed");
   $("changes-back").onclick = $("changes-commits-back").onclick = () => { if (changesView?.detail) backToChangesList(changesView); };
+  $("changes-up").onclick = () => {
+    const view = changesView;
+    if (view?.dir && !$("changes-up").hidden) return selectChangesDirectory(view, view.dir.split("/").slice(0, -1).join("/"));
+  };
   $("changes-close").onclick = $("changes-scrim").onclick = () => closeChanges();
   $("changes-commit-toggle").onclick = () => toggleChangesCommitPanel(changesView);
   $("changes-commit-generate").onclick = () => generateChangesCommitMessage(changesView);
@@ -4655,6 +4884,18 @@ function wireChanges() {
     state.notice = "";
     syncChangesCommitPanel(view);
   };
+  $("changes-folders").onclick = () => {
+    const view = changesView;
+    if (!currentChangesView(view)) return;
+    view.directoriesOpen = !view.directoriesOpen;
+    renderChangesDirectories(view);
+  };
+  $("changes-hidden").onclick = () => {
+    const view = changesView;
+    if (!currentChangesView(view)) return;
+    view.showHiddenDirectories = !view.showHiddenDirectories;
+    renderChangesDirectories(view);
+  };
   $("changes-refresh").onclick = $("changes-list-retry").onclick = $("changes-detail-retry").onclick = () => {
     const view = changesView;
     if (view?.mode !== "committed") {
@@ -4673,14 +4914,39 @@ function wireChanges() {
     if (view?.nextCursor) return loadChangesCommitPage(view, view.nextCursor);
   };
   $("changes-scopes-retry").onclick = () => loadChangesScopes(changesView);
-  const picker = $("changes-scope"), options = $("changes-scope-options");
-  picker.onclick = () => { if (!closeChangesScopePicker()) openChangesScopePicker(); };
+  const picker = $("changes-scope"), popup = $("changes-scope-popup");
+  const search = $("changes-scope-search"), options = $("changes-scope-options");
+  picker.onclick = (event) => {
+    // Keep the phone keyboard closed until the user taps the search field.
+    if (!closeChangesScopePicker()) openChangesScopePicker(event.detail === 0 || !isPhoneLayout());
+  };
   picker.onkeydown = (event) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
     event.preventDefault();
-    openChangesScopePicker();
+    if (popup.hidden) openChangesScopePicker();
+    else search.focus();
+  };
+  search.oninput = () => {
+    const view = changesView;
+    if (popup.hidden || !currentChangesView(view)) return;
+    if (options.contains(changesCopyTarget)) closeChangesRefMenu(false);
+    renderChangesScopeOptions(view);
+    popup.scrollTop = 0;
+  };
+  search.onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+    let option;
+    if (event.key === "ArrowDown") option = options.firstElementChild;
+    else if (event.key === "ArrowUp") option = options.children[options.children.length - 1];
+    if (!option) return;
+    event.preventDefault();
+    option.focus();
   };
   options.onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229) {
+      if (event.key === "Enter") event.preventDefault(); // Suppress native button activation during composition.
+      return;
+    }
     const items = [...options.children], index = items.indexOf(event.target);
     if (index < 0) return;
     let next;
@@ -4714,6 +4980,7 @@ function wireChanges() {
       event.stopPropagation();
     } else if (event.key === "Escape") {
       event.stopPropagation();
+      if (event.target === search && (event.isComposing || event.keyCode === 229)) return;
       if (event.target === textarea) {
         if (changesView?.commitPanel?.armed) {
           changesView.commitPanel.armed = null;
@@ -4722,7 +4989,7 @@ function wireChanges() {
         return;
       }
       event.preventDefault();
-      if (!closeChangesRefMenu() && !closeChangesScopePicker()) closeChanges();
+      if (!closeChangesRefMenu() && !closeChangesScopePicker(true)) closeChanges();
     } else if (event.key === "Tab") {
       closeChangesRefMenu();
       closeChangesScopePicker();
@@ -4737,10 +5004,14 @@ function wireChanges() {
     }
   };
   window.addEventListener("popstate", changesPopState);
+  let viewportWidth = window.innerWidth;
   window.addEventListener("resize", () => {
+    const widthChanged = viewportWidth !== window.innerWidth;
+    viewportWidth = window.innerWidth;
     if (!changesView) return;
     closeChangesRefMenu();
-    closeChangesScopePicker();
+    // A phone keyboard can resize the layout viewport without changing its width.
+    if (widthChanged || !isPhoneLayout() || !popup.contains(document.activeElement)) closeChangesScopePicker();
     syncChangesGeometry(changesView);
   });
   window.addEventListener("storage", (event) => {

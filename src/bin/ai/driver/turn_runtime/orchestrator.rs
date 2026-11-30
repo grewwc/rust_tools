@@ -32,10 +32,9 @@ use super::{
     prepare::{TurnQuestionOrigin, prepare_turn},
     tool_result::{
         CORRUPTED_REASONING_FINISH_REASON, DEGENERATE_REPETITION_FINISH_REASON, FinalGateState,
-        append_empty_response_retry_note,
-        audit_evidence_gate_action, completion_evidence_state, completion_tool_result_succeeded,
-        handle_iteration_execution_for_model, is_evidence_gated_audit_agent,
-        tool_call_is_successful_mutation_candidate,
+        append_empty_response_retry_note, audit_evidence_gate_action, completion_evidence_state,
+        completion_tool_result_succeeded, handle_iteration_execution_for_model,
+        is_evidence_gated_audit_agent, tool_call_is_successful_mutation_candidate,
     },
     turn_signals::{SignalKind, TurnSignalBudget},
     types::{IterationExecution, TurnLoopStep, TurnOutcome, TurnPreparation},
@@ -157,16 +156,18 @@ const TOOL_ROUND_CHECKPOINT: usize = 16;
 const TOOL_ROUND_CHECKPOINT_MULTIPLIERS: [usize; 3] = [1, 2, 4];
 /// Retry only prompt stream failures. Replaying a request that already spent minutes in hidden
 /// reasoning makes the turn appear dead and can multiply the provider's full silence allowance.
-const MAX_STREAM_ERROR_RETRIES: usize = 2;
+const MAX_STREAM_ERROR_RETRIES: usize = 4;
 const MAX_RETRYABLE_STREAM_ATTEMPT_SECS: u64 = 60;
 
 fn should_retry_stream_error(consecutive_failures: usize, attempt_elapsed: Duration) -> bool {
     consecutive_failures <= MAX_STREAM_ERROR_RETRIES
         && attempt_elapsed <= Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS)
 }
-/// Retry cap for consecutive "model output too long / truncated tool-call JSON" truncations.
-/// stream_error uses its own separate cap and does not count toward this one.
-const MAX_MODEL_TRUNCATION_RETRIES: usize = 3;
+/// Retry cap for consecutive truncation-like failures: output cap hit, incomplete response,
+/// or malformed tool-call JSON. stream_error uses its own separate cap and does not count
+/// toward this one. Malformed tool-call JSON shares the budget but gets a JSON-correction
+/// note and never disables thinking.
+const MAX_MODEL_TRUNCATION_RETRIES: usize = 5;
 /// A malformed provider envelope gets one clean replay. Repeating the same protocol leak means
 /// the adapter/model pair is not converging, so more retries would only repeat an untrusted response.
 const PROVIDER_CONTROL_LEAK_MAX_ATTEMPTS: usize = 2;
@@ -2851,9 +2852,9 @@ async fn run_turn_body_round(
     // retries temporarily lower it to Low to give the output-token budget to actual
     // content; restore it uniformly at turn end (including all break exits) so the
     // user's session-level setting is never polluted.
-    // Likewise save the thinking fallback switch: truncation retries may set it to force
-    // the thinking chain of always-thinking models off; restore it at turn end so later
-    // turns are unaffected.
+    // Likewise save the runtime force-off switch: the reasoning-only recovery may set it
+    // to force the thinking chain of always-thinking models off; truncation retries never
+    // change it. Restore it at turn end so later turns are unaffected.
     // Similarly save the adaptive max_tokens override: on a zero-output truncation we
     // automatically lower max_tokens and retry. The downgrade is temporary — restore the
     // original value as soon as there is normal output (normal completion or normal
@@ -3289,9 +3290,7 @@ async fn run_turn_body_round(
                     retry.consecutive_truncations = 0;
                     retry.consecutive_degenerate_repetitions = 0;
                     retry.consecutive_stream_errors = 0;
-                    if retry.consecutive_corrupted_reasoning
-                        >= CORRUPTED_REASONING_MAX_ATTEMPTS
-                    {
+                    if retry.consecutive_corrupted_reasoning >= CORRUPTED_REASONING_MAX_ATTEMPTS {
                         // The last automatic continuation carries no answer when the
                         // retry also corrupts; drop it so the turn does not end on a
                         // dangling synthetic user message.
@@ -3465,140 +3464,21 @@ async fn run_turn_body_round(
                     // Real truncation: the model hit the output cap or produced half-cut tool JSON.
                     retry.consecutive_stream_errors = 0;
                     retry.consecutive_truncations += 1;
+                    let malformed_tool_call_only =
+                        stream_result.is_malformed_tool_call_truncation();
 
-                    // Zero-output truncation detection requires no body or tools as well as
-                    // completion=0 + finish_reason=length, since missing usage also defaults to zero.
-                    // Such an empty response can mean the server rejected max_tokens (a relay/compatibility layer
-                    // returns an empty response for an oversized max_tokens instead of an error).
-                    // Lowering reasoning_effort or disabling thinking is useless here — the problem is
-                    // not that the model outputs too much but that max_tokens itself is rejected by
-                    // the server. Strategy: halve max_tokens and retry until the server accepts it.
-                    let is_zero_completion = stream_result.usage_completion_tokens == 0
-                        && stream_result.assistant_text.trim().is_empty()
-                        && stream_result.reasoning_text.trim().is_empty()
-                        && stream_result.tool_calls.is_empty()
-                        && stream_result
-                            .finish_reason_value
-                            .as_deref()
-                            .is_some_and(|r| r == "length");
-                    if is_zero_completion {
-                        let current_max = app
-                            .cli
-                            .max_tokens_override
-                            .or_else(|| crate::ai::models::max_output_tokens(&app.current_model))
-                            .unwrap_or(32768);
-                        let halved = (current_max / 2).max(4096);
-                        crate::ai::stream::side_note_input::print_output_stderr_line(&format!(
-                            "  ⚠ Zero-output truncation (completion=0); auto-downgrading max_tokens {} → {} and retrying",
-                            current_max, halved
-                        ));
-                        app.cli.max_tokens_override = Some(halved);
-                        retry.max_tokens_downgraded = true;
-                    } else if retry.max_tokens_downgraded {
-                        // Normal truncation (there was output but it was cut off): the server accepted the
-                        // current max_tokens, so restore the original value to give later iterations a
-                        // larger output budget.
-                        app.cli.max_tokens_override = retry.saved_max_tokens_override;
-                        retry.max_tokens_downgraded = false;
-                    }
-
-                    // Whether lowering reasoning_effort actually shortens the thought chain for this model.
-                    // Model-level wire declarations take precedence over provider defaults: for example
-                    // DashScope DeepSeek uses the enable_thinking switch, yet reasoning intensity is still
-                    // governed by the top-level reasoning_effort. Only boolean-switch dialects without a
-                    // declared effective effort wire need thinking disabled outright.
-                    let effort_helps =
-                        crate::ai::models::reasoning_effort_reduces_thinking(&next_model);
-
-                    if effort_helps {
-                        // Split truncation by type: distinguish "reasoning ate the budget" from "visible text
-                        // too long". Judged by the server-reported reasoning_tokens share — when the reasoning
-                        // share is high, downgrading is effective (it directly shortens the thought chain and
-                        // hands budget to visible text); when the text is too long, downgrading cannot save the
-                        // budget (the model is not reasoning) and only wastes quality, so the injected shrink
-                        // prompt suffices. When reasoning_tokens is not reported (0) or completion is 0, treat
-                        // it conservatively as "unknown" and fall through the downgrade ladder as a safety net,
-                        // so the new logic does not regress providers that do not report usage details.
-                        let reasoning_reported = stream_result.usage_reasoning_tokens > 0
-                            && stream_result.usage_completion_tokens > 0;
-                        let reasoning_dominant = reasoning_reported
-                            && stream_result.usage_reasoning_tokens as f64
-                                / stream_result.usage_completion_tokens as f64
-                                >= REASONING_BUDGET_DOMINANCE_RATIO;
-                        let text_too_long = reasoning_reported && !reasoning_dominant;
-
-                        if !text_too_long {
-                            // Progressive reasoning-effort downgrade, handing output budget from reasoning over to
-                            // actual content. resolve_reasoning_effort reads this field live every iteration, so a
-                            // change takes effect on the very next request.
-                            //
-                            // 1 truncation → High (slightly reduce reasoning overhead)
-                            // 2 truncations → Medium (shorten the thought chain further)
-                            // 3+ truncations → Low (the floor that keeps minimal reasoning ability)
-                            //
-                            // Compared with the old version, which zeroed it after 2 truncations (None/disabled)
-                            // and castrated reasoning heavily, keeping reasoning ability is gentler: measured
-                            // savings are ~15-20% of budget per effort tier, and the model keeps its ability to
-                            // think. Disabling thinking is reserved for the 3rd-truncation fallback (see below).
-                            // This ladder deliberately never sends `reasoning_effort: "none"`: an explicit none
-                            // castrates reasoning entirely, while omitting the field makes the server fall back to
-                            // its own default tier (gpt-5.x defaults to medium), raising the budget — neither is
-                            // suitable as a truncation-convergence mechanism.
-                            app.cli.reasoning_effort_override =
-                                Some(match retry.consecutive_truncations {
-                                    1 => Some(crate::ai::provider::ReasoningEffort::High),
-                                    2 => Some(crate::ai::provider::ReasoningEffort::Medium),
-                                    _ => Some(crate::ai::provider::ReasoningEffort::Low),
-                                });
-                            let note = if reasoning_dominant {
-                                "reasoning ate the output budget; downgrading effort to free budget for visible text"
-                            } else {
-                                "reasoning usage unreported; conservative effort downgrade"
-                            };
-                            crate::ai::driver::decision_log::log_truncation_downgrade(
-                                crate::ai::driver::decision_log::get_decision_log_store(),
-                                &crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
-                                crate::ai::driver::runtime_ctx::current_turn_id_or_zero(),
-                                &next_model,
-                                retry.consecutive_truncations,
-                                stream_result.usage_reasoning_tokens,
-                                stream_result.usage_completion_tokens,
-                                true,
-                                note,
-                            );
-                        } else {
-                            // Visible-text-too-long truncation: do not lower effort (the model is not reasoning, so
-                            // lowering it cannot save budget); rely only on the already-injected output_truncated
-                            // shrink prompt to make the model produce less. Record the decision for later audit.
-                            crate::ai::driver::decision_log::log_truncation_downgrade(
-                                crate::ai::driver::decision_log::get_decision_log_store(),
-                                &crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
-                                crate::ai::driver::runtime_ctx::current_turn_id_or_zero(),
-                                &next_model,
-                                retry.consecutive_truncations,
-                                stream_result.usage_reasoning_tokens,
-                                stream_result.usage_completion_tokens,
-                                false,
-                                "visible text dominated the output budget; keeping effort, prompting shrink only",
-                            );
+                    if malformed_tool_call_only {
+                        // The response completed; only its tool-call JSON was invalid. Do not touch
+                        // max_tokens or reasoning effort: the problem is argument syntax, not output
+                        // budget, and thinking must stay enabled. Restore a max_tokens downgrade left
+                        // by an earlier zero-output truncation, then let the dedicated
+                        // malformed-tool-call note drive the retry.
+                        if retry.max_tokens_downgraded {
+                            app.cli.max_tokens_override = retry.saved_max_tokens_override;
+                            retry.max_tokens_downgraded = false;
                         }
-                        // If the effort ladder still truncates at tier 3, lowering effort alone is no longer
-                        // enough to converge; force thinking off on top of it as a fallback, handing the entire
-                        // output budget to visible content.
-                        if retry.consecutive_truncations >= MAX_MODEL_TRUNCATION_RETRIES {
-                            app.cli.thinking_disabled_override = true;
-                        }
-                    } else {
-                        // Lowering effort does not work for this dialect (thinking is a boolean switch there, so
-                        // there is no graded ladder to walk). Keep the user's thinking setting either way: the
-                        // previous fallback flipped thinking_disabled_override on the first truncation, which is
-                        // process-global, indistinguishable from the user's own "effort off" in the status line,
-                        // and fired without any notice. Truncation keeps its existing bounded retry path instead:
-                        // the injected shrink prompt for the next attempt, and once MAX_MODEL_TRUNCATION_RETRIES
-                        // is reached the partial text (or the explicit "truncated repeatedly" placeholder) below.
-                        // Record the condition so a retry that ends in truncated output stays auditable.
                         crate::ai::stream::side_note_input::print_output_stderr_line(&format!(
-                            "  ⚠ Truncated output #{}: this model has no effort gradient to trade for budget; keeping thinking as configured",
+                            "  ⚠ Malformed tool-call arguments (truncation #{}); retrying with a JSON-correction note (thinking left enabled)",
                             retry.consecutive_truncations
                         ));
                         crate::ai::driver::decision_log::log_truncation_downgrade(
@@ -3610,8 +3490,153 @@ async fn run_turn_body_round(
                             stream_result.usage_reasoning_tokens,
                             stream_result.usage_completion_tokens,
                             false,
-                            "no effort gradient for this dialect; thinking left as configured",
+                            "malformed tool-call arguments; keeping effort/thinking, prompting valid JSON",
                         );
+                    } else {
+                        // Zero-output truncation detection requires no body or tools as well as
+                        // completion=0 + finish_reason=length, since missing usage also defaults to zero.
+                        // Such an empty response can mean the server rejected max_tokens (a relay/compatibility layer
+                        // returns an empty response for an oversized max_tokens instead of an error).
+                        // Lowering reasoning_effort or disabling thinking is useless here — the problem is
+                        // not that the model outputs too much but that max_tokens itself is rejected by
+                        // the server. Strategy: halve max_tokens and retry until the server accepts it.
+                        let is_zero_completion = stream_result.usage_completion_tokens == 0
+                            && stream_result.assistant_text.trim().is_empty()
+                            && stream_result.reasoning_text.trim().is_empty()
+                            && stream_result.tool_calls.is_empty()
+                            && stream_result
+                                .finish_reason_value
+                                .as_deref()
+                                .is_some_and(|r| r == "length");
+                        if is_zero_completion {
+                            let current_max = app
+                                .cli
+                                .max_tokens_override
+                                .or_else(|| {
+                                    crate::ai::models::max_output_tokens(&app.current_model)
+                                })
+                                .unwrap_or(32768);
+                            let halved = (current_max / 2).max(4096);
+                            crate::ai::stream::side_note_input::print_output_stderr_line(&format!(
+                                "  ⚠ Zero-output truncation (completion=0); auto-downgrading max_tokens {} → {} and retrying",
+                                current_max, halved
+                            ));
+                            app.cli.max_tokens_override = Some(halved);
+                            retry.max_tokens_downgraded = true;
+                        } else if retry.max_tokens_downgraded {
+                            // Normal truncation (there was output but it was cut off): the server accepted the
+                            // current max_tokens, so restore the original value to give later iterations a
+                            // larger output budget.
+                            app.cli.max_tokens_override = retry.saved_max_tokens_override;
+                            retry.max_tokens_downgraded = false;
+                        }
+
+                        // Whether lowering reasoning_effort actually shortens the thought chain for this model.
+                        // Model-level wire declarations take precedence over provider defaults: for example
+                        // DashScope DeepSeek uses the enable_thinking switch, yet reasoning intensity is still
+                        // governed by the top-level reasoning_effort. Only boolean-switch dialects without a
+                        // declared effective effort wire need thinking disabled outright.
+                        let effort_helps =
+                            crate::ai::models::reasoning_effort_reduces_thinking(&next_model);
+
+                        if effort_helps {
+                            // Split truncation by type: distinguish "reasoning ate the budget" from "visible text
+                            // too long". Judged by the server-reported reasoning_tokens share — when the reasoning
+                            // share is high, downgrading is effective (it directly shortens the thought chain and
+                            // hands budget to visible text); when the text is too long, downgrading cannot save the
+                            // budget (the model is not reasoning) and only wastes quality, so the injected shrink
+                            // prompt suffices. When reasoning_tokens is not reported (0) or completion is 0, treat
+                            // it conservatively as "unknown" and fall through the downgrade ladder as a safety net,
+                            // so the new logic does not regress providers that do not report usage details.
+                            let reasoning_reported = stream_result.usage_reasoning_tokens > 0
+                                && stream_result.usage_completion_tokens > 0;
+                            let reasoning_dominant = reasoning_reported
+                                && stream_result.usage_reasoning_tokens as f64
+                                    / stream_result.usage_completion_tokens as f64
+                                    >= REASONING_BUDGET_DOMINANCE_RATIO;
+                            let text_too_long = reasoning_reported && !reasoning_dominant;
+
+                            if !text_too_long {
+                                // Progressive reasoning-effort downgrade, handing output budget from reasoning over to
+                                // actual content. resolve_reasoning_effort reads this field live every iteration, so a
+                                // change takes effect on the very next request.
+                                //
+                                // 1 truncation → High (slightly reduce reasoning overhead)
+                                // 2 truncations → Medium (shorten the thought chain further)
+                                // 3+ truncations → Low (the floor that keeps minimal reasoning ability)
+                                //
+                                // Compared with the old version, which zeroed it after 2 truncations (None/disabled)
+                                // and castrated reasoning heavily, keeping reasoning ability is gentler: measured
+                                // savings are ~15-20% of budget per effort tier, and the model keeps its ability to
+                                // think. Thinking stays enabled at every retry tier; only effort is lowered.
+                                // This ladder deliberately never sends `reasoning_effort: "none"`: an explicit none
+                                // castrates reasoning entirely, while omitting the field makes the server fall back to
+                                // its own default tier (gpt-5.x defaults to medium), raising the budget — neither is
+                                // suitable as a truncation-convergence mechanism.
+                                app.cli.reasoning_effort_override =
+                                    Some(match retry.consecutive_truncations {
+                                        1 => Some(crate::ai::provider::ReasoningEffort::High),
+                                        2 => Some(crate::ai::provider::ReasoningEffort::Medium),
+                                        _ => Some(crate::ai::provider::ReasoningEffort::Low),
+                                    });
+                                let note = if reasoning_dominant {
+                                    "reasoning ate the output budget; downgrading effort to free budget for visible text"
+                                } else {
+                                    "reasoning usage unreported; conservative effort downgrade"
+                                };
+                                crate::ai::driver::decision_log::log_truncation_downgrade(
+                                    crate::ai::driver::decision_log::get_decision_log_store(),
+                                    &crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
+                                    crate::ai::driver::runtime_ctx::current_turn_id_or_zero(),
+                                    &next_model,
+                                    retry.consecutive_truncations,
+                                    stream_result.usage_reasoning_tokens,
+                                    stream_result.usage_completion_tokens,
+                                    true,
+                                    note,
+                                );
+                            } else {
+                                // Visible-text-too-long truncation: do not lower effort (the model is not reasoning, so
+                                // lowering it cannot save budget); rely only on the already-injected output_truncated
+                                // shrink prompt to make the model produce less. Record the decision for later audit.
+                                crate::ai::driver::decision_log::log_truncation_downgrade(
+                                    crate::ai::driver::decision_log::get_decision_log_store(),
+                                    &crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
+                                    crate::ai::driver::runtime_ctx::current_turn_id_or_zero(),
+                                    &next_model,
+                                    retry.consecutive_truncations,
+                                    stream_result.usage_reasoning_tokens,
+                                    stream_result.usage_completion_tokens,
+                                    false,
+                                    "visible text dominated the output budget; keeping effort, prompting shrink only",
+                                );
+                            }
+                            // Thinking stays enabled at every retry tier: the ladder only lowers effort.
+                            // A generation that still truncates at the cap is handled by the bounded retry
+                            // limit below, never by forcing thinking off.
+                        } else {
+                            // Lowering effort does not work for this dialect (thinking is a boolean switch there, so
+                            // there is no graded ladder to walk). Keep the user's thinking setting: truncation never
+                            // flips thinking off. It keeps the bounded retry path with the injected shrink prompt for
+                            // the next attempt, and once MAX_MODEL_TRUNCATION_RETRIES is reached the partial text
+                            // (or the explicit "truncated repeatedly" placeholder) below.
+                            // Record the condition so a retry that ends in truncated output stays auditable.
+                            crate::ai::stream::side_note_input::print_output_stderr_line(&format!(
+                                "  ⚠ Truncated output #{}: this model has no effort gradient to trade for budget; keeping thinking as configured",
+                                retry.consecutive_truncations
+                            ));
+                            crate::ai::driver::decision_log::log_truncation_downgrade(
+                                crate::ai::driver::decision_log::get_decision_log_store(),
+                                &crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
+                                crate::ai::driver::runtime_ctx::current_turn_id_or_zero(),
+                                &next_model,
+                                retry.consecutive_truncations,
+                                stream_result.usage_reasoning_tokens,
+                                stream_result.usage_completion_tokens,
+                                false,
+                                "no effort gradient for this dialect; thinking left as configured",
+                            );
+                        }
                     }
                 }
 

@@ -558,6 +558,8 @@ fn cancelled_stream_result(state: &mut StreamProcessingState) -> StreamResult {
         skip_response_drain: true,
         truncated_by_length: false,
         stream_error: false,
+        dropped_malformed_tool_call: false,
+        response_incomplete: false,
         response_reconciled: false,
         response_server_mismatch: false,
         finish_reason_value: None,
@@ -967,6 +969,8 @@ fn finalize_stream_response(
         skip_response_drain: true,
         truncated_by_length,
         stream_error,
+        dropped_malformed_tool_call: state.content.dropped_malformed_tool_call,
+        response_incomplete: state.content.response_incomplete,
         response_reconciled,
         response_server_mismatch,
         finish_reason_value: state.content.finish_reason_value.clone(),
@@ -1144,6 +1148,8 @@ async fn handle_stream_decode_error<E: std::fmt::Display>(
         truncated_by_length: false,
         // Truncation caused by a stream read failure, not by over-long model output.
         stream_error: true,
+        dropped_malformed_tool_call: false,
+        response_incomplete: false,
         response_reconciled: false,
         response_server_mismatch: false,
         finish_reason_value: state.content.finish_reason_value.clone(),
@@ -1983,8 +1989,7 @@ fn process_stream_payload(
                 .observe(&state.content.reasoning_text)
         {
             state.content.finish_reason_seen = true;
-            state.content.finish_reason_value =
-                Some(CORRUPTED_REASONING_FINISH_REASON.to_string());
+            state.content.finish_reason_value = Some(CORRUPTED_REASONING_FINISH_REASON.to_string());
             if runtime_ctx::terminal_output_enabled() {
                 let _ = finalize_live_folds_before_diagnostic(state);
                 side_note_input::print_output_stderr_line(

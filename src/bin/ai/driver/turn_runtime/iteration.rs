@@ -2383,6 +2383,8 @@ pub(super) async fn execute_turn_iteration(
                     skip_response_drain: true,
                     truncated_by_length: false,
                     stream_error: true,
+                    dropped_malformed_tool_call: false,
+                    response_incomplete: false,
                     response_reconciled: false,
                     response_server_mismatch: false,
                     finish_reason_value: None,

@@ -616,6 +616,16 @@ pub(super) struct StreamResult {
     /// pointless — the model did not output too much; the server dropped the
     /// stream. Upper layers should do a plain retry rather than shrink-and-rewrite.
     pub(super) stream_error: bool,
+    /// The provider declared the response incomplete (for example, a Responses
+    /// `incomplete` event without a named reason). Such a response is not a
+    /// completed generation even when `truncated_by_length` and `stream_error`
+    /// stay false, so the malformed-tool-call retry path must not treat it as one.
+    pub(super) response_incomplete: bool,
+    /// Tool-call assembly dropped at least one call because its arguments were
+    /// not valid JSON. The response itself completed (`finish_reason` is
+    /// typically `tool_calls`), so this is a malformed-arguments retry, not a
+    /// length truncation: shrinking the output budget does not address it.
+    pub(super) dropped_malformed_tool_call: bool,
     /// Server-text reconciliation ran: the Responses terminal event carried a
     /// server-assembled output copy, so the finalize path could compare it
     /// against the delta-assembled body. False on chat-completions wires.
@@ -639,6 +649,18 @@ pub(super) struct StreamResult {
     /// this is the key metric for diagnosing "reasoning exhausting the budget
     /// causing zero-output truncation".
     pub(super) usage_reasoning_tokens: u64,
+}
+
+impl StreamResult {
+    /// True when malformed tool-call arguments are the only truncation signal.
+    /// The model completed the response, so the effort/max_tokens ladder does
+    /// not apply; the retry should correct the JSON instead.
+    pub(super) fn is_malformed_tool_call_truncation(&self) -> bool {
+        self.dropped_malformed_tool_call
+            && !self.truncated_by_length
+            && !self.stream_error
+            && !self.response_incomplete
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

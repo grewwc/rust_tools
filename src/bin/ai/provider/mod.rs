@@ -52,12 +52,12 @@ pub(super) enum ModelQualityTier {
 pub(super) enum ReasoningEffort {
     /// Explicit lowest tier: sends `reasoning_effort: "none"` (`reasoning: {"effort":"none"}` on
     /// the Responses wire). Differs from "omit the field" (`override = Some(None)`, where the
-    /// server default takes over). It is emitted by the truncation
-    /// ladder's last-resort force-off fallback (`thinking_disabled_override`, see
+    /// server default takes over). It is emitted by the runtime force-off override
+    /// (`thinking_disabled_override`, see
     /// `request::reasoning::apply_thinking_force_off_effort`) and by the internal attached-image
-    /// parse dispatch; the graduated ladder itself deliberately never sends it (orchestrator.rs)
-    /// because an explicit none during convergence retries would disable reasoning instead of
-    /// reducing its effort.
+    /// parse dispatch. The truncation ladder never disables thinking and deliberately never sends
+    /// it (orchestrator.rs): convergence retries only lower effort, because an explicit none would
+    /// disable reasoning instead of reducing its effort.
     None,
     Minimal,
     Low,

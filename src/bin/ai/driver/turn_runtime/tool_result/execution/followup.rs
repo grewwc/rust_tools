@@ -95,6 +95,8 @@ pub(in crate::ai::driver::turn_runtime) fn reopen_turn_for_unintegrated_task_evi
 
 pub(in crate::ai::driver::turn_runtime) const TRUNCATION_RETRY_NOTE_PREFIX: &str =
     "tool_followup:output_truncated\n";
+pub(in crate::ai::driver::turn_runtime) const MALFORMED_TOOL_CALL_RETRY_NOTE_PREFIX: &str =
+    "tool_followup:malformed_tool_call\n";
 pub(in crate::ai::driver::turn_runtime) const DEGENERATE_REPETITION_RETRY_NOTE_PREFIX: &str =
     "tool_followup:degenerate_repetition\n";
 pub(in crate::ai::driver::turn_runtime) const PROVIDER_CONTROL_LEAK_RETRY_NOTE_PREFIX: &str =
@@ -110,6 +112,10 @@ pub(in crate::ai::driver::turn_runtime) const CORRUPTED_REASONING_FINISH_REASON:
 /// validated, keep the visible text produced so far (if any) as partial progress and
 /// append a shrink-and-rewrite hint telling the model to reduce its per-output size
 /// next round before resending all still-required operations from the discarded response.
+///
+/// A completed response whose tool-call arguments were malformed is not a length
+/// truncation: it gets a JSON-correction hint (valid JSON, smaller calls) instead of
+/// the shrink hint, and the effort/max_tokens ladder is left untouched.
 ///
 /// Idempotent: the same hint is never injected twice, so consecutive truncations do not
 /// stack duplicate notes.
@@ -169,6 +175,7 @@ pub(in crate::ai::driver::turn_runtime) fn append_truncation_retry_note(
         !(message.role == ROLE_INTERNAL_NOTE
             && message.content.as_str().is_some_and(|content| {
                 content.starts_with(TRUNCATION_RETRY_NOTE_PREFIX)
+                    || content.starts_with(MALFORMED_TOOL_CALL_RETRY_NOTE_PREFIX)
                     || content.starts_with(DEGENERATE_REPETITION_RETRY_NOTE_PREFIX)
                     || content.starts_with(PROVIDER_CONTROL_LEAK_RETRY_NOTE_PREFIX)
                     || content.starts_with(CORRUPTED_REASONING_RETRY_NOTE_PREFIX)
@@ -215,6 +222,31 @@ pub(in crate::ai::driver::turn_runtime) fn append_truncation_retry_note(
              - If you already have enough evidence, give the conclusion directly.",
             DEGENERATE_REPETITION_RETRY_NOTE_PREFIX
         );
+        messages.push(Message {
+            role: ROLE_INTERNAL_NOTE.to_string(),
+            content: Value::String(note),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        return;
+    }
+
+    if stream_result.is_malformed_tool_call_truncation() {
+        let mut note = String::from(MALFORMED_TOOL_CALL_RETRY_NOTE_PREFIX);
+        if consecutive_truncations > 1 {
+            note.push_str(&format!(
+                "(Malformed tool-call arguments detected {} times in a row; the tool-call JSON was still invalid)\n",
+                consecutive_truncations
+            ));
+        }
+        note.push_str("One or more tool calls in the previous response had arguments that were not valid JSON. The runtime discarded that response's tool calls without executing any of them.\n");
+        note.push_str("Re-emit the still-required operations with valid JSON arguments:\n");
+        note.push_str("- Escape quotes, newlines, and backslashes inside string values;\n");
+        note.push_str(
+            "- Keep each tool call small; split large file contents, patches, or commands across multiple calls;\n",
+        );
+        note.push_str("- Do not repeat operations that already completed successfully.");
         messages.push(Message {
             role: ROLE_INTERNAL_NOTE.to_string(),
             content: Value::String(note),
@@ -280,6 +312,7 @@ pub(in crate::ai::driver::turn_runtime) fn append_empty_response_retry_note(
             && message.content.as_str().is_some_and(|content| {
                 content.starts_with(EMPTY_RESPONSE_RETRY_NOTE_PREFIX)
                     || content.starts_with(TRUNCATION_RETRY_NOTE_PREFIX)
+                    || content.starts_with(MALFORMED_TOOL_CALL_RETRY_NOTE_PREFIX)
                     || content.starts_with(DEGENERATE_REPETITION_RETRY_NOTE_PREFIX)
             }))
     });

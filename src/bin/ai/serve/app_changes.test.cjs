@@ -106,7 +106,7 @@ function dom() {
       },
       set innerHTML(_html) { assert.fail("Changes must render dynamic content as text"); },
     };
-    if (tagName === "textarea") element.value = "";
+    if (tagName === "input" || tagName === "textarea") element.value = "";
     element.classList = { toggle(name, force) {
       const classes = new Set(element.className.split(/\s+/).filter(Boolean));
       if (force) classes.add(name);
@@ -156,7 +156,7 @@ const manifest = (files = [], overrides = {}) => ({ source: "working_tree", git_
 const diff = (list, item, overrides = {}) => ({ revision: list.revision, file_id: item.id, path: item.path, status: item.status, format: "unified", diff: "", truncated: false, reason: null, ...overrides });
 const scope = (id, label, { current = false, files = 0 } = {}) => ({ id, label, path: "/repo/" + label, current, changed: files > 0, files });
 const mainScope = scope("current/α+%", "session repo", { current: true });
-const scopeInfo = ({ id, label, path, current }) => ({ id, label, path, current });
+const scopeInfo = ({ id, label, path, current, branch = null }) => ({ id, label, path, current, branch });
 const scopedManifest = (scope, files = [], overrides = {}) => manifest(files, { scope: scopeInfo(scope), ...overrides });
 const catalog = (...scopes) => ({ source: "git", git_available: true, scopes, truncated: false, reason: null });
 const headCommit = { id: "ab123cd".padEnd(40, "e"), subject: "Fix <README> & keep a literal subject", committed_at: 1761940800 };
@@ -240,6 +240,7 @@ function harness({ phone = false, finePointer = !phone, visualViewport, storage 
   for (const region of [
     between("function headers(json)", "const esc ="),
     between("function copyCodeText(", "let replyReferenceVersion"),
+    between("function skillCharBoundary(chars, i)", "function rankSkillMatches("),
     between("// BEGIN working-tree changes", "// END working-tree changes"),
     between("async function loadInfo()", "// The drawer only highlights"),
     between("// BEGIN session switch", "// END session switch"),
@@ -262,7 +263,7 @@ function harness({ phone = false, finePointer = !phone, visualViewport, storage 
     async info(payload = enabled) { info = payload; await context.loadInfo(); },
     click: (id) => $(id).dispatch("click"),
     setScope(scope) {
-      if ($("changes-scope-options").hidden) $("changes-scope").dispatch("click");
+      if ($("changes-scope-popup").hidden) $("changes-scope").dispatch("click");
       const option = this.scopeOptions().find((option) => option.value === scope.id);
       assert.ok(option, "scope is available in the picker");
       option.dispatch("click");
@@ -737,6 +738,161 @@ test("Changes moving: cancelling or closing a drag releases pointer capture", as
   assert.equal(h.document.activeElement, h.$("changesbtn"));
 });
 
+test("worktree search: ranks fuzzy labels, paths and the current marker without changing scope", async () => {
+  const fuzzy = scope("fuzzy", "FeatureLong-UserProfile-Identity");
+  const prefixZ = scope("prefix-z", "Fui-z"), prefixA = scope("prefix-a", "fui-a");
+  const inArchive = { ...scope("archive", fuzzy.label + "-archive"), path: "/archive/FUI/" + fuzzy.label + "-archive" };
+  const accented = scope("accented", "éclat");
+  const branchOnly = { ...scope("branch-only", "wt-clean"), branch: "topic/zz-branch-only" };
+  const all = [mainScope, fuzzy, prefixZ, inArchive, prefixA, accented, branchOnly];
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) =>
+    path === scopesPath() ? reply(catalog(...all)) : undefined });
+  await settle();
+  const before = h.calls.length, picker = h.$("changes-scope");
+  h.click("changes-scope");
+  const search = h.$("changes-scope-search"), options = h.$("changes-scope-options"), empty = h.$("changes-scope-empty");
+  assert.ok(search, "the picker exposes a search input");
+  assert.equal(search.getAttribute("aria-label"), "Search branches or worktrees");
+  assert.ok(search.getAttribute("placeholder"));
+  assert.equal(options.getAttribute("role"), "listbox");
+  assert.equal(options.contains(search), false);
+  assert.ok(search.parentNode.children.indexOf(search) < search.parentNode.children.indexOf(options));
+  assert.equal(options.contains(empty), false);
+  assert.equal(h.document.activeElement, search);
+  const ids = () => h.scopeOptions().map((option) => option.value);
+  const type = (value) => { search.value = value; search.dispatch("input"); };
+  assert.deepEqual(ids(), all.map((item) => item.id));
+  type("fUi");
+  assert.deepEqual(ids(), [prefixZ.id, prefixA.id, inArchive.id, fuzzy.id], "prefix ties keep catalog order; the best field ranks each fuzzy hit");
+  type("/ArCh");
+  assert.deepEqual(ids(), [inArchive.id]);
+  type("zz-branch");
+  assert.deepEqual(ids(), [branchOnly.id], "the picker searches branch names too");
+  assert.equal(h.scopeOptions()[0].children[1].textContent, "topic/zz-branch-only");
+  type("CuR");
+  assert.deepEqual(ids(), [mainScope.id]);
+  type("Eclat");
+  assert.deepEqual(ids(), []);
+  assert.equal(empty.closest("[hidden]"), null);
+  assert.equal(empty.textContent, "No matching branches or worktrees");
+  h.key("ArrowDown");
+  h.key("Enter");
+  assert.equal(h.document.activeElement, search, "there is no selectable option for a miss");
+  type(" \t ");
+  assert.deepEqual(ids(), all.map((item) => item.id));
+  assert.equal(empty.textContent, "");
+  assert.equal(picker.value, mainScope.id);
+  assert.equal(h.$("changes-scope-name").textContent, mainScope.label + " (current)");
+  assert.equal(h.$("changes-directory").title, mainScope.path);
+  assert.equal(h.calls.length, before, "typing and navigating matches never send a request");
+});
+
+test("worktree search: keyboard selects only visible options and resets on selection, Escape and Tab", async () => {
+  const storage = new Map(), first = scope("first", "feature-z"), last = scope("last", "feature-a");
+  const other = scope("other", "unrelated");
+  const files = [file("one", "changed.txt")];
+  const h = await opened({ storage, list: scopedManifest(mainScope, files), respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope, first, other, last));
+    if (path === scopedListPath(first)) return reply(scopedManifest(first, files));
+  } });
+  await settle();
+  const before = h.calls.length, picker = h.$("changes-scope"), search = h.$("changes-scope-search");
+  assert.ok(search, "the picker exposes a search input");
+  const popup = h.$("changes-scope-popup");
+  picker.focus();
+  assert.equal(h.key("ArrowDown").defaultPrevented, true);
+  assert.equal(h.document.activeElement, search);
+  const type = (value) => { search.value = value; search.dispatch("input"); };
+  type("feat");
+  const [firstOption, lastOption] = h.scopeOptions();
+  assert.deepEqual(h.scopeOptions().map((option) => option.value), [first.id, last.id]);
+  for (const modifier of [{ metaKey: true }, { ctrlKey: true }]) {
+    assert.equal(h.key("i", modifier).defaultPrevented, undefined);
+  }
+  h.key("ArrowDown", { isComposing: true });
+  assert.equal(h.document.activeElement, search);
+  for (const [key, target] of [["ArrowUp", lastOption], ["ArrowDown", lastOption], ["Home", firstOption],
+    ["ArrowUp", firstOption], ["ArrowDown", lastOption], ["End", lastOption]]) {
+    assert.equal(h.key(key).defaultPrevented, true);
+    assert.equal(h.document.activeElement, target);
+  }
+  search.focus();
+  h.key("ArrowDown");
+  assert.equal(h.document.activeElement, firstOption);
+  assert.equal(h.key("Enter", { isComposing: true }).defaultPrevented, true);
+  assert.equal(popup.hidden, false);
+  assert.equal(storage.has(changesScopeKey()), false);
+  assert.equal(h.calls.length, before);
+  assert.equal(h.key("Enter").defaultPrevented, undefined);
+  firstOption.dispatch("click"); // Native button activation from Enter.
+  await settle();
+  assert.equal(popup.hidden, true);
+  assert.equal(search.value, "");
+  assert.equal(picker.value, first.id);
+  assert.equal(storage.get(changesScopeKey()), JSON.stringify(first.id));
+  assert.deepEqual(h.calls.slice(before).map((call) => call.path), [scopedListPath(first)]);
+
+  h.key("ArrowDown");
+  assert.equal(search.value, "");
+  assert.deepEqual(h.scopeOptions().map((option) => option.value), [mainScope.id, first.id, other.id, last.id]);
+  type("unrelated");
+  assert.equal(h.key("Escape").defaultPrevented, true);
+  assert.equal(h.document.activeElement, picker);
+  assert.equal(popup.hidden, true);
+  assert.equal(search.value, "");
+  h.key("ArrowDown");
+  type("unrelated");
+  assert.equal(h.key("Tab").defaultPrevented, true);
+  assert.equal(h.document.activeElement, h.rows()[0]);
+  assert.equal(popup.hidden, true);
+  assert.equal(search.value, "");
+  assert.equal(h.calls.length, before + 1);
+});
+
+test("worktree search: stays usable through a phone keyboard resize and resets on session switch", async () => {
+  const linked = scope("linked", "feature-notes"), nextId = "other-session";
+  const h = await opened({ phone: true, visualViewport: { height: 790, width: 390 }, list: scopedManifest(mainScope),
+    respond: ({ path }) => path === scopesPath() || path === scopesPath(nextId) ? reply(catalog(mainScope, linked)) : undefined });
+  await settle();
+  const search = h.$("changes-scope-search");
+  assert.ok(search, "the picker exposes a search input");
+  const picker = h.$("changes-scope"), popup = h.$("changes-scope-popup"), panel = h.$("changes-panel");
+  assert.match(html, /#changes-scope-popup\s*\{[^}]*overflow-y:auto;\s*overscroll-behavior:contain;/);
+  panel.bounds = { top: 0, bottom: 300 };
+  h.$("changes-scope-control").bounds = { top: 82, bottom: 126 };
+  popup.offsetHeight = 106;
+  picker.focus();
+  picker.dispatch("click", { detail: 1 });
+  assert.equal(h.document.activeElement, picker, "opening by touch does not summon the soft keyboard until the input is tapped");
+  assert.equal(popup.className, "");
+  search.focus();
+  search.value = "f-n";
+  search.dispatch("input");
+  assert.deepEqual(h.scopeOptions().map((option) => option.value), [linked.id]);
+  h.window.visualViewport.height = h.window.innerHeight = panel.bounds.bottom = 140;
+  h.window.visualViewport.dispatch("resize");
+  assert.match(popup.className, /\babove\b/);
+  assert.equal(popup.style["--scope-room"], "74px", "the field and results share a scroll container even when they cannot fit together");
+  h.window.dispatch("resize");
+  assert.equal(popup.hidden, false);
+  assert.equal(h.document.activeElement, search);
+  assert.equal(search.value, "f-n");
+  h.context.switchSession(nextId, false);
+  assert.equal(h.$("changes").hidden, true);
+  assert.equal(popup.hidden, true);
+  assert.equal(search.value, "");
+  h.flushHistory();
+  h.click("changesbtn");
+  await settle();
+  picker.focus();
+  h.key("ArrowDown");
+  assert.deepEqual(h.scopeOptions().map((option) => option.value), [mainScope.id, linked.id]);
+  assert.equal(h.document.activeElement, search);
+  h.window.innerWidth = 410;
+  h.window.dispatch("resize");
+  assert.equal(popup.hidden, true, "a layout width change still dismisses the popup");
+});
+
 test("branch copy: worktree options and selected text copy exact names without picking a scope", async () => {
   const long = scope("linked-id", "feature/α-" + "long-".repeat(30) + "<end>");
   const other = scope("other-id", "another-worktree");
@@ -781,15 +937,16 @@ test("branch copy: stacked menus dismiss independently and phone keyboard select
     if (path === scopedListPath(linked)) return reply(scopedManifest(linked, files));
   } });
   await settle();
-  const picker = h.$("changes-scope"), options = h.$("changes-scope-options"), panel = h.$("changes-panel");
-  assert.ok(options, "the picker must expose its options to right-click events");
+  const picker = h.$("changes-scope"), popup = h.$("changes-scope-popup"), panel = h.$("changes-panel");
   Object.assign(panel, { bounds: { left: 8, top: 10, bottom: 310 }, clientWidth: 320, clientHeight: 300 });
   h.$("changes-scope-control").bounds = { top: 230, bottom: 278 };
-  options.offsetHeight = 132;
+  popup.offsetHeight = 132;
   picker.focus();
   assert.equal(h.key("ArrowDown").defaultPrevented, true);
-  assert.match(options.className, /\babove\b/);
+  assert.match(popup.className, /\babove\b/);
   const [current, alternate] = h.scopeOptions();
+  assert.equal(h.document.activeElement, h.$("changes-scope-search"));
+  h.key("ArrowDown");
   assert.equal(h.document.activeElement, current);
   h.key("End");
   assert.equal(h.document.activeElement, alternate);
@@ -798,29 +955,31 @@ test("branch copy: stacked menus dismiss independently and phone keyboard select
   assert.equal(menu.style.top, "250px");
   assert.equal(h.key("Escape").defaultPrevented, true);
   assert.equal(menu.hidden, true);
-  assert.equal(options.hidden, false);
+  assert.equal(popup.hidden, false);
   assert.equal(h.document.activeElement, alternate);
   openRefMenu(h, alternate);
-  options.dispatch("scroll");
+  popup.dispatch("scroll");
   assert.equal(menu.hidden, true);
-  assert.equal(options.hidden, false);
+  assert.equal(popup.hidden, false);
   openRefMenu(h, alternate);
   h.click("changes-coverage");
   assert.equal(menu.hidden, true);
-  assert.equal(options.hidden, true);
+  assert.equal(popup.hidden, true);
   assert.equal(h.document.activeElement, picker);
   h.key("ArrowUp");
+  h.key("ArrowUp");
   assert.equal(h.key("Tab").defaultPrevented, true);
-  assert.equal(options.hidden, true);
+  assert.equal(popup.hidden, true);
   assert.equal(h.document.activeElement, h.rows()[0]);
   picker.focus();
+  h.key("ArrowDown");
   h.key("ArrowDown");
   h.key("ArrowDown");
   assert.equal(h.document.activeElement, alternate);
   assert.equal(h.key("Enter").defaultPrevented, undefined);
   alternate.dispatch("click"); // Native button activation from Enter.
   await settle();
-  assert.equal(options.hidden, true);
+  assert.equal(popup.hidden, true);
   assert.equal(picker.value, linked.id);
   assert.equal(h.$("changes").hidden, false);
   assert.equal(h.calls.at(-1).path, scopedListPath(linked));
@@ -1446,6 +1605,223 @@ test("the directory follows scope selection, the returned path and a reopened vi
   await settle();
   assert.deepEqual(h.calls.slice(-2).map((call) => call.path), [scopesPath(), scopedListPath(linked)]);
   assertDirectory(listed.path);
+});
+
+const homeScope = { id: "current", label: "home", path: "/workspace/home", current: true };
+const repoDir = "rust_tools", literalDir = "资料 <draft> & #?+%";
+const repoScope = { ...homeScope, label: repoDir, path: homeScope.path + "/" + repoDir };
+const inDirectory = (scope, files, current_path, names, overrides = {}) => scopedManifest(scope, files, {
+  root_label: scope.label, current_path, can_go_up: !!current_path, directories_truncated: false,
+  directories: names.map((name) => ({ name, dir: current_path ? current_path + "/" + name : name })), ...overrides,
+});
+const plainDirectory = { source: "plain", git_available: false, reason: "not_a_repository" };
+const homeFile = file("home", "notes.txt", { status: "file", additions: null, deletions: null, size: 4 });
+const homeList = inDirectory(homeScope, [homeFile], "", [".cargo", repoDir], plainDirectory);
+const homeCatalog = { ...plainDirectory, current_path: homeScope.path, truncated: false,
+  scopes: [{ id: "current", label: "home", path: homeScope.path, is_current: true, dirty: false, file_count: 1 }] };
+const dirParam = (dir, separator = "&") => separator + "dir=" + encodeURIComponent(dir);
+const dirListPath = (dir, scope = null) => (scope ? scopedListPath(scope) : listPath()) + dirParam(dir, scope ? "&" : "?");
+const directoryButtons = (h) => {
+  const toggle = h.$("changes-folders");
+  if (toggle && toggle.getAttribute("aria-expanded") !== "true") toggle.dispatch("click");
+  return h.$("changes-directories").children.map((item) => item.children[0]);
+};
+const breadcrumbButtons = (h) => h.$("changes-breadcrumbs").children.filter((item) => item.tagName === "button");
+const directoryButton = (h, name) => directoryButtons(h).find((button) => button.title === name);
+
+test("Changes directories: a plain home opens a dirty repo without changing the session", async () => {
+  const item = file("changed", "src/main.rs"), repo = inDirectory(repoScope, [item], repoDir, [literalDir]);
+  const cargoScope = { ...homeScope, label: ".cargo", path: homeScope.path + "/.cargo" };
+  const cargo = inDirectory(cargoScope, [], ".cargo", ["registry"], plainDirectory);
+  const registryScope = { ...cargoScope, label: "registry", path: cargoScope.path + "/registry" };
+  const registry = inDirectory(registryScope, [{ ...homeFile, id: "registry", path: "CACHEDIR.TAG" }], ".cargo/registry", ["cache"], plainDirectory);
+  const h = await opened({ list: homeList, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(homeCatalog);
+    if (path === dirListPath(repoDir)) return reply(repo);
+    if (path === detailPath(repo, item) + dirParam(repoDir)) return reply(diff(repo, item, { diff: "+repo change\n" }));
+    if (path === scopedListPath(homeScope)) return reply(homeList);
+    if (path === dirListPath(".cargo")) return reply(cargo);
+    if (path === dirListPath(".cargo/registry")) return reply(registry);
+  } }, commitsEnabled);
+  await settle();
+  assert.ok(h.$("changes-directories"), "The home listing exposes clickable child directories");
+  assert.deepEqual(directoryButtons(h).map((button) => button.title), [repoDir], "dot directories are hidden by default");
+  assert.equal(h.$("changes-hidden").textContent, "Show hidden (1)");
+  h.click("changes-hidden");
+  assert.deepEqual(directoryButtons(h).map((button) => button.title), [".cargo", repoDir]);
+  assert.deepEqual(h.$("changes-files").children.map((row) => row.textContent), [homeFile.path]);
+  assert.equal(h.$("changes-up").hidden, true);
+  h.$("changes-directory").focus();
+  h.key("Tab");
+  assert.equal(h.document.activeElement, breadcrumbButtons(h)[0]);
+  h.key("Tab");
+  assert.match(h.document.activeElement.textContent, /^Folders \(/);
+  assert.equal(h.document.activeElement.getAttribute("aria-expanded"), "true");
+  h.key("Tab");
+  assert.match(h.document.activeElement.textContent, /^Hide hidden \(/);
+  h.key("Tab");
+  assert.equal(h.document.activeElement, directoryButton(h, ".cargo"));
+  h.key("Tab");
+  assert.equal(h.document.activeElement, directoryButton(h, repoDir));
+  h.document.activeElement.dispatch("click", { detail: 0 });
+  assert.equal(h.calls.at(-1).path, dirListPath(repoDir));
+  await settle();
+  assert.equal(h.$("changes-directory-path").textContent, repoScope.path);
+  assert.equal(h.$("changes-mode-committed").closest("[hidden]"), null);
+  assert.equal(h.rows()[0].title, item.path);
+  h.rows()[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "+repo change\n");
+  h.click("changes-up");
+  await settle();
+  assert.deepEqual(directoryButtons(h).map((button) => button.title), [".cargo", repoDir]);
+  assert.equal(h.$("changes-up").hidden, true);
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-directory-path").textContent, homeScope.path);
+  directoryButton(h, ".cargo").dispatch("click");
+  await settle();
+  assert.deepEqual(directoryButtons(h).map((button) => button.title), ["registry"]);
+  assert.equal(h.$("changes-files").children.length, 0);
+  directoryButton(h, "registry").dispatch("click");
+  await settle();
+  assert.deepEqual(directoryButtons(h).map((button) => button.title), ["cache"]);
+  const inventory = h.$("changes-files").children;
+  assert.deepEqual(inventory.map((row) => row.textContent), ["CACHEDIR.TAG"]);
+  const requests = h.calls.length;
+  inventory[0].dispatch("click");
+  assert.equal(h.calls.length, requests, "plain files remain inert");
+  assert.ok(h.calls.slice(1).every(({ method, path }) => method === "GET" && path.startsWith(listPath())));
+  assert.equal(h.context.sessionId, defaultId);
+});
+
+test("Changes directories: literal breadcrumbs navigate prefixes and Refresh and Retry preserve the dir", async () => {
+  const nestedDir = repoDir + "/" + literalDir, nestedScope = { ...repoScope, label: literalDir, path: homeScope.path + "/" + nestedDir };
+  const item = file("nested", "changed.txt"), repo = inDirectory(repoScope, [], repoDir, [literalDir]);
+  const nested = inDirectory(nestedScope, [item], nestedDir, [], { directories_truncated: true });
+  let fail = false;
+  const h = await opened({ list: homeList, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(homeCatalog);
+    if (path === dirListPath(repoDir) || path === dirListPath(repoDir, homeScope)) return reply(repo);
+    if (path === scopedListPath(homeScope)) return reply(homeList);
+    if (path === dirListPath(nestedDir, repoScope)) return fail ? reply({ error: "Directory unavailable" }, 400) : reply(nested);
+  } });
+  await settle();
+  directoryButton(h, repoDir).dispatch("click");
+  await settle();
+  const folder = directoryButton(h, literalDir);
+  assert.equal(folder.children[1].textContent, literalDir);
+  assert.equal(folder.getAttribute("aria-label"), "Open directory " + literalDir);
+  folder.dispatch("click");
+  const nestedUrl = dirListPath(nestedDir, repoScope);
+  assert.equal(h.calls.at(-1).path, nestedUrl);
+  assert.match(nestedUrl, /rust_tools%2F.*%3C.*%26.*%23%3F%2B%25$/);
+  await settle();
+  assert.equal(h.$("changes-directory").title, nestedScope.path);
+  h.click("changes-folders");
+  assert.equal(h.$("changes-directories-warning").textContent, "Directory list truncated.");
+  assert.deepEqual(breadcrumbButtons(h).map((button) => button.textContent), ["Root", repoDir, literalDir]);
+  assert.equal(breadcrumbButtons(h).at(-1).getAttribute("aria-current"), "location");
+  assert.equal(h.rows()[0].title, item.path);
+
+  fail = true;
+  h.click("changes-refresh");
+  assert.equal(h.calls.at(-1).path, nestedUrl);
+  await settle();
+  assert.equal(h.$("changes-list-retry").hidden, false);
+  assert.equal(h.$("changes-up").hidden, false);
+  fail = false;
+  h.click("changes-list-retry");
+  assert.equal(h.calls.at(-1).path, nestedUrl);
+  await settle();
+  assert.equal(h.rows()[0].title, item.path);
+  breadcrumbButtons(h)[1].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-directory").title, repoScope.path);
+  assert.deepEqual(breadcrumbButtons(h).map((button) => button.textContent), ["Root", repoDir]);
+  breadcrumbButtons(h)[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-directory").title, homeScope.path);
+  assert.equal(h.$("changes-up").hidden, true);
+});
+
+test("Changes directories: navigation clears selection and rejects late list, diff, and root catalog replies", async () => {
+  const item = file("same", "shared.txt", { staged_status: null, worktree_status: "M" });
+  const root = inDirectory(homeScope, [item], "", [repoDir]), child = inDirectory(repoScope, [item], repoDir, []);
+  const oldDetail = deferred(), oldCatalog = deferred(), oldList = deferred();
+  let scans = 0, childReads = 0;
+  const h = await opened({ list: root, respond: ({ path }) => {
+    if (path === scopedListPath(homeScope)) return reply(root);
+    if (path === scopesPath()) return scans++ ? reply(catalog(homeScope)) : oldCatalog.promise;
+    if (path === sideDetailPath(root, item, "worktree")) return oldDetail.promise;
+    if (path === dirListPath(repoDir, homeScope)) return childReads++ ? oldList.promise : reply(child);
+  } }, commitsEnabled);
+  await settle();
+  const catalogRequest = h.calls.at(-1);
+  stageRow(h, "unstaged").row.dispatch("click");
+  assert.equal(stageRow(h, "unstaged").check.checked, true);
+  const detailRequest = h.calls.at(-1);
+  directoryButton(h, repoDir).dispatch("click");
+  assert.equal(catalogRequest.signal.aborted, true);
+  assert.equal(detailRequest.signal.aborted, true);
+  oldDetail.resolve(reply(diff(root, item, { side: "worktree", diff: "+old directory\n" })));
+  oldCatalog.resolve(reply(homeCatalog));
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-path").textContent, "File diff");
+  assert.equal(h.$("changes-modes").hidden, false);
+  assert.equal(stageRow(h, "unstaged").check.checked, false);
+  assert.equal(stageRow(h, "unstaged").row.getAttribute("aria-current"), "false");
+
+  h.click("changes-refresh");
+  const listRequest = h.calls.at(-1);
+  assert.equal(listRequest.path, dirListPath(repoDir, homeScope));
+  h.click("changes-up");
+  assert.equal(listRequest.signal.aborted, true);
+  await settle();
+  oldList.resolve(reply(inDirectory(repoScope, [file("late", "wrong.txt")], repoDir, [])));
+  await settle();
+  assert.equal(h.$("changes-directory").title, homeScope.path);
+  assert.equal(stageRow(h, "unstaged").row.title, item.path);
+  assert.equal(stageRow(h, "unstaged").check.checked, false);
+  assert.equal(directoryButton(h, repoDir).hidden, false);
+});
+
+test("Changes directories: a linked worktree and a session switch both reset the dir", async () => {
+  const linked = scope("wt-0123456789abcdef", "feature", { files: 1 });
+  const root = inDirectory(homeScope, [file("root", "root.txt")], "", [repoDir]);
+  const child = inDirectory(repoScope, [file("child", "child.txt")], repoDir, []);
+  const worktree = inDirectory(linked, [file("linked", "linked.txt")], "", []);
+  const nextId = "other/β";
+  const h = await opened({ list: root, respond: ({ path }) => {
+    if (path === scopesPath() || path === scopesPath(nextId)) return reply(catalog(homeScope, linked));
+    if (path === scopedListPath(linked)) return reply(worktree);
+    if (path === dirListPath(repoDir, homeScope)) return reply(child);
+  } });
+  await settle();
+  directoryButton(h, repoDir).dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-up").hidden, false);
+  h.setScope(linked);
+  assert.equal(h.calls.at(-1).path, scopedListPath(linked));
+  await settle();
+  assert.equal(h.$("changes-directory-nav").hidden, true);
+  assert.equal(h.$("changes-directories").hidden, true);
+  assert.equal(h.rows()[0].title, "linked.txt");
+  h.setScope(homeScope);
+  await settle();
+  assert.equal(h.$("changes-up").hidden, true);
+  directoryButton(h, repoDir).dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-directory").title, repoScope.path);
+
+  h.context.switchSession(nextId, false);
+  assert.equal(h.$("changes").hidden, true);
+  h.flushHistory();
+  h.click("changesbtn");
+  assert.equal(h.calls.at(-1).path, listPath(nextId));
+  await settle();
+  assert.equal(h.$("changes-directory").title, homeScope.path);
+  assert.equal(h.$("changes-up").hidden, true);
 });
 
 const changesScopeKey = (sid = defaultId) => "serve.changesScope." + encodeURIComponent(sid);
@@ -2897,7 +3273,113 @@ function assertStageRequest(h, operation, body, count = 1) {
   assert.deepEqual(JSON.parse(request.body), body);
 }
 
-test("Changes staging: a row adds only its literal path and Unstage uses the returned revision", async () => {
+test("Changes directories: staging, unstaging, and committed history use the child dir, but commit writes stay hidden", async () => {
+  const nestedScope = { ...homeScope, label: literalDir, path: homeScope.path + "/" + literalDir };
+  const root = inDirectory(homeScope, [file("root", "root.txt")], "", [literalDir]);
+  const item = file("dirty", "β & changes.txt", { staged_status: null, worktree_status: "M" });
+  const staged = { ...item, id: "staged", staged_status: "M", worktree_status: null };
+  const ready = inDirectory(nestedScope, [item], literalDir, []);
+  const added = inDirectory(nestedScope, [staged], literalDir, [], { revision: "after stage" });
+  const reverted = inDirectory(nestedScope, [item], literalDir, [], { revision: "after unstage" });
+  const historyUrl = commitsPath(nestedScope) + dirParam(literalDir);
+  const commitUrl = commitPath(nestedScope, headCommit) + dirParam(literalDir);
+  const h = await opened({ list: root, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(homeScope));
+    if (path === dirListPath(literalDir, homeScope)) return reply(ready);
+    if (path === stagePath("stage")) return reply(added);
+    if (path === stagePath("unstage")) return reply(reverted);
+    if (path === historyUrl) return reply(commitHistory(nestedScope, [headCommit]));
+    if (path === commitUrl) return reply(commitDiff(nestedScope, headCommit, { diff: "+child commit\n" }));
+  } }, commitWriteEnabled);
+  await settle();
+  h.click("changes-commit-toggle");
+  assert.equal(h.$("changes-commit-generate").closest("[hidden]"), null);
+  directoryButton(h, literalDir).dispatch("click");
+  await settle();
+  const before = h.calls.length;
+  for (const id of ["changes-commit-toggle", "changes-commit-generate", "changes-commit-submit"]) {
+    assert.ok(h.$(id).closest("[hidden]"));
+    h.click(id);
+  }
+  assert.equal(h.calls.length, before);
+  stageRow(h, "unstaged").action.dispatch("click");
+  assertStageRequest(h, "stage", { scope: "current", dir: literalDir, revision: ready.revision, ids: [item.id] });
+  await settle();
+  checkStageRow(stageAll(h, "staged"));
+  stageBulk(h, "staged").dispatch("click");
+  assertStageRequest(h, "unstage", { scope: "current", dir: literalDir, revision: added.revision, ids: [staged.id] }, 2);
+  await settle();
+  assert.equal(h.$("changes-directory").title, nestedScope.path);
+  assert.equal(stageRow(h, "unstaged").row.title, item.path);
+
+  await openCommitList(h);
+  assert.equal(h.calls.at(-1).path, historyUrl);
+  const commit = h.commitRows()[0].children[0];
+  assert.equal(commit.title, headCommit.id);
+  commit.dispatch("click");
+  assert.equal(h.calls.at(-1).path, commitUrl);
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "+child commit\n");
+  h.click("changes-mode-working");
+  await settle();
+  assert.equal(h.calls.at(-1).path, dirListPath(literalDir, homeScope));
+  assert.equal(h.$("changes-directory").title, nestedScope.path);
+  assert.equal(h.$("changes-up").hidden, false);
+});
+
+test("Changes directories: a late child index write cannot replace the root listing", async () => {
+  const rootItem = file("root", "root.txt", { staged_status: null, worktree_status: "M" });
+  const childItem = { ...rootItem, id: "child", path: "child.txt" };
+  const root = inDirectory(homeScope, [rootItem], "", [repoDir]);
+  const child = inDirectory(repoScope, [childItem], repoDir, []);
+  const result = deferred();
+  const h = await opened({ list: root, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(homeScope));
+    if (path === dirListPath(repoDir, homeScope)) return reply(child);
+    if (path === stagePath("stage")) return result.promise;
+  } });
+  await settle();
+  directoryButton(h, repoDir).dispatch("click");
+  await settle();
+  stageRow(h, "unstaged").action.dispatch("click");
+  assertStageRequest(h, "stage", { scope: "current", dir: repoDir, revision: child.revision, ids: [childItem.id] });
+  h.click("changes-up");
+  await settle();
+  assert.equal(stageRow(h, "unstaged").action.disabled, true);
+  const requests = h.calls.length;
+  result.resolve(reply(inDirectory(repoScope, [], repoDir, [], { revision: "done" })));
+  await settle();
+  assert.equal(h.calls.length, requests);
+  assert.equal(h.$("changes-directory").title, homeScope.path);
+  assert.equal(h.$("changes-stage-status").hidden, true);
+  assert.equal(stageRow(h, "unstaged").row.title, rootItem.path);
+  assert.equal(stageRow(h, "unstaged").action.disabled, false);
+});
+
+test("Changes directories: colliding display paths stage in a single batch by file ID", async () => {
+  const display = "omitted-\uFFFD.txt";
+  const items = ["raw-fe", "raw-ff"].map((id) => file(id, display, { staged_status: null, worktree_status: "A", untracked: true }));
+  const root = inDirectory(homeScope, [], "", [repoDir]);
+  const child = inDirectory(repoScope, items, repoDir, []);
+  const staged = inDirectory(repoScope, items.map((item) => ({ ...item, staged_status: "A", worktree_status: null })), repoDir, [], { revision: "staged" });
+  const h = await opened({ list: root, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(homeScope));
+    if (path === dirListPath(repoDir, homeScope)) return reply(child);
+    if (path === stagePath("stage")) return reply(staged);
+  } });
+  await settle();
+  directoryButton(h, repoDir).dispatch("click");
+  await settle();
+  checkStageRow(stageAll(h, "unstaged"));
+  assert.equal(stageBulk(h, "unstaged").textContent, "Add (2)");
+  const before = h.calls.length;
+  stageBulk(h, "unstaged").dispatch("click");
+  await settle();
+  assertStageRequest(h, "stage", { scope: "current", dir: repoDir, revision: child.revision, ids: ["raw-fe", "raw-ff"] });
+  assert.deepEqual(h.calls.slice(before).map(({ method }) => method), ["POST"]);
+});
+
+test("Changes staging: a row adds only its selected file and Unstage uses the returned revision", async () => {
   const linked = scope("linked/α?+%", "feature"), other = file("other", "other.txt", { staged_status: null, worktree_status: "M" });
   const item = stagedFile("one", "new/name <α> & docs.txt", { staged_status: null, worktree_status: "R" });
   const listed = scopedManifest(linked, [item, other]);
@@ -2927,7 +3409,7 @@ test("Changes staging: a row adds only its literal path and Unstage uses the ret
   assert.equal(h.key("Enter").defaultPrevented, undefined);
   const before = h.calls.length;
   action.dispatch("click", { detail: 0 });
-  assertStageRequest(h, "stage", { scope: linked.id, revision: listed.revision, paths: [item.path] });
+  assertStageRequest(h, "stage", { scope: linked.id, revision: listed.revision, ids: [item.id] });
   await settle();
   assert.deepEqual(h.calls.slice(before).map(({ path }) => path), [stagePath("stage")]);
   assert.deepEqual(sideRows(h, "unstaged").map((row) => row.title), [other.path]);
@@ -2938,7 +3420,7 @@ test("Changes staging: a row adds only its literal path and Unstage uses the ret
   assert.equal(unstage.textContent, "Unstage");
   assert.equal(unstage.getAttribute("aria-label"), "Unstage " + item.path);
   unstage.dispatch("click");
-  assertStageRequest(h, "unstage", { scope: linked.id, revision: added.revision, paths: [item.path] }, 2);
+  assertStageRequest(h, "unstage", { scope: linked.id, revision: added.revision, ids: [added.files[0].id] }, 2);
   await settle();
   assert.equal(sideRows(h, "staged").length, 0);
   assert.equal(h.$("changes-unstaged-count").textContent, "2");
@@ -2952,9 +3434,9 @@ for (const [section, otherSection, operation, verb, otherVerb] of [
   const both = stagedFile("both", "shared.txt", { status: "modified", staged_status: "M" });
   const extra = file("extra", "nested/extra.txt", { staged_status: section === "staged" ? "M" : null,
     worktree_status: section === "unstaged" ? "M" : null });
-  const list = manifest([both, extra]);
-  const refreshed = manifest([both, extra].map((item) => ({ ...item, staged_status: section === "staged" ? null : "M",
-    worktree_status: section === "unstaged" ? null : "M" })), { revision: "batch result" });
+  const list = inDirectory(homeScope, [both, extra], "", ["nested"]);
+  const refreshed = inDirectory(homeScope, [both, extra].map((item) => ({ ...item, staged_status: section === "staged" ? null : "M",
+    worktree_status: section === "unstaged" ? null : "M" })), "", ["nested"], { revision: "batch result" });
   const h = await opened({ list, respond: ({ path }) => path === stagePath(operation) ? reply(refreshed) : undefined });
   await settle();
   const all = stageAll(h, section), otherAll = stageAll(h, otherSection), bulk = stageBulk(h, section);
@@ -2976,7 +3458,7 @@ for (const [section, otherSection, operation, verb, otherVerb] of [
   assert.equal(stageBulk(h, otherSection).textContent, `${otherVerb} (1)`);
   const before = h.calls.length;
   bulk.dispatch("click");
-  assertStageRequest(h, operation, { revision: list.revision, paths: [both.path, extra.path] });
+  assertStageRequest(h, operation, { scope: "current", revision: list.revision, ids: [both.id, extra.id] });
   await settle();
   assert.deepEqual(h.calls.slice(before).map(({ method }) => method), ["POST"]);
   assert.equal(bulk.textContent, `${verb} (0)`);
@@ -3008,7 +3490,7 @@ test("Changes staging: one in-flight mutation disables both groups and an error 
     assert.equal(node.disabled, true);
     node.dispatch("click");
   }
-  assertStageRequest(h, "stage", { revision: list.revision, paths: [both.path] });
+  assertStageRequest(h, "stage", { revision: list.revision, ids: [both.id] });
   result.resolve(reply({ message: "The index is busy." }, 503));
   await settle();
   assert.equal(status.hidden, false);
@@ -3058,9 +3540,9 @@ test("Changes staging: 409 reloads the scoped inventory, preserves remaining che
   assert.equal(stageRow(h, "unstaged").check.checked, true);
   assert.equal(bulk.textContent, "Add (1)");
   assert.equal(bulk.disabled, false);
-  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, paths: [one.path, two.path] });
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, ids: [one.id, two.id] });
   bulk.dispatch("click");
-  assertStageRequest(h, "stage", { scope: mainScope.id, revision: fresh.revision, paths: [two.path] }, 2);
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: fresh.revision, ids: [fresh.files[0].id] }, 2);
   await settle();
   assert.equal(status.hidden, true);
   assert.equal(bulk.textContent, "Add (0)");
@@ -3079,7 +3561,7 @@ test("Changes staging: a cwd conflict shows the server error after reloading", a
   const before = h.calls.length;
   stageRow(h, "unstaged").action.dispatch("click");
   await settle();
-  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, paths: [item.path] });
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, ids: [item.id] });
   assert.deepEqual(h.calls.slice(before).map(({ method, path }) => [method, path]), [
     ["POST", stagePath("stage")], ["GET", scopedListPath(mainScope)],
   ]);
@@ -3373,7 +3855,7 @@ for (const [section, otherSection, side, operation] of [
   clickChangesFileRow(h, section, 2, { shiftKey: true });
   checkStageRow(stageAll(h, otherSection));
   stageBulk(h, section).dispatch("click");
-  assertStageRequest(h, operation, { scope: mainScope.id, revision: list.revision, paths: files.slice(0, 3).map(({ path }) => path) });
+  assertStageRequest(h, operation, { scope: mainScope.id, revision: list.revision, ids: files.slice(0, 3).map(({ id }) => id) });
   await settle();
   assert.deepEqual(selectedChangesPaths(h, section), []);
   assert.deepEqual(selectedChangesPaths(h, otherSection), [other.path]);
@@ -3392,7 +3874,7 @@ test("Changes row selection: a failed batch freezes gestures during flight and r
   clickChangesFileRow(h, "unstaged", 1);
   clickChangesFileRow(h, "unstaged", 3, { shiftKey: true });
   stageBulk(h, "unstaged").dispatch("click");
-  assertStageRequest(h, "stage", { revision: list.revision, paths: ["b.txt", "c.txt", "d.txt"] });
+  assertStageRequest(h, "stage", { revision: list.revision, ids: files.slice(1).map(({ id }) => id) });
   clickChangesFileRow(h, "unstaged", 0, { metaKey: true });
   clickChangesFileRow(h, "unstaged", 3, { ctrlKey: true });
   assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["b.txt", "c.txt", "d.txt"]);
@@ -3417,7 +3899,7 @@ test("Changes row selection: 409 drops moved rows and invalidates their old anch
   clickChangesFileRow(h, "unstaged", 1);
   clickChangesFileRow(h, "unstaged", 3, { shiftKey: true });
   stageBulk(h, "unstaged").dispatch("click");
-  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, paths: ["b.txt", "c.txt", "d.txt"] });
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, ids: files.slice(1).map(({ id }) => id) });
   await settle();
   assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["c.txt"]);
   assert.deepEqual(selectedChangesPaths(h, "staged"), []);
@@ -3449,7 +3931,7 @@ test("Changes row selection: 201 selected files send nothing; exactly 200 send o
   assert.equal(bulk.disabled, false);
   assert.equal(bulk.textContent, "Add (200)");
   bulk.dispatch("click");
-  assertStageRequest(h, "stage", { revision: list.revision, paths: files.slice(0, 200).map(({ path }) => path) });
+  assertStageRequest(h, "stage", { revision: list.revision, ids: files.slice(0, 200).map(({ id }) => id) });
   await settle();
 });
 

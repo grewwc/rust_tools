@@ -251,6 +251,8 @@ fn final_response_under_no_tool_wrap_up_finishes_despite_outstanding_task() {
             skip_response_drain: true,
             truncated_by_length: false,
             stream_error: false,
+            dropped_malformed_tool_call: false,
+            response_incomplete: false,
             response_reconciled: false,
             response_server_mismatch: false,
             finish_reason_value: None,
@@ -382,6 +384,8 @@ fn final_response_with_outstanding_task_reopens_when_tools_available() {
             skip_response_drain: true,
             truncated_by_length: false,
             stream_error: false,
+            dropped_malformed_tool_call: false,
+            response_incomplete: false,
             response_reconciled: false,
             response_server_mismatch: false,
             finish_reason_value: None,
@@ -503,6 +507,8 @@ fn final_response_at_iteration_ceiling_finishes_despite_outstanding_task() {
             skip_response_drain: true,
             truncated_by_length: false,
             stream_error: false,
+            dropped_malformed_tool_call: false,
+            response_incomplete: false,
             response_reconciled: false,
             response_server_mismatch: false,
             finish_reason_value: None,
@@ -667,6 +673,8 @@ fn truncated_response_retries_and_injects_shrink_note() {
             skip_response_drain: true,
             truncated_by_length: false,
             stream_error: false,
+            dropped_malformed_tool_call: false,
+            response_incomplete: false,
             response_reconciled: false,
             response_server_mismatch: false,
             finish_reason_value: None,
@@ -727,6 +735,152 @@ fn truncated_response_retries_and_injects_shrink_note() {
 }
 
 #[test]
+fn malformed_tool_call_retry_injects_json_correction_note_and_keeps_thinking() {
+    let mut app = test_app_with_tools(&["write_file"]);
+    let mcp = crate::ai::mcp::McpClient::new();
+    let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(mcp));
+    let mut messages = Vec::new();
+    let mut turn_messages = Vec::new();
+    let mut persisted_turn_messages = 0usize;
+    let mut final_assistant_text = String::new();
+    let mut final_assistant_recorded = false;
+    let mut force_final_response = false;
+    let mut terminal_dedupe_candidate = None;
+
+    let step = handle_iteration_execution(
+        &mut app,
+        "write the file",
+        &mcp_snapshot(&shared_mcp),
+        &shared_mcp,
+        IterationExecution::Truncated(crate::ai::types::StreamResult {
+            outcome: crate::ai::types::StreamOutcome::Truncated,
+            tool_calls: Vec::new(),
+            assistant_text: String::new(),
+            hidden_meta: String::new(),
+            reasoning_text: "prepared the call".to_string(),
+            reasoning_items: Vec::new(),
+            skip_response_drain: true,
+            truncated_by_length: false,
+            stream_error: false,
+            dropped_malformed_tool_call: true,
+            response_incomplete: false,
+            response_reconciled: false,
+            response_server_mismatch: false,
+            finish_reason_value: Some("tool_calls".to_string()),
+            usage_prompt_tokens: 0,
+            usage_cached_prompt_tokens: 0,
+            usage_completion_tokens: 0,
+            usage_reasoning_tokens: 0,
+        }),
+        &mut messages,
+        &mut turn_messages,
+        false,
+        &mut persisted_turn_messages,
+        &mut final_assistant_text,
+        &mut final_assistant_recorded,
+        &mut force_final_response,
+        &mut terminal_dedupe_candidate,
+        true,
+        1,
+        16,
+        1,
+        &mut false,
+    )
+    .unwrap();
+
+    assert!(matches!(step, TurnLoopStep::Continue));
+    assert!(
+        !app.cli.thinking_disabled_override,
+        "malformed tool-call retries must keep thinking enabled"
+    );
+    assert!(messages.iter().any(|m| {
+        m.role == ROLE_INTERNAL_NOTE
+            && m.content.as_str().is_some_and(|c| {
+                c.starts_with(MALFORMED_TOOL_CALL_RETRY_NOTE_PREFIX)
+                    && c.contains("not valid JSON")
+                    && c.contains("Escape quotes, newlines, and backslashes")
+                    && c.contains("split large file contents, patches, or commands")
+            })
+    }));
+    assert!(!messages.iter().any(|m| {
+        m.role == ROLE_INTERNAL_NOTE
+            && m.content
+                .as_str()
+                .is_some_and(|c| c.starts_with(TRUNCATION_RETRY_NOTE_PREFIX))
+    }));
+}
+
+#[test]
+fn provider_incomplete_malformed_tool_call_uses_generic_truncation_note() {
+    let mut app = test_app_with_tools(&["write_file"]);
+    let mcp = crate::ai::mcp::McpClient::new();
+    let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(mcp));
+    let mut messages = Vec::new();
+    let mut turn_messages = Vec::new();
+    let mut persisted_turn_messages = 0usize;
+    let mut final_assistant_text = String::new();
+    let mut final_assistant_recorded = false;
+    let mut force_final_response = false;
+    let mut terminal_dedupe_candidate = None;
+
+    let step = handle_iteration_execution(
+        &mut app,
+        "write the file",
+        &mcp_snapshot(&shared_mcp),
+        &shared_mcp,
+        IterationExecution::Truncated(crate::ai::types::StreamResult {
+            outcome: crate::ai::types::StreamOutcome::Truncated,
+            tool_calls: Vec::new(),
+            assistant_text: String::new(),
+            hidden_meta: String::new(),
+            reasoning_text: "prepared the call".to_string(),
+            reasoning_items: Vec::new(),
+            skip_response_drain: true,
+            truncated_by_length: false,
+            stream_error: false,
+            dropped_malformed_tool_call: true,
+            response_incomplete: true,
+            response_reconciled: false,
+            response_server_mismatch: false,
+            finish_reason_value: None,
+            usage_prompt_tokens: 0,
+            usage_cached_prompt_tokens: 0,
+            usage_completion_tokens: 0,
+            usage_reasoning_tokens: 0,
+        }),
+        &mut messages,
+        &mut turn_messages,
+        false,
+        &mut persisted_turn_messages,
+        &mut final_assistant_text,
+        &mut final_assistant_recorded,
+        &mut force_final_response,
+        &mut terminal_dedupe_candidate,
+        true,
+        1,
+        16,
+        1,
+        &mut false,
+    )
+    .unwrap();
+
+    assert!(matches!(step, TurnLoopStep::Continue));
+    assert!(!app.cli.thinking_disabled_override);
+    assert!(messages.iter().any(|m| {
+        m.role == ROLE_INTERNAL_NOTE
+            && m.content
+                .as_str()
+                .is_some_and(|c| c.starts_with(TRUNCATION_RETRY_NOTE_PREFIX))
+    }));
+    assert!(!messages.iter().any(|m| {
+        m.role == ROLE_INTERNAL_NOTE
+            && m.content
+                .as_str()
+                .is_some_and(|c| c.starts_with(MALFORMED_TOOL_CALL_RETRY_NOTE_PREFIX))
+    }));
+}
+
+#[test]
 fn degenerate_repetition_retry_injects_dedicated_note_and_keeps_partial() {
     let mut app = test_app_with_tools(&["write_file"]);
     let mcp = crate::ai::mcp::McpClient::new();
@@ -754,6 +908,8 @@ fn degenerate_repetition_retry_injects_dedicated_note_and_keeps_partial() {
             skip_response_drain: true,
             truncated_by_length: false,
             stream_error: false,
+            dropped_malformed_tool_call: false,
+            response_incomplete: false,
             response_reconciled: false,
             response_server_mismatch: false,
             finish_reason_value: Some("degenerate_repetition".to_string()),
@@ -838,6 +994,8 @@ fn truncation_retry_note_replaces_with_updated_count() {
                 skip_response_drain: true,
                 truncated_by_length: false,
                 stream_error: false,
+                dropped_malformed_tool_call: false,
+                response_incomplete: false,
                 response_reconciled: false,
                 response_server_mismatch: false,
                 finish_reason_value: None,
@@ -924,6 +1082,8 @@ fn stream_error_truncation_skips_shrink_note_and_partial_text() {
             skip_response_drain: true,
             truncated_by_length: false,
             stream_error: true,
+            dropped_malformed_tool_call: false,
+            response_incomplete: false,
             response_reconciled: false,
             response_server_mismatch: false,
             finish_reason_value: None,
@@ -999,6 +1159,8 @@ fn corrupted_reasoning_note_replaces_partial_text_and_previous_hints() {
         skip_response_drain: true,
         truncated_by_length: false,
         stream_error: false,
+        dropped_malformed_tool_call: false,
+        response_incomplete: false,
         response_reconciled: false,
         response_server_mismatch: false,
         finish_reason_value: Some(CORRUPTED_REASONING_FINISH_REASON.to_string()),

@@ -710,8 +710,10 @@ test("raw task tools keep every byte while the duplicate preview and payload sta
   assert.match(css, /\.msg \.task-output \.task-block\s*\{[^}]*border:1px solid var\(--line\)/);
   assert.match(css, /\.msg \.task-output \.task-identity\s*\{[^}]*color:var\(--dim\)[^}]*font-size:12px/);
   assert.match(css, /\.msg \.task-output \.task-meta\s*\{[^}]*font-size:\s*12px/);
-  assert.match(css, /\[data-task-raw-tool="true"\]\[data-task-merged="true"\]:has\(\+ \.msg\.asst\[data-subagents="true"\]\) > \.task-output\s*\{\s*display:none;\s*\}/);
-  assert.match(css, /\.execution-items > \.msg\.asst\[data-task-raw-tool="true"\]\[data-task-merged="true"\]:has\(~ \.msg\.asst\[data-subagents="true"\]\) > \.task-output\s*\{\s*display:none;\s*\}/);
+  assert.match(css, /\.msg\.asst\[data-task-raw-tool="true"\]\[data-task-merged="true"\] > \.task-output\s*\{\s*display:none;\s*\}/,
+    "a merged raw card hides its duplicate preview wherever the dedicated card moved");
+  assert.doesNotMatch(css, /\[data-task-raw-tool="true"\]\[data-task-merged="true"\][^{]*:has\(/,
+    "the hide must not depend on the dedicated card's current DOM position");
   // The hidden duplicate must be the raw card's preview, never the dedicated
   // card's own structured rows.
   assert.doesNotMatch(css, /\+ \.msg\.asst\[data-subagents="true"\] > \.task-output\s*\{\s*display:none/);

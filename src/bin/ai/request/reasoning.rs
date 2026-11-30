@@ -997,7 +997,7 @@ pub(crate) fn model_effort_graded_from_parts(
 ///   `thinking: {"type":"disabled"}`) and omit the effort field here;
 /// - [`ThinkingOffCapability::EffortNone`] dialects express off as
 ///   [`ReasoningEffort::None`] ("none" on the wire) — the same value the
-///   truncation force-off fallback emits — for thinking-enabled models;
+///   runtime force-off override emits — for thinking-enabled models;
 /// - [`ThinkingOffCapability::Unsupported`] dialects omit the field; the
 ///   `/effort off` handler reports that thinking stays on.
 pub(crate) fn resolve_reasoning_effort(app: &App, model: &str) -> Option<ReasoningEffort> {
@@ -1043,10 +1043,10 @@ pub(crate) fn resolve_reasoning_effort_from_parts(
     default_effort
 }
 
-/// Apply the truncation ladder's last-resort force-off fallback to the reasoning-effort value.
+/// Apply the runtime force-off override to the reasoning-effort value.
 ///
-/// When `thinking_disabled_override` is active (set by the orchestrator after repeated
-/// truncation, or by the reasoning-only recovery), the request layer must express "thinking
+/// When `thinking_disabled_override` is active (set by the reasoning-only recovery; the
+/// truncation ladder never disables thinking), the request layer must express "thinking
 /// off" per the dialect's declared off capability — never by blindly sending `"none"`:
 /// - [`ThinkingOffCapability::EffortNone`] dialects (OpenAI family / Responses —
 ///   `NoThinkingDialect` sends no thinking field): the only wire value that disables thinking
@@ -1056,9 +1056,9 @@ pub(crate) fn resolve_reasoning_effort_from_parts(
 ///   `enable_thinking=false`; the effort passes through unchanged;
 /// - [`ThinkingOffCapability::Unsupported`] dialects (MiniMax M2.x, beam) have no off
 ///   mechanism — sending `"none"` is rejected or ignored there — so the current tier passes
-///   through unchanged and thinking stays on. The graduated effort ladder itself deliberately
-///   never sends `"none"` (orchestrator.rs) — this maps only the force-off fallback, not
-///   ladder retries.
+///   through unchanged and thinking stays on. The truncation effort ladder deliberately
+///   never sends `"none"` (orchestrator.rs) — this maps only the force-off override, not
+///   truncation retries.
 pub(crate) fn apply_thinking_force_off_effort<'a>(
     thinking_disabled_override: bool,
     provider: ApiProvider,
