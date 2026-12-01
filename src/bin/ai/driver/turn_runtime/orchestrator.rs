@@ -2398,11 +2398,13 @@ mod audit_orchestration_tests {
             .unwrap();
         let record = finalizer.find("ensure_final_assistant_recorded(").unwrap();
         assert!(prepare < publish && publish < record);
+        // The helper ends at its column-0 closing brace; the doc comment of the
+        // next item is not part of it and may be reworded independently.
         let helper = source
             .split_once("fn prepare_critical_premises_delivery")
             .unwrap()
             .1
-            .split_once("/// The model occasionally")
+            .split_once("\n}\n")
             .unwrap()
             .0;
         assert!(!helper.contains(".await"));

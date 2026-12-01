@@ -1705,6 +1705,11 @@ mod tests {
 
     #[test]
     fn execute_command_keeps_assignment_bindings_after_shorter_first_value() {
+        // Spawns `sh` through the process PATH; serialize against tests that
+        // mutate PATH (see `dispatch_uses_internal_zip_when_binary_is_absent`).
+        let _env_guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // The first assignment materializes much shorter than its source text.
         // Offsets recorded against the pre-edit string would go stale and leave
         // `$B` unexpanded, so the audit would pass a program the shell resolves
@@ -2251,6 +2256,11 @@ mod tests {
 
     #[test]
     fn execute_command_ignores_empty_optional_placeholders() {
+        // Spawns `sh` through the process PATH; serialize against tests that
+        // mutate PATH (see `dispatch_uses_internal_zip_when_binary_is_absent`).
+        let _env_guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // Bridges sometimes materialize every optional schema field. Empty
         // placeholders must stay equivalent to omission rather than selecting
         // session control that no longer lives in this tool.

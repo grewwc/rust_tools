@@ -24,6 +24,9 @@ const SUBAGENT_TOOL_EVIDENCE_MAX_CHARS_PER_RESULT: usize = 700;
 const SUBAGENT_TOOL_EVIDENCE_MAX_BLOCK_CHARS: usize = 4_000;
 const AGENT_TEAM_SUBAGENT_TOOL_EVIDENCE_MAX_CALLS: usize = 4;
 const AGENT_TEAM_SUBAGENT_TOOL_EVIDENCE_MAX_BLOCK_CHARS: usize = 1_200;
+const SUBAGENT_EARLIER_REPORT_MAX_COUNT: usize = 2;
+const SUBAGENT_EARLIER_REPORT_MAX_CHARS_PER_REPORT: usize = 4_000;
+const SUBAGENT_EARLIER_REPORT_MAX_BLOCK_CHARS: usize = 8_000;
 const MODEL_CONTEXT_ECHO_PREFIX: &str = "[Model-authored note from an earlier turn;";
 pub(crate) const SERVE_TITLE_SEED_ENV: &str = "A_SERVE_TITLE_SEED";
 pub(crate) const SERVE_TITLE_SESSION_ENV: &str = "A_SERVE_TITLE_SESSION";
@@ -309,6 +312,57 @@ fn collect_subagent_tool_evidence(turn_messages: &[Message]) -> Vec<String> {
     evidence
 }
 
+/// Text-only assistant rows that differ from the final answer, oldest first.
+/// A deadline wrap-up round replaces `final_assistant_text` with a later response,
+/// so a substantive report written before the cutoff survives only in `turn_messages`.
+fn collect_subagent_earlier_reports(
+    final_assistant_text: &str,
+    turn_messages: &[Message],
+) -> Vec<String> {
+    let mut reports: Vec<String> = turn_messages
+        .iter()
+        .rev()
+        .filter(|message| message.role == "assistant" && message.tool_calls.is_none())
+        .map(|message| value_to_string(&message.content))
+        .map(|content| content.trim().to_string())
+        .filter(|content| !content.is_empty() && content != final_assistant_text)
+        .take(SUBAGENT_EARLIER_REPORT_MAX_COUNT)
+        .collect();
+    reports.reverse();
+    reports
+}
+
+/// Earlier-report section ready to precede `[Subagent final answer]`. Empty when
+/// nothing qualifies, so the payload keeps its byte-identical pre-report shape.
+fn format_subagent_earlier_reports(
+    final_assistant_text: &str,
+    turn_messages: &[Message],
+) -> String {
+    let reports = collect_subagent_earlier_reports(final_assistant_text, turn_messages);
+    if reports.is_empty() {
+        return String::new();
+    }
+    let mut section = String::from(
+        "Earlier reports the subagent wrote before its final answer; where they disagree, the \
+         final answer below is authoritative.\n",
+    );
+    for (index, report) in reports.iter().enumerate() {
+        section.push_str(&format!(
+            "[Subagent earlier report {}/{}]\n",
+            index + 1,
+            reports.len()
+        ));
+        section.push_str(&truncate_chars(
+            report,
+            SUBAGENT_EARLIER_REPORT_MAX_CHARS_PER_REPORT,
+        ));
+        section.push('\n');
+    }
+    let mut section = truncate_chars(&section, SUBAGENT_EARLIER_REPORT_MAX_BLOCK_CHARS);
+    section.push_str("\n\n");
+    section
+}
+
 fn format_subagent_result_for_parent(
     final_assistant_text: &str,
     turn_messages: &[Message],
@@ -367,6 +421,10 @@ fn format_full_subagent_result_for_parent(
         return output;
     }
     output.push_str("\n\n");
+    output.push_str(&format_subagent_earlier_reports(
+        final_assistant_text,
+        turn_messages,
+    ));
     output.push_str("[Subagent final answer]\n");
     output.push_str(final_assistant_text);
     output
@@ -449,7 +507,12 @@ fn format_agent_team_subagent_result_for_parent(
     output.push_str(&pointer);
     debug_assert!(output.chars().count() <= AGENT_TEAM_SUBAGENT_TOOL_EVIDENCE_MAX_BLOCK_CHARS);
     if !final_assistant_text.is_empty() {
-        output.push_str("\n[Subagent final answer]\n");
+        output.push('\n');
+        output.push_str(&format_subagent_earlier_reports(
+            final_assistant_text,
+            turn_messages,
+        ));
+        output.push_str("[Subagent final answer]\n");
         output.push_str(final_assistant_text);
     }
     output
@@ -1719,6 +1782,174 @@ mod tests {
     fn subagent_parent_result_without_tools_is_plain_final_text() {
         let output = format_subagent_result_for_parent("done", &[]);
         assert_eq!(output, "done");
+    }
+
+    fn text_only_assistant(content: &str) -> Message {
+        Message {
+            role: "assistant".to_string(),
+            content: Value::String(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    const DEADLINE_EARLIER_REPORT: &str =
+        "Checkpoint: the parser bug is in `load_config`; fix pending.";
+    const DEADLINE_FINAL_ANSWER: &str = "Fixed `load_config`; all tests pass.";
+
+    /// Shape left by a model-request deadline: the pre-cutoff report is pushed as a
+    /// text-only assistant row, then the wrap-up round replaces the final answer.
+    fn deadline_shaped_turn_messages() -> Vec<Message> {
+        let mut messages = agent_team_tool_messages(&["pub mod ai;".to_string()]);
+        messages.push(text_only_assistant(DEADLINE_EARLIER_REPORT));
+        messages.push(text_only_assistant(DEADLINE_FINAL_ANSWER));
+        messages
+    }
+
+    #[test]
+    fn subagent_parent_result_keeps_earlier_report_before_final_answer() {
+        let output = format_full_subagent_result_for_parent(
+            DEADLINE_FINAL_ANSWER,
+            &deadline_shaped_turn_messages(),
+        );
+        assert!(output.starts_with("[Subagent tool evidence]\n"));
+        let evidence = output.find("pub mod ai;").unwrap();
+        let report = output.find("[Subagent earlier report 1/1]\n").unwrap();
+        let final_answer = output.find("[Subagent final answer]\n").unwrap();
+        assert!(evidence < report && report < final_answer);
+        assert!(output.contains(&format!(
+            "[Subagent earlier report 1/1]\n{DEADLINE_EARLIER_REPORT}\n"
+        )));
+        assert!(output.ends_with(&format!("[Subagent final answer]\n{DEADLINE_FINAL_ANSWER}")));
+        // The final answer is already a text-only row and must not be repeated as a report.
+        assert_eq!(output.matches(DEADLINE_FINAL_ANSWER).count(), 1);
+        // Empty final text keeps the evidence-only early return.
+        let evidence_only =
+            format_full_subagent_result_for_parent("", &deadline_shaped_turn_messages());
+        assert!(evidence_only.starts_with("[Subagent tool evidence]\n"));
+        assert!(!evidence_only.contains("[Subagent earlier report"));
+        assert!(!evidence_only.contains("[Subagent final answer]"));
+    }
+
+    #[test]
+    fn subagent_parent_result_without_earlier_reports_is_byte_identical() {
+        let expected = "[Subagent tool evidence]\n\
+            The subagent used these tool results while producing the answer; treat them as already observed context.\n\
+            - read_file({\"file_path\":\"file-0.rs\"}) => pub mod ai;\n\
+            \n\
+            [Subagent final answer]\n\
+            done";
+        let tool_only = agent_team_tool_messages(&["pub mod ai;".to_string()]);
+        assert_eq!(
+            format_full_subagent_result_for_parent("done", &tool_only),
+            expected
+        );
+        // Non-qualifying rows: blank text, a tool-call row carrying narration, and the
+        // final answer itself as already recorded by the streaming path.
+        let mut non_qualifying = tool_only.clone();
+        non_qualifying.insert(0, text_only_assistant("  \n"));
+        non_qualifying.push(Message {
+            role: "assistant".to_string(),
+            content: Value::String("Reading x.rs next".to_string()),
+            tool_calls: Some(vec![tool_call(
+                "call-9",
+                "read_file",
+                serde_json::json!({"file_path":"x.rs"}),
+            )]),
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        non_qualifying.push(text_only_assistant("  done  "));
+        assert_eq!(
+            format_full_subagent_result_for_parent("done", &non_qualifying),
+            expected
+        );
+    }
+
+    #[test]
+    fn subagent_parent_result_dedupes_final_answer_row() {
+        // Only the recorded final answer (with surrounding whitespace): nothing qualifies.
+        let mut messages = agent_team_tool_messages(&["pub mod ai;".to_string()]);
+        messages.push(text_only_assistant(&format!("  {DEADLINE_FINAL_ANSWER}\n")));
+        let output = format_full_subagent_result_for_parent(DEADLINE_FINAL_ANSWER, &messages);
+        assert!(!output.contains("[Subagent earlier report"));
+        assert!(output.ends_with(&format!("[Subagent final answer]\n{DEADLINE_FINAL_ANSWER}")));
+        // An earlier report plus the recorded final answer: one report, final not repeated.
+        messages.insert(
+            messages.len() - 1,
+            text_only_assistant(DEADLINE_EARLIER_REPORT),
+        );
+        let output = format_full_subagent_result_for_parent(DEADLINE_FINAL_ANSWER, &messages);
+        assert!(output.contains(&format!(
+            "[Subagent earlier report 1/1]\n{DEADLINE_EARLIER_REPORT}\n"
+        )));
+        assert_eq!(output.matches("[Subagent earlier report").count(), 1);
+        assert_eq!(output.matches(DEADLINE_FINAL_ANSWER).count(), 1);
+        assert!(output.ends_with(&format!("[Subagent final answer]\n{DEADLINE_FINAL_ANSWER}")));
+    }
+
+    #[test]
+    fn subagent_earlier_reports_keep_most_recent_two_within_caps() {
+        let mut messages = agent_team_tool_messages(&["pub mod ai;".to_string()]);
+        messages.push(text_only_assistant("oldest report"));
+        messages.push(text_only_assistant(&format!(
+            "{}\n{}",
+            "a".repeat(2_000),
+            "界".repeat(2_500)
+        )));
+        messages.push(text_only_assistant(&format!(
+            "{}\n{}",
+            "b".repeat(2_000),
+            "界".repeat(2_500)
+        )));
+        messages.push(text_only_assistant(DEADLINE_FINAL_ANSWER));
+        let output = format_full_subagent_result_for_parent(DEADLINE_FINAL_ANSWER, &messages);
+        // Three distinct reports qualify; only the most recent two are kept, oldest first.
+        assert!(!output.contains("oldest report"));
+        let first = output.find("[Subagent earlier report 1/2]\n").unwrap();
+        let second = output.find("[Subagent earlier report 2/2]\n").unwrap();
+        let final_answer = output.find("[Subagent final answer]\n").unwrap();
+        assert!(first < second && second < final_answer);
+        // Each report is capped at 4000 chars with a continuation marker.
+        assert!(output.contains(&format!(
+            "[Subagent earlier report 1/2]\n{}\n{}…\n",
+            "a".repeat(2_000),
+            "界".repeat(1_998)
+        )));
+        assert!(output[second..].starts_with("[Subagent earlier report 2/2]\nb"));
+        // The whole section stays within the 8000-char block cap (plus its separator).
+        let section = &output[first..final_answer];
+        assert!(section.chars().count() <= SUBAGENT_EARLIER_REPORT_MAX_BLOCK_CHARS + 2);
+        assert!(output.ends_with(&format!("[Subagent final answer]\n{DEADLINE_FINAL_ANSWER}")));
+    }
+
+    #[test]
+    fn agent_team_parent_result_keeps_earlier_report_before_final_answer() {
+        let output = format_agent_team_subagent_result_for_parent(
+            DEADLINE_FINAL_ANSWER,
+            &deadline_shaped_turn_messages(),
+        );
+        assert!(output.starts_with("[Subagent tool evidence]\n"));
+        let evidence = output.find("pub mod ai;").unwrap();
+        let report = output.find("[Subagent earlier report 1/1]\n").unwrap();
+        let final_answer = output.find("[Subagent final answer]\n").unwrap();
+        assert!(evidence < report && report < final_answer);
+        assert!(output.contains(&format!(
+            "[Subagent earlier report 1/1]\n{DEADLINE_EARLIER_REPORT}\n"
+        )));
+        assert!(output.ends_with(&format!("[Subagent final answer]\n{DEADLINE_FINAL_ANSWER}")));
+        assert_eq!(output.matches(DEADLINE_FINAL_ANSWER).count(), 1);
+        // Byte-identical to the pre-report shape when only the final answer is a text row.
+        let tool_only = agent_team_tool_messages(&["pub mod ai;".to_string()]);
+        let baseline = format_agent_team_subagent_result_for_parent("done", &tool_only);
+        assert!(baseline.ends_with("\n[Subagent final answer]\ndone"));
+        let mut non_qualifying = tool_only.clone();
+        non_qualifying.push(text_only_assistant("done"));
+        assert_eq!(
+            format_agent_team_subagent_result_for_parent("done", &non_qualifying),
+            baseline
+        );
     }
 
     #[test]

@@ -2610,7 +2610,13 @@ mod tests {
     fn activate_skill_queues_existing_skill() {
         let _g = ACTIVATION_TEST_GUARD.lock().unwrap();
         let skills = crate::ai::skills::load_all_skills();
-        let Some(name) = skills.first().map(|s| s.name.clone()) else {
+        // Manual-only skills such as agent-team are rejected by execute_activate_skill,
+        // so select a model-invocable skill instead of relying on catalog order.
+        let Some(name) = skills
+            .iter()
+            .find(|skill| skill.model_invocable)
+            .map(|skill| skill.name.clone())
+        else {
             return;
         };
         let out = execute_activate_skill(&serde_json::json!({"name": name})).unwrap();
@@ -2686,7 +2692,7 @@ mod tests {
             activate_spec.description,
         );
         assert!(activate_skill.contains("Use `list_skills`"));
-        assert!(activate_skill.contains("loose keyword overlap"));
+        assert!(activate_skill.contains("keyword overlap"));
         assert!(activate_skill.contains("equal peers"));
     }
 

@@ -57,10 +57,10 @@ pub(super) const MAX_AGENT_TEAM_TASK_WAIT_TIMEOUT_SECS: u64 = 5 * 60;
 /// getting stuck in a single tool execution that never returns, where a single turn has no wall-clock
 /// timeout), the task_wait entry point proactively terminates it and writes a timeout terminal
 /// result, so the main agent does not spin in a "timeout -> wait again -> timeout" loop or leave
-/// background processes holding resources forever. One hour far exceeds normal completion times
-/// and only acts as a safety net for genuinely stuck subagents.
+/// background processes holding resources forever. Three hours leave room for long-running
+/// subagents while still acting as a safety net for genuinely stuck ones.
 pub(super) const SUBAGENT_WALL_CLOCK_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(60 * 60);
+    std::time::Duration::from_secs(3 * 60 * 60);
 pub(super) const SUBAGENT_PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_secs(15);
 pub(super) const SUBAGENT_PROGRESS_PERSIST_INTERVAL: Duration = Duration::from_secs(10);
 /// Recent live progress protects an entire cancellation batch unless the caller explicitly forces it.

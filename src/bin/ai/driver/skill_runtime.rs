@@ -1158,9 +1158,9 @@ fn should_dedupe_agent_team_base_prompt(skills: &[&SkillManifest]) -> bool {
     // contracts, even when that revision still uses the same skill name.
     const COVERING_CONTRACTS: &[&str] = &[
         "Use `task_spawn` with a `tasks` array for every delegation, including a single worker. Never block the parent before spawning.",
-        "When blocked on results and no\n  parent-side decision remains, go straight to `task_wait`",
-        "the expected result format: concise conclusion, exact artifact/version",
-        "assumptions, remaining uncertainty and what it does not cover",
+        "Default to `task_wait` with `wait_policy=all` and `timeout_secs=300` when\n  blocked on results and no parent-side decision remains",
+        "the expected result format: a concise conclusion, key evidence location, and uncertainty are always required",
+        "add verification scope/commands and exact results, artifact version, changes made, assumptions, and recommended verification only when relevant to the task type",
         "Keep detailed logs and large excerpts in artifacts for selective recovery.",
     ];
     COVERING_CONTRACTS
@@ -2755,10 +2755,16 @@ mod agent_team_optimization_tests {
     #[test]
     fn agent_team_dedupe_default_off_preserves_prompt_bytes() {
         let skill = team_skill();
-        let available = all_tools();
         let ctx = PromptContext::default();
-        let baseline = with_agent_team_optimizations_for_test("", || {
-            build_system_prompt(None, &[&skill], &available, &ctx)
+        // all_tools() reads the agent-team switches, so compute it inside the
+        // ENV_LOCK-held scope: an unlocked read can refill the config cache with
+        // stale switches for a concurrently running test.
+        let (baseline, available) = with_agent_team_optimizations_for_test("", || {
+            let available = all_tools();
+            (
+                build_system_prompt(None, &[&skill], &available, &ctx),
+                available,
+            )
         });
         assert_legacy_async_bytes(&baseline);
         let master_off = with_agent_team_optimizations_for_test(
@@ -2775,10 +2781,15 @@ mod agent_team_optimization_tests {
     #[test]
     fn agent_team_dedupe_removes_only_reviewed_overlaps() {
         let skill = team_skill();
-        let available = all_tools();
         let ctx = PromptContext::default();
-        let mut expected = with_agent_team_optimizations_for_test("", || {
-            build_system_prompt(None, &[&skill], &available, &ctx)
+        // See agent_team_dedupe_default_off_preserves_prompt_bytes: all_tools() must
+        // not read the switches outside ENV_LOCK.
+        let (mut expected, available) = with_agent_team_optimizations_for_test("", || {
+            let available = all_tools();
+            (
+                build_system_prompt(None, &[&skill], &available, &ctx),
+                available,
+            )
         });
         assert_legacy_async_bytes(&expected);
         let retained = async_section(&expected)

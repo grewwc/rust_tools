@@ -1992,13 +1992,26 @@ mod tests {
                     .expect("collectable terminal result");
                 let result = collected.result;
                 assert_eq!(result.status, status.as_str());
-                assert_eq!(result.error.as_deref(), Some(error));
+                // A cancellation carries its reason in `cancel_reason`, never as
+                // a failure; the other terminal statuses do the reverse.
+                let cancelled = status == TaskTerminalStatus::Cancelled;
+                assert_eq!(result.error.as_deref(), (!cancelled).then_some(error));
+                assert_eq!(result.cancel_reason.as_deref(), cancelled.then_some(error));
                 assert_eq!(
                     result.backend_session.as_deref(),
                     known_session.then_some(session)
                 );
                 let output = collected.rendered;
-                assert!(output.contains(&format!("Failure reason: {error}")));
+                if cancelled {
+                    assert!(
+                        output.contains(&format!("Cancellation reason: {error}")),
+                        "{output}"
+                    );
+                    assert!(!output.contains("Failure reason:"), "{output}");
+                } else {
+                    assert!(output.contains(&format!("Failure reason: {error}")));
+                    assert!(!output.contains("Cancellation reason:"), "{output}");
+                }
                 if known_session {
                     assert!(
                         output.contains(&backend_session_footer(session)),

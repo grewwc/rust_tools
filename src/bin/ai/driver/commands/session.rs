@@ -123,7 +123,40 @@ pub(in crate::ai) fn restore_session_local_runtime_state(app: &mut App) -> std::
     app.stale_patch_targets =
         load_stale_patch_targets(&store, &app.session_id, &app.session_history_file)?;
     restore_session_model_agent_effort(app, &store);
+    remember_session_cwd(app);
     restore_prune_marks_for_history(app)
+}
+
+/// Persist the process's effective working directory as the session's cwd so a
+/// serve daemon can resume a terminal-created session in the same directory.
+///
+/// Best-effort and guarded by an existing history file: launching a fresh
+/// terminal session must not materialize an empty database merely to record
+/// where it would have run. Serve turn children already run in the daemon's
+/// resolved session cwd and must not overwrite the terminal's record.
+pub(in crate::ai) fn remember_session_cwd(app: &App) {
+    if !app.session_history_file.exists() {
+        return;
+    }
+    if crate::ai::background::is_serve_child() {
+        return;
+    }
+    let store = SessionStore::new(app.config.history_file.as_path());
+    // The active history file is authoritative; do not write a same-named
+    // session under a different configured root.
+    if store.session_history_file(&app.session_id) != app.session_history_file {
+        return;
+    }
+    let cwd = match crate::ai::driver::runtime_ctx::effective_cwd() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("[session] failed to read the working directory: {error}");
+            return;
+        }
+    };
+    if let Err(error) = store.write_session_cwd(&app.session_id, &cwd) {
+        eprintln!("[session] failed to persist session cwd: {error}");
+    }
 }
 
 /// Best-effort persist of the session's current runtime picks into the
@@ -2211,6 +2244,41 @@ mod tests {
     }
 
     #[test]
+    fn restore_session_state_records_the_terminal_cwd_only_once_history_exists() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = test_history_root();
+        let mut app = test_app(&root);
+        let store = SessionStore::new(app.config.history_file.as_path());
+        let session_id = app.session_id.clone();
+
+        // A fresh session has no history file and must not be materialized just
+        // to record where the terminal would have run.
+        restore_session_local_runtime_state(&mut app).unwrap();
+        assert!(!app.session_history_file.exists());
+        assert_eq!(store.read_session_cwd(&session_id).unwrap(), None);
+
+        append_history_messages(
+            &app.session_history_file,
+            &[Message {
+                role: "user".to_string(),
+                content: serde_json::json!("hello"),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }],
+        )
+        .unwrap();
+        restore_session_local_runtime_state(&mut app).unwrap();
+        assert_eq!(
+            store.read_session_cwd(&session_id).unwrap(),
+            Some(crate::ai::driver::runtime_ctx::effective_cwd().unwrap())
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn persist_and_restore_session_runtime_state_roundtrip() {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
@@ -3118,6 +3186,7 @@ mod tests {
             summary: None,
             marked: false,
             archived: false,
+            cwd: None,
         }
     }
 

@@ -21,12 +21,13 @@ use super::{
     sqlite::{
         MarkMessageUpdate, SessionListMetadata, add_session_write_root_sqlite, backup_sqlite,
         message_count_sqlite_read_only, read_all_messages_sqlite, read_first_user_prompt_sqlite,
-        read_session_archived_sqlite, read_session_list_metadata_sqlite,
+        read_session_archived_sqlite, read_session_cwd_sqlite, read_session_list_metadata_sqlite,
         read_session_mark_message_sqlite, read_session_marked_sqlite,
         read_session_serve_config_sqlite, read_session_title_origin_sqlite,
         read_session_title_sqlite, remap_session_asset_paths_sqlite,
         remove_session_write_root_sqlite, with_session_state_lock, write_session_archived_sqlite,
-        write_session_mark_sqlite, write_session_serve_config_sqlite, write_session_title_sqlite,
+        write_session_cwd_sqlite, write_session_mark_sqlite, write_session_serve_config_sqlite,
+        write_session_title_sqlite,
     },
     types::{Message, StoredMessage},
 };
@@ -171,6 +172,8 @@ pub(in crate::ai) struct SessionInfo {
     pub(in crate::ai) marked: bool,
     /// Whether the user formally archived this session via `/archive`.
     pub(in crate::ai) archived: bool,
+    /// The terminal process's last working directory, if one was recorded.
+    pub(in crate::ai) cwd: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,6 +349,7 @@ impl SessionStore {
                 generated_title,
                 last_activity_unix_ms,
                 history_revision,
+                cwd,
                 marked,
                 archived,
             ) = match metadata_results[idx].take() {
@@ -354,10 +358,11 @@ impl SessionStore {
                     metadata.session_title,
                     metadata.last_activity_unix_ms,
                     metadata.history_revision,
+                    metadata.cwd,
                     metadata.marked,
                     metadata.archived,
                 ),
-                None => (None, None, None, 0, false, false),
+                None => (None, None, None, 0, None, false, false),
             };
             // New databases use the logical activity time maintained inside
             // transactions; for old databases the metadata reader falls back
@@ -400,6 +405,7 @@ impl SessionStore {
                     summary,
                     marked,
                     archived,
+                    cwd,
                 },
             );
         }
@@ -1300,6 +1306,24 @@ impl SessionStore {
     ) -> io::Result<()> {
         Self::validate_session_id(session_id)?;
         write_session_serve_config_sqlite(&self.session_history_file(session_id), config)
+    }
+
+    /// Read the directory a terminal session last ran in. Missing sessions and
+    /// sessions that never recorded a cwd yield `None`.
+    pub(in crate::ai) fn read_session_cwd(&self, session_id: &str) -> io::Result<Option<PathBuf>> {
+        Self::validate_session_id(session_id)?;
+        let path = self.session_history_file(session_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_session_cwd_sqlite(&path)
+    }
+
+    /// Persist the session's terminal working directory (see
+    /// `write_session_cwd_sqlite`).
+    pub(in crate::ai) fn write_session_cwd(&self, session_id: &str, cwd: &Path) -> io::Result<()> {
+        Self::validate_session_id(session_id)?;
+        write_session_cwd_sqlite(&self.session_history_file(session_id), cwd)
     }
 
     #[cfg(test)]

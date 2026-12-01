@@ -6,7 +6,8 @@
 //! entry, so the child's real cwd — and therefore `effective_cwd()`, every
 //! relative path in file/shell tools, MCP children spawned by the child, and
 //! the system prompt's working-directory line — is per session. Sessions
-//! without an entry use the daemon's own cwd.
+//! without a serve-side `/cd` entry use the cwd the terminal process last
+//! recorded for them, and otherwise the daemon's own cwd.
 //!
 //! The map is also persisted next to the session store (`serve-cwds.json`):
 //! the daemon re-execs itself on `--serve-restart`, and without persistence
@@ -85,20 +86,40 @@ fn save_cwds(state: &ServeState) {
     }
 }
 
-/// The session's working directory, or the daemon's own when the session
-/// never ran `/cd` — or when its recorded directory no longer exists (stale
-/// entry after the directory was moved or deleted).
+/// The session's working directory. A serve-side `/cd` wins; otherwise the
+/// terminal process's last recorded cwd applies, and only then the daemon's
+/// own cwd. Recorded directories that no longer exist are skipped (stale entry
+/// after the directory was moved or deleted).
 pub(crate) fn session_cwd(state: &ServeState, id: &str) -> PathBuf {
+    let recorded = SessionStore::new(&state.history_file)
+        .read_session_cwd(id)
+        .ok()
+        .flatten();
+    session_cwd_with_recorded(state, id, recorded.as_deref())
+}
+
+/// Resolve a session cwd using a terminal cwd already read by the caller.
+///
+/// Session listing reads this value in its existing parallel metadata pass, so
+/// it must not reopen each session database per row just to resolve the cwd.
+pub(crate) fn session_cwd_with_recorded(
+    state: &ServeState,
+    id: &str,
+    recorded: Option<&Path>,
+) -> PathBuf {
     let stored = state
         .cwds
         .lock()
         .ok()
         .and_then(|guard| guard.get(id).cloned())
         .map(|entry| entry.current);
-    match stored {
-        Some(dir) if dir.is_dir() => dir,
-        _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    if let Some(dir) = stored.filter(|dir| dir.is_dir()) {
+        return dir;
     }
+    recorded
+        .filter(|dir| dir.is_absolute() && dir.is_dir())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
 /// Apply `/cd`, `:cd`, or `/pwd` to the session's virtual cwd without changing
@@ -253,6 +274,56 @@ mod tests {
     #[test]
     fn absent_session_uses_daemon_cwd() {
         let state = test_state();
+        assert_eq!(session_cwd(&state, "s1"), cwd());
+    }
+
+    #[test]
+    fn terminal_cwd_applies_until_a_serve_cd_overrides_it() {
+        let state = persist_state("terminal-fallback");
+        let terminal = temp_dir("terminal-cwd").canonicalize().unwrap();
+        let store = SessionStore::new(&state.history_file);
+        store.ensure_root_dir().unwrap();
+        store.write_session_cwd("s1", &terminal).unwrap();
+        assert_eq!(session_cwd(&state, "s1"), terminal);
+
+        let served = temp_dir("serve-cd");
+        run_session_cd(&state, "s1", &format!("/cd {}", served.display())).expect("cd");
+        assert_eq!(session_cwd(&state, "s1"), served.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn list_metadata_cwd_resolves_without_reopening_the_session() {
+        let state = persist_state("list-metadata-cwd");
+        let terminal = temp_dir("list-metadata-terminal").canonicalize().unwrap();
+        let store = SessionStore::new(&state.history_file);
+        store.ensure_root_dir().unwrap();
+        store.write_session_cwd("s1", &terminal).unwrap();
+
+        let listed = store.list_sessions().unwrap();
+        let info = listed.iter().find(|session| session.id == "s1").unwrap();
+        assert_eq!(info.cwd.as_deref(), Some(terminal.as_path()));
+        assert_eq!(
+            session_cwd_with_recorded(&state, "s1", info.cwd.as_deref()),
+            terminal
+        );
+
+        // A live serve-side `/cd` still outranks the recorded terminal cwd.
+        let served = temp_dir("list-metadata-served");
+        run_session_cd(&state, "s1", &format!("/cd {}", served.display())).expect("cd");
+        assert_eq!(
+            session_cwd_with_recorded(&state, "s1", info.cwd.as_deref()),
+            served.canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn stale_terminal_cwd_falls_back_to_daemon_cwd() {
+        let state = persist_state("stale-terminal");
+        let terminal = temp_dir("stale-terminal-cwd");
+        let store = SessionStore::new(&state.history_file);
+        store.ensure_root_dir().unwrap();
+        store.write_session_cwd("s1", &terminal).unwrap();
+        std::fs::remove_dir_all(&terminal).unwrap();
         assert_eq!(session_cwd(&state, "s1"), cwd());
     }
 
@@ -456,6 +527,9 @@ mod tests {
         let target = format!("/cd {}", base.display());
         run_session_cd(&state, "s1", &target).expect("cd");
         let missing = temp_dir("persist-resume-missing").join("gone");
+        // `temp_dir` is keyed by pid only, so a recycled pid inherits this
+        // directory from an earlier run; the scenario needs it absent.
+        let _ = std::fs::remove_dir_all(&missing);
         assert!(!missing.exists());
         state.cwds.lock().unwrap().insert(
             "s1".to_string(),
@@ -475,5 +549,6 @@ mod tests {
         assert_eq!(session_cwd(&restarted, "s1"), cwd());
         std::fs::create_dir_all(&missing).unwrap();
         assert_eq!(session_cwd(&restarted, "s1"), missing);
+        let _ = std::fs::remove_dir_all(&missing);
     }
 }

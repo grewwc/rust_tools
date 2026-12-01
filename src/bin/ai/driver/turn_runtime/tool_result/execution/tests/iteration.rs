@@ -46,6 +46,27 @@ fn patch_file_preflight_round(
     (step, turn_messages)
 }
 
+/// Dispatch assigns every executed occurrence a fresh call id before results are
+/// appended, so a result is located through the n-th executed call of a tool.
+fn nth_tool_result_for_call<'a>(
+    messages: &'a [Message],
+    name: &str,
+    occurrence: usize,
+) -> Option<&'a Message> {
+    let call_id = messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter_map(|message| message.tool_calls.as_ref())
+        .flatten()
+        .filter(|call| call.function.name == name)
+        .nth(occurrence)?
+        .id
+        .clone();
+    messages
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some(call_id.as_str()))
+}
+
 #[test]
 fn patch_file_preflight_rejects_sources_created_or_changed_in_same_batch() {
     let _guard = crate::ai::test_support::ENV_LOCK
@@ -131,9 +152,7 @@ fn patch_file_preflight_rejects_sources_created_or_changed_in_same_batch() {
         assert_eq!(fs::read_to_string(&source).unwrap(), replacement);
         assert!(!target.exists(), "the changed patch must not be applied");
         assert!(!original_target.exists());
-        let error = messages
-            .iter()
-            .find(|message| message.tool_call_id.as_deref() == Some("call_patch"))
+        let error = nth_tool_result_for_call(&messages, "apply_patch", 0)
             .and_then(|message| message.content.as_str())
             .expect("apply_patch must return an aligned error result");
         assert!(error.contains("preflight"), "{error}");
@@ -184,13 +203,14 @@ fn patch_file_preflight_preserves_unchanged_large_file_sources() {
     });
     assert!(matches!(step, TurnLoopStep::Continue));
     assert_eq!(fs::read_to_string(root.join("large.rs")).unwrap(), content);
-    assert!(messages.iter().any(|message| {
-        message.tool_call_id.as_deref() == Some("call_patch")
-            && message
+    assert!(
+        nth_tool_result_for_call(&messages, "apply_patch", 0).is_some_and(|message| {
+            message
                 .content
                 .as_str()
                 .is_some_and(|content| !content.starts_with("Error:"))
-    }));
+        })
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

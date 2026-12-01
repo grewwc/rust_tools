@@ -1381,10 +1381,12 @@ fn agent_team_temp_write_does_not_disable_read_only_progress_guard() {
 
 #[test]
 fn session_poll_is_not_a_workspace_mutation() {
+    // Session control moved to `command_session`; `execute_command` rejects a
+    // bare `session_id`, and an unknown command intent counts as a mutation.
     let poll_round = checkpoint_tool_round(
         "poll-1",
-        "execute_command",
-        serde_json::json!({"session_id": "cmd-1", "pty": false}),
+        "command_session",
+        serde_json::json!({"action": "poll", "session_id": "cmd-1"}),
         "Exit code: 101\n[session cmd-1]\ntest result: FAILED",
     );
     assert!(
@@ -3099,6 +3101,24 @@ impl Drop for ReadCoverageFixture {
     }
 }
 
+/// Signal tests close the process's standard input (`handle_sigint` in test builds
+/// does not exit), and a later fork+exec spawn then hands a piped-input child a
+/// closed stdin. Reopen a closed fd 0 on `/dev/null` so children inherit a valid
+/// descriptor. Callers hold `ENV_LOCK`, so no signal test can close it again.
+fn reopen_closed_stdin() {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `fcntl` only queries fd 0, and `dup2` runs only when that descriptor
+    // is closed, so no open descriptor is ever replaced.
+    unsafe {
+        if libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) != -1 {
+            return;
+        }
+        if let Ok(null) = std::fs::File::open("/dev/null") {
+            let _ = libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO);
+        }
+    }
+}
+
 fn pb_driver_cached_window_read_round(
     messages: &mut Vec<crate::ai::history::Message>,
     path: &std::path::Path,
@@ -3476,6 +3496,8 @@ fn redundant_reads_continuously_changing_content_never_requests_no_tool_handoff(
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|err| err.into_inner());
+    // `tee` reads the piped input below; a closed fd 0 would fail the spawn.
+    reopen_closed_stdin();
     let fixture = ReadCoverageFixture::new();
     crate::ai::driver::runtime_ctx::SUBAGENT_CWD.sync_scope(fixture.0.clone(), || {
         let mut supervisor = TurnSupervisor::default();
@@ -3525,11 +3547,8 @@ fn redundant_reads_raw_notice_like_source_tracks_changes_after_ellipsis() {
             let id = format!("raw-version-{version}");
             messages.push(pb_task_tool_msg("read_file", args, &id));
             messages.push(pb_tool_result(&id, &text));
-            let signal = ledger.observe_round_reads(
-                &messages,
-                30 + version,
-                PROGRESS_FREE_EXPLORE_ROUNDS,
-            );
+            let signal =
+                ledger.observe_round_reads(&messages, 30 + version, PROGRESS_FREE_EXPLORE_ROUNDS);
             assert_eq!(
                 signal,
                 ToolLoopSignal::None,
@@ -3698,11 +3717,8 @@ fn read_coverage_notice_detection_preserves_source_and_rejects_ambiguous_suffixe
             let windows = extract_round_read_windows(&messages);
             assert_eq!(windows[0].line_fingerprints.len(), line_count, "{id}");
             assert_eq!(windows[0].has_partial_line, partial, "{id}");
-            let signal = ledger.observe_round_reads(
-                &messages,
-                30 + reread,
-                PROGRESS_FREE_EXPLORE_ROUNDS,
-            );
+            let signal =
+                ledger.observe_round_reads(&messages, 30 + reread, PROGRESS_FREE_EXPLORE_ROUNDS);
             if partial {
                 assert_eq!(signal, ToolLoopSignal::None, "{id}");
                 assert!(!ledger.redundant_read_counts.contains_key(id));

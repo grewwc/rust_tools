@@ -321,16 +321,14 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
     }
     let mut selected = Vec::new();
     // Keep the opening complete entry before filling the remaining window from
-    // recent segments. A long rebuild must not preferentially evict its start.
-    let preserve_start =
-        request_coverage.is_some() && render(&entries[..1])?.chars().count() <= max_chars;
+    // recent segments. A long rebuild must not preferentially evict its start,
+    // and the synchronous fallback owes the initial goal the same guarantee.
+    let preserve_start = render(&entries[..1])?.chars().count() <= max_chars;
     if request_coverage.is_some() && !preserve_start {
         return None;
     }
-    if preserve_start {
+    let remaining = if preserve_start {
         selected.push(entries[0].clone());
-    }
-    let remaining = if request_coverage.is_some() {
         &entries[1..]
     } else {
         entries

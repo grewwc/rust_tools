@@ -1803,7 +1803,7 @@ fn schema_gate_rejects_out_of_range_integers_before_dispatch() {
     // context lines, unlimited quota (0), no restarts (0), and the documented
     // timeout ceiling are all meaningful calls.
     let ok_cases = [
-        ("task_wait", r#"{"task_ids": ["t"], "timeout_secs": 60}"#),
+        ("task_wait", r#"{"task_ids": ["t"], "timeout_secs": 300}"#),
         ("search_overflow", r#"{"query": "x", "context_lines": 0}"#),
         (
             "spawn_process",
@@ -1831,6 +1831,27 @@ fn schema_gate_rejects_out_of_range_integers_before_dispatch() {
 /// so a new integer parameter fails until its author registers it here.
 const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
     (
+        "discuss_collect",
+        "timeout_secs",
+        Some(5),
+        Some(600),
+        "service rejects outside 5-600 (MIN/MAX_COLLECT_TIMEOUT_SECS)",
+    ),
+    (
+        "discuss_start",
+        "member_count",
+        Some(1),
+        Some(8),
+        "service rejects outside 1-8 (MAX_DISCUSS_MEMBERS)",
+    ),
+    (
+        "discuss_start",
+        "max_rounds",
+        Some(1),
+        Some(10),
+        "service rejects outside 1-10 (MAX_DISCUSS_ROUNDS)",
+    ),
+    (
         "execute_command",
         "timeout",
         Some(1),
@@ -1852,11 +1873,46 @@ const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
         "service clamps 5000-60000; each poll is a model round",
     ),
     (
+        "task_collect",
+        "timeout_secs",
+        Some(5),
+        Some(600),
+        "service rejects outside 5-600 (MIN/MAX_COLLECT_TIMEOUT_SECS)",
+    ),
+    (
+        "task_evidence_read",
+        "max_chars",
+        Some(0),
+        None,
+        "as_u64 Unicode char budget; 0 returns no characters; no upper clamp",
+    ),
+    (
+        "task_evidence_read",
+        "cursor",
+        Some(0),
+        None,
+        "as_u64 Unicode char offset; 0 is the start; no upper clamp",
+    ),
+    (
+        "task_start",
+        "worker_count",
+        Some(1),
+        Some(8),
+        "service rejects outside 1-8 (MAX_TASK_WORKERS)",
+    ),
+    (
+        "task_start",
+        "max_rounds",
+        Some(1),
+        Some(10),
+        "service rejects outside 1-10 (MAX_TASK_ROUNDS)",
+    ),
+    (
         "task_wait",
         "timeout_secs",
         Some(1),
-        Some(60),
-        "service clamps 1-60",
+        Some(300),
+        "service clamps 1-300 (MAX_TASK_WAIT_TIMEOUT_SECS, five minutes)",
     ),
     (
         "search_overflow",
@@ -2027,6 +2083,27 @@ const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
         "service clamps 0-100; 0 omits diffs",
     ),
     (
+        "show_changes",
+        "verification_offset",
+        Some(0),
+        None,
+        "as_u64 page offset into the verification checks; no upper clamp",
+    ),
+    (
+        "show_changes",
+        "verification_limit",
+        Some(0),
+        None,
+        "as_u64 page size (default 8); 0 returns every check; no upper clamp",
+    ),
+    (
+        "show_changes",
+        "verification_max_bytes",
+        Some(0),
+        None,
+        "as_u64 page byte budget (default 8 KiB); 0 disables the cap; no upper clamp",
+    ),
+    (
         "sleep_process",
         "turns",
         Some(1),
@@ -2156,8 +2233,8 @@ const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
         "phone_action",
         "max",
         Some(1),
-        Some(20),
-        "calendar_read and note_list enforce 1-20",
+        Some(500),
+        "widest action bound: photo_index enforces 1-500; calendar_read and note_list enforce the narrower 1-20",
     ),
     (
         "phone_action",
@@ -2207,6 +2284,13 @@ const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
         Some(1),
         Some(3000),
         "file_read enforces 1-3000 Unicode codepoints",
+    ),
+    (
+        "phone_action",
+        "media_id",
+        Some(1),
+        Some(9007199254740991),
+        "photo_open requires 1-MAX_SAFE_MEDIA_ID (the JS safe-integer ceiling)",
     ),
     (
         "kill_process",

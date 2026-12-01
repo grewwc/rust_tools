@@ -3865,16 +3865,43 @@ mod tests {
                 app.session_history_file = root.join("history.sqlite");
                 app.session_id = format!("summary-turn-{}", uuid::Uuid::new_v4());
                 app.current_model = "summary-turn-test-model".to_string();
+                // Plain old answers are archived by the mechanical pass and
+                // recent user turns stay verbatim, which leaves the fallback
+                // summary nothing to compact. Tool groups never join the verbatim
+                // dialogue window, so two old read_file groups keep a compactable
+                // span available on the first round.
                 let mut history = Vec::new();
                 for turn in 0..3 {
                     history.push(summary_message(
                         "user",
                         format!("old request {turn}: {}", "u".repeat(2_000)),
                     ));
-                    history.push(summary_message(
-                        "assistant",
-                        format!("old answer {turn}: {}", "a".repeat(2_000)),
-                    ));
+                    if turn < 2 {
+                        let id = format!("old_read_{turn}");
+                        history.push(Message {
+                            tool_calls: Some(vec![ToolCall {
+                                id: id.clone(),
+                                tool_type: "function".to_string(),
+                                function: FunctionCall {
+                                    name: "read_file".to_string(),
+                                    arguments: format!(r#"{{"file_path":"old{turn}.rs"}}"#),
+                                },
+                            }]),
+                            ..summary_message("assistant", "")
+                        });
+                        history.push(Message {
+                            tool_call_id: Some(id),
+                            ..summary_message(
+                                "tool",
+                                format!("old evidence {turn}: {}", "e".repeat(2_000)),
+                            )
+                        });
+                    } else {
+                        history.push(summary_message(
+                            "assistant",
+                            format!("old answer {turn}: {}", "a".repeat(2_000)),
+                        ));
+                    }
                 }
                 assert!(super::persist_pending_turn_messages(
                     &app, false, &history, &mut 0

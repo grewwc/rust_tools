@@ -3127,6 +3127,43 @@ mod search_overflow_tests {
         dir
     }
 
+    /// Unix change time of `path` as the `(seconds, nanoseconds)` pair the
+    /// cache version is keyed on.
+    #[cfg(unix)]
+    fn ctime_of(path: &Path) -> (i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::symlink_metadata(path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec() as i64)
+    }
+
+    /// Rewrites `path` in place with `body` while restoring `mtime`, repeating
+    /// until the kernel reports a change time distinct from `before`. Linux
+    /// stamps inode times from a jiffy-granular coarse clock, so a rewrite that
+    /// lands in the same tick as the previous metadata change keeps an
+    /// identical ctime; no stat-visible field can then distinguish the two
+    /// versions, and the cache's version check is only meaningful once the
+    /// clock has moved past `before`.
+    #[cfg(unix)]
+    fn rewrite_in_place_with_mtime(
+        path: &Path,
+        body: &str,
+        mtime: std::time::SystemTime,
+        before: (i64, i64),
+    ) {
+        for _ in 0..500 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            fs::write(path, body).unwrap();
+            fs::File::open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(mtime))
+                .unwrap();
+            if ctime_of(path) != before {
+                return;
+            }
+        }
+        panic!("kernel inode clock never advanced past {before:?}");
+    }
+
     fn seed_archive(dir: &Path) {
         fs::write(
             dir.join("overflow-history.md"),
@@ -4487,15 +4524,12 @@ mod search_overflow_tests {
         let archive = archive_files::ArchiveRoot::new(&dir).unwrap();
         let path = dir.join("overflow-history.md");
         fs::write(&path, "equal_needle old body\n").unwrap();
+        let orig_ctime = ctime_of(&path);
         assert!(read_archive_text(&archive, &path).is_some());
         let orig_mtime = fs::metadata(&path).unwrap().modified().unwrap();
         // In-place truncate-and-write keeps the inode; restoring the mtime
         // keeps length and mtime identical while the change time advances.
-        fs::write(&path, "equal_needle new body\n").unwrap();
-        fs::File::open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(orig_mtime))
-            .unwrap();
+        rewrite_in_place_with_mtime(&path, "equal_needle new body\n", orig_mtime, orig_ctime);
         assert_eq!(
             read_archive_text(&archive, &path).as_deref(),
             Some("equal_needle new body\n")
@@ -4511,8 +4545,18 @@ mod search_overflow_tests {
         let hook_path = path.clone();
         RENDER_HOOK.with(|cell| {
             *cell.borrow_mut() = Some(Box::new(move || {
-                // Same-length rewrite that no longer matches the query.
+                // Same-length rewrite that no longer matches the query. The
+                // future mtime makes the change visible to the version check
+                // even when the rewrite lands in the same kernel clock tick as
+                // the scan's read, where length, mtime, and ctime would all
+                // compare equal.
                 fs::write(&hook_path, "gamma zeta\n").unwrap();
+                fs::File::open(&hook_path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(2),
+                    ))
+                    .unwrap();
             }));
         });
         let out = run_overflow_search(&dir, &params("alpha beta")).unwrap();
@@ -4550,7 +4594,16 @@ mod search_overflow_tests {
             *cell.borrow_mut() = Some(Box::new(move || {
                 // Same-length rewrite that still matches one term but not the
                 // whole-query phrase: the marker must regrade from `>>` to `>t`.
+                // The future mtime makes the change visible to the version check
+                // even when the rewrite lands in the same kernel clock tick as
+                // the scan's read.
                 fs::write(&hook_path, "alpha zeta\n").unwrap();
+                fs::File::open(&hook_path)
+                    .unwrap()
+                    .set_times(std::fs::FileTimes::new().set_modified(
+                        std::time::SystemTime::now() + std::time::Duration::from_secs(2),
+                    ))
+                    .unwrap();
             }));
         });
         let out = run_overflow_search(&dir, &params("alpha beta")).unwrap();

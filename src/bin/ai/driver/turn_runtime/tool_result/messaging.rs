@@ -2263,6 +2263,13 @@ mod tests {
 
     #[test]
     fn append_tool_result_messages_uses_actual_response_model_for_reasoning_replay() {
+        // Select the fixture by capability: the replay prefix depends on the
+        // model declaring `reasoning_content_replay`, never on a fixed name.
+        let replay_model = crate::ai::model_names::all()
+            .iter()
+            .find(|m| m.reasoning_content_replay)
+            .map(|m| m.key.clone())
+            .expect("registry must keep at least one reasoning_content_replay entry");
         let history_file = std::env::temp_dir().join(format!(
             "ai-tool-result-source-model-{}.sqlite",
             uuid::Uuid::new_v4()
@@ -2279,7 +2286,7 @@ mod tests {
 
         append_tool_result_messages_for_model(
             &mut app,
-            "glm-5.3",
+            &replay_model,
             "",
             "fallback reasoning state",
             &[],

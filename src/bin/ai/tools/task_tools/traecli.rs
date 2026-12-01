@@ -56,7 +56,12 @@ use super::registry::lock_unpoisoned;
 /// Parsed outcome of a TraeCLI `exec --json` run.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TraeCliOutcome {
+    /// The last non-empty `agent_message` text, or the error text when the run
+    /// produced no message. Response validation and handoff parsing read this.
     pub(crate) result: String,
+    /// Every non-empty `agent_message` text in emission order, with checkpoint
+    /// blocks stripped. Empty when `result` carries an error text instead.
+    pub(crate) messages: Vec<String>,
     pub(crate) is_error: bool,
     /// `thread_id` reported by the `thread.started` event.
     pub(crate) session_id: Option<String>,
@@ -64,6 +69,29 @@ pub(crate) struct TraeCliOutcome {
     pub(crate) num_turns: Option<u64>,
     pub(crate) input_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
+}
+
+impl TraeCliOutcome {
+    /// Text delivered to the parent. A run with at most one message returns
+    /// `result` unchanged. A multi-message run keeps every message in order
+    /// under an explicit label, because a later short turn (for example an
+    /// acknowledgment of a background notification) must not hide an earlier
+    /// report. Nothing is trimmed or capped.
+    pub(crate) fn parent_payload(&self) -> String {
+        if self.messages.len() <= 1 {
+            return self.result.clone();
+        }
+        let total = self.messages.len();
+        let mut payload = String::new();
+        for (index, message) in self.messages.iter().enumerate() {
+            if index > 0 {
+                payload.push_str("\n\n");
+            }
+            payload.push_str(&format!("[Subagent message {}/{total}]\n", index + 1));
+            payload.push_str(message);
+        }
+        payload
+    }
 }
 
 pub(super) type TraeCliEvidenceSlot = Arc<Mutex<Option<TraeCliOutcome>>>;
@@ -293,17 +321,18 @@ fn full_prompt(spec: &ExternalSubagentSpec) -> String {
     sections.join("\n\n")
 }
 
-/// Scan full `exec --json` stdout: the last non-empty `agent_message` wins,
-/// `thread_id` comes from `thread.started`, turns/usage accumulate from
-/// `turn.completed`. `reasoning` and `command_execution` items are ignored.
-/// Returns `None` when no turn, message, or error event exists.
+/// Scan full `exec --json` stdout: every non-empty `agent_message` is kept in
+/// emission order (`messages`, last one in `result`), `thread_id` comes from
+/// `thread.started`, turns/usage accumulate from `turn.completed`. `reasoning`
+/// and `command_execution` items are ignored. Returns `None` when no turn,
+/// message, or error event exists.
 pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
     let mut outcome = TraeCliOutcome::default();
     let mut turns: u64 = 0;
     let mut input_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
     let mut saw_usage = false;
-    let mut message: Option<String> = None;
+    let mut messages: Vec<String> = Vec::new();
     let mut error_text: Option<String> = None;
 
     for line in output.lines() {
@@ -333,7 +362,7 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
                         if !text.trim().is_empty() {
                             let text = traecli_message_text(text, |_, _| {});
                             if !text.trim().is_empty() {
-                                message = Some(text);
+                                messages.push(text);
                             }
                         }
                     }
@@ -371,7 +400,7 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
         }
     }
 
-    if turns == 0 && message.is_none() && error_text.is_none() {
+    if turns == 0 && messages.is_empty() && error_text.is_none() {
         return None;
     }
     if turns > 0 {
@@ -381,8 +410,9 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
         outcome.input_tokens = Some(input_tokens);
         outcome.output_tokens = Some(output_tokens);
     }
-    match message {
-        Some(text) => outcome.result = text,
+    outcome.messages = messages;
+    match outcome.messages.last() {
+        Some(text) => outcome.result = text.clone(),
         None => {
             outcome.result = error_text.unwrap_or_default();
             outcome.is_error = true;
@@ -1313,7 +1343,7 @@ impl ExternalSubagentRunner for TraeCliRunner {
             .map(|turns| format!("traecli turns {turns}"))
             .unwrap_or_else(|| "traecli".to_string());
         Ok(ExternalSubagentOutcome {
-            output: outcome.result,
+            output: outcome.parent_payload(),
             progress,
             session_id: outcome.session_id,
         })
@@ -2527,10 +2557,12 @@ exit {exit_code}"#,
     fn parse_exec_json_keeps_final_answer_separate_from_checkpoints() {
         let output = r#"{"type":"item.completed","item":{"type":"agent_message","text":"final answer"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"<context_checkpoint>\nsummary: Finding\ncheckpoint body\n</context_checkpoint>"}}"#;
-        assert_eq!(
-            parse_stream_json_output(output).unwrap().result,
-            "final answer"
-        );
+        let outcome = parse_stream_json_output(output).unwrap();
+        assert_eq!(outcome.result, "final answer");
+        // A checkpoint-only message carries no assistant text, so it must not
+        // turn a single report into a labeled multi-message payload.
+        assert_eq!(outcome.messages, ["final answer"]);
+        assert_eq!(outcome.parent_payload(), "final answer");
         assert_eq!(
             traecli_message_text(
                 "<context_checkpoint>\nsummary: Missing body\n</context_checkpoint>",
@@ -3375,18 +3407,101 @@ sleep 2.5
     }
 
     #[test]
-    fn parse_exec_json_keeps_last_agent_message() {
+    fn parse_exec_json_collects_all_agent_messages() {
         let output = r#"{"type":"thread.started","thread_id":"t1"}
 {"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"first"}}
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"DONE"}}
 {"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}"#;
         let outcome = parse_stream_json_output(output).expect("outcome");
+        assert_eq!(outcome.messages, ["first", "DONE"]);
         assert_eq!(outcome.result, "DONE");
+        assert_eq!(
+            outcome.parent_payload(),
+            "[Subagent message 1/2]\nfirst\n\n[Subagent message 2/2]\nDONE"
+        );
         assert!(!outcome.is_error);
         assert_eq!(outcome.session_id.as_deref(), Some("t1"));
         assert_eq!(outcome.num_turns, Some(1));
         assert_eq!(outcome.input_tokens, Some(100));
         assert_eq!(outcome.output_tokens, Some(20));
+    }
+
+    #[test]
+    fn parse_exec_json_single_message_payload_stays_unchanged() {
+        let output = r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"  sole answer\n"}}"#;
+        let outcome = parse_stream_json_output(output).expect("outcome");
+        assert_eq!(outcome.messages, ["  sole answer\n"]);
+        assert_eq!(outcome.result, "  sole answer\n");
+        assert_eq!(outcome.parent_payload(), "  sole answer\n");
+    }
+
+    #[test]
+    fn parse_exec_json_error_without_messages_keeps_error_payload() {
+        let outcome =
+            parse_stream_json_output(r#"{"type":"error","message":"boom"}"#).expect("outcome");
+        assert!(outcome.messages.is_empty());
+        assert_eq!(outcome.parent_payload(), "boom");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn traecli_multi_turn_run_delivers_every_agent_message() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        let report = "VERIFICATION_REPORT_SENTINEL_7f3a\n\n**Result**\n- Checks: cargo check passed (path:line 12:34)\n- \"quoted\" text, {braces}, and unicode 终点🦀\n\nNo unresolved risks.";
+        let ack = "No new information; the verification report above stands unchanged.";
+        let two_turns = [
+            serde_json::json!({"type":"thread.started","thread_id":"two-turn-session"}),
+            serde_json::json!({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":report}}),
+            serde_json::json!({"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}),
+            serde_json::json!({"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":ack}}),
+            serde_json::json!({"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":5}}),
+        ]
+        .map(|value| value.to_string())
+        .join("\n");
+        let single_turn = serde_json::json!({"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":report}})
+            .to_string();
+        // The fixture is streamed from a sibling file so the report bytes reach
+        // the parser without shell quoting.
+        let run = |events: &str| {
+            let script = terminal_test_script("/bin/cat > /dev/null\n/bin/cat \"${0%.sh}.jsonl\"");
+            let fixture = script.with_extension("jsonl");
+            std::fs::write(&fixture, events).unwrap();
+            let evidence_slot = Arc::new(Mutex::new(None));
+            let outcome = run_traecli_blocking_with_evidence(
+                &test_spec(),
+                Arc::new(AtomicBool::new(false)),
+                script.to_str().unwrap(),
+                Duration::from_secs(2),
+                Vec::new(),
+                Some(evidence_slot.clone()),
+            )
+            .unwrap();
+            std::fs::remove_file(&script).unwrap();
+            std::fs::remove_file(&fixture).unwrap();
+            let evidence = lock_unpoisoned(&evidence_slot)
+                .clone()
+                .expect("parsed outcome must be retained as evidence");
+            (outcome, evidence)
+        };
+
+        let (outcome, evidence) = run(&two_turns);
+        let expected = format!("[Subagent message 1/2]\n{report}\n\n[Subagent message 2/2]\n{ack}");
+        assert_eq!(outcome.parent_payload(), expected);
+        assert_eq!(outcome.messages, [report, ack]);
+        assert_eq!(outcome.result, ack);
+        assert!(!outcome.is_error);
+        assert_eq!(outcome.num_turns, Some(2));
+        assert_eq!(outcome.input_tokens, Some(150));
+        assert_eq!(outcome.output_tokens, Some(25));
+        assert_eq!(outcome.session_id.as_deref(), Some("two-turn-session"));
+        assert_eq!(evidence.parent_payload(), expected);
+        assert_eq!(evidence.result, ack);
+
+        let (outcome, evidence) = run(&single_turn);
+        assert_eq!(outcome.parent_payload(), report);
+        assert_eq!(outcome.messages, [report]);
+        assert_eq!(outcome.result, report);
+        assert_eq!(evidence.parent_payload(), report);
     }
 
     #[test]

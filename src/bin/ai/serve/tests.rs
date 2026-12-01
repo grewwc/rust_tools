@@ -1623,6 +1623,50 @@ async fn session_events_stream_ends_with_the_terminal_marker() {
     assert!(text.contains("event: done"), "{text}");
 }
 
+/// A sibling test's `Command::spawn` that forked while a lease was open holds
+/// the inherited open file description until its `exec` closes the CLOEXEC
+/// descriptor, so a dropped lease stays observable as held for that window.
+/// Both helpers poll the released state instead of sampling it once; the
+/// callers keep asserting the released state afterwards.
+#[cfg(unix)]
+fn wait_for_released_lease(mut released: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if released() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+async fn wait_for_released_confirm(state: &super::ServeState, id: &str) {
+    use axum::extract::{Path, State};
+    use axum::http::HeaderMap;
+    use axum::response::IntoResponse;
+
+    for _ in 0..500 {
+        let read = super::get_confirm(State(state.clone()), HeaderMap::new(), Path(id.to_string()))
+            .await
+            .into_response();
+        let body = axum::body::to_bytes(read.into_body(), 4096)
+            .await
+            .expect("body");
+        let view: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        let remote = &view["remote"];
+        if remote.is_null() {
+            return;
+        }
+        // Only this process's inherited description may still hold the lease:
+        // the owner is our pid, or `true` when the lock file was cleared.
+        assert!(
+            remote == &serde_json::json!(std::process::id().to_string())
+                || remote == &serde_json::Value::Bool(true),
+            "foreign lease owner while waiting for release: {remote}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// A terminal or `/bg` turn holds the cross-process turn lease but never
 /// appears in the daemon's `active_turns`. `/confirm` must report its owner so
 /// the page can follow history instead of treating the session as idle.
@@ -1641,8 +1685,8 @@ async fn confirm_reports_a_remote_turn_owner_from_the_turn_lease() {
         std::fs::create_dir_all(parent).expect("create history root");
     }
     std::fs::write(&history, b"").expect("create history file");
-    let lease = aios_kernel::flock::TurnLease::acquire(&history, "sid")
-        .expect("terminal turn lease");
+    let lease =
+        aios_kernel::flock::TurnLease::acquire(&history, "sid").expect("terminal turn lease");
 
     let read = super::get_confirm(
         State(state.clone()),
@@ -1659,6 +1703,7 @@ async fn confirm_reports_a_remote_turn_owner_from_the_turn_lease() {
     assert_eq!(view["remote"], std::process::id().to_string());
 
     drop(lease);
+    wait_for_released_confirm(&state, "sid").await;
     let read = super::get_confirm(State(state), HeaderMap::new(), Path("sid".to_string()))
         .await
         .into_response();
@@ -1686,8 +1731,8 @@ async fn confirm_reports_a_remote_turn_owner_from_the_work_lease() {
         std::fs::create_dir_all(parent).expect("create history root");
     }
     std::fs::write(&history, b"").expect("create history file");
-    let lease = aios_kernel::flock::SessionWorkLease::acquire(&history, "sid")
-        .expect("parked work lease");
+    let lease =
+        aios_kernel::flock::SessionWorkLease::acquire(&history, "sid").expect("parked work lease");
 
     let read = super::get_confirm(
         State(state.clone()),
@@ -1754,10 +1799,13 @@ fn active_turns_persist_and_restore_only_a_lease_owner() {
         std::fs::create_dir_all(parent).expect("create history root");
     }
     std::fs::write(&history, b"").expect("create history file");
-    let path = state.history_file.parent().expect("root").join("active-turns.json");
+    let path = state
+        .history_file
+        .parent()
+        .expect("root")
+        .join("active-turns.json");
     let pid = std::process::id();
-    let lease = aios_kernel::flock::TurnLease::acquire(&history, "sid")
-        .expect("turn lease");
+    let lease = aios_kernel::flock::TurnLease::acquire(&history, "sid").expect("turn lease");
     let mut persisted = std::collections::HashMap::new();
     persisted.insert("sid".to_string(), pid);
     super::turn::persist_active_turns(&path, &persisted);
@@ -1767,6 +1815,11 @@ fn active_turns_persist_and_restore_only_a_lease_owner() {
     assert!(adopted.contains("sid"));
 
     drop(lease);
+    wait_for_released_lease(|| {
+        super::restore_active_turns(&state.history_file, Some(&path))
+            .0
+            .is_empty()
+    });
     let (turns, adopted) = super::restore_active_turns(&state.history_file, Some(&path));
     assert!(turns.is_empty());
     assert!(adopted.is_empty());
@@ -1778,14 +1831,13 @@ fn active_turns_persist_and_restore_only_a_lease_owner() {
 #[test]
 fn active_turn_guard_mirrors_its_registry_to_disk() {
     let state = lifecycle_test_state();
-    let path = state.history_file.parent().expect("root").join("guard.json");
+    let path = state
+        .history_file
+        .parent()
+        .expect("root")
+        .join("guard.json");
     {
-        let _guard = super::ActiveTurnGuard::register(
-            &state.active_turns,
-            "s1",
-            4242,
-            Some(&path),
-        );
+        let _guard = super::ActiveTurnGuard::register(&state.active_turns, "s1", 4242, Some(&path));
         let persisted = super::turn::load_active_turns(&path);
         assert_eq!(persisted.get("s1"), Some(&4242));
     }
@@ -1868,6 +1920,9 @@ fn session_activity_mapping_prefers_active_turns_and_preserves_unknown() {
         SessionActivity::Running
     );
     drop(lease);
+    wait_for_released_lease(|| {
+        session_activity(&state, &store, "samehead-a") == SessionActivity::Idle
+    });
     assert_eq!(
         session_activity(&state, &store, "samehead-a"),
         SessionActivity::Idle
@@ -1878,6 +1933,9 @@ fn session_activity_mapping_prefers_active_turns_and_preserves_unknown() {
         SessionActivity::Running
     );
     drop(work);
+    wait_for_released_lease(|| {
+        session_activity(&state, &store, "samehead-a") == SessionActivity::Idle
+    });
     assert_eq!(
         session_activity(&state, &store, "samehead-a"),
         SessionActivity::Idle
@@ -1919,6 +1977,10 @@ async fn session_activity_confirm_and_list_agree_for_held_lease_without_owner() 
             "held without owner" => std::fs::write(&lock, "").expect("clear held owner"),
             "released with stale owner" => {
                 drop(lease.take());
+                // The stale owner must be the only thing left in the lock
+                // file, so the scenario exercises that path and not the
+                // fork-to-exec window of an inherited description.
+                wait_for_released_confirm(&state, id).await;
                 std::fs::write(&lock, std::process::id().to_string()).expect("write stale owner");
             }
             _ => {}
@@ -2121,8 +2183,8 @@ async fn session_activity_endpoint_bounds_validates_and_avoids_history_reads() {
 #[cfg(unix)]
 #[test]
 fn session_activity_daemon_and_driver_resolve_the_same_persona_lock_root() {
-    use aios_kernel::flock::TurnLease;
     use crate::ai::persona::{history_file_for_persona, session_client_history_file};
+    use aios_kernel::flock::TurnLease;
     let mut state = lifecycle_test_state();
     let base = state.history_file.clone();
     let driver_history = history_file_for_persona(&base, "persona-a");
@@ -2262,14 +2324,12 @@ async fn session_activity_list_reports_first_paint_for_the_returned_page() {
         .lock()
         .unwrap()
         .insert("local".into(), 123);
-    let remote = aios_kernel::flock::TurnLease::acquire(
-        &store.session_history_file("remote"),
-        "remote",
-    )
-    .expect("remote lease");
+    let remote =
+        aios_kernel::flock::TurnLease::acquire(&store.session_history_file("remote"), "remote")
+            .expect("remote lease");
     let unknown_history = store.session_history_file("unknown");
-    let unknown = aios_kernel::flock::TurnLease::acquire(&unknown_history, "unknown")
-        .expect("unknown lease");
+    let unknown =
+        aios_kernel::flock::TurnLease::acquire(&unknown_history, "unknown").expect("unknown lease");
     std::fs::write(unknown_history.with_extension("turn.lock"), "").expect("clear owner");
     let response = list_sessions(
         State(state.clone()),
@@ -6641,16 +6701,24 @@ async fn interrupt_route_reports_idle_sessions_and_guards_access() {
 #[test]
 fn chat_page_forwards_prompt_bytes_unchanged() {
     let page = include_str!("app.html");
+    // Only `send()` owns the posted prompt. The side-note composer and the
+    // focus check legitimately test the trimmed value as a predicate, so the
+    // no-trim rule is scoped to the `send()` body rather than the whole page.
+    let send = page
+        .split("async function send() {\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("send() body");
     assert!(
-        page.contains(r#"const text = $("prompt").value;"#),
+        send.contains(r#"const text = $("prompt").value;"#),
         "send() must read the textarea value verbatim"
     );
     assert!(
-        !page.contains(r#"$("prompt").value.trim()"#),
+        !send.contains(r#"$("prompt").value.trim()"#),
         "send() must not trim the prompt before posting it"
     );
     assert!(
-        page.contains(r#"if (!text.trim() && !pendingImages.length) return;"#),
+        page.contains(r#"if (!text.trim() && !pendingImages.length) return false;"#),
         "blank input is still detected on the trimmed view"
     );
 }
@@ -6658,9 +6726,18 @@ fn chat_page_forwards_prompt_bytes_unchanged() {
 #[test]
 fn chat_page_handles_history_compression_progress() {
     let page = include_str!("app.html");
-    assert!(page.matches(r#"kind === "compression_start""#).count() >= 2);
-    assert!(page.matches(r#"kind === "compression_done""#).count() >= 2);
-    assert!(page.contains("Compressing history…"));
+    // Live and replay share one frozen handler table, so each compression
+    // event has a single handler instead of one `kind ===` comparison per source.
+    let handlers = page
+        .split("const EXECUTION_EVENT_HANDLERS = Object.freeze({\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n});\n").next())
+        .expect("execution event handler table");
+    assert!(handlers.contains("compression_start(event, view) {"));
+    assert!(handlers.contains(r#"view.phase("Compressing history…");"#));
+    assert!(handlers.contains("compression_done(event, view) {"));
+    assert!(page.contains(r#"dispatchExecutionEvent(kind, payload, view, "replay");"#));
+    assert!(page.contains(r#"dispatchExecutionEvent(kind, payload, liveView, "live");"#));
 }
 
 #[test]

@@ -186,6 +186,13 @@ fn canonical_history_keeps_reasoning_without_promoting_it_to_visible_content() {
 
 #[test]
 fn declared_model_keeps_raw_reasoning_and_builds_tagged_context_projection() {
+    // Select the fixture by capability: the replay prefix depends on the model
+    // declaring `reasoning_content_replay`, never on a fixed registry name.
+    let replay_model = crate::ai::model_names::all()
+        .iter()
+        .find(|m| m.reasoning_content_replay)
+        .map(|m| m.key.clone())
+        .expect("registry must keep at least one reasoning_content_replay entry");
     let path = std::env::temp_dir().join(format!(
         "ai-history-glm-reasoning-{}.sqlite",
         uuid::Uuid::new_v4()
@@ -207,7 +214,7 @@ fn declared_model_keeps_raw_reasoning_and_builds_tagged_context_projection() {
     crate::ai::history::append_history_messages_for_model(
         &path,
         std::slice::from_ref(&assistant),
-        "glm-5.3",
+        &replay_model,
     )
     .unwrap();
 
@@ -222,7 +229,7 @@ fn declared_model_keeps_raw_reasoning_and_builds_tagged_context_projection() {
             .as_deref()
             .is_some_and(|reasoning| reasoning
                 .starts_with(crate::ai::history::compress::PERSISTED_REASONING_REPLAY_PREFIX)),
-        "模型 continuation state 应只在可重建上下文投影里携带来源标记"
+        "model continuation state must carry the source marker only in the rebuildable context projection"
     );
 
     let _ = std::fs::remove_file(path);
@@ -353,7 +360,8 @@ fn context_history_summarizes_beyond_history_count_instead_of_dropping() {
     }
 
     let overflow_dir = path.with_extension("assets");
-    let context = build_context_history(32, &path, 6000, 32, 2000, Some(overflow_dir.clone()), None).unwrap();
+    let context =
+        build_context_history(32, &path, 6000, 32, 2000, Some(overflow_dir.clone()), None).unwrap();
 
     assert!(!context.is_empty());
     assert_eq!(
@@ -374,8 +382,14 @@ fn context_history_summarizes_beyond_history_count_instead_of_dropping() {
     );
 
     let record: Value = serde_json::from_str(
-        context[0].content.as_str().unwrap().strip_prefix("[incremental-memory-v1]\n").unwrap(),
-    ).unwrap();
+        context[0]
+            .content
+            .as_str()
+            .unwrap()
+            .strip_prefix("[incremental-memory-v1]\n")
+            .unwrap(),
+    )
+    .unwrap();
     let locator = record["source"]["archive_file_path"].as_str().unwrap();
     let archived_path =
         crate::ai::tools::storage::file_store::session_asset_for_alias(locator, &overflow_dir)
@@ -437,7 +451,16 @@ fn context_history_keep_last_counts_user_turns_not_raw_messages() {
     }
 
     let overflow_dir = path.with_extension("assets");
-    let context = build_context_history(2, &path, 100_000, 2, 2_000, Some(overflow_dir.clone()), None).unwrap();
+    let context = build_context_history(
+        2,
+        &path,
+        100_000,
+        2,
+        2_000,
+        Some(overflow_dir.clone()),
+        None,
+    )
+    .unwrap();
 
     let user_questions = context
         .iter()
@@ -515,15 +538,23 @@ fn context_history_summary_keeps_tool_names_and_results() {
     let overflow_dir = path.with_extension("assets");
     // Source-bound summaries include a complete recovery locator and provenance;
     // reserve that metadata in addition to the tool evidence being summarized.
-    let context = build_context_history(2, &path, 3_600, 2, 2_400, Some(overflow_dir.clone()), None).unwrap();
+    let context =
+        build_context_history(2, &path, 3_600, 2, 2_400, Some(overflow_dir.clone()), None).unwrap();
     let summary = context
         .first()
         .and_then(|m| m.content.as_str())
         .unwrap_or_default()
         .to_string();
-    let record: Value = serde_json::from_str(summary.strip_prefix("[incremental-memory-v1]\n").unwrap()).unwrap();
+    let record: Value =
+        serde_json::from_str(summary.strip_prefix("[incremental-memory-v1]\n").unwrap()).unwrap();
     assert_eq!(record["provenance"], "assistant_derived_unverified");
-    assert!(record["entries"].as_array().unwrap().iter().all(|entry| entry["status"] == "derived_unverified"));
+    assert!(
+        record["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["status"] == "derived_unverified")
+    );
     assert!(summary.contains("tree"));
     assert!(summary.contains("issue-0"));
     assert!(summary.contains("ERROR") || summary.contains("repeated failure"));

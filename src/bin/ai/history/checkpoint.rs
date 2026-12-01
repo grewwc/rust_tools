@@ -1827,7 +1827,7 @@ impl CheckpointStore {
             }
             // A failed best-effort cleanup must remain discoverable next time.
             if !path.exists() {
-                update_checkpoint_directory_entry(entries, &path, None);
+                update_checkpoint_directory_entry(&self.dir, entries, &path, None);
             }
         }
         Ok(())
@@ -1854,17 +1854,17 @@ impl CheckpointStore {
         for (name, stage) in staged {
             if !generation_is_ready(&stage) || !generation_is_publish_ready(&stage) {
                 fs::remove_dir_all(&stage)?;
-                update_checkpoint_directory_entry(entries, &stage, None);
+                update_checkpoint_directory_entry(&self.dir, entries, &stage, None);
                 continue;
             }
             let destination = self.generation_dir(&name);
             if destination.exists() {
                 fs::remove_dir_all(&stage)?;
-                update_checkpoint_directory_entry(entries, &stage, None);
+                update_checkpoint_directory_entry(&self.dir, entries, &stage, None);
                 continue;
             }
             fs::rename(&stage, &destination)?;
-            update_checkpoint_directory_entry(entries, &stage, Some(&destination));
+            update_checkpoint_directory_entry(&self.dir, entries, &stage, Some(&destination));
             let _ = fs::remove_dir(destination.join(GENERATION_PUBLISH_READY_MARKER));
             if let Some(index) = previous
                 .iter()
@@ -1872,7 +1872,7 @@ impl CheckpointStore {
             {
                 let (_, old) = previous.swap_remove(index);
                 if fs::remove_dir_all(&old).is_ok() {
-                    update_checkpoint_directory_entry(entries, &old, None);
+                    update_checkpoint_directory_entry(&self.dir, entries, &old, None);
                 }
             }
         }
@@ -1881,10 +1881,10 @@ impl CheckpointStore {
             let destination = self.generation_dir(&name);
             if destination.exists() {
                 fs::remove_dir_all(&old)?;
-                update_checkpoint_directory_entry(entries, &old, None);
+                update_checkpoint_directory_entry(&self.dir, entries, &old, None);
             } else {
                 fs::rename(&old, &destination)?;
-                update_checkpoint_directory_entry(entries, &old, Some(&destination));
+                update_checkpoint_directory_entry(&self.dir, entries, &old, Some(&destination));
             }
         }
 
@@ -1902,7 +1902,7 @@ impl CheckpointStore {
             };
             if generation_is_ready(&self.generation_dir(name)) {
                 self.remove_legacy_checkpoint(name)?;
-                update_checkpoint_directory_entry(entries, &path, None);
+                update_checkpoint_directory_entry(&self.dir, entries, &path, None);
             }
         }
         Ok(())
@@ -1999,22 +1999,41 @@ fn checkpoint_directory_entries(dir: &Path) -> io::Result<CheckpointDirectoryEnt
     Ok(entries)
 }
 
+/// Applies one directory mutation to the caller's listing and to the cached
+/// listing of `dir`. The cache holds a second reference to the listing, so
+/// `Arc::make_mut` alone would refresh only the caller's copy and leave the
+/// cached one stale. The directory identity cannot be relied on to invalidate
+/// it: a kernel clock tick can cover both this mutation and the next lookup,
+/// so the next operation would replay recovery against a reclaimed entry.
 fn update_checkpoint_directory_entry(
+    dir: &Path,
     entries: &mut CheckpointDirectoryEntries,
     source: &Path,
     destination: Option<&Path>,
 ) {
     let source = source.file_name().and_then(|name| name.to_str());
-    let entries = Arc::make_mut(entries);
+    let listing = Arc::make_mut(entries);
     if let Some(destination) = destination.and_then(|path| path.file_name()) {
-        if let Some(entry) = entries
+        if let Some(entry) = listing
             .iter_mut()
             .find(|entry| Some(entry.name.as_str()) == source)
         {
             entry.name = destination.to_string_lossy().into_owned();
         }
     } else {
-        entries.retain(|entry| Some(entry.name.as_str()) != source);
+        listing.retain(|entry| Some(entry.name.as_str()) != source);
+    }
+    // Share the refreshed listing with a cached entry for the same directory.
+    // Its identity is left as observed: a later lookup in a new tick still
+    // rescans, while one in the same tick now sees the mutation.
+    let Ok(canonical) = fs::canonicalize(dir) else {
+        return;
+    };
+    let mut cache = CHECKPOINT_READ_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = cache.directories.get_mut(&canonical) {
+        cached.entries = Arc::clone(entries);
     }
 }
 
@@ -3444,6 +3463,35 @@ mod tests {
         (after.0 - before.0, after.1 - before.1)
     }
 
+    #[cfg(unix)]
+    fn inode_ctime(path: &Path) -> (i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = fs::metadata(path).unwrap();
+        (metadata.ctime(), metadata.ctime_nsec())
+    }
+
+    /// Waits until the filesystem clock has moved past `ctime`. Inode stamps
+    /// come from the kernel's coarse clock, so an external mutation landing in
+    /// the same tick as the directory's previous stamp leaves its identity
+    /// unchanged and the cache cannot observe it. The probe is written in
+    /// `probe_dir`, which must be outside the directory under test, so the
+    /// wait itself refreshes nothing.
+    #[cfg(unix)]
+    fn wait_for_inode_clock_past(probe_dir: &Path, ctime: (i64, i64)) {
+        let probe = probe_dir.join(".inode-clock-probe");
+        for _ in 0..500 {
+            fs::write(&probe, b"probe").unwrap();
+            if inode_ctime(&probe) > ctime {
+                let _ = fs::remove_file(&probe);
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let _ = fs::remove_file(&probe);
+        panic!("inode clock did not advance past {ctime:?}");
+    }
+
     fn write_listing_generation(store: &CheckpointStore, name: &str) -> PathBuf {
         let generation = store.dir.join(name);
         fs::create_dir_all(generation.join(GENERATION_ASSETS_DIR)).unwrap();
@@ -3645,6 +3693,10 @@ mod tests {
         assert_eq!(listed[0].name, "pending");
         assert_eq!(checkpoint_cache_io_since(before), (0, 1));
 
+        // The external deletion must land in a later clock tick than the
+        // directory's previous stamp, or its identity cannot reveal it.
+        #[cfg(unix)]
+        wait_for_inode_clock_past(history_file.parent().unwrap(), inode_ctime(&store.dir));
         fs::remove_dir_all(stable).unwrap();
         let before = checkpoint_cache_io_counts();
         assert_eq!(store.list().unwrap()[0].name, "pending");

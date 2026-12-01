@@ -67,7 +67,8 @@ pub(in crate::ai::driver::turn_runtime) fn persist_pending_turn_messages_for_mod
     // background mode (a -bg) and one-shots with an explicit --session (e.g. a -ss <id> "q")
     // keep the session, so they must persist for later flows like /sessions titles and
     // /history to read the content.
-    persist_pending_turn_messages_with_store(
+    let first_batch = *persisted_turn_messages == 0;
+    let persisted = persist_pending_turn_messages_with_store(
         &app.session_history_file,
         source_model,
         one_shot_mode,
@@ -75,5 +76,9 @@ pub(in crate::ai::driver::turn_runtime) fn persist_pending_turn_messages_for_mod
         turn_messages,
         persisted_turn_messages,
         &crate::ai::ports::DefaultHistoryStore,
-    )
+    );
+    if persisted && first_batch {
+        crate::ai::driver::commands::session::remember_session_cwd(app);
+    }
+    persisted
 }

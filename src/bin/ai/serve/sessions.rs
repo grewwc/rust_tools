@@ -560,9 +560,11 @@ fn sessions_page(state: &ServeState, q: &SessionsQuery) -> Response {
         })
         .map(|s| {
             // Resolve before moving `s.id`: the value is the session's live
-            // `/cd` entry, falling back to the daemon cwd exactly like the
-            // turn child will.
-            let cwd = session_cwd(state, &s.id).display().to_string();
+            // `/cd` entry, then the cwd read with the rest of this row's
+            // metadata, then the daemon cwd exactly like the turn child will.
+            let cwd = session_cwd_with_recorded(state, &s.id, s.cwd.as_deref())
+                .display()
+                .to_string();
             let group_id = groups.group_id(&s.id);
             SessionItem {
                 id: s.id,

@@ -493,37 +493,42 @@ fn runtime_enabled_task_tools_drop_out_of_hidden_catalog_and_gate_guidance() {
     // keeps advertising them as "not loaded" while the tool-gated delegation
     // section never renders.
     let _guard = EXPLICIT_TOOL_TEST_GUARD.lock().unwrap();
-    set_explicit_enabled_tool_names(vec![
-        "task_spawn".to_string(),
-        "task_wait".to_string(),
-        "task_status".to_string(),
-    ]);
-    let mcp_client = McpClient::new();
-    let mut app = super::super::tests::test_app("build");
-    let mut guard =
-        super::prepare_skill_for_turn(&mut app, &mcp_client, &[], "investigate the module")
-            .unwrap();
-    let prompt = guard.system_prompt().to_string();
-    let loaded = app
-        .agent_context
-        .as_ref()
-        .map(|ctx| {
-            ctx.tools
-                .iter()
-                .map(|tool| tool.function.name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    set_explicit_enabled_tool_names(Vec::new());
+    // The explicit-tool slot is keyed by turn identity, and tests that set none
+    // share the default key: a concurrent test can overwrite these names between
+    // the set and the read. Scope this test to its own identity.
+    TURN_IDENTITY.sync_scope(("explicit-task-tools-gate".to_string(), 0), || {
+        set_explicit_enabled_tool_names(vec![
+            "task_spawn".to_string(),
+            "task_wait".to_string(),
+            "task_status".to_string(),
+        ]);
+        let mcp_client = McpClient::new();
+        let mut app = super::super::tests::test_app("build");
+        let mut guard =
+            super::prepare_skill_for_turn(&mut app, &mcp_client, &[], "investigate the module")
+                .unwrap();
+        let prompt = guard.system_prompt().to_string();
+        let loaded = app
+            .agent_context
+            .as_ref()
+            .map(|ctx| {
+                ctx.tools
+                    .iter()
+                    .map(|tool| tool.function.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        set_explicit_enabled_tool_names(Vec::new());
 
-    assert!(loaded.iter().any(|name| name == "task_spawn"));
-    assert!(prompt.contains("<async_subagent_orchestration>"));
-    let catalog_line = prompt
-        .lines()
-        .skip_while(|line| !line.starts_with("Subagent orchestration tools are available"))
-        .nth(2)
-        .unwrap_or_default();
-    assert!(!catalog_line.contains("`task_spawn`"));
+        assert!(loaded.iter().any(|name| name == "task_spawn"));
+        assert!(prompt.contains("<async_subagent_orchestration>"));
+        let catalog_line = prompt
+            .lines()
+            .skip_while(|line| !line.starts_with("Subagent orchestration tools are available"))
+            .nth(2)
+            .unwrap_or_default();
+        assert!(!catalog_line.contains("`task_spawn`"));
+    });
 }
 
 #[test]
@@ -1476,11 +1481,10 @@ fn system_prompt_renders_safety_redlines_and_anti_hallucination_gate() {
     // calibration remain in correctness_guardrails.
     assert!(prompt.contains("<intellectual_honesty>"));
     let (_, guardrails) = prompt.split_once("<correctness_guardrails>").unwrap();
-    assert!(
-        guardrails
-            .contains("NEVER state a conclusion with more scope, certainty, or causal strength")
-    );
-    assert!(guardrails.contains("label the remaining inference or unknown"));
+    assert!(guardrails.contains(
+        "NEVER claim more scope, certainty, or causal strength than the evidence supports"
+    ));
+    assert!(guardrails.contains("label useful hypotheses or unknowns"));
     assert!(prompt.contains(
         "NEVER infer additional properties from a field's name, type, or metadata alone"
     ));
@@ -1509,7 +1513,7 @@ fn system_prompt_uses_criterion_based_parallel_delegation() {
 
     // The Planning section defers the delegation decision to the async_subagent_orchestration
     // section (the single decision source) and keeps only the plan-schema field semantics.
-    assert!(prompt.contains("fan out MULTIPLE focused, independent subtasks concurrently"));
+    assert!(prompt.contains("run those concurrently via `task_spawn`"));
     assert!(prompt.contains("decide delegation per the async_subagent_orchestration guidance"));
     assert!(prompt.contains(
         "delegated steps without it run one at a time via `task_spawn` followed by `task_wait`"
@@ -1691,9 +1695,11 @@ fn system_prompt_answers_stable_general_knowledge_without_a_probe() {
     assert!(prompt.contains("Answer stable general knowledge directly"));
     assert!(prompt.contains("State valid derivations instead of testing them again"));
     assert!(prompt.contains("instead of testing them again"));
-    assert!(prompt.contains(
-        "This check does not apply to stable general knowledge or to valid deductions from explicit, supported premises"
-    ));
+    assert!(
+        prompt.contains(
+            "Direct support, stable knowledge, and valid deductions need no extra review"
+        )
+    );
     // One qualifier for the deduction exemption everywhere it appears, so no
     // reader can infer that explicit but unverified premises are exempt.
     assert!(!prompt.contains("deductions from explicit premises"));
@@ -1755,18 +1761,17 @@ fn system_prompt_evidence_decisions_require_reconciliation_and_scoped_inference(
         "Treat model-authored summaries, checkpoints, filenames, and prior wording as navigation aids rather than independent proof",
         "The reply MUST state the outcome — kept, revised, or unresolved",
         "when the original conclusion was itself unsupported, say so",
-        "test a plausible competing explanation when it could materially change the answer and a targeted check can distinguish it",
-        "otherwise label the conclusion as inference and name the unchecked gap",
-        "Do not invent, enumerate, or eliminate every possible alternative",
-        "When direct evidence or a valid derivation establishes the conclusion at the required scope, answer directly",
-        "Familiarity, confidence, or plausibility alone does not establish a conclusion",
-        // The competing-explanation check must not demote stable knowledge or valid
-        // deductions, which the same block says to answer directly.
-        "This check does not apply to stable general knowledge or to valid deductions from explicit, supported premises",
+        "If a material alternative remains, verify the missing premise or keep the conclusion conditional",
+        "give the supported result and label useful hypotheses or unknowns",
+        "Check only material alternatives",
+        // Direct support, stable knowledge, and valid deductions are exempt from the
+        // competing-explanation check, so it never demotes them.
+        "Direct support, stable knowledge, and valid deductions need no extra review",
+        "Confidence or plausibility is not evidence",
         "unsupported conclusions must not be defended",
-        "An observed outcome alone does not establish its cause",
-        "require support for the causal link, not just a plausible mechanism",
-        "Offer hypotheses only when useful, label them as such",
+        "an outcome alone does not establish its cause",
+        "NEVER claim more scope, certainty, or causal strength than the evidence supports",
+        "label useful hypotheses or unknowns",
         "Useful conditional answers are allowed when their premises and limits are explicit",
         "user preferences and newly specified requirements remain authoritative for intent",
         "Before retaining or reversing a disputed conclusion, reconcile the conflicting evidence",
@@ -1777,9 +1782,9 @@ fn system_prompt_evidence_decisions_require_reconciliation_and_scoped_inference(
         "Report only the supported scope",
         "A successful script run establishes its output, not the validity of its model",
         "check a relevant invariant, independently known case, or counterexample",
-        "A property shared by the alternatives does not explain their ranking",
-        "distinguish current instructions or configuration from evidence of what was actually active then",
-        "label the remaining inference or unknown",
+        "A shared property does not explain a ranking",
+        "Current instructions or configuration do not prove what governed a past event",
+        "label useful hypotheses or unknowns",
     ] {
         assert!(
             prompt.contains(clause),
@@ -1846,9 +1851,9 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     "**Reconcile corrections and conflicts.**",
                     "**Match the metric to the objective.**",
                     "**Check the inference before concluding.**",
-                    "test a plausible competing explanation when it could materially change the answer and a targeted check can distinguish it",
-                    "Do not invent, enumerate, or eliminate every possible alternative",
-                    "Familiarity, confidence, or plausibility alone does not establish a conclusion",
+                    "If a material alternative remains, verify the missing premise or keep the conclusion conditional",
+                    "Check only material alternatives",
+                    "Confidence or plausibility is not evidence",
                     "**A refuted premise invalidates its dependents.**",
                     "Replacing the explanation while keeping the conclusion is the same error in new words",
                     "A challenge alone NEVER justifies retracting a supported conclusion",
@@ -2399,11 +2404,9 @@ fn ask_protocol_lives_in_tool_description_not_prose() {
     assert!(desc.contains("genuinely blocked"));
     assert!(desc.contains("one focused question"));
     assert!(desc.contains("exhaust what tools and verification can establish"));
-    assert!(
-        desc.contains(
-            "restores that skill only for the user's immediately following normal message"
-        )
-    );
+    assert!(desc.contains(
+        "active skills may be restored for the immediately following normal user message unless an explicit skill selection or session default overrides the handoff"
+    ));
 }
 
 #[test]
@@ -2672,10 +2675,20 @@ fn system_prompt_guides_optional_skill_discovery_when_available() {
         .expect("activate_skill must have a registered tool definition")
         .function
         .description;
-    // Keep the advertised lifetime aligned with the one-shot continuation
-    // exercised by explicit_user_input_continuation_restores_only_the_next_turn.
-    assert!(activation_description.contains(
-        "It unloads after the turn, except that a turn ending in `request_user_input` restores it for the next user turn."
+    // The advertised lifetime is split across two descriptions: activate_skill scopes
+    // the skill to this turn, and request_user_input advertises the one-shot
+    // continuation exercised by explicit_user_input_continuation_restores_only_the_next_turn.
+    assert!(activation_description.contains("Add a listed skill for this turn."));
+    let request_user_input =
+        crate::ai::tools::get_tool_definitions_by_names(&["request_user_input".to_string()]);
+    let handoff_description = &request_user_input
+        .iter()
+        .find(|tool| tool.function.name == "request_user_input")
+        .expect("request_user_input must have a registered tool definition")
+        .function
+        .description;
+    assert!(handoff_description.contains(
+        "active skills may be restored for the immediately following normal user message"
     ));
 }
 

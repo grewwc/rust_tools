@@ -1402,6 +1402,12 @@ mod tests {
 
     #[tokio::test]
     async fn critical_premises_redirects_are_terminal_without_another_physical_send() {
+        // Same process-wide interrupt hazard as the cancellation test above: a
+        // foreign interrupt would surface as `Cancelled` instead of the status.
+        let _signal_guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        crate::ai::driver::signal::clear_request_interrupt();
         for status in [301, 302, 303, 307, 308] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let endpoint = format!("http://{}/initial", listener.local_addr().unwrap());
@@ -1588,6 +1594,13 @@ mod tests {
 
     #[tokio::test]
     async fn critical_premises_cancellation_and_deadline_cover_headers_and_body() {
+        // `within_limits` also observes the process-wide request interrupt, which
+        // parallel interrupt tests raise under the same lock. Hold it so only this
+        // test's own cancel flag and deadline decide each outcome.
+        let _signal_guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        crate::ai::driver::signal::clear_request_interrupt();
         for headers_sent in [false, true] {
             for cancel in [false, true] {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

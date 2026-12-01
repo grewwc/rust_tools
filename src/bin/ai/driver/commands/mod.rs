@@ -421,6 +421,7 @@ pub fn try_handle_local_command(
         return Ok(true);
     }
     if try_handle_cwd_command(input) {
+        session::remember_session_cwd(app);
         return Ok(true);
     }
     if changes::try_handle_changes_command(input)? {

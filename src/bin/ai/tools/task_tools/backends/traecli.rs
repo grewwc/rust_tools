@@ -168,7 +168,10 @@ fn execution_outcome(
         ),
     };
     if let Some(final_body) = final_body {
-        outcome.parent_payload = final_body.result.clone();
+        // The parent sees every assistant message of a multi-turn run; response
+        // validation, handoff parsing, and verification extraction keep reading
+        // the final assistant text alone.
+        outcome.parent_payload = final_body.parent_payload();
         outcome.validation_body = final_body.result;
         outcome.progress = final_body
             .num_turns
@@ -202,5 +205,37 @@ mod tests {
         assert_eq!(outcome.validation_body, "  final evidence\n");
         assert_eq!(outcome.progress, "traecli turns 2");
         assert_eq!(outcome.backend_session.as_deref(), Some("streamed-session"));
+    }
+
+    #[test]
+    fn multi_turn_execution_delivers_every_message_and_validates_the_last() {
+        let output = r#"{"type":"thread.started","thread_id":"two-turn-session"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"DISTINCTIVE_REPORT_MARKER: full verification report"}}
+{"type":"turn.completed","usage":{"input_tokens":100,"output_tokens":20}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"No new information; the report above stands unchanged."}}
+{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":5}}"#;
+        let final_body = runner::parse_stream_json_output(output).expect("outcome");
+        let outcome = execution_outcome(Ok(final_body), None, &Events::default());
+        assert_eq!(
+            outcome.parent_payload,
+            "[Subagent message 1/2]\nDISTINCTIVE_REPORT_MARKER: full verification report\n\n\
+             [Subagent message 2/2]\nNo new information; the report above stands unchanged."
+        );
+        assert_eq!(
+            outcome.validation_body,
+            "No new information; the report above stands unchanged."
+        );
+        assert_eq!(outcome.progress, "traecli turns 2");
+        assert_eq!(outcome.backend_session.as_deref(), Some("two-turn-session"));
+        assert!(outcome.execution_error.is_none());
+    }
+
+    #[test]
+    fn single_turn_execution_keeps_the_unchanged_payload() {
+        let output = r#"{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"  sole answer\n"}}"#;
+        let final_body = runner::parse_stream_json_output(output).expect("outcome");
+        let outcome = execution_outcome(Ok(final_body), None, &Events::default());
+        assert_eq!(outcome.parent_payload, "  sole answer\n");
+        assert_eq!(outcome.validation_body, "  sole answer\n");
     }
 }

@@ -16,11 +16,11 @@ use super::revision::{
 };
 use super::store::{SessionListMetadata, decode_message_content, decode_tool_calls};
 use super::{
-    LAST_ACTIVITY_META_KEY, SESSION_ARCHIVED_META_KEY, SESSION_DEFAULT_SKILLS_META_KEY,
-    SESSION_MARK_MESSAGE_META_KEY, SESSION_MARKED_META_KEY, SESSION_SERVE_AGENT_META_KEY,
-    SESSION_SERVE_EFFORT_META_KEY, SESSION_SERVE_MODEL_META_KEY, SESSION_SUBAGENT_BACKEND_META_KEY,
-    SESSION_SUBAGENT_KERNEL_MODEL_META_KEY, SESSION_SUBAGENT_MODEL_META_KEY,
-    SESSION_WRITE_ROOTS_META_KEY,
+    LAST_ACTIVITY_META_KEY, SESSION_ARCHIVED_META_KEY, SESSION_CWD_META_KEY,
+    SESSION_DEFAULT_SKILLS_META_KEY, SESSION_MARK_MESSAGE_META_KEY, SESSION_MARKED_META_KEY,
+    SESSION_SERVE_AGENT_META_KEY, SESSION_SERVE_EFFORT_META_KEY, SESSION_SERVE_MODEL_META_KEY,
+    SESSION_SUBAGENT_BACKEND_META_KEY, SESSION_SUBAGENT_KERNEL_MODEL_META_KEY,
+    SESSION_SUBAGENT_MODEL_META_KEY, SESSION_WRITE_ROOTS_META_KEY,
 };
 
 pub(in crate::ai) fn read_first_user_prompt_sqlite(path: &Path) -> io::Result<Option<String>> {
@@ -174,6 +174,7 @@ pub(in crate::ai) fn read_session_list_metadata_sqlite(
         last_activity_unix_ms: read_i64_meta_from_conn(&conn, LAST_ACTIVITY_META_KEY)
             .or_else(|| read_latest_message_activity_unix_ms(&conn)),
         history_revision: read_i64_meta_from_conn(&conn, "history_revision").unwrap_or(0),
+        cwd: read_meta_optional(&conn, SESSION_CWD_META_KEY).map(PathBuf::from),
         marked: read_session_marked_from_conn(&conn),
         archived: read_session_archived_from_conn(&conn),
     })
@@ -466,6 +467,44 @@ pub(in crate::ai) fn write_session_serve_config_sqlite(
             }
         }
         touch_session_activity(&tx)?;
+        tx.commit().map_err(|e| io::Error::other(e.to_string()))
+    })
+}
+
+/// Read the directory a terminal session last ran in. Serve uses it as the
+/// fallback for sessions that never took a serve-side `/cd`, so a session
+/// created from a terminal keeps its working directory in the web UI.
+pub(in crate::ai) fn read_session_cwd_sqlite(path: &Path) -> io::Result<Option<PathBuf>> {
+    let conn = open_history_db_read_only(path)?;
+    Ok(read_meta_optional(&conn, SESSION_CWD_META_KEY).map(PathBuf::from))
+}
+
+/// Persist the session's terminal working directory. Absolute paths only; a
+/// relative value would resolve differently for the daemon and the terminal.
+pub(in crate::ai) fn write_session_cwd_sqlite(path: &Path, cwd: &Path) -> io::Result<()> {
+    if !cwd.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session cwd must be absolute",
+        ));
+    }
+    let Some(cwd) = cwd.to_str() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "session cwd is not valid UTF-8",
+        ));
+    };
+    with_session_state_lock(path, || {
+        let mut conn = open_history_db(path)?;
+        init_history_schema(&conn)?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+            rusqlite::params![SESSION_CWD_META_KEY, cwd],
+        )
+        .map_err(|e| io::Error::other(e.to_string()))?;
         tx.commit().map_err(|e| io::Error::other(e.to_string()))
     })
 }

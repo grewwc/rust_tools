@@ -4351,3 +4351,25 @@ test("a finished thinking card restores its known completion after phase binding
   assert.ok(think.parentNode.classList.contains("execution-items"),
     "the settled card joins the completed run instead of splitting it");
 });
+
+test("hidden replay answers do not split completed execution groups", () => {
+  const h = streamHarness();
+  for (let i = 1; i <= 8; i++) {
+    h.emit("thinking", { text: "round " + i });
+    h.emit("thinking_done");
+    h.emit("tool", { id: "t" + i, name: "read_file", phase: "started", arguments: "{}" });
+    h.emit("tool", { id: "t" + i, name: "read_file", phase: "finished", ok: true, output: "out" + i });
+    if (i < 8) {
+      // `reconcileHistory` hides a replay answer owned by canonical history but
+      // leaves it mounted; invisible nodes must not separate completed work.
+      const hidden = h.context.document.createElement("div");
+      hidden.className = "msg asst md";
+      hidden.hidden = true;
+      const pending = Array.from(h.box.children).find((node) => node.classList?.contains("pending"));
+      h.box.insertBefore(hidden, pending || h.box.lastElementChild);
+    }
+  }
+  const groups = h.box.querySelectorAll(".execution-group");
+  assert.deepEqual(Array.from(groups, (group) => group.querySelector("summary").textContent),
+    ["Completed execution · 15"]);
+});

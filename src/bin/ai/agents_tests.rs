@@ -6,6 +6,7 @@ use super::{
     load_scoped_project_instruction_docs_for_targets_from, parse_agent_front_matter,
 };
 use crate::ai::test_support::ENV_LOCK;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,18 +25,34 @@ fn temp_dir(name: &str) -> PathBuf {
     path
 }
 
-/// Run `f` with HOME redirected to `fake_home` (so `get_config_dir()` resolves under the
-/// temp tree instead of the real user config), then restore the original value. Tests that
-/// touch the user-config instruction dir must hold `ENV_LOCK` (HOME is process-global).
-fn with_fake_home<T>(fake_home: &Path, f: impl FnOnce() -> T) -> T {
-    let old_home = std::env::var_os("HOME");
-    unsafe { std::env::set_var("HOME", fake_home) };
-    let result = f();
-    match old_home {
-        Some(value) => unsafe { std::env::set_var("HOME", value) },
-        None => unsafe { std::env::remove_var("HOME") },
+/// Active override of `HOME`; dropping it restores the pre-override value, so a panic
+/// inside the closure cannot leak the fake path into later tests (HOME is process-global).
+struct HomeOverride(Option<OsString>);
+
+impl HomeOverride {
+    fn apply(fake_home: &Path) -> Self {
+        let old_home = std::env::var_os("HOME");
+        unsafe { std::env::set_var("HOME", fake_home) };
+        Self(old_home)
     }
-    result
+}
+
+impl Drop for HomeOverride {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(value) => unsafe { std::env::set_var("HOME", value) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+}
+
+/// Run `f` with HOME redirected to `fake_home` (so `get_config_dir()` resolves under the
+/// temp tree instead of the real user config), then restore the original value. The
+/// restore also runs on unwind. Tests that touch the user-config instruction dir must
+/// hold `ENV_LOCK` (HOME is process-global).
+fn with_fake_home<T>(fake_home: &Path, f: impl FnOnce() -> T) -> T {
+    let _home_override = HomeOverride::apply(fake_home);
+    f()
 }
 
 #[test]

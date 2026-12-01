@@ -6,11 +6,11 @@ use std::sync::atomic::Ordering;
 
 use regex::RegexBuilder;
 
-use aios_kernel::flock::is_sqlite_path;
 use crate::ai::history;
 use crate::ai::theme::{self, BOLD, RESET};
 use crate::ai::types::{App, QuestionContext};
 use crate::clipboardw::string_content;
+use aios_kernel::flock::is_sqlite_path;
 
 use super::history_rewind::{
     HistoryRewindTarget, count_real_users, parse_history_rewind_target, real_user_ordinal_entries,
@@ -2625,10 +2625,27 @@ mod tests {
         )
         .unwrap();
         // Assistant content is attributed to the model that produced it; user
-        // rows carry the then-active model too, which must not be shown.
-        assert!(rendered.contains("[assistant] answer one (model: glm-5.2-opencode)"));
-        assert!(rendered.contains("[assistant] answer two (model: gpt-5.5)"));
-        assert!(!rendered.contains("[user] (model:"));
+        // rows carry the then-active model too, which must not be shown. Assistant
+        // rows carry a `(m{id})` reply-reference marker between content and model.
+        let row_for = |needle: &str| {
+            rendered
+                .lines()
+                .find(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("no history row containing {needle}:\n{rendered}"))
+        };
+        let answer_one = row_for("[assistant] answer one");
+        let answer_two = row_for("[assistant] answer two");
+        assert!(
+            answer_one.contains("(model: glm-5.2-opencode)"),
+            "{answer_one}"
+        );
+        assert!(answer_two.contains("(model: gpt-5.5)"), "{answer_two}");
+        assert!(
+            !rendered
+                .lines()
+                .any(|line| line.contains("[user]") && line.contains("(model:")),
+            "{rendered}"
+        );
 
         // The role filter keeps attribution.
         let assistant_only = render_history_preview(

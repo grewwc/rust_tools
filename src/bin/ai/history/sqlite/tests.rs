@@ -697,6 +697,9 @@ fn clear_session_history_preserves_session_runtime_config() {
         additional_write_root_warnings: Vec::new(),
     };
     write_session_serve_config_sqlite(&path, &config).unwrap();
+    let cwd = dir.join("terminal-cwd");
+    std::fs::create_dir_all(&cwd).unwrap();
+    write_session_cwd_sqlite(&path, &cwd).unwrap();
     append_history_sqlite(&path, vec![msg("user", "before clear")]).unwrap();
     let conn = Connection::open(&path).unwrap();
     conn.execute(
@@ -711,6 +714,7 @@ fn clear_session_history_preserves_session_runtime_config() {
     clear_session_history_sqlite(&path).unwrap();
 
     assert_eq!(read_session_serve_config_sqlite(&path).unwrap(), config);
+    assert_eq!(read_session_cwd_sqlite(&path).unwrap(), Some(cwd));
     assert!(read_all_messages_sqlite(&path).unwrap().is_empty());
     let conn = Connection::open(&path).unwrap();
     let remaining: i64 = conn
@@ -819,6 +823,7 @@ fn session_list_metadata_reads_fields_and_legacy_activity_without_creating_datab
     let path = dir.join("history.db");
     append_history_sqlite(&path, vec![msg("user", "first prompt")]).unwrap();
     write_session_title_sqlite(&path, "generated title", "model").unwrap();
+    write_session_cwd_sqlite(&path, Path::new("/tmp/session-list-cwd")).unwrap();
 
     // Simulate an older session that has not written last_activity_unix_ms. The list must use the message time,
     // not the SQLite -shm file time, which a read-only connection creates/refreshes.
@@ -833,6 +838,10 @@ fn session_list_metadata_reads_fields_and_legacy_activity_without_creating_datab
     assert_eq!(metadata.first_user_prompt.as_deref(), Some("first prompt"));
     assert_eq!(metadata.session_title.as_deref(), Some("generated title"));
     assert_eq!(metadata.last_activity_unix_ms, Some(1_700_000_000_000));
+    assert_eq!(
+        metadata.cwd.as_deref(),
+        Some(Path::new("/tmp/session-list-cwd"))
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

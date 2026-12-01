@@ -1,4 +1,7 @@
-use std::{io, path::Path};
+use std::{
+    io,
+    path::{Path, PathBuf},
+};
 
 use serde_json::Value;
 
@@ -66,6 +69,8 @@ pub(in crate::ai) struct SessionListMetadata {
     pub(in crate::ai) session_title: Option<String>,
     pub(in crate::ai) last_activity_unix_ms: Option<i64>,
     pub(in crate::ai) history_revision: i64,
+    /// The terminal process's last working directory, if one was recorded.
+    pub(in crate::ai) cwd: Option<PathBuf>,
     /// Whether the user marked this session as important via `/mark`.
     pub(in crate::ai) marked: bool,
     /// Whether the user formally archived this session via `/archive`.
