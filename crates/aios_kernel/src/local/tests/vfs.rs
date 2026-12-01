@@ -464,3 +464,78 @@ fn remove_partial_create_file_cleans_only_own_partial_write() {
     let _ = std::fs::remove_file(&foreign);
     let _ = std::fs::remove_file(&shorter);
 }
+
+// ---- shared VFS helpers exported for the agent harness ----
+
+#[test]
+fn decode_range_utf8_matches_whole_read_semantics() {
+    use crate::local::decode_range_utf8;
+    use crate::primitives::VfsError;
+
+    // Valid chunk: everything is consumed.
+    assert_eq!(
+        decode_range_utf8(b"abc", false).unwrap(),
+        ("abc".to_string(), 3)
+    );
+    // A multibyte char straddling the end is trimmed at the character boundary:
+    // "a" + the first byte of "中" leaves a one-byte valid prefix.
+    assert_eq!(
+        decode_range_utf8(&"a中".as_bytes()[..2], false).unwrap(),
+        ("a".to_string(), 1)
+    );
+    // An incomplete char at EOF is an error, like whole-file read_to_string.
+    assert!(matches!(
+        decode_range_utf8(&"a中".as_bytes()[..2], true),
+        Err(VfsError::Io(msg)) if msg.contains("valid UTF-8")
+    ));
+    // A genuinely invalid byte mid-stream is an error.
+    assert!(matches!(
+        decode_range_utf8(b"ok\xffbad", false),
+        Err(VfsError::Io(msg)) if msg.contains("valid UTF-8")
+    ));
+    // The whole chunk inside one multibyte char: actionable error, never ("", 0).
+    assert!(matches!(
+        decode_range_utf8(&"中".as_bytes()[..1], false),
+        Err(VfsError::Io(msg)) if msg.contains("too small") && msg.contains("max_bytes")
+    ));
+}
+
+#[test]
+fn file_changed_msg_is_the_shared_compare_and_swap_wording() {
+    use crate::local::FILE_CHANGED_MSG;
+    use crate::primitives::{VfsError, VfsOps};
+
+    assert_eq!(
+        FILE_CHANGED_MSG,
+        "[FILE_CHANGED] file changed since it was last read; re-read and rebuild before retrying"
+    );
+    // The kernel's own compare-and-swap failures surface exactly this text.
+    let mut os = LocalOS::new();
+    let pid = os.begin_foreground("p".into(), "g".into(), 10, 0, None);
+    let p = tmp_path("cas_shared_msg");
+    os.vfs_write_all(Some(pid), &p, "original").unwrap();
+    match os
+        .vfs_write_if_unchanged(Some(pid), &p, Some("stale"), "new")
+        .unwrap_err()
+    {
+        VfsError::Io(msg) => assert_eq!(msg, FILE_CHANGED_MSG),
+        other => panic!("expected Io(FILE_CHANGED_MSG), got {other:?}"),
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+#[test]
+fn is_sensitive_fs_path_honors_extra_substrings() {
+    use crate::local::is_sensitive_fs_path;
+
+    let plain = std::path::Path::new("/home/u/proj/secrets.yaml");
+    assert!(!is_sensitive_fs_path(plain, &[]));
+    let extra = vec!["secrets".to_string()];
+    assert!(is_sensitive_fs_path(plain, &extra));
+    // Built-ins keep matching with no extras; extras never weaken them.
+    assert!(is_sensitive_fs_path(std::path::Path::new("/home/u/.ssh/id_rsa"), &[]));
+    assert!(is_sensitive_fs_path(std::path::Path::new("/home/u/proj/credentials"), &[]));
+    // Empty needles are ignored instead of marking every path sensitive.
+    assert!(!is_sensitive_fs_path(plain, &[String::new()]));
+    assert!(!is_sensitive_fs_path(plain, &[String::new(), "nope".to_string()]));
+}

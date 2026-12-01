@@ -978,13 +978,13 @@ fn wait_window_needs_side_note_listener(
 }
 
 fn ensure_session_work_lease(
-    lease: &mut Option<crate::ai::history::turn_lease::SessionWorkLease>,
+    lease: &mut Option<aios_kernel::flock::SessionWorkLease>,
     history_file: &std::path::Path,
     session_id: &str,
 ) -> std::io::Result<()> {
-    if lease.is_none() && crate::ai::history::is_sqlite_path(history_file) {
+    if lease.is_none() && aios_kernel::flock::is_sqlite_path(history_file) {
         *lease = Some(
-            crate::ai::history::turn_lease::SessionWorkLease::acquire_retrying(
+            aios_kernel::flock::SessionWorkLease::acquire_retrying(
                 history_file,
                 session_id,
             )?,
@@ -1094,7 +1094,7 @@ async fn run_loop(
         // Session ending: clean up background process groups left by this session (e.g.
         // resident services spawned via `python app.py &`). Every exit path goes
         // through this closure, so this is the unified safety net.
-        let _ = crate::ai::tools::storage::process_registry::kill_session(&app.session_id);
+        let _ = crate::ai::tools::storage::kill_session_processes(&app.session_id);
         // One-shot mode (and not restoring a given session): always delete the session.
         // Interactive mode: if no existing session was restored and the current session
         // has no user messages (user hit Ctrl+C directly without ever typing anything),
@@ -1137,7 +1137,7 @@ async fn run_loop(
     // Acquire before foreground execution and retain through yield, scheduling,
     // result collection and resume. Only a genuinely idle loop releases it.
     // Its lifetime is independent of the stdin listener's turn/wait handoff.
-    let mut session_work_lease: Option<crate::ai::history::turn_lease::SessionWorkLease> = None;
+    let mut session_work_lease: Option<aios_kernel::flock::SessionWorkLease> = None;
     loop {
         let epoch = next_scheduler_epoch();
 
@@ -1938,7 +1938,7 @@ mod wait_window_tests {
     #[cfg(unix)]
     #[test]
     fn session_work_lease_remains_held_across_yield_and_resume() {
-        use crate::ai::history::turn_lease::{
+        use aios_kernel::flock::{
             TurnLease, TurnLeaseProbe, probe_session_work_lease, probe_turn_lease,
         };
         let root = std::env::temp_dir().join(format!("driver-work-{}", uuid::Uuid::new_v4()));
@@ -1964,7 +1964,7 @@ mod wait_window_tests {
     #[cfg(unix)]
     #[test]
     fn session_work_lease_acquisition_failure_is_not_silenced() {
-        use crate::ai::history::turn_lease::SessionWorkLease;
+        use aios_kernel::flock::SessionWorkLease;
         let root = std::env::temp_dir().join(format!("driver-work-{}", uuid::Uuid::new_v4()));
         let history = root.join("session.sqlite");
         let held = SessionWorkLease::acquire(&history, "session").unwrap();

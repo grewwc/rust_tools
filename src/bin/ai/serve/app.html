@@ -3281,16 +3281,10 @@ function changesScopePickerEntries(view, active = activeChangesScope(view)) {
   }));
   const selected = catalogSelection || active;
   const all = [...scopes, ...freeBranches];
-  all.sort((a, b) => {
-    const aCurrent = a.current ? 1 : 0;
-    const bCurrent = b.current ? 1 : 0;
-    const aSelected = selected && a.id === selected.id ? 1 : 0;
-    const bSelected = selected && b.id === selected.id ? 1 : 0;
-    return bCurrent - aCurrent
-      || bSelected - aSelected
-      || (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0)
-      || String(a.label).localeCompare(String(b.label));
-  });
+  all.sort((a, b) =>
+    (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0)
+    || String(a.label).localeCompare(String(b.label))
+    || String(a.id).localeCompare(String(b.id)));
   return { scopes: all, selected };
 }
 function rankChangesScopes(scopes, query) {
@@ -3406,17 +3400,16 @@ function fallbackChangesScope(view, refreshScopes = false) {
   if (refreshScopes) view.scopes = [];
   return selectChangesScope(view, null, notice, false, refreshScopes);
 }
-function renderChangesEmptyList(view, autoSelect = false) {
+function renderChangesEmptyList(view) {
   const dirty = view.dir || view.scope?.current === false ? [] : view.scopes.filter((scope) => !scope.current && scope.changed === true);
   const current = view.scope?.current ? view.scope : view.scopes.find((scope) => scope.current);
-  if (autoSelect && current && dirty.length === 1) {
-    const scope = dirty[0];
-    const notice = ["No changes in ", changesRefLabel(current.label), " when opened; showing worktree ", changesRefLabel(scope.label), "."];
-    return selectChangesScope(view, scope, notice, true);
-  }
+  const label = current ? current.label : "this worktree";
   setChangesStatus("list", dirty.length > 1
-    ? "No uncommitted changes. Choose a worktree with changes." : "No uncommitted changes");
-  if (dirty.length < 2) return;
+    ? "No uncommitted changes. Choose a worktree with changes."
+    : dirty.length === 1
+      ? `No uncommitted changes in ${label}. 1 other worktree has changes.`
+      : "No uncommitted changes");
+  if (!dirty.length) return;
   const choices = $("changes-scope-choices");
   for (const scope of dirty) {
     const item = document.createElement("li"), button = document.createElement("button");
@@ -3431,7 +3424,7 @@ function renderChangesEmptyList(view, autoSelect = false) {
   }
   choices.hidden = false;
 }
-async function loadChangesScopes(view, autoSelect = false) {
+async function loadChangesScopes(view) {
   // The catalog describes the session root, not the Git status of a browsed directory.
   if (!currentChangesView(view) || view.dir || view.scopesRequest) return;
   // Discovery runs alongside selection without replacing the list/diff request.
@@ -3486,13 +3479,32 @@ async function loadChangesScopes(view, autoSelect = false) {
   if (catalog.git_available === true) setChangesGitInfo(view, true);
   view.scopes = catalog.scopes;
   view.branches = Array.isArray(catalog.branches) ? catalog.branches : [];
+  if (view.autoSelectScope && complete && (!view.scope || view.scope.current === true)) {
+    const current = view.scopes.find((scope) => scope.current);
+    const newest = view.scopes
+      .filter((scope) => !String(scope.path || "").includes("/.release-sources/"))
+      .slice()
+      .sort((a, b) =>
+        (Number(b.updated_at) || 0) - (Number(a.updated_at) || 0)
+        || String(a.label).localeCompare(String(b.label)))[0];
+    view.autoSelectScope = false;
+    if (newest && (!current || Number(newest.updated_at) > Number(current.updated_at))) {
+      // Route the default through the normal scope change so the committed
+      // history and the commit draft are rebuilt for the new worktree.
+      const pending = selectChangesScope(view, newest);
+      setChangesStatus("scopes", status);
+      return pending;
+    }
+  } else {
+    view.autoSelectScope = false;
+  }
   setChangesStatus("scopes", status);
   if (complete && view.scope?.current === false && !view.scopes.some((scope) => scope.id === view.scope.id)) {
     return fallbackChangesScope(view);
   }
   renderChangesScopePicker(view);
   if (view.mode === "working" && view.list && !view.list.files.length && !view.list.truncated && view.scope?.current !== false) {
-    renderChangesEmptyList(view, autoSelect && complete);
+    renderChangesEmptyList(view);
   }
 }
 function changesSpan(text, className) {
@@ -4009,8 +4021,6 @@ function renderChangesInventory(view, data, discoverScopes = false) {
     view.scope = data.scope || view.scope;
     setChangesBranch(data.branch || data.scope?.branch, "detached HEAD");
   }
-  const autoSelect = view.autoSelectScope;
-  view.autoSelectScope = false;
   view.list = data;
   renderChangesScopePicker(view);
   setChangesRoot(plain ? "" : data.root_label);
@@ -4037,7 +4047,7 @@ function renderChangesInventory(view, data, discoverScopes = false) {
     resetChangesDiff(plain ? "" : "Select a file to view its diff.");
   }
   syncChangesSyncButton(view);
-  if (discoverScopes) void loadChangesScopes(view, autoSelect && !plain && empty);
+  if (discoverScopes) void loadChangesScopes(view);
 }
 function changesCommitScopeId(view) { return activeChangesScope(view)?.id ?? "current"; }
 function changesCommitPanelAvailable(view) {
@@ -4361,6 +4371,8 @@ function loadChangesCommitPage(view, cursor = null, discoverScopes = false) {
     (cursor ? "&before=" + encodeURIComponent(cursor) : "") + changesDirParam(view, "&");
   setChangesStatus("commits", cursor ? "Loading more commits…" : "Loading commits…");
   const pending = requestChanges(view, "commits", suffix, (data) => {
+    // A slower page for the previous worktree must not restore its scope.
+    if (changesCommitScopeId(view) !== scopeId) return;
     if (!validChangesCommitPage(data, scopeId)) {
       if (cursor) resetChangesCommitView(view);
       throw new Error("Invalid commit history.");

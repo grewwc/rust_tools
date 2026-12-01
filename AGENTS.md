@@ -27,10 +27,12 @@ helper in `commonw::secret` (`src/commonw/secret.rs`).
 
 Workspace members are the root crate plus the `crates/*` below.
 
-- `src/bin/a.rs` + `src/bin/ai/`: agent entry point and runtime; `src/bin/ff/`
-  is embedded into `a` via `include!`.
+- `src/bin/a.rs` + `src/bin/ai/`: agent entry point and runtime; `src/bin/ff.rs`
+  is a standalone utility loading `src/bin/ff/*.rs` via `#[path]` attributes.
 - `src/bin/*.rs`: standalone utilities, not modules of `a`.
-- `crates/aios_kernel/`: scheduler, IPC, and process state machine.
+- `crates/aios_kernel/`: scheduler, IPC, process state machine, and harness-shared
+  primitives (composite wait / tool-cancel futex, VFS helpers, file locks, process
+  registry).
 - `crates/mcp_stdio/` + `crates/mcp_{browser,computer,excel,pdf}/`: shared
   stdio transport and standalone MCP servers.
 - `crates/rust_tools_macros/`, `crates/re/`, `scripts/`, `tests/`, `models/`:

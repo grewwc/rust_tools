@@ -12,7 +12,6 @@ mod sqlite;
 mod suspended;
 mod task_evidence;
 pub(in crate::ai) mod tool_guidance;
-pub(in crate::ai) mod turn_lease;
 mod types;
 
 /// The "model summarization" port the history compressor depends on
@@ -38,11 +37,12 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::ai::types::App;
+use aios_kernel::flock::is_sqlite_path;
 #[allow(unused_imports)]
 pub(in crate::ai) use blob::{
     append_history, append_history_messages, append_history_messages_for_model, build_message_arr,
-    coalesce_repeated_wait_wake_notes, delete_history_artifacts, is_sqlite_path,
-    parse_history_blob, replace_history_messages, truncate_history_messages,
+    coalesce_repeated_wait_wake_notes, delete_history_artifacts, parse_history_blob,
+    replace_history_messages, truncate_history_messages,
 };
 #[allow(unused_imports)]
 pub(in crate::ai) use checkpoint::{
@@ -97,8 +97,8 @@ pub(in crate::ai) fn prepare_subagent_history(
     initialize: bool,
 ) -> io::Result<()> {
     if initialize {
-        let parent_is_sqlite = blob::is_sqlite_path(parent);
-        let child_is_sqlite = blob::is_sqlite_path(child);
+        let parent_is_sqlite = is_sqlite_path(parent);
+        let child_is_sqlite = is_sqlite_path(child);
         if parent_is_sqlite != child_is_sqlite {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -233,7 +233,7 @@ pub(in crate::ai) fn preserve_subagent_history(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let preserved = preserved_subagent_history_path(path);
-    if blob::is_sqlite_path(path) {
+    if is_sqlite_path(path) {
         // WAL-mode SQLite: the sub-agent's cached read connection
         // (history/sqlite/connection.rs `CACHED_READ_CONNS`) stays open past the abort, so the
         // last-connection-close checkpoint never runs and recent committed messages still live in
@@ -490,7 +490,7 @@ struct ContextHistoryCacheKey {
 
 impl ContextHistoryCacheKey {
     fn is_cacheable(&self) -> bool {
-        !blob::is_sqlite_path(&self.history_file) || self.history_revision.is_some()
+        !is_sqlite_path(&self.history_file) || self.history_revision.is_some()
     }
 }
 
@@ -545,7 +545,7 @@ pub(in crate::ai) fn is_system_like_role(role: &str) -> bool {
 pub(in crate::ai) fn build_message_arr_with_models(
     history_file: &Path,
 ) -> Result<Vec<(Message, Option<String>)>, Box<dyn std::error::Error>> {
-    if blob::is_sqlite_path(history_file) {
+    if is_sqlite_path(history_file) {
         sqlite::read_all_messages_with_models_sqlite(history_file)
             .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
     } else {
@@ -661,7 +661,7 @@ pub(in crate::ai) fn build_context_history_with_snapshot_basis(
         overflow_dir.as_deref(),
         cwd,
     );
-    let (mut history, snapshot_basis, snapshot_meta) = if blob::is_sqlite_path(history_file) {
+    let (mut history, snapshot_basis, snapshot_meta) = if is_sqlite_path(history_file) {
         let context = sqlite::read_context_history_sqlite(history_file, &projection_fingerprint)?;
         let basis = ContextSnapshotBasis::from_context(
             &context,
@@ -761,7 +761,7 @@ pub(in crate::ai) fn persist_context_snapshot_from_basis(
     messages: &[Message],
     basis: &ContextSnapshotBasis,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    if !blob::is_sqlite_path(history_file) {
+    if !is_sqlite_path(history_file) {
         return Ok(false);
     }
     let written = write_context_snapshot_from_basis(
@@ -913,7 +913,7 @@ fn context_history_cache_key(
         .as_ref()
         .and_then(|m| m.modified().ok())
         .and_then(system_time_millis);
-    let history_revision = if blob::is_sqlite_path(history_file) {
+    let history_revision = if is_sqlite_path(history_file) {
         sqlite::read_history_revision(history_file)
     } else {
         None
@@ -1006,7 +1006,7 @@ pub(in crate::ai) fn clear_context_history_cache() {
 /// so it cannot silently fall back to an in-process counter that would
 /// renumber turns across restarts or multiple processes.
 pub(in crate::ai) fn reserve_turn_index(history_file: &Path) -> io::Result<usize> {
-    if !blob::is_sqlite_path(history_file) {
+    if !is_sqlite_path(history_file) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "persistent turn sequence requires a SQLite session",
@@ -1061,7 +1061,7 @@ where
     let history_file = &app.session_history_file;
     // Legacy blobs have no separate projection table. Refuse rather than use
     // their destructive write-back path for an explicitly projection-only command.
-    if !blob::is_sqlite_path(history_file) {
+    if !is_sqlite_path(history_file) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "manual compaction requires a SQLite session; canonical history was not changed",
@@ -1158,7 +1158,7 @@ async fn compact_session_history_with_app_inner(
         Some(&overflow_dir),
         cwd,
     );
-    let (messages, sqlite_source) = if blob::is_sqlite_path(history_file) {
+    let (messages, sqlite_source) = if is_sqlite_path(history_file) {
         // The exact path below decodes, sanitizes, and filters every projected
         // message. A conservative SQL-only upper bound can prove that both
         // mechanical compaction triggers are inactive without changing either

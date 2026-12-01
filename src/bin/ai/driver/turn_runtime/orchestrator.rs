@@ -1333,7 +1333,7 @@ pub(in crate::ai::driver) async fn run_turn(
     // outlives its daemon cannot race a new turn on the same history. Subagent
     // turns own private history files, so only top-level turns take the lease.
     let _turn_lease = if crate::ai::driver::runtime_ctx::current_subagent_depth() == 0 {
-        crate::ai::history::turn_lease::TurnLease::acquire_for_history(
+        aios_kernel::flock::TurnLease::acquire_for_history(
             &app.session_history_file,
             &app.session_id,
         )?

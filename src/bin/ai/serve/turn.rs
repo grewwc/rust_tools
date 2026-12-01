@@ -399,8 +399,8 @@ pub(crate) async fn get_confirm(
             .or_else(|| {
                 let store = SessionStore::new(state.history_file.as_path());
                 let history = store.session_history_file(&id);
-                crate::ai::history::turn_lease::session_work_lease_owner(&history)
-                    .or_else(|| crate::ai::history::turn_lease::turn_lease_owner(&history))
+                aios_kernel::flock::session_work_lease_owner(&history)
+                    .or_else(|| aios_kernel::flock::turn_lease_owner(&history))
                     .map(serde_json::Value::String)
             })
             .unwrap_or(serde_json::Value::Bool(true));
@@ -412,11 +412,11 @@ pub(crate) async fn get_confirm(
         if session_activity(&state, &store, &id) == SessionActivity::Running {
             // The shared lease verdict proves activity; a PID is only diagnostic data.
             Some(
-                crate::ai::history::turn_lease::session_work_lease_owner(
+                aios_kernel::flock::session_work_lease_owner(
                     &store.session_history_file(&id),
                 )
                     .or_else(|| {
-                        crate::ai::history::turn_lease::turn_lease_owner(
+                        aios_kernel::flock::turn_lease_owner(
                             &store.session_history_file(&id),
                         )
                     })

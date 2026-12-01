@@ -2092,7 +2092,7 @@ fn extract_from_json_array(arr: &[serde_json::Value]) -> (Vec<String>, bool) {
     (parts, has_image)
 }
 
-const MAX_SESSION_TITLE_CHARS: usize = 60;
+const MAX_SESSION_TITLE_CHARS: usize = 100;
 
 /// Truncate a summary to the given length, appending an ellipsis.
 fn truncate_summary(s: &str, max_len: usize) -> String {
@@ -2260,6 +2260,12 @@ pub(in crate::ai) fn strip_terminal_prompt_echo(text: &str) -> String {
 
 /// Returns whether the existing title looks like a raw user-request fragment;
 /// such old titles are allowed to be regenerated and overwritten by later turns.
+///
+/// The length bound is the title contract (`MAX_SESSION_TITLE_CHARS`, the cap
+/// the title prompt states): a complete title within it is acceptable, while a
+/// truncated one (one char over, ending in the ellipsis) is not. A tighter bound
+/// would reject prompt-compliant model titles and leave the session on the
+/// sentence-like first-prompt fallback.
 pub(in crate::ai) fn is_low_quality_session_title(title: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty()
@@ -2271,7 +2277,7 @@ pub(in crate::ai) fn is_low_quality_session_title(title: &str) -> bool {
     }
     let without_agent = strip_agent_prefix(trimmed);
     let (_, stripped_request_prefix) = strip_request_filler_prefixes(without_agent);
-    stripped_request_prefix || trimmed.chars().count() > 40
+    stripped_request_prefix || trimmed.chars().count() > MAX_SESSION_TITLE_CHARS
 }
 
 /// The archive protocol is internal context; it must not be shown as a session
@@ -2392,9 +2398,9 @@ fn strip_filler_prefixes(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        SESSION_SIZE_CACHE_FILE, SessionStore, SessionTitleOrigin, generate_session_summary,
-        is_low_quality_session_title, normalize_generated_session_title,
-        strip_terminal_prompt_echo, strip_think_tags,
+        MAX_SESSION_TITLE_CHARS, SESSION_SIZE_CACHE_FILE, SessionStore, SessionTitleOrigin,
+        generate_session_summary, is_low_quality_session_title,
+        normalize_generated_session_title, strip_terminal_prompt_echo, strip_think_tags,
     };
     use crate::ai::history::{Message, append_history_messages};
     use serde_json::Value;
@@ -2487,17 +2493,22 @@ mod tests {
             "a.rs这个agent的system prompt加一个限制吧"
         );
 
-        let title = "会🦀é".repeat(20);
-        assert_eq!(title.chars().count(), 60);
+        let title = "会".repeat(MAX_SESSION_TITLE_CHARS);
+        assert_eq!(title.chars().count(), MAX_SESSION_TITLE_CHARS);
         assert_eq!(normalize_generated_session_title(&title), title);
         assert_eq!(generate_session_summary(&title), title);
-        let overlong = format!("{title}尾🦀é");
+        let overlong = format!("{title}尾");
         let truncated = format!("{title}…");
         assert_eq!(normalize_generated_session_title(&overlong), truncated);
         assert_eq!(generate_session_summary(&overlong), truncated);
         assert_eq!(normalize_generated_session_title(&truncated), truncated);
 
         assert!(!is_low_quality_session_title("session title 问题排查"));
+
+        // The gate's length bound is the title contract: a complete title at the
+        // cap passes, while a truncated one (one char over) is still rejected.
+        assert!(!is_low_quality_session_title(&title));
+        assert!(is_low_quality_session_title(&truncated));
     }
 
     #[test]
@@ -2715,8 +2726,14 @@ mod tests {
             })
         );
 
-        let title = format!("请问{}题", "会🦀é".repeat(19));
-        assert_eq!(title.chars().count(), 60);
+        let mut title = format!(
+            "请问{}题",
+            "会🦀é".repeat((MAX_SESSION_TITLE_CHARS.saturating_sub(3)) / 3)
+        );
+        while title.chars().count() < MAX_SESSION_TITLE_CHARS {
+            title.push('题');
+        }
+        assert_eq!(title.chars().count(), MAX_SESSION_TITLE_CHARS);
         for origin in [SessionTitleOrigin::Model, SessionTitleOrigin::User] {
             store
                 .write_session_title_with_origin(session_id, &title, origin)

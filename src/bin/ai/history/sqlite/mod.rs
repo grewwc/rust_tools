@@ -13,7 +13,6 @@ use {
 
 mod connection;
 mod context;
-mod lock;
 mod metadata;
 mod migrations;
 mod outcomes;
@@ -41,7 +40,7 @@ const SESSION_SUBAGENT_KERNEL_MODEL_META_KEY: &str = "session_subagent_kernel_mo
 const SESSION_DEFAULT_SKILLS_META_KEY: &str = "session_default_skills";
 const SESSION_WRITE_ROOTS_META_KEY: &str = "session_write_roots";
 
-pub(super) use lock::{
+pub(super) use aios_kernel::flock::{
     delete_session_state_lock, remove_session_state_lock_entry, with_session_state_lock,
 };
 

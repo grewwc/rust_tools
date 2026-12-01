@@ -688,8 +688,7 @@ mod tests {
                 usize::MAX,
                 None,
             );
-            crate::ai::tools::registry::common::ensure_process_tool_cancel_futex(os.as_mut(), pid)
-                .unwrap()
+            aios_kernel::wait::ensure_process_tool_cancel_futex(os.as_mut(), pid).unwrap()
         };
         super::clear_request_interrupt();
 

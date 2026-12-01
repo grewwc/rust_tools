@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::commonw::utils::open_file_for_append;
+use aios_kernel::flock::is_sqlite_path;
 
 use super::{
     sqlite,
@@ -164,21 +165,6 @@ pub(in crate::ai) fn delete_assets_dir(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
-}
-
-pub(in crate::ai) fn is_sqlite_path(path: &Path) -> bool {
-    // Hard-timeout recovery preserves a child history by appending this suffix to the original
-    // filename. Classify the preserved artifact by its original extension; otherwise a SQLite
-    // database such as `child.sqlite.timeout-preserved` is read as UTF-8 text and recovery loses
-    // all of the subagent's recorded progress.
-    let path_text = path.to_string_lossy();
-    let logical_path = path_text
-        .strip_suffix(".timeout-preserved")
-        .unwrap_or(&path_text);
-    matches!(
-        Path::new(logical_path).extension().and_then(|s| s.to_str()),
-        Some("sqlite") | Some("db")
-    )
 }
 
 pub(in crate::ai) fn parse_history_blob(content: &str) -> Vec<Message> {

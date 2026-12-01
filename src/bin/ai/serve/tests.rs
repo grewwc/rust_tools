@@ -148,7 +148,7 @@ async fn session_groups_response_json(response: Response) -> serde_json::Value {
 #[cfg(unix)]
 #[tokio::test]
 async fn session_groups_activity_samples_all_hidden_assignments_without_paging() {
-    use crate::ai::history::turn_lease::TurnLease;
+    use aios_kernel::flock::TurnLease;
 
     let state = lifecycle_test_state();
     let store = SessionStore::new(&state.history_file);
@@ -1641,7 +1641,7 @@ async fn confirm_reports_a_remote_turn_owner_from_the_turn_lease() {
         std::fs::create_dir_all(parent).expect("create history root");
     }
     std::fs::write(&history, b"").expect("create history file");
-    let lease = crate::ai::history::turn_lease::TurnLease::acquire(&history, "sid")
+    let lease = aios_kernel::flock::TurnLease::acquire(&history, "sid")
         .expect("terminal turn lease");
 
     let read = super::get_confirm(
@@ -1686,7 +1686,7 @@ async fn confirm_reports_a_remote_turn_owner_from_the_work_lease() {
         std::fs::create_dir_all(parent).expect("create history root");
     }
     std::fs::write(&history, b"").expect("create history file");
-    let lease = crate::ai::history::turn_lease::SessionWorkLease::acquire(&history, "sid")
+    let lease = aios_kernel::flock::SessionWorkLease::acquire(&history, "sid")
         .expect("parked work lease");
 
     let read = super::get_confirm(
@@ -1756,7 +1756,7 @@ fn active_turns_persist_and_restore_only_a_lease_owner() {
     std::fs::write(&history, b"").expect("create history file");
     let path = state.history_file.parent().expect("root").join("active-turns.json");
     let pid = std::process::id();
-    let lease = crate::ai::history::turn_lease::TurnLease::acquire(&history, "sid")
+    let lease = aios_kernel::flock::TurnLease::acquire(&history, "sid")
         .expect("turn lease");
     let mut persisted = std::collections::HashMap::new();
     persisted.insert("sid".to_string(), pid);
@@ -1829,7 +1829,7 @@ async fn drain_interrupts_and_reaps_an_adopted_turn() {
 #[test]
 fn session_activity_mapping_prefers_active_turns_and_preserves_unknown() {
     use super::sessions::session_activity;
-    use crate::ai::history::turn_lease::{SessionWorkLease, TurnLease};
+    use aios_kernel::flock::{SessionWorkLease, TurnLease};
 
     let state = lifecycle_test_state();
     let store = SessionStore::new(state.history_file.as_path());
@@ -1894,7 +1894,7 @@ fn session_activity_mapping_prefers_active_turns_and_preserves_unknown() {
 #[cfg(unix)]
 #[tokio::test]
 async fn session_activity_confirm_and_list_agree_for_held_lease_without_owner() {
-    use crate::ai::history::turn_lease::TurnLease;
+    use aios_kernel::flock::TurnLease;
 
     let state = lifecycle_test_state();
     let store = SessionStore::new(&state.history_file);
@@ -2121,7 +2121,7 @@ async fn session_activity_endpoint_bounds_validates_and_avoids_history_reads() {
 #[cfg(unix)]
 #[test]
 fn session_activity_daemon_and_driver_resolve_the_same_persona_lock_root() {
-    use crate::ai::history::turn_lease::TurnLease;
+    use aios_kernel::flock::TurnLease;
     use crate::ai::persona::{history_file_for_persona, session_client_history_file};
     let mut state = lifecycle_test_state();
     let base = state.history_file.clone();
@@ -2262,13 +2262,13 @@ async fn session_activity_list_reports_first_paint_for_the_returned_page() {
         .lock()
         .unwrap()
         .insert("local".into(), 123);
-    let remote = crate::ai::history::turn_lease::TurnLease::acquire(
+    let remote = aios_kernel::flock::TurnLease::acquire(
         &store.session_history_file("remote"),
         "remote",
     )
     .expect("remote lease");
     let unknown_history = store.session_history_file("unknown");
-    let unknown = crate::ai::history::turn_lease::TurnLease::acquire(&unknown_history, "unknown")
+    let unknown = aios_kernel::flock::TurnLease::acquire(&unknown_history, "unknown")
         .expect("unknown lease");
     std::fs::write(unknown_history.with_extension("turn.lock"), "").expect("clear owner");
     let response = list_sessions(

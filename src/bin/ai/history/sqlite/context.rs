@@ -14,7 +14,7 @@ use super::super::types::{Message, ROLE_INTERNAL_NOTE};
 use super::connection::{
     open_history_db, open_history_db_with_busy_timeout, sqlite_error, with_cached_read_conn,
 };
-use super::lock::with_session_state_lock_until;
+use aios_kernel::flock::with_session_state_lock_until;
 use super::migrations::init_history_schema;
 use super::revision::{
     bump_history_revision, clear_context_snapshot_compression_state, history_generation,

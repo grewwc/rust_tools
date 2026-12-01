@@ -2,10 +2,10 @@ use super::{
     AsyncTaskEntry, InheritOptions, OsTaskGoal, OutstandingTaskSnapshot, PreparedSubagentTask,
     SUBAGENT_BLOCKED_PARENT_GUIDANCE, SUBAGENT_PARENT_SUMMARY_REMINDER,
     SUBAGENT_WALL_CLOCK_TIMEOUT, SelectedSubagent, StoredTaskResult, SubagentBackend,
-    TASK_REGISTRY, TASK_RETRY_REGISTRY, TASK_WAIT_NOOP_COUNTS, WaitManySource,
-    append_current_process_cancel_source, build_outstanding_task_anchor,
+    TASK_REGISTRY, TASK_RETRY_REGISTRY, TASK_WAIT_NOOP_COUNTS,
+    build_outstanding_task_anchor,
     build_selection_explanation, bump_task_wait_noop_count, capped_subagent_manifest,
-    discard_tasks_for_session, encode_os_task_goal, epoll_wait_many, epoll_wait_many_channels,
+    discard_tasks_for_session, encode_os_task_goal,
     execute_task_cancel, execute_task_integrate, execute_task_retry, execute_task_spawn,
     execute_task_status, execute_task_wait, expire_task_wait_states_for_test,
     format_task_result_with_id, insert_task_entry_for_test, is_encoded_task_goal,
@@ -14,8 +14,12 @@ use super::{
     register_retry_spec, remove_task_entry, render_outstanding_task_anchor,
     reset_task_wait_noop_counts_for_test, resolve_side_note_history_file, select_subagent,
     set_task_reasoning_effort, task_reasoning_effort, task_wait_key,
-    task_wait_state_count_for_test, validate_subagent_response, wait_sources_for_channel_and_futex,
+    task_wait_state_count_for_test, validate_subagent_response,
     wake_expired_task_waits, with_task_entry_by_pid, wrap_subagent_prompt,
+};
+use aios_kernel::wait::{
+    WaitManySource, append_current_process_cancel_source, epoll_wait_many,
+    epoll_wait_many_channels, wait_sources_for_channel_and_futex,
 };
 use crate::ai::agents::{AgentManifest, AgentMode, AgentModelTier};
 

@@ -9,7 +9,7 @@ use super::super::compress::value_to_string;
 use super::super::sessions::SessionServeConfig;
 use super::super::sessions::is_preserved_content_message;
 use super::connection::{open_history_db, open_history_db_read_only};
-use super::lock::with_session_state_lock;
+use aios_kernel::flock::with_session_state_lock;
 use super::migrations::init_history_schema;
 use super::revision::{
     bump_history_revision_without_activity, read_i64_meta_from_conn, touch_session_activity,

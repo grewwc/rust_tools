@@ -155,7 +155,7 @@ const file = (id, path, overrides = {}) => ({ id, path, old_path: null, status: 
 const manifest = (files = [], overrides = {}) => ({ source: "working_tree", git_available: true,
   root_label: "sample repo", revision: "rev/α?= +%", files, truncated: false, reason: null, ...overrides });
 const diff = (list, item, overrides = {}) => ({ revision: list.revision, file_id: item.id, path: item.path, status: item.status, format: "unified", diff: "", truncated: false, reason: null, ...overrides });
-const scope = (id, label, { current = false, files = 0 } = {}) => ({ id, label, path: "/repo/" + label, current, changed: files > 0, files });
+const scope = (id, label, { current = false, files = 0, updated_at = current ? 2 : 1 } = {}) => ({ id, label, path: "/repo/" + label, current, changed: files > 0, files, updated_at });
 const mainScope = scope("current/α+%", "session repo", { current: true });
 const scopeInfo = ({ id, label, path, current, branch = null }) => ({ id, label, path, current, branch });
 const scopedManifest = (scope, files = [], overrides = {}) => manifest(files, { scope: scopeInfo(scope), ...overrides });
@@ -748,7 +748,7 @@ test("worktree search: ranks fuzzy labels, paths and the current marker without 
   const branchOnly = { ...scope("branch-only", "wt-clean"), branch: "topic/zz-branch-only", updated_at: 3 };
   const eleven = { ...scope("eleven", "wt-eleven"), branch: "feat/11-release", updated_at: 2 };
   const scattered = { ...scope("scattered", "wt-scattered"), branch: "feat/1-x-1", updated_at: 1 };
-  const all = [mainScope, fuzzy, prefixZ, inArchive, prefixA, accented, branchOnly, eleven, scattered];
+  const all = [{ ...mainScope, updated_at: 9 }, fuzzy, prefixZ, inArchive, prefixA, accented, branchOnly, eleven, scattered];
   const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) =>
     path === scopesPath() ? reply(catalog(...all)) : undefined });
   await settle();
@@ -841,7 +841,7 @@ test("worktree search: keyboard selects only visible options and resets on selec
 
   h.key("ArrowDown");
   assert.equal(search.value, "");
-  assert.deepEqual(h.scopeOptions().map((option) => option.value), [mainScope.id, first.id, other.id, last.id]);
+  assert.deepEqual(h.scopeOptions().map((option) => option.value), [first.id, mainScope.id, other.id, last.id]);
   type("unrelated");
   assert.equal(h.key("Escape").defaultPrevented, true);
   assert.equal(h.document.activeElement, picker);
@@ -1042,15 +1042,19 @@ test("branch copy: empty-state choices and scope notices copy each literal workt
   scopes = [mainScope, linked];
   h.click("changesbtn");
   await settle();
+  const choice = h.$("changes-scope-choices").children[0]?.children[0];
+  assert.ok(choice, "the dirty worktree is offered as a choice");
+  choice.focus();
+  choice.dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-scope").value, linked.id);
   const labels = () => h.$("changes-scope-note").children.filter((node) => node.tagName === "span");
-  assert.deepEqual(labels().map((node) => node.textContent), [mainScope.label, linked.label]);
-  for (const node of labels()) await copyRef(h, node);
   scopes = [mainScope];
   h.click("changes-refresh");
   await settle();
   assert.deepEqual(labels().map((node) => node.textContent), [linked.label]);
   await copyRef(h, labels()[0]);
-  assert.deepEqual(h.copied, [linked.label, other.label, mainScope.label, linked.label, linked.label]);
+  assert.deepEqual(h.copied, [linked.label, other.label, linked.label]);
 });
 
 test("branch copy: the selection fallback copies exact text and both failures report an error", async () => {
@@ -1966,7 +1970,7 @@ test("Changes scope ignores corrupt or empty preferences and replaces them on a 
 });
 
 test("Changes scope remembers explicit current and never saves an automatic pick", async () => {
-  const storage = new Map(), worktree = scope("linked", "feature", { files: 1 });
+  const storage = new Map(), worktree = scope("linked", "feature", { files: 1, updated_at: 9 });
   const options = { storage, list: scopedManifest(mainScope), respond: ({ path }) => {
     if (path === scopesPath()) return reply(catalog(mainScope, worktree));
     if (path === scopedListPath(worktree)) return reply(scopedManifest(worktree, [file("linked", "linked.txt")]));
@@ -2108,7 +2112,7 @@ test("older /info responses cannot re-enable a capability removed by the latest 
   assert.equal(h.$("changesbtn").hidden, true);
 });
 
-test("an empty current scope automatically opens the only dirty worktree and can show current again", async () => {
+test("an empty current scope stays put and offers the only dirty worktree as a choice", async () => {
   const worktree = scope("worktree/α?= +%", "<feature> & worktree", { files: 1 });
   const item = file("one", "first.txt"), list = scopedManifest(mainScope);
   const h = await opened({ list, respond: ({ path }) => {
@@ -2116,27 +2120,51 @@ test("an empty current scope automatically opens the only dirty worktree and can
     if (path === scopedListPath(worktree)) return reply(scopedManifest(worktree, [item]));
   } });
   await settle();
-  assert.deepEqual(h.calls.map((call) => call.path), ["/info", listPath(), scopesPath(), scopedListPath(worktree)]);
+  assert.deepEqual(h.calls.map((call) => call.path), ["/info", listPath(), scopesPath()]);
   assert.equal(h.$("changes-scope-control").hidden, false);
+  assert.equal(h.$("changes-scope").value, mainScope.id);
+  assert.equal(h.rows().length, 0);
+  assert.equal(h.$("changes-scope-notice").hidden, true);
+  assert.equal(h.$("changes-list-status").textContent, "No uncommitted changes in session repo. 1 other worktree has changes.");
+  const choices = h.$("changes-scope-choices");
+  assert.equal(choices.hidden, false);
+  assert.equal(choices.children.length, 1);
+  const button = choices.children[0].children[0];
+  assert.match(button.textContent, /<feature> & worktree/);
+  button.focus();
+  assert.equal(h.document.activeElement, button);
+  h.document.activeElement.dispatch("click");
+  await settle();
+  assert.equal(h.calls.at(-1).path, scopedListPath(worktree));
   assert.equal(h.$("changes-scope").value, worktree.id);
   assert.equal(h.rows().length, 1);
-  assert.equal(h.$("changes-scope-notice").hidden, false);
-  assert.equal(h.$("changes-scope-note").textContent, "No changes in session repo when opened; showing worktree <feature> & worktree.");
-  const showCurrent = h.$("changes-show-current");
-  assert.equal(showCurrent.hidden, false);
-  showCurrent.focus();
-  h.click("changes-show-current");
+  assert.equal(choices.hidden, true);
+});
+
+test("a generated release-source worktree is offered but not selected by default", async () => {
+  const generated = { ...scope("generated", "agent-evidence", { files: 4, updated_at: 99 }), path: "/repo/bin/.release-sources/agent-evidence" };
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) =>
+    path === scopesPath() ? reply(catalog(mainScope, generated)) : undefined });
   await settle();
-  assert.equal(h.calls.at(-1).path, scopedListPath(mainScope));
   assert.equal(h.$("changes-scope").value, mainScope.id);
-  assert.equal(h.$("changes-scope-notice").hidden, true);
-  assert.equal(h.$("changes-list-status").textContent, "No uncommitted changes");
-  assert.equal(h.document.activeElement, h.$("changes-scope"));
-  const beforeRefresh = h.calls.length;
-  h.click("changes-refresh");
+  assert.equal(h.calls.some((call) => call.path === scopedListPath(generated)), false);
+});
+
+test("switching worktrees clears the previous commit draft", async () => {
+  const info = { features: { changes: true, changes_commits: true, changes_commit: true } };
+  const newer = scope("newer", "newer worktree", { files: 1, updated_at: 9 });
+  const storage = new Map([["serve.changesScope." + encodeURIComponent(defaultId), JSON.stringify(mainScope.id)]]);
+  const h = await opened({ storage, list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope, newer));
+    if (path === scopedListPath(newer)) return reply(scopedManifest(newer, [file("one", "one.txt")]));
+  } }, info);
+  const message = await openCommitPanel(h);
+  setCommitDraft(message, "draft for the current worktree");
+  h.setScope(newer);
   await settle();
-  assert.deepEqual(h.calls.slice(beforeRefresh).map((call) => call.path), [scopedListPath(mainScope), scopesPath()]);
-  assert.equal(h.$("changes-scope").value, mainScope.id);
+  assert.equal(h.$("changes-scope").value, newer.id);
+  assert.equal(h.$("changes-commit-message").value, "");
+  assert.equal(h.$("changes-commit-toggle").getAttribute("aria-expanded"), "false");
 });
 
 test("multiple dirty worktrees are offered as keyboard-reachable empty-state choices", async () => {
@@ -2214,7 +2242,7 @@ test("scope changes abort list and diff requests and cannot retain a shared file
 });
 
 test("refresh preserves the worktree and mobile detail until the scope vanishes, then returns to current", async () => {
-  const worktree = scope("alternate", "feature", { files: 1 });
+  const worktree = scope("alternate", "feature", { files: 1, updated_at: 9 });
   const item = file("first-id", "worktree.txt"), nextItem = file("next-id", item.path);
   const worktreeList = scopedManifest(worktree, [item]);
   const refreshed = scopedManifest(worktree, [nextItem], { revision: "next" });
@@ -2325,7 +2353,7 @@ test("a truncated worktree catalog never auto-selects but keeps known worktrees 
 });
 
 test("only a complete refreshed catalog missing the selected worktree returns to the session directory", async () => {
-  const worktree = scope("alternate", "feature", { files: 1 });
+  const worktree = scope("alternate", "feature", { files: 1, updated_at: 9 });
   const oldItem = file("alternate-file", "worktree.txt"), currentItem = file("current-file", "current.txt");
   const worktreeList = scopedManifest(worktree, [oldItem]);
   let currentList = scopedManifest(mainScope), nextCatalog = reply(catalog(mainScope, worktree));

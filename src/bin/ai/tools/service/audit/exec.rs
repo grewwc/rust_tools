@@ -15,8 +15,8 @@ use super::wrapper::{
     python_c_argument, shell_c_option_present, validate_python_code,
 };
 use crate::ai::config_schema::AiConfig;
+use crate::ai::tools::storage;
 use crate::ai::tools::storage::file_store::path_within_allowed_roots;
-use crate::ai::tools::storage::process_registry;
 
 pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
     let command = command.trim();
@@ -936,7 +936,8 @@ fn hex_value(byte: u8) -> Option<u8> {
 // The kill family requires targets to match session-registered process groups.
 // Pattern targets are resolved with `pgrep`; individual pids may be resolved to
 // pgids with `ps`. These checks happen at validation time and do not serialize
-// later process changes. Registration lives in `storage/process_registry.rs`.
+// later process changes. Registration lives in `aios_kernel::process_registry`
+// (process-wide instance in `storage/mod.rs`).
 
 fn is_kill_program(program: &str) -> bool {
     matches!(
@@ -1226,12 +1227,14 @@ fn kill_target_verified(target: i64, session_id: &str) -> bool {
         return false;
     }
     let pgid = target.unsigned_abs() as u32;
-    if process_registry::is_registered_pgid(session_id, pgid) {
+    if storage::with_process_registry(|registry| registry.is_registered_pgid(session_id, pgid)) {
         return true;
     }
     if target > 0 {
         if let Some(actual_pgid) = process_group_of(target as u32) {
-            return process_registry::is_registered_pgid(session_id, actual_pgid);
+            return storage::with_process_registry(|registry| {
+                registry.is_registered_pgid(session_id, actual_pgid)
+            });
         }
     }
     false

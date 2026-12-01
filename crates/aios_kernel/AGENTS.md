@@ -5,9 +5,13 @@
 Standalone lib crate implementing the AIOS "process OS" for AI agents: process
 table, scheduling, IPC mailboxes, shared memory, signals, plus primitive
 facilities (see `src/primitives.rs`). Pure
-`std` + `rustc-hash` - **no tokio / async runtime dependency**; the async side
-(`tokio::task_local!` pid provider, waiters) lives in the `a` binary
-(`src/bin/ai/driver/`).
+`std` + `rustc-hash` + `libc` - **no tokio / async runtime dependency**; the async
+side (`tokio::task_local!` pid provider, waiters) lives in the `a` binary
+(`src/bin/ai/driver/`). It also hosts primitives shared with the agent harness:
+composite wait / tool-cancel futex (`src/wait.rs`), VFS helpers
+(`is_sensitive_fs_path`, `decode_range_utf8`, `FILE_CHANGED_MSG`), file locks
+(`src/flock.rs`), and the instance-based process registry
+(`src/process_registry.rs`).
 
 ## Layout
 
@@ -18,6 +22,9 @@ src/primitives.rs   # one ops trait per primitive facility (futex, trace, epoll,
                     # llm-usage, vfs, daemon, ipc) + their types
 src/local/          # LocalOS: single-machine implementation of every trait, split
                     # by facility (syscall, futex, ipc, vfs, daemon, ...)
+src/wait.rs         # composite wait + tool-cancel futex helpers over `&mut dyn Kernel`
+src/flock.rs        # session state locks, turn/open/work leases, `is_sqlite_path`
+src/process_registry.rs  # `ProcessRegistry`: session -> pgid bookkeeping, no global state
 src/types.rs        # FastMap / FastSet (rustc-hash re-exports)
 ```
 

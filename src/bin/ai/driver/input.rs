@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 
 use regex::RegexBuilder;
 
+use aios_kernel::flock::is_sqlite_path;
 use crate::ai::history;
 use crate::ai::theme::{self, BOLD, RESET};
 use crate::ai::types::{App, QuestionContext};
@@ -1084,7 +1085,7 @@ fn collect_history_messages_for_path(
         .into_iter()
         .filter_map(|(message, source_model, message_id)| {
             let is_real_user = is_real_history_user(&message);
-            let archive_only = history::is_sqlite_path(history_file) && message_id.is_none();
+            let archive_only = is_sqlite_path(history_file) && message_id.is_none();
             let ordinal = if is_real_user && !archive_only {
                 user_ordinal += 1;
                 Some(user_ordinal)
@@ -1133,7 +1134,7 @@ fn collect_history_messages(
         .into_iter()
         .filter_map(|(message, source_model, message_id)| {
             let is_real_user = is_real_history_user(&message);
-            let archive_only = history::is_sqlite_path(&history_file) && message_id.is_none();
+            let archive_only = is_sqlite_path(&history_file) && message_id.is_none();
             let ordinal = if is_real_user && !archive_only {
                 user_ordinal += 1;
                 Some(user_ordinal)
@@ -1192,7 +1193,7 @@ fn plan_history_rewind(
         Ok((index, (ordinal, preview)))
     };
     let (keep_messages, total_messages, (user_ordinal, preview), legacy_keep_messages) =
-        if history::is_sqlite_path(&history_file) {
+        if is_sqlite_path(&history_file) {
             let (keep, total, resolved) =
                 history::with_rewind_user_messages_sqlite(&history_file, resolve)?;
             (keep, total, resolved, None)
@@ -1849,6 +1850,7 @@ mod tests {
             AgentContext, App, AppConfig, FunctionDefinition, SkillBiasMemory, ToolDefinition,
         },
     };
+    use aios_kernel::flock::is_sqlite_path;
     use aios_kernel::primitives::{DaemonKind, DaemonState};
     use serde_json::Value;
     use std::path::PathBuf;
@@ -3455,7 +3457,7 @@ mod tests {
                     let reference_path = dir.join(format!("reference.{extension}"));
                     for fixture in [&path, &reference_path] {
                         history::replace_history_messages(fixture, &messages).unwrap();
-                        if history::is_sqlite_path(fixture) {
+                        if is_sqlite_path(fixture) {
                             let conn = rusqlite::Connection::open(fixture).unwrap();
                             // Gaps prove that keep points count rows rather than subtract IDs.
                             conn.execute_batch(
@@ -3505,7 +3507,7 @@ mod tests {
                                     .ok_or_else(|| format!("user input u{ordinal} not found"))?;
                             Ok((ordinal, keep, preview))
                         });
-                    let before = if history::is_sqlite_path(&path) {
+                    let before = if is_sqlite_path(&path) {
                         if extension == "sqlite" && covered && args.first() == Some(&"u1") {
                             // Exercise the one-time index migration from the previous schema.
                             rusqlite::Connection::open(&path).unwrap().execute_batch(
@@ -3536,7 +3538,7 @@ mod tests {
                         (Ok(plan), Ok((ordinal, keep, preview))) => {
                             assert_eq!(
                                 plan.legacy_keep_messages.as_deref(),
-                                (!history::is_sqlite_path(&path)).then_some(&full[..keep])
+                                (!is_sqlite_path(&path)).then_some(&full[..keep])
                             );
                             assert_eq!(
                                 (
@@ -3573,7 +3575,7 @@ mod tests {
                                 history::build_message_arr(usize::MAX, &path).unwrap(),
                                 full[..keep]
                             );
-                            if history::is_sqlite_path(&path) {
+                            if is_sqlite_path(&path) {
                                 assert_eq!(
                                     history::read_stale_patch_targets_sqlite(&path).unwrap(),
                                     covered.then_some(expected_targets)

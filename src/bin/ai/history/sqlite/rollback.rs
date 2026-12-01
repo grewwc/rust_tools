@@ -6,8 +6,9 @@ use std::{
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use aios_kernel::flock::with_session_state_lock;
 use super::{
-    connection::open_history_db, lock::with_session_state_lock, migrations::init_history_schema,
+    connection::open_history_db, migrations::init_history_schema,
     revision::touch_session_activity,
 };
 

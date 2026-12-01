@@ -5,6 +5,7 @@ use crate::ai::errors::AiError;
 use crate::ai::history::compress::SESSION_ASSET_ALIAS_DIRS;
 use crate::ai::path_utils::normalize_lexical;
 use crate::ai::tools::storage::temp_registry;
+use aios_kernel::local::{FILE_CHANGED_MSG, decode_range_utf8};
 use aios_kernel::primitives::{VfsError, VfsReadRange, VfsStat};
 
 /// Targets larger than this are not fully read for the mutation-log pre-change snapshot. Reading
@@ -12,13 +13,6 @@ use aios_kernel::primitives::{VfsError, VfsReadRange, VfsStat};
 /// every other tenant for the whole file, for little audit value; the write entry is still
 /// recorded with explicit prior existence, even when the pre-write content is unavailable.
 const SNAPSHOT_FULL_READ_MAX_BYTES: u64 = 16 * 1024 * 1024;
-
-/// Shared wording for compare-and-swap failures (write/delete when the file changed since the
-/// caller's snapshot). The kernel returns the identical literal from
-/// `local/vfs.rs` (`FILE_CHANGED_MSG`) so kernel-bound and unbound paths surface the same
-/// message; keep the two in sync.
-const FILE_CHANGED_MSG: &str =
-    "[FILE_CHANGED] file changed since it was last read; re-read and rebuild before retrying";
 
 pub(crate) struct FileStore {
     /// Original path as passed by the caller (unresolved), shown in error messages so the model
@@ -217,8 +211,14 @@ impl FileStore {
             0
         };
         let reached_eof = read < max_bytes || probe_read == 0;
-        let (content, consumed) = decode_range_utf8(&raw, reached_eof)
-            .map_err(|msg| AiError::file(self.path.display().to_string(), msg))?;
+        // The kernel decoder only ever fails with `VfsError::Io`, carrying the message verbatim.
+        let (content, consumed) = decode_range_utf8(&raw, reached_eof).map_err(|err| {
+            let msg = match err {
+                VfsError::Io(msg) => msg,
+                other => other.to_string(),
+            };
+            AiError::file(self.path.display().to_string(), msg)
+        })?;
         Ok(VfsReadRange {
             content,
             next_offset: offset + consumed as u64,
@@ -521,76 +521,6 @@ fn try_vfs_read_range(
     let mut os = os_arc.lock().ok()?;
     let pid = os.current_process_id();
     Some(os.vfs_read_range(pid, path, offset, max_bytes))
-}
-
-/// Decodes a bounded read buffer as UTF-8 for the unbound `read_range` fallback. Kept
-/// behavior-identical to the kernel copy in `aios_kernel/src/local/vfs.rs` so kernel-bound and
-/// unbound reads agree; keep the two in sync (see the kernel doc comment for the semantics).
-/// In particular, a chunk that falls entirely inside a single multibyte character (file continues,
-/// no valid prefix) is an error telling the caller to increase `max_bytes`, never a non-advancing
-/// `("", 0)` result.
-fn decode_range_utf8(bytes: &[u8], reached_eof: bool) -> Result<(String, usize), String> {
-    match std::str::from_utf8(bytes) {
-        Ok(s) => Ok((s.to_string(), bytes.len())),
-        Err(e) if e.error_len().is_some() || reached_eof => {
-            Err("Failed to read file: stream did not contain valid UTF-8".to_string())
-        }
-        Err(e) => {
-            let valid = e.valid_up_to();
-            if valid == 0 {
-                return Err(
-                    "Failed to read file: read chunk is too small to contain a complete UTF-8 \
-                     character; increase max_bytes to make progress"
-                        .to_string(),
-                );
-            }
-            let s = std::str::from_utf8(&bytes[..valid])
-                .expect("prefix up to the first UTF-8 error is always valid");
-            Ok((s.to_string(), valid))
-        }
-    }
-}
-
-fn is_sensitive_fs_path(path: &Path) -> bool {
-    let rendered = path.to_string_lossy();
-    let rendered = rendered.as_ref();
-    if rendered.contains("/.ssh/")
-        || rendered.ends_with("/.ssh")
-        || rendered.contains("/.gnupg/")
-        || rendered.ends_with("/.gnupg")
-        || rendered.contains("/.aws/")
-        || rendered.ends_with("/.aws")
-        || rendered.contains("/.kube/")
-        || rendered.ends_with("/.kube")
-        || rendered.contains("/.configW")
-        || rendered.ends_with("/.configW")
-    {
-        return true;
-    }
-    // Sensitive substrings appended by the user via `ai.sandbox.extra_sensitive_paths`.
-    for needle in config_extra_sensitive_substrings() {
-        if rendered.contains(&needle) {
-            return true;
-        }
-    }
-    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
-        return false;
-    };
-    matches!(
-        name,
-        "id_rsa"
-            | "id_rsa.pub"
-            | "id_ed25519"
-            | "id_ed25519.pub"
-            | "authorized_keys"
-            | "known_hosts"
-            | ".netrc"
-            | ".npmrc"
-            | ".pypirc"
-            | ".git-credentials"
-            | "credentials"
-            | "config.json"
-    )
 }
 
 /// If `path` lies under one of the internal artifact directories generated by the session compressor, return the matched directory name.
@@ -958,12 +888,13 @@ pub(crate) fn path_within_roots(path: &Path, base: &Path, roots: &[PathBuf]) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        FileStore, blocked_overflow_read_reason_for_assets, is_bare_file_name,
-        is_read_file_overflow_artifact, is_sensitive_fs_path, is_session_overflow_asset_path,
+        FileStore, blocked_overflow_read_reason_for_assets, config_extra_sensitive_substrings,
+        is_bare_file_name, is_read_file_overflow_artifact, is_session_overflow_asset_path,
         overflow_artifact_tool_name, path_within_allowed_roots, path_within_roots,
         remove_partial_create_file, session_asset_for_alias, session_overflow_asset_for_bare_name,
         temp_registry,
     };
+    use aios_kernel::local::is_sensitive_fs_path;
     use crate::ai::path_utils::normalize_lexical;
     use crate::ai::test_support::ENV_LOCK;
     use std::path::{Path, PathBuf};
@@ -1304,9 +1235,18 @@ mod tests {
 
     #[test]
     fn sensitive_path_blocks_known_secrets() {
-        assert!(is_sensitive_fs_path(Path::new("/home/u/.ssh/id_rsa")));
-        assert!(is_sensitive_fs_path(Path::new("/home/u/.aws/credentials")));
-        assert!(!is_sensitive_fs_path(Path::new("/home/u/proj/src/main.rs")));
+        assert!(is_sensitive_fs_path(
+            Path::new("/home/u/.ssh/id_rsa"),
+            &config_extra_sensitive_substrings()
+        ));
+        assert!(is_sensitive_fs_path(
+            Path::new("/home/u/.aws/credentials"),
+            &config_extra_sensitive_substrings()
+        ));
+        assert!(!is_sensitive_fs_path(
+            Path::new("/home/u/proj/src/main.rs"),
+            &config_extra_sensitive_substrings()
+        ));
     }
 
     #[test]

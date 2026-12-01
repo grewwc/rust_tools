@@ -11,9 +11,9 @@ use super::super::types::{
     Message, ROLE_INTERNAL_NOTE, StoredMessage, WAKE_NOTE_DEDUP_SCAN,
     parse_still_waiting_wake_identity,
 };
+use aios_kernel::flock::with_session_state_lock;
 use super::{
     connection::open_history_db,
-    lock::with_session_state_lock,
     migrations::init_history_schema,
     outcomes::{drop_ambiguous_tool_execution_outcomes, prune_orphan_tool_execution_outcomes},
     revision::{bump_history_revision, invalidate_context_snapshot, touch_session_activity},

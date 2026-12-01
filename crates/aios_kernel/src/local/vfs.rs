@@ -1,9 +1,10 @@
 use super::*;
 
-/// Wording shared with the tools-side compare-and-swap fallback in
-/// `src/bin/ai/tools/storage/file_store.rs` (`FILE_CHANGED_MSG`); keep the two in sync so
-/// kernel-bound and unbound compare-and-swap failures surface identically.
-const FILE_CHANGED_MSG: &str =
+/// Shared wording for compare-and-swap failures (write/delete when the file
+/// changed since the caller's snapshot). The agent-side unbound fallback in
+/// `src/bin/ai/tools/storage/file_store.rs` imports this constant so kernel-bound
+/// and unbound paths surface the same message.
+pub const FILE_CHANGED_MSG: &str =
     "[FILE_CHANGED] file changed since it was last read; re-read and rebuild before retrying";
 
 impl VfsOps for LocalOS {
@@ -18,7 +19,7 @@ impl VfsOps for LocalOS {
         pid: Option<u64>,
         path: &std::path::Path,
     ) -> Result<String, VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             self.vfs_emit_trace("read.denied", pid, path, 0, None);
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
@@ -65,7 +66,7 @@ impl VfsOps for LocalOS {
         offset: u64,
         max_bytes: usize,
     ) -> Result<VfsReadRange, VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             self.vfs_emit_trace("read.denied", pid, path, 0, None);
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
@@ -160,7 +161,7 @@ impl VfsOps for LocalOS {
         path: &std::path::Path,
         content: &str,
     ) -> Result<(), VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             self.vfs_emit_trace("write.denied", pid, path, 0, None);
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
@@ -208,7 +209,7 @@ impl VfsOps for LocalOS {
         expected: Option<&str>,
         content: &str,
     ) -> Result<(), VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             self.vfs_emit_trace("write.denied", pid, path, 0, None);
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
@@ -294,7 +295,7 @@ impl VfsOps for LocalOS {
         path: &std::path::Path,
         expected: Option<&str>,
     ) -> Result<(), VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
         // Same single-lock-hold check-then-act contract as `vfs_write_if_unchanged`.
@@ -319,7 +320,7 @@ impl VfsOps for LocalOS {
     }
 
     fn vfs_stat(&mut self, path: &std::path::Path) -> Result<VfsStat, VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
         let meta = std::fs::metadata(path).map_err(|e| match e.kind() {
@@ -334,7 +335,7 @@ impl VfsOps for LocalOS {
     }
 
     fn vfs_remove_file(&mut self, path: &std::path::Path) -> Result<(), VfsError> {
-        if is_sensitive_fs_path(path) {
+        if is_sensitive_fs_path(path, &[]) {
             return Err(VfsError::PermissionDenied(path.display().to_string()));
         }
         std::fs::remove_file(path).map_err(|e| match e.kind() {
@@ -384,9 +385,11 @@ pub(super) fn remove_partial_create_file(path: &std::path::Path, content: &str) 
 /// `max_bytes`; this is reported as an error telling the caller to increase `max_bytes`, instead
 /// of returning `("", 0)` which would make a paged caller retry the same offset forever.
 ///
-/// NOTE: the tools-side fallback in `storage/file_store.rs` keeps a behavior-identical copy of
-/// this function so kernel-bound and unbound reads behave the same; keep the two in sync.
-fn decode_range_utf8(bytes: &[u8], reached_eof: bool) -> Result<(String, usize), VfsError> {
+/// NOTE: the agent-side unbound fallback in `storage/file_store.rs` imports this
+/// function so kernel-bound and unbound reads behave the same. Errors are always
+/// `VfsError::Io` with a stable message; callers that surface plain strings map
+/// with `VfsError::Io(msg) => msg`.
+pub fn decode_range_utf8(bytes: &[u8], reached_eof: bool) -> Result<(String, usize), VfsError> {
     match std::str::from_utf8(bytes) {
         Ok(s) => Ok((s.to_string(), bytes.len())),
         // A real invalid byte (not a truncated char at the tail) or an incomplete char at EOF.

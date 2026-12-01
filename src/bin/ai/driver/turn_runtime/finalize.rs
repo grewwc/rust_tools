@@ -2410,6 +2410,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(history_file.parent().unwrap());
     }
 
+    #[tokio::test]
+    async fn session_title_legacy_seed_persists_prompt_compliant_model_title() {
+        // The WebUI submits no title seed, so this daemon path is the only writer.
+        // A model title within the prompt's length contract must be persisted;
+        // rejecting it leaves the session list on the sentence-like first-prompt
+        // fallback (the reported "focus on the agent harness implementation").
+        let prompt = "focus on the agent harness implementation\n\nInventory the branch first.";
+        let (store, history_file, session_id) = session_title_test_store(prompt);
+        let seed = SessionTitleSeed::from_optional(None, Some(prompt));
+        let model_title = "Focus on the agent harness implementation";
+        assert!(model_title.chars().count() > 40);
+        assert_eq!(
+            fallback_session_title(&store.read_all_messages(&session_id).unwrap()),
+            "focus on the agent harness implementation"
+        );
+        let generated = generate_session_title_outside_turn_with_request(
+            &history_file,
+            &session_id,
+            &seed,
+            |_| std::future::ready(Some(model_title.to_string())),
+        )
+        .await;
+        assert!(generated);
+        let title = store
+            .read_session_title_with_origin(&session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(title.text, model_title);
+        assert_eq!(title.origin, SessionTitleOrigin::Model);
+        let _ = std::fs::remove_dir_all(history_file.parent().unwrap());
+    }
+
     struct ServeTitleTestEnv {
         old_seed: Option<std::ffi::OsString>,
         old_session: Option<std::ffi::OsString>,

@@ -7,10 +7,10 @@ use std::{
 use rusqlite::{Connection, OptionalExtension, params};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::super::blob;
+use aios_kernel::flock::is_sqlite_path;
 use super::super::types::{SkillActivationEvent, ToolExecutionOutcome};
 use super::connection::{open_history_db, open_history_db_read_only};
-use super::lock::with_session_state_lock;
+use aios_kernel::flock::with_session_state_lock;
 use super::migrations::init_history_schema;
 use super::revision::bump_history_revision;
 use super::{
@@ -24,7 +24,7 @@ pub(in crate::ai) fn append_tool_execution_outcomes_sqlite(
     path: &Path,
     outcomes: &[ToolExecutionOutcome],
 ) -> io::Result<()> {
-    if outcomes.is_empty() || !blob::is_sqlite_path(path) {
+    if outcomes.is_empty() || !is_sqlite_path(path) {
         return Ok(());
     }
     with_session_state_lock(path, || {
@@ -67,7 +67,7 @@ pub(in crate::ai) fn append_interrupted_stream_diagnostic_sqlite(
     assistant_text: &str,
     reasoning_text: &str,
 ) -> io::Result<()> {
-    if (assistant_text.is_empty() && reasoning_text.is_empty()) || !blob::is_sqlite_path(path) {
+    if (assistant_text.is_empty() && reasoning_text.is_empty()) || !is_sqlite_path(path) {
         return Ok(());
     }
     with_session_state_lock(path, || {
@@ -115,7 +115,7 @@ static TOOL_EXECUTION_OUTCOMES_CACHE: LazyLock<
 pub(in crate::ai) fn read_tool_execution_outcomes_cached(
     path: &Path,
 ) -> io::Result<Arc<Vec<ToolExecutionOutcome>>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(Arc::new(Vec::new()));
     }
     let Some(revision_before) = super::revision::read_history_revision(path) else {
@@ -153,7 +153,7 @@ pub(super) fn evict_tool_execution_outcomes_cache(path: &Path) {
 pub(in crate::ai) fn read_tool_execution_outcomes_sqlite(
     path: &Path,
 ) -> io::Result<Vec<ToolExecutionOutcome>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(Vec::new());
     }
     let conn = open_history_db(path)?;
@@ -195,7 +195,7 @@ pub(in crate::ai) fn append_skill_activation_event_sqlite(
     path: &Path,
     event: &SkillActivationEvent,
 ) -> io::Result<()> {
-    if !blob::is_sqlite_path(path) {
+    if !is_sqlite_path(path) {
         return Ok(());
     }
     with_session_state_lock(path, || {
@@ -226,7 +226,7 @@ pub(in crate::ai) fn append_skill_activation_event_sqlite(
 pub(in crate::ai) fn read_skill_activation_events_sqlite(
     path: &Path,
 ) -> io::Result<Vec<SkillActivationEvent>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(Vec::new());
     }
     let conn = open_history_db(path)?;
@@ -266,7 +266,7 @@ pub(in crate::ai) fn read_skill_activation_events_sqlite(
 /// Read the association IDs used by persisted tool messages. The live context may have pruned the older messages,
 /// but generating a new occurrence ID must still avoid these IDs from the full history.
 pub(in crate::ai) fn read_tool_message_ids_sqlite(path: &Path) -> io::Result<Vec<String>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(Vec::new());
     }
     let conn = open_history_db(path)?;
@@ -289,7 +289,7 @@ pub(in crate::ai) fn read_tool_message_ids_sqlite(path: &Path) -> io::Result<Vec
 pub(in crate::ai) fn read_stale_patch_targets_sqlite(
     path: &Path,
 ) -> io::Result<Option<FxHashSet<PathBuf>>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(None);
     }
     let conn = open_history_db(path)?;
@@ -333,7 +333,7 @@ pub(in crate::ai) fn write_stale_patch_targets_sqlite(
     path: &Path,
     targets: &FxHashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !blob::is_sqlite_path(path) {
+    if !is_sqlite_path(path) {
         return Ok(());
     }
     let mut paths = targets.iter().cloned().collect::<Vec<_>>();
@@ -370,7 +370,7 @@ pub(in crate::ai) const ENCRYPTED_REASONING_REPLAY_REJECTIONS_MAX_ENTRIES: usize
 pub(in crate::ai) fn read_encrypted_reasoning_replay_rejections_sqlite(
     path: &Path,
 ) -> io::Result<Vec<String>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(Vec::new());
     }
     let conn = open_history_db_read_only(path)?;
@@ -423,7 +423,7 @@ pub(in crate::ai) fn write_encrypted_reasoning_replay_rejections_sqlite(
     path: &Path,
     entries: &[String],
 ) -> io::Result<()> {
-    if !blob::is_sqlite_path(path) {
+    if !is_sqlite_path(path) {
         return Ok(());
     }
     let mut seen = FxHashSet::default();
@@ -478,7 +478,7 @@ pub(in crate::ai) struct PromptResidency {
 pub(in crate::ai) fn read_prompt_residency_sqlite(
     path: &Path,
 ) -> io::Result<Option<PromptResidency>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(None);
     }
     let conn = open_history_db_read_only(path)?;
@@ -520,7 +520,7 @@ pub(in crate::ai) fn write_prompt_residency_sqlite(
     path: &Path,
     residency: &PromptResidency,
 ) -> io::Result<()> {
-    if !blob::is_sqlite_path(path) {
+    if !is_sqlite_path(path) {
         return Ok(());
     }
     let encoded =
@@ -540,7 +540,7 @@ pub(in crate::ai) fn write_prompt_residency_sqlite(
 
 /// Read the current session's model-guided prune counts. Missing or non-SQLite history safely degrades to empty.
 pub(in crate::ai) fn read_llm_prune_marks_sqlite(path: &Path) -> io::Result<FxHashMap<String, u8>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(FxHashMap::default());
     }
     let conn = open_history_db(path)?;
@@ -586,7 +586,7 @@ pub(in crate::ai) fn write_llm_prune_marks_sqlite(
     path: &Path,
     marks: &FxHashMap<String, u8>,
 ) -> io::Result<()> {
-    if !blob::is_sqlite_path(path) {
+    if !is_sqlite_path(path) {
         return Ok(());
     }
     let mut entries = marks
@@ -678,7 +678,7 @@ pub(in crate::ai) fn upsert_image_digest_sqlite(
     digest: &str,
     image_paths: &[String],
 ) -> io::Result<()> {
-    if !blob::is_sqlite_path(path) {
+    if !is_sqlite_path(path) {
         return Ok(());
     }
     let encoded_paths =
@@ -706,7 +706,7 @@ pub(in crate::ai) fn read_image_digest_sqlite(
     path: &Path,
     message_key: &str,
 ) -> io::Result<Option<(String, Vec<String>)>> {
-    if !blob::is_sqlite_path(path) || !path.exists() {
+    if !is_sqlite_path(path) || !path.exists() {
         return Ok(None);
     }
     let conn = open_history_db_read_only(path)?;

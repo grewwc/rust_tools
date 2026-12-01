@@ -827,8 +827,15 @@ impl LocalOS {
     }
 }
 
-/// Sensitive-path blocklist (equivalent to the agent-side FileStore behavior; the "root permission cannot be pierced" security boundary).
-fn is_sensitive_fs_path(path: &std::path::Path) -> bool {
+/// Sensitive-path blocklist: the "root permission cannot be pierced" security boundary.
+///
+/// Matches the built-in credential directories (`/.ssh`, `/.gnupg`, `/.aws`, `/.kube`,
+/// `/.configW`) and well-known credential file names. `extra_sensitive_substrings` are
+/// caller-supplied plain substrings matched anywhere in the rendered path (empty
+/// entries are ignored, since an empty needle would match everything); the agent-side
+/// FileStore passes the user's `ai.sandbox.extra_sensitive_paths` entries here, while the
+/// kernel `VfsOps` callers pass an empty slice because the kernel cannot read harness config.
+pub fn is_sensitive_fs_path(path: &std::path::Path, extra_sensitive_substrings: &[String]) -> bool {
     let rendered = path.to_string_lossy();
     let rendered = rendered.as_ref();
     if rendered.contains("/.ssh/")
@@ -843,6 +850,11 @@ fn is_sensitive_fs_path(path: &std::path::Path) -> bool {
         || rendered.ends_with("/.configW")
     {
         return true;
+    }
+    for needle in extra_sensitive_substrings {
+        if !needle.is_empty() && rendered.contains(needle.as_str()) {
+            return true;
+        }
     }
     let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
         return false;
@@ -1210,6 +1222,8 @@ mod rlimit;
 mod syscall;
 mod trace;
 mod vfs;
+
+pub use vfs::{decode_range_utf8, FILE_CHANGED_MSG};
 
 #[cfg(test)]
 mod tests;

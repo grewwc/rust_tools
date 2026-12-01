@@ -10,10 +10,13 @@ use crate::kernel::{
 mod channel;
 mod daemon;
 mod epoll;
+mod flock;
 mod ipc;
 mod primitives;
 mod process;
+mod process_registry;
 mod scheduler;
 mod scheduler_equivalence;
 mod shm;
 mod vfs;
+mod wait;

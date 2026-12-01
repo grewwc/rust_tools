@@ -1513,7 +1513,7 @@ mod search_scope_tests {
 #[cfg(test)]
 mod kill_target_tests {
     use super::*;
-    use crate::ai::tools::storage::process_registry;
+    use crate::ai::tools::storage::with_process_registry;
 
     fn tokens(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| w.to_string()).collect()
@@ -1544,7 +1544,7 @@ mod kill_target_tests {
 
     #[test]
     fn kill_of_registered_pgid_is_allowed() {
-        process_registry::register(TEST_SESSION, 4242);
+        with_process_registry(|registry| registry.register(TEST_SESSION, 4242));
         validate_kill_pids(&tokens(&["kill", "4242"]), TEST_SESSION).unwrap();
         validate_kill_pids(&tokens(&["kill", "-9", "4242"]), TEST_SESSION).unwrap();
         validate_kill_pids(&tokens(&["kill", "-s", "TERM", "4242"]), TEST_SESSION).unwrap();
@@ -1575,7 +1575,7 @@ mod kill_target_tests {
         // When the pid differs from the pgid, this exercises `ps` group resolution.
         let pid = std::process::id();
         let pgid = process_group_of(pid).expect("ps must resolve the test process pgid");
-        process_registry::register(TEST_SESSION, pgid);
+        with_process_registry(|registry| registry.register(TEST_SESSION, pgid));
         validate_kill_pids(&tokens(&["kill", &pid.to_string()]), TEST_SESSION).unwrap();
     }
 
@@ -1599,7 +1599,7 @@ mod kill_target_tests {
 
     #[test]
     fn kill_with_redirection_targets_the_same_process() {
-        process_registry::register(TEST_SESSION, 4242);
+        with_process_registry(|registry| registry.register(TEST_SESSION, 4242));
         // A redirection is not a kill target: the audited target set stays the
         // literal pid.
         validate_kill_pids(&tokens(&["kill", "4242", "2>&1"]), TEST_SESSION).unwrap();
@@ -1725,7 +1725,7 @@ mod kill_target_tests {
         // The child inherits this process's process group, so registering that
         // pgid makes the child a target this session owns.
         let pgid = process_group_of(std::process::id()).expect("ps must resolve the test pgid");
-        process_registry::register(TEST_SESSION, pgid);
+        with_process_registry(|registry| registry.register(TEST_SESSION, pgid));
         let pattern = escape_regex_literal(&marker);
         // Non-vacuous guard: an unmatched pattern would let the validator
         // return Ok (pkill with no matches signals nothing), so assert the

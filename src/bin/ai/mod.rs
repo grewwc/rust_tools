@@ -230,21 +230,3 @@ pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
     background::cleanup_live_background_pid_file();
     result
 }
-
-mod ff_embed {
-    pub mod cli {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ff/cli.rs"));
-    }
-    pub mod exclude {
-        include!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/bin/ff/exclude.rs"
-        ));
-    }
-    pub mod output {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ff/output.rs"));
-    }
-    pub mod search {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ff/search.rs"));
-    }
-}

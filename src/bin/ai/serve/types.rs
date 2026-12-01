@@ -65,7 +65,7 @@ pub(crate) struct ServeState {
 pub(crate) struct OpenSession {
     pub(crate) owner: String,
     pub(crate) expires_at: std::time::Instant,
-    pub(crate) _lease: crate::ai::history::turn_lease::SessionOpenLease,
+    pub(crate) _lease: aios_kernel::flock::SessionOpenLease,
 }
 
 const OPEN_SESSION_TTL: std::time::Duration = std::time::Duration::from_secs(300);
@@ -99,7 +99,7 @@ pub(crate) fn claim_web_session(
     }
     let history_file =
         crate::ai::history::SessionStore::new(&state.history_file).session_history_file(session_id);
-    let lease = crate::ai::history::turn_lease::SessionOpenLease::acquire_for_history(
+    let lease = aios_kernel::flock::SessionOpenLease::acquire_for_history(
         &history_file,
         session_id,
     )

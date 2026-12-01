@@ -8,7 +8,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Mutex;
 
-use crate::ai::history::turn_lease::SessionOpenLease;
+use aios_kernel::flock::SessionOpenLease;
 
 static CURRENT: Mutex<Option<(std::path::PathBuf, SessionOpenLease)>> = Mutex::new(None);
 

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::super::types::ROLE_INTERNAL_NOTE;
 use super::connection::open_history_db;
-use super::lock::with_session_state_lock;
+use aios_kernel::flock::with_session_state_lock;
 use super::migrations::init_history_schema;
 use super::outcomes::{
     clear_llm_prune_marks_meta, clear_prompt_residency_meta,

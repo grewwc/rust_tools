@@ -1,22 +1,83 @@
-use super::*;
+//! Composite wait helpers built on top of the `Kernel` trait.
+//!
+//! Everything here is generic over `&mut dyn Kernel`: it composes existing
+//! syscalls (epoll, futex, channels, events) and never touches `LocalOS`
+//! internals, global state, or an async runtime. The agent harness calls these
+//! while holding its shared kernel lock; suspension is reported through the
+//! returned outcome plus the restored yield flag, never by blocking here.
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct EpollWaitManyOutcome {
-    pub(crate) ready_sources: Vec<WaitManySource>,
-    pub(crate) pending_sources: Vec<WaitManySource>,
-    pub(crate) event_ids: Vec<EventId>,
-    pub(crate) suspended: bool,
-    pub(crate) timeout_tick: Option<u64>,
+use crate::kernel::{EventId, Kernel, WaitPolicy};
+use crate::primitives::{ChannelId, EpollEventMask, EpollSource, EpollWaitResult, FutexAddr};
+
+/// Process environment key holding the raw address of a process's tool-cancel
+/// futex. The value is the decimal `FutexAddr::raw()` of a futex that tool
+/// waits poll so a cancel request can wake a suspended tool call.
+pub const TOOL_CANCEL_FUTEX_ENV: &str = "__ai_tool_cancel_futex_addr";
+
+/// Return the tool-cancel futex of `pid`, creating it on first use.
+///
+/// The address is persisted in the process environment under
+/// [`TOOL_CANCEL_FUTEX_ENV`] so every later call (and every tool wait) resolves
+/// to the same futex. A stored address whose futex no longer loads (for example
+/// after the futex was destroyed) is treated as stale and replaced.
+pub fn ensure_process_tool_cancel_futex(
+    os: &mut dyn Kernel,
+    pid: u64,
+) -> Result<FutexAddr, String> {
+    if let Some(addr) = os
+        .get_process(pid)
+        .and_then(|proc| proc.env.get(TOOL_CANCEL_FUTEX_ENV))
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(FutexAddr)
+    {
+        if os.futex_load(addr).is_some() {
+            return Ok(addr);
+        }
+    }
+    let addr = os.futex_create(0, format!("tool_cancel:pid={pid}"));
+    let Some(proc) = os.get_process_mut(pid) else {
+        return Err(format!("process {pid} not found for tool cancel futex"));
+    };
+    proc.env
+        .insert(TOOL_CANCEL_FUTEX_ENV.to_string(), addr.raw().to_string());
+    Ok(addr)
 }
 
+/// Return the current process's tool-cancel futex, or `None` when no process
+/// is running (the kernel has no current pid).
+pub fn current_process_tool_cancel_futex(
+    os: &mut dyn Kernel,
+) -> Result<Option<FutexAddr>, String> {
+    let Some(pid) = os.current_process_id() else {
+        return Ok(None);
+    };
+    ensure_process_tool_cancel_futex(os, pid).map(Some)
+}
+
+/// Outcome of [`epoll_wait_many`]: which sources were ready, which stayed
+/// pending, the event ids the pending sources map to, and whether the calling
+/// process was suspended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpollWaitManyOutcome {
+    pub ready_sources: Vec<WaitManySource>,
+    pub pending_sources: Vec<WaitManySource>,
+    pub event_ids: Vec<EventId>,
+    pub suspended: bool,
+    pub timeout_tick: Option<u64>,
+}
+
+/// One heterogeneous wait source: a channel (by raw id), a kernel event, or a
+/// futex compared against an expected value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum WaitManySource {
+pub enum WaitManySource {
     Channel(u64),
     Event(EventId),
     Futex { addr: FutexAddr, expected: u64 },
 }
 
-pub(crate) fn wait_sources_for_channel_and_futex(
+/// Build the wait sources for a task result channel plus an optional
+/// completion futex: the channel itself, its readable event, and the futex.
+pub fn wait_sources_for_channel_and_futex(
     os: &mut dyn Kernel,
     channel_id: u64,
     completion_futex_addr: Option<FutexAddr>,
@@ -32,7 +93,10 @@ pub(crate) fn wait_sources_for_channel_and_futex(
     Ok(sources)
 }
 
-pub(crate) fn append_current_process_cancel_source(
+/// Append the current process's tool-cancel futex to `sources` so the wait
+/// also wakes when the process is asked to cancel. A no-op when no process is
+/// current.
+pub fn append_current_process_cancel_source(
     os: &mut dyn Kernel,
     sources: &mut Vec<WaitManySource>,
 ) -> Result<(), String> {
@@ -59,7 +123,11 @@ impl WaitManySource {
     }
 }
 
-pub(super) fn wait_many_snapshot(
+/// Split `sources` into `(ready, pending, event_ids)`. A channel is ready when
+/// it has queued messages or is closed; an event when it is completed; a futex
+/// when its value already differs from `expected`. `event_ids` lists, in order,
+/// the kernel event each pending source waits on.
+fn wait_many_snapshot(
     os: &mut dyn Kernel,
     sources: &[WaitManySource],
 ) -> Result<(Vec<WaitManySource>, Vec<WaitManySource>, Vec<EventId>), String> {
@@ -109,7 +177,7 @@ pub(super) fn wait_many_snapshot(
 /// The short-lived epoll set is destroyed before returning. Suspension is exposed
 /// through `EpollWaitManyOutcome` and the restored yield flag so the scheduler can resume work.
 /// A mixed ready/pending set satisfies Any; All continues waiting on the pending sources.
-pub(crate) fn epoll_wait_many(
+pub fn epoll_wait_many(
     os: &mut dyn Kernel,
     label: &str,
     sources: &[WaitManySource],
@@ -210,7 +278,8 @@ pub(crate) fn epoll_wait_many(
     result
 }
 
-pub(crate) fn epoll_wait_many_channels(
+/// [`epoll_wait_many`] over raw channel ids only.
+pub fn epoll_wait_many_channels(
     os: &mut dyn Kernel,
     label: &str,
     channel_ids: &[u64],

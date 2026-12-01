@@ -1,5 +1,9 @@
 use super::quiet::TaskWaitReturnReason;
 use super::*;
+use aios_kernel::wait::{
+    WaitManySource, append_current_process_cancel_source, epoll_wait_many,
+    wait_sources_for_channel_and_futex,
+};
 
 pub(super) static TASK_WAIT_STATES: LazyLock<Mutex<FxHashMap<TaskWaitKey, TaskWaitState>>> =
     LazyLock::new(|| Mutex::new(FxHashMap::default()));

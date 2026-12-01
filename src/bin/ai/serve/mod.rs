@@ -2086,8 +2086,8 @@ fn restore_active_turns(
 
 #[cfg(feature = "serve")]
 fn turn_lease_owns_pid(history: &std::path::Path, pid: u32) -> bool {
-    let owner = crate::ai::history::turn_lease::turn_lease_owner(history)
-        .or_else(|| crate::ai::history::turn_lease::session_work_lease_owner(history));
+    let owner = aios_kernel::flock::turn_lease_owner(history)
+        .or_else(|| aios_kernel::flock::session_work_lease_owner(history));
     owner.as_deref() == Some(pid.to_string().as_str())
 }
 

@@ -263,7 +263,9 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        super::process_registry::unregister(&self.owner_session_id, self.pgid);
+        super::with_process_registry(|registry| {
+            registry.unregister(&self.owner_session_id, self.pgid)
+        });
         // Do not signal a recycled process group after a normal exit; only
         // clean up when the direct child is still live.
         if !self.terminate_attempted && self.child.try_wait().ok().flatten().is_none() {
@@ -480,7 +482,7 @@ pub(crate) fn start(
         last_used: Instant::now(),
         terminate_attempted: false,
     };
-    super::process_registry::register(&session.owner_session_id, pgid);
+    super::with_process_registry(|registry| registry.register(&session.owner_session_id, pgid));
     if let Some(input) = input {
         let stdin = session
             .stdin
@@ -1252,18 +1254,18 @@ pub(crate) mod tests {
             let handle = cached.expect("session");
             let mut session = handle.lock().unwrap();
             session.owner_session_id = "owner-reg-test".to_string();
-            super::super::process_registry::register(&session.owner_session_id, session.pgid);
+            super::super::with_process_registry(|registry| {
+                registry.register(&session.owner_session_id, session.pgid)
+            });
             session.pgid
         };
-        assert!(super::super::process_registry::is_registered_pgid(
-            "owner-reg-test",
-            pgid
-        ));
+        assert!(super::super::with_process_registry(|registry| {
+            registry.is_registered_pgid("owner-reg-test", pgid)
+        }));
         shutdown_all();
-        assert!(!super::super::process_registry::is_registered_pgid(
-            "owner-reg-test",
-            pgid
-        ));
+        assert!(!super::super::with_process_registry(|registry| {
+            registry.is_registered_pgid("owner-reg-test", pgid)
+        }));
     }
 
     #[test]

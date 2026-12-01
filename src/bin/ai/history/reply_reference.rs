@@ -280,7 +280,7 @@ pub(in crate::ai) fn summary_preview(part: &Value, body_chars: usize) -> String 
 pub(in crate::ai) fn history_view(
     path: &Path,
 ) -> Result<Vec<(Message, Option<String>, Option<i64>)>, Box<dyn std::error::Error>> {
-    let canonical = if super::is_sqlite_path(path) {
+    let canonical = if aios_kernel::flock::is_sqlite_path(path) {
         if !path.exists() {
             return Ok(Vec::new());
         }

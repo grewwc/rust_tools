@@ -22,7 +22,7 @@ pub(super) fn session_activity(
     store: &SessionStore,
     id: &str,
 ) -> SessionActivity {
-    use crate::ai::history::turn_lease::{
+    use aios_kernel::flock::{
         TurnLeaseProbe, probe_session_work_lease, probe_turn_lease,
     };
 
@@ -328,7 +328,7 @@ mod tests {
             .lock()
             .expect("active turns")
             .insert("alpha".into(), 123);
-        let lease = crate::ai::history::turn_lease::TurnLease::acquire(
+        let lease = aios_kernel::flock::TurnLease::acquire(
             &store.session_history_file("bravo"),
             "bravo",
         )

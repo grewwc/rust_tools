@@ -14,15 +14,11 @@ use crate::ai::{
         ToolHistoryPolicy, ToolHistoryPolicyRegistration, ToolLossyCompressPolicy, ToolPrunePolicy,
     },
     tools::common::{ToolRegistration, ToolSpec},
-    tools::registry::common::current_process_tool_cancel_futex,
 };
 use aios_kernel::SharedKernel;
 use aios_kernel::{
-    kernel::{EventId, Kernel, ProcessState, WaitPolicy},
-    primitives::{
-        ChannelId, ChannelOwnerTag, EpollEventMask, EpollSource, EpollWaitResult, FutexAddr,
-        IpcRecvResult,
-    },
+    kernel::{Kernel, ProcessState, WaitPolicy},
+    primitives::{ChannelId, ChannelOwnerTag, FutexAddr, IpcRecvResult},
 };
 use rust_tools::cw::{SkipMap, SkipSet};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -37,7 +33,6 @@ pub(crate) mod backends;
 mod cascade;
 mod collect;
 mod dispatch;
-mod epoll;
 mod evidence_recovery;
 mod outstanding;
 mod progress;
@@ -58,7 +53,6 @@ pub(crate) use collect::publish_task_result;
 // Keep collect's internal helpers within the task_tools module tree.
 pub(in crate::ai::tools::task_tools) use collect::*;
 pub(crate) use dispatch::*;
-pub(crate) use epoll::*;
 #[cfg(test)]
 pub(crate) use evidence_recovery::assert_full_evidence_recovery_hints;
 pub(crate) use evidence_recovery::{

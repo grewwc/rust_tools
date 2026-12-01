@@ -11,10 +11,7 @@ use crate::ai::tools::os_tools::GLOBAL_OS;
 use crate::ai::tools::storage::decision_receipts::SourceTarget;
 use crate::ai::tools::storage::memory_store::{AgentMemoryEntry, MemoryStore};
 use crate::ai::types::{FunctionDefinition, ToolCall, ToolDefinition, ToolResult};
-use aios_kernel::{
-    kernel::{Kernel, Signal},
-    primitives::FutexAddr,
-};
+use aios_kernel::kernel::{Kernel, Signal};
 use chrono::Local;
 
 #[derive(Clone, Copy)]
@@ -398,43 +395,9 @@ pub(crate) fn tool_retry_policy(name: &str) -> ToolRetryPolicy {
         .unwrap_or_default()
 }
 
-const TOOL_CANCEL_FUTEX_ENV: &str = "__ai_tool_cancel_futex_addr";
-
-pub(crate) fn ensure_process_tool_cancel_futex(
-    os: &mut dyn Kernel,
-    pid: u64,
-) -> Result<FutexAddr, String> {
-    if let Some(addr) = os
-        .get_process(pid)
-        .and_then(|proc| proc.env.get(TOOL_CANCEL_FUTEX_ENV))
-        .and_then(|raw| raw.parse::<u64>().ok())
-        .map(FutexAddr)
-    {
-        if os.futex_load(addr).is_some() {
-            return Ok(addr);
-        }
-    }
-    let addr = os.futex_create(0, format!("tool_cancel:pid={pid}"));
-    let Some(proc) = os.get_process_mut(pid) else {
-        return Err(format!("process {pid} not found for tool cancel futex"));
-    };
-    proc.env
-        .insert(TOOL_CANCEL_FUTEX_ENV.to_string(), addr.raw().to_string());
-    Ok(addr)
-}
-
-pub(crate) fn current_process_tool_cancel_futex(
-    os: &mut dyn Kernel,
-) -> Result<Option<FutexAddr>, String> {
-    let Some(pid) = os.current_process_id() else {
-        return Ok(None);
-    };
-    ensure_process_tool_cancel_futex(os, pid).map(Some)
-}
-
 pub(crate) fn request_tool_cancel() {
     with_current_process_kernel(|os, pid| {
-        let addr = ensure_process_tool_cancel_futex(os, pid)?;
+        let addr = aios_kernel::wait::ensure_process_tool_cancel_futex(os, pid)?;
         let _ = os.futex_store(addr, 1);
         os.signal_process(pid, Signal::SigCancel)?;
         Ok(())
@@ -446,7 +409,7 @@ pub(crate) fn request_tool_cancel() {
 /// a best-effort side channel for tools currently polling SigCancel.
 pub(crate) fn try_request_tool_cancel() -> bool {
     try_with_current_process_kernel(|os, pid| {
-        let addr = ensure_process_tool_cancel_futex(os, pid)?;
+        let addr = aios_kernel::wait::ensure_process_tool_cancel_futex(os, pid)?;
         let _ = os.futex_store(addr, 1);
         os.signal_process(pid, Signal::SigCancel)?;
         Ok(())
@@ -456,7 +419,7 @@ pub(crate) fn try_request_tool_cancel() -> bool {
 
 pub(crate) fn clear_tool_cancel() {
     with_current_process_kernel(|os, pid| {
-        let addr = ensure_process_tool_cancel_futex(os, pid)?;
+        let addr = aios_kernel::wait::ensure_process_tool_cancel_futex(os, pid)?;
         let _ = os.futex_store(addr, 0);
         Ok(())
     });
