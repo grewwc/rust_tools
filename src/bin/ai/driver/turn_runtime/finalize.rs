@@ -3,8 +3,9 @@ use crate::ai::{
     driver::print::{format_empty_state, print_assistant_banner_with_app_and_skill},
     history::{
         Message, SessionTitle, SessionTitleOrigin, compact_session_history_at_boundary_with_app,
-        compact_session_history_with_app, generate_session_summary, is_low_quality_session_title,
-        is_runtime_synthetic_user_message, normalize_generated_session_title, value_to_string,
+        compact_session_history_with_app, extract_first_sentence, is_low_quality_session_title,
+        is_question_session_title, is_runtime_synthetic_user_message,
+        normalize_generated_session_title, summarize_first_prompt, value_to_string,
     },
     types::App,
 };
@@ -731,20 +732,85 @@ fn has_session_title_source(messages: &[Message]) -> bool {
     })
 }
 
-/// The matching basis between the fallback and legacy provenance-less titles must stay identical to what was persisted.
-fn fallback_session_title(messages: &[Message]) -> String {
+/// Stored when every prompt is a question echo and no answer names the topic.
+/// The same label the session list shows for a session without a summary.
+const UNTITLED_SESSION_TITLE: &str = "(untitled)";
+
+/// The first-prompt sentence the legacy fallback persisted.
+///
+/// This is only the matching basis for provenance-less titles, so they stay
+/// eligible for a model upgrade. It is a question echo whenever the prompt's
+/// first sentence was a question, because the summary drops the ending mark.
+fn legacy_fallback_session_title(messages: &[Message]) -> String {
     messages
         .iter()
         .filter(|message| message.role == "user" && !is_runtime_synthetic_user_message(message))
         .map(|message| value_to_string(&message.content))
-        .map(|text| normalize_generated_session_title(&generate_session_summary(&text)))
+        .map(|text| normalize_generated_session_title(&summarize_first_prompt(&text).text))
         .find(|title| !title.is_empty())
         .unwrap_or_default()
 }
 
+/// The fallback stored when no model title is available.
+///
+/// The first-prompt sentence is the user's wording, and a question yields a
+/// mark-less echo (`who are you ?` -> `who are you`) that passes the quality
+/// gate. Such an echo is never stored: a later statement prompt names the
+/// topic instead, otherwise the assistant's answer does, and a session with
+/// neither gets a neutral label that stays eligible for a model upgrade.
+/// Only the question rule applies here; the fallback is not held to the
+/// model-title quality bar, so a long prompt keeps its truncated summary.
+fn fallback_session_title(messages: &[Message]) -> String {
+    let mut question_only = false;
+    for message in messages {
+        if message.role != "user" || is_runtime_synthetic_user_message(message) {
+            continue;
+        }
+        let summary = summarize_first_prompt(&value_to_string(&message.content));
+        let title = normalize_generated_session_title(&summary.text);
+        if title.is_empty() {
+            continue;
+        }
+        // A question is the user's wording, not a topic label. The summary
+        // drops the mark, so `is_question` is the signal; a retained mark
+        // (multimodal text parts) is still visible on the title.
+        if summary.is_question || is_question_session_title(&title) {
+            question_only = true;
+            continue;
+        }
+        return title;
+    }
+    if !question_only {
+        return String::new();
+    }
+    answer_session_title(messages).unwrap_or_else(|| UNTITLED_SESSION_TITLE.to_string())
+}
+
+/// The assistant's first text-only sentence, for prompts that are all
+/// questions. Tool-call rows are mid-turn narration, not the answer, and an
+/// answer that is itself a question is not a topic label either.
+fn answer_session_title(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .filter(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_none_or(|calls| calls.is_empty())
+        })
+        .map(|message| value_to_string(&message.content))
+        .find_map(|text| {
+            let (sentence, terminator) = extract_first_sentence(&text);
+            let title = normalize_generated_session_title(&sentence);
+            let is_question = matches!(terminator, Some('?' | '？'));
+            (!title.is_empty() && !is_question).then_some(title)
+        })
+}
+
 fn should_generate_model_session_title(
     existing: Option<&SessionTitle>,
-    fallback_title: &str,
+    legacy_fallback_title: &str,
 ) -> bool {
     let Some(existing) = existing else {
         return true;
@@ -764,8 +830,8 @@ fn should_generate_model_session_title(
         // Legacy titles without provenance are upgraded only when they exactly match the old fallback,
         // avoiding accidental overwrite of good historical titles the model already generated.
         SessionTitleOrigin::Legacy => {
-            !fallback_title.is_empty()
-                && normalize_generated_session_title(&existing.text) == fallback_title
+            !legacy_fallback_title.is_empty()
+                && normalize_generated_session_title(&existing.text) == legacy_fallback_title
         }
         // A model title that passed the quality check does not need regeneration.
         SessionTitleOrigin::Model => false,
@@ -776,7 +842,7 @@ fn should_generate_model_session_title(
 
 fn should_write_fallback_session_title(
     existing: Option<&SessionTitle>,
-    fallback_title: &str,
+    legacy_fallback_title: &str,
 ) -> bool {
     match existing {
         None => true,
@@ -786,7 +852,7 @@ fn should_write_fallback_session_title(
         // Stamp provenance when migrating a legacy fallback; model-based upgrades can then be retried reliably.
         Some(existing) => {
             existing.origin == SessionTitleOrigin::Legacy
-                && normalize_generated_session_title(&existing.text) == fallback_title
+                && normalize_generated_session_title(&existing.text) == legacy_fallback_title
         }
     }
 }
@@ -1078,12 +1144,15 @@ async fn generate_session_title_if_missing(app: &App, title_seed: &SessionTitleS
         return;
     }
 
+    // Matching against persisted titles uses the legacy basis; the stored
+    // fallback is the question-free one.
+    let legacy_title = legacy_fallback_session_title(&all_messages);
     let fallback_title = fallback_session_title(&all_messages);
     let existing = store
         .read_session_title_with_origin(&app.session_id)
         .ok()
         .flatten();
-    if !should_generate_model_session_title(existing.as_ref(), &fallback_title) {
+    if !should_generate_model_session_title(existing.as_ref(), &legacy_title) {
         return;
     }
 
@@ -1121,7 +1190,7 @@ async fn generate_session_title_if_missing(app: &App, title_seed: &SessionTitleS
         .ok()
         .flatten();
     if let Some(title) = generated_title {
-        if should_generate_model_session_title(current.as_ref(), &fallback_title) {
+        if should_generate_model_session_title(current.as_ref(), &legacy_title) {
             if store
                 .write_session_title_with_origin(&app.session_id, &title, SessionTitleOrigin::Model)
                 .is_ok()
@@ -1135,7 +1204,7 @@ async fn generate_session_title_if_missing(app: &App, title_seed: &SessionTitleS
     // On failure, keep a qualified existing title and write a fallback only when
     // eligible; later title-generation dispatches can retry the model.
     if !fallback_title.is_empty()
-        && should_write_fallback_session_title(current.as_ref(), &fallback_title)
+        && should_write_fallback_session_title(current.as_ref(), &legacy_title)
     {
         if store
             .write_session_title_with_origin(
@@ -1234,8 +1303,9 @@ where
     if !has_session_title_source(&messages) {
         return false;
     }
-    let fallback_title = fallback_session_title(&messages);
-    if !should_generate_model_session_title(existing.as_ref(), &fallback_title) {
+    // This path only writes model titles, so the legacy basis is all it needs.
+    let legacy_title = legacy_fallback_session_title(&messages);
+    if !should_generate_model_session_title(existing.as_ref(), &legacy_title) {
         return false;
     }
     // Deduplicate title requests within this process so adjacent turns do not
@@ -1266,7 +1336,7 @@ where
         .read_session_title_with_origin(session_id)
         .ok()
         .flatten();
-    if !should_generate_model_session_title(current.as_ref(), &fallback_title) {
+    if !should_generate_model_session_title(current.as_ref(), &legacy_title) {
         return false;
     }
     store
@@ -2886,6 +2956,146 @@ mod tests {
         };
         assert!(has_session_title_source(&[synthetic, real.clone()]));
         assert_eq!(fallback_session_title(&[real]), "修复 session title");
+    }
+
+    fn title_dialogue_message(role: &str, content: &str) -> Message {
+        Message {
+            role: role.to_string(),
+            content: Value::String(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn session_title_fallback_never_stores_a_question_echo() {
+        let question = title_dialogue_message("user", "who are you ?");
+        // Input-time dispatch sees the prompt before any answer exists: the
+        // stripped question must not become the title, so a neutral label is
+        // stored that the next turn can still upgrade.
+        assert_eq!(
+            fallback_session_title(std::slice::from_ref(&question)),
+            UNTITLED_SESSION_TITLE
+        );
+        assert_eq!(
+            fallback_session_title(&[title_dialogue_message("user", "为什么重试会失败？")]),
+            UNTITLED_SESSION_TITLE
+        );
+        // Multimodal text parts keep the mark; the quality gate catches that.
+        assert_eq!(
+            fallback_session_title(&[Message {
+                role: "user".to_string(),
+                content: serde_json::json!([{ "type": "text", "text": "who are you ?" }]),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }]),
+            UNTITLED_SESSION_TITLE
+        );
+
+        // With an answer, the assistant's first sentence names the topic.
+        assert_eq!(
+            fallback_session_title(&[
+                question.clone(),
+                title_dialogue_message(
+                    "assistant",
+                    "I'm `a`, an AI agent runtime. I can help with code."
+                ),
+            ]),
+            "I'm `a`, an AI agent runtime"
+        );
+        // Tool-call rows are narration; the text-only answer is used.
+        assert_eq!(
+            fallback_session_title(&[
+                question.clone(),
+                Message {
+                    tool_calls: Some(vec![tool_call(
+                        "call-1",
+                        "read_file",
+                        serde_json::json!({"file_path":"src/lib.rs"}),
+                    )]),
+                    ..title_dialogue_message("assistant", "Let me check the file.")
+                },
+                title_dialogue_message("assistant", "The retry loop stops after success."),
+            ]),
+            "The retry loop stops after success"
+        );
+        // An answer that is itself a question is not a title either.
+        assert_eq!(
+            fallback_session_title(&[
+                question.clone(),
+                title_dialogue_message("assistant", "Do you want me to continue?"),
+            ]),
+            UNTITLED_SESSION_TITLE
+        );
+        // A later statement prompt names the topic before the answer does.
+        assert_eq!(
+            fallback_session_title(&[
+                question,
+                title_dialogue_message("user", "fix the login bug"),
+                title_dialogue_message("assistant", "Fixed the login bug."),
+            ]),
+            "fix the login bug"
+        );
+    }
+
+    #[test]
+    fn session_title_fallback_keeps_command_only_transcripts_untitled() {
+        // Only a real question earns the neutral label; runtime commands and
+        // synthetic handoffs still carry no title material at all.
+        let command = title_dialogue_message("user", "/skills pin code");
+        assert_eq!(fallback_session_title(std::slice::from_ref(&command)), "");
+        assert_eq!(
+            fallback_session_title(&[
+                command,
+                title_dialogue_message("assistant", "Pinned the code skill."),
+            ]),
+            ""
+        );
+    }
+
+    #[test]
+    fn session_title_fallback_keeps_truncated_long_prompts() {
+        // The fallback is not held to the model-title quality bar: a long
+        // statement keeps its capped summary (which that bar rejects) instead
+        // of being skipped like a question echo.
+        let long = format!("fix the {} bug", "retry ".repeat(30));
+        let mut expected: String = long.chars().take(100).collect();
+        expected.push('…');
+        assert!(is_low_quality_session_title(&expected));
+        assert_eq!(
+            fallback_session_title(&[title_dialogue_message("user", &long)]),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn session_title_legacy_question_echo_remains_eligible_for_model_upgrade() {
+        // A title persisted by the legacy fallback has no provenance and no
+        // question mark. It must still match the legacy basis, so the model
+        // upgrade replaces it instead of leaving the echo in place.
+        let prompt = "who are you ?";
+        let (store, history_file, session_id) = session_title_test_store(prompt);
+        store
+            .write_session_title_with_origin(&session_id, "who are you", SessionTitleOrigin::Legacy)
+            .unwrap();
+        let seed = SessionTitleSeed::from_optional(None, Some(prompt));
+        let generated = generate_session_title_outside_turn_with_request(
+            &history_file,
+            &session_id,
+            &seed,
+            |_| std::future::ready(Some("AI assistant identity".to_string())),
+        )
+        .await;
+        assert!(generated);
+        let title = store
+            .read_session_title_with_origin(&session_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(title.text, "AI assistant identity");
+        assert_eq!(title.origin, SessionTitleOrigin::Model);
+        let _ = std::fs::remove_dir_all(history_file.parent().unwrap());
     }
 
     #[test]

@@ -1988,6 +1988,26 @@ pub(in crate::ai) fn is_command_only_user_text(text: &str) -> bool {
     is_slash_command_text(&text) || is_slash_command_text(strip_agent_prefix(&text))
 }
 
+/// A first prompt reduced to fallback title material.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::ai) struct PromptSummary {
+    pub text: String,
+    /// Whether the first sentence ended with a question mark. `text` drops
+    /// that mark, so a question prompt yields a mark-less echo
+    /// (`who are you ?` -> `who are you`) that `is_low_quality_session_title`
+    /// cannot recognize; callers that store `text` must consult this flag.
+    pub is_question: bool,
+}
+
+impl PromptSummary {
+    fn plain(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            is_question: false,
+        }
+    }
+}
+
 /// Generate a concise session title/summary from the first user message.
 /// Handles JSON content (e.g. image data), extracting key information into a
 /// summarizing title. Unlike a plain truncation, this function:
@@ -1996,9 +2016,15 @@ pub(in crate::ai) fn is_command_only_user_text(text: &str) -> bool {
 /// 3. strips common filler prefixes (e.g. "帮我", "请", "我想")
 /// 4. caps the result at a reasonable length
 pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
+    summarize_first_prompt(first_prompt).text
+}
+
+/// [`generate_session_summary`] together with whether the prompt's first
+/// sentence was a question.
+pub(in crate::ai) fn summarize_first_prompt(first_prompt: &str) -> PromptSummary {
     let text = first_prompt.trim();
     if text.is_empty() {
-        return "(空会话)".to_string();
+        return PromptSummary::plain("(空会话)");
     }
 
     // The startup-resume selection prompt can be echoed into the first user
@@ -2006,7 +2032,7 @@ pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
     // intent, and must not leak into the fallback summary.
     let text = strip_terminal_prompt_echo(text);
     if text.is_empty() {
-        return "(空会话)".to_string();
+        return PromptSummary::plain("(空会话)");
     }
 
     // Handle merged multi-message input (separated by \n---\n)
@@ -2014,6 +2040,9 @@ pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
     let mut all_text_parts = Vec::new();
     let mut has_any_image = false;
     let mut has_non_command_text = false;
+    // Terminator of the first kept part; `None` until one is kept. Multimodal
+    // text parts keep their mark, so they record no terminator.
+    let mut first_terminator: Option<Option<char>> = None;
 
     for msg in &messages {
         let msg = msg.trim();
@@ -2029,6 +2058,7 @@ pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
                     continue;
                 }
                 has_non_command_text = true;
+                first_terminator.get_or_insert(None);
                 all_text_parts.push(part);
             }
             if has_image {
@@ -2045,6 +2075,7 @@ pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
                             let cleaned = t.trim();
                             if !cleaned.is_empty() && !is_command_only_user_text(cleaned) {
                                 has_non_command_text = true;
+                                first_terminator.get_or_insert(None);
                                 all_text_parts.push(cleaned.to_string());
                             }
                         }
@@ -2067,29 +2098,33 @@ pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
             let msg = strip_agent_prefix(msg);
             // Extract the first sentence (up to a sentence-ending mark or
             // newline)
-            let first_sentence = extract_first_sentence(msg);
+            let (first_sentence, terminator) = extract_first_sentence(msg);
             if !first_sentence.is_empty() {
+                first_terminator.get_or_insert(terminator);
                 all_text_parts.push(first_sentence);
             }
         }
     }
 
     if all_text_parts.is_empty() && has_any_image {
-        return "[图片]".to_string();
+        return PromptSummary::plain("[图片]");
     }
     if all_text_parts.is_empty() {
         if !has_non_command_text {
             // Only runtime commands (or an empty agent prefix): no
             // conversation intent, so no fallback title material.
-            return String::new();
+            return PromptSummary::plain("");
         }
-        return "(无文本内容)".to_string();
+        return PromptSummary::plain("(无文本内容)");
     }
 
     let combined = all_text_parts.join(" ");
     // Strip common filler prefixes so the title is more concise
     let cleaned = strip_filler_prefixes(&combined);
-    truncate_summary(&cleaned, MAX_SESSION_TITLE_CHARS)
+    PromptSummary {
+        text: truncate_summary(&cleaned, MAX_SESSION_TITLE_CHARS),
+        is_question: matches!(first_terminator, Some(Some('?' | '？'))),
+    }
 }
 
 /// Extract text parts and the image flag from a JSON array.
@@ -2290,18 +2325,26 @@ pub(in crate::ai) fn strip_terminal_prompt_echo(text: &str) -> String {
 /// truncated one (one char over, ending in the ellipsis) is not. A tighter bound
 /// would reject prompt-compliant model titles and leave the session on the
 /// sentence-like first-prompt fallback.
+/// A question is the user's wording, not the noun/verb topic label the title
+/// contract asks for, so it is low quality even when it fits the length bound.
 pub(in crate::ai) fn is_low_quality_session_title(title: &str) -> bool {
     let trimmed = title.trim();
     if trimmed.is_empty()
         || trimmed.contains('\n')
         || trimmed.contains('\r')
         || is_preserved_content_message(trimmed)
+        || is_question_session_title(trimmed)
     {
         return true;
     }
     let without_agent = strip_agent_prefix(trimmed);
     let (_, stripped_request_prefix) = strip_request_filler_prefixes(without_agent);
     stripped_request_prefix || trimmed.chars().count() > MAX_SESSION_TITLE_CHARS
+}
+
+pub(in crate::ai) fn is_question_session_title(title: &str) -> bool {
+    let title = title.trim_end();
+    title.ends_with('?') || title.ends_with('？')
 }
 
 /// The archive protocol is internal context; it must not be shown as a session
@@ -2357,16 +2400,18 @@ fn strip_agent_prefix(text: &str) -> &str {
 }
 
 /// Extract the first sentence (up to a period, question mark, exclamation
-/// mark, or newline).
-fn extract_first_sentence(text: &str) -> String {
+/// mark, or newline) and the mark that ended it, if any.
+pub(in crate::ai) fn extract_first_sentence(text: &str) -> (String, Option<char>) {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut end = text.len();
+    let mut terminator = None;
     for (idx, (i, ch)) in chars.iter().enumerate() {
         match ch {
             // Chinese period / question mark / exclamation mark / newline:
             // cut here.
             '。' | '？' | '！' | '\n' => {
                 end = *i;
+                terminator = Some(*ch);
                 break;
             }
             // ASCII period: decide whether it is a sentence boundary or part
@@ -2385,18 +2430,20 @@ fn extract_first_sentence(text: &str) -> String {
                 let is_last = idx + 1 >= chars.len();
                 if next_is_space || is_last {
                     end = *i;
+                    terminator = Some('.');
                     break;
                 }
             }
             // ASCII question mark / exclamation mark: cut here.
             '?' | '!' => {
                 end = *i;
+                terminator = Some(*ch);
                 break;
             }
             _ => {}
         }
     }
-    text[..end].trim().to_string()
+    (text[..end].trim().to_string(), terminator)
 }
 
 /// Strip common redundant prefixes so the title is shorter and more concise.
@@ -2422,9 +2469,10 @@ fn strip_filler_prefixes(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SESSION_TITLE_CHARS, SESSION_SIZE_CACHE_FILE, SessionStore, SessionTitleOrigin,
-        generate_session_summary, is_low_quality_session_title,
+        MAX_SESSION_TITLE_CHARS, PromptSummary, SESSION_SIZE_CACHE_FILE, SessionStore,
+        SessionTitleOrigin, generate_session_summary, is_low_quality_session_title,
         normalize_generated_session_title, strip_terminal_prompt_echo, strip_think_tags,
+        summarize_first_prompt,
     };
     use crate::ai::history::{Message, append_history_messages};
     use serde_json::Value;
@@ -2509,6 +2557,46 @@ mod tests {
     }
 
     #[test]
+    fn session_summary_flags_a_question_prompt() {
+        // The summary drops the sentence-ending mark, so the flag is the only
+        // signal that the text is a question echo rather than a topic label.
+        let question = |text: &str| PromptSummary {
+            text: text.to_string(),
+            is_question: true,
+        };
+        assert_eq!(
+            summarize_first_prompt("who are you ?"),
+            question("who are you")
+        );
+        assert_eq!(
+            summarize_first_prompt("为什么重试会失败？"),
+            question("为什么重试会失败")
+        );
+        // A statement keeps its first sentence regardless of what follows.
+        assert_eq!(
+            summarize_first_prompt(
+                "修复一个 \"/bg\" 相关的问题。为什么一个terminal，只挂了一个session，还要确认？"
+            ),
+            PromptSummary::plain("修复一个 \"/bg\" 相关的问题")
+        );
+        assert_eq!(
+            summarize_first_prompt("修复重试循环失败"),
+            PromptSummary::plain("修复重试循环失败")
+        );
+        // Runtime commands carry no question, and multimodal text parts keep
+        // their mark, so the quality gate sees it without the flag.
+        assert_eq!(
+            summarize_first_prompt("/skills pin code"),
+            PromptSummary::plain("")
+        );
+        assert_eq!(
+            summarize_first_prompt(r#"[{"type":"text","text":"who are you ?"}]"#),
+            PromptSummary::plain("who are you ?")
+        );
+        assert!(is_low_quality_session_title("who are you ?"));
+    }
+
+    #[test]
     fn low_quality_session_titles_are_normalized_or_regenerated() {
         let bad_title = "你帮我给a.rs这个agent的system prompt加一个限制吧";
         assert!(is_low_quality_session_title(bad_title));
@@ -2528,6 +2616,11 @@ mod tests {
         assert_eq!(normalize_generated_session_title(&truncated), truncated);
 
         assert!(!is_low_quality_session_title("session title 问题排查"));
+        assert!(is_low_quality_session_title("为什么重试会失败？"));
+        assert!(is_low_quality_session_title(
+            "Why does the retry loop fail?"
+        ));
+        assert!(!is_low_quality_session_title("修复重试循环失败"));
 
         // The gate's length bound is the title contract: a complete title at the
         // cap passes, while a truncated one (one char over) is still rejected.

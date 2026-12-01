@@ -482,6 +482,84 @@ fn session_title_text_content(content: &Value) -> String {
     crate::ai::history::strip_terminal_prompt_echo(&text)
 }
 
+/// Letter counts by script family.
+///
+/// This is script detection, not language identification: every Latin-script
+/// language shares one family, and Han, Kana, and Hangul are told apart by code
+/// point range alone. `latin` also collects letters of other non-CJK scripts
+/// (Cyrillic, Greek, ...), since the gate never needs to separate them.
+#[derive(Default)]
+struct TitleScriptCounts {
+    han: usize,
+    kana: usize,
+    hangul: usize,
+    latin: usize,
+}
+
+impl TitleScriptCounts {
+    fn of(text: &str) -> Self {
+        let mut counts = Self::default();
+        for ch in text.chars().filter(|ch| ch.is_alphabetic()) {
+            match ch {
+                '\u{3400}'..='\u{9fff}' => counts.han += 1,
+                '\u{3040}'..='\u{30ff}' => counts.kana += 1,
+                '\u{ac00}'..='\u{d7a3}' => counts.hangul += 1,
+                _ => counts.latin += 1,
+            }
+        }
+        counts
+    }
+
+    fn has_letters(&self) -> bool {
+        self.han + self.kana + self.hangul + self.latin > 0
+    }
+}
+
+/// The script families a user writes in, for the title's wrong-script gate.
+///
+/// A family counts only once it has more letters than a quoted character or an
+/// identifier (`/bg`) would supply. Kana implies Han, because Japanese is
+/// written with both.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct UserTitleScripts {
+    han: bool,
+    kana: bool,
+    hangul: bool,
+    latin: bool,
+}
+
+fn session_title_user_script(messages: &[crate::ai::history::Message]) -> Option<UserTitleScripts> {
+    let text = messages
+        .iter()
+        .filter(|message| message.role == "user")
+        .filter(|message| !is_runtime_synthetic_user_message(message))
+        .map(|message| session_title_text_content(&message.content))
+        .filter(|text| !crate::ai::history::is_command_only_user_text(text))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let counts = TitleScriptCounts::of(&text);
+    let scripts = UserTitleScripts {
+        han: counts.han >= 2 || counts.kana > 0,
+        kana: counts.kana > 0,
+        hangul: counts.hangul > 0,
+        latin: counts.latin >= 3,
+    };
+    (scripts.han || scripts.kana || scripts.hangul || scripts.latin).then_some(scripts)
+}
+
+/// True only for a pure wrong-script title: it has letters, and none of them
+/// belong to a script family the user writes in. A French title for a French
+/// user and a Japanese title for a Japanese user share the user's script and
+/// pass; a Chinese-script-only title for an English user does not.
+fn title_script_mismatch(title: &str, user: &UserTitleScripts) -> bool {
+    let title = TitleScriptCounts::of(title);
+    let shares_script = (title.han > 0 && user.han)
+        || (title.kana > 0 && user.kana)
+        || (title.hangul > 0 && user.hangul)
+        || (title.latin > 0 && user.latin);
+    title.has_letters() && !shares_script
+}
+
 /// Archive pointers are recovery metadata, not session-title material.
 fn is_preserved_content_message(text: &str) -> bool {
     is_preserved_user_or_image_stub(text.trim_start())
@@ -562,6 +640,104 @@ fn compact_session_title_transcript(dialog: &[String]) -> String {
 mod session_title_tests {
     use super::*;
     use crate::ai::history::Message;
+
+    fn title_user_message(content: &str) -> Message {
+        Message {
+            role: "user".to_string(),
+            content: Value::String(content.to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    #[test]
+    fn title_user_script_is_detected_by_script_not_language() {
+        // Latin-script languages share one family, so a French prompt is not
+        // English; Han plus Kana is Japanese, not Chinese; Hangul is Korean.
+        // Only the script can be told apart reliably, so that is all the gate
+        // learns.
+        let script = |content: &str| session_title_user_script(&[title_user_message(content)]);
+        let latin_only = UserTitleScripts {
+            latin: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            script("why does the retry loop stop after success?"),
+            Some(latin_only.clone())
+        );
+        assert_eq!(
+            script("Pourquoi la boucle de nouvelle tentative s'arrête-t-elle ?"),
+            Some(latin_only)
+        );
+        assert_eq!(
+            script("修复 /bg 相关的问题"),
+            Some(UserTitleScripts {
+                han: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            script("再試行ループはなぜ成功後に停止するのか？"),
+            Some(UserTitleScripts {
+                han: true,
+                kana: true,
+                ..Default::default()
+            })
+        );
+        // Kana alone still implies Han: a kanji-only title is valid Japanese.
+        assert_eq!(
+            script("なにこれ？"),
+            Some(UserTitleScripts {
+                han: true,
+                kana: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            script("재시도 루프가 성공 후 왜 멈추나요?"),
+            Some(UserTitleScripts {
+                hangul: true,
+                ..Default::default()
+            })
+        );
+        // A command-only transcript has no script to gate against.
+        assert_eq!(script("/cd src"), None);
+    }
+
+    #[test]
+    fn only_pure_wrong_script_titles_are_rejected() {
+        let user = |content: &str| {
+            session_title_user_script(&[title_user_message(content)]).expect("user script")
+        };
+        // English user: a Chinese-script-only title is wrong-script.
+        let english = user("why does the retry loop stop after success?");
+        assert!(title_script_mismatch("修复重试循环", &english));
+        assert!(!title_script_mismatch("Fix retry loop", &english));
+        // French user: a French title shares the Latin script and must pass.
+        let french = user("Pourquoi la boucle de nouvelle tentative s'arrête-t-elle ?");
+        assert!(!title_script_mismatch(
+            "Réparer la boucle de nouvelle tentative",
+            &french
+        ));
+        assert!(title_script_mismatch("修复重试循环", &french));
+        // Chinese user: a Latin-only title is wrong-script; mixed is fine.
+        let chinese = user("修复 /bg 相关的问题");
+        assert!(title_script_mismatch("Fix retry loop", &chinese));
+        assert!(!title_script_mismatch("修复 /bg 确认", &chinese));
+        // Japanese user: kanji, kana, or both are all valid Japanese titles.
+        let japanese = user("再試行ループはなぜ成功後に停止するのか？");
+        assert!(!title_script_mismatch("再試行ループの停止原因", &japanese));
+        assert!(!title_script_mismatch("リトライループの修正", &japanese));
+        assert!(!title_script_mismatch("再試行停止", &japanese));
+        assert!(title_script_mismatch("Fix retry loop", &japanese));
+        // Korean user: a Hangul title passes.
+        let korean = user("재시도 루프가 성공 후 왜 멈추나요?");
+        assert!(!title_script_mismatch("재시도 루프 수정", &korean));
+        assert!(title_script_mismatch("Fix retry loop", &korean));
+        // A letterless title has no script to be wrong in.
+        assert!(!title_script_mismatch("2024", &chinese));
+    }
 
     #[test]
     fn middle_keypoints_keep_role_provenance() {
@@ -957,9 +1133,12 @@ pub(crate) async fn generate_session_title_with_context(
     }
 
     let transcript = compact_session_title_transcript(&dialog);
+    let user_script = session_title_user_script(messages);
 
+    // The language policy lives in the system prompt alone; the user turn
+    // carries only the transcript, so no per-request language label can
+    // misname a French or Japanese conversation.
     let system_prompt = include_str!("prompts/session_title.md");
-
     let user_prompt = format!("Conversation:\n\n{transcript}\n\nGenerate the title:");
 
     let control_model = control_model_for_aux_tasks_from(ctx.config, current_model);
@@ -1059,6 +1238,17 @@ pub(crate) async fn generate_session_title_with_context(
 
     // Share the Unicode character cap and ellipsis with persisted title previews.
     let result = crate::ai::history::normalize_generated_session_title(&cleaned);
+
+    if let Some(user_script) = user_script.as_ref()
+        && title_script_mismatch(&result, user_script)
+    {
+        record_title_failure(
+            ctx,
+            "script_mismatch",
+            &format!("{user_script:?}: {result}"),
+        );
+        return None;
+    }
 
     Some(result)
 }

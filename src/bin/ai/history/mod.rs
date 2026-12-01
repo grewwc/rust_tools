@@ -72,6 +72,9 @@ pub(in crate::ai) use sessions::{
     PruneSessionDeleteResult, SessionInfo, SessionServeConfig, SessionStore, SessionTitle,
     SessionTitleOrigin, with_sessions_lifecycle_lock,
 };
+pub(in crate::ai) use sessions::{
+    extract_first_sentence, is_question_session_title, summarize_first_prompt,
+};
 pub(in crate::ai) use sessions::{is_command_only_user_text, is_slash_command_text};
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::MarkMessageUpdate;
@@ -343,15 +346,14 @@ pub(in crate::ai) use task_evidence::{
 #[allow(unused_imports)]
 pub(in crate::ai) use types::{
     CODE_INSPECTION_MEMORY_PREFIX, COLON, CURRENT_USER_INPUT_CLOSE, CURRENT_USER_INPUT_OPEN,
-    MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage,
-    ToolExecutionOutcome, attach_request_reminder, clear_runtime_message_metadata,
-    has_runtime_message_metadata, is_code_inspection_memory_text,
-    is_retired_change_set_metadata,
-    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message,
-    is_side_note_message, is_user_input_message, last_real_user_index,
-    prepend_request_reminder, redact_inline_image_data, request_error_detail,
-    request_error_message, request_reminder, runtime_derived_assistant_message,
-    runtime_synthetic_user_message, user_input_turn_count, wrap_current_user_input,
+    MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage, ToolExecutionOutcome,
+    attach_request_reminder, clear_runtime_message_metadata, has_runtime_message_metadata,
+    is_code_inspection_memory_text, is_retired_change_set_metadata,
+    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message, is_side_note_message,
+    is_user_input_message, last_real_user_index, prepend_request_reminder,
+    redact_inline_image_data, request_error_detail, request_error_message, request_reminder,
+    runtime_derived_assistant_message, runtime_synthetic_user_message, user_input_turn_count,
+    wrap_current_user_input,
 };
 
 pub(in crate::ai) const ROLE_SYSTEM: &str = types::ROLE_SYSTEM;
@@ -2621,7 +2623,8 @@ mod tests {
         // Every real user turn carries the projection-only envelope.
         let enveloped = |message: &Message| {
             let mut enveloped = message.clone();
-            enveloped.content = crate::ai::history::wrap_current_user_input(enveloped.content.clone());
+            enveloped.content =
+                crate::ai::history::wrap_current_user_input(enveloped.content.clone());
             enveloped
         };
         for expected in [
