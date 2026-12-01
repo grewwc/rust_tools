@@ -464,22 +464,34 @@ fn normalize_messages_preserves_orphan_tool_evidence_and_strips_broken_tool_call
 
     let normalized = normalize_messages_for_request(&messages);
 
-    assert_eq!(normalized.len(), 4);
+    assert_eq!(normalized.len(), 6);
     assert_eq!(normalized[0].role, "system");
     assert_eq!(normalized[1].role, "user");
     assert_eq!(normalized[2].role, "assistant");
     assert_eq!(normalized[2].content.as_str(), Some("later answer"));
+    // The orphan's evidence is runtime-derived assistant context: a user
+    // handoff introduces it and, with nothing following, a user turn closes it.
     assert_eq!(normalized[3].role, "user");
-    assert!(normalized[3].content.as_str().is_some_and(|text| {
+    assert_eq!(
+        normalized[3].content.as_str(),
+        Some(super::super::normalize::DERIVED_CONTEXT_HANDOFF)
+    );
+    assert_eq!(normalized[4].role, "assistant");
+    assert!(normalized[4].content.as_str().is_some_and(|text| {
         text.starts_with(super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER)
             && text.contains("- tool_call_id=call_1: stale tool output")
     }));
+    assert_eq!(normalized[5].role, "user");
+    assert_eq!(
+        normalized[5].content.as_str(),
+        Some(super::super::normalize::DERIVED_CONTEXT_RETURN)
+    );
     assert!(
         normalized
             .iter()
             .all(|message| message.tool_calls.is_none())
     );
-    assert_eq!(normalized[3].reasoning_content, None);
+    assert_eq!(normalized[4].reasoning_content, None);
     assert!(normalized.iter().all(|message| message.role != "tool"));
 }
 
@@ -581,15 +593,26 @@ fn normalize_messages_preserves_standalone_tool_runs_in_place_with_bounded_evide
     let normalized = normalize_messages_for_request(&messages);
 
     assert_eq!(messages, original);
+    // Each orphan run keeps its position as handoff, derived note, closing turn.
     assert_eq!(
         normalized
             .iter()
             .map(|message| message.role.as_str())
             .collect::<Vec<_>>(),
-        vec!["system", "user", "user", "assistant", "user"]
+        vec![
+            "system",
+            "user",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+            "assistant",
+            "user",
+        ]
     );
-    assert_eq!(normalized[3], original[12]);
-    let first = normalized[2].content.as_str().unwrap();
+    assert_eq!(normalized[5], original[12]);
+    let first = normalized[3].content.as_str().unwrap();
     assert!(first.starts_with(super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER));
     assert!(first.contains("- tool_call_id=unknown: evidence-0"));
     assert!(first.contains("- tool_call_id=unknown: evidence-2"));
@@ -607,7 +630,7 @@ fn normalize_messages_preserves_standalone_tool_runs_in_place_with_bounded_evide
     );
     assert!(!first.contains("evidence-8"));
     assert!(!first.contains("evidence-9"));
-    let tail = normalized[4].content.as_str().unwrap();
+    let tail = normalized[7].content.as_str().unwrap();
     assert!(tail.contains("- tool_call_id=tail-0: tail-evidence-0"));
     assert!(tail.contains("- tool_call_id=tail-1: tail-evidence-1"));
     assert!(
@@ -618,20 +641,23 @@ fn normalize_messages_preserves_standalone_tool_runs_in_place_with_bounded_evide
 }
 
 #[test]
-fn normalize_messages_keeps_one_user_note_for_a_blank_standalone_tool_run() {
+fn normalize_messages_keeps_one_evidence_note_for_a_blank_standalone_tool_run() {
     let messages = vec![
         normalization_text_message("user", "question"),
         normalization_text_message("tool", "   "),
         normalization_text_message("tool", ""),
     ];
     let normalized = normalize_messages_for_request(&messages);
-    assert_eq!(normalized.len(), 2);
+    // One derived note for the whole run, framed by the handoff pair.
+    assert_eq!(normalized.len(), 4);
     assert_eq!(normalized[1].role, "user");
-    let text = normalized[1].content.as_str().unwrap();
+    assert_eq!(normalized[2].role, "assistant");
+    let text = normalized[2].content.as_str().unwrap();
     assert!(text.starts_with(super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER));
     assert!(text.contains("reason: tool outputs had no adjacent assistant tool_calls"));
     assert!(!text.contains("- tool_call_id="));
-    assert_eq!(normalized[1].reasoning_content, None);
+    assert_eq!(normalized[2].reasoning_content, None);
+    assert_eq!(normalized[3].role, "user");
 }
 
 #[test]
@@ -670,7 +696,7 @@ fn normalize_messages_preserves_adjacent_unmatched_evidence_after_matched_result
     let normalized = normalize_messages_for_request(&messages);
 
     assert_eq!(messages, original);
-    assert_eq!(normalized.len(), 6);
+    assert_eq!(normalized.len(), 7);
     assert_eq!(
         normalized[2]
             .tool_calls
@@ -682,8 +708,14 @@ fn normalize_messages_preserves_adjacent_unmatched_evidence_after_matched_result
         vec!["paired"]
     );
     assert_eq!(normalized[3], original[4]);
+    // A real user turn follows, so the derived note needs no closing turn.
     assert_eq!(normalized[4].role, "user");
-    let note = normalized[4].content.as_str().unwrap();
+    assert_eq!(
+        normalized[4].content.as_str(),
+        Some(super::super::normalize::DERIVED_CONTEXT_HANDOFF)
+    );
+    assert_eq!(normalized[5].role, "assistant");
+    let note = normalized[5].content.as_str().unwrap();
     assert!(note.starts_with(super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER));
     assert!(note.contains("- tool_call_id=extra: unmatched evidence"));
     assert!(note.contains("- tool_call_id=paired: duplicate evidence"));
@@ -694,7 +726,7 @@ fn normalize_messages_preserves_adjacent_unmatched_evidence_after_matched_result
         crate::ai::history::CURRENT_USER_INPUT_OPEN,
         crate::ai::history::CURRENT_USER_INPUT_CLOSE
     ));
-    assert_eq!(normalized[5], expected_current);
+    assert_eq!(normalized[6], expected_current);
     assert_eq!(
         normalized
             .iter()
