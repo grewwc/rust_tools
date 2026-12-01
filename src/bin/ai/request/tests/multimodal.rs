@@ -312,8 +312,10 @@ fn normalize_messages_drops_path_like_historical_tool_call_names() {
         })
     }));
     assert!(normalized.iter().all(|message| message.role != "tool"));
+    // The orphaned output survives as runtime-derived assistant context, never
+    // as a user turn.
     assert!(normalized.iter().any(|message| {
-        message.role == "user"
+        message.role == "assistant"
             && message.content.as_str().is_some_and(|content| {
                 content
                     .starts_with(super::super::normalize::HISTORICAL_TOOL_EVIDENCE_CONTEXT_HEADER)

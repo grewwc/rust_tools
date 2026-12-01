@@ -97,6 +97,10 @@ fn persisted_user_turn_message(
     }
 }
 
+/// Points the model back at the current task after a stale tool loop. The anchor
+/// is the last `<current_user_input>` envelope, never the final `role=user`
+/// message: image turns and side notes append runtime-synthesized user messages
+/// after the task, so the final user turn is often a runtime note, not the task.
 fn build_user_redirect_reminder(question: &str) -> Option<Message> {
     if question.trim().is_empty() {
         return None;
@@ -105,7 +109,7 @@ fn build_user_redirect_reminder(question: &str) -> Option<Message> {
         role: ROLE_INTERNAL_NOTE.to_string(),
         content: Value::String(
             "Turn redirect: the previous turn ended in tool calls without a final text response.\n\
-             - The final `role=user` message in this request is the current task. Read its exact content there; it is intentionally not copied into this system note.\n\
+             - The last `<current_user_input>` envelope in this request is the current task. Read its exact content there; it is intentionally not copied into this system note.\n\
              - Do not blindly resume the stale unfinished tool plan or repeat equivalent calls.\n\
              - Reuse relevant verified evidence from history. Re-check only when evidence is stale, missing, or contradicted by the current user message."
                 .to_string(),
@@ -1606,7 +1610,13 @@ mod tests {
 
         let normalized = crate::ai::request::normalize_messages_for_request_for_test(&messages);
         let system = normalized[0].content.as_str().expect("system text");
-        assert!(system.contains("final `role=user` message"));
+        assert!(
+            system.contains(
+                "last `<current_user_input>` envelope in this request is the current task"
+            )
+        );
+        // The anchor is the envelope, never the final `role=user` message.
+        assert!(!system.contains("final `role=user` message"));
         assert!(system.contains("Do not blindly resume"));
         assert!(system.contains("Reuse relevant verified evidence"));
         assert!(!system.contains(user_text));
@@ -1623,6 +1633,163 @@ mod tests {
             crate::ai::history::CURRENT_USER_INPUT_CLOSE
         );
         assert_eq!(current_user.content.as_str(), Some(enveloped.as_str()));
+    }
+
+    fn plain_message(role: &str, content: Value) -> Message {
+        Message {
+            role: role.to_string(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    /// Index of the last message whose content opens the genuine envelope, for
+    /// both string content and content-block arrays.
+    fn last_envelope_index(normalized: &[Message]) -> usize {
+        let opens_envelope = |message: &Message| match &message.content {
+            Value::String(text) => text.starts_with(crate::ai::history::CURRENT_USER_INPUT_OPEN),
+            Value::Array(parts) => {
+                parts
+                    .first()
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
+                    == Some(crate::ai::history::CURRENT_USER_INPUT_OPEN)
+            }
+            _ => false,
+        };
+        normalized
+            .iter()
+            .rposition(opens_envelope)
+            .expect("envelope carrier")
+    }
+
+    #[test]
+    fn user_redirect_reminder_anchors_the_last_envelope_not_the_final_user_message() {
+        // A runtime-synthesized note after the current task (side note, evidence
+        // handoff) is the final `role=user` message. The redirect must still
+        // point at the last real envelope, which carries the user's task.
+        let user_text = "Summarize the verified findings so far.";
+        let side_note_text =
+            "[side-note from=user ts=1] Live guidance (side-note) from user: keep it brief.";
+        let reminder = build_user_redirect_reminder(user_text).expect("redirect reminder");
+        let messages = vec![
+            plain_message("system", Value::String("base system".to_string())),
+            reminder,
+            plain_message("user", Value::String(user_text.to_string())),
+            crate::ai::history::runtime_synthetic_user_message(Value::String(
+                side_note_text.to_string(),
+            )),
+        ];
+
+        let normalized = crate::ai::request::normalize_messages_for_request_for_test(&messages);
+        let system = normalized[0].content.as_str().expect("system text");
+        assert!(
+            system.contains(
+                "last `<current_user_input>` envelope in this request is the current task"
+            )
+        );
+        assert!(!system.contains("final `role=user` message"));
+        assert!(!system.contains(user_text));
+        assert!(!system.contains(side_note_text));
+
+        // The redirect note merges into the system message, so the projection is
+        // system, enveloped task, synthetic note. The final `role=user` message
+        // is the synthetic note, outside any envelope.
+        assert_eq!(normalized.len(), 3);
+        let (final_user_index, final_user) = normalized
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, message)| message.role == "user")
+            .expect("final user message");
+        assert_eq!(final_user_index, 2);
+        assert_eq!(
+            final_user.content,
+            Value::String(side_note_text.to_string())
+        );
+        assert!(
+            !final_user
+                .content
+                .as_str()
+                .unwrap()
+                .starts_with(crate::ai::history::CURRENT_USER_INPUT_OPEN)
+        );
+
+        // The last envelope, which is the redirect's anchor, is the real task.
+        let anchor = last_envelope_index(&normalized);
+        assert_eq!(anchor, 1);
+        assert_ne!(
+            anchor, final_user_index,
+            "the anchor must not be the final role=user message"
+        );
+        let enveloped = format!(
+            "{}\n{user_text}\n{}",
+            crate::ai::history::CURRENT_USER_INPUT_OPEN,
+            crate::ai::history::CURRENT_USER_INPUT_CLOSE
+        );
+        assert_eq!(
+            normalized[anchor].content.as_str(),
+            Some(enveloped.as_str())
+        );
+    }
+
+    #[test]
+    fn user_redirect_reminder_anchors_the_envelope_on_image_turns() {
+        // Turn preparation appends the image handling protocol as its own
+        // runtime-synthesized user message after the image-bearing task, so the
+        // final `role=user` message is the protocol note, not the task.
+        let user_text = "分析这张图";
+        let image = serde_json::json!({"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}});
+        let reminder = build_user_redirect_reminder(user_text).expect("redirect reminder");
+        let mut messages = vec![
+            plain_message("system", Value::String("base system".to_string())),
+            reminder,
+            plain_message(
+                "user",
+                serde_json::json!([{ "type": "text", "text": user_text }, image]),
+            ),
+        ];
+        assert!(crate::ai::request::push_digest_instruction_message(
+            &mut messages
+        ));
+
+        let normalized = crate::ai::request::normalize_messages_for_request_for_test(&messages);
+        // The redirect note merges into the system message.
+        assert_eq!(normalized.len(), 3);
+        let system = normalized[0].content.as_str().expect("system text");
+        assert!(
+            system.contains(
+                "last `<current_user_input>` envelope in this request is the current task"
+            )
+        );
+        assert!(!system.contains("final `role=user` message"));
+        assert!(!system.contains(user_text));
+        // The envelope wraps the image-bearing task; the protocol note follows it
+        // as the final user turn, outside any envelope.
+        let anchor = last_envelope_index(&normalized);
+        assert_eq!(anchor, 1);
+        let Value::Array(parts) = &normalized[anchor].content else {
+            panic!("array content expected");
+        };
+        assert_eq!(
+            parts.first().and_then(|part| part.get("text")),
+            Some(&Value::String(
+                crate::ai::history::CURRENT_USER_INPUT_OPEN.to_string()
+            ))
+        );
+        assert_eq!(parts[1]["text"], user_text);
+        assert_eq!(parts[2], image);
+        let protocol_note = normalized.last().unwrap();
+        assert_eq!(protocol_note.role, "user");
+        assert!(
+            !protocol_note
+                .content
+                .as_str()
+                .unwrap()
+                .starts_with(crate::ai::history::CURRENT_USER_INPUT_OPEN)
+        );
     }
 
     #[test]
