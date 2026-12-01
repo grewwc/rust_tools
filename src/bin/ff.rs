@@ -9,8 +9,13 @@ mod output;
 mod search;
 
 fn main() {
-    let Some(opts) = cli::parse_from_env() else {
-        return;
+    let opts = match cli::parse_from_env() {
+        Ok(Some(opts)) => opts,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("ff: {e} (see -h)");
+            std::process::exit(2);
+        }
     };
 
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()

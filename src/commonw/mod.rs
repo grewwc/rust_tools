@@ -102,13 +102,18 @@ pub fn half_parallelism() -> usize {
         .max(1)
 }
 
-/// 文件遍历时应当整体跳过的目录名（构建产物 / 依赖缓存 / VCS 元信息）。
+/// Directory names that file walkers should skip entirely (build output,
+/// dependency caches, VCS metadata).
 ///
-/// 这些目录通常体积巨大且不含用户源码，扫描进去会让 search/glob 类工具
-/// 单线程吃满 CPU（典型如 `target/`、`node_modules/`）。各处 walker /
-/// glob 后处理都应统一调用 [`is_skip_dir`] 过滤。
+/// These directories are usually huge and hold no user source code, so
+/// scanning into them makes search/glob tools burn a full core (typically
+/// `target/`, `node_modules/`). Every walker and glob post-filter should
+/// route through [`is_skip_dir`] so the list stays in one place.
 pub const SKIP_DIRS: &[&str] = &[
     ".git",
+    ".svn",
+    ".hg",
+    "CVS",
     "node_modules",
     "target",
     "__pycache__",
@@ -125,13 +130,13 @@ pub const SKIP_DIRS: &[&str] = &[
     ".cargo",
 ];
 
-/// 判断目录名是否在 [`SKIP_DIRS`] 黑名单中。
+/// Whether a directory name is on the [`SKIP_DIRS`] list.
 #[inline]
 pub fn is_skip_dir(name: &str) -> bool {
     SKIP_DIRS.iter().any(|d| *d == name)
 }
 
-/// 判断给定路径中是否含有任何 [`SKIP_DIRS`] 段；用于 glob 结果后置过滤。
+/// Whether any segment of `path` is on [`SKIP_DIRS`]; used to post-filter glob results.
 pub fn path_contains_skip_dir(path: &std::path::Path) -> bool {
     use std::path::Component;
     path.components().any(|c| match c {

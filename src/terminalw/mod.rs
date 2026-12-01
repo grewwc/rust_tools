@@ -69,7 +69,7 @@ pub mod parser;
 pub mod utils;
 
 // Re-export commonly used types and functions
-pub use filepath::{glob_case_insensitive, glob_paths};
+pub use filepath::{glob_case_insensitive, glob_paths, glob_regex, glob_suffix_regex};
 pub use find::{
     CHECK_EXTENSION, COUNT, EXCLUDE, EXTENSIONS, FILE_NAMES_NOT_CHECK, FILE_NAMES_TO_CHECK,
     MAX_LEVEL, NUM_PRINT, SyncSet, VERBOSE, WaitGroup, change_threads, find,
