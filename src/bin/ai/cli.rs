@@ -43,6 +43,10 @@ pub(super) struct ParsedCli {
     /// Enabled via `--interactive` / `-i`; when combined with `-ns`, every later
     /// turn continues with notebook retrieval Q&A.
     pub(super) interactive: bool,
+    /// Whether this invocation runs one positional prompt and exits. Cached at
+    /// parse time for the one-shot reasoning-effort default; forked child apps
+    /// clear it because delegated work resolves its own defaults.
+    pub(super) one_shot_prompt: bool,
     /// Session-level override of the reasoning effort tier. Semantics:
     /// - `None`: resolve the default from the active agent and model registry;
     /// - `Some(Some(level))`: request that `ReasoningEffort` tier;
@@ -754,6 +758,16 @@ fn extract_add_dir_args(argv: &mut Vec<String>) -> Result<Vec<PathBuf>, String> 
 }
 
 impl ParsedCli {
+    /// Whether this invocation runs a single positional prompt and exits.
+    ///
+    /// `-ns` without substantive query content automatically enters interactive
+    /// memo search instead of a one-shot retrieval.
+    pub(super) fn one_shot_prompt_mode(&self) -> bool {
+        !self.interactive
+            && !self.args.is_empty()
+            && !(self.note_search && !self.args.iter().any(|arg| !arg.trim().is_empty()))
+    }
+
     /// Resolve once against the startup cwd; later `/cd` calls never rebase these roots.
     pub(super) fn validate_add_dirs(&mut self) -> Result<(), String> {
         if self.add_dirs.is_empty() {
@@ -805,6 +819,7 @@ impl Default for ParsedCli {
             help: false,
             version: false,
             interactive: false,
+            one_shot_prompt: false,
             reasoning_effort_override: None,
             thinking_disabled_override: false,
             max_tokens_override: None,
@@ -1087,6 +1102,7 @@ pub(super) fn try_parse_cli_args(args: impl Iterator<Item = String>) -> Result<P
     // argv order after any positional parsed from the option region.
     cli.args = parser.positional_args(false);
     cli.args.extend(verbatim);
+    cli.one_shot_prompt = cli.one_shot_prompt_mode();
 
     cli.validate_add_dirs()?;
     Ok(cli)

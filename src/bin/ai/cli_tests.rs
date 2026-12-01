@@ -996,3 +996,20 @@ fn model_selector_words_use_user_facing_selectors() {
         );
     }
 }
+
+#[test]
+fn one_shot_prompt_mode_tracks_positional_prompt_invocations() {
+    let prompt = |extra: &[&str]| {
+        let mut argv = vec!["a"];
+        argv.extend_from_slice(extra);
+        argv.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert!(super::parse_cli_args(prompt(&["explain this"]).into_iter()).one_shot_prompt);
+    assert!(!super::parse_cli_args(prompt(&[]).into_iter()).one_shot_prompt);
+    assert!(!super::parse_cli_args(prompt(&["-i", "explain this"]).into_iter()).one_shot_prompt);
+    // `-ns` without substantive content opens interactive memo search; a query
+    // keeps the one-shot retrieval path.
+    assert!(!super::parse_cli_args(prompt(&["-ns"]).into_iter()).one_shot_prompt);
+    assert!(!super::parse_cli_args(prompt(&["-ns", "  "]).into_iter()).one_shot_prompt);
+    assert!(super::parse_cli_args(prompt(&["-ns", "meeting notes"]).into_iter()).one_shot_prompt);
+}

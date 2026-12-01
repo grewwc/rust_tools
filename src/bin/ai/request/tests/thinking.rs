@@ -232,6 +232,68 @@ fn effort_defaults_to_registry_when_no_override() {
 }
 
 #[test]
+fn one_shot_prompt_defaults_to_medium_effort() {
+    assert_eq!(
+        super::super::reasoning::one_shot_default_effort_from_parts(
+            true,
+            false,
+            Some(ReasoningEffort::Max),
+        ),
+        Some(ReasoningEffort::Medium),
+    );
+    // A model without a declared registry default keeps sending no field, and
+    // interactive turns plus serve chat children keep the registry tier.
+    assert_eq!(
+        super::super::reasoning::one_shot_default_effort_from_parts(true, false, None),
+        None,
+    );
+    assert_eq!(
+        super::super::reasoning::one_shot_default_effort_from_parts(
+            false,
+            false,
+            Some(ReasoningEffort::Max),
+        ),
+        Some(ReasoningEffort::Max),
+    );
+    assert_eq!(
+        super::super::reasoning::one_shot_default_effort_from_parts(
+            true,
+            true,
+            Some(ReasoningEffort::Max),
+        ),
+        Some(ReasoningEffort::Max),
+    );
+}
+
+#[test]
+fn one_shot_app_resolution_keeps_override_and_sharp_precedence() {
+    let Some(model) = super::common::first_model_key_where(|m| m.reasoning_effort.is_some()) else {
+        return;
+    };
+    let mut app = test_app();
+    app.cli.one_shot_prompt = true;
+    assert_eq!(
+        super::super::reasoning::resolve_reasoning_effort(&app, &model),
+        Some(ReasoningEffort::Medium),
+    );
+    assert_eq!(
+        super::super::reasoning::reasoning_effort_display_label(&app, &model),
+        "medium",
+    );
+    app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
+    assert_eq!(
+        super::super::reasoning::resolve_reasoning_effort(&app, &model),
+        Some(ReasoningEffort::High),
+    );
+    app.cli.reasoning_effort_override = None;
+    app.current_agent = "sharp".to_string();
+    assert_eq!(
+        super::super::reasoning::resolve_reasoning_effort(&app, &model),
+        Some(ReasoningEffort::Low),
+    );
+}
+
+#[test]
 fn sharp_agent_implies_low_effort_from_live_agent() {
     // Derive sharp's implied effort from the current agent so switching agents
     // cannot retain its default.

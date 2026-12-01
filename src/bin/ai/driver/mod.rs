@@ -282,10 +282,7 @@ fn one_shot_cli_mode(cli: &cli::ParsedCli) -> bool {
     // `a -ns` with no real content falls into interactive mode automatically (same as
     // `-ns -i`), so it is not one-shot; otherwise it would trigger one-shot cleanup
     // semantics (delete session on exit, no resume after failure, etc.).
-    if note_search::note_search_interactive_mode(cli) {
-        return false;
-    }
-    !cli.args.is_empty() && !cli.interactive
+    cli.one_shot_prompt_mode()
 }
 
 fn can_flush_foreground_side_notes(

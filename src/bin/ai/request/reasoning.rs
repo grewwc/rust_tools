@@ -986,8 +986,11 @@ pub(crate) fn model_effort_graded_from_parts(
 /// 2. The sharp agent's implied `low` (derived from the live `current_agent`,
 ///    so `/agent` switches and startup fallbacks take effect with no state
 ///    sync — an explicit override above always wins over it);
-/// 3. The model registry ([models/](../../../../models)) default `reasoning_effort`;
-/// 4. `None` -- no field injected, server default applies.
+/// 3. For a CLI one-shot prompt (`a <prompt>`), `medium` when the model
+///    declares an effort default; a single request should not inherit a
+///    `max`/`xhigh` registry tier by accident;
+/// 4. The model registry ([models/](../../../../models)) default `reasoning_effort`;
+/// 5. `None` -- no field injected, server default applies.
 ///
 /// An explicit "off" (`Some(None)`) is treated as a request to actually turn
 /// thinking off. Per-vendor adaptation, driven by the dialect's declared off
@@ -1006,8 +1009,33 @@ pub(crate) fn resolve_reasoning_effort(app: &App, model: &str) -> Option<Reasoni
         &app.current_agent,
         model_thinking_off_capability(model),
         models::enable_thinking(model),
+        effective_default_effort(app, model),
+    )
+}
+
+/// Apply the CLI one-shot default on top of the model registry effort.
+///
+/// Serve chat turns keep the registry/default label the web header shows, and
+/// models that declare no effort default keep sending no field.
+fn effective_default_effort(app: &App, model: &str) -> Option<ReasoningEffort> {
+    one_shot_default_effort_from_parts(
+        app.cli.one_shot_prompt,
+        crate::ai::background::is_serve_child(),
         models::default_reasoning_effort(model),
     )
+}
+
+/// Registry-free core of [`effective_default_effort`].
+pub(crate) fn one_shot_default_effort_from_parts(
+    one_shot_prompt: bool,
+    serve_child: bool,
+    default_effort: Option<ReasoningEffort>,
+) -> Option<ReasoningEffort> {
+    if one_shot_prompt && !serve_child && default_effort.is_some() {
+        Some(ReasoningEffort::Medium)
+    } else {
+        default_effort
+    }
 }
 
 /// Registry-free core of [`resolve_reasoning_effort`]: identical priority
@@ -1102,7 +1130,7 @@ pub(crate) fn reasoning_effort_display_label(app: &App, model: &str) -> &'static
         &app.current_agent,
         model_thinking_off_capability(model),
         models::enable_thinking(model),
-        models::default_reasoning_effort(model),
+        effective_default_effort(app, model),
     )
 }
 

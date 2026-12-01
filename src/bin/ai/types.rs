@@ -149,10 +149,12 @@ impl App {
     /// Child work has an independent reasoning context. The foreground's
     /// `reasoning_effort_override = Some(None)` disables thinking, so inheriting
     /// it would suppress delegated reasoning. Also clear turn-scoped
-    /// `thinking_disabled_override` so the child resolves its own defaults.
+    /// `thinking_disabled_override` and the parent's one-shot default so the
+    /// child resolves its own defaults.
     fn reset_child_reasoning_controls(app: &mut Self) {
         app.cli.reasoning_effort_override = None;
         app.cli.thinking_disabled_override = false;
+        app.cli.one_shot_prompt = false;
     }
 }
 

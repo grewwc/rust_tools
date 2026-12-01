@@ -186,6 +186,7 @@ fn default_cli() -> ParsedCli {
         help: false,
         version: false,
         interactive: false,
+        one_shot_prompt: false,
         reasoning_effort_override: None,
         thinking_disabled_override: false,
         max_tokens_override: None,
