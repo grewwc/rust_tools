@@ -812,21 +812,15 @@ pub fn all() -> Vec<&'static ModelDef> {
 }
 
 pub fn find_by_name(name: &str) -> Option<&'static ModelDef> {
-    let state = registry_state().ok()?;
-    let name_lower = lookup_key(name);
-
-    if let Some(&i) = state.user_by_name.get_ref(&name_lower) {
-        return Some(&state.user_models[i]);
-    }
-
-    state
-        .builtin_by_name
-        .get_ref(&name_lower)
-        .map(|&i| &state.builtin_models[i])
+    find_name_in(registry_state().ok()?, name)
 }
 
 pub fn find_by_key(key: &str) -> Option<&'static ModelDef> {
-    let state = registry_state().ok()?;
+    find_key_in(registry_state().ok()?, key)
+}
+
+/// Key-index lookup inside one snapshot; user entries shadow builtin entries.
+fn find_key_in<'a>(state: &'a RegistryState, key: &str) -> Option<&'a ModelDef> {
     let key_lower = lookup_key(key);
 
     if let Some(&i) = state.user_by_key.get_ref(&key_lower) {
@@ -839,10 +833,138 @@ pub fn find_by_key(key: &str) -> Option<&'static ModelDef> {
         .map(|&i| &state.builtin_models[i])
 }
 
+/// Name-index lookup inside one snapshot; user entries shadow builtin entries.
+fn find_name_in<'a>(state: &'a RegistryState, name: &str) -> Option<&'a ModelDef> {
+    let name_lower = lookup_key(name);
+
+    if let Some(&i) = state.user_by_name.get_ref(&name_lower) {
+        return Some(&state.user_models[i]);
+    }
+
+    state
+        .builtin_by_name
+        .get_ref(&name_lower)
+        .map(|&i| &state.builtin_models[i])
+}
+
+/// Resolve by key index first, then by name index. Both lookups run on one
+/// registry snapshot: a second `registry_state` call would re-stat both
+/// registry directories and could observe a different registry than the key
+/// lookup did.
 pub fn find_by_identifier(identifier: &str) -> Option<&'static ModelDef> {
     let trimmed = identifier.trim();
     if trimmed.is_empty() {
         return None;
     }
-    find_by_key(trimmed).or_else(|| find_by_name(trimmed))
+    let state = registry_state().ok()?;
+    find_key_in(state, trimmed).or_else(|| find_name_in(state, trimmed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// Registry entry whose `name` is absent from the key index, so the name
+    /// fallback is its only resolution path.
+    const NAME_ONLY_KEY: &str = "hermetic-name-fallback";
+    const NAME_ONLY_NAME: &str = "Hermetic Name Fallback Fixture";
+
+    /// Points `HOME` at a scratch tree until dropped, so `expanduser("~/.config/...")`
+    /// resolves there instead of the developer's real registry. Restores the previous
+    /// value on drop, so a failed assertion cannot leak the scratch home into later
+    /// tests. Declare it after the `ENV_LOCK` guard so the restore stays serialized.
+    struct FakeHome(Option<OsString>);
+
+    impl FakeHome {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os("HOME");
+            // SAFETY: the caller holds `ENV_LOCK`, which serializes environment mutation.
+            unsafe { std::env::set_var("HOME", home) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for FakeHome {
+        fn drop(&mut self) {
+            // SAFETY: dropped before the caller releases `ENV_LOCK`.
+            match &self.0 {
+                Some(previous) => unsafe { std::env::set_var("HOME", previous) },
+                None => unsafe { std::env::remove_var("HOME") },
+            }
+        }
+    }
+
+    /// A `name` that is absent from the key index must resolve through the
+    /// name fallback to the entry `find_by_name` returns, while unknown and
+    /// blank identifiers stay unresolved. The registry is a fixture under a
+    /// scratch `HOME`, so the outcome never depends on the developer's real
+    /// `~/.config/rust_tools/models` or on which builtin entries exist.
+    #[test]
+    fn identifier_falls_back_to_name_and_rejects_unknown() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let root = std::env::temp_dir().join(format!(
+            "rust_tools_model_names_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let models_dir = root.join(".config/rust_tools/models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let fixture_path = models_dir.join("name_only.json");
+        let fixture = serde_json::json!({
+            "key": NAME_ONLY_KEY,
+            "name": NAME_ONLY_NAME,
+            "adapter": "compatible",
+            "quality_tier": "standard",
+        });
+        std::fs::write(&fixture_path, fixture.to_string()).unwrap();
+        // The registry cache is keyed by the newest on-disk mtime. Pin a fixed
+        // stamp so the scratch registry always replaces the previously cached
+        // snapshot, whatever the filesystem's timestamp granularity.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fixture_path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+
+        let _home = FakeHome::set(&root);
+
+        // Sanity: the scratch registry is live under the fake HOME.
+        find_by_key(NAME_ONLY_KEY).expect("scratch registry loaded under the fake HOME");
+        // Precondition: the name is not a key, alias, or handle, so only the
+        // name index can resolve it.
+        assert!(
+            find_by_key(NAME_ONLY_NAME).is_none(),
+            "fixture name must stay out of the key index"
+        );
+        let expected = find_by_name(NAME_ONLY_NAME).expect("name resolves through the name index");
+        assert_eq!(expected.key, NAME_ONLY_KEY);
+
+        let resolved = find_by_identifier(NAME_ONLY_NAME).expect("name fallback resolves");
+        assert_eq!(resolved.key, expected.key);
+        assert_eq!(resolved.name, expected.name);
+
+        // Trimming and case folding apply before either index is consulted.
+        let padded = format!("  {}  ", NAME_ONLY_NAME.to_ascii_uppercase());
+        let resolved = find_by_identifier(&padded).expect("padded uppercase name resolves");
+        assert_eq!(resolved.key, expected.key);
+
+        // A real key still resolves through the key index.
+        let resolved =
+            find_by_identifier(NAME_ONLY_KEY).expect("key resolves through the key index");
+        assert_eq!(resolved.key, NAME_ONLY_KEY);
+
+        assert!(find_by_identifier("__no_such_model_identifier__").is_none());
+        assert!(find_by_identifier("   \t ").is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

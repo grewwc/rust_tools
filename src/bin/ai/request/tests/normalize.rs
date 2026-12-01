@@ -330,7 +330,11 @@ fn normalize_messages_keeps_completion_evidence_diagnostic_visible_to_next_model
     assert_eq!(normalized[5].role, "user");
     assert_eq!(
         normalized[5].content,
-        Value::String("继续检查一下".to_string())
+        Value::String(format!(
+            "{}\n继续检查一下\n{}",
+            crate::ai::history::CURRENT_USER_INPUT_OPEN,
+            crate::ai::history::CURRENT_USER_INPUT_CLOSE
+        ))
     );
 }
 
@@ -529,9 +533,17 @@ fn normalize_messages_keeps_contiguous_tool_call_blocks() {
     );
     assert_eq!(normalized[3].role, "tool");
     assert_eq!(normalized[3].tool_call_id.as_deref(), Some("call_1"));
+    // Byte-identical to the input except that the current real user turn
+    // carries the projection-only envelope.
+    let mut expected = messages.clone();
+    expected[1].content = Value::String(format!(
+        "{}\nquestion\n{}",
+        crate::ai::history::CURRENT_USER_INPUT_OPEN,
+        crate::ai::history::CURRENT_USER_INPUT_CLOSE
+    ));
     assert_eq!(
         serde_json::to_vec(&normalized).unwrap(),
-        serde_json::to_vec(&messages).unwrap()
+        serde_json::to_vec(&expected).unwrap()
     );
 }
 
@@ -676,7 +688,13 @@ fn normalize_messages_preserves_adjacent_unmatched_evidence_after_matched_result
     assert!(note.contains("- tool_call_id=extra: unmatched evidence"));
     assert!(note.contains("- tool_call_id=paired: duplicate evidence"));
     assert!(!note.contains("- tool_call_id=paired: matched evidence"));
-    assert_eq!(normalized[5], original[6]);
+    let mut expected_current = original[6].clone();
+    expected_current.content = Value::String(format!(
+        "{}\ncontinue\n{}",
+        crate::ai::history::CURRENT_USER_INPUT_OPEN,
+        crate::ai::history::CURRENT_USER_INPUT_CLOSE
+    ));
+    assert_eq!(normalized[5], expected_current);
     assert_eq!(
         normalized
             .iter()
@@ -982,9 +1000,14 @@ fn normalize_messages_caps_compressed_prefix_notes_with_runtime_notes() {
         assert!(compressed.contains(&format!("evidence-0-{call}-")));
     }
     assert!(!compressed.contains("/session/round-9.md"));
+    let enveloped = format!(
+        "{}\nquestion\n{}",
+        crate::ai::history::CURRENT_USER_INPUT_OPEN,
+        crate::ai::history::CURRENT_USER_INPUT_CLOSE
+    );
     assert_eq!(
         normalized.last().unwrap().content.as_str(),
-        Some("question")
+        Some(enveloped.as_str())
     );
 }
 
@@ -1118,6 +1141,8 @@ fn normalize_messages_keeps_cached_prefix_bytes_when_compressed_tail_notes_are_a
 
         let after = normalize_messages_for_request(&messages);
 
+        // Every real user turn keeps its envelope on replay, so once "continue"
+        // arrives the earlier request is reused byte for byte.
         assert_eq!(
             serde_json::to_vec(&after[..before.len()]).unwrap(),
             serde_json::to_vec(&before).unwrap()
@@ -1134,7 +1159,15 @@ fn normalize_messages_keeps_cached_prefix_bytes_when_compressed_tail_notes_are_a
                 .unwrap()
                 .starts_with(super::super::normalize::COMPRESSED_TOOL_ROUND_CONTEXT_HEADER)
         );
-        assert_eq!(after.last().unwrap().content.as_str(), Some("continue"));
+        let enveloped_continue = format!(
+            "{}\ncontinue\n{}",
+            crate::ai::history::CURRENT_USER_INPUT_OPEN,
+            crate::ai::history::CURRENT_USER_INPUT_CLOSE
+        );
+        assert_eq!(
+            after.last().unwrap().content.as_str(),
+            Some(enveloped_continue.as_str())
+        );
     }
 }
 

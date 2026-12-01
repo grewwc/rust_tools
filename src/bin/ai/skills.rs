@@ -24,6 +24,7 @@ use std::{
     collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 use rust_tools::cw::SkipMap;
@@ -61,15 +62,34 @@ const BUILTIN_SKILLS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Builtin manifests parsed once per process with `source_path` set. The inputs
+/// are `include_str!` constants, so the parse is a pure function of compile-time
+/// data and memoizing it is exactly equivalent to re-parsing on every load:
+/// `parse_skill_front_matter` has no side effect for these inputs because none
+/// declares `tools:`, so its unknown-tool warning never fires. Callers receive
+/// clones and may mutate them freely.
+fn builtin_skill_manifests() -> &'static [SkillManifest] {
+    static PARSED: LazyLock<Vec<SkillManifest>> = LazyLock::new(|| {
+        BUILTIN_SKILLS
+            .iter()
+            .filter_map(|(filename, content)| {
+                let mut skill = parse_skill_front_matter(content).ok()?;
+                skill.source_path = Some(format!("builtin:{filename}"));
+                Some(skill)
+            })
+            .collect()
+    });
+    PARSED.as_slice()
+}
+
 /// Body of a builtin skill (front matter stripped), resolved through the same parser the
 /// builtin load path uses. Runtime notes that must stay in sync with a shipped skill quote
 /// this text instead of restating it, so editing the `.skill` file updates both readers.
 pub(super) fn builtin_skill_body(name: &str) -> Option<String> {
-    BUILTIN_SKILLS
+    builtin_skill_manifests()
         .iter()
-        .filter_map(|(_, content)| parse_skill_front_matter(content).ok())
         .find(|manifest| manifest.name == name)
-        .map(|manifest| manifest.prompt)
+        .map(|manifest| manifest.prompt.clone())
         .filter(|body| !body.trim().is_empty())
 }
 
@@ -235,11 +255,11 @@ pub(super) fn load_all_skills() -> Vec<SkillManifest> {
     let mut by_name: Box<SkipMap<String, (SkillDiscoveryLevel, SkillManifest)>> =
         SkipMap::new(16, |a: &String, b: &String| a.cmp(b) as i32);
 
-    for (filename, content) in BUILTIN_SKILLS {
-        if let Ok(mut skill) = parse_skill_front_matter(content) {
-            skill.source_path = Some(format!("builtin:{filename}"));
-            by_name.insert(skill.name.clone(), (SkillDiscoveryLevel::Builtin, skill));
-        }
+    for skill in builtin_skill_manifests() {
+        by_name.insert(
+            skill.name.clone(),
+            (SkillDiscoveryLevel::Builtin, skill.clone()),
+        );
     }
 
     for skill in load_external_skills() {

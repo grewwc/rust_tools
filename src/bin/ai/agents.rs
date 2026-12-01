@@ -24,7 +24,7 @@ use rust_tools::cw::SkipMap;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use crate::commonw::{FastSet, configw, utils::expanduser};
@@ -287,6 +287,26 @@ pub(super) enum DiscoveryLevel {
     Project = 3,
 }
 
+/// Builtin manifests parsed once per process with `source_path` set. The inputs
+/// are `include_str!` constants, so the parse is a pure function of compile-time
+/// data and memoizing it is exactly equivalent to re-parsing on every load:
+/// `parse_agent_front_matter` has no side effect for these inputs because none
+/// declares `tools:`, so its unknown-tool warning never fires. Callers receive
+/// clones and may mutate them freely.
+fn builtin_agent_manifests() -> &'static [AgentManifest] {
+    static PARSED: LazyLock<Vec<AgentManifest>> = LazyLock::new(|| {
+        BUILTIN_AGENTS
+            .iter()
+            .filter_map(|(filename, content)| {
+                let mut agent = parse_agent_front_matter(content).ok()?;
+                agent.source_path = Some(format!("builtin:{filename}"));
+                Some(agent)
+            })
+            .collect()
+    });
+    PARSED.as_slice()
+}
+
 /// Loads all builtin and user-defined agents, merging them by name
 /// with precedence: project > workspace > user > builtin.
 pub(super) fn load_all_agents() -> Vec<AgentManifest> {
@@ -296,11 +316,8 @@ pub(super) fn load_all_agents() -> Vec<AgentManifest> {
         SkipMap::new(32, |a: &String, b: &String| a.cmp(b) as i32);
 
     // Level 0: Built-in agents (lowest precedence)
-    for (filename, content) in BUILTIN_AGENTS {
-        if let Ok(mut agent) = parse_agent_front_matter(content) {
-            agent.source_path = Some(format!("builtin:{filename}"));
-            by_name.insert(agent.name.clone(), (DiscoveryLevel::Builtin, agent));
-        }
+    for agent in builtin_agent_manifests() {
+        by_name.insert(agent.name.clone(), (DiscoveryLevel::Builtin, agent.clone()));
     }
 
     // Level 1: User-level agents from config dir

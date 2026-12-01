@@ -40,9 +40,9 @@ pub(crate) const DIGEST_BEGIN: &str = "<<<IMAGE_DIGEST>>>";
 /// End sentinel of the digest body.
 pub(crate) const DIGEST_END: &str = "<<<END_IMAGE_DIGEST>>>";
 /// Fixed prefix marker of the "image handling protocol" instruction injected
-/// into the request's user message.
-/// The replacement phase uses it to identify and remove that instruction text
-/// part (its job is done).
+/// after the request's image-bearing user message.
+/// `swap_images_with_digest` uses it to drop any instruction text part still
+/// sitting in a user message's content (its job is done).
 const INSTRUCTION_TAG: &str = "[image handling protocol]";
 /// Response-header timeout (seconds) for the fallback request. A lenient bound,
 /// consistent with the history-summary aux requests.
@@ -50,8 +50,9 @@ const DIGEST_REQUEST_HEADER_TIMEOUT_SECS: u64 = 60;
 /// Response-body read timeout (seconds) for the fallback request.
 const DIGEST_REQUEST_BODY_TIMEOUT_SECS: u64 = 30;
 
-/// The image handling protocol instruction injected into the user message in the
-/// first round. Fixed runtime-owned text containing no user content. It tells the
+/// The image handling protocol instruction injected after the image-bearing user
+/// message in the first round. Fixed runtime-owned text containing no user
+/// content. It tells the
 /// model: the original image is sent only this round and only this digest remains
 /// afterwards, so all visual information needed for the task must go into the digest.
 pub(crate) fn digest_instruction() -> String {
@@ -192,6 +193,47 @@ pub(crate) fn swap_images_with_digest(
         "text": build_digest_text(digest, image_paths),
     }));
     *content = Value::Array(kept);
+    true
+}
+
+/// Appends the request-only image handling protocol instruction after the
+/// current user message when that message carries an image. The instruction is
+/// runtime protocol text, not user input, so it travels as its own
+/// runtime-synthetic user message: request normalization keeps it outside the
+/// current-user-input envelope, and [`remove_digest_instruction_message`] drops
+/// it once the image has been swapped for its digest.
+pub(crate) fn push_digest_instruction_message(messages: &mut Vec<Message>) -> bool {
+    let Some(user_message) = messages.last() else {
+        return false;
+    };
+    if !content_has_image(&user_message.content) {
+        return false;
+    }
+    messages.push(crate::ai::history::runtime_synthetic_user_message(Value::String(
+        digest_instruction(),
+    )));
+    true
+}
+
+/// Removes the injected image handling protocol instruction from the request
+/// projection. Called once the image has been swapped for its digest: the
+/// instruction's job is done, and leaving it would ask the model for a digest
+/// of an image that is no longer in the request. The instruction is recognized
+/// by its runtime origin sidecar together with the runtime-owned text, never by
+/// content alone: a user can type the instruction text but cannot forge the
+/// synthetic origin.
+pub(crate) fn remove_digest_instruction_message(messages: &mut Vec<Message>) -> bool {
+    let instruction = digest_instruction();
+    let Some(position) = messages
+        .iter()
+        .position(|message| {
+            crate::ai::history::is_runtime_synthetic_user_message(message)
+                && message.content.as_str() == Some(instruction.as_str())
+        })
+    else {
+        return false;
+    };
+    messages.remove(position);
     true
 }
 
@@ -586,6 +628,48 @@ mod tests {
         let mut plain = Value::String("hello".to_string());
         assert!(!swap_images_with_digest(&mut plain, "x", &[]));
         assert_eq!(plain, Value::String("hello".to_string()));
+    }
+
+    #[test]
+    fn digest_instruction_message_follows_the_image_turn_and_leaves_with_it() {
+        fn user(content: Value) -> Message {
+            Message {
+                role: "user".to_string(),
+                content,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }
+        }
+        let image = json!({
+            "type": "image_url",
+            "image_url": { "url": "data:image/png;base64,AAAA" }
+        });
+        let mut messages = vec![user(Value::Array(vec![
+            json!({ "type": "text", "text": "看图" }),
+            image,
+        ]))];
+        assert!(push_digest_instruction_message(&mut messages));
+        // The user message itself is untouched; the instruction is synthetic.
+        assert_eq!(messages[0].content.as_array().map(Vec::len), Some(2));
+        assert!(crate::ai::history::is_runtime_synthetic_user_message(&messages[1]));
+        assert_eq!(messages[1].content, Value::String(digest_instruction()));
+
+        // A text-only turn gets no instruction.
+        let mut text_only = vec![user(Value::String("看图".to_string()))];
+        assert!(!push_digest_instruction_message(&mut text_only));
+        assert_eq!(text_only.len(), 1);
+
+        // The swap drops the image; the instruction message goes with it.
+        assert!(swap_images_with_digest(&mut messages[0].content, "摘要", &[]));
+        assert!(remove_digest_instruction_message(&mut messages));
+        assert_eq!(messages.len(), 1);
+
+        // A real user message that merely repeats the instruction text is kept:
+        // recognition needs the synthetic origin, not the content.
+        let mut forged = vec![user(Value::String(digest_instruction()))];
+        assert!(!remove_digest_instruction_message(&mut forged));
+        assert_eq!(forged.len(), 1);
     }
 
     #[test]

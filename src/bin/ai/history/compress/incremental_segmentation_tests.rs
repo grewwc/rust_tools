@@ -354,7 +354,16 @@ async fn recent_dialogue_survives_mid_turn_summary_and_summary_failure() {
         answer.clone(),
         current.clone(),
     ];
-    let expected = [&correction, &prior, &answer, &current];
+    // Every real user turn carries the projection-only envelope.
+    let enveloped = |message: &Message| {
+        let mut enveloped = message.clone();
+        enveloped.content = crate::ai::history::wrap_current_user_input(enveloped.content.clone());
+        enveloped
+    };
+    let enveloped_correction = enveloped(&correction);
+    let enveloped_prior = enveloped(&prior);
+    let enveloped_current = enveloped(&current);
+    let expected = [&enveloped_correction, &enveloped_prior, &answer, &enveloped_current];
     for fail in [false, true] {
         let summarizer = Summarizer {
             failure: fail.then_some((0, None)),

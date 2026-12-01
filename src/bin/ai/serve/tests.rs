@@ -4556,6 +4556,293 @@ async fn history_timestamps_follow_canonical_rows_in_all_views() {
     let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
 }
 
+/// Seed a session whose rows exercise every branch of the role/count view:
+/// real users, a runtime-synthetic user, a committed side note, an
+/// image-bearing user row, and plumbing roles.
+fn seed_history_view_session(state: &super::ServeState, id: &str) {
+    use crate::ai::history::{Message, append_history_messages, runtime_synthetic_user_message};
+    let store = super::SessionStore::new(state.history_file.as_path());
+    store.ensure_root_dir().expect("root dir");
+    let path = store.session_history_file(id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("session dir");
+    }
+    let text = |role: &str, body: &str| Message {
+        role: role.to_string(),
+        content: serde_json::json!(body),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    };
+    let messages = vec![
+        text("system", "boot"),
+        text("user", "q1"),
+        text("assistant", "a1"),
+        runtime_synthetic_user_message(serde_json::json!("runtime follow-up")),
+        Message {
+            role: "user".to_string(),
+            content: serde_json::json!([
+                {"type": "text", "text": "q2"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,U0VDUkVU"}},
+            ]),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        runtime_synthetic_user_message(serde_json::json!(
+            "[side-note from=alice ts=1700000000] Live guidance (side-note) from alice: keep going"
+        )),
+        text("tool", "tool result"),
+        text("internal_note", "note"),
+        text("assistant", "a2"),
+        text("user", "q3"),
+    ];
+    append_history_messages(&path, &messages).expect("seed messages");
+}
+
+/// The pre-window role/count projection: build every matching row, then cut
+/// the tail. Serves as the oracle for the bounded-window implementation.
+/// Mirrors the legacy dispatch: a request with neither view parameter never
+/// reaches this projection and takes the bare path instead, which attaches no
+/// navigator fields.
+fn legacy_role_count_rows(
+    messages: &[crate::ai::history::StoredMessage],
+    role: Option<&str>,
+    count: Option<usize>,
+) -> Vec<serde_json::Value> {
+    if role.is_none() && count.is_none() {
+        return messages
+            .iter()
+            .map(|stored| {
+                let mut redacted = stored.clone();
+                redact_inline_image_data(&mut redacted.message.content);
+                super::history::serve_stored_history_message(&redacted).expect("row")
+            })
+            .collect();
+    }
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut user_ordinal = 0usize;
+    for (canonical_index, stored) in messages.iter().enumerate() {
+        let message = &stored.message;
+        let is_real_user = message.role == "user" && !is_runtime_synthetic_user_message(message);
+        let is_side_note = crate::ai::history::is_side_note_message(message);
+        if is_real_user {
+            user_ordinal += 1;
+        }
+        let role_matches = match role {
+            None => true,
+            Some("user") => is_real_user,
+            Some("questions") => is_real_user || is_side_note,
+            Some("assistant") => message.role == "assistant",
+            Some("tool") => message.role == "tool",
+            Some("system") => message.role == "system" || message.role == "internal_note",
+            Some(other) => panic!("invalid history role filter: {other}"),
+        };
+        if !role_matches {
+            continue;
+        }
+        let mut value = super::history::serve_stored_history_message(stored).expect("row");
+        if is_real_user {
+            value["user_ordinal"] = serde_json::json!(user_ordinal);
+        }
+        value["canonical_index"] = serde_json::json!(canonical_index);
+        rows.push(value);
+    }
+    if let Some(count) = count {
+        let count = if role == Some("questions") {
+            count
+        } else {
+            count.min(super::history::SERVE_HISTORY_VIEW_COUNT_CAP)
+        };
+        if rows.len() > count {
+            rows.drain(..rows.len() - count);
+        }
+    }
+    for row in &mut rows {
+        if let Some(content) = row.get_mut("content") {
+            redact_inline_image_data(content);
+        }
+    }
+    rows
+}
+
+async fn history_view_response(
+    state: &super::ServeState,
+    id: &str,
+    q: super::HistoryQuery,
+) -> (axum::http::StatusCode, Option<String>, String) {
+    use axum::{
+        extract::{Path, Query, State},
+        http::HeaderMap,
+        response::IntoResponse,
+    };
+    let resp = super::read_history(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(id.to_string()),
+        Query(q),
+    )
+    .await
+    .into_response();
+    let status = resp.status();
+    let total = resp
+        .headers()
+        .get("x-history-total")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    (
+        status,
+        total,
+        String::from_utf8(body.to_vec()).expect("utf8"),
+    )
+}
+
+fn history_view_query(
+    limit: Option<usize>,
+    role: Option<&str>,
+    count: Option<usize>,
+) -> super::HistoryQuery {
+    super::HistoryQuery {
+        limit,
+        meta: None,
+        role: role.map(str::to_string),
+        count,
+        conclusion: None,
+        user_conclusion: None,
+    }
+}
+
+#[tokio::test]
+async fn history_tail_limit_matches_full_read_tail_and_total() {
+    use axum::http::StatusCode;
+    let state = lifecycle_test_state();
+    seed_rewind_session(
+        &state,
+        "tail-limit",
+        &["user", "assistant", "tool", "user", "assistant", "system"],
+    );
+    // Punch an interior hole so ids and positions diverge.
+    let store = SessionStore::new(&state.history_file);
+    let path = store.session_history_file("tail-limit");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("DELETE FROM messages WHERE id = 3", [])
+        .unwrap();
+
+    let (status, total, body) =
+        history_view_response(&state, "tail-limit", history_view_query(None, None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total.as_deref(), Some("5"));
+    let full: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+    assert_eq!(full.len(), 5);
+
+    // The tail cut used to redact and serialize every row before a
+    // `split_off`; the SQL window must return the same rows in the same order,
+    // and the header must keep describing the whole session.
+    for limit in [0usize, 1, 2, 4, 5, 6, usize::MAX] {
+        let (status, header, body) = history_view_response(
+            &state,
+            "tail-limit",
+            history_view_query(Some(limit), None, None),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "limit {limit}");
+        assert_eq!(header.as_deref(), Some("5"), "limit {limit}");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+        let start = full.len().saturating_sub(limit);
+        assert_eq!(rows, full[start..], "limit {limit}");
+    }
+
+    // A missing session is still an empty 200 with a zero total.
+    let (status, total, body) = history_view_response(
+        &state,
+        "missing-session",
+        history_view_query(Some(3), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total.as_deref(), Some("0"));
+    assert_eq!(body, "[]");
+
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[tokio::test]
+async fn history_role_count_window_matches_legacy_projection() {
+    use crate::ai::history::StoredMessage;
+    use axum::http::StatusCode;
+    let state = lifecycle_test_state();
+    seed_history_view_session(&state, "view-window");
+    let store = SessionStore::new(&state.history_file);
+    let messages: Vec<StoredMessage> = store.read_stored_messages("view-window", 0).expect("rows");
+    assert_eq!(messages.len(), 10);
+
+    for (role, count) in [
+        (None, None),
+        (None, Some(0)),
+        (None, Some(1)),
+        (None, Some(3)),
+        (None, Some(10)),
+        // Above the preview cap: every row still fits.
+        (None, Some(500)),
+        (Some("user"), None),
+        (Some("user"), Some(2)),
+        (Some("user"), Some(0)),
+        (Some("questions"), None),
+        (Some("questions"), Some(2)),
+        (Some("questions"), Some(1)),
+        (Some("assistant"), Some(1)),
+        (Some("tool"), None),
+        (Some("system"), None),
+    ] {
+        let (status, total, body) =
+            history_view_response(&state, "view-window", history_view_query(None, role, count))
+                .await;
+        assert_eq!(status, StatusCode::OK, "{role:?} {count:?}");
+        assert_eq!(total.as_deref(), Some("10"), "{role:?} {count:?}");
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+        assert_eq!(
+            rows,
+            legacy_role_count_rows(&messages, role, count),
+            "{role:?} {count:?}"
+        );
+    }
+
+    // The navigator's fields: the side note is synthetic (no ordinal) but is a
+    // committed question, and the real user keeps its global ordinal.
+    let (_, _, body) = history_view_response(
+        &state,
+        "view-window",
+        history_view_query(None, Some("questions"), Some(2)),
+    )
+    .await;
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["canonical_index"], 5);
+    assert!(rows[0].get("user_ordinal").is_none());
+    assert_eq!(rows[1]["canonical_index"], 9);
+    assert_eq!(rows[1]["user_ordinal"], 3);
+
+    // The image-bearing user row is redacted when it survives the cut.
+    let (_, _, body) = history_view_response(
+        &state,
+        "view-window",
+        history_view_query(None, Some("user"), Some(2)),
+    )
+    .await;
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["canonical_index"], 4);
+    assert_eq!(rows[0]["user_ordinal"], 2);
+    assert!(!body.contains("U0VDUkVU"));
+    assert!(body.contains("<image data redacted>"));
+
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
 #[test]
 fn live_done_timestamps_match_persisted_final_answer_and_replay() {
     let state = lifecycle_test_state();

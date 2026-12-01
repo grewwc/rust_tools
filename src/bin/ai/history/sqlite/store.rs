@@ -499,6 +499,44 @@ pub(in crate::ai) fn read_stored_messages_sqlite(
     read_stored_where(&conn, "id > ?1", &[after_message_id], false)
 }
 
+/// Read the last `limit` canonical rows together with the full row count.
+/// Equivalent to `read_stored_messages_sqlite(path, 0)` followed by a tail
+/// `split_off`, without decoding the rows the caller would discard.
+pub(in crate::ai) fn read_stored_messages_tail_sqlite(
+    path: &Path,
+    limit: usize,
+) -> io::Result<(usize, Vec<StoredMessage>)> {
+    let mut conn = super::connection::open_history_db_read_only(path)?;
+    // A deferred read transaction keeps the count and the tail on one snapshot,
+    // as the single full-list query did.
+    let tx = conn
+        .transaction()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    if limit == 0 {
+        return Ok((total.max(0) as usize, Vec::new()));
+    }
+    // Walking back `limit - 1` rows from the newest lands on the first kept
+    // row; no row there means the history is shorter than the limit, so every
+    // row is kept.
+    let offset = i64::try_from(limit - 1).unwrap_or(i64::MAX);
+    let first_kept_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM messages ORDER BY id DESC LIMIT 1 OFFSET ?1",
+            params![offset],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let rows = match first_kept_id {
+        Some(id) => read_stored_where(&tx, "id >= ?1", &[id], false)?,
+        None => read_stored_where(&tx, "id > ?1", &[0], false)?,
+    };
+    Ok((total.max(0) as usize, rows))
+}
+
 /// Read the latest real user turn from canonical history, excluding older turns.
 /// Synthetic user handoffs remain inside the turn rather than becoming boundaries.
 pub(in crate::ai) fn read_previous_turn_messages_sqlite(
@@ -555,6 +593,63 @@ mod audit_scope_tests {
                 .iter()
                 .any(|record| record.message.content.as_str() == Some("old.rs was changed"))
         );
+        let _ = std::fs::remove_dir_all(temp);
+    }
+}
+
+#[cfg(test)]
+mod tail_read_tests {
+    use super::*;
+
+    #[test]
+    fn tail_read_matches_full_read_split_off_across_id_gaps() {
+        let temp = std::env::temp_dir().join(format!("tail-read-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("history.sqlite");
+        let message = |role: &str, text: &str| Message {
+            role: role.into(),
+            content: serde_json::Value::String(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        append_history_sqlite(
+            &path,
+            (0..7)
+                .map(|i| {
+                    message(
+                        if i % 2 == 0 { "user" } else { "assistant" },
+                        &format!("m{i}"),
+                    )
+                })
+                .collect(),
+        )
+        .unwrap();
+        // Punch interior holes so ids no longer line up with positions.
+        let conn = open_history_db(&path).unwrap();
+        conn.execute("DELETE FROM messages WHERE id IN (2, 5)", [])
+            .unwrap();
+        drop(conn);
+
+        let full = read_stored_messages_sqlite(&path, 0).unwrap();
+        assert_eq!(full.len(), 5);
+        let shape = |stored: &StoredMessage| {
+            (
+                stored.message_id,
+                stored.created_at,
+                stored.message.role.clone(),
+                stored.message.content.clone(),
+            )
+        };
+        for limit in [0usize, 1, 2, 4, 5, 6, usize::MAX] {
+            let (total, tail) = read_stored_messages_tail_sqlite(&path, limit).unwrap();
+            assert_eq!(total, full.len(), "limit {limit}");
+            let start = full.len().saturating_sub(limit);
+            assert_eq!(tail.len(), full.len() - start, "limit {limit}");
+            let expected: Vec<_> = full[start..].iter().map(shape).collect();
+            let actual: Vec<_> = tail.iter().map(shape).collect();
+            assert_eq!(actual, expected, "limit {limit}");
+        }
         let _ = std::fs::remove_dir_all(temp);
     }
 }

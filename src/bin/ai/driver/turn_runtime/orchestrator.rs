@@ -2907,7 +2907,7 @@ async fn run_turn_body_round(
             // e.g. legacy sessions — ones with a digest were already replaced with text
             // during prepare), and a `read_file` image followup is a later synthetic user
             // message carrying a different image. The digests we collect/generate describe
-            // only this turn's attachments (instruction injection lives in the current user
+            // only this turn's attachments (instruction injection follows the current user
             // message, and the fallback uses app.attached_image_files = current turn), so
             // using them on either of those would mismatch. What we swap out here is this
             // turn's original attachment — replayed every round in the request projection
@@ -2934,6 +2934,10 @@ async fn run_turn_body_round(
                         &digest,
                         &image_paths,
                     );
+                    // The instruction travelled as its own synthetic message so it
+                    // stayed outside the current-user-input envelope; drop it with
+                    // the image it described.
+                    crate::ai::request::remove_digest_instruction_message(&mut messages);
                     // Cross-turn digest: record this round's digest into turn_digest; on normal turn
                     // completion it is persisted into the history metadata (see the Ok(_) branch below),
                     // and when the next turn loads history the fingerprint retrieves the digest to replace

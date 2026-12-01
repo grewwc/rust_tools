@@ -1,11 +1,13 @@
 //! History routes: rewind and read.
 
+use std::collections::VecDeque;
+
 use super::*;
 use crate::ai::history::{Message, StoredMessage};
 
 /// Server-side cap for history preview counts. The `questions` navigator
 /// view is exempt so it can request older committed questions.
-const SERVE_HISTORY_VIEW_COUNT_CAP: usize = 100;
+pub(super) const SERVE_HISTORY_VIEW_COUNT_CAP: usize = 100;
 
 /// Searchable history content: strings stay verbatim and structured content
 /// stays compact JSON for route filtering. Conclusion eligibility uses the
@@ -130,6 +132,18 @@ pub(crate) async fn read_history(
         return bad_request(format!("invalid session id: {id}")).into_response();
     }
     let store = SessionStore::new(state.history_file.as_path());
+    // A bare `limit` request serves only the tail rows, so the store decodes
+    // just that window plus the full count. Every other shape needs the whole
+    // list: role filters, ordinals and canonical indices scan it in order.
+    if let Some(limit) = q.limit
+        && q.meta.as_deref() != Some("roles")
+        && q.conclusion.is_none()
+        && q.user_conclusion.is_none()
+        && q.role.is_none()
+        && q.count.is_none()
+    {
+        return serve_history_tail(&store, &id, limit);
+    }
     let mut messages = match store.read_stored_messages(&id, 0) {
         Ok(v) => v,
         Err(err) => {
@@ -259,8 +273,19 @@ pub(crate) async fn read_history(
     // their global `user_ordinal` so `u<N>` stays exact in partial responses;
     // requests without either view parameter take the unfiltered path below.
     if q.role.is_some() || q.count.is_some() {
-        let mut rows: Vec<serde_json::Value> = Vec::new();
+        // The navigator grows its tail to reach every committed question.
+        // Preview consumers keep their existing bounded count contract.
+        let keep = q.count.map(|count| {
+            if q.role.as_deref() == Some("questions") {
+                count
+            } else {
+                count.min(SERVE_HISTORY_VIEW_COUNT_CAP)
+            }
+        });
         let mut user_ordinal = 0usize;
+        // Bounded window of matching rows: the oldest row leaves before the
+        // newest enters, so rows outside the tail are never projected.
+        let mut kept: VecDeque<(usize, Option<usize>, &StoredMessage)> = VecDeque::new();
         for (canonical_index, stored) in messages.iter().enumerate() {
             let message = &stored.message;
             let is_real_user =
@@ -287,41 +312,46 @@ pub(crate) async fn read_history(
             if !role_matches {
                 continue;
             }
-            let mut value = match serve_stored_history_message(stored) {
-                Ok(v) => v,
-                Err(err) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(serde_json::json!({"error": err.to_string()})),
-                    )
-                        .into_response();
+            if let Some(keep) = keep {
+                if keep == 0 {
+                    continue;
                 }
-            };
-            if is_real_user {
-                value["user_ordinal"] = serde_json::json!(user_ordinal);
+                if kept.len() == keep {
+                    kept.pop_front();
+                }
             }
-            // Position in the full canonical history (before any tail cut), so
-            // the navigator can order mixed rows and jump straight to a row.
-            value["canonical_index"] = serde_json::json!(canonical_index);
-            rows.push(value);
+            kept.push_back((
+                canonical_index,
+                is_real_user.then_some(user_ordinal),
+                stored,
+            ));
         }
-        if let Some(count) = q.count {
-            // The navigator grows its tail to reach every committed question.
-            // Preview consumers keep their existing bounded count contract.
-            let count = if q.role.as_deref() == Some("questions") {
-                count
-            } else {
-                count.min(SERVE_HISTORY_VIEW_COUNT_CAP)
-            };
-            if rows.len() > count {
-                rows.drain(..rows.len() - count);
+        let rows = kept
+            .into_iter()
+            .map(|(canonical_index, user_ordinal, stored)| {
+                let mut value = serve_stored_history_message(stored)?;
+                if let Some(user_ordinal) = user_ordinal {
+                    value["user_ordinal"] = serde_json::json!(user_ordinal);
+                }
+                // Position in the full canonical history (before any tail cut), so
+                // the navigator can order mixed rows and jump straight to a row.
+                value["canonical_index"] = serde_json::json!(canonical_index);
+                if let Some(content) = value.get_mut("content") {
+                    redact_inline_image_data(content);
+                }
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>, serde_json::Error>>();
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+                    .into_response();
             }
-        }
-        for row in &mut rows {
-            if let Some(content) = row.get_mut("content") {
-                redact_inline_image_data(content);
-            }
-        }
+        };
         let mut resp = (StatusCode::OK, Json(rows)).into_response();
         resp.headers_mut().insert(
             "x-history-total",
@@ -338,15 +368,50 @@ pub(crate) async fn read_history(
     for message in &mut messages {
         redact_inline_image_data(&mut message.message.content);
     }
-    // Total before the tail cut: the mobile client maps a tapped user bubble
-    // back to its canonical index as `total - shown.length + bubble_index`
-    // for `POST /rewind`. A header keeps the body shape (a bare message
-    // array) unchanged, so older cached pages keep parsing.
+    // `limit` requests returned above, so this is the whole history; the
+    // header keeps the body shape (a bare message array) unchanged.
     let total = messages.len();
-    if let Some(limit) = q.limit {
-        if messages.len() > limit {
-            messages = messages.split_off(messages.len() - limit);
+    let rows = messages
+        .iter()
+        .map(serve_stored_history_message)
+        .collect::<Result<Vec<_>, _>>();
+    let mut resp = (
+        StatusCode::OK,
+        Json(rows.expect("serializing canonical history cannot fail")),
+    )
+        .into_response();
+    resp.headers_mut().insert(
+        "x-history-total",
+        axum::http::HeaderValue::from_str(&total.to_string())
+            .unwrap_or(axum::http::HeaderValue::from_static("0")),
+    );
+    resp
+}
+
+/// Serve the bare message-array shape for a `limit` request: the last `limit`
+/// rows, with `x-history-total` counting the full history. The mobile client
+/// maps a tapped user bubble back to its canonical index as
+/// `total - shown.length + bubble_index` for `POST /rewind`, so the header
+/// must describe the whole session even when the body is a tail cut.
+fn serve_history_tail(store: &SessionStore, id: &str, limit: usize) -> axum::response::Response {
+    let path = store.session_history_file(id);
+    let (total, mut messages) = if path.exists() {
+        match crate::ai::history::read_stored_messages_tail_sqlite(&path, limit) {
+            Ok(tail) => tail,
+            Err(err) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+                    .into_response();
+            }
         }
+    } else {
+        (0, Vec::new())
+    };
+    // Same redaction as the full read, applied only to the served rows.
+    for message in &mut messages {
+        redact_inline_image_data(&mut message.message.content);
     }
     let rows = messages
         .iter()

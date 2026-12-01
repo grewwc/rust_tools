@@ -722,8 +722,10 @@ pub(super) async fn prepare_turn(
     let mut request_user_message = user_turn_message(user_content, question_origin);
     if let Some(reminder) = context_reminder.as_deref() {
         record_user_turn_reminder(&mut user_message, reminder);
-        request_user_message.content =
-            crate::ai::history::prepend_request_reminder(request_user_message.content, reminder);
+        // The request track records the reminder the same way as the persisted
+        // track, so request normalization materializes it once for both and the
+        // current-user-input envelope wraps only the user's own text.
+        record_user_turn_reminder(&mut request_user_message, reminder);
     }
     // Recalled knowledge is historical reference data for this request only.
     // It never enters turn_messages, which is the canonical persistence track.
@@ -737,15 +739,11 @@ pub(super) async fn prepare_turn(
     }
     // Request-only digest instructions let later requests substitute digest text
     // for materialized images. Canonical turn_messages retain image references
-    // and do not store the injected handling protocol.
-    if request::content_has_image(&request_user_message.content)
-        && let Value::Array(parts) = &mut request_user_message.content
-    {
-        parts.push(serde_json::json!({
-            "type": "text",
-            "text": request::digest_instruction(),
-        }));
-    }
+    // and do not store the injected handling protocol. The instruction is
+    // runtime protocol text, not user input, so it is appended below as its own
+    // runtime-synthetic user message after the real one: the current-user-input
+    // envelope then wraps only the user's content and the instruction stays
+    // outside it.
     let mut turn_messages = Vec::with_capacity(8);
     if let TurnQuestionOrigin::AuditFollowup {
         user_request: Some(user_request),
@@ -774,6 +772,7 @@ pub(super) async fn prepare_turn(
         turn_messages.push(original_user);
     }
     messages.push(request_user_message);
+    request::push_digest_instruction_message(&mut messages);
     // Ordinary scheduler resume notices persist as internal notes so history does
     // not count them as new user turns. The current request keeps its user role;
     // generated audit followups retain their synthetic origin and role.
@@ -1617,7 +1616,13 @@ mod tests {
             .rev()
             .find(|message| message.role == "user")
             .expect("current user message");
-        assert_eq!(current_user.content.as_str(), Some(user_text));
+        // The current real user turn carries the projection-only envelope.
+        let enveloped = format!(
+            "{}\n{user_text}\n{}",
+            crate::ai::history::CURRENT_USER_INPUT_OPEN,
+            crate::ai::history::CURRENT_USER_INPUT_CLOSE
+        );
+        assert_eq!(current_user.content.as_str(), Some(enveloped.as_str()));
     }
 
     #[test]

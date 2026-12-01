@@ -1,6 +1,6 @@
 use super::{
-    AgentModelTier, BUILTIN_AGENTS, ProjectInstructionDoc, limit_project_instruction_docs,
-    load_project_instruction_docs_from,
+    AgentModelTier, BUILTIN_AGENTS, ProjectInstructionDoc, builtin_agent_manifests,
+    limit_project_instruction_docs, load_project_instruction_docs_from,
     load_scoped_project_instruction_docs_for_target_priority_from,
     load_scoped_project_instruction_docs_for_target_tiers_from,
     load_scoped_project_instruction_docs_for_targets_from, parse_agent_front_matter,
@@ -36,6 +36,34 @@ fn with_fake_home<T>(fake_home: &Path, f: impl FnOnce() -> T) -> T {
         None => unsafe { std::env::remove_var("HOME") },
     }
     result
+}
+
+#[test]
+fn builtin_agent_manifests_are_memoized_and_match_a_fresh_parse() {
+    // The memo is a process-wide static: repeated calls share one allocation.
+    assert!(std::ptr::eq(
+        builtin_agent_manifests(),
+        builtin_agent_manifests()
+    ));
+    let memoized = builtin_agent_manifests();
+    assert_eq!(memoized.len(), BUILTIN_AGENTS.len());
+    for (filename, content) in BUILTIN_AGENTS {
+        let mut fresh = parse_agent_front_matter(content)
+            .unwrap_or_else(|e| panic!("builtin agent {filename} failed to parse: {e}"));
+        fresh.source_path = Some(format!("builtin:{filename}"));
+        let cached = memoized
+            .iter()
+            .find(|agent| agent.source_path == fresh.source_path)
+            .unwrap_or_else(|| panic!("builtin {filename} missing from the memo"));
+        // `source_path` is `#[serde(skip)]`, so compare it separately from the
+        // serialized remainder, which covers every other field.
+        assert_eq!(
+            serde_json::to_string(cached).unwrap(),
+            serde_json::to_string(&fresh).unwrap(),
+            "builtin {filename} drifted from a fresh parse"
+        );
+        assert_eq!(cached.source_path, fresh.source_path);
+    }
 }
 
 #[test]

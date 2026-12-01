@@ -96,6 +96,19 @@ fn contains_namespace_marker(text: &str) -> bool {
     false
 }
 
+/// Owned-buffer counterpart of [`normalize_inline_tool_call_markup`]. The
+/// normalizer borrows its input whenever it leaves the text untouched, so the
+/// owned buffer is handed back as-is instead of being cloned; only a rewritten
+/// text yields a new `String`. The variant is decided before the input is moved
+/// so the borrow ends with the `Cow`.
+fn normalize_owned_markup(text: String) -> String {
+    match normalize_inline_tool_call_markup(&text) {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(normalized) => Some(normalized),
+    }
+    .unwrap_or(text)
+}
+
 /// Stateful namespace-tag normalizer for streaming scenarios.
 ///
 /// `normalize_inline_tool_call_markup` is a stateless whole-text normalizer; it cannot
@@ -140,7 +153,7 @@ impl InlineMarkupNormalizer {
             }
             None => std::mem::take(&mut self.pending),
         };
-        normalize_inline_tool_call_markup(&emit).into_owned()
+        normalize_owned_markup(emit)
     }
 
     /// Flushes buffered text at end of stream, discarding truncated DSML
@@ -156,7 +169,7 @@ impl InlineMarkupNormalizer {
             // `< | | DSML | | invoke name=` into the terminal.
             return String::new();
         }
-        normalize_inline_tool_call_markup(&rest).into_owned()
+        normalize_owned_markup(rest)
     }
 
     /// Determines whether a fragment starting at some `<` may be a namespace marker
@@ -206,10 +219,7 @@ impl InlineMarkupNormalizer {
             rest = after;
         }
         let rest = rest.trim_start_matches([' ', '\t', '\r', '\n']);
-        let Some(rest) = rest
-            .strip_prefix('|')
-            .or_else(|| rest.strip_prefix('｜'))
-        else {
+        let Some(rest) = rest.strip_prefix('|').or_else(|| rest.strip_prefix('｜')) else {
             return false;
         };
         let rest = rest.trim_start_matches(char::is_whitespace);
@@ -810,4 +820,67 @@ pub(super) fn ensure_tool_calls_section_open(
     // forwards it as a plain message.
     let _ = state.render.markdown.flush_pending();
     state.render.printed_tool_calls_header = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_returns_unchanged_text_without_rewriting() {
+        // No namespace marker: the owned input comes back byte for byte.
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(
+            normalizer.push("plain prose, no markup"),
+            "plain prose, no markup"
+        );
+        // A complete `<` that is not a marker is neither held nor rewritten.
+        assert_eq!(normalizer.push("a < b and <div>"), "a < b and <div>");
+        assert_eq!(normalizer.flush(), "");
+    }
+
+    #[test]
+    fn push_rewrites_complete_namespace_marker() {
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(
+            normalizer.push(r#"<|DSML|invoke name="read_file">"#),
+            r#"<invoke name="read_file">"#
+        );
+        assert_eq!(normalizer.flush(), "");
+    }
+
+    #[test]
+    fn push_holds_partial_marker_until_completed() {
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(normalizer.push("<｜｜DSML｜｜calls"), "");
+        assert_eq!(normalizer.push(">"), "<calls>");
+    }
+
+    #[test]
+    fn empty_inputs_emit_nothing() {
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(normalizer.push(""), "");
+        assert_eq!(normalizer.flush(), "");
+    }
+
+    #[test]
+    fn flush_returns_unchanged_pending_text() {
+        // A trailing `<` is held as a possible marker prefix and flushed verbatim.
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(normalizer.push("text <"), "text ");
+        assert_eq!(normalizer.flush(), "<");
+        assert_eq!(normalizer.flush(), "");
+    }
+
+    #[test]
+    fn flush_drops_only_truncated_protocol_markers() {
+        // An unclosed DSML marker is control markup and is dropped...
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(normalizer.push("< | | DSML | | invoke name="), "");
+        assert_eq!(normalizer.flush(), "");
+        // ...while bar-led prose that never became a DSML marker is kept verbatim.
+        let mut normalizer = InlineMarkupNormalizer::new();
+        assert_eq!(normalizer.push("compare < |x|"), "compare ");
+        assert_eq!(normalizer.flush(), "< |x|");
+    }
 }

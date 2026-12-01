@@ -45,6 +45,34 @@ fn all_builtin_skills_parse_with_valid_front_matter() {
 }
 
 #[test]
+fn builtin_skill_manifests_are_memoized_and_match_a_fresh_parse() {
+    // The memo is a process-wide static: repeated calls share one allocation.
+    assert!(std::ptr::eq(
+        builtin_skill_manifests(),
+        builtin_skill_manifests()
+    ));
+    let memoized = builtin_skill_manifests();
+    assert_eq!(memoized.len(), BUILTIN_SKILLS.len());
+    for (filename, content) in BUILTIN_SKILLS {
+        let mut fresh = parse_skill_front_matter(content)
+            .unwrap_or_else(|e| panic!("builtin skill {filename} failed to parse: {e}"));
+        fresh.source_path = Some(format!("builtin:{filename}"));
+        let cached = memoized
+            .iter()
+            .find(|skill| skill.source_path == fresh.source_path)
+            .unwrap_or_else(|| panic!("builtin {filename} missing from the memo"));
+        // `source_path` is `#[serde(skip)]`, so compare it separately from the
+        // serialized remainder, which covers every other field.
+        assert_eq!(
+            serde_json::to_string(cached).unwrap(),
+            serde_json::to_string(&fresh).unwrap(),
+            "builtin {filename} drifted from a fresh parse"
+        );
+        assert_eq!(cached.source_path, fresh.source_path);
+    }
+}
+
+#[test]
 fn load_all_skills_loads_user_skill_without_builtins() {
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()

@@ -5,6 +5,7 @@
 
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use reqwest::Response;
 use rust_tools::commonw;
 use serde_json::Value;
@@ -281,6 +282,9 @@ async fn request_messages_with_key(
     estimated_prompt_tokens: usize,
 ) -> Result<Response, RequestError> {
     let http_body = super::protocol::build_http_body_for_request(model, endpoint, request_body);
+    // Serialized once into a shared, reference-counted buffer: every retry and
+    // hedged send below clones a handle instead of copying the whole body.
+    let http_body = Bytes::from(http_body);
     super::outcome_log::append_request_record(
         &app.session_id,
         model,
@@ -1684,10 +1688,14 @@ mod budget_tests {
             measured.source,
             PromptCountSource::CompatibleActualPlusEstimatedGrowth
         );
-        assert_eq!(
-            body.messages[0].content,
-            Value::String("prefix".to_string())
-        );
+        // Every real user message carries the current-user-input envelope; it is
+        // projection-only and not a runtime context note.
+        let enveloped_prefix = Value::String(format!(
+            "{}\nprefix\n{}",
+            crate::ai::history::CURRENT_USER_INPUT_OPEN,
+            crate::ai::history::CURRENT_USER_INPUT_CLOSE
+        ));
+        assert_eq!(body.messages[0].content, enveloped_prefix);
         assert_eq!(body.messages.len(), messages.len());
         assert_eq!(body.messages.last().unwrap().role, "assistant");
         let preview = preview_request_budget(&app, &model, &messages, true, true)
@@ -1711,10 +1719,7 @@ mod budget_tests {
             next_budget.source,
             PromptCountSource::CompatibleActualPlusEstimatedGrowth
         );
-        assert_eq!(
-            next_body.messages[0].content,
-            Value::String("prefix".to_string())
-        );
+        assert_eq!(next_body.messages[0].content, enveloped_prefix);
         assert_eq!(next_body.messages.len(), messages.len());
         let next_preview = preview_request_budget(&app, &model, &messages, true, true)
             .now_or_never()

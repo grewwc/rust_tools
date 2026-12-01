@@ -290,7 +290,11 @@ fn incremental_memory_normalization_preserves_full_record_and_derived_role() {
                 }));
                 assert_eq!(
                     value_to_string(&normalized.last().unwrap().content),
-                    "latest request"
+                    format!(
+                        "{}\nlatest request\n{}",
+                        crate::ai::history::CURRENT_USER_INPUT_OPEN,
+                        crate::ai::history::CURRENT_USER_INPUT_CLOSE
+                    )
                 );
             }
         }

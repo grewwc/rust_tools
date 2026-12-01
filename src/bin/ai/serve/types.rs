@@ -6,7 +6,7 @@ use super::*;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "serve")]
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 #[cfg(feature = "serve")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -350,7 +350,21 @@ impl SessionEventLog {
             })
             .unwrap_or_default();
         if let Ok(reports) = self.task_reports.lock() {
-            events.extend(reports.iter().filter(|record| record.seq > after).cloned());
+            let mut previews = reports
+                .iter()
+                .filter(|record| record.seq > after)
+                .peekable();
+            // A retained complete payload wins over its preview, so a preview
+            // whose ordinary record was just cloned is skipped rather than
+            // cloned only for a dedup pass to drop it.
+            if previews.peek().is_some() {
+                let retained: HashSet<u64> = events.iter().map(|record| record.seq).collect();
+                events.extend(
+                    previews
+                        .filter(|record| !retained.contains(&record.seq))
+                        .cloned(),
+                );
+            }
         }
         // Ordinary records are first, so a retained complete payload wins over its preview.
         events.sort_by_key(|record| record.seq);
@@ -1220,5 +1234,151 @@ mod tests {
             task_report_replay_preview("tool", r#"{"task_report":"text"}"#),
             None
         );
+    }
+
+    /// The replay before the tail optimization: clone every matching record
+    /// from both deques, then let a stable sort plus dedup keep the ordinary
+    /// record over its preview.
+    fn reference_since(log: &SessionEventLog, after: u64) -> (Vec<EventRecord>, bool) {
+        let latest = log.next_seq.load(Ordering::Relaxed);
+        let after = if after > latest { 0 } else { after };
+        let mut events: Vec<EventRecord> = log
+            .events
+            .lock()
+            .map(|events| {
+                events
+                    .iter()
+                    .filter(|record| record.seq > after)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(reports) = log.task_reports.lock() {
+            events.extend(reports.iter().filter(|record| record.seq > after).cloned());
+        }
+        events.sort_by_key(|record| record.seq);
+        events.dedup_by_key(|record| record.seq);
+        (events, log.running.load(Ordering::Relaxed))
+    }
+
+    fn assert_replay_matches_reference(log: &SessionEventLog, cursors: &[u64]) {
+        let rows = |records: &[EventRecord]| {
+            records
+                .iter()
+                .map(|record| (record.seq, record.event.clone(), record.data.clone()))
+                .collect::<Vec<_>>()
+        };
+        for after in cursors {
+            let (actual, running) = log.since(*after);
+            let (expected, expected_running) = reference_since(log, *after);
+            assert_eq!(running, expected_running, "after={after}");
+            assert_eq!(rows(&actual), rows(&expected), "after={after}");
+        }
+    }
+
+    #[test]
+    fn event_log_since_matches_full_clone_reference_past_the_record_cap() {
+        use crate::ai::tools::task_tools::{TaskReport, TaskReportTask};
+        // An output past the preview budget makes every preview distinguishable
+        // from the ordinary record that must win the dedup.
+        let body = "x".repeat(TASK_REPLAY_OUTPUT_BYTES + 200);
+        let report = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": "task_wait",
+                "phase": "finished",
+                "output": body,
+                "task_report": TaskReport::for_task(TaskReportTask {
+                    task_id: Some("task".into()),
+                    description: "report".into(),
+                    agent: "build".into(),
+                    model: "model".into(),
+                    status: "completed".into(),
+                    ..TaskReportTask::default()
+                }),
+            })
+            .to_string()
+        };
+        let bus = SessionEventBus::default();
+        let log = bus.begin("tail");
+        // Reports that the record cap later evicts from `events` survive only
+        // as previews in `task_reports`.
+        for i in 0..100 {
+            log.publish("tool", &report(&format!("evicted-{i}")));
+        }
+        // Plain records overflow the cap, pushing the first reports out of `events`.
+        for i in 0..(MAX_EVENT_RECORDS + 300) {
+            log.publish("delta", &format!("plain-{i}"));
+        }
+        // Reports inside the retained window sit in both deques.
+        for i in 0..100 {
+            log.publish("tool", &report(&format!("retained-{i}")));
+        }
+        let latest = log.next_seq.load(Ordering::Relaxed);
+        {
+            let events = log.events.lock().unwrap();
+            let reports = log.task_reports.lock().unwrap();
+            assert_eq!(events.len(), MAX_EVENT_RECORDS);
+            assert_eq!(reports.len(), 200);
+            // Guard the scenario: 100 previews are duplicated by an ordinary
+            // record and 100 are the only surviving copy.
+            let duplicated = reports
+                .iter()
+                .filter(|report| events.iter().any(|event| event.seq == report.seq))
+                .count();
+            assert_eq!(duplicated, 100);
+        }
+        assert_replay_matches_reference(
+            &log,
+            &[
+                0,
+                1,
+                99,
+                100,
+                101,
+                399,
+                400,
+                401,
+                2399,
+                2400,
+                2401,
+                2499,
+                2500,
+                latest,
+                u64::MAX,
+            ],
+        );
+        // The ordinary payload, not its truncated preview, is replayed for a
+        // sequence present in both deques.
+        let (records, _) = log.since(2400);
+        assert_eq!(records.len(), 100);
+        assert!(records.iter().all(|record| record.data.contains(&body)));
+        // A stale cursor replays the whole turn, leading with evicted previews.
+        let (records, _) = log.since(u64::MAX);
+        assert_eq!(records.len(), 100 + MAX_EVENT_RECORDS);
+        assert_eq!(records[0].seq, 1);
+        assert!(
+            !records[0].data.contains(&body),
+            "evicted reports replay as previews"
+        );
+
+        // A body over the byte budget evicts every earlier record from `events`
+        // while `task_reports` keeps all 200 previews.
+        log.publish("delta", &"y".repeat(MAX_EVENT_BYTES + 1));
+        let latest = log.next_seq.load(Ordering::Relaxed);
+        assert_eq!(log.events.lock().unwrap().len(), 1);
+        assert_eq!(log.task_reports.lock().unwrap().len(), 200);
+        assert_replay_matches_reference(&log, &[0, 1, 100, 2400, 2500, 2501, latest, u64::MAX]);
+
+        // Fresh reports after the eviction are duplicated again, and a finished
+        // turn reports the same records with the running flag cleared.
+        for i in 0..5 {
+            log.publish("tool", &report(&format!("fresh-{i}")));
+        }
+        let latest = log.next_seq.load(Ordering::Relaxed);
+        let cursors = [0, 2500, 2501, 2505, 2506, latest, u64::MAX];
+        assert_replay_matches_reference(&log, &cursors);
+        log.finish();
+        assert_replay_matches_reference(&log, &cursors);
     }
 }

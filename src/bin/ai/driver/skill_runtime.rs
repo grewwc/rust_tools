@@ -1552,6 +1552,14 @@ fn build_system_prompt(
         ContextKind::Behavior,
         include_str!("system_prompts/trust_boundary.md"),
     );
+    // ── Current user input: one envelope marks the real instruction ──
+    //    Every other user-role message in the projection is historical or
+    //    runtime-synthesized context; the envelope is applied only at
+    //    provider-request time (request/normalize.rs), never persisted.
+    b.push(
+        ContextKind::Behavior,
+        include_str!("system_prompts/current_user_input.md"),
+    );
     b.push(
         ContextKind::Behavior,
         include_str!("system_prompts/response_style.md"),
@@ -1851,8 +1859,10 @@ fn build_system_prompt(
 /// Pure mode renders the pure agent's authored baseline plus the runtime
 /// environment. The baseline already owns identity, non-fabrication,
 /// tool-evidence, safety, and response style, so re-adding those blocks here
-/// would duplicate contracts. Only the environment block is added because it
-/// is per-process fact that no static prompt can carry.
+/// would duplicate contracts. Two runtime blocks are added because no static
+/// agent prompt can carry them: the environment (per-process fact) and the
+/// current-user-input contract (the request projection applies the envelope to
+/// pure turns too, so the model must know how to read it).
 fn build_pure_system_prompt(agent: &AgentManifest) -> SystemPromptBuilder {
     let mut b = SystemPromptBuilder::new();
     // Behavior, not Identity: the authored block is a whole behaviour contract
@@ -1863,6 +1873,10 @@ fn build_pure_system_prompt(agent: &AgentManifest) -> SystemPromptBuilder {
         ContextKind::Behavior,
         "execution_environment",
         runtime_environment_prompt(),
+    );
+    b.push(
+        ContextKind::Behavior,
+        include_str!("system_prompts/current_user_input.md"),
     );
     b
 }
@@ -2440,6 +2454,7 @@ mod pure_prompt_tests {
             "<tool_evidence>",
             "<safety>",
             "<execution_environment>",
+            "<current_user_input_contract>",
         ] {
             assert!(
                 prompt.contains(kept),
@@ -2662,7 +2677,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 208_355_293_864_018_202;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 7_878_900_745_565_994_424;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

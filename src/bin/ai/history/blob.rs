@@ -52,6 +52,11 @@ pub(in crate::ai) fn append_history_messages(path: &Path, messages: &[Message]) 
     if messages.is_empty() {
         return Ok(());
     }
+    // SQLite stores each message as its own row, so the joined text blob is
+    // only built for the text backend.
+    if is_sqlite_path(path) {
+        return sqlite::append_history_sqlite(path, messages.to_vec());
+    }
 
     let newline = NEWLINE.to_string();
     let mut records = Vec::with_capacity(messages.len());
@@ -60,11 +65,7 @@ pub(in crate::ai) fn append_history_messages(path: &Path, messages: &[Message]) 
         records.push(record);
     }
     let blob = format!("{}{}", records.join(&newline), newline);
-
-    if is_sqlite_path(path) {
-        return sqlite::append_history_sqlite(path, messages.to_vec());
-    }
-    append_history(path, &blob)
+    append_history_blob(path, &blob)
 }
 
 /// Append raw messages with the write batch's `source_model` provenance in SQLite.
@@ -586,6 +587,140 @@ mod tests {
         assert!(
             leftovers.is_empty(),
             "atomic rewrites must not leave temp files: {leftovers:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blob_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn raw_sqlite_rows(
+        path: &Path,
+    ) -> Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT role, content, tool_calls, tool_call_id, reasoning_content
+                 FROM messages ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn append_history_messages_sqlite_rows_match_blob_round_trip() {
+        let dir = scratch_dir("sqlite_append");
+        let direct = dir.join("direct.sqlite");
+        let via_blob = dir.join("via_blob.sqlite");
+        let messages = vec![
+            msg("user", "hello"),
+            Message {
+                role: "assistant".to_string(),
+                content: Value::String("hi".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: Some("because".to_string()),
+            },
+            Message {
+                role: "tool".to_string(),
+                content: Value::String("ok".to_string()),
+                tool_calls: None,
+                tool_call_id: Some("call_1".to_string()),
+                reasoning_content: None,
+            },
+            Message {
+                role: "user".to_string(),
+                content: serde_json::json!([
+                    {"type": "text", "text": "look"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                ]),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        ];
+
+        // The direct path hands the parsed messages to the SQLite writer; the
+        // blob entry point parses the joined text first. Both must store the
+        // same rows in the same order.
+        append_history_messages(&direct, &messages).unwrap();
+        append_history(&via_blob, &serialize_history_messages(&messages)).unwrap();
+        let direct_rows = raw_sqlite_rows(&direct);
+        assert_eq!(direct_rows.len(), messages.len());
+        assert_eq!(direct_rows, raw_sqlite_rows(&via_blob));
+
+        // Appending a second batch extends the same rows without rewriting.
+        append_history_messages(&direct, &[msg("user", "again")]).unwrap();
+        append_history(
+            &via_blob,
+            &serialize_history_messages(&[msg("user", "again")]),
+        )
+        .unwrap();
+        assert_eq!(direct_rows.len() + 1, raw_sqlite_rows(&direct).len());
+        assert_eq!(raw_sqlite_rows(&direct), raw_sqlite_rows(&via_blob));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_history_messages_text_backend_bytes_are_unchanged() {
+        let dir = scratch_dir("text_append");
+        let path = dir.join("history.txt");
+
+        // An empty batch writes nothing and does not create the file.
+        append_history_messages(&path, &[]).unwrap();
+        assert!(!path.exists());
+
+        // One JSON record per line, each newline-terminated.
+        append_history_messages(&path, &[msg("user", "hello")]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"role\":\"user\",\"content\":\"hello\"}\x01"
+        );
+
+        // A later batch is appended after the existing bytes, and embedded
+        // newlines stay JSON-escaped so the record count is unchanged.
+        let batch = vec![msg("assistant", "first\nsecond"), msg("tool", "ok")];
+        let expected: String = batch
+            .iter()
+            .map(|message| format!("{}\x01", serde_json::to_string(message).unwrap()))
+            .collect();
+        append_history_messages(&path, &batch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{{\"role\":\"user\",\"content\":\"hello\"}}\x01{expected}")
+        );
+        assert_eq!(
+            parse_history_blob(&std::fs::read_to_string(&path).unwrap()).len(),
+            3
         );
 
         let _ = std::fs::remove_dir_all(&dir);

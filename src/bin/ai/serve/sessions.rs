@@ -71,6 +71,25 @@ pub(super) fn session_waiting(state: &ServeState, id: &str) -> Option<(SessionWa
     Some((kind, prompt))
 }
 
+/// Run blocking filesystem work off the async worker without changing how a
+/// failure surfaces. A panic inside `work` is re-raised on the caller's task
+/// with its original payload, exactly as if the code had run inline (the
+/// connection drops instead of receiving a 500); only a cancelled blocking
+/// task, which happens solely at runtime shutdown, is reported as an error.
+async fn blocking_or_unwind<T, F>(work: F) -> Result<T, tokio::task::JoinError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => Ok(value),
+        Err(err) => match err.try_into_panic() {
+            Ok(payload) => std::panic::resume_unwind(payload),
+            Err(err) => Err(err),
+        },
+    }
+}
+
 /// Bulk, uncached turn samples for loaded IDs. This route deliberately does
 /// not enumerate SQLite files, read metadata, or compute session totals.
 pub(crate) async fn list_session_activity(
@@ -156,6 +175,87 @@ fn session_config_response(config: &SessionServeConfig) -> serde_json::Value {
 mod tests {
     use super::*;
 
+    /// Isolate route tests from real session history with a unique temporary
+    /// root and no authentication requirement.
+    #[cfg(unix)]
+    fn sessions_test_state() -> ServeState {
+        let root = std::env::temp_dir().join(format!(
+            "a-serve-sessions-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        ServeState {
+            history_file: root.join("history.sqlite"),
+            token: String::new(),
+            default_add_dirs: Default::default(),
+            cwds: Default::default(),
+            groups: Default::default(),
+            locks: Default::default(),
+            open_sessions: Default::default(),
+            active_turns: Default::default(),
+            active_turns_file: None,
+            adopted_turns: Default::default(),
+            confirms: Default::default(),
+            events: Default::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn sessions_query() -> SessionsQuery {
+        SessionsQuery {
+            archived: None,
+            group: None,
+            limit: None,
+            offset: None,
+            query: None,
+            marked: false,
+            newest: false,
+            include: None,
+        }
+    }
+
+    #[cfg(unix)]
+    type ResponseParts = (StatusCode, HeaderMap, Vec<u8>);
+
+    #[cfg(unix)]
+    async fn response_parts(response: Response) -> ResponseParts {
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, 1 << 20)
+            .await
+            .expect("response body");
+        (parts.status, parts.headers, bytes.to_vec())
+    }
+
+    #[cfg(unix)]
+    fn listed_ids(body: &[u8]) -> Vec<String> {
+        let items: Vec<serde_json::Value> = serde_json::from_slice(body).expect("list json");
+        items
+            .iter()
+            .map(|item| item["id"].as_str().expect("row id").to_string())
+            .collect()
+    }
+
+    /// Call the route and build the same page inline; the caller compares.
+    #[cfg(unix)]
+    async fn route_and_inline(
+        state: &ServeState,
+        edit: impl Fn(&mut SessionsQuery),
+    ) -> (ResponseParts, ResponseParts) {
+        let build = || {
+            let mut q = sessions_query();
+            edit(&mut q);
+            q
+        };
+        let route = response_parts(
+            list_sessions(State(state.clone()), HeaderMap::new(), Query(build()))
+                .await
+                .into_response(),
+        )
+        .await;
+        let inline = response_parts(sessions_page(state, &build())).await;
+        (route, inline)
+    }
+
     #[test]
     fn session_config_reports_stored_choice_and_mode_aware_defaults() {
         for (stored, expected_wire) in [
@@ -206,6 +306,188 @@ mod tests {
                 .starts_with("Session default subagent backend: kernel\n")
         );
     }
+
+    /// Off the async worker, the listing keeps the store's order through
+    /// paging, explicit ordering, and inclusion, pairs each row's activity and
+    /// waiting sample with that same row, and emits the same bytes as the page
+    /// built inline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_sessions_off_thread_keeps_order_shape_and_per_row_probes() {
+        let state = sessions_test_state();
+        let store = SessionStore::new(state.history_file.as_path());
+        for id in ["alpha", "bravo", "charlie", "delta"] {
+            store
+                .write_session_title_with_origin(id, id, SessionTitleOrigin::User)
+                .expect("persist session");
+        }
+        // One row is owned by a local turn, one by a remote lease, and one is
+        // parked on a question; the fourth is idle with nothing waiting.
+        state
+            .active_turns
+            .lock()
+            .expect("active turns")
+            .insert("alpha".into(), 123);
+        let lease = crate::ai::history::turn_lease::TurnLease::acquire(
+            &store.session_history_file("bravo"),
+            "bravo",
+        )
+        .expect("remote lease");
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(ConfirmSlot {
+            pending: Some(PendingConfirm {
+                id: 3,
+                prompt: "Run the deploy script?\nNot the summary.".to_string(),
+                kind: ConfirmKind::Confirm,
+                token: 21,
+            }),
+            answers: None,
+        }));
+        state
+            .confirms
+            .lock()
+            .expect("confirms")
+            .insert("charlie".to_string(), std::sync::Arc::clone(&slot));
+        // The route never sorts: rows keep the store's order, and the store's
+        // timestamps are not deterministic here.
+        let stored: Vec<String> = store
+            .list_sessions()
+            .expect("stored sessions")
+            .into_iter()
+            .map(|info| info.id)
+            .collect();
+        assert_eq!(stored.len(), 4);
+        let mut reversed = stored.clone();
+        reversed.reverse();
+
+        let (route, inline) = route_and_inline(&state, |_| {}).await;
+        assert_eq!(route, inline);
+        assert_eq!(route.0, StatusCode::OK);
+        assert_eq!(route.1["x-sessions-total"], "4");
+        assert_eq!(route.1["x-sessions-page-size"], "4");
+        assert_eq!(route.1["cache-control"], "no-store");
+        assert_eq!(listed_ids(&route.2), stored);
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&route.2).expect("list json");
+        let row = |id: &str| {
+            rows.iter()
+                .find(|item| item["id"] == id)
+                .unwrap_or_else(|| panic!("listed {id}"))
+        };
+        let sorted_keys = |id: &str| {
+            let mut keys: Vec<&str> = row(id)
+                .as_object()
+                .expect("row object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            keys
+        };
+        // Stored metadata and the daemon cwd ride along unchanged.
+        let daemon_cwd = std::env::current_dir()
+            .expect("daemon cwd")
+            .display()
+            .to_string();
+        for id in ["alpha", "bravo", "charlie", "delta"] {
+            assert_eq!(row(id)["summary"].as_str(), Some(id));
+            assert!(row(id)["first_user_prompt"].is_null());
+            assert_eq!(row(id)["marked"].as_bool(), Some(false));
+            assert_eq!(row(id)["archived"].as_bool(), Some(false));
+            assert!(row(id)["group_id"].is_null());
+            assert_eq!(row(id)["size_bytes"].as_u64(), Some(0));
+            assert_eq!(row(id)["cwd"].as_str(), Some(daemon_cwd.as_str()));
+        }
+        // The two optional keys appear only on a row that is waiting.
+        assert_eq!(
+            sorted_keys("alpha"),
+            [
+                "activity",
+                "archived",
+                "cwd",
+                "first_user_prompt",
+                "group_id",
+                "id",
+                "marked",
+                "size_bytes",
+                "summary",
+            ]
+        );
+        assert_eq!(
+            sorted_keys("charlie"),
+            [
+                "activity",
+                "archived",
+                "cwd",
+                "first_user_prompt",
+                "group_id",
+                "id",
+                "marked",
+                "size_bytes",
+                "summary",
+                "waiting",
+                "waiting_prompt",
+            ]
+        );
+        // Activity and waiting are sampled per row, in page order.
+        assert_eq!(row("alpha")["activity"].as_str(), Some("running"));
+        assert_eq!(row("bravo")["activity"].as_str(), Some("running"));
+        assert_eq!(row("charlie")["activity"].as_str(), Some("idle"));
+        assert_eq!(row("delta")["activity"].as_str(), Some("idle"));
+        assert_eq!(row("charlie")["waiting"].as_str(), Some("confirm"));
+        assert_eq!(
+            row("charlie")["waiting_prompt"].as_str(),
+            Some("Run the deploy script?")
+        );
+
+        // Paging, explicit ordering, and inclusion keep the same row order.
+        let (route, inline) = route_and_inline(&state, |q| {
+            q.offset = Some(1);
+            q.limit = Some(1);
+        })
+        .await;
+        assert_eq!(route, inline);
+        assert_eq!(route.1["x-sessions-page-size"], "1");
+        assert_eq!(listed_ids(&route.2), stored[1..2]);
+
+        let (route, inline) = route_and_inline(&state, |q| q.newest = true).await;
+        assert_eq!(route, inline);
+        assert_eq!(listed_ids(&route.2), reversed);
+
+        // An included row outside the page is appended without a page slot.
+        let (route, inline) = route_and_inline(&state, |q| {
+            q.newest = true;
+            q.limit = Some(2);
+            q.include = Some(stored[0].clone());
+        })
+        .await;
+        assert_eq!(route, inline);
+        assert_eq!(route.1["x-sessions-total"], "4");
+        assert_eq!(route.1["x-sessions-page-size"], "2");
+        let mut expected = reversed[..2].to_vec();
+        expected.push(stored[0].clone());
+        assert_eq!(listed_ids(&route.2), expected);
+
+        drop(lease);
+        drop(slot);
+        std::fs::remove_dir_all(state.history_file.parent().unwrap()).expect("remove test root");
+    }
+
+    /// A panic inside the off-thread work is re-raised on the caller's task
+    /// with its original payload instead of becoming a 500 response.
+    #[tokio::test]
+    async fn blocking_or_unwind_reraises_a_panic_with_its_original_payload() {
+        assert_eq!(blocking_or_unwind(|| 7).await.ok(), Some(7));
+
+        let joined =
+            tokio::spawn(async { blocking_or_unwind(|| -> () { panic!("probe exploded") }).await })
+                .await;
+        let err = joined.expect_err("a panic must not return a value");
+        assert!(err.is_panic(), "{err}");
+        let payload = err.into_panic();
+        let Ok(message) = payload.downcast::<&str>() else {
+            panic!("str payload");
+        };
+        assert_eq!(*message, "probe exploded");
+    }
 }
 
 pub(crate) async fn list_sessions(
@@ -216,6 +498,22 @@ pub(crate) async fn list_sessions(
     if let Err(e) = check_auth(&state, &headers) {
         return e.into_response();
     }
+    // The directory scan, the per-session cwd stat, and the lease probes all
+    // block on the filesystem, so the whole listing runs off the async worker.
+    match blocking_or_unwind(move || sessions_page(&state, &q)).await {
+        Ok(response) => response,
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": err.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+/// Build the `GET /sessions` response: filter the stored metadata, page it,
+/// then probe only the returned page. Synchronous by design; the route keeps
+/// it off the async worker.
+fn sessions_page(state: &ServeState, q: &SessionsQuery) -> Response {
     let store = SessionStore::new(state.history_file.as_path());
     let items = match store.list_sessions() {
         Ok(v) => v,
@@ -231,7 +529,7 @@ pub(crate) async fn list_sessions(
     let keywords: Vec<&str> = query.split_whitespace().collect();
     // Snapshot organization once, then release its lock before reading cwd
     // or live state. All returned rows use the same grouping snapshot.
-    let groups = groups_snapshot(&state);
+    let groups = groups_snapshot(state);
     let mut all: Vec<SessionItem> = items
         .into_iter()
         .filter(|s| match q.archived.as_deref() {
@@ -264,7 +562,7 @@ pub(crate) async fn list_sessions(
             // Resolve before moving `s.id`: the value is the session's live
             // `/cd` entry, falling back to the daemon cwd exactly like the
             // turn child will.
-            let cwd = session_cwd(&state, &s.id).display().to_string();
+            let cwd = session_cwd(state, &s.id).display().to_string();
             let group_id = groups.group_id(&s.id);
             SessionItem {
                 id: s.id,
@@ -306,8 +604,8 @@ pub(crate) async fn list_sessions(
     }
     // Probe only the returned page, including an explicitly selected older ID.
     for item in &mut all {
-        item.activity = session_activity(&state, &store, &item.id);
-        let waiting = session_waiting(&state, &item.id);
+        item.activity = session_activity(state, &store, &item.id);
+        let waiting = session_waiting(state, &item.id);
         item.waiting = waiting.as_ref().map(|(kind, _)| *kind);
         item.waiting_prompt = waiting.map(|(_, prompt)| prompt);
     }

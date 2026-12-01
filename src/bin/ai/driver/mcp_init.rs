@@ -98,17 +98,7 @@ pub async fn prepare_mcp_initialization_from_path(config_path: String) -> Prepar
     let fallback_config_path = config_path.clone();
     prepare_mcp_initialization_from_path_inner(config_path, false, None)
         .await
-        .unwrap_or_else(|| {
-            empty_prepared_mcp_init(McpInitReport {
-                config_path: fallback_config_path,
-                loaded: false,
-                server_count: 0,
-                tool_count: 0,
-                resource_count: 0,
-                prompt_count: 0,
-                failures: Vec::new(),
-            })
-        })
+        .unwrap_or_else(|| empty_prepared_mcp_init(new_mcp_init_report(fallback_config_path)))
 }
 
 pub async fn prepare_mcp_initialization_from_path_interruptible(
@@ -123,15 +113,7 @@ async fn prepare_mcp_initialization_from_path_inner(
     interruptible: bool,
     local_interrupt_futex: Option<aios_kernel::primitives::FutexAddr>,
 ) -> Option<PreparedMcpInit> {
-    let mut report = McpInitReport {
-        config_path: config_path.clone(),
-        loaded: false,
-        server_count: 0,
-        tool_count: 0,
-        resource_count: 0,
-        prompt_count: 0,
-        failures: Vec::new(),
-    };
+    let report = new_mcp_init_report(config_path.clone());
 
     if let Err(err) = fs::metadata(&config_path) {
         if err.kind() != io::ErrorKind::NotFound {
@@ -157,22 +139,93 @@ async fn prepare_mcp_initialization_from_path_inner(
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    let results =
+        connect_configured_servers(&server_entries, interruptible, local_interrupt_futex).await?;
+
+    Some(assemble_prepared_mcp_init(
+        report,
+        loaded_servers,
+        &server_entries,
+        results,
+    ))
+}
+
+fn new_mcp_init_report(config_path: String) -> McpInitReport {
+    McpInitReport {
+        config_path,
+        loaded: false,
+        server_count: 0,
+        tool_count: 0,
+        resource_count: 0,
+        prompt_count: 0,
+        failures: Vec::new(),
+    }
+}
+
+/// Connect every configured server concurrently and return one result per
+/// entry, aligned with `server_entries`. Each connection owns its transport and
+/// request-ID counter, so servers share no state while connecting; the ordered
+/// merge in `assemble_prepared_mcp_init` is what keeps the registry identical
+/// to a serial connect loop.
+///
+/// Returns `None` when an interrupt is pending. The serial loop checked before
+/// the first server and after each server; this checks before spawning anything
+/// and again as each connection completes, so an interrupt still abandons the
+/// preload. Connections still in flight are dropped when their blocking task
+/// finishes, which reaps their child processes.
+async fn connect_configured_servers(
+    server_entries: &[(String, McpServerConfig)],
+    interruptible: bool,
+    local_interrupt_futex: Option<aios_kernel::primitives::FutexAddr>,
+) -> Option<Vec<Result<McpServerConnection, String>>> {
+    use futures_util::stream::{FuturesUnordered, StreamExt};
+
+    if server_entries.is_empty() {
+        return Some(Vec::new());
+    }
+    if interruptible && crate::ai::driver::signal::interrupt_sources_ready(local_interrupt_futex) {
+        return None;
+    }
+
+    let mut in_flight = FuturesUnordered::new();
+    let mut results: Vec<Option<Result<McpServerConnection, String>>> =
+        (0..server_entries.len()).map(|_| None).collect();
+    for (index, (name, cfg)) in server_entries.iter().enumerate() {
+        let name = name.clone();
+        let cfg = cfg.clone();
+        in_flight.push(async move { (index, connect_single_server_async(name, cfg).await) });
+    }
+
+    while let Some((index, result)) = in_flight.next().await {
+        if interruptible
+            && crate::ai::driver::signal::interrupt_sources_ready(local_interrupt_futex)
+        {
+            return None;
+        }
+        results[index] = Some(result);
+    }
+
+    Some(
+        results
+            .into_iter()
+            .map(|result| result.expect("every server connection completed"))
+            .collect(),
+    )
+}
+
+/// Merge per-server connection results into the client in configured order,
+/// then finalize the report. Walking `server_entries` rather than completion
+/// order keeps failure logging and `report.failures` identical to a serial
+/// connect loop; `rebuild_metadata_cache` walks the key-sorted `servers` map,
+/// so tool order never depends on insertion order.
+fn assemble_prepared_mcp_init(
+    mut report: McpInitReport,
+    loaded_servers: SkipMap<String, McpServerConfig>,
+    server_entries: &[(String, McpServerConfig)],
+    results: Vec<Result<McpServerConnection, String>>,
+) -> PreparedMcpInit {
     let mut client = McpClient::new();
-    for (name, cfg) in &server_entries {
-        if interruptible
-            && crate::ai::driver::signal::interrupt_sources_ready(local_interrupt_futex)
-        {
-            return None;
-        }
-
-        let result = connect_single_server_async(name.clone(), cfg.clone()).await;
-
-        if interruptible
-            && crate::ai::driver::signal::interrupt_sources_ready(local_interrupt_futex)
-        {
-            return None;
-        }
-
+    for ((name, _cfg), result) in server_entries.iter().zip(results) {
         match result {
             Ok(conn) => {
                 client.servers.insert(
@@ -194,11 +247,11 @@ async fn prepare_mcp_initialization_from_path_inner(
     report.resource_count = client.get_all_resources().len();
     report.prompt_count = client.get_all_prompts().len();
 
-    Some(PreparedMcpInit {
+    PreparedMcpInit {
         report,
         loaded_servers,
         client,
-    })
+    }
 }
 
 pub fn apply_prepared_mcp_init(
@@ -277,6 +330,187 @@ mod tests {
         if let Ok(mut guard) = GLOBAL_OS.lock() {
             *guard = None;
         }
+    }
+
+    /// Minimal MCP stdio server for tests. Discovery returns two tools named
+    /// after `$1` in a deliberately unsorted order; `bravo` answers
+    /// `prompts/list` with Method not found. Start markers go to `$2`. When
+    /// `$3` names a peer, the server waits (bounded) for that peer to start and
+    /// records whether it showed up, which is only possible when both connect
+    /// concurrently.
+    const FAKE_MCP_SERVER_SH: &str = r##"#!/bin/sh
+label="$1"
+markers="$2"
+peer="$3"
+: > "$markers/$label.started"
+if [ -n "$peer" ]; then
+  i=0
+  while [ "$i" -lt 20 ]; do
+    if [ -e "$markers/$peer.started" ]; then
+      : > "$markers/$label.saw_$peer"
+      break
+    fi
+    sleep 0.05
+    i=$((i + 1))
+  done
+fi
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{},"resources":{},"prompts":{}},"serverInfo":{"name":"fake","version":"0"}}}\n' "$id"
+      ;;
+    *'"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"%s_zeta","description":"z","inputSchema":{"type":"object","properties":{}}},{"name":"%s_alpha","description":"a","inputSchema":{"type":"object","properties":{}}}]}}\n' "$id" "$label" "$label"
+      ;;
+    *'"resources/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[]}}\n' "$id"
+      ;;
+    *'"prompts/list"'*)
+      if [ "$label" = "bravo" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[{"name":"%s_prompt","description":"p"}]}}\n' "$id" "$label"
+      fi
+      ;;
+  esac
+done
+"##;
+
+    #[derive(Debug, PartialEq)]
+    struct RegistrySummary {
+        loaded: bool,
+        counts: [usize; 4],
+        failures: Vec<String>,
+        servers: Vec<String>,
+        tools: Vec<String>,
+        resources: serde_json::Value,
+        prompts: serde_json::Value,
+    }
+
+    fn summarize(prepared: &PreparedMcpInit) -> RegistrySummary {
+        let report = &prepared.report;
+        RegistrySummary {
+            loaded: report.loaded,
+            counts: [
+                report.server_count,
+                report.tool_count,
+                report.resource_count,
+                report.prompt_count,
+            ],
+            failures: report.failures.clone(),
+            servers: prepared
+                .client
+                .servers
+                .iter()
+                .map(|(name, _)| name.clone())
+                .collect(),
+            tools: prepared
+                .client
+                .get_all_tools()
+                .into_iter()
+                .map(|tool| tool.function.name)
+                .collect(),
+            resources: serde_json::to_value(prepared.client.get_all_resources()).unwrap(),
+            prompts: serde_json::to_value(prepared.client.get_all_prompts()).unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn concurrent_mcp_preload_matches_serial_registry_and_failures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _signal_guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let dir = std::env::temp_dir().join(format!("mcp-parallel-{}", uuid::Uuid::new_v4()));
+        let markers = dir.join("markers");
+        std::fs::create_dir_all(&markers).unwrap();
+        let script = dir.join("fake_mcp_server.sh");
+        std::fs::write(&script, FAKE_MCP_SERVER_SH).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = script.to_string_lossy().to_string();
+        let markers_path = markers.to_string_lossy().to_string();
+        let config_path = dir.join("mcp.json");
+        std::fs::write(
+            &config_path,
+            serde_json::json!({
+                "mcpServers": {
+                    // Key-sorted order is the connect order: alpha goes first.
+                    "alpha": { "command": script.as_str(), "args": ["alpha", markers_path.as_str(), "bravo"] },
+                    "bravo": { "command": script.as_str(), "args": ["bravo", markers_path.as_str(), ""] },
+                    "charlie": { "command": "/bin/sleep", "disabled": true },
+                    "delta": { "command": "/definitely/not/run", "args": ["--demo"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let config_path = config_path.to_string_lossy().to_string();
+
+        // Production path: every server connects concurrently, so alpha is
+        // still connecting when bravo starts.
+        let concurrent = prepare_mcp_initialization_from_path(config_path.clone()).await;
+        assert!(
+            markers.join("alpha.saw_bravo").exists(),
+            "alpha and bravo must connect concurrently"
+        );
+
+        // Reference: the same per-server connect driven serially and merged by
+        // the same function. Serially, bravo only starts once alpha finished.
+        std::fs::remove_dir_all(&markers).unwrap();
+        std::fs::create_dir_all(&markers).unwrap();
+        let entries: Vec<(String, McpServerConfig)> =
+            crate::ai::mcp::load_mcp_config_from_file(&config_path)
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut serial_results = Vec::with_capacity(entries.len());
+        for (name, cfg) in &entries {
+            serial_results.push(connect_single_server_async(name.clone(), cfg.clone()).await);
+        }
+        let serial = assemble_prepared_mcp_init(
+            new_mcp_init_report(config_path.clone()),
+            entries.iter().cloned().collect(),
+            &entries,
+            serial_results,
+        );
+        assert!(
+            !markers.join("alpha.saw_bravo").exists(),
+            "the serial reference must not overlap"
+        );
+
+        // Literal expectations pin the registry the serial loop produced:
+        // key-sorted servers, per-server tool order, failures in server order.
+        let summary = summarize(&concurrent);
+        assert!(summary.loaded);
+        assert_eq!(summary.counts, [4, 4, 0, 1]);
+        assert_eq!(summary.servers, ["alpha", "bravo"]);
+        assert_eq!(
+            summary.tools,
+            [
+                "mcp_alpha_alpha_zeta",
+                "mcp_alpha_alpha_alpha",
+                "mcp_bravo_bravo_zeta",
+                "mcp_bravo_bravo_alpha",
+            ]
+        );
+        assert_eq!(summary.failures.len(), 2);
+        assert_eq!(summary.failures[0], "charlie: Server is disabled");
+        assert!(
+            summary.failures[1].starts_with("delta: Failed to start MCP server 'delta':"),
+            "unexpected delta failure: {}",
+            summary.failures[1]
+        );
+
+        assert_eq!(summarize(&concurrent), summarize(&serial));
+
+        drop((concurrent, serial));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

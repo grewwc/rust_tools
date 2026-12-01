@@ -2118,6 +2118,21 @@ fn system_prompt_defines_an_end_to_end_behavior_contract() {
 }
 
 #[test]
+fn system_prompt_treats_post_envelope_runtime_user_message_as_current() {
+    // Audit-followup turns, image-digest notes, and live side notes arrive as
+    // runtime-synthesized user messages after the last real-user envelope; the
+    // contract must classify those as current, not historical.
+    let available = SkipSet::new(16);
+    let prompt = build_system_prompt(None, &[], &Box::new(available), &PromptContext::default())
+        .render_system_prompt();
+    assert!(prompt.contains(
+        "A runtime-synthesized user message that appears after the last envelope is a current runtime instruction"
+    ));
+    // The old blanket rule filed every synthesized message under historical context.
+    assert!(!prompt.contains("runtime-synthesized user messages, side notes"));
+}
+
+#[test]
 fn system_prompt_links_task_convergence_criteria_to_plan_when_available() {
     // When plan is visible, convergence adds the acceptance-criteria bridge and
     // the planning section keeps the decision to plan. Maintenance details live

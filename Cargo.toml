@@ -50,6 +50,7 @@ futures-executor = "0.3.34"
 inventory = "0.3.24"
 notify = "8.2"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
+bytes = "1.11.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "gzip", "json", "multipart", "query", "rustls-no-provider", "stream"] }
 # rustls provider and deps: reqwest is built with rustls-no-provider so the
 # large aws-lc-rs C code stays out of the binary; ring is installed at runtime

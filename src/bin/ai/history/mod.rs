@@ -79,7 +79,9 @@ pub(in crate::ai) use sqlite::MarkMessageUpdate;
 pub(in crate::ai) use sqlite::fork_history_for_subagent;
 pub(in crate::ai) use sqlite::read_previous_turn_messages_sqlite;
 #[allow(unused_imports)]
-pub(in crate::ai) use sqlite::{read_all_messages_sqlite, read_all_messages_sqlite_read_only};
+pub(in crate::ai) use sqlite::{
+    read_all_messages_sqlite, read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,
+};
 pub(in crate::ai) use sqlite::{
     read_rewind_ledger_messages_sqlite, with_rewind_user_messages_sqlite,
 };
@@ -340,14 +342,16 @@ pub(in crate::ai) use task_evidence::{
 };
 #[allow(unused_imports)]
 pub(in crate::ai) use types::{
-    CODE_INSPECTION_MEMORY_PREFIX, COLON, MAX_HISTORY_TURNS, Message, NEWLINE,
-    SkillActivationEvent, StoredMessage, ToolExecutionOutcome, attach_request_reminder,
-    clear_runtime_message_metadata, has_runtime_message_metadata, is_code_inspection_memory_text,
-    is_retired_change_set_metadata, is_runtime_derived_assistant_message,
-    is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
-    last_real_user_index, prepend_request_reminder, redact_inline_image_data, request_error_detail,
+    CODE_INSPECTION_MEMORY_PREFIX, COLON, CURRENT_USER_INPUT_CLOSE, CURRENT_USER_INPUT_OPEN,
+    MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage,
+    ToolExecutionOutcome, attach_request_reminder, clear_runtime_message_metadata,
+    has_runtime_message_metadata, is_code_inspection_memory_text,
+    is_retired_change_set_metadata,
+    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message,
+    is_side_note_message, is_user_input_message, last_real_user_index,
+    prepend_request_reminder, redact_inline_image_data, request_error_detail,
     request_error_message, request_reminder, runtime_derived_assistant_message,
-    runtime_synthetic_user_message, user_input_turn_count,
+    runtime_synthetic_user_message, user_input_turn_count, wrap_current_user_input,
 };
 
 pub(in crate::ai) const ROLE_SYSTEM: &str = types::ROLE_SYSTEM;
@@ -2614,7 +2618,18 @@ mod tests {
         assert!(request.contains(&old_derived));
         assert!(!request.contains(&derived));
         let mut request_messages = request.iter();
-        for expected in [&correction, &intermediate, &answer, &current] {
+        // Every real user turn carries the projection-only envelope.
+        let enveloped = |message: &Message| {
+            let mut enveloped = message.clone();
+            enveloped.content = crate::ai::history::wrap_current_user_input(enveloped.content.clone());
+            enveloped
+        };
+        for expected in [
+            &enveloped(&correction),
+            &enveloped(&intermediate),
+            &answer,
+            &enveloped(&current),
+        ] {
             assert!(
                 request_messages.any(|message| message == expected),
                 "request lost exact dialogue or changed its order: {expected:?}"
