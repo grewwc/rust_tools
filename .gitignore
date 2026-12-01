@@ -33,3 +33,4 @@ history.sqlite-*
 *.safetensors
 **/clip_vocab.txt
 context-effect-audit-*
+__pycache__
