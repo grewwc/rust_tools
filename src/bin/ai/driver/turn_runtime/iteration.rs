@@ -1418,7 +1418,9 @@ async fn apply_request_budget(
         "projection_maintenance"
     };
     let attempt = CompactionAttempt::start(trigger, before, messages);
-    let request_before_mechanical = messages.clone();
+    // Only the persistable-context path below reads this snapshot; skip cloning
+    // the full history when there is no projection to locate.
+    let request_before_mechanical = persistable_context.is_some().then(|| messages.clone());
     // Re-measure only after a real projection change. When normalized tokens
     // remain above the target, the shared helper uses that feedback for a
     // bounded follow-up pass instead of retrying the same raw-char target on
@@ -1453,7 +1455,9 @@ async fn apply_request_budget(
     // summary replaced it below; reuse it instead of scanning a third time.
     let mut chars = post_chars;
     if let Some(projection) = persistable_context.as_ref()
-        && let Some(range) = locate_persistable_context(&request_before_mechanical, projection)
+        // Always `Some` here: the snapshot is taken iff the projection exists.
+        && let Some(request_before_mechanical) = request_before_mechanical.as_ref()
+        && let Some(range) = locate_persistable_context(request_before_mechanical, projection)
         && let Some(summary_attempt) = llm_summary_budget.begin_attempt(LlmSummaryGate {
             session_id: &app.session_id,
             model,
@@ -1465,7 +1469,7 @@ async fn apply_request_budget(
     {
         let projection = persistable_context.take().unwrap();
         let attempt = CompactionAttempt::start("llm_input_allowance", budget, messages);
-        let full_chars = crate::ai::history::messages_total_chars_pub(&request_before_mechanical);
+        let full_chars = crate::ai::history::messages_total_chars_pub(request_before_mechanical);
         let history_chars = crate::ai::history::messages_total_chars_pub(&projection.messages);
         let outside_chars = full_chars.saturating_sub(history_chars);
         let history_target = budget

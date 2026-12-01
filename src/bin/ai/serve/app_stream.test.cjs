@@ -4015,6 +4015,17 @@ test("weak-network: a queued lifecycle wake survives a confirm deadline", async 
   h.c.abortEvents();
 });
 
+test("weak-network: resume restores picks so a model changed on another device appears", async () => {
+  const h = weakNetworkHarness();
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  await h.c.resumeSync();
+  assert.ok(
+    h.effects.includes("picks"),
+    "a foreground wake must re-read the model/agent/effort picks, not only team fields",
+  );
+  h.c.abortEvents();
+});
+
 test("weak-network: cold boot recovers the saved session after healthz timeout", async () => {
   const h = weakNetworkHarness({ cold: true }), health = h.defer(), status = h.defer();
   h.route("/healthz", () => health.promise);

@@ -92,20 +92,34 @@ pub(crate) async fn list_session_activity(
             return bad_request(format!("invalid session id: {id}")).into_response();
         }
     }
-    let store = SessionStore::new(state.history_file.as_path());
-    let items: Vec<SessionActivityItem> = req
-        .ids
-        .into_iter()
-        .map(|id| {
-            let waiting = session_waiting(&state, &id);
-            SessionActivityItem {
-                activity: session_activity(&state, &store, &id),
-                id,
-                waiting: waiting.as_ref().map(|(kind, _)| *kind),
-                waiting_prompt: waiting.map(|(_, prompt)| prompt),
-            }
-        })
-        .collect();
+    // Lease probes take file locks and the confirm slots are std mutexes, so
+    // the whole per-id loop runs off the async worker.
+    let items = match tokio::task::spawn_blocking(move || {
+        let store = SessionStore::new(state.history_file.as_path());
+        req.ids
+            .into_iter()
+            .map(|id| {
+                let waiting = session_waiting(&state, &id);
+                SessionActivityItem {
+                    activity: session_activity(&state, &store, &id),
+                    id,
+                    waiting: waiting.as_ref().map(|(kind, _)| *kind),
+                    waiting_prompt: waiting.map(|(_, prompt)| prompt),
+                }
+            })
+            .collect::<Vec<SessionActivityItem>>()
+    })
+    .await
+    {
+        Ok(items) => items,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response();
+        }
+    };
     let mut response = Json(items).into_response();
     response
         .headers_mut()

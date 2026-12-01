@@ -14773,7 +14773,10 @@ async function resumeSync(refresh = false, refreshInfo = true) {
       if (!bootComplete && current()) wakeStaleFollow();
       return;
     }
-    if (!retryPickConfig() && canRetryNetworkReads()) void loadSessionConfig({ teamOnly: true, timeoutMs: NETWORK_READ_TIMEOUT_MS });
+    // A foreground wake re-reads the three picks as well as the team fields:
+    // another client (for example a phone) may have changed the session model
+    // while this page was hidden, and a team-only read never touches them.
+    if (!retryPickConfig() && canRetryNetworkReads()) void loadSessionConfig({ timeoutMs: NETWORK_READ_TIMEOUT_MS });
     if (recoveringLive) return;
     const hadEvents = eventActive, failedHistory = !!historyLoadStates.get(sid)?.failure;
     const following = !!sid && staleSession === sid && !refresh;

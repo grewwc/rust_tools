@@ -212,6 +212,11 @@ fn task_report_replay_preview(event: &str, data: &str) -> Option<String> {
     if !matches!(event, "tool" | "subagent_progress") {
         return None;
     }
+    // Producers serialize the key literally, so a payload without these bytes
+    // cannot carry a report; skip parsing the (possibly huge) body.
+    if !data.contains("task_report") {
+        return None;
+    }
     let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
     let mut report: crate::ai::tools::task_tools::TaskReport =
         serde_json::from_value(value.get("task_report")?.clone()).ok()?;
@@ -1197,5 +1202,23 @@ mod tests {
         assert!(!running);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "three");
+    }
+
+    #[test]
+    fn task_report_replay_preview_skips_payloads_without_the_key() {
+        // A body that merely mentions the key as text still parses to no report.
+        assert_eq!(
+            task_report_replay_preview("tool", r#"{"id":"c","output":"task_report is absent"}"#),
+            None
+        );
+        assert_eq!(task_report_replay_preview("tool", "not json"), None);
+        assert_eq!(
+            task_report_replay_preview("delta", r#"{"task_report":"text"}"#),
+            None
+        );
+        assert_eq!(
+            task_report_replay_preview("tool", r#"{"task_report":"text"}"#),
+            None
+        );
     }
 }
