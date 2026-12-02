@@ -4215,7 +4215,10 @@ async function submitChangesCommit(view) {
     }
   } finally {
     changesCommitRequest = null;
-    if (showCommitted && current() && changesCommitsAvailable(view)) selectChangesMode(view, "committed");
+    // Sync binds to the current working-tree revision, so a sync-capable client stays on
+    // the Working tree after a commit instead of hiding Sync behind the Committed view.
+    const showHistory = showCommitted && changesCommitsAvailable(view) && changesConnection?.sync !== true;
+    if (showHistory && current()) selectChangesMode(view, "committed");
     else if (refresh && current()) void loadChanges(view, false);
     else if (changesView) syncChangesWriteControls(changesView);
   }

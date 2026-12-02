@@ -4191,6 +4191,45 @@ test("Changes commit: two-step confirmation posts the exact scoped draft once an
   assert.equal(postCalls().length, 1);
 });
 
+test("Changes commit: a sync-capable client keeps Sync visible and enabled after a successful commit", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]);
+  const result = deferred();
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === commitSubmitPath) return result.promise;
+    if (path === scopesPath()) return reply(catalog(mainScope));
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit], { branch: "main" }));
+    if (path === scopedListPath(mainScope)) return reply(scopedManifest(mainScope));
+  } }, syncEnabled);
+  await settle();
+  const sync = h.$("changes-sync"), historyCalls = () => h.calls.filter(({ path }) => path === commitsPath(mainScope));
+  assert.equal(sync.hidden, false);
+  assert.equal(sync.disabled, false);
+  const message = await openCommitPanel(h);
+  setCommitDraft(message, "Commit, then sync");
+  h.click("changes-commit-submit");
+  h.click("changes-commit-submit");
+  result.resolve(reply({ commit: { id: headCommit.id, short_id: "ab123cd", branch: "main" } }));
+  for (let round = 0; round < 3; round += 1) await settle();
+  assert.equal(h.$("changes").hidden, false, "the modal stays open");
+  assert.equal(sync.hidden, false, "Sync stays visible once the commit response resolves");
+  assert.equal(sync.closest("[hidden]"), null, "no hidden ancestor can collapse Sync");
+  assert.equal(sync.disabled, false, "the reloaded working tree re-enables Sync");
+  assert.equal(h.$("changes-mode-working").getAttribute("aria-pressed"), "true");
+  assert.equal(historyCalls().length, 0, "Committed does not open over the Sync control");
+  assert.equal(h.$("changes-commit-status").textContent, "Committed ab123cd");
+  assert.equal(h.$("changes-staged-summary").textContent, "0 files staged, +0 −0");
+  // Sync still yields to the Committed view and returns with the Working tree.
+  h.click("changes-mode-committed");
+  assert.equal(sync.hidden, true);
+  assert.equal(sync.disabled, true);
+  await settle();
+  assert.equal(historyCalls().length, 1);
+  h.click("changes-mode-working");
+  assert.equal(sync.hidden, false);
+  await settle();
+  assert.equal(sync.disabled, false);
+});
+
 test("Changes commit: nothing_staged is inline, leaves the draft, and never resends the commit", async () => {
   const list = scopedManifest(mainScope, [stagedFile()]);
   const h = await opened({ list, respond: ({ path }) => {
