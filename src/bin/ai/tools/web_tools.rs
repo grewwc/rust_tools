@@ -1217,7 +1217,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept request");
             let mut request = [0_u8; 8_192];
-            stream.read(&mut request).expect("read request");
+            let _ = stream.read(&mut request).expect("read request");
             let prefix = "<h2><a href=\"https://example.com/hit\">Hit</a></h2>";
             let content_length = prefix.len() + 3;
             write!(

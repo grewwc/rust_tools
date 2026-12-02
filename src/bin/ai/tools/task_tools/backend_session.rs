@@ -173,10 +173,6 @@ pub(crate) struct DeferredNotes {
 }
 
 impl DeferredNotes {
-    pub(crate) fn commit_after_spawn(self) {
-        Self::consume_after_spawn(&self.files);
-    }
-
     pub(crate) fn consume_after_spawn(files: &[PathBuf]) {
         for file in files {
             let _ = std::fs::remove_file(file);

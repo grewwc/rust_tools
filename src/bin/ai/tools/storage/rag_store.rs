@@ -31,7 +31,6 @@ pub struct RagHit {
     pub category: String,
     pub content: String,
     pub tags: Vec<String>,
-    pub timestamp: i64,
     pub score: f32,
 }
 
@@ -297,7 +296,6 @@ impl RagStore {
             category: e.category,
             content: e.content,
             tags: e.tags,
-            timestamp: e.timestamp,
             score,
         }
     }

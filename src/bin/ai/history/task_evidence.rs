@@ -4,9 +4,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Error as RusqliteError, ErrorCode, OptionalExtension, params};
+use rusqlite::{Connection, Error as RusqliteError, OptionalExtension, params};
 
 use super::SessionStore;
+use super::sqlite::sqlite_error_kind;
 use crate::ai::tools::task_tools::{TaskReport, TaskReportTask};
 
 const TASK_EVIDENCE_DB_FILE: &str = "task-evidence.sqlite";
@@ -67,29 +68,6 @@ fn task_evidence_paths(history_file: &Path, session_id: &str) -> (PathBuf, PathB
         checkpoint_dir.join(TASK_EVIDENCE_DB_FILE),
         checkpoint_dir.join(TASK_EVIDENCE_CHECKPOINT_FILE),
     )
-}
-
-fn sqlite_error_kind(error: &RusqliteError) -> io::ErrorKind {
-    let code = match error {
-        RusqliteError::SqliteFailure(error, _) => Some(error.code),
-        RusqliteError::SqlInputError { error, .. } => Some(error.code),
-        _ => None,
-    };
-    match code {
-        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => io::ErrorKind::WouldBlock,
-        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => io::ErrorKind::InvalidData,
-        _ if matches!(
-            error,
-            RusqliteError::FromSqlConversionFailure(..)
-                | RusqliteError::InvalidColumnIndex(..)
-                | RusqliteError::InvalidColumnName(..)
-                | RusqliteError::InvalidColumnType(..)
-        ) =>
-        {
-            io::ErrorKind::InvalidData
-        }
-        _ => io::ErrorKind::Other,
-    }
 }
 
 fn sqlite_error(context: &str, error: RusqliteError) -> io::Error {
@@ -1156,6 +1134,50 @@ fn refresh_task_evidence_checkpoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_error_kind_matches_the_shared_history_classification() {
+        let sqlite = |result_code| {
+            RusqliteError::SqliteFailure(rusqlite::ffi::Error::new(result_code), None)
+        };
+        // Transient for the session store too: the async history callers retry these.
+        for result_code in [
+            rusqlite::ffi::SQLITE_BUSY,
+            rusqlite::ffi::SQLITE_LOCKED,
+            rusqlite::ffi::SQLITE_IOERR,
+            rusqlite::ffi::SQLITE_IOERR_FSTAT,
+        ] {
+            assert_eq!(
+                sqlite_error_kind(&sqlite(result_code)),
+                io::ErrorKind::WouldBlock
+            );
+        }
+        // An unreadable store: this site quarantines its sidecar on InvalidData.
+        for result_code in [rusqlite::ffi::SQLITE_CORRUPT, rusqlite::ffi::SQLITE_NOTADB] {
+            assert_eq!(
+                sqlite_error_kind(&sqlite(result_code)),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            sqlite_error_kind(&RusqliteError::InvalidColumnName("missing".into())),
+            io::ErrorKind::InvalidData
+        );
+        // Neither retryable nor corrupt data.
+        for result_code in [
+            rusqlite::ffi::SQLITE_READONLY,
+            rusqlite::ffi::SQLITE_CONSTRAINT,
+        ] {
+            assert_eq!(
+                sqlite_error_kind(&sqlite(result_code)),
+                io::ErrorKind::Other
+            );
+        }
+        assert_eq!(
+            sqlite_error_kind(&RusqliteError::QueryReturnedNoRows),
+            io::ErrorKind::Other
+        );
+    }
 
     #[test]
     fn task_report_ledger_migrates_old_schema_and_preserves_verbatim_published_and_delivered_output()

@@ -3,7 +3,7 @@ use ratatui::{
     buffer::Buffer,
     layout::Alignment,
     layout::{Constraint, Direction, Layout},
-    layout::{Position, Rect, Size},
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Widget},
@@ -757,35 +757,6 @@ pub(in crate::ai::prompt::multiline) fn render_multiline_popup_with_checkpoint(
             position.y.saturating_sub(area.y),
         )
     })
-}
-
-pub(in crate::ai::prompt::multiline) fn measure_multiline_cursor_offset(
-    textarea: &TextArea<'_>,
-    viewport_size: Size,
-    status_msg: Option<&str>,
-    completion_panel: Option<&CompletionPanel>,
-    agent_label: &str,
-    model_label: &str,
-) -> Option<Position> {
-    let area = Rect::new(0, 0, viewport_size.width, viewport_size.height);
-    let current_lines = textarea.lines().to_vec();
-    let current_content = current_lines.join("\n");
-    let geometry = popup_geometry(
-        area,
-        &current_content,
-        current_lines.len(),
-        count_trailing_blank_lines(&current_lines),
-        completion_panel.map(|panel| panel.items.len()),
-        status_msg.is_some(),
-        !model_label.is_empty() || !agent_label.is_empty(),
-    );
-    let mut measured = textarea.clone();
-    measured.set_alignment(Alignment::Left);
-    style_input_text(&mut measured, &current_lines);
-    measured.set_cursor_render_mode(CursorRenderMode::Hidden);
-    let mut buffer = Buffer::empty(area);
-    render_textarea_with_full_caret(&mut measured, geometry.textarea_inner, &mut buffer);
-    measured.rendered_cursor_position()
 }
 
 fn completion_item_line(display: &str, selected: bool) -> Line<'_> {

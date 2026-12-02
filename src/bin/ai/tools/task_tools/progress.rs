@@ -272,8 +272,6 @@ mod tests {
                 agent_name: "build".into(),
                 backend: None,
                 model: String::new(),
-                is_model_auto_selected: false,
-                auto_model_fallback: None,
                 selection_explanation: String::new(),
                 inherit: InheritOptions::default(),
                 abort_handle: None,

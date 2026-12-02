@@ -861,7 +861,7 @@ pub(super) async fn finalize_turn(
     app: &mut App,
     _next_model: &str,
     response_source_model: &str,
-    question: &str,
+    _question: &str,
     final_assistant_text: &str,
     final_assistant_recorded: bool,
     request_error_detail: Option<&str>,
@@ -992,9 +992,7 @@ pub(super) async fn finalize_turn(
                 continue;
             }
             let ctx = crate::ai::driver::observer::FinalizeContext {
-                question: question.to_string(),
                 final_text: final_assistant_text.to_string(),
-                had_tool_calls,
             };
             let obs_name = obs.name().to_string();
             let output = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

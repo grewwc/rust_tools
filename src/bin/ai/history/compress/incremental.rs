@@ -357,15 +357,6 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
     })
 }
 
-pub(super) async fn plan_incremental_summary_with_app(
-    app: &App,
-    messages: &[Message],
-    max_chars: usize,
-    overflow_dir: Option<&Path>,
-) -> Option<IncrementalSummaryPlan> {
-    plan_incremental_summary_with_summarizer(app, messages, max_chars, overflow_dir).await
-}
-
 pub(super) async fn plan_incremental_summary_with_summarizer(
     summarizer: &(impl HistoryMessageSummarizer + ?Sized),
     messages: &[Message],

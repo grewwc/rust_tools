@@ -27,7 +27,10 @@ pub enum ThinkingMode {
 pub struct ThinkingDecision {
     pub active_modes: SkipSet<ThinkingMode>,
     pub inject_into_system_prompt: Option<String>,
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub next_sub_goal: Option<String>,
+    #[cfg_attr(test, allow(dead_code))]
     pub verification_step: Option<VerificationStep>,
 }
 
@@ -143,6 +146,7 @@ impl ThinkingOrchestrator {
         // experience or auto-generalized.
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn complete_verification_cycle(&mut self, outcome: VerificationOutcome) {
         if let Some(ref mut wf) = self.verification {
             wf.complete_cycle(outcome);
@@ -693,9 +697,7 @@ mod tests {
     fn on_finalize_returns_output_no_io() {
         let mut orch = ThinkingOrchestrator::new();
         let output = orch.on_finalize(&FinalizeContext {
-            question: "test".to_string(),
             final_text: "some response".to_string(),
-            had_tool_calls: false,
         });
         assert!(output.display_lines.is_empty());
     }

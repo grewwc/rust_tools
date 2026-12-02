@@ -44,10 +44,6 @@ impl ThoughtNode {
         }
     }
 
-    fn is_leaf(&self) -> bool {
-        self.children.is_empty()
-    }
-
     fn is_terminal(&self) -> bool {
         self.outcome_summary.is_some()
     }
@@ -78,11 +74,17 @@ impl std::fmt::Debug for ThoughtTree {
 
 #[derive(Debug, Clone)]
 pub struct ExplorationResult {
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub best_node_id: ThoughtNodeId,
     pub best_score: f64,
+    #[cfg_attr(test, allow(dead_code))]
     pub path: Vec<ThoughtNodeId>,
+    #[cfg_attr(test, allow(dead_code))]
     pub should_backtrack: bool,
+    #[cfg_attr(test, allow(dead_code))]
     pub backtrack_to: Option<ThoughtNodeId>,
+    #[cfg_attr(test, allow(dead_code))]
     pub reasoning_summary: String,
 }
 
@@ -271,14 +273,18 @@ impl ThoughtTree {
         self.nodes.get_ref(&id)
     }
 
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn get_node_mut(&mut self, id: ThoughtNodeId) -> Option<&mut ThoughtNode> {
         self.nodes.get_mut(&id)
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn root_id(&self) -> ThoughtNodeId {
         self.root_id
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn best_path(&self) -> &[ThoughtNodeId] {
         &self.best_path
     }
@@ -345,6 +351,7 @@ impl ThoughtTree {
         )
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn generate_scoring_prompt(&self, node_id: ThoughtNodeId, tool_results: &str) -> String {
         let node = match self.nodes.get(&node_id) {
             Some(n) => n,

@@ -63,16 +63,6 @@ impl SuspendedSessionStore {
         self.save_for_terminal_key(&key, session_id, history_file, persona_id, model)
     }
 
-    pub(in crate::ai) fn take_current_terminal(&self) -> io::Result<Option<SuspendedSessionEntry>> {
-        let key = current_terminal_key().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "当前 terminal 不可识别，无法恢复挂起会话",
-            )
-        })?;
-        self.take_for_terminal_key(&key)
-    }
-
     pub(in crate::ai) fn list_current_terminal(&self) -> io::Result<Vec<SuspendedSessionEntry>> {
         let key = current_terminal_key().ok_or_else(|| {
             io::Error::new(

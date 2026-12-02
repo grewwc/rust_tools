@@ -755,19 +755,6 @@ mod tests {
     }
 
     impl crate::ai::ports::HistoryStore for RecordingStore {
-        fn build_context(
-            &self,
-            _: usize,
-            _: &std::path::Path,
-            _: usize,
-            _: usize,
-            _: usize,
-            _: Option<std::path::PathBuf>,
-            _: Option<&std::path::Path>,
-        ) -> std::io::Result<Vec<Message>> {
-            Ok(Vec::new())
-        }
-
         fn load_messages(&self, _: &std::path::Path) -> std::io::Result<Vec<Message>> {
             Ok(Vec::new())
         }

@@ -54,11 +54,6 @@ impl VectorStore {
             .unwrap_or(0) as usize
     }
 
-    /// True when the index has no entries.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Insert or replace entries in one transaction.
     pub fn upsert_batch(&mut self, entries: Vec<VectorEntry>) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;

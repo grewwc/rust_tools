@@ -317,6 +317,21 @@ pub(in crate::ai) struct Message {
     pub(in crate::ai) reasoning_content: Option<String>,
 }
 
+impl Message {
+    /// A plain text message with no tool calls, no tool-call id, and no
+    /// reasoning content. Runtime-injected `role=="user"` messages must not use
+    /// this: they carry an origin sidecar (`runtime_synthetic_user_message`).
+    pub(in crate::ai) fn text(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.to_owned(),
+            content: Value::String(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+}
+
 /// Display metadata read from the same canonical SQLite row as the message.
 /// Keep it outside `Message`, which also travels to model providers and context caches.
 #[derive(Debug, Clone)]

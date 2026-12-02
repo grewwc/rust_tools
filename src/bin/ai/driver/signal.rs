@@ -408,16 +408,6 @@ pub(in crate::ai) fn signal_interrupt_futex(addr: FutexAddr) {
     let _ = os.futex_store(addr, 1);
 }
 
-pub(in crate::ai) fn clear_interrupt_futex(addr: FutexAddr) {
-    let Some(os) = current_global_os() else {
-        return;
-    };
-    let Ok(mut os) = os.lock() else {
-        return;
-    };
-    let _ = os.futex_store(addr, 0);
-}
-
 pub(in crate::ai) fn destroy_interrupt_futex(addr: FutexAddr) {
     let Some(os) = current_global_os() else {
         return;

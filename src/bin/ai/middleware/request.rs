@@ -9,16 +9,13 @@ use std::sync::Arc;
 ///
 /// `wrap(inner)` returns a wrapped client; multiple middleware layers nest `wrap`
 /// calls into an onion chain, e.g. `retry.wrap(logging.wrap(Box::new(DefaultLlmClient)))`
-/// is equivalent to `Retry(Logging(Default))`, matching the generic decorator pattern
-/// of `ports::llm::LoggingLlmClient`. Compared with a one-shot `next` closure design,
-/// this signature guarantees:
+/// is equivalent to `Retry(Logging(Default))`. Compared with a one-shot `next`
+/// closure design, this signature guarantees:
 /// - the decorated client is an ordinary `LlmClient` and can be reused across requests;
 /// - retry/circuit-breaking middleware may call `inner.send` repeatedly (via `&self`),
 ///   and each call traverses the full inner decorator chain;
 /// - mock middleware can short-circuit and return directly without calling inner.
 pub trait RequestMiddleware: Send + Sync {
-    fn name(&self) -> &'static str;
-
     /// Decorates `inner` into a new `LlmClient`. Implementations in `send`:
     /// - pre/post processing (logging, audit, metrics): hook around `inner.send(app, req)`;
     /// - short-circuit (mock, circuit breaker hit): return directly without calling inner;
@@ -100,9 +97,6 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl RequestMiddleware for CountingMiddleware {
-        fn name(&self) -> &'static str {
-            "counting"
-        }
         fn wrap(&self, inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
             let calls = Arc::clone(&self.calls);
             struct CountingClient {
@@ -127,9 +121,6 @@ mod tests {
         max_attempts: usize,
     }
     impl RequestMiddleware for RetryMiddleware {
-        fn name(&self) -> &'static str {
-            "retry"
-        }
         fn wrap(&self, inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
             let max_attempts = self.max_attempts;
             struct RetryClient {
@@ -161,9 +152,6 @@ mod tests {
     /// Short-circuit middleware: returns directly without calling inner.
     struct ShortCircuitMiddleware;
     impl RequestMiddleware for ShortCircuitMiddleware {
-        fn name(&self) -> &'static str {
-            "short-circuit"
-        }
         fn wrap(&self, _inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
             struct ShortCircuitClient;
             impl LlmClient for ShortCircuitClient {
@@ -255,9 +243,6 @@ mod tests {
             order: Arc<Mutex<Vec<String>>>,
         }
         impl RequestMiddleware for OrderMiddleware {
-            fn name(&self) -> &'static str {
-                self.name
-            }
             fn wrap(&self, inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
                 let name = self.name;
                 let order = Arc::clone(&self.order);

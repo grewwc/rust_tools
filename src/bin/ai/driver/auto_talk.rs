@@ -12,15 +12,12 @@
 
 use std::path::Path;
 
-pub const DEFAULT_POLL_SECS: u64 = 5;
 pub const MIN_POLL_SECS: u64 = 1;
 pub const MAX_POLL_SECS: u64 = 300;
 
-pub const DEFAULT_MAX_TURNS: u32 = 30;
 pub const MIN_MAX_TURNS: u32 = 1;
 pub const MAX_MAX_TURNS: u32 = 1000;
 
-pub const DEFAULT_IDLE_SECS: u64 = 180;
 pub const MIN_IDLE_SECS: u64 = 10;
 pub const MAX_IDLE_SECS: u64 = 3600;
 

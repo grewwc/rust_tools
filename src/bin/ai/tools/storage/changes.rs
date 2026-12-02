@@ -110,14 +110,6 @@ pub fn is_inside_git_work_tree(cwd: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub fn git_is_available() -> bool {
-    git_output(
-        &std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-        &["--version"],
-    )
-    .is_some()
-}
-
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct InventoryFile {
     pub(crate) path: String,

@@ -3049,28 +3049,6 @@ fn folded_command_keeps_invocation_for_empty_success() {
     let _ = std::fs::remove_dir_all(overflow_dir);
 }
 
-fn assistant_call_args_multi(id: &str, calls: &[(&str, &str)]) -> Message {
-    Message {
-        role: "assistant".to_string(),
-        content: Value::String(String::new()),
-        tool_calls: Some(
-            calls
-                .iter()
-                .map(|(name, args)| ToolCall {
-                    id: id.to_string(),
-                    tool_type: "function".to_string(),
-                    function: FunctionCall {
-                        name: name.to_string(),
-                        arguments: args.to_string(),
-                    },
-                })
-                .collect(),
-        ),
-        tool_call_id: None,
-        reasoning_content: None,
-    }
-}
-
 /// After apply_patch fails, the latest read_file result for that path must not be folded; otherwise,
 /// missing exact context can cause another patch failure and a loop of rereads followed by failures.
 #[test]

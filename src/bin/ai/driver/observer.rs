@@ -22,9 +22,7 @@ pub struct ToolResultContext<'a> {
 }
 
 pub struct FinalizeContext {
-    pub question: String,
     pub final_text: String,
-    pub had_tool_calls: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -43,15 +41,6 @@ pub enum SectionKind {
 pub struct PrepareOutput {
     pub sections: Vec<(SectionKind, String, String)>,
     pub suggested_tool_calls: Vec<SuggestedToolCall>,
-}
-
-impl PrepareOutput {
-    pub fn empty() -> Self {
-        Self {
-            sections: Vec::new(),
-            suggested_tool_calls: Vec::new(),
-        }
-    }
 }
 
 pub struct ObserverOutput {

@@ -65,26 +65,6 @@ pub(crate) fn confirm(prompt: &str) -> Option<bool> {
     answer
 }
 
-/// Ask the serve client for a free-text answer to `prompt`, blocking until it
-/// answers. `Some(text)` is the client's non-empty answer; `None` means the
-/// channel is inactive, stdin reached EOF/failed, or the client canceled.
-pub(crate) fn input(prompt: &str) -> Option<String> {
-    if !active() {
-        return None;
-    }
-    // Same serialization as `confirm`: one outstanding question per process.
-    let _serialized = CONFIRM_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let id = NEXT_CONFIRM_ID.fetch_add(1, Ordering::Relaxed);
-    let payload = request_payload(id, prompt);
-    background::publish_serve_frame(ServeLiveKind::InputRequest, &payload);
-    let answer = read_input();
-    background::publish_serve_frame(
-        ServeLiveKind::InputDone,
-        &serde_json::json!({ "id": id }).to_string(),
-    );
-    answer
-}
-
 /// Ask the Android client to perform one phone action, blocking until it
 /// answers. The response is a single-line JSON object (`{"ok":bool,...}`), so
 /// it can travel through the same stdin channel as a free-text answer.

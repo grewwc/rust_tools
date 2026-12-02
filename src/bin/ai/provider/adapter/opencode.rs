@@ -65,10 +65,6 @@ impl ProviderAdapter for OpenCodeAdapter {
         "all opencode keys exhausted"
     }
 
-    fn shows_waiting_hint(&self) -> bool {
-        true
-    }
-
     fn parse_provider_chunk(&self, payload: &str) -> ParsedStreamPayload {
         let trimmed = payload.trim();
         if trimmed.is_empty() || trimmed == "[DONE]" {

@@ -33,8 +33,6 @@ const SCHEMA_VERSION: i64 = 1;
 
 #[derive(Debug)]
 pub(crate) struct MemoryIndex {
-    /// Index file path, e.g. `~/.config/rust_tools/agent_memory.db`
-    db_path: PathBuf,
     /// JSONL source-of-truth path, e.g. `~/.config/rust_tools/agent_memory.jsonl`
     source_path: PathBuf,
     /// Mutex-guarded SQLite connection for serialized access across threads.
@@ -59,7 +57,6 @@ impl MemoryIndex {
         Self::init_schema(&conn)?;
 
         let me = Self {
-            db_path,
             source_path,
             conn: Mutex::new(conn),
         };
@@ -386,10 +383,6 @@ impl MemoryIndex {
         .optional()
         .map_err(|e| format!("query hits: {e}"))
         .map(|v| v.unwrap_or(0))
-    }
-
-    pub(crate) fn db_path(&self) -> &Path {
-        &self.db_path
     }
 }
 

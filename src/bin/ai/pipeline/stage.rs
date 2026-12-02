@@ -1,13 +1,15 @@
 // =============================================================================
-// Stage - 流水线阶段 trait
+// Stage - pipeline stage trait
 // =============================================================================
 use super::context::{PipelineContext, StageKind};
 use super::hook::HookRegistry;
 use std::{future::Future, pin::Pin};
 
 pub trait Stage: Send + Sync {
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     fn name(&self) -> &'static str;
-    /// 本阶段对应的语义 StageKind，用于在 execute 前后触发 per-stage 钩子。
+    /// Semantic StageKind of this stage, used to fire per-stage hooks before and after execute.
     fn kind(&self) -> StageKind;
     fn execute<'a, 'b>(
         &'a self,
@@ -19,7 +21,8 @@ pub trait Stage: Send + Sync {
 
 pub type BoxStage = Box<dyn Stage>;
 
-/// 线性流水线：按注册顺序迭代执行 Stage 链，每个 stage 前后触发 per-stage 钩子。
+/// Linear pipeline: runs the Stage chain in registration order, firing per-stage
+/// hooks around each stage.
 pub struct Pipeline {
     stages: Vec<BoxStage>,
 }
@@ -36,10 +39,6 @@ impl Pipeline {
     }
     pub fn push<S: Stage + 'static>(mut self, s: S) -> Self {
         self.stages.push(Box::new(s));
-        self
-    }
-    pub fn push_boxed(mut self, s: BoxStage) -> Self {
-        self.stages.push(s);
         self
     }
 

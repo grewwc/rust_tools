@@ -100,6 +100,8 @@ impl Goal {
         sub_id
     }
 
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn update_sub_goal_state(&mut self, sub_id: &GoalId, new_state: GoalState) {
         if let Some(sub) = self.sub_goals.iter_mut().find(|s| &s.id == sub_id) {
             sub.state = new_state;
@@ -108,6 +110,7 @@ impl Goal {
         self.updated_at = chrono::Local::now().to_rfc3339();
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn update_sub_goal_progress(
         &mut self,
         sub_id: &GoalId,
@@ -154,6 +157,7 @@ impl Goal {
             .collect()
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn get_blocked(&self) -> Vec<&SubGoal> {
         self.sub_goals
             .iter()
@@ -171,6 +175,7 @@ impl Goal {
         )
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn generate_strategy_prompt(&self) -> String {
         let sub_goals_summary: Vec<String> = self
             .sub_goals
@@ -262,6 +267,7 @@ impl GoalManager {
         }
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn with_persistence_dir(mut self, dir: PathBuf) -> Self {
         self.persistence_dir = Some(dir);
         let _ = self.load_goals();
@@ -301,6 +307,7 @@ impl GoalManager {
             .and_then(|id| self.goals.get_ref(id))
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn deactivate_active_goal(&mut self) {
         self.active_goal_id = None;
     }

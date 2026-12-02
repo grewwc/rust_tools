@@ -6,9 +6,7 @@ use std::sync::{
 use rust_tools::cw::SkipMap;
 use serde_json::{Value, json};
 
-use crate::ai::types::{
-    FunctionDefinition, McpPrompt, McpResource, McpServerConfig, McpTool, ToolDefinition,
-};
+use crate::ai::types::{FunctionDefinition, McpPrompt, McpResource, McpTool, ToolDefinition};
 
 use super::connection::McpServerConnection;
 
@@ -94,28 +92,6 @@ impl McpClient {
         }
     }
 
-    pub(in crate::ai) fn connect_server(
-        &mut self,
-        name: &str,
-        config: &McpServerConfig,
-    ) -> Result<(), String> {
-        if config.disabled {
-            return Ok(());
-        }
-
-        let mut conn = McpServerConnection::connect(name, config)?;
-
-        self.initialize_server(&mut conn)?;
-        conn.tools = self.list_tools(&mut conn)?;
-        conn.resources = self.list_resources(&mut conn)?;
-        conn.prompts = self.list_prompts(&mut conn)?;
-
-        self.servers
-            .insert(name.to_string(), Arc::new(Mutex::new(conn)));
-        self.rebuild_metadata_cache();
-        Ok(())
-    }
-
     fn is_transport_error(err: &str) -> bool {
         let e = err.to_lowercase();
         e.contains("broken pipe")
@@ -154,17 +130,6 @@ impl McpClient {
         conn.resources = self.list_resources(conn)?;
         conn.prompts = self.list_prompts(conn)?;
         Ok(())
-    }
-
-    pub(in crate::ai) fn reset_server(&self, server_name: &str) -> Result<(), String> {
-        let conn_cell = self
-            .servers
-            .get_str_ref(server_name)
-            .ok_or_else(|| format!("Server not found: {}", server_name))?;
-        let mut conn = conn_cell
-            .lock()
-            .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-        self.restart_connection(&mut conn)
     }
 
     pub(in crate::ai) fn rebuild_metadata_cache(&self) {
@@ -419,128 +384,6 @@ impl McpClient {
             Err(err) => return Err(err),
         }
 
-    }
-
-    /// Shared-client tool-call entry point. Tool requests release the outer lock
-    /// before blocking I/O and hold only the per-server connection lock.
-    /// Restart and discovery acquire the outer lock before the per-server lock
-    /// and hold both during I/O. Releasing the per-server lock before acquiring
-    /// the outer lock preserves this order and avoids deadlocks.
-    pub(in crate::ai) fn call_tool_on_shared(
-        shared: &SharedMcpClient,
-        server_name: &str,
-        tool_name: &str,
-        arguments: Value,
-    ) -> Result<String, String> {
-        let conn_arc = {
-            let guard = shared
-                .lock()
-                .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-            guard
-                .servers
-                .get_str_ref(server_name)
-                .cloned()
-                .ok_or_else(|| format!("Server not found: {}", server_name))?
-        };
-        let fetch_next_id = |shared: &SharedMcpClient| -> Result<u64, String> {
-            let guard = shared
-                .lock()
-                .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-            Ok(guard.next_id.fetch_add(1, Ordering::Relaxed))
-        };
-        let id1 = fetch_next_id(shared)?;
-        let params1 = json!({ "name": tool_name, "arguments": arguments.clone() });
-        let first = {
-            let mut conn = conn_arc
-                .lock()
-                .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-            send_request_to_conn(&mut *conn, id1, "tools/call", Some(params1))
-        };
-        match first {
-            Ok(result) => {
-                let content = result["content"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c["text"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Ok(content);
-            }
-            Err(err) if Self::is_user_interrupt_error(&err) => {
-                let restart_res = {
-                    let guard = shared
-                        .lock()
-                        .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                    let mut conn = conn_arc
-                        .lock()
-                        .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                    guard.restart_connection(&mut *conn)
-                };
-                if restart_res.is_ok() {
-                    let guard = shared
-                        .lock()
-                        .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                    guard.rebuild_metadata_cache();
-                }
-                return match restart_res {
-                    Ok(()) => Err(format!(
-                        "MCP tool call canceled by user (Ctrl+C): {}",
-                        tool_name
-                    )),
-                    Err(restart_err) => Err(format!(
-                        "MCP tool call canceled by user (Ctrl+C): {} | restart failed: {}",
-                        tool_name, restart_err
-                    )),
-                };
-            }
-            Err(err) if Self::is_transport_error(&err) || Self::is_protocol_desync_error(&err) => {
-                let restart_res = {
-                    let guard = shared
-                        .lock()
-                        .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                    let mut conn = conn_arc
-                        .lock()
-                        .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                    guard.restart_connection(&mut *conn)
-                };
-                if restart_res.is_ok() {
-                    let guard = shared
-                        .lock()
-                        .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                    guard.rebuild_metadata_cache();
-                }
-                match restart_res {
-                    Ok(()) => {
-                        let id2 = fetch_next_id(shared)?;
-                        let params2 = json!({ "name": tool_name, "arguments": arguments });
-                        let mut conn2 = conn_arc
-                            .lock()
-                            .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
-                        let result =
-                            send_request_to_conn(&mut *conn2, id2, "tools/call", Some(params2))?;
-                        let content = result["content"]
-                            .as_array()
-                            .and_then(|arr| arr.first())
-                            .and_then(|c| c["text"].as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        return Ok(content);
-                    }
-                    Err(restart_err) => {
-                        let kind = if Self::is_protocol_desync_error(&err) {
-                            "Protocol desync"
-                        } else {
-                            "Transport error"
-                        };
-                        return Err(format!(
-                            "{}: {} | restart failed: {}",
-                            kind, err, restart_err
-                        ));
-                    }
-                }
-            }
-            Err(err) => return Err(err),
-        }
     }
 
     pub(in crate::ai) fn get_all_tools(&self) -> Vec<ToolDefinition> {

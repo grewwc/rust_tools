@@ -2444,8 +2444,6 @@ mod tests {
                     agent_name: "worker".into(),
                     backend: None,
                     model: "test-model".into(),
-                    is_model_auto_selected: false,
-                    auto_model_fallback: None,
                     selection_explanation: "cleanup test".into(),
                     inherit: InheritOptions::default(),
                     abort_handle: None,

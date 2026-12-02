@@ -2389,8 +2389,6 @@ pub(super) async fn execute_turn_iteration(
                     stream_error: true,
                     dropped_malformed_tool_call: false,
                     response_incomplete: false,
-                    response_reconciled: false,
-                    response_server_mismatch: false,
                     finish_reason_value: None,
                     usage_prompt_tokens: 0,
                     usage_cached_prompt_tokens: 0,
@@ -2745,9 +2743,6 @@ mod tests {
     }
 
     impl RequestMiddleware for CountingRequestMiddleware {
-        fn name(&self) -> &'static str {
-            "counting"
-        }
         fn wrap(&self, inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
             struct Wrapper {
                 inner: Box<dyn LlmClient>,
@@ -2783,9 +2778,6 @@ mod tests {
     struct ShortCircuitRequestMiddleware;
 
     impl RequestMiddleware for ShortCircuitRequestMiddleware {
-        fn name(&self) -> &'static str {
-            "short-circuit"
-        }
         fn wrap(&self, inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
             struct Wrapper {
                 _inner: Box<dyn LlmClient>,

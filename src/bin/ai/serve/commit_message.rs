@@ -37,13 +37,17 @@ use crate::ai::{
 };
 
 const MAX_SUMMARY_BYTES: usize = 32 * 1024;
+// Every patch request re-reads the whole index snapshot, so the request
+// count, not the diff size, dominates the read time.
+const MAX_PATCH_FILES: usize = 48;
 const MAX_PROMPT_BYTES: usize = 128 * 1024 * 1024;
 pub(in crate::ai) const MAX_MESSAGE_BYTES: usize = 4 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const HISTORY_FILE: &str = "history.sqlite";
 const PROMPT_FILE: &str = "prompt.txt";
-const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(5);
+// Bounds one snapshot request plus at most MAX_PATCH_FILES patch requests.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(60);
 const CHANGES_REPLY_LIMIT: usize = 128 * 1024;
 static GENERATION_CAPACITY: Semaphore = Semaphore::const_new(2);
 const PROMPT_PREFIX: &str = "Write a Conventional Commit message for the staged Git changes below. \
@@ -230,7 +234,14 @@ async fn commit_message_reply(
     })?;
     let diff = tokio::time::timeout(
         SNAPSHOT_TIMEOUT,
-        read_staged_diff(&service, &headers, id, query.scope.as_deref(), &model),
+        read_staged_diff(
+            &service,
+            &headers,
+            id,
+            query.scope.as_deref(),
+            &model,
+            MAX_PATCH_FILES,
+        ),
     )
     .await
     .map_err(|_| {
@@ -260,6 +271,7 @@ async fn read_staged_diff(
     id: &str,
     scope: Option<&str>,
     model: &str,
+    max_patches: usize,
 ) -> Result<String, Response> {
     let path = format!("/sessions/{id}/changes");
     let scope_param = scope.map(|scope| ("scope", scope));
@@ -283,6 +295,7 @@ async fn read_staged_diff(
     let mut excerpt = String::new();
     let mut staged = 0usize;
     let mut omitted = 0usize;
+    let mut fetched = 0usize;
     let mut summary_truncated = false;
     for file in snapshot.files {
         let Some(status) = file.staged_status else {
@@ -301,12 +314,14 @@ async fn read_staged_diff(
         } else {
             summary_truncated = true;
         }
-        // Once the excerpt budget is full, skip the remaining patch requests;
-        // the file summary above still lists every staged path.
-        if excerpt.len() >= budget {
+        // Each patch request re-reads the whole index snapshot, so bound the
+        // request count as well as the excerpt size; the file summary above
+        // still lists every staged path.
+        if fetched >= max_patches || excerpt.len() >= budget {
             omitted += 1;
             continue;
         }
+        fetched += 1;
         let reply: StagedPatch = changes_json(
             service,
             headers,
@@ -1051,12 +1066,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn commit_message_routes_collect_only_the_authorized_index() {
-        let fixture = TemporarySession::new().unwrap();
-        let repo = fixture.directory.join("repo");
-        fs::create_dir(&repo).unwrap();
-        let state = super::super::ServeState {
+    fn serve_state(fixture: &TemporarySession) -> super::super::ServeState {
+        super::super::ServeState {
             history_file: fixture.directory.join(HISTORY_FILE),
             token: "test-token".into(),
             default_add_dirs: Default::default(),
@@ -1069,7 +1080,31 @@ mod tests {
             confirms: Default::default(),
             events: Default::default(),
             open_sessions: Default::default(),
-        };
+        }
+    }
+
+    fn git_in(repo: &std::path::Path) -> impl Fn(&[&str]) + '_ {
+        move |args: &[&str]| {
+            let output = crate::fork_guard::output(
+                Command::new("git")
+                    .current_dir(repo)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .args(args),
+            )
+            .unwrap();
+            assert!(output.status.success());
+        }
+    }
+
+    fn staged_repo(files: &[(&str, &str)]) -> (TemporarySession, ChangesService, HeaderMap) {
+        let fixture = TemporarySession::new().unwrap();
+        let repo = fixture.directory.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let state = serve_state(&fixture);
         fixture
             .store
             .write_session_title(&fixture.id, "temporary test")
@@ -1081,37 +1116,33 @@ mod tests {
                 previous: None,
             },
         );
-        let git = |args: &[&str]| {
-            let output = crate::fork_guard::output(
-                Command::new("git")
-                    .current_dir(&repo)
-                    .env("GIT_CONFIG_NOSYSTEM", "1")
-                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                    .env_remove("GIT_DIR")
-                    .env_remove("GIT_WORK_TREE")
-                    .env_remove("GIT_INDEX_FILE")
-                    .args(args),
-            )
-            .unwrap();
-            assert!(output.status.success());
-        };
+        let git = git_in(&repo);
         git(&["init", "-q", "--template="]);
-        fs::write(repo.join("index.txt"), "index version\n").unwrap();
-        git(&["add", "--", "index.txt"]);
-        fs::write(repo.join("index.txt"), "worktree version\n").unwrap();
-        fs::write(repo.join("untracked.txt"), "untracked version\n").unwrap();
-        let service = changes_service(state.clone());
+        for (name, content) in files {
+            fs::write(repo.join(name), content).unwrap();
+            git(&["add", "--", name]);
+        }
         let mut headers = HeaderMap::new();
         headers.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer test-token"),
         );
+        (fixture, changes_service(state), headers)
+    }
+
+    #[tokio::test]
+    async fn commit_message_routes_collect_only_the_authorized_index() {
+        let (fixture, service, headers) = staged_repo(&[("index.txt", "index version\n")]);
+        let repo = fixture.directory.join("repo");
+        fs::write(repo.join("index.txt"), "worktree version\n").unwrap();
+        fs::write(repo.join("untracked.txt"), "untracked version\n").unwrap();
         let diff = read_staged_diff(
             &service,
             &headers,
             &fixture.id,
             Some("current"),
             "test-model",
+            MAX_PATCH_FILES,
         )
         .await
         .unwrap();
@@ -1119,7 +1150,7 @@ mod tests {
         assert!(!diff.contains("worktree version") && !diff.contains("untracked version"));
 
         let app = TowerToHyperService::new(
-            routes(super::super::changes::routes(Router::new())).with_state(state),
+            routes(super::super::changes::routes(Router::new())).with_state(serve_state(&fixture)),
         );
         for suffix in ["commit-message", "changes/commit-message"] {
             let reply = app
@@ -1170,6 +1201,45 @@ mod tests {
             .unwrap();
         let reply: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(reply["code"], "invalid_commit_message");
+    }
+
+    #[tokio::test]
+    async fn commit_message_bounds_patch_requests_but_lists_every_staged_file() {
+        let files = ["f00.txt", "f01.txt", "f02.txt", "f03.txt", "f04.txt"];
+        let contents: Vec<String> = (0..files.len())
+            .map(|index| format!("content {index}\n"))
+            .collect();
+        let staged: Vec<_> = files
+            .iter()
+            .copied()
+            .zip(contents.iter().map(String::as_str))
+            .collect();
+        let (fixture, service, headers) = staged_repo(&staged);
+        let diff = read_staged_diff(
+            &service,
+            &headers,
+            &fixture.id,
+            Some("current"),
+            "test-model",
+            3,
+        )
+        .await
+        .unwrap();
+        // The summary still lists every staged path with its line counts.
+        for name in files {
+            assert!(diff.contains(&format!("A {name} (+1 -0)\n")), "{diff}");
+        }
+        // Only the first three patches were requested; the rest are omitted.
+        for index in 0..3 {
+            assert!(diff.contains(&format!("+content {index}\n")), "{diff}");
+        }
+        for index in 3..files.len() {
+            assert!(!diff.contains(&format!("+content {index}\n")), "{diff}");
+        }
+        assert!(
+            diff.contains("[2 staged file(s) omitted from the diff excerpt"),
+            "{diff}"
+        );
     }
 
     #[test]

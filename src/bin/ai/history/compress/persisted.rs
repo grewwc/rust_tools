@@ -165,12 +165,6 @@ pub(in crate::ai) fn keep_recent_user_turns_for_batch(
     keep
 }
 
-/// Constant accessors exposed to the rest of the crate, avoiding duplicated
-/// threshold numbers in mod.rs.
-pub(in crate::ai) fn persisted_history_keep_recent_turns() -> usize {
-    PERSISTED_HISTORY_KEEP_RECENT_TURNS
-}
-
 /// Maximum number of self_note entries kept in the messages array. self_notes are
 /// already persisted to MemoryStore (`memory_store::AgentMemoryEntry`); the copy
 /// in messages is only the "redundant inline copy" the LLM saw within the same

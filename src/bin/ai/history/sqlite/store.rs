@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::ai::types::ToolCall;
 
-use super::super::compress::{COMPRESSED_TOOL_EVIDENCE_MARKER, value_to_string};
+use super::super::compress::value_to_string;
 use super::super::types::{
     Message, ROLE_INTERNAL_NOTE, StoredMessage, WAKE_NOTE_DEDUP_SCAN,
     parse_still_waiting_wake_identity,
@@ -59,6 +59,8 @@ pub(in crate::ai) struct ContextHistory {
 
 pub(in crate::ai) struct RecentTurnWindow {
     pub(in crate::ai) messages: Vec<Message>,
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub(in crate::ai) start_message_id: Option<i64>,
     pub(in crate::ai) has_older_messages: bool,
 }
@@ -154,67 +156,6 @@ pub(in crate::ai) fn count_user_turns_sqlite(path: &Path) -> io::Result<usize> {
     Ok(count.max(0) as usize)
 }
 
-/// Measure stored text fields with SQLite `length(TEXT)`, avoiding file-size
-/// measurements that include WAL and free pages. JSON encoding and full image
-/// payloads count here, so this differs from request billing in `compress::billable`
-/// and must not be compared directly with request-side thresholds.
-pub(in crate::ai) fn total_message_chars_sqlite(path: &Path) -> io::Result<usize> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let conn = open_history_db(path)?;
-    let table_exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .unwrap_or(false);
-    if !table_exists {
-        return Ok(0);
-    }
-    let total: i64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(length(content) + COALESCE(length(tool_calls), 0) + COALESCE(length(reasoning_content), 0)), 0) FROM messages",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(total.max(0) as usize)
-}
-
-/// Cheaply measure the size of old tool evidence already folded into internal_notes. It has an inline cap independent of the global history
-/// budget, so individual evidence items cannot keep accumulating under few user turns before the total budget is hit.
-pub(in crate::ai) fn compressed_tool_evidence_chars_sqlite(path: &Path) -> io::Result<usize> {
-    if !path.exists() {
-        return Ok(0);
-    }
-    let conn = open_history_db(path)?;
-    let table_exists: bool = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'",
-            [],
-            |_| Ok(true),
-        )
-        .optional()
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .unwrap_or(false);
-    if !table_exists {
-        return Ok(0);
-    }
-    let total: i64 = conn
-        .query_row(
-            "SELECT COALESCE(SUM(length(content)), 0)
-             FROM messages
-             WHERE role = ?1 AND instr(content, ?2) > 0",
-            params![ROLE_INTERNAL_NOTE, COMPRESSED_TOOL_EVIDENCE_MARKER],
-            |row| row.get(0),
-        )
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    Ok(total.max(0) as usize)
-}
 pub(in crate::ai) fn append_history_sqlite(path: &Path, entries: Vec<Message>) -> io::Result<()> {
     append_history_sqlite_for_model(path, entries, None)
 }

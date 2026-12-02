@@ -25,8 +25,6 @@ type ToolDef = ToolDefinition;
 pub(super) struct PromptContext {
     /// Some(_) means goal mode is active; the value is the goal description text.
     pub goal_mode: Option<String>,
-    /// Whether the CLI runs in detached background mode (`-bg`).
-    pub is_background: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -339,10 +337,6 @@ impl SkillTurnGuard {
                 None => self.push_section(*kind, content),
             }
         }
-    }
-
-    pub(super) fn append_system_prompt(&mut self, extra: &str) {
-        self.push_section(ContextKind::Fact, extra);
     }
 
     pub(super) fn push_scoped_project_instructions(
@@ -958,14 +952,6 @@ fn select_mcp_tools(
     }
 
     filter_mcp_tools_by_allowed_servers(all_tools, &allowed_servers)
-}
-
-fn mcp_tools_for_turn(
-    mcp_client: &McpClient,
-    skills: &[&SkillManifest],
-    active_agent: Option<&AgentManifest>,
-) -> Vec<ToolDef> {
-    select_mcp_tools(mcp_client.get_all_tools(), skills, active_agent)
 }
 
 fn build_hidden_mcp_tool_catalog(
@@ -2005,7 +1991,6 @@ fn build_skill_turn_guard(
     let pure_mode = active_agent.as_ref().is_some_and(|agent| agent.pure);
     let ctx = PromptContext {
         goal_mode: app.goal_mode.clone(),
-        is_background: app.cli.background,
     };
     let mut builder =
         prompt_builder_for_turn(active_agent.as_ref(), skills, &available_tools, &ctx);

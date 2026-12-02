@@ -1,4 +1,4 @@
-//! Shared knowledge categories and lifetime policies.
+//! Shared knowledge categories.
 use serde::{Deserialize, Serialize};
 
 /// All valid knowledge categories.
@@ -50,8 +50,9 @@ impl Category {
             "tool_cache" => Self::ToolCache,
             "project_writeback" => Self::ProjectWriteback,
             "memo" => Self::Memo,
-            // 历史/兼容：reflection/writeback 模块写入的 category 字符串是
-            // "project_memory"，与 ProjectWriteback 在语义上同源。
+            // Legacy/compatibility: the reflection/writeback modules write the
+            // category string "project_memory", which is semantically the same
+            // as ProjectWriteback.
             "project_memory" => Self::ProjectWriteback,
             _ => Self::Other,
         }
@@ -59,10 +60,11 @@ impl Category {
 
     /// Whether this is a durable guidance category.
     ///
-    /// 注意：`SelfNote` 故意不在此白名单中。
-    /// self_note 是 LLM 会话内自我反思（reflection background / hidden_meta 等
-    /// 路径写入），带有会话血缘。条目仍持久化到 jsonl，可通过
-    /// `knowledge_search` 等工具按需查询。
+    /// Note: `SelfNote` is deliberately absent from this allowlist.
+    /// A self_note is the LLM's in-session self-reflection (written by the
+    /// reflection background / hidden_meta paths) and carries session lineage.
+    /// Entries are still persisted to jsonl and can be queried on demand through
+    /// tools such as `knowledge_search`.
     pub fn is_guideline(&self) -> bool {
         matches!(
             self,
@@ -73,36 +75,6 @@ impl Category {
                 | Self::BestPractice
                 | Self::CommonSense
         )
-    }
-
-    /// Default priority for this category
-    pub fn default_priority(&self) -> u8 {
-        match self {
-            Self::CommonSense
-            | Self::CodingGuideline
-            | Self::BestPractice
-            | Self::UserPreference
-            | Self::Preference => 210,
-            Self::SafetyRules => 255,
-            _ => 150,
-        }
-    }
-
-    /// Knowledge type for TTL and validation
-    pub fn knowledge_type(&self) -> KnowledgeType {
-        match self {
-            Self::ProjectInfo | Self::Architecture => KnowledgeType::FileBased,
-            Self::DecisionLog => KnowledgeType::LongTerm,
-            Self::ToolCache => KnowledgeType::ShortLived,
-            Self::UserMemory => KnowledgeType::UserDirected,
-            Self::SafetyRules => KnowledgeType::Persistent,
-            Self::CodingGuideline | Self::BestPractice => KnowledgeType::LongTerm,
-            Self::CommonSense | Self::UserPreference | Self::Preference => KnowledgeType::LongTerm,
-            Self::SelfNote => KnowledgeType::ShortLived,
-            Self::ProjectWriteback => KnowledgeType::FileBased,
-            Self::Memo => KnowledgeType::UserDirected,
-            Self::Other => KnowledgeType::General,
-        }
     }
 
     /// Convert to string for serialization
@@ -130,45 +102,5 @@ impl Category {
 impl std::fmt::Display for Category {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.as_str())
-    }
-}
-
-/// Knowledge type — determines TTL and validation strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum KnowledgeType {
-    /// Tied to specific files; invalidated when files change
-    FileBased,
-    /// Valid for a limited time (API docs, code snippets)
-    TimeSensitive,
-    /// Long-lived knowledge (best practices, architecture decisions)
-    LongTerm,
-    /// Short-lived (tool cache, temporary notes)
-    ShortLived,
-    /// User-directed knowledge (explicitly saved)
-    UserDirected,
-    /// Never expires (safety rules, core principles)
-    Persistent,
-    /// General purpose
-    General,
-}
-
-impl KnowledgeType {
-    /// Default TTL in seconds
-    pub fn default_ttl(&self) -> u64 {
-        match self {
-            Self::FileBased => 1800,        // 30 min
-            Self::TimeSensitive => 600,     // 10 min
-            Self::LongTerm => 3600,         // 1 hour
-            Self::ShortLived => 300,        // 5 min
-            Self::UserDirected => u64::MAX, // never expires
-            Self::Persistent => u64::MAX,   // never expires
-            Self::General => 3600,          // 1 hour
-        }
-    }
-
-    /// Whether this type needs validation
-    pub fn needs_validation(&self) -> bool {
-        matches!(self, Self::FileBased | Self::TimeSensitive)
     }
 }

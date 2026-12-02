@@ -139,15 +139,6 @@ impl StreamPayloadOutcome {
         }
     }
 
-    /// Not a stop: the payload carried no content but advanced the provider's declared work state
-    /// (a reasoning item opening or closing), which refreshes the silence timer.
-    fn progress() -> Self {
-        Self {
-            should_stop: false,
-            meaningful_progress: true,
-        }
-    }
-
     fn continue_without_progress() -> Self {
         Self {
             should_stop: false,
@@ -560,8 +551,6 @@ fn cancelled_stream_result(state: &mut StreamProcessingState) -> StreamResult {
         stream_error: false,
         dropped_malformed_tool_call: false,
         response_incomplete: false,
-        response_reconciled: false,
-        response_server_mismatch: false,
         finish_reason_value: None,
         usage_prompt_tokens: 0,
         usage_cached_prompt_tokens: 0,
@@ -971,8 +960,6 @@ fn finalize_stream_response(
         stream_error,
         dropped_malformed_tool_call: state.content.dropped_malformed_tool_call,
         response_incomplete: state.content.response_incomplete,
-        response_reconciled,
-        response_server_mismatch,
         finish_reason_value: state.content.finish_reason_value.clone(),
         usage_prompt_tokens: usage_snapshot.map(|(p, _, _, _)| p).unwrap_or(0),
         usage_cached_prompt_tokens: usage_snapshot.map(|(_, cp, _, _)| cp).unwrap_or(0),
@@ -1150,8 +1137,6 @@ async fn handle_stream_decode_error<E: std::fmt::Display>(
         stream_error: true,
         dropped_malformed_tool_call: false,
         response_incomplete: false,
-        response_reconciled: false,
-        response_server_mismatch: false,
         finish_reason_value: state.content.finish_reason_value.clone(),
         usage_prompt_tokens: 0,
         usage_cached_prompt_tokens: 0,

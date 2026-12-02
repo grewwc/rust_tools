@@ -289,11 +289,6 @@ impl<'a> TerminalToolObserver<'a> {
         let _ = prepared;
     }
 
-    fn print_captured_command_output(&mut self, prepared: &PreparedToolResult) {
-        // The terminal no longer prints tool output content; only the status line is kept.
-        let _ = prepared;
-    }
-
     /// Replace the still-visible command line with the merged final status
     /// (`  ● execute_command  │ $ cmd` -> `  ✓ execute_command  │ $ cmd`) so a
     /// completed command takes one terminal row instead of two. Only safe while

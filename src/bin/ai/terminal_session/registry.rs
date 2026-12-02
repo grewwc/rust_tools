@@ -5,6 +5,7 @@ use std::{
         io::{AsRawFd, RawFd}, net::{UnixListener, UnixStream}},
     path::{Path, PathBuf},
 };
+use aios_kernel::flock::{FlockGuard, FlockMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -60,13 +61,10 @@ fn secure_open(path: &Path, create: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn lock(path: &Path, create: bool, blocking: bool) -> io::Result<File> {
+fn lock(path: &Path, create: bool, blocking: bool) -> io::Result<FlockGuard> {
     let file = secure_open(path, create)?;
-    let operation = libc::LOCK_EX | if blocking { 0 } else { libc::LOCK_NB };
-    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(file)
+    if blocking { FlockGuard::lock(file, FlockMode::Exclusive) }
+    else { FlockGuard::try_lock(file, FlockMode::Exclusive) }
 }
 
 fn lock_path(path: &Path) -> PathBuf { path.with_extension("lock") }
@@ -75,7 +73,7 @@ pub(super) struct Lease {
     pub(super) listener: UnixListener,
     path: PathBuf,
     inode: u64,
-    _lock: File,
+    _lock: FlockGuard,
 }
 
 impl Lease {

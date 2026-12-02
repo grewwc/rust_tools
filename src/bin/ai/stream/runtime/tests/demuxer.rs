@@ -260,6 +260,8 @@ fn stream_filters_rewrite_visible_content_before_commit() {
     assert!(!state.content.assistant_text.contains("secret"));
 }
 
+// Test body not yet wired to a #[test] harness; parent decision pending.
+#[cfg_attr(test, allow(dead_code))]
 fn unarmed_demuxer_leaves_content_untouched() {
     let markers = StreamMarkers::new();
     let mut state = StreamProcessingState::new();

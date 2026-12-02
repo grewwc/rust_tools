@@ -550,18 +550,6 @@ fn outcome_label(outcome: StreamOutcome) -> &'static str {
     }
 }
 
-/// Whether a named event declares how the response ended.
-fn is_terminal_event(label: &str) -> bool {
-    matches!(
-        label,
-        "response.completed"
-            | "response.incomplete"
-            | "response.failed"
-            | "response.error"
-            | "error"
-    )
-}
-
 /// Coarse classification for events without an SSE event name (chat-completions
 /// wire) so the recorded sequence stays readable. Order matters: every chat
 /// chunk carries `"finish_reason":null`, so shape checks must come first.

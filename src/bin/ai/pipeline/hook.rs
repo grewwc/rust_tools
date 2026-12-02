@@ -17,9 +17,8 @@ pub type HookFn = Box<
         + Sync,
 >;
 
-/// Callback and name for a registered hook.
+/// Callback for a registered hook.
 pub struct HookEntry {
-    pub name: &'static str,
     pub func: HookFn,
 }
 
@@ -63,56 +62,50 @@ impl HookRegistry {
         self.stream_filters = parent.stream_filters.clone();
     }
 
-    pub fn register_before<F>(&mut self, kind: StageKind, name: &'static str, f: F)
+    pub fn register_before<F>(&mut self, kind: StageKind, _name: &'static str, f: F)
     where
         F: Fn(&mut PipelineContext<'_>) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             + Send
             + Sync
             + 'static,
     {
-        self.before.entry(kind).or_default().push(HookEntry {
-            name,
-            func: Box::new(f),
-        });
+        self.before
+            .entry(kind)
+            .or_default()
+            .push(HookEntry { func: Box::new(f) });
     }
 
-    pub fn register_after<F>(&mut self, kind: StageKind, name: &'static str, f: F)
+    pub fn register_after<F>(&mut self, kind: StageKind, _name: &'static str, f: F)
     where
         F: Fn(&mut PipelineContext<'_>) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             + Send
             + Sync
             + 'static,
     {
-        self.after.entry(kind).or_default().push(HookEntry {
-            name,
-            func: Box::new(f),
-        });
+        self.after
+            .entry(kind)
+            .or_default()
+            .push(HookEntry { func: Box::new(f) });
     }
 
-    pub fn register_global_before<F>(&mut self, name: &'static str, f: F)
+    pub fn register_global_before<F>(&mut self, _name: &'static str, f: F)
     where
         F: Fn(&mut PipelineContext<'_>) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             + Send
             + Sync
             + 'static,
     {
-        self.global_before.push(HookEntry {
-            name,
-            func: Box::new(f),
-        });
+        self.global_before.push(HookEntry { func: Box::new(f) });
     }
 
-    pub fn register_global_after<F>(&mut self, name: &'static str, f: F)
+    pub fn register_global_after<F>(&mut self, _name: &'static str, f: F)
     where
         F: Fn(&mut PipelineContext<'_>) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
             + Send
             + Sync
             + 'static,
     {
-        self.global_after.push(HookEntry {
-            name,
-            func: Box::new(f),
-        });
+        self.global_after.push(HookEntry { func: Box::new(f) });
     }
 
     /// Fires the before hooks for the given stage (in registration order),
@@ -183,6 +176,8 @@ impl HookRegistry {
     }
 
     /// Whether no stage hooks, global hooks, or stream filters are registered.
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         self.before.is_empty()
             && self.after.is_empty()
@@ -191,14 +186,17 @@ impl HookRegistry {
             && self.stream_filters.is_empty()
     }
 
+    #[cfg_attr(test, allow(dead_code))]
     pub fn len_before(&self, kind: StageKind) -> usize {
         self.before.get(&kind).map(|v| v.len()).unwrap_or(0)
     }
+    #[cfg_attr(test, allow(dead_code))]
     pub fn len_after(&self, kind: StageKind) -> usize {
         self.after.get(&kind).map(|v| v.len()).unwrap_or(0)
     }
 
     /// Fires global hooks (not bound to a StageKind).
+    #[cfg_attr(test, allow(dead_code))]
     pub fn fire_global_before(
         &self,
         ctx: &mut PipelineContext<'_>,
@@ -208,6 +206,7 @@ impl HookRegistry {
         }
         Ok(())
     }
+    #[cfg_attr(test, allow(dead_code))]
     pub fn fire_global_after(
         &self,
         ctx: &mut PipelineContext<'_>,

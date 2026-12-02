@@ -5,7 +5,7 @@ use {
     super::compress::value_to_string,
     super::types::{Message, ROLE_INTERNAL_NOTE, SkillActivationEvent, ToolExecutionOutcome},
     crate::ai::types::ToolCall,
-    connection::{open_history_db, sqlite_error, sqlite_error_kind},
+    connection::{open_history_db, sqlite_error},
     rustc_hash::{FxHashMap, FxHashSet},
     std::path::{Path, PathBuf},
     std::time::{Duration, Instant},
@@ -48,7 +48,7 @@ pub(super) use aios_kernel::flock::{
 // Shared SQLite call surface: these
 // `pub(in crate::ai)` items are what history/mod.rs, sessions.rs, blob.rs and
 // checkpoint.rs reach through `super::sqlite::…`.
-pub(in crate::ai) use connection::close_cached_write_conn;
+pub(in crate::ai) use connection::{close_cached_write_conn, sqlite_error_kind};
 #[cfg(test)]
 pub(in crate::ai) use context::write_context_snapshot_sqlite;
 #[allow(unused_imports)]

@@ -27,6 +27,8 @@ pub(crate) trait Compressor: Send + Sync {
         overflow_dir: Option<PathBuf>,
         cwd: Option<&Path>,
     ) -> ContextCompressionOutcome;
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     fn name(&self) -> &str;
 }
 
@@ -87,21 +89,6 @@ impl Compressor for NoopCompressor {
 /// details. Kept `pub(crate)` to avoid leaking private types such as the internal `RequestError`
 /// into the public API.
 pub(crate) trait HistoryStore: Send + Sync {
-    /// Reads the context projection that can be sent to the model (already compressed, trimmed,
-    /// and overflow-archived). `cwd` is used to decide overflow-archive reuse for relative
-    /// paths; pass `None` when unavailable (consistent with the `cwd: Option<&Path>` contract of
-    /// the underlying `build_context_history`).
-    fn build_context(
-        &self,
-        history_count: usize,
-        history_file: &Path,
-        history_max_chars: usize,
-        history_keep_last: usize,
-        history_summary_max_chars: usize,
-        overflow_dir: Option<PathBuf>,
-        cwd: Option<&Path>,
-    ) -> io::Result<Vec<Message>>;
-
     /// Compatibility wrapper for injected compression. Reports a diagnostic before returning
     /// messages; callers that need machine-readable status should use the outcome variant.
     fn build_context_with_compressor(
@@ -201,39 +188,6 @@ pub(crate) trait HistoryStore: Send + Sync {
 pub(crate) struct DefaultHistoryStore;
 
 impl HistoryStore for DefaultHistoryStore {
-    fn build_context(
-        &self,
-        history_count: usize,
-        history_file: &Path,
-        history_max_chars: usize,
-        history_keep_last: usize,
-        history_summary_max_chars: usize,
-        overflow_dir: Option<PathBuf>,
-        cwd: Option<&Path>,
-    ) -> io::Result<Vec<Message>> {
-        crate::ai::history::build_context_history(
-            history_count,
-            history_file,
-            history_max_chars,
-            history_keep_last,
-            history_summary_max_chars,
-            overflow_dir,
-            cwd,
-        )
-        .map_err(|e| {
-            // Preserve the original io::ErrorKind (e.g. WouldBlock) so upper layers can retry
-            // snapshots and similar operations.
-            if e.is::<io::Error>() {
-                match e.downcast::<io::Error>() {
-                    Ok(io_err) => *io_err,
-                    Err(e2) => io::Error::new(io::ErrorKind::Other, e2.to_string()),
-                }
-            } else {
-                io::Error::new(io::ErrorKind::Other, e.to_string())
-            }
-        })
-    }
-
     fn append_messages(&self, history_file: &Path, msgs: &[Message]) -> io::Result<()> {
         crate::ai::history::append_history_messages(history_file, msgs)
     }
@@ -274,18 +228,6 @@ pub(crate) struct InMemoryHistoryStore {
 
 #[cfg(test)]
 impl HistoryStore for InMemoryHistoryStore {
-    fn build_context(
-        &self,
-        _history_count: usize,
-        _history_file: &Path,
-        _history_max_chars: usize,
-        _history_keep_last: usize,
-        _history_summary_max_chars: usize,
-        _overflow_dir: Option<PathBuf>,
-        _cwd: Option<&Path>,
-    ) -> io::Result<Vec<Message>> {
-        Ok(self.messages.lock().unwrap().clone())
-    }
     fn append_messages(&self, _history_file: &Path, msgs: &[Message]) -> io::Result<()> {
         self.messages.lock().unwrap().extend_from_slice(msgs);
         Ok(())

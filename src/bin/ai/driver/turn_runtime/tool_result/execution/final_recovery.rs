@@ -71,14 +71,6 @@ impl FinalGateState {
         self.outstanding_work_reopens = 0;
     }
 
-    #[cfg(test)]
-    pub(in crate::ai::driver::turn_runtime) fn set_critical_premises_for_test(
-        &mut self,
-        state: crate::ai::tools::critical_premises::PremiseState,
-    ) {
-        self.critical_premises = state;
-    }
-
     pub(super) fn from_current_turn_markers(messages: &[Message]) -> Self {
         let retry_consumed = [
             INJECTED_CONTEXT_ECHO_RETRY_MARKER,

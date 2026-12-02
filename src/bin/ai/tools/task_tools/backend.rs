@@ -225,7 +225,6 @@ pub(crate) struct Outcome {
     pub(crate) parent_payload: String,
     pub(crate) validation_body: String,
     pub(crate) progress: String,
-    pub(crate) progress_snapshot: Option<SubagentProgressSnapshot>,
     pub(crate) backend_session: Option<String>,
 }
 
@@ -245,7 +244,6 @@ impl Outcome {
                 .as_ref()
                 .map(SubagentProgressSnapshot::display_status_line)
                 .unwrap_or_else(|| default_progress.to_string()),
-            progress_snapshot,
             backend_session: events
                 .session_slot
                 .as_ref()
@@ -366,29 +364,6 @@ pub(crate) struct ExternalSubagentSpec {
     pub(crate) phase_slot: Option<crate::ai::driver::runtime_ctx::SubagentPhaseSlot>,
 }
 
-/// Generic outcome for external subagent runners. `output` carries the final
-/// answer text (mapped to the result-channel payload), while `progress` feeds
-/// the same progress slot the kernel runner uses. `session_id` carries the
-/// backend session id when the backend reports one, so follow-up tasks can
-/// resume it via `backend_continue_from`.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct ExternalSubagentOutcome {
-    pub(crate) output: String,
-    pub(crate) progress: String,
-    pub(crate) session_id: Option<String>,
-}
-
-/// Compatibility interface for the existing runner and its focused tests.
-/// Production dispatch uses the registered object-safe [`Backend`] adapters.
-pub(crate) trait ExternalSubagentRunner: Send + Sync {
-    fn backend(&self) -> SubagentBackend;
-    fn run(
-        &self,
-        spec: &ExternalSubagentSpec,
-        cancel: Arc<AtomicBool>,
-    ) -> impl std::future::Future<Output = Result<ExternalSubagentOutcome, String>> + Send;
-}
-
 /// Upper bound on the rendered skill overlay for one external run. External
 /// backends have hard input limits (TraeCLI rejects turns above roughly one
 /// million characters), and the task prompt plus the backend's own baseline
@@ -413,33 +388,6 @@ pub(super) fn validate_external_skill_context(spec: &ExternalSubagentSpec) -> Re
         ));
     }
     Ok(())
-}
-
-/// Dispatch one external subagent run to the runner for `backend`. Unknown
-/// backends fail closed instead of silently running the wrong runner.
-pub(crate) async fn run_external_subagent(
-    backend: SubagentBackend,
-    spec: &ExternalSubagentSpec,
-    cancel: Arc<AtomicBool>,
-) -> Result<ExternalSubagentOutcome, String> {
-    validate_external_skill_context(spec)?;
-    let outcome = backend
-        .id()
-        .resolve()
-        .run(
-            RunContext::External(spec.clone()),
-            Events::default(),
-            cancel,
-        )
-        .await;
-    if let Some(error) = outcome.execution_error {
-        return Err(error);
-    }
-    Ok(ExternalSubagentOutcome {
-        output: outcome.parent_payload,
-        progress: outcome.progress,
-        session_id: outcome.backend_session,
-    })
 }
 
 /// Follow-up hint appended to rendered results of external-backend runs that

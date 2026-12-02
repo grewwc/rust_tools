@@ -223,10 +223,6 @@ impl PermissionMiddleware {
 }
 
 impl ToolMiddleware for PermissionMiddleware {
-    fn name(&self) -> &'static str {
-        "permissions"
-    }
-
     fn wrap(&self, inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
         Box::new(PermissionExecutor {
             inner,

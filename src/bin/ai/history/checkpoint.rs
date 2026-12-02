@@ -18,8 +18,6 @@
 //! (pre-tracking `checkpoint-v1` snapshots, legacy layouts)
 //! by chaining in save order so the tree still reads top-down.
 
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 #[cfg(target_os = "macos")]
 use std::{ffi::CString, os::unix::ffi::OsStrExt};
 use std::{
@@ -29,10 +27,9 @@ use std::{
     time::{Instant, SystemTime},
 };
 
+use aios_kernel::flock::{FlockMode, with_flock};
 use base64::Engine as _;
 use chrono::{DateTime, Local};
-#[cfg(unix)]
-use libc::{LOCK_EX, LOCK_SH, LOCK_UN, flock};
 use rust_tools::commonw::FastMap;
 
 use crate::ai::history::SessionStore;
@@ -262,7 +259,7 @@ pub(in crate::ai) struct CheckpointStore {
 
 #[derive(Debug, Clone)]
 enum CheckpointSource {
-    Generation { sqlite: PathBuf, assets: PathBuf },
+    Generation { sqlite: PathBuf },
     Legacy { sqlite: PathBuf },
 }
 
@@ -1252,18 +1249,6 @@ impl CheckpointStore {
         }
     }
 
-    /// Read the recorded parent of one generation directory: `None` when the
-    /// checkpoint predates parent tracking (v1 manifest) or the manifest is
-    /// missing/unparseable; otherwise the v2 parent (`None` for a root).
-    fn generation_parent_unlocked(
-        &self,
-        normalized_name: &str,
-    ) -> io::Result<Option<Option<String>>> {
-        Ok(read_generation_parent(
-            &self.generation_dir(normalized_name),
-        ))
-    }
-
     /// Recover unfinished live rollbacks at startup and before every
     /// checkpoint operation.
     pub(super) fn recover(&self) -> io::Result<()> {
@@ -1544,7 +1529,6 @@ impl CheckpointStore {
         if generation_is_ready(&generation) {
             return Ok(Some(CheckpointSource::Generation {
                 sqlite: generation.join(GENERATION_SQLITE_FILE),
-                assets: generation.join(GENERATION_ASSETS_DIR),
             }));
         }
         let legacy = self.legacy_checkpoint_path(name);
@@ -1559,20 +1543,6 @@ impl CheckpointStore {
     pub(in crate::ai) fn checkpoint_exists(&self, name: &str) -> io::Result<bool> {
         let normalized = sanitize_name(name);
         self.with_locked(|store| Ok(store.checkpoint_source_unlocked(&normalized)?.is_some()))
-    }
-
-    fn checkpoint_storage_size_for_name(&self, name: &str) -> io::Result<u64> {
-        let generation = self.generation_dir(name);
-        let mut size = if generation_is_ready(&generation) {
-            directory_storage_size(&generation)?
-        } else {
-            0
-        };
-        size = size.saturating_add(checkpoint_storage_size(
-            &self.legacy_checkpoint_path(name),
-            &self.legacy_checkpoint_assets_path(name),
-        )?);
-        Ok(size)
     }
 
     fn snapshot_base(&self, name: &str) -> Option<SnapshotBase> {
@@ -2117,24 +2087,7 @@ fn with_session_checkpoint_lock<T>(
     let guard = local_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
-
-    #[cfg(unix)]
-    unsafe {
-        if flock(file.as_raw_fd(), LOCK_EX) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let result = operation();
-    #[cfg(unix)]
-    unsafe {
-        let _ = flock(file.as_raw_fd(), LOCK_UN);
-    }
-    drop(file);
+    let result = with_flock(&lock_path, FlockMode::Exclusive, operation);
     drop(guard);
     result
 }
@@ -2233,26 +2186,12 @@ fn with_checkpoint_root_file_lock<T>(
     exclusive: bool,
     operation: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    let parent = lock_path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(lock_path)?;
-    #[cfg(unix)]
-    unsafe {
-        let lock_mode = if exclusive { LOCK_EX } else { LOCK_SH };
-        if flock(file.as_raw_fd(), lock_mode) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let result = operation();
-    #[cfg(unix)]
-    unsafe {
-        let _ = flock(file.as_raw_fd(), LOCK_UN);
-    }
-    result
+    let mode = if exclusive {
+        FlockMode::Exclusive
+    } else {
+        FlockMode::Shared
+    };
+    with_flock(lock_path, mode, operation)
 }
 
 fn validate_checkpoint_budget(

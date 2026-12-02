@@ -1060,8 +1060,6 @@ mod optimization_gate_tests {
                     agent_name: "worker".to_string(),
                     backend: None,
                     model: "test-model".to_string(),
-                    is_model_auto_selected: false,
-                    auto_model_fallback: None,
                     selection_explanation: "gate fixture".to_string(),
                     inherit: InheritOptions::default(),
                     abort_handle: None,

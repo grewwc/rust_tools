@@ -97,10 +97,6 @@ impl VerificationCycle {
         }
     }
 
-    pub fn is_complete(&self) -> bool {
-        self.outcome.is_some()
-    }
-
     pub fn record_test_result(&mut self, result: TestResult) {
         self.test_results.push(result);
     }

@@ -117,54 +117,6 @@ impl ToolGroupFoldPlan {
     }
 }
 
-pub(super) fn first_tool_call_group(messages: &[Message]) -> Option<Vec<usize>> {
-    let assistant_idx = messages.iter().position(|m| {
-        if m.role != "assistant" {
-            return false;
-        }
-        let Some(tool_calls) = &m.tool_calls else {
-            return false;
-        };
-        if tool_calls.is_empty() {
-            return false;
-        }
-        !tool_calls
-            .iter()
-            .any(|tc| is_non_compressible_tool(&tc.function.name))
-    })?;
-    let tool_call_ids: Vec<String> = messages[assistant_idx]
-        .tool_calls
-        .as_ref()
-        .unwrap()
-        .iter()
-        .map(|tc| tc.id.clone())
-        .collect();
-    let mut group = vec![assistant_idx];
-    // Only collect tool messages that appear consecutively right after the
-    // assistant, stopping at any non-tool message (including the next
-    // assistant/user/system/internal_note). This keeps stale same-id stubs left
-    // over from other turns (produced by dedup_repeated_tool_results replacement)
-    // from being pulled into the same group, which would fold/delete whole groups
-    // across turns.
-    let mut i = assistant_idx + 1;
-    while i < messages.len() && messages[i].role == "tool" {
-        if let Some(ref id) = messages[i].tool_call_id {
-            if tool_call_ids.contains(id) {
-                group.push(i);
-            } else {
-                // A tool message not belonging to this assistant appeared in the
-                // same position (should not happen, but if it does, stop scanning
-                // to avoid breaking the OpenAI pairing protocol).
-                break;
-            }
-        } else {
-            break;
-        }
-        i += 1;
-    }
-    Some(group)
-}
-
 pub(super) fn first_trim_candidate(messages: &[Message], budget: usize) -> Option<usize> {
     let keep_recent_user_turns = keep_recent_user_turns_when_trimming(messages, budget);
     let protected_tail_start = retained_turn_start(messages, keep_recent_user_turns);

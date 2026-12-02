@@ -42,7 +42,7 @@ fn user_hi() -> Vec<Message> {
     }]
 }
 
-/// Registry-free twin of production `apply_aux_thinking_fields`: resolve the
+/// Registry-free twin of the production aux-thinking merge: resolve the
 /// dialect controls with thinking disabled and no effort tier, then merge the
 /// dialect's off fields into the body. The effort-wire input cannot change the
 /// off fields (dialects only consult effort when the switch is on), so

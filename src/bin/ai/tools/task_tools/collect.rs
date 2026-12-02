@@ -38,15 +38,6 @@ pub(super) fn record_uncollected_terminal_status(session_id: &str, task_id: &str
     );
 }
 
-pub(super) fn persist_rendered_task_evidence(
-    task_id: &str,
-    entry: &AsyncTaskEntry,
-    status: &str,
-    rendered: &str,
-) -> Result<(), String> {
-    persist_rendered_task_evidence_with_report(task_id, entry, status, rendered, None)
-}
-
 fn persist_rendered_task_evidence_with_report(
     task_id: &str,
     entry: &AsyncTaskEntry,

@@ -1,5 +1,3 @@
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 use std::{
     fs::File,
     fs::{self},
@@ -8,6 +6,7 @@ use std::{
     time::SystemTime,
 };
 
+use aios_kernel::flock::{FlockMode, with_flock};
 use chrono::{DateTime, Local, Utc};
 use rust_tools::commonw::FastMap;
 use rust_tools::cw::SkipMap;
@@ -40,25 +39,11 @@ pub(in crate::ai) fn with_sessions_lifecycle_lock<T>(
     sessions_root: &Path,
     operation: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<T> {
-    fs::create_dir_all(sessions_root)?;
-    let lock_path = sessions_root.join(SESSIONS_LIFECYCLE_LOCK);
-    let lock_file = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(&lock_path)?;
-    #[cfg(unix)]
-    unsafe {
-        if libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    let result = operation();
-    #[cfg(unix)]
-    unsafe {
-        let _ = libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
-    }
-    result
+    with_flock(
+        &sessions_root.join(SESSIONS_LIFECYCLE_LOCK),
+        FlockMode::Exclusive,
+        operation,
+    )
 }
 
 /// Recursively copy the directory tree `src` -> `dst` (`dst` must not exist

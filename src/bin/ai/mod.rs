@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![cfg_attr(not(all(feature = "serve", test)), allow(dead_code))]
 mod agents;
 mod background;
 mod terminal_session;
@@ -43,6 +43,15 @@ pub(crate) fn shutdown_command_sessions() {
 
 pub(crate) fn shutdown_command_sessions_best_effort() {
     tools::storage::command_session::shutdown_all_best_effort();
+}
+
+/// Whole seconds since the Unix epoch; `0` when the system clock reads before
+/// the epoch. The one wall-clock helper for the `ai` runtime.
+pub(crate) fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 pub(in crate::ai) use rust_tools_macros::{agent_hang_debug, agent_hang_span};

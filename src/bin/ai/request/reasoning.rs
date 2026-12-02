@@ -813,26 +813,6 @@ pub(super) fn reject_encrypted_reasoning_replay_keys(
     }
 }
 
-/// Merges the provider adapter's thinking fields into an auxiliary/background
-/// request body.
-///
-/// Auxiliary (non-main-path) and background requests always turn thinking off
-/// (`enable_thinking=false`); each adapter decides which keys to write
-/// (`enable_thinking:false` / `thinking:{"type":"disabled"}` / or nothing), and
-/// the core layer no longer discriminates by provider.
-pub(crate) fn apply_aux_thinking_fields(model: &str, body: &mut Value) {
-    let endpoint = models::endpoint_for_model(model, "");
-    let (fields, _, _) = resolve_reasoning_wire_controls(model, &endpoint, false, None);
-    if fields.is_empty() {
-        return;
-    }
-    if let Some(map) = body.as_object_mut() {
-        for (key, value) in fields {
-            map.insert(key, value);
-        }
-    }
-}
-
 /// Whether opt-in explicit prompt-cache breakpoint injection is enabled.
 ///
 /// `cache_control` is a provider/model-level capability declared by the

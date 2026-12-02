@@ -470,14 +470,6 @@ impl MarkdownStreamRenderer {
         self.line_preview_height_stale = false;
     }
 
-    pub(in crate::ai::stream::render) fn code_line_number(&self) -> usize {
-        self.code_line_number
-    }
-
-    pub(in crate::ai::stream::render) fn reset_code_line_number(&mut self) {
-        self.code_line_number = 0;
-    }
-
     #[cfg(test)]
     fn set_show_line_gutter(&mut self, show_line_gutter: bool) {
         self.show_line_gutter = show_line_gutter;

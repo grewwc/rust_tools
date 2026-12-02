@@ -735,8 +735,6 @@ impl ToolCallBuilder {
 }
 
 pub(super) struct InternalToolCall {
-    pub(super) id: String,
-    pub(super) tool_type: String,
     pub(super) function_name: String,
     pub(super) arguments: String,
 }

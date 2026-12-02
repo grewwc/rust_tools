@@ -1,17 +1,9 @@
 // =============================================================================
-// StreamDecoder - stream decoding port (dependency inversion)
-// =============================================================================
-// Decouples the parsing implementation of `stream` from callers, making it easy to swap protocols, add observability, or mock.
-use crate::ai::{history::Message, types::App};
-use reqwest::Response;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-
-// =============================================================================
 // StreamFilter - pluggable filter for streaming chunks
 // =============================================================================
-/// A pluggable filter for a single stream chunk: can be inserted before/after the StreamDecoder to transform or drop text.
+use std::sync::Arc;
+
+/// A pluggable filter for a single stream chunk: it transforms or drops text.
 /// Returning `Some(text)` keeps the chunk (possibly rewritten); `None` drops it.
 pub(crate) trait StreamFilter: Send + Sync {
     fn filter(&self, chunk: &str) -> Option<String>;
@@ -44,10 +36,6 @@ impl FilterChain {
         self.filters.push(Arc::new(f));
         self
     }
-    pub(crate) fn push_boxed(mut self, f: Box<dyn StreamFilter>) -> Self {
-        self.filters.push(Arc::from(f));
-        self
-    }
     pub(crate) fn register<F: StreamFilter + 'static>(&mut self, filter: F) {
         self.filters.push(Arc::new(filter));
     }
@@ -74,88 +62,4 @@ impl Default for FilterChain {
     fn default() -> Self {
         Self::new()
     }
-}
-
-/// Decoder wrapper that stores filter chains for callers to use separately.
-/// `decode` delegates without applying either chain.
-pub(crate) struct FilteredStreamDecoder<D: StreamDecoder> {
-    inner: D,
-    before: FilterChain,
-    after: FilterChain,
-}
-impl<D: StreamDecoder> FilteredStreamDecoder<D> {
-    pub(crate) fn new(inner: D) -> Self {
-        Self {
-            inner,
-            before: FilterChain::new(),
-            after: FilterChain::new(),
-        }
-    }
-    pub(crate) fn with_before(mut self, chain: FilterChain) -> Self {
-        self.before = chain;
-        self
-    }
-    pub(crate) fn with_after(mut self, chain: FilterChain) -> Self {
-        self.after = chain;
-        self
-    }
-    pub(crate) fn before_chain_mut(&mut self) -> &mut FilterChain {
-        &mut self.before
-    }
-    pub(crate) fn after_chain_mut(&mut self) -> &mut FilterChain {
-        &mut self.after
-    }
-}
-impl<D: StreamDecoder> StreamDecoder for FilteredStreamDecoder<D> {
-    fn decode<'a>(
-        &'a self,
-        app: &'a mut App,
-        response: Response,
-        current_history: &'a [Message],
-        terminal_dedupe_candidate: Option<&'a str>,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<DecodedStream, Box<dyn std::error::Error + Send + Sync>>>
-                + Send
-                + 'a,
-        >,
-    > {
-        // The stored chains are not applied here; decoding delegates directly to inner.
-        let _before = &self.before;
-        let _after = &self.after;
-        self.inner
-            .decode(app, response, current_history, terminal_dedupe_candidate)
-    }
-}
-
-/// Small helper: applies the after chain to already-decoded text (for unit tests / offline post-processing).
-pub(crate) fn apply_after_filters(chain: &FilterChain, text: String) -> Option<String> {
-    if chain.is_empty() {
-        Some(text)
-    } else {
-        chain.apply(text)
-    }
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct DecodedStream {
-    pub text: String,
-    pub tool_calls: Vec<crate::ai::types::ToolCall>,
-    pub is_complete: bool,
-}
-
-pub(crate) trait StreamDecoder: Send + Sync {
-    fn decode<'a>(
-        &'a self,
-        app: &'a mut App,
-        response: Response,
-        current_history: &'a [Message],
-        terminal_dedupe_candidate: Option<&'a str>,
-    ) -> Pin<
-        Box<
-            dyn Future<Output = Result<DecodedStream, Box<dyn std::error::Error + Send + Sync>>>
-                + Send
-                + 'a,
-        >,
-    >;
 }

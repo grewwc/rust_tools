@@ -335,12 +335,6 @@ fn restore_consumed_suspended_session(entry: Option<&SuspendedSessionEntry>, fal
     }
 }
 
-/// Parse CLI arguments and delegate runtime initialization to `run_with_cli`.
-pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = cli::try_parse_cli_args(std::env::args())?;
-    run_with_cli(cli).await
-}
-
 /// Run AIOS with already-parsed CLI arguments.
 /// Reused by entry points such as background mode that need to modify the cli first
 /// (injecting a session id / persistence directives).

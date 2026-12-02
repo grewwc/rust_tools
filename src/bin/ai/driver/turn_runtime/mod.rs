@@ -230,20 +230,6 @@ pub(in crate::ai::driver::turn_runtime) fn mid_turn_compress_soft_threshold(
         .max(MID_TURN_COMPRESS_SOFT_FLOOR)
         .min(token_window_char_ceiling(model))
 }
-
-/// Hard character target with more headroom than the soft target, capped by
-/// [`llm_summary_char_threshold`]. Summary admission also requires measured
-/// input pressure and the turn's remaining LLM-summary allowance.
-pub(in crate::ai::driver::turn_runtime) fn mid_turn_compress_hard_threshold(
-    model: &str,
-    history_max_chars: usize,
-) -> usize {
-    history_max_chars
-        .saturating_mul(7)
-        .saturating_div(2)
-        .max(MID_TURN_COMPRESS_HARD_FLOOR)
-        .min(llm_summary_char_threshold(model))
-}
 pub(in crate::ai::driver::turn_runtime) use crate::ai::history::compress::{
     MID_TURN_LLM_SUMMARY_KEEP_RECENT_TURNS, MID_TURN_LLM_SUMMARY_MAX_CHARS,
 };

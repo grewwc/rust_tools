@@ -61,16 +61,6 @@ pub(crate) fn test_app() -> App {
         llm_middlewares: Vec::new(),
     }
 }
-/// Finds a real OpenAi-adapter model name as test input, avoiding hardcoded
-/// model strings that would break tests when the model registry (models/)
-/// changes.
-pub(super) fn first_openai_model_name() -> Option<String> {
-    crate::ai::model_names::all()
-        .iter()
-        .find(|m| m.adapter == crate::ai::provider::ApiProvider::OpenAi)
-        .map(|m| m.name.clone())
-}
-
 pub(super) fn first_openai_vl_model_name() -> Option<String> {
     crate::ai::model_names::all()
         .iter()
@@ -95,43 +85,6 @@ pub(super) fn first_model_key_where(
         .iter()
         .find(|m| predicate(m))
         .map(|m| m.key.clone())
-}
-
-/// Returns the **unique key** of the adapter's first model (not the `name`).
-/// The production path locates models by key (log identifiers look like
-/// `example-model-opencode`), while a `name` (e.g. `example-model`) may be shared by entries
-/// of multiple adapters/platforms; looking up by name would hit an ambiguous
-/// entry and resolve the wrong adapter dialect. Tests must use the key,
-/// consistent with production.
-pub(super) fn first_model_key_for_adapter(
-    adapter: crate::ai::provider::ApiProvider,
-) -> Option<String> {
-    first_model_key_where(|m| m.adapter == adapter)
-}
-/// Find a registry key by the `mimo`/`minimax` name markers used by thinking
-/// dispatch. An unregistered name would resolve to the default adapter and
-/// endpoint rather than the intended fixture.
-pub(super) fn first_minimax_model_key() -> Option<String> {
-    first_model_key_where(|m| {
-        let name = m.name.to_ascii_lowercase();
-        let key = m.key.to_ascii_lowercase();
-        name.contains("mimo")
-            || name.contains("minimax")
-            || key.contains("mimo")
-            || key.contains("minimax")
-    })
-}
-/// Reuses the production clamping logic to build the expected `max_tokens`
-/// fragment for the wire assertion: `,"max_tokens":N` when the model declares
-/// max_output_tokens, otherwise an empty string.
-pub(super) fn expected_max_tokens_field(model: &str, messages: &[Message]) -> String {
-    match super::super::models::max_output_tokens(model) {
-        Some(model_max) => {
-            let clamped = clamp_max_tokens_for_prompt(model, messages, None, model_max, None);
-            format!(r#","max_tokens":{clamped}"#)
-        }
-        None => String::new(),
-    }
 }
 pub(super) fn test_attachment_assets_dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("ai-reference-assets-{}", uuid::Uuid::new_v4()));

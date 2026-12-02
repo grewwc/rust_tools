@@ -30,9 +30,7 @@ const WORKING_CHECKPOINT_FILE_NAME: &str = "working-checkpoint.md";
 
 #[derive(Debug, Clone)]
 struct RepoInspectionFinding {
-    tool_name: String,
     rendered: String,
-    highlight: String,
 }
 
 pub(super) fn append_message_pair(
@@ -576,14 +574,11 @@ pub(super) fn append_cached_tool_results_note(
     messages.push(cache_note);
 }
 
-pub(super) fn print_tool_result_preview(_tool_name: &str, prepared: &PreparedToolResult) {
-    // 终端不再打印工具输出内容，只保留工具调用状态行。
-    let _ = prepared;
-}
-
-/// 智能截断到最近一处句子边界（中英文兼容），并附 `…[truncated: N chars omitted]`
-/// 显式标记，避免后续 agent 误以为这是完整 narration。
-/// 在目标 cap 附近的 [cap*0.6, cap] 区间里找句号/换行；如果找不到则退化为按字符 cap 切。
+/// Truncates intelligently at the nearest sentence boundary (Chinese and English)
+/// and appends an explicit `…[truncated: N chars omitted]` marker so a later
+/// agent cannot mistake the text for complete narration.
+/// Looks for a period or newline within `[cap*0.6, cap]` around the target cap;
+/// falls back to a plain character cut when none is found.
 fn smart_truncate_to_sentence(text: &str, cap_chars: usize) -> String {
     let total = text.chars().count();
     if total <= cap_chars {
@@ -1307,11 +1302,7 @@ fn collect_repo_inspection_findings(turn_messages: &[Message]) -> Vec<RepoInspec
             }
             let line = format!("- {}{} => {}", tool_name, scope, highlight);
             if seen.insert(line.clone()) {
-                findings.push(RepoInspectionFinding {
-                    tool_name: tool_name.to_string(),
-                    rendered: line,
-                    highlight,
-                });
+                findings.push(RepoInspectionFinding { rendered: line });
             }
         }
     }

@@ -10,7 +10,6 @@ use rust_tools::cw::SkipMap;
 pub struct McpConfigProbe {
     pub config_path: String,
     pub exists: bool,
-    pub server_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -50,18 +49,10 @@ pub fn probe_mcp_config(app: &App) -> McpConfigProbe {
     let mcp_path = mcp_path.as_ref().to_string();
 
     let exists = fs::metadata(&mcp_path).is_ok();
-    let server_count = if exists {
-        super::super::mcp::load_mcp_config_from_file(&mcp_path)
-            .map(|servers| servers.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
 
     McpConfigProbe {
         config_path: mcp_path,
         exists,
-        server_count,
     }
 }
 

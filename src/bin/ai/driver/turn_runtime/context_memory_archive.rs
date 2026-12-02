@@ -12,6 +12,10 @@ use std::{
 
 /// Text-bearing recovery directories, not arbitrary session assets such as images
 /// or temporary command files. Scope-specific history/user roots are added by search.
+// This file is `#[path]`-included by both `context_memory` and `overflow_search`
+// (as `archive_files`). Only the search instance reads this constant, so the
+// memory instance would otherwise report it as dead.
+#[allow(dead_code)]
 pub(super) const RECOVERY_DIRECTORIES: &[&str] = &[
     "tool-overflow-compressed",
     "folded-tool-groups",
@@ -146,6 +150,9 @@ impl ArchiveRoot {
         }
     }
 
+    // Only the `archive_files` (overflow search) include instance calls this;
+    // see the note on `RECOVERY_DIRECTORIES`.
+    #[allow(dead_code)]
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -245,6 +252,9 @@ impl ArchiveRoot {
     /// Device/inode identity of the held root directory on Unix; `(0, 0)` elsewhere.
     /// Used to bind caches to the held directory rather than a pathname that can
     /// be reused after replacement.
+    // Only the `archive_files` (overflow search) include instance calls this;
+    // see the note on `RECOVERY_DIRECTORIES`.
+    #[allow(dead_code)]
     pub(super) fn root_identity(&self) -> (u64, u64) {
         #[cfg(unix)]
         {

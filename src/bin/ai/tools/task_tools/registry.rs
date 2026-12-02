@@ -373,8 +373,3 @@ pub(crate) fn insert_task_entry_for_test(task_id: String, entry: AsyncTaskEntry)
     let mut registry = lock_task_registry();
     registry.insert(task_id, entry);
 }
-/// Format a stored task result through the shared renderer.
-/// Re-exported so every collection path produces identical output.
-pub(crate) fn format_finished_task(entry: &AsyncTaskEntry, result: StoredTaskResult) -> String {
-    format_task_result(entry, result, None)
-}

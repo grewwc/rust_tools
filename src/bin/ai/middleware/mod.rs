@@ -1,15 +1,17 @@
 // =============================================================================
-// Middleware - 中间件抽象（全局解耦核心）
+// Middleware - middleware abstractions (the global decoupling core)
 // =============================================================================
-// 统一的中间件模型：任意横切逻辑（日志、审计、限流、重试、敏感词过滤、压缩
-// 策略等）通过装饰器组合到端口上，无需改动 driver / request / history 的硬编码路径。
+// Unified middleware model: any cross-cutting concern (logging, audit, rate
+// limiting, retry, sensitive-word filtering, compression policy, ...) is
+// composed onto the ports through decorators, without touching the hardcoded
+// driver / request / history paths.
 //
-// 两层模型（有意分离，不合并）：
-// - RequestMiddleware (request.rs)       : 装饰 `ports::LlmClient::send`，用于重试/熔断/mock LLM 调用
-// - ToolMiddleware    (tool.rs)          : 装饰 `ports::ToolExecutor::execute`，用于鉴权/审计工具调用
-// 通过端口装饰器（类似 LoggingLlmClient）组合，保持关注点分离：LLM/工具层可独立测试与替换。
+// Two-layer model (deliberately separate, not merged):
+// - RequestMiddleware (request.rs)       : decorates `ports::LlmClient::send`, for retry / circuit-breaking / mock LLM calls
+// - ToolMiddleware    (tool.rs)          : decorates `ports::ToolExecutor::execute`, for auth / audit of tool calls
+// Composition goes through port decorators, keeping concerns separated: the LLM and tool layers can be tested and replaced independently.
 //
-// 灵感：tower::Layer + axum::middleware，但保持零外部依赖、全同步/异步兼容。
+// Inspired by tower::Layer + axum::middleware, but with zero external dependencies and sync/async compatibility.
 
 pub(crate) mod request;
 pub(crate) mod tool;

@@ -539,7 +539,6 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
                                         .as_ref()
                                         .map(|snapshot| snapshot.display_status_line())
                                         .unwrap_or_else(|| default_progress.to_string()),
-                                    progress_snapshot,
                                     ..task_tools::Outcome::default()
                                 }
                             })

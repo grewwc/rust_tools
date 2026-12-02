@@ -1130,9 +1130,7 @@ pub(super) fn extract_internal_tool_calls(s: &str) -> (String, Vec<InternalToolC
         match segment {
             WrappedSplitSegment::Text(text) => {
                 if pending_tool_call_begin {
-                    if let Some((tool_call, consumed)) =
-                        parse_internal_tool_call_payload(&text, tool_calls.len())
-                    {
+                    if let Some((tool_call, consumed)) = parse_internal_tool_call_payload(&text) {
                         tool_calls.push(tool_call);
                         pending_tool_call_begin = false;
                         if consumed < text.len() {
@@ -1185,15 +1183,10 @@ fn split_wrapped_markers(s: &str, start: &str, end: &str) -> Vec<WrappedSplitSeg
     segments
 }
 
-fn parse_internal_tool_call_payload(
-    s: &str,
-    tool_call_index: usize,
-) -> Option<(InternalToolCall, usize)> {
+fn parse_internal_tool_call_payload(s: &str) -> Option<(InternalToolCall, usize)> {
     let (name, name_consumed) = parse_tool_call_name(s);
     let name = name?;
     let mut tool_call = InternalToolCall {
-        id: format!("internal_{tool_call_index}"),
-        tool_type: "function".to_string(),
         function_name: name,
         arguments: String::new(),
     };

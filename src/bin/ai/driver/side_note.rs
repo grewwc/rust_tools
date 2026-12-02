@@ -11,12 +11,14 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 
-use crate::ai::history::{Message, runtime_synthetic_user_message};
+use crate::ai::{
+    history::{Message, runtime_synthetic_user_message},
+    unix_secs,
+};
 use rust_tools::commonw::FastSet;
 
 const SIDE_NOTE_DIR: &str = "side_notes";
@@ -124,7 +126,7 @@ fn read_pending_side_notes_locked(
             Some(serde_json::from_str(trimmed).unwrap_or_else(|_| SideNote {
                 from: "user".to_string(),
                 content: trimmed.to_string(),
-                ts: now_ts(),
+                ts: unix_secs(),
                 target: target.map(str::to_string),
             }))
         })
@@ -190,13 +192,6 @@ pub struct SideNote {
     pub ts: u64,
     #[serde(default)]
     pub target: Option<String>, // None=foreground, Some(task_id)
-}
-
-fn now_ts() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 // Use the history file's stem so side notes share the `<id>.assets`
@@ -304,7 +299,7 @@ pub fn push_side_note(
     let note = SideNote {
         from: from.to_string(),
         content: trimmed.to_string(),
-        ts: now_ts(),
+        ts: unix_secs(),
         target: target.map(|s| s.to_string()),
     };
     let line = serde_json::to_string(&note).map_err(|e| format!("encode side-note: {e}"))?;

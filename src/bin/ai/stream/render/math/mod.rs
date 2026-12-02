@@ -141,11 +141,6 @@ pub(in crate::ai::stream) fn render_math_block(lines: &[String]) -> String {
     out.join("\n")
 }
 
-/// Renders a single line of math content (for block-level non-environment lines).
-pub(in crate::ai::stream) fn render_math_line(s: &str) -> String {
-    render_math_tex_to_unicode(s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

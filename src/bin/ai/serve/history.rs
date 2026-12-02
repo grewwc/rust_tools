@@ -9,18 +9,6 @@ use crate::ai::history::{Message, StoredMessage};
 /// view is exempt so it can request older committed questions.
 pub(super) const SERVE_HISTORY_VIEW_COUNT_CAP: usize = 100;
 
-/// Searchable history content: strings stay verbatim and structured content
-/// stays compact JSON for route filtering. Conclusion eligibility uses the
-/// shared assistant-body selector.
-fn serve_searchable_text(content: &serde_json::Value) -> String {
-    match content {
-        serde_json::Value::String(text) => text.clone(),
-        other => {
-            serde_json::to_string(other).unwrap_or_else(|_| "<non-string content>".to_string())
-        }
-    }
-}
-
 fn is_serve_assistant_conclusion(message: &Message) -> bool {
     crate::ai::history::reply_reference::assistant_body(message).is_some()
 }

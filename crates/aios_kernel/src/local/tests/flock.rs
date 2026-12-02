@@ -2,9 +2,10 @@ use super::*;
 #[cfg(unix)]
 use crate::flock::with_session_state_lock_until;
 use crate::flock::{
-    SessionOpenLease, SessionWorkLease, TurnLease, TurnLeaseProbe, delete_session_state_lock,
-    is_sqlite_path, probe_session_work_lease, probe_turn_lease, remove_session_state_lock_entry,
-    session_state_lock_path, session_work_lease_owner, turn_lease_owner, with_session_state_lock,
+    FlockGuard, FlockMode, SessionOpenLease, SessionWorkLease, TurnLease, TurnLeaseProbe,
+    delete_session_state_lock, is_sqlite_path, probe_session_work_lease, probe_turn_lease,
+    remove_session_state_lock_entry, session_state_lock_path, session_work_lease_owner,
+    turn_lease_owner, with_flock, with_session_state_lock,
 };
 use std::fs;
 use std::io;
@@ -441,5 +442,113 @@ fn session_state_lock_serializes_concurrent_operations() {
     for worker in workers {
         worker.join().unwrap();
     }
+    fs::remove_dir_all(&root).ok();
+}
+
+// ---- generic flock guard ----
+
+#[test]
+fn with_flock_creates_missing_parents_and_releases_after_an_error() {
+    let root = temp_root("with_flock_error");
+    let lock_path = root.join("nested/dir/ops.lock");
+    let err = with_flock(&lock_path, FlockMode::Exclusive, || -> io::Result<()> {
+        assert!(
+            lock_path.exists(),
+            "lock file exists inside the critical section"
+        );
+        Err(io::Error::new(io::ErrorKind::Other, "operation failed"))
+    })
+    .expect_err("the operation's error is returned unchanged");
+    assert_eq!(err.to_string(), "operation failed");
+    // The lock was released on the error path: a second holder succeeds at once.
+    assert_eq!(
+        with_flock(&lock_path, FlockMode::Exclusive, || Ok(7)).unwrap(),
+        7
+    );
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn with_flock_propagates_acquisition_failures_without_running_the_operation() {
+    let root = temp_root("with_flock_open_error");
+    fs::write(root.join("not-a-dir"), b"").expect("regular file");
+    let ran = AtomicU64::new(0);
+    with_flock(
+        &root.join("not-a-dir/ops.lock"),
+        FlockMode::Exclusive,
+        || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect_err("a lock file cannot be created below a regular file");
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "operation must not run");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn exclusive_guard_blocks_other_holders_until_dropped() {
+    let root = temp_root("flock_guard_exclusive");
+    let lock_path = root.join("ops.lock");
+    // The holder locks a write-only descriptor, the way the memory file lock does.
+    let holder = FlockGuard::lock(
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .unwrap(),
+        FlockMode::Exclusive,
+    )
+    .unwrap();
+    let contender = |mode| {
+        FlockGuard::try_lock(
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap(),
+            mode,
+        )
+    };
+    for mode in [FlockMode::Exclusive, FlockMode::Shared] {
+        let err = contender(mode).expect_err("a held exclusive lock must not be stolen");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    }
+    drop(holder);
+    assert!(
+        settle(|| contender(FlockMode::Exclusive).is_ok(), true),
+        "lock after drop"
+    );
+    fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_guards_coexist_and_exclude_an_exclusive_one() {
+    let root = temp_root("flock_guard_shared");
+    let lock_path = root.join("ops.lock");
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(&lock_path)
+            .unwrap()
+    };
+    let first = FlockGuard::try_lock(open(), FlockMode::Shared).unwrap();
+    let second = FlockGuard::try_lock(open(), FlockMode::Shared).unwrap();
+    let err = FlockGuard::try_lock(open(), FlockMode::Exclusive)
+        .expect_err("an exclusive lock must wait for shared holders");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    drop(first);
+    drop(second);
+    assert!(
+        settle(
+            || FlockGuard::try_lock(open(), FlockMode::Exclusive).is_ok(),
+            true
+        ),
+        "exclusive lock after the shared holders are dropped"
+    );
     fs::remove_dir_all(&root).ok();
 }

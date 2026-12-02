@@ -395,15 +395,6 @@ pub(crate) fn tool_retry_policy(name: &str) -> ToolRetryPolicy {
         .unwrap_or_default()
 }
 
-pub(crate) fn request_tool_cancel() {
-    with_current_process_kernel(|os, pid| {
-        let addr = aios_kernel::wait::ensure_process_tool_cancel_futex(os, pid)?;
-        let _ = os.futex_store(addr, 1);
-        os.signal_process(pid, Signal::SigCancel)?;
-        Ok(())
-    });
-}
-
 /// The SIGINT handler path must not block on the kernel mutex. The
 /// stream/request cancel flag is the primary cancellation signal; this is only
 /// a best-effort side channel for tools currently polling SigCancel.
@@ -436,16 +427,6 @@ pub(crate) fn is_tool_cancel_requested() -> bool {
             .any(|signal| *signal == Signal::SigCancel)
     })
     .unwrap_or(false)
-}
-
-fn with_current_process<T>(
-    f: impl FnOnce(&mut dyn aios_kernel::kernel::Syscall, u64) -> Result<T, String>,
-) -> Option<T> {
-    let guard = GLOBAL_OS.lock().ok()?;
-    let os = guard.as_ref()?.clone();
-    let mut os = os.lock().ok()?;
-    let pid = os.current_process_id()?;
-    f(os.as_mut(), pid).ok()
 }
 
 fn with_current_process_kernel<T>(
@@ -657,10 +638,6 @@ pub(crate) fn get_tool_definitions_by_names(names: &[String]) -> Vec<ToolDefinit
         tools.insert(tool_def.function.name.clone(), tool_def);
     }
     tools.into_iter().map(|(_, v)| v).collect()
-}
-
-pub(crate) fn get_builtin_tool_definitions() -> Vec<ToolDefinition> {
-    tool_definitions_for_groups(&[super::tool_groups::ToolGroup::Builtin])
 }
 
 /// Whether `hidden` metadata defers a tool's eager schema loading. Enabling a

@@ -718,8 +718,6 @@ pub(super) fn spawn_subagent_kernel_task_attempt(
                 // status line report that instead of the unused kernel-side
                 // selection. Kernel entries keep the provider model.
                 model: prepared.execution_model().to_string(),
-                is_model_auto_selected: prepared.is_model_auto_selected,
-                auto_model_fallback: prepared.auto_model_fallback,
                 selection_explanation: prepared.selection_explanation.clone(),
                 inherit: prepared.inherit,
                 started_at: Instant::now(),

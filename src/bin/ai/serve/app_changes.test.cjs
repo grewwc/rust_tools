@@ -3438,7 +3438,7 @@ test("Changes staging: a row adds only its selected file and Unstage uses the re
   assert.equal(stageAll(h, "unstaged").getAttribute("aria-label"), "Select all unstaged files");
   checkStageRow(stageRow(h, "unstaged", 1).check);
   stageAll(h, "unstaged").focus();
-  for (const stop of [stageBulk(h, "unstaged"), check, row, action]) {
+  for (const stop of [h.$("changes-unstaged-toggle"), stageBulk(h, "unstaged"), check, row, action]) {
     assert.equal(h.key("Tab").defaultPrevented, true);
     assert.equal(h.document.activeElement, stop);
   }
@@ -3461,6 +3461,63 @@ test("Changes staging: a row adds only its selected file and Unstage uses the re
   assert.equal(sideRows(h, "staged").length, 0);
   assert.equal(h.$("changes-unstaged-count").textContent, "2");
   assert.equal(h.$("changes-stage-status").hidden, true);
+});
+
+test("Changes file groups: each heading folds its own list, keeps its count, and remembers the choice", async () => {
+  const both = stagedFile(), loose = file("loose", "untracked.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const list = manifest([both, loose]), unstaged = manifest([{ ...both, staged_status: null }, loose], { revision: "after unstage" });
+  const storage = new Map();
+  const h = await opened({ list, storage, respond: ({ path, method }) => {
+    if (method === "POST" && path === stagePath("unstage")) return reply(unstaged);
+    if (path === sideDetailPath(list, both, "staged")) return reply(diff(list, both, { side: "staged", diff: "staged\n" }));
+  } });
+  await settle();
+  const group = (section) => ({ toggle: h.$(`changes-${section}-toggle`), files: h.$(`changes-${section}-files`) });
+  for (const section of ["staged", "unstaged"]) {
+    const { toggle, files } = group(section);
+    assert.equal(toggle.getAttribute("type"), "button");
+    assert.equal(toggle.getAttribute("aria-expanded"), "true", "groups start expanded");
+    assert.equal(toggle.getAttribute("aria-controls"), `changes-${section}-files`);
+    assert.equal(files.hidden, false);
+  }
+  // A selected row keeps its diff and selection when its group folds.
+  sideRows(h, "staged")[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "staged\n");
+  group("staged").toggle.dispatch("click");
+  assert.equal(group("staged").toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(group("staged").files.hidden, true);
+  assert.equal(group("unstaged").files.hidden, false, "the other group is independent");
+  assert.equal(h.$("changes-staged-count").textContent, "1", "the count stays visible while folded");
+  assert.equal(h.$("changes-diff").textContent, "staged\n", "folding keeps the selected diff");
+  assert.equal(stageBulk(h, "staged").textContent, "Unstage (1)", "the selection survives folding");
+  assert.deepEqual(JSON.parse(storage.get("serve.changesGroups")), { staged: true });
+  // Tab leaves the folded heading for the bulk action, then skips the folded rows.
+  group("staged").toggle.focus();
+  h.key("Tab");
+  assert.equal(h.document.activeElement, stageBulk(h, "staged"));
+  h.key("Tab");
+  assert.equal(h.document.activeElement, stageAll(h, "unstaged"));
+  // The bulk action still writes from a folded group, and the new inventory stays folded.
+  stageBulk(h, "staged").dispatch("click");
+  assertStageRequest(h, "unstage", { revision: list.revision, ids: [both.id] });
+  await settle();
+  assert.equal(h.$("changes-staged-count").textContent, "0");
+  assert.equal(group("staged").files.hidden, true);
+  // Refresh and a reopen both restore the fold; unfolding clears the preference.
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(group("staged").files.hidden, true);
+  h.click("changes-close");
+  h.flushHistory();
+  h.click("changesbtn");
+  await settle();
+  assert.equal(group("staged").toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(group("staged").files.hidden, true);
+  group("staged").toggle.dispatch("click");
+  assert.equal(group("staged").toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(group("staged").files.hidden, false);
+  assert.equal(storage.has("serve.changesGroups"), false, "nothing folded removes the preference");
 });
 
 for (const [section, otherSection, operation, verb, otherVerb] of [
@@ -3714,7 +3771,7 @@ test("Changes pick: Tab reaches unchecked checkboxes in order and focus reveals 
     const h = await openedChangesPick(phone);
     h.$("changes-directory").focus();
     for (const section of changesPickSections) {
-      const all = stageAll(h, section), stops = [all];
+      const all = stageAll(h, section), stops = [all, h.$(`changes-${section}-toggle`)];
       for (const index of sideRows(h, section).keys()) {
         const { check, row, action } = stageRow(h, section, index);
         stops.push(check, row, action);
@@ -3768,7 +3825,11 @@ test("Changes pick: the checkbox gutter is absent from file and section header l
 test("Changes pick: the overlay shares the leading markers and stays above a visible limit note", () => {
   assert.match(changesPickRule(changesPickCheck), /\bgrid-area:\s*1 \/ 1 \/ 2 \/ 2;/, "the checkbox stays on the first grid row");
   assert.match(changesPickRule(".changes-stage-head .changes-stage-limit"), /\bgrid-column:\s*1 \/ -1;/);
-  assert.match(changesPickRule(".changes-stage-head h4 > .changes-count"), /\border:\s*-1;/);
+  // The arrow leads the count inside the disclosure button, so DOM order places the markers.
+  const stagedToggle = between('<button id="changes-staged-toggle"', '</button>', html);
+  assert.ok(stagedToggle.indexOf('class="changes-stage-arrow"') < stagedToggle.indexOf('id="changes-staged-count"'), "the arrow precedes the count");
+  assert.match(changesPickRule(".changes-stage-toggle > .changes-count"), /\bmin-inline-size:\s*24px;\s*text-align:center;/);
+  assert.doesNotMatch(changesPickRule(".changes-stage-toggle > .changes-count"), /\border\s*:/);
   for (const marker of [".changes-stage-row .changes-badge", ".changes-stage-head .changes-count"]) {
     assert.match(changesPickRule(marker), /^opacity:\s*calc\(1 - var\(--changes-stage-pick,\s*0\)\);$/,
       "the leading marker stays in layout but does not paint behind its revealed checkbox");
@@ -3858,7 +3919,7 @@ test("Changes row selection: Shift+Space extends the range from a focused row", 
   await settle();
   const [first, second, third] = [0, 1, 2].map((index) => stageRow(h, "unstaged", index));
   stageAll(h, "unstaged").focus();
-  for (const stop of [first.check, first.row]) {
+  for (const stop of [h.$("changes-unstaged-toggle"), first.check, first.row]) {
     assert.equal(h.key("Tab").defaultPrevented, true);
     assert.equal(h.document.activeElement, stop);
   }

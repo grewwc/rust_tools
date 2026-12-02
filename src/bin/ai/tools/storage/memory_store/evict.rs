@@ -219,16 +219,6 @@ impl MemoryStore {
         })
     }
 
-    /// Batch-delete matching IDs from current memory and rotated archives via `apply_batch_update`.
-    /// Returns the number of entries actually deleted.
-    pub(crate) fn delete_by_ids(&self, ids: &[&str]) -> Result<usize, String> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        self.apply_batch_update(ids, &[])
-            .map(|report| report.deleted)
-    }
-
     /// Delete an entry by id (returns the deleted entry)
     pub(crate) fn delete_by_id(&self, id: &str) -> Result<Option<AgentMemoryEntry>, String> {
         super::super::with_memory_file_lock(&self.path, || {
@@ -271,16 +261,6 @@ impl MemoryStore {
 
             Ok(deleted_entry)
         })
-    }
-
-    /// Batch-append memory entries; internally reuses `apply_batch_update([], entries)`,
-    /// using a single atomic rewrite to avoid intermediate states like "half appended".
-    pub(crate) fn append_batch(&self, entries: &[AgentMemoryEntry]) -> Result<usize, String> {
-        if entries.is_empty() {
-            return Ok(0);
-        }
-        self.apply_batch_update(&[], entries)
-            .map(|report| report.appended)
     }
 
     fn cleanup_archives_auto(&self) -> Result<(), String> {

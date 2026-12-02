@@ -47,8 +47,6 @@ fn command_status_nonzero_exit_persists_failure_and_wire_error() {
                 stream_error: false,
                 dropped_malformed_tool_call: false,
                 response_incomplete: false,
-                response_reconciled: false,
-                response_server_mismatch: false,
                 finish_reason_value: None,
                 usage_prompt_tokens: 0,
                 usage_cached_prompt_tokens: 0,
@@ -153,8 +151,6 @@ fn decision_receipt_gate_sets_messages_wire_error_without_persisting_an_outcome(
                 stream_error: false,
                 dropped_malformed_tool_call: false,
                 response_incomplete: false,
-                response_reconciled: false,
-                response_server_mismatch: false,
                 finish_reason_value: None,
                 usage_prompt_tokens: 0,
                 usage_cached_prompt_tokens: 0,
@@ -359,10 +355,6 @@ fn reused_tool_call_id_real_dispatch_matches_mutation_and_check_locators() {
     #[derive(Debug)]
     struct CaptureIds(Arc<std::sync::Mutex<Vec<String>>>);
     impl crate::ai::middleware::ToolMiddleware for CaptureIds {
-        fn name(&self) -> &'static str {
-            "capture-occurrence-ids"
-        }
-
         fn wrap(&self, inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
             struct CaptureExecutor {
                 inner: Box<dyn ToolExecutor>,
@@ -463,8 +455,6 @@ fn reused_tool_call_id_real_dispatch_matches_mutation_and_check_locators() {
                                 stream_error: false,
                                 dropped_malformed_tool_call: false,
                                 response_incomplete: false,
-                                response_reconciled: false,
-                                response_server_mismatch: false,
                                 finish_reason_value: None,
                                 usage_prompt_tokens: 0,
                                 usage_cached_prompt_tokens: 0,
@@ -670,10 +660,6 @@ fn check_identity_after_uncommitted_round_recovery(same_command: bool, delayed_p
     #[derive(Debug)]
     struct InterruptAfterDispatch;
     impl crate::ai::middleware::ToolMiddleware for InterruptAfterDispatch {
-        fn name(&self) -> &'static str {
-            "interrupt-before-history-commit"
-        }
-
         fn wrap(&self, inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
             struct InterruptExecutor(Box<dyn ToolExecutor>);
             impl ToolExecutor for InterruptExecutor {
@@ -936,10 +922,6 @@ fn evicted_tool_call_id_stays_reserved_by_canonical_turn_history() {
     #[derive(Debug)]
     struct ObservationMiddleware;
     impl crate::ai::middleware::ToolMiddleware for ObservationMiddleware {
-        fn name(&self) -> &'static str {
-            "observation-fixture"
-        }
-
         fn wrap(
             &self,
             _: Box<dyn crate::ai::ports::tool::ToolExecutor>,
@@ -1037,8 +1019,6 @@ fn evicted_tool_call_id_stays_reserved_by_canonical_turn_history() {
                 stream_error: false,
                 dropped_malformed_tool_call: false,
                 response_incomplete: false,
-                response_reconciled: false,
-                response_server_mismatch: false,
                 finish_reason_value: None,
                 usage_prompt_tokens: 0,
                 usage_cached_prompt_tokens: 0,
@@ -1159,8 +1139,6 @@ fn ctrl_c_during_foreground_tool_round_cancels_without_shutdown() {
                     stream_error: false,
                     dropped_malformed_tool_call: false,
                     response_incomplete: false,
-                    response_reconciled: false,
-                    response_server_mismatch: false,
                     finish_reason_value: None,
                     usage_prompt_tokens: 0,
                     usage_cached_prompt_tokens: 0,
@@ -1232,9 +1210,6 @@ fn registered_tool_middleware_intercepts_real_dispatch_round() {
         calls: Arc<std::sync::atomic::AtomicUsize>,
     }
     impl crate::ai::middleware::ToolMiddleware for CountingMiddleware {
-        fn name(&self) -> &'static str {
-            "counting"
-        }
         fn wrap(
             &self,
             inner: Box<dyn crate::ai::ports::tool::ToolExecutor>,
@@ -1310,8 +1285,6 @@ fn registered_tool_middleware_intercepts_real_dispatch_round() {
                 stream_error: false,
                 dropped_malformed_tool_call: false,
                 response_incomplete: false,
-                response_reconciled: false,
-                response_server_mismatch: false,
                 finish_reason_value: None,
                 usage_prompt_tokens: 0,
                 usage_cached_prompt_tokens: 0,
@@ -1357,10 +1330,6 @@ fn tool_round_releases_live_mcp_lock_before_dispatch() {
         }
     }
     impl crate::ai::middleware::ToolMiddleware for McpLockProbeMiddleware {
-        fn name(&self) -> &'static str {
-            "mcp_lock_probe"
-        }
-
         fn wrap(
             &self,
             inner: Box<dyn crate::ai::ports::tool::ToolExecutor>,
@@ -1441,8 +1410,6 @@ fn tool_round_releases_live_mcp_lock_before_dispatch() {
                 stream_error: false,
                 dropped_malformed_tool_call: false,
                 response_incomplete: false,
-                response_reconciled: false,
-                response_server_mismatch: false,
                 finish_reason_value: None,
                 usage_prompt_tokens: 0,
                 usage_cached_prompt_tokens: 0,

@@ -8,7 +8,7 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::super::compress;
-use super::super::compress::{COMPRESSED_TOOL_EVIDENCE_MARKER, is_summary_note_text};
+use super::super::compress::COMPRESSED_TOOL_EVIDENCE_MARKER;
 use super::super::tool_guidance::ToolGuidanceFilter;
 use super::super::types::{Message, ROLE_INTERNAL_NOTE};
 use super::connection::{
@@ -978,103 +978,4 @@ pub(in crate::ai) fn read_recent_turn_window_sqlite(
         start_message_id: Some(start_message_id),
         has_older_messages,
     })
-}
-
-pub(in crate::ai) fn read_latest_history_summary_before_id_sqlite(
-    history_file: &Path,
-    before_message_id: i64,
-) -> Result<Option<Message>, Box<dyn std::error::Error>> {
-    let conn = match open_history_db(history_file) {
-        Ok(c) => c,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    init_history_schema(&conn)?;
-
-    let mut stmt = conn.prepare(
-        "SELECT role, content, tool_calls, tool_call_id, reasoning_content
-         FROM messages
-         WHERE id < ?1 AND role = ?2
-         ORDER BY id DESC
-         LIMIT 8",
-    )?;
-    let rows = stmt.query_map(params![before_message_id, ROLE_INTERNAL_NOTE], |row| {
-        let role: String = row.get(0)?;
-        let content: String = row.get(1)?;
-        let tool_calls: Option<String> = row.get(2)?;
-        let tool_call_id: Option<String> = row.get(3)?;
-        let reasoning_content: Option<String> = row.get(4)?;
-        Ok(Message {
-            role,
-            content: decode_message_content(&content),
-            tool_calls: decode_tool_calls(tool_calls.as_deref()),
-            tool_call_id,
-            reasoning_content,
-        })
-    })?;
-
-    for row in rows {
-        let message = row?;
-        let Some(text) = message.content.as_str() else {
-            continue;
-        };
-        // Use the shared summary recognizer so all supported formats can serve
-        // as a continuation point.
-        if is_summary_note_text(text) {
-            return Ok(Some(message));
-        }
-    }
-    Ok(None)
-}
-
-/// Read earlier context-checkpoint markers so a recent-turn window retains
-/// recovery locators for body assets that it would otherwise exclude.
-pub(in crate::ai) fn read_context_checkpoint_markers_before_id_sqlite(
-    history_file: &Path,
-    before_message_id: i64,
-) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
-    let conn = match open_history_db(history_file) {
-        Ok(c) => c,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-    init_history_schema(&conn)?;
-
-    let mut stmt = conn.prepare(
-        "SELECT role, content, tool_calls, tool_call_id, reasoning_content
-         FROM messages
-         WHERE id < ?1
-           AND role = ?2
-           AND instr(content, '[context_checkpoint') > 0
-         ORDER BY id DESC
-         LIMIT 8",
-    )?;
-    let rows = stmt.query_map(params![before_message_id, ROLE_INTERNAL_NOTE], |row| {
-        let role: String = row.get(0)?;
-        let content: String = row.get(1)?;
-        let tool_calls: Option<String> = row.get(2)?;
-        let tool_call_id: Option<String> = row.get(3)?;
-        let reasoning_content: Option<String> = row.get(4)?;
-        Ok(Message {
-            role,
-            content: decode_message_content(&content),
-            tool_calls: decode_tool_calls(tool_calls.as_deref()),
-            tool_call_id,
-            reasoning_content,
-        })
-    })?;
-
-    let mut markers = Vec::new();
-    for row in rows {
-        let message = row?;
-        if message
-            .content
-            .as_str()
-            .is_some_and(|text| text.trim_start().starts_with("[context_checkpoint "))
-        {
-            markers.push(message);
-        }
-    }
-    markers.reverse();
-    Ok(markers)
 }

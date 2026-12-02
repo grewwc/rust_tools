@@ -153,31 +153,6 @@ fn read_file_call_pair(id: &str, path: &str, content: &str) -> (Message, Message
     (assistant, tool)
 }
 
-fn tool_call_pair(id: &str, tool_name: &str, arguments: &str, content: &str) -> (Message, Message) {
-    let assistant = Message {
-        role: "assistant".to_string(),
-        content: Value::String(String::new()),
-        tool_calls: Some(vec![ToolCall {
-            id: id.to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: tool_name.to_string(),
-                arguments: arguments.to_string(),
-            },
-        }]),
-        tool_call_id: None,
-        reasoning_content: None,
-    };
-    let tool = Message {
-        role: "tool".to_string(),
-        content: Value::String(content.to_string()),
-        tool_calls: None,
-        tool_call_id: Some(id.to_string()),
-        reasoning_content: None,
-    };
-    (assistant, tool)
-}
-
 fn structured_history_messages() -> Vec<Message> {
     vec![
         Message {

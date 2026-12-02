@@ -32,6 +32,8 @@ use std::os::unix::fs::PermissionsExt;
 use super::tls::{ServeTlsConfig, default_serve_tls_config, resolve_serve_tls};
 use crate::ai::cli::ParsedCli;
 use crate::commonw::configw;
+#[cfg(unix)]
+use aios_kernel::flock::{FlockGuard, FlockMode};
 
 /// Env override for the state directory (tests / relocation).
 const STATE_DIR_ENV: &str = "A_SERVE_STATE_DIR";
@@ -175,16 +177,8 @@ fn with_serve_ctl_lock_in<T>(
     dir: &Path,
     operation: impl FnOnce() -> Result<T, Box<dyn std::error::Error>>,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .open(dir.join(CTL_LOCK_FILE))?;
-    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // Closing the descriptor releases flock even when `operation` returns an
+    let _guard = FlockGuard::acquire(&dir.join(CTL_LOCK_FILE), FlockMode::Exclusive)?;
+    // Dropping the guard releases flock even when `operation` returns an
     // error or unwinds, so the lock file itself must remain in place.
     operation()
 }
@@ -457,10 +451,7 @@ fn wait_for_exit(pid: u32, budget: Duration) -> bool {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    crate::ai::unix_secs()
 }
 
 fn format_uptime(secs: u64) -> String {

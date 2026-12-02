@@ -226,7 +226,7 @@ fn vfs_read_range_sensitive_and_missing_are_denied() {
 
 #[test]
 fn vfs_read_range_exact_fill_reports_hit_eof() {
-    use crate::primitives::{RlimitOps, VfsOps};
+    use crate::primitives::{VfsOps};
     let mut os = LocalOS::new();
     let pid = os.begin_foreground("p".into(), "g".into(), 10, 0, None);
     let p = tmp_path("range_exact");

@@ -62,15 +62,6 @@ pub fn print_tool_command_line(command: &str) {
     print_line(&format_tool_command_line(command));
 }
 
-pub fn print_ocr_summary(extraction: &OcrExtraction) {
-    if !crate::ai::driver::runtime_ctx::terminal_output_enabled() {
-        return;
-    }
-    for line in format_ocr_summary_block(extraction) {
-        print_line(&line);
-    }
-}
-
 pub(in crate::ai) fn format_section_header(title: &str, detail: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str(BOLD);
@@ -504,19 +495,6 @@ pub fn print_builtin_tool_summaries(tools: &[(String, String)]) {
         }
         println!("{}", format_section_item(name, description));
     }
-}
-
-pub fn print_builtin_tools(app: &App) {
-    let tools = app
-        .agent_context
-        .as_ref()
-        .map(|c| c.tools.clone())
-        .unwrap_or_default();
-    let summaries = tools
-        .into_iter()
-        .map(|tool| (tool.function.name, tool.function.description))
-        .collect::<Vec<_>>();
-    print_builtin_tool_summaries(&summaries);
 }
 
 pub fn print_skills(skill_manifests: &[SkillManifest]) {

@@ -10,7 +10,6 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use rustc_hash::FxHashMap;
-use serde_json::Value;
 
 use crate::ai::{models, types::App};
 
@@ -139,15 +138,7 @@ impl TokenBudgetBucket {
     }
 }
 
-pub(super) fn estimate_json_request_tokens(value: &Value) -> usize {
-    const CHARS_PER_TOKEN_CONSERVATIVE: usize = 2;
-    serde_json::to_string(value)
-        .map(|s| s.chars().count().div_ceil(CHARS_PER_TOKEN_CONSERVATIVE))
-        .unwrap_or(1)
-        .max(1)
-}
-
-/// Estimates tokens from serialized bytes: a byte-input variant of `estimate_json_request_tokens`
+/// Estimates tokens from serialized bytes: a byte-input token estimate
 /// that uses the existing serialized data rather than serializing the entire request body again.
 pub(super) fn estimate_serialized_request_tokens(bytes: &[u8]) -> usize {
     const CHARS_PER_TOKEN_CONSERVATIVE: usize = 2;

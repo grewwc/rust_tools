@@ -18,7 +18,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::ai::history::{Message, SessionStore, runtime_synthetic_user_message};
+use crate::ai::{
+    history::{Message, SessionStore, runtime_synthetic_user_message},
+    unix_secs,
+};
 
 const TALK_DIR: &str = "talk";
 const INBOX_FILE: &str = "inbox.jsonl";
@@ -48,19 +51,11 @@ pub struct TalkMessage {
 
 #[derive(Debug, Clone)]
 pub struct PushTalkResult {
-    pub inbox_path: PathBuf,
     pub room_log: Option<PathBuf>,
     /// Set when delivery succeeded but the sender-side room mirror failed.
     /// Callers must report success plus this warning — never an error, so a
     /// retry cannot duplicate the already-delivered peer message.
     pub room_warning: Option<String>,
-}
-
-fn now_ts() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn sanitize_room(room: &str) -> String {
@@ -296,7 +291,7 @@ pub fn push_talk(
     let msg = TalkMessage {
         from_session: from_session.clone(),
         body: trimmed.to_string(),
-        ts: now_ts(),
+        ts: unix_secs(),
         room: room.clone(),
     };
     let line = serde_json::to_string(&msg).map_err(|e| format!("encode talk message: {e}"))?;
@@ -340,7 +335,6 @@ pub fn push_talk(
         }
     };
     Ok(PushTalkResult {
-        inbox_path: peer_inbox,
         room_log,
         room_warning,
     })

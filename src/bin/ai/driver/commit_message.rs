@@ -26,12 +26,12 @@ pub(super) async fn run(app: &App, prompt: String) -> io::Result<Outcome> {
         .map_err(|_| io::Error::other("Commit-message model request failed."))?;
 
     let unexpected_tool_call = contains_tool_call(&response);
-    let mut rows = vec![text_message("user", prompt)];
+    let mut rows = vec![Message::text("user", prompt)];
     if !unexpected_tool_call
         && let Some(text) = assistant_text(&response)
         && text.trim().len() <= MAX_MESSAGE_BYTES
     {
-        rows.push(text_message("assistant", text.trim().to_owned()));
+        rows.push(Message::text("assistant", text.trim()));
     }
     append_history_messages_for_model(&app.session_history_file, &rows, &app.current_model)
         .map_err(|_| io::Error::other("Could not save the commit-message session."))?;
@@ -40,16 +40,6 @@ pub(super) async fn run(app: &App, prompt: String) -> io::Result<Outcome> {
     } else {
         Outcome::Finished
     })
-}
-
-fn text_message(role: &str, text: String) -> Message {
-    Message {
-        role: role.to_owned(),
-        content: Value::String(text),
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-    }
 }
 
 fn contains_tool_call(value: &Value) -> bool {

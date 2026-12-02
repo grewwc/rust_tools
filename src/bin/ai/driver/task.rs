@@ -15,7 +15,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -26,6 +25,7 @@ use crate::ai::{
         talk::{self, TalkMessage},
     },
     history::SessionStore,
+    unix_secs,
 };
 
 /// Worker cap: more parallel workers add coordination cost faster than signal.
@@ -129,13 +129,6 @@ pub(crate) struct StartOutcome {
     pub state: TaskState,
     /// Per worker: (worker id, live?, delivery note).
     pub deliveries: Vec<(String, bool, String)>,
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn host_id(from_history_file: &Path) -> String {
@@ -290,7 +283,7 @@ fn host_marker(host: &str, room: &str, body: String) -> TalkMessage {
     TalkMessage {
         from_session: host.to_string(),
         body,
-        ts: now_secs(),
+        ts: unix_secs(),
         room: Some(room.to_string()),
     }
 }
@@ -309,7 +302,7 @@ fn write_managed_marker(
         "kind": "task",
         "room": room,
         "host": host,
-        "created": now_secs(),
+        "created": unix_secs(),
     });
     let content =
         serde_json::to_string_pretty(&marker).map_err(|e| format!("encode worker marker: {e}"))?;
@@ -350,7 +343,7 @@ pub(crate) fn start_task(
         .clamp(1, MAX_TASK_ROUNDS);
     let room = match req.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => r.to_string(),
-        None => format!("task-{}", now_secs()),
+        None => format!("task-{}", unix_secs()),
     };
     if talk::talk_state_file(from_history_file, &room).is_file() {
         return Err(format!(
@@ -763,7 +756,6 @@ pub(crate) fn close_task(
 pub(crate) struct WorkerProgress {
     pub worker: String,
     pub scope_files: Vec<String>,
-    pub acceptance: String,
     pub assignment: String,
     pub live: bool,
     pub woken_this_round: bool,
@@ -880,7 +872,6 @@ pub(crate) fn room_status(history_file: &Path, room: &str) -> Result<RoomStatus,
             WorkerProgress {
                 worker: w.clone(),
                 scope_files: slot.map(|a| a.scope_files.clone()).unwrap_or_default(),
-                acceptance: slot.map(|a| a.acceptance.clone()).unwrap_or_default(),
                 assignment: slot
                     .map(|a| a.status.as_str().to_string())
                     .unwrap_or_else(|| "pending".to_string()),
@@ -1357,7 +1348,6 @@ mod tests {
             workers: vec![WorkerProgress {
                 worker: "worker-1".to_string(),
                 scope_files: vec!["a.rs".to_string()],
-                acceptance: "bar".to_string(),
                 assignment: assignment.to_string(),
                 live: false,
                 woken_this_round: true,

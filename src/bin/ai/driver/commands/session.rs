@@ -1912,27 +1912,6 @@ pub(in crate::ai) fn apply_fork_title(
     store.write_session_title_with_origin(dst_id, &new_title, SessionTitleOrigin::Model)
 }
 
-fn sanitize_session_prompt(s: &str) -> String {
-    s.lines()
-        .next()
-        .unwrap_or(s)
-        .replace('\n', " ")
-        .replace('\r', "")
-}
-
-fn truncate_session_prompt(s: &str, max_len: usize) -> String {
-    if max_len == 0 {
-        return String::new();
-    }
-    let char_count = s.chars().count();
-    if char_count <= max_len {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max_len).collect();
-    out.push_str("...");
-    out
-}
-
 /// Formats a file size into a human-readable form (KB/MB/GB).
 fn format_size(bytes: u64) -> String {
     const KB: u64 = 1024;

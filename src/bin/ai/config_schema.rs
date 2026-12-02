@@ -46,6 +46,8 @@ impl AiConfig {
     /// Not part of any adapter's `api_key_candidates`: it is private to that
     /// registry entry, so adding it to a candidate chain would affect every
     /// model behind that adapter.
+    // String-referenced key: consumers inline the literal, so the symbol is never referenced.
+    #[cfg_attr(test, allow(dead_code))]
     pub const MODEL_DEEPSEEK_API_KEY: &str = "deepseek.api_key";
     pub const MODEL_DEFAULT: &str = "ai.model.default";
     pub const MODEL_VL_DEFAULT: &str = "ai.model.vl_default";
@@ -73,15 +75,19 @@ impl AiConfig {
     pub const INTENT_MODEL: &str = "ai.intent_model";
 
     // ── MCP ────────────────────────────────────────────────
+    // String-referenced key: consumers inline the literal, so the symbol is never referenced.
+    #[cfg_attr(test, allow(dead_code))]
     pub const MCP_CONFIG: &str = "ai.mcp.config";
 
     // ── Skills ─────────────────────────────────────────────
     pub const SKILLS_DIR: &str = "ai.skills.dir";
+    // String-referenced key: consumers inline the literal, so the symbol is never referenced.
+    #[cfg_attr(test, allow(dead_code))]
     pub const SKILLS_DEBUG: &str = "ai.skills.debug";
-    pub const SKILLS_ROUTER: &str = "ai.skills.router";
-    pub const SKILLS_ROUTER_THRESHOLD: &str = "ai.skills.router_threshold";
 
     // ── Agents ─────────────────────────────────────────────
+    // String-referenced key: consumers inline the literal, so the symbol is never referenced.
+    #[cfg_attr(test, allow(dead_code))]
     pub const AGENTS_DIR: &str = "ai.agents.dir";
 
     // ── Agent-team optimizations ───────────────────────────
@@ -129,15 +135,26 @@ impl AiConfig {
     pub const TOOL_DESCRIPTIONS_DIR: &str = "ai.tool_descriptions.dir";
 
     // ── Memory ─────────────────────────────────────────────
+    // String-referenced keys: consumers inline the literal, so the symbols are never referenced.
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_FILE: &str = "ai.memory.file";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_SEARCH_ARCHIVES_ENABLE: &str = "ai.memory.search_archives.enable";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_SEARCH_ARCHIVES_KEEP_LAST: &str = "ai.memory.search_archives.keep_last";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_AUTO_ROTATE_MAX_BYTES: &str = "ai.memory.auto_rotate.max_bytes";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_AUTO_GC_DAYS: &str = "ai.memory.auto_gc.days";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_AUTO_GC_MIN_KEEP: &str = "ai.memory.auto_gc.min_keep";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_AUTO_MAINTAIN_PROBABILITY: &str = "ai.memory.auto_maintain.probability";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_ARCHIVES_RETAIN_DAYS: &str = "ai.memory.archives.retain_days";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_ARCHIVES_KEEP_LAST: &str = "ai.memory.archives.keep_last";
+    #[cfg_attr(test, allow(dead_code))]
     pub const MEMORY_ARCHIVES_MAX_BYTES: &str = "ai.memory.archives.max_bytes";
 
     // ── Embedding (semantic knowledge search) ──────────────

@@ -358,6 +358,8 @@ impl DecisionLogStore {
     }
 
     /// Get failed decision log entries
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     pub fn failures(&self) -> Vec<DecisionLog> {
         let logs = self.logs.lock().unwrap();
         logs.iter()
@@ -367,6 +369,7 @@ impl DecisionLogStore {
     }
 
     /// Get low-confidence decision log entries
+    #[cfg_attr(test, allow(dead_code))]
     pub fn low_confidence(&self, threshold: f64) -> Vec<DecisionLog> {
         let logs = self.logs.lock().unwrap();
         logs.iter()
@@ -406,6 +409,7 @@ impl DecisionLogStore {
     }
 
     /// Export as a JSON string
+    #[cfg_attr(test, allow(dead_code))]
     pub fn export_json(&self, n: Option<usize>) -> String {
         let logs = self.logs.lock().unwrap();
         let logs_to_export = if let Some(n) = n {
@@ -473,6 +477,7 @@ impl DecisionLogStore {
     }
 
     /// Clear the log
+    #[cfg_attr(test, allow(dead_code))]
     pub fn clear(&self) {
         let mut logs = self.logs.lock().unwrap();
         logs.clear();
@@ -493,59 +498,6 @@ pub struct DecisionStats {
     pub by_type: SkipMap<String, usize>,
     pub avg_confidence: f64,
     pub avg_execution_time_ms: f64,
-}
-
-/// Helper: create a skill-selection log entry
-pub fn log_skill_selection(
-    store: &DecisionLogStore,
-    session_id: &str,
-    turn_id: usize,
-    context: &str,
-    candidates: Vec<&str>,
-    chosen: &str,
-    reasoning: &str,
-    confidence: Option<f64>,
-    execution_time_ms: u64,
-) {
-    store.log(DecisionLog {
-        timestamp: 0, // Will be set by log()
-        session_id: session_id.to_string(),
-        turn_id,
-        decision_type: DecisionType::SkillSelection,
-        context: context.to_string(),
-        alternatives_considered: candidates.iter().map(|s| s.to_string()).collect(),
-        chosen_option: chosen.to_string(),
-        reasoning: reasoning.to_string(),
-        confidence,
-        outcome: None,
-        execution_time_ms: Some(execution_time_ms),
-    });
-}
-
-/// Helper: create a tool-call log entry
-pub fn log_tool_invocation(
-    store: &DecisionLogStore,
-    session_id: &str,
-    turn_id: usize,
-    context: &str,
-    tool_name: &str,
-    reasoning: &str,
-    confidence: Option<f64>,
-    execution_time_ms: u64,
-) {
-    store.log(DecisionLog {
-        timestamp: 0, // Will be set by log()
-        session_id: session_id.to_string(),
-        turn_id,
-        decision_type: DecisionType::ToolInvocation,
-        context: context.to_string(),
-        alternatives_considered: vec![],
-        chosen_option: tool_name.to_string(),
-        reasoning: reasoning.to_string(),
-        confidence,
-        outcome: None,
-        execution_time_ms: Some(execution_time_ms),
-    });
 }
 
 /// Helper: record the reasoning effort downgrade decision made on truncation retry.
@@ -637,31 +589,6 @@ pub fn log_runtime_stop(
         confidence: None,
         outcome: None,
         execution_time_ms: None,
-    });
-}
-
-/// Helper: create a memory-retrieval log entry
-pub fn log_memory_retrieval(
-    store: &DecisionLogStore,
-    session_id: &str,
-    turn_id: usize,
-    query: &str,
-    results_count: usize,
-    reasoning: &str,
-    execution_time_ms: u64,
-) {
-    store.log(DecisionLog {
-        timestamp: 0, // Will be set by log()
-        session_id: session_id.to_string(),
-        turn_id,
-        decision_type: DecisionType::MemoryRetrieval,
-        context: query.to_string(),
-        alternatives_considered: vec![],
-        chosen_option: format!("Retrieved {} items", results_count),
-        reasoning: reasoning.to_string(),
-        confidence: None,
-        outcome: None,
-        execution_time_ms: Some(execution_time_ms),
     });
 }
 
@@ -1247,20 +1174,6 @@ static DECISION_LOG_STORE: OnceLock<DecisionLogStore> = OnceLock::new();
 /// Get the global decision log store
 pub fn get_decision_log_store() -> &'static DecisionLogStore {
     DECISION_LOG_STORE.get_or_init(|| DecisionLogStore::new(1000))
-}
-
-/// Initialize the decision log store (optional, for a custom capacity)
-pub fn init_decision_log_store(capacity: usize) -> &'static DecisionLogStore {
-    DECISION_LOG_STORE.get_or_init(|| DecisionLogStore::new(capacity))
-}
-
-pub fn init_decision_log_store_with_path<P: AsRef<Path>>(
-    capacity: usize,
-    path: P,
-) -> &'static DecisionLogStore {
-    let store = DECISION_LOG_STORE.get_or_init(|| DecisionLogStore::new(capacity));
-    store.set_persist_path(path);
-    store
 }
 
 pub fn set_decision_log_persist_path<P: AsRef<Path>>(path: P) {

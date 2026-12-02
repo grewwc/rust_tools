@@ -166,33 +166,6 @@ impl SkillManifest {
 
         prompt
     }
-
-    pub(super) fn routing_source_hash(&self) -> String {
-        let payload = serde_json::json!({
-            "name": self.name,
-            "version": self.version,
-            "description": self.description,
-            "author": self.author,
-            "tools": self.tools,
-            "tool_groups": self.tool_groups,
-            "delegation": self.delegation,
-            "model_invocable": self.model_invocable,
-            "mcp_servers": self.mcp_servers,
-            "disable_builtin_tools": self.disable_builtin_tools,
-            "disable_mcp_tools": self.disable_mcp_tools,
-            "prompt": self.prompt,
-            "system_prompt": self.system_prompt,
-            "priority": self.priority,
-            "source_path": self.source_path,
-            "resource_path": self.resource_path,
-            "parent": self.parent,
-        });
-        sha256_hex(payload.to_string().as_bytes())
-    }
-    /// 是否为子 skill
-    pub(super) fn is_subskill(&self) -> bool {
-        self.parent.is_some()
-    }
 }
 
 pub(super) fn delegation_required(active_names: &[String], manifests: &[SkillManifest]) -> bool {
@@ -316,13 +289,6 @@ pub(super) fn skill_watch_roots() -> Vec<PathBuf> {
 
 fn looks_like_front_matter_skill(content: &str) -> bool {
     content.lines().next().is_some_and(|l| l.trim() == "---")
-}
-
-fn file_looks_like_front_matter_skill(path: &Path) -> bool {
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    looks_like_front_matter_skill(&content)
 }
 
 fn parse_list_value(s: &str) -> Vec<String> {

@@ -408,10 +408,6 @@ struct TurnSupervisor {
     /// separately; the total-grant cap bounds that case.
     scoped_preflight_seen_targets: FastSet<PathBuf>,
     task_anchor_injected: bool,
-    last_compress_iteration: usize,
-    last_compress_after_chars: usize,
-    /// Mid-turn state waiting to be emitted together with the next pre-request LLM compression result.
-    pending_compression_report: CompressionReport,
     tool_signature_history: Vec<Vec<String>>,
     tool_signature_history_coarse: Vec<Vec<String>>,
     /// History of per-round "coarse target resource" sets (same read_file file / same coarse

@@ -16,6 +16,8 @@ use crate::ai::ports::stream::{FilterChain, StreamFilter};
 /// Compression stage: applies pluggable compression to `ctx.messages` before BuildRequest.
 /// Passes through when `max_chars==0` (consistent with the `history::compress` contract).
 pub struct CompressStage {
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     name: &'static str,
     compressor: Box<dyn Compressor>,
     max_chars: usize,
@@ -52,13 +54,6 @@ impl CompressStage {
         self.overflow_dir = overflow_dir;
         self.cwd = cwd;
         self
-    }
-    pub fn with_name(mut self, name: &'static str) -> Self {
-        self.name = name;
-        self
-    }
-    pub fn compressor_name(&self) -> &str {
-        self.compressor.name()
     }
 }
 
@@ -116,6 +111,7 @@ impl Stage for CompressStage {
 /// [`Self::apply_before`] and [`Self::apply_after`] apply filters explicitly;
 /// stage execution leaves `ctx.messages` unchanged.
 pub struct DecodeStage {
+    #[cfg_attr(test, allow(dead_code))]
     name: &'static str,
     before: FilterChain,
     after: FilterChain,
@@ -129,10 +125,12 @@ impl DecodeStage {
             after: FilterChain::new(),
         }
     }
+    #[cfg_attr(test, allow(dead_code))]
     pub fn with_before(mut self, chain: FilterChain) -> Self {
         self.before = chain;
         self
     }
+    #[cfg_attr(test, allow(dead_code))]
     pub fn with_after(mut self, chain: FilterChain) -> Self {
         self.after = chain;
         self
@@ -145,9 +143,11 @@ impl DecodeStage {
         self.after = self.after.push(f);
         self
     }
+    #[cfg_attr(test, allow(dead_code))]
     pub fn before_len(&self) -> usize {
         self.before.len()
     }
+    #[cfg_attr(test, allow(dead_code))]
     pub fn after_len(&self) -> usize {
         self.after.len()
     }

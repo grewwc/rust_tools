@@ -3,7 +3,7 @@ use std::{
     fs,
     future::Future,
     io::Write as _,
-    net::{IpAddr, SocketAddr, UdpSocket},
+    net::{IpAddr, UdpSocket},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
@@ -620,10 +620,6 @@ impl TlsServer {
             listener,
             acceptor: TlsAcceptor::from(Arc::new(config)),
         })
-    }
-
-    pub(super) fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.listener.local_addr()
     }
 
     pub(super) async fn serve<F>(self, app: Router, shutdown: F) -> std::io::Result<()>

@@ -11,6 +11,8 @@ use std::{future::Future, pin::Pin};
 /// concrete stage composition or hook implementations. This eases unit-test
 /// mocking, middleware decoration, and multi-tenant/multi-model branch replacement.
 pub trait TurnPipeline: Send + Sync {
+    // Live from `main` in non-test builds; `main` is not rooted under the test harness.
+    #[cfg_attr(test, allow(dead_code))]
     fn name(&self) -> &'static str;
     /// Execute the whole turn (may trigger HookRegistry before/after hooks internally).
     fn run<'a>(
@@ -24,6 +26,7 @@ pub trait TurnPipeline: Send + Sync {
 
 /// Default implementation: wraps `Pipeline` + hook firing (before/after per StageKind order).
 pub struct DefaultTurnPipeline {
+    #[cfg_attr(test, allow(dead_code))]
     name: &'static str,
     pipeline: Pipeline,
 }
@@ -31,9 +34,6 @@ pub struct DefaultTurnPipeline {
 impl DefaultTurnPipeline {
     pub fn new(name: &'static str, pipeline: Pipeline) -> Self {
         Self { name, pipeline }
-    }
-    pub fn pipeline(&self) -> &Pipeline {
-        &self.pipeline
     }
 }
 

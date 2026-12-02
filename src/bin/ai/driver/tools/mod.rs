@@ -1981,20 +1981,3 @@ fn cached_file_fingerprint_for_path(path: &Path, args: &Value) -> Option<CachedF
 
 #[cfg(test)]
 mod tests;
-
-pub(super) fn penalty_for_skill_tools(skill: &crate::ai::skills::SkillManifest) -> f64 {
-    if skill.tools.is_empty() {
-        return 0.0;
-    }
-    let tools = &skill.tools;
-    let Ok(map) = TOOL_FAILURES.lock() else {
-        return 0.0;
-    };
-    let mut score = 0.0f64;
-    for t in tools {
-        if let Some(c) = map.get_ref(t) {
-            score += (*c as f64).min(10.0);
-        }
-    }
-    score
-}

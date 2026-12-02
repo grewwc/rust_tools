@@ -8,21 +8,23 @@ pub enum StageKind {
     Prepare,
     BudgetCheck,
     BuildRequest,
-    SendRequest,
     ParseStream,
     /// Placeholder for request-side history decoding / stream filtering (used by the inner
     /// compression pipeline); semantically distinct from ParseStream (response stream parsing),
     /// with its own kind so it does not collide with the ParseStream.after trigger of on_after_stream.
     Decode,
     ExecuteTools,
-    Persist,
     Finalize,
 }
 
 /// Mutable context shared across the entire Pipeline lifecycle
 pub struct PipelineContext<'a> {
+    // Written at construction, never read; removing `app` would drop the struct
+    // lifetime across every pipeline site (out of scope).
+    #[cfg_attr(test, allow(dead_code))]
     pub app: &'a mut App,
     pub messages: Vec<Message>,
+    #[cfg_attr(test, allow(dead_code))]
     pub turn_index: usize,
     pub stage: StageKind,
     /// Tags that middleware can read and write

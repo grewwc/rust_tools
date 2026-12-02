@@ -108,12 +108,6 @@ pub(crate) trait ProviderAdapter: Send + Sync {
         "request failed"
     }
 
-    /// Whether to print a hint while waiting for the first visible chunk
-    /// (OpenCode's first token is slow).
-    fn shows_waiting_hint(&self) -> bool {
-        false
-    }
-
     /// Parses a single provider-specific streaming payload. Defaults to the
     /// shared loose parser with detailed diagnostics on failure; OpenCode
     /// handles end markers and customizes failure diagnostics.

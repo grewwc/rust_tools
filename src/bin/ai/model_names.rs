@@ -173,7 +173,7 @@ pub struct ModelDef {
     /// token on Chinese-heavy text, so 1M tokens hold about 2MB of text.
     /// Used for the driver's dynamic compression budget estimation and for
     /// clamping `max_output_tokens` to what still fits (see
-    /// `clamp_max_tokens_for_prompt`): when unset, a conservative per-tier
+    /// `clamp_with_estimated_prompt`): when unset, a conservative per-tier
     /// fallback applies (flagship 256k / strong 200k / standard 128k / basic
     /// 100k), which over-compresses history and squeezes the output cap on
     /// large-context tasks. Always declare this together with

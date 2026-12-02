@@ -123,10 +123,6 @@ impl ValidatedUpdate {
         }
         Ok(Self(update))
     }
-
-    pub(in crate::ai) fn update(&self) -> &Update {
-        &self.0
-    }
 }
 
 // Reject oversized/unexpectedly nested input before deserialization copies any

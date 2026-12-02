@@ -16,7 +16,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use crate::ai::{
     driver::talk::{self, TalkMessage},
     history::SessionStore,
+    unix_secs,
 };
 
 /// Room member cap: more voices add noise faster than signal per round.
@@ -89,13 +90,6 @@ pub(crate) struct StartOutcome {
     pub state: DiscussState,
     /// Per member: (member id, live?, delivery note).
     pub deliveries: Vec<(String, bool, String)>,
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 fn host_id(from_history_file: &Path) -> String {
@@ -285,7 +279,7 @@ fn host_marker(host: &str, room: &str, body: String) -> TalkMessage {
     TalkMessage {
         from_session: host.to_string(),
         body,
-        ts: now_secs(),
+        ts: unix_secs(),
         room: Some(room.to_string()),
     }
 }
@@ -322,7 +316,7 @@ pub(crate) fn start_room(
         .clamp(1, MAX_DISCUSS_ROUNDS);
     let room = match req.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(r) => r.to_string(),
-        None => format!("discuss-{}", now_secs()),
+        None => format!("discuss-{}", unix_secs()),
     };
     if talk::talk_state_file(from_history_file, &room).is_file() {
         return Err(format!(

@@ -391,15 +391,39 @@ impl Drop for ReadConnGuard {
     }
 }
 
-pub(super) fn sqlite_error_kind(error: &RusqliteError) -> io::ErrorKind {
-    match error {
+/// Classifies a rusqlite error for every history SQLite caller: the session
+/// store and the task evidence sidecar share this one mapping.
+///
+/// Only kinds a caller acts on are distinguished. `WouldBlock` marks transient
+/// failures (busy, locked, and system I/O such as `SQLITE_IOERR_FSTAT` while a
+/// sibling database first opens its WAL) that the async callers retry with a
+/// bounded backoff. `InvalidData` marks a malformed database image or a value
+/// rusqlite could not decode; the task evidence reader quarantines its sidecar
+/// on this kind. Everything else, including read-only and constraint failures,
+/// is `Other`: a retry cannot fix it and it does not imply corrupt data.
+pub(in crate::ai) fn sqlite_error_kind(error: &RusqliteError) -> io::ErrorKind {
+    // `SqlInputError` is a prepare-time failure that also locates the offending
+    // token. rusqlite only wraps generic `SQLITE_ERROR` this way, so it resolves
+    // to `Other` unless that changes.
+    let code = match error {
         RusqliteError::SqliteFailure(inner, _)
-            if matches!(
-                inner.code,
-                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::SystemIoFailure
-            ) =>
-        {
+        | RusqliteError::SqlInputError { error: inner, .. } => Some(inner.code),
+        _ => None,
+    };
+    match code {
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked | ErrorCode::SystemIoFailure) => {
             io::ErrorKind::WouldBlock
+        }
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase) => io::ErrorKind::InvalidData,
+        _ if matches!(
+            error,
+            RusqliteError::FromSqlConversionFailure(..)
+                | RusqliteError::InvalidColumnIndex(..)
+                | RusqliteError::InvalidColumnName(..)
+                | RusqliteError::InvalidColumnType(..)
+        ) =>
+        {
+            io::ErrorKind::InvalidData
         }
         _ => io::ErrorKind::Other,
     }

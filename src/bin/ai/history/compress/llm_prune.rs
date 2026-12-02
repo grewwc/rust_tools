@@ -720,20 +720,6 @@ pub(crate) struct PruneReport {
     pub(crate) pressure_count: usize,
 }
 
-impl PruneReport {
-    /// Combine reports while preserving the first appearance of each tool name.
-    pub(crate) fn merge(&mut self, other: PruneReport) {
-        self.pruned_count += other.pruned_count;
-        self.freed_chars += other.freed_chars;
-        self.pressure_count += other.pressure_count;
-        for tool in other.tools {
-            if !self.tools.contains(&tool) {
-                self.tools.push(tool);
-            }
-        }
-    }
-}
-
 /// Apply legacy prune marks to a request projection through lossless, recallable offloads.
 ///
 /// Tool messages whose accumulated marks reach the per-result threshold

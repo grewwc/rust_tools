@@ -302,16 +302,6 @@ pub(in crate::ai) async fn run_distill_source_command(
     Ok(report)
 }
 
-fn text_message(role: &str, text: impl Into<String>) -> Message {
-    Message {
-        role: role.into(),
-        content: Value::String(text.into()),
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-    }
-}
-
 pub(crate) fn format_report(report: &DistillReport, path: &Path) -> String {
     format!(
         "Session distill {}: {}\n  session: {}\n  extraction requests (complete source scan): {}\n  verified conclusions: {}\n  {}: {}\n  updated: {}\n  duplicates: {}\n  rejected: {}\nVerified current-project conclusions are eligible for bounded automatic task recall; uncertain or unrelated results are not loaded.",
@@ -414,7 +404,7 @@ mod tests {
     #[test]
     fn session_distill_full_coverage_keeps_long_message_tail() {
         let text = format!("{}TAIL-CORRECTION", "a".repeat(SEGMENT_CHARS * 3));
-        let segments = source_segments(&[text_message("user", text.clone())]).unwrap();
+        let segments = source_segments(&[Message::text("user", text.clone())]).unwrap();
         assert_eq!(
             segments.iter().map(|s| s.text.as_str()).collect::<String>(),
             text
@@ -441,12 +431,12 @@ mod tests {
     #[tokio::test]
     async fn session_distill_late_correction_vetoes_stale_conclusion() {
         let segments = source_segments(&[
-            text_message("user", "x".repeat(SEGMENT_CHARS * 3)),
-            text_message(
+            Message::text("user", "x".repeat(SEGMENT_CHARS * 3)),
+            Message::text(
                 "user",
                 "Use SQLite as the canonical store instead of Redis.",
             ),
-            text_message(
+            Message::text(
                 "user",
                 "Correction: the final decision is PostgreSQL, not SQLite.",
             ),
@@ -505,8 +495,8 @@ mod tests {
     #[tokio::test]
     async fn session_distill_incomplete_verifier_fails_closed() {
         let segments = source_segments(&[
-            text_message("user", "Other discussion"),
-            text_message(
+            Message::text("user", "Other discussion"),
+            Message::text(
                 "user",
                 "Use SQLite as the canonical store instead of Redis.",
             ),

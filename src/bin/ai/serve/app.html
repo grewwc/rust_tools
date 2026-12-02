@@ -1791,8 +1791,17 @@ button:active:not(:disabled) { filter:brightness(.96); }
 }
 .changes-stage-head { gap:4px 6px; padding:4px 11px 0; }
 .changes-stage-head h4 { padding:0; }
-.changes-stage-head h4 > .changes-count { order:-1; min-inline-size:24px; text-align:center; }
+.changes-stage-toggle > .changes-count { min-inline-size:24px; text-align:center; }
 .changes-stage-head .changes-stage-limit { grid-column:1 / -1; margin:0; font-size:11px; }
+/* The heading is a disclosure button: the arrow leads, then the count that the
+   select-all checkbox overlays, then the label. */
+.changes-stage-toggle {
+  display:flex; flex:1 1 auto; align-items:center; gap:6px; min-width:0; min-height:30px; padding:0; border:0; border-radius:6px;
+  background:transparent; color:inherit; font:inherit; touch-action:manipulation;
+}
+.changes-stage-arrow { flex:none; display:grid; place-items:center; width:12px; height:12px; color:var(--fg); }
+.changes-stage-arrow::before { content:""; width:0; height:0; border-top:5px solid transparent; border-bottom:5px solid transparent; border-left:8px solid currentColor; }
+.changes-stage-toggle[aria-expanded="true"] .changes-stage-arrow::before { transform:rotate(90deg); }
 .changes-stage-row { gap:3px; }
 .changes-stage-row .changes-file { gap:5px; padding-inline:4px; }
 /* Share the leading badge or count slot without moving labels or losing touch and Tab targets. */
@@ -1802,6 +1811,8 @@ button:active:not(:disabled) { filter:brightness(.96); }
   opacity:var(--changes-stage-pick, 0);
 }
 .changes-stage-row > .changes-stage-check { inset-inline-start:8px; }
+/* The header checkbox follows its count past the arrow's 12px box and 6px gap. */
+.changes-stage-head > .changes-stage-check { inset-inline-start:21px; }
 .changes-stage-check:disabled { pointer-events:none; }
 .changes-stage-check:checked, .changes-stage-check:indeterminate, .changes-stage-check:focus-visible,
 .changes-stage-check:checked + *, .changes-stage-check:indeterminate + *,
@@ -1929,7 +1940,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #changes-modes .changes-control { min-height:40px; padding-inline:5px; font-size:12px; }
   .changes-refresh-label { display:none; }
   .changes-sync-label { display:none; }
-  .changes-stage-action, #changes-directory-nav .changes-control { min-height:36px; }
+  .changes-stage-action, .changes-stage-toggle, #changes-directory-nav .changes-control { min-height:36px; }
   #changes-body { grid-template-columns:minmax(0,1fr); }
   #changes-listpane { border-right:0; }
   #changes-scope, #changes-scope-search, #changes-scope-options button { min-height:44px; font-size:16px; }
@@ -1952,7 +1963,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 #changes-file-groups > .changes-file-group[data-side] .changes-stage-head h4 {
   color:var(--fg); font-size:13px; font-weight:700; letter-spacing:.01em;
 }
-#changes-file-groups > .changes-file-group[data-side] .changes-stage-head h4 > .changes-count {
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-toggle > .changes-count {
   min-inline-size:26px; padding:1px 7px; border-color:var(--changes-side);
   background:color-mix(in srgb, var(--changes-side) 16%, transparent);
   color:var(--changes-side); font-size:11px; font-weight:700;
@@ -2297,7 +2308,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <section class="changes-file-group" data-side="staged" aria-labelledby="changes-staged-title">
 <div class="changes-stage-head">
 <input id="changes-staged-select-all" class="changes-stage-check" type="checkbox" aria-label="Select all staged files" disabled />
-<h4 id="changes-staged-title">Staged <span id="changes-staged-count" class="changes-count"></span></h4>
+<h4 id="changes-staged-title"><button id="changes-staged-toggle" class="changes-stage-toggle" type="button" aria-expanded="true" aria-controls="changes-staged-files"><span class="changes-stage-arrow" aria-hidden="true"></span><span id="changes-staged-count" class="changes-count"></span>Staged</button></h4>
 <button id="changes-staged-apply" class="changes-control changes-stage-action" type="button" aria-describedby="changes-staged-selection-limit" disabled>Unstage (0)</button>
 <p id="changes-staged-selection-limit" class="changes-stage-limit changes-notice error" role="status" hidden></p>
 </div>
@@ -2306,7 +2317,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <section class="changes-file-group" data-side="unstaged" aria-labelledby="changes-unstaged-title">
 <div class="changes-stage-head">
 <input id="changes-unstaged-select-all" class="changes-stage-check" type="checkbox" aria-label="Select all unstaged files" disabled />
-<h4 id="changes-unstaged-title">Unstaged <span id="changes-unstaged-count" class="changes-count"></span></h4>
+<h4 id="changes-unstaged-title"><button id="changes-unstaged-toggle" class="changes-stage-toggle" type="button" aria-expanded="true" aria-controls="changes-unstaged-files"><span class="changes-stage-arrow" aria-hidden="true"></span><span id="changes-unstaged-count" class="changes-count"></span>Unstaged</button></h4>
 <button id="changes-unstaged-apply" class="changes-control changes-stage-action" type="button" aria-describedby="changes-unstaged-selection-limit" disabled>Add (0)</button>
 <p id="changes-unstaged-selection-limit" class="changes-stage-limit changes-notice error" role="status" hidden></p>
 </div>
@@ -3655,6 +3666,7 @@ function renderChangesFiles(view, files) {
     $("changes-conflicts-count").textContent = String(view.conflictCount);
     $("changes-staged-count").textContent = String(staged.length);
     $("changes-unstaged-count").textContent = String(worktree.length);
+    syncChangesGroupToggles();
   }
   view.rows.clear();
   for (const { rows } of view.stageGroups.values()) rows.clear();
@@ -4579,6 +4591,27 @@ function saveChangesPreference(key, value) {
     else localStorage.removeItem(key);
   } catch (_) {}
 }
+// A folded side outlives the view: the list is rebuilt on every refresh, and a
+// long staged set should stay folded across reopenings.
+const CHANGES_GROUP_COLLAPSED_KEY = "serve.changesGroups";
+let changesGroupCollapsed = readChangesPreference(CHANGES_GROUP_COLLAPSED_KEY);
+if (!changesGroupCollapsed || typeof changesGroupCollapsed !== "object" || Array.isArray(changesGroupCollapsed)) changesGroupCollapsed = {};
+function changesGroupIsCollapsed(side) { return changesGroupCollapsed[side] === true; }
+function syncChangesGroupToggles() {
+  for (const [side, { section }] of changesStageGroups) {
+    const toggle = $("changes-" + section + "-toggle"), list = $("changes-" + section + "-files");
+    const collapsed = changesGroupIsCollapsed(side);
+    // A row inside a folded list cannot keep focus.
+    if (collapsed && list.contains(document.activeElement)) toggle.focus({ preventScroll: true });
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    list.hidden = collapsed;
+  }
+}
+function toggleChangesGroup(side) {
+  changesGroupCollapsed[side] = !changesGroupIsCollapsed(side);
+  saveChangesPreference(CHANGES_GROUP_COLLAPSED_KEY, Object.values(changesGroupCollapsed).some(Boolean) ? changesGroupCollapsed : null);
+  syncChangesGroupToggles();
+}
 function changesScopeKey(sid) { return CHANGES_SCOPE_PREFIX + encodeURIComponent(sid); }
 function readChangesScopeId(sid) {
   const id = readChangesPreference(changesScopeKey(sid));
@@ -5036,6 +5069,7 @@ function wireChanges() {
       syncChangesStageControls(view);
     };
     $("changes-" + section + "-apply").onclick = () => submitChangesStage(changesView, side);
+    $("changes-" + section + "-toggle").onclick = () => toggleChangesGroup(side);
   }
   const textarea = $("changes-commit-message");
   textarea.oninput = () => {

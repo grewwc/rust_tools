@@ -923,22 +923,6 @@ pub(crate) fn merge_session_config(overrides: &mut TurnOverrides, stored: &Sessi
     }
 }
 
-/// Best-effort read of a session's stored serve config; a read failure must
-/// never fail a turn, so it degrades to defaults.
-#[cfg(feature = "serve")]
-pub(crate) fn read_session_config_or_default(
-    store: &SessionStore,
-    session_id: &str,
-) -> SessionServeConfig {
-    match store.read_session_serve_config(session_id) {
-        Ok(config) => config,
-        Err(err) => {
-            eprintln!("[serve] reading session config for {session_id} failed: {err}");
-            SessionServeConfig::default()
-        }
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub(crate) struct ServeImageUpload {
     pub(crate) filename: String,

@@ -119,8 +119,7 @@ pub(in crate::ai) use wire_parse::{
 };
 #[allow(unused_imports)]
 pub(crate) use builder::{
-    build_content, build_reference_content, clamp_max_tokens_for_prompt,
-    materialize_image_references, materialize_references,
+    build_content, build_reference_content, materialize_image_references, materialize_references,
 };
 
 pub(crate) use transport::preview_request_budget;

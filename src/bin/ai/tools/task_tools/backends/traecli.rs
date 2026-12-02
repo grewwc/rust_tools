@@ -150,10 +150,6 @@ fn execution_outcome(
     let (mut outcome, final_body) = match result {
         Ok(final_body) => (
             Outcome {
-                progress_snapshot: events
-                    .phase_slot
-                    .as_ref()
-                    .and_then(crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot),
                 backend_session: events
                     .session_slot
                     .as_ref()

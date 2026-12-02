@@ -17,7 +17,6 @@ use crate::commonw::configw;
 pub const DEFAULT_EMBEDDING_ENDPOINT: &str =
     "https://ark.cn-beijing.volces.com/api/coding/v3/embeddings";
 pub const DEFAULT_EMBEDDING_MODEL: &str = "doubao-embedding-vision";
-pub const DEFAULT_EMBEDDING_DIM: usize = 384;
 
 /// Embedding provider trait; a provider produces dense vectors for texts.
 pub trait EmbeddingProvider: Send + Sync {
@@ -25,8 +24,6 @@ pub trait EmbeddingProvider: Send + Sync {
     fn embed(&self, text: &str) -> Option<Vec<f32>>;
     /// Embed a batch of texts; `None` on failure.
     fn embed_texts(&self, texts: &[&str]) -> Option<Vec<Vec<f32>>>;
-    /// Dimension of the produced vectors.
-    fn dimension(&self) -> usize;
 }
 
 /// Remote OpenAI-compatible embedding provider (Doubao Ark / generic).
@@ -132,10 +129,6 @@ impl EmbeddingProvider for RemoteEmbeddingProvider {
             out.push(vec);
         }
         Some(out)
-    }
-
-    fn dimension(&self) -> usize {
-        DEFAULT_EMBEDDING_DIM
     }
 }
 

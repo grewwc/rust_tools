@@ -183,17 +183,4 @@ impl MemoryStore {
         }
         Ok(entries)
     }
-
-    /// Record that a memory was used (increment the reference count).
-    /// The actual write target is the `hits` column of the SQLite index; JSONL cannot be updated in place.
-    /// Silently return Ok when the index is unavailable, for backward-compatible behavior.
-    pub fn record_usage(&self, entry_id: &str) -> Result<(), String> {
-        if entry_id.is_empty() {
-            return Ok(());
-        }
-        if let Some(idx) = memory_index_for(&self.path) {
-            let _ = idx.record_hits(&[entry_id.to_string()]);
-        }
-        Ok(())
-    }
 }

@@ -293,8 +293,6 @@ pub(crate) struct AsyncTaskEntry {
     /// distinguish them without parsing the agent name or model.
     pub(crate) backend: Option<BackendId>,
     pub(crate) model: String,
-    pub(crate) is_model_auto_selected: bool,
-    pub(crate) auto_model_fallback: Option<models::AutoModelFallbackSpec>,
     pub(crate) selection_explanation: String,
     pub(crate) inherit: InheritOptions,
     /// Cancellation handle of the real Tokio subtask. When the kernel process is terminated, the

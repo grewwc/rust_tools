@@ -2480,9 +2480,6 @@ pub(super) fn dispatch_background_batch(
                                         .as_ref()
                                         .and_then(runtime_ctx::subagent_progress_snapshot)
                                         .unwrap_or_else(|| default_progress.to_string());
-                                    let progress_snapshot = events.phase_slot.as_ref().and_then(
-                                        runtime_ctx::subagent_progress_state_snapshot,
-                                    );
                                     let memory_merge_error = private_memory_for_merge.and_then(
                                         |private_memory| {
                                             crate::ai::tools::service::memory::merge_subagent_whitelist(
@@ -2503,7 +2500,6 @@ pub(super) fn dispatch_background_batch(
                                         parent_payload: captured.parent_payload,
                                         validation_body: captured.final_assistant_text,
                                         progress,
-                                        progress_snapshot,
                                         ..task_tools::Outcome::default()
                                     }
                                 })

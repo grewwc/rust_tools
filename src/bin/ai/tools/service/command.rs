@@ -843,13 +843,6 @@ Do not re-run near-identical variants; narrow the query instead (e.g. `grep -c` 
 // Execution logic (command validation lives in the audit module)
 // =========================================================================
 
-/// `git stash` subactions that are read-only — they touch neither the working
-/// tree nor stash entries, so they need no confirmation. A word only counts as
-/// the subaction when it directly follows `stash` (first positional): in
-/// `git stash push list` the `list` is a path argument and still requires
-/// confirmation.
-const READ_ONLY_GIT_STASH_SUBACTIONS: &[&str] = &["list", "show"];
-
 /// Git subcommands that must be confirmed by the user before running
 /// (`git commit`; `git push` in every form — pushing reaches the remote, so it
 /// is always confirmed; `git stash` and its subactions that change the working

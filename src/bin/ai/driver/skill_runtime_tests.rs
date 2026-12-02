@@ -951,7 +951,6 @@ fn system_prompt_forbids_breaking_other_modules_to_satisfy_a_requirement() {
         PromptContext::default(),
         PromptContext {
             goal_mode: Some("finish the goal".to_string()),
-            is_background: false,
         },
     ];
     for ctx in cases {
@@ -979,7 +978,6 @@ fn system_prompt_pins_impact_surface_workflow() {
         PromptContext::default(),
         PromptContext {
             goal_mode: Some("finish the goal".to_string()),
-            is_background: false,
         },
     ];
     for ctx in cases {
@@ -1023,7 +1021,6 @@ fn system_prompt_pins_invariant_discharge_workflow() {
         PromptContext::default(),
         PromptContext {
             goal_mode: Some("finish the goal".to_string()),
-            is_background: false,
         },
     ] {
         let prompt = build_system_prompt(None, &[], &Box::new(SkipSet::new(16)), &ctx)
@@ -1804,12 +1801,9 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
     let selections = [vec![], vec![&first], vec![&first, &second]];
     for active_agent in [None, Some(&custom_agent)] {
         for skills in &selections {
-            for (goal_mode, is_background) in
-                [(false, false), (true, false), (false, true), (true, true)]
-            {
+            for goal_mode in [false, true] {
                 let ctx = PromptContext {
                     goal_mode: goal_mode.then(|| "Evaluate the alternatives".to_string()),
-                    is_background,
                 };
                 let prompt =
                     build_system_prompt(active_agent, skills, &Box::new(SkipSet::new(16)), &ctx)
@@ -2022,7 +2016,6 @@ fn system_prompt_resists_sycophancy() {
 
     let goal_ctx = PromptContext {
         goal_mode: Some("ship the feature".to_string()),
-        is_background: false,
     };
     let goal_prompt = build_system_prompt(None, &[], &Box::new(available.clone()), &goal_ctx)
         .render_system_prompt();
@@ -2065,7 +2058,6 @@ fn system_prompt_prioritizes_generic_goal_over_implementation_workflow() {
         PromptContext::default(),
         PromptContext {
             goal_mode: Some("answer the request".to_string()),
-            is_background: false,
         },
     ];
     for ctx in cases {
@@ -2196,7 +2188,6 @@ fn system_prompt_keeps_operational_details_at_their_tool_trigger() {
         PromptContext::default(),
         PromptContext {
             goal_mode: Some("finish the goal".to_string()),
-            is_background: false,
         },
     ] {
         for names in [&[][..], &["plan", "write_file", "apply_patch"][..]] {
@@ -2249,7 +2240,6 @@ fn system_prompt_operationalizes_structural_escalation_in_task_convergence() {
         PromptContext::default(),
         PromptContext {
             goal_mode: Some("finish the goal".to_string()),
-            is_background: false,
         },
     ];
     for ctx in cases {
@@ -2338,7 +2328,6 @@ fn system_prompt_uses_success_criteria_for_normal_and_goal_convergence() {
         &Box::new(available),
         &PromptContext {
             goal_mode: Some("analyze the design".to_string()),
-            is_background: false,
         },
     )
     .render_system_prompt();
@@ -2369,7 +2358,6 @@ fn ask_protocol_lives_in_tool_description_not_prose() {
         &available,
         &PromptContext {
             goal_mode: Some("finish the goal".to_string()),
-            is_background: false,
         },
     )
     .render_system_prompt();
@@ -2379,10 +2367,7 @@ fn ask_protocol_lives_in_tool_description_not_prose() {
         Some(&build_agent),
         &[],
         &available,
-        &PromptContext {
-            goal_mode: None,
-            is_background: true,
-        },
+        &PromptContext { goal_mode: None },
     )
     .render_system_prompt();
     assert!(!background.contains("<asking_the_user>"));
@@ -3913,10 +3898,7 @@ fn multi_skill_system_prompt_lists_all_active_skills() {
     let skill_a = skill_with_prompt("alpha", "alpha skill", "Do alpha things.");
     let skill_b = skill_with_prompt("beta", "beta skill", "Do beta things.");
     let available_tools: Box<SkipSet<String>> = Box::new(SkipSet::new(16));
-    let ctx = PromptContext {
-        goal_mode: None,
-        is_background: false,
-    };
+    let ctx = PromptContext { goal_mode: None };
     let builder = super::build_system_prompt(None, &[&skill_a, &skill_b], &available_tools, &ctx);
     let prompt = builder.render_system_prompt();
     assert!(prompt.contains("alpha"));

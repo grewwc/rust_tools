@@ -8,13 +8,11 @@ use std::sync::Arc;
 ///
 /// `wrap(inner)` returns a wrapped executor; multiple middleware layers form an
 /// onion chain via nested `wrap` calls, matching the decorator pattern used by
-/// `RequestMiddleware` / `ports::llm::LoggingLlmClient`:
+/// `RequestMiddleware`:
 /// - The decorated executor is a regular `ToolExecutor` reusable across multiple execute calls;
 /// - Auth failures short-circuit and return without calling inner;
 /// - Auditing happens before and after calling `inner.execute(app, calls)`.
 pub trait ToolMiddleware: Send + Sync {
-    fn name(&self) -> &'static str;
-
     /// Decorates `inner` into a new `ToolExecutor`. Implementations, inside `execute`:
     /// - Pre-checks (auth): return immediately on failure without calling inner;
     /// - Post-processing (audit/metrics): record after calling `inner.execute(app, calls)`.
@@ -80,9 +78,6 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
     impl ToolMiddleware for CountingMiddleware {
-        fn name(&self) -> &'static str {
-            "counting"
-        }
         fn wrap(&self, inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
             let calls = Arc::clone(&self.calls);
             struct CountingExecutor {
@@ -105,9 +100,6 @@ mod tests {
     /// Auth short-circuit middleware: returns an error directly without calling inner.
     struct AuthMiddleware;
     impl ToolMiddleware for AuthMiddleware {
-        fn name(&self) -> &'static str {
-            "auth"
-        }
         fn wrap(&self, _inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
             struct AuthExecutor;
             impl ToolExecutor for AuthExecutor {

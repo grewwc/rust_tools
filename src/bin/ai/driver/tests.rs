@@ -350,7 +350,6 @@ fn one_shot_mode_still_preloads_mcp_before_turn() {
     let probe = super::McpConfigProbe {
         config_path: "/tmp/mcp.json".to_string(),
         exists: true,
-        server_count: 1,
     };
 
     assert!(should_preload_mcp(true, &probe));

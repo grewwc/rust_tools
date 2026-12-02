@@ -1033,7 +1033,7 @@ mod session_title_tests {
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0_u8; 4_096];
-            socket.read(&mut request).await.unwrap();
+            let _ = socket.read(&mut request).await.unwrap();
             socket
                 .write_all(
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
@@ -1043,7 +1043,7 @@ mod session_title_tests {
             if let Ok(Ok((mut retry, _))) =
                 tokio::time::timeout(Duration::from_millis(250), listener.accept()).await
             {
-                retry.read(&mut request).await.unwrap();
+                let _ = retry.read(&mut request).await.unwrap();
                 retry
                     .write_all(
                         b"HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",

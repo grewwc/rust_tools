@@ -1,11 +1,9 @@
-#[cfg(unix)]
-use libc::{LOCK_EX, LOCK_UN, flock};
 use std::fs;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 
+#[cfg(unix)]
+use aios_kernel::flock::{FlockGuard, FlockMode};
 use aios_kernel::process_registry::{ProcessRegistry, kill_pgids};
 
 pub(crate) mod changes;
@@ -38,14 +36,10 @@ where
     #[cfg(unix)]
     {
         if let Ok(file) = fs::OpenOptions::new().write(true).open(path) {
-            unsafe {
-                flock(file.as_raw_fd(), LOCK_EX);
-            }
-            let result = f();
-            unsafe {
-                flock(file.as_raw_fd(), LOCK_UN);
-            }
-            return result;
+            // Best effort: an unlockable file still runs `f` under the process
+            // mutex alone.
+            let _flock = FlockGuard::lock(file, FlockMode::Exclusive).ok();
+            return f();
         }
     }
 

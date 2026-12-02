@@ -44,10 +44,9 @@ use serde_json::Value;
 
 use rust_tools::commonw::{FastMap, FastSet};
 
-use super::backend::{
-    BackendId, ContinueContext, ExternalSubagentOutcome, ExternalSubagentRunner,
-    ExternalSubagentSpec, SubagentBackend,
-};
+#[cfg(test)]
+use super::backend::SubagentBackend;
+use super::backend::{BackendId, ContinueContext, ExternalSubagentSpec};
 #[cfg(test)]
 use super::backend_session::SessionState as TraeCliSessionState;
 use super::backend_session::{self, SessionSlot as TraeCliSessionSlot};
@@ -419,13 +418,6 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
         }
     }
     Some(outcome)
-}
-
-pub(crate) async fn run_traecli_subagent(
-    spec: &ExternalSubagentSpec,
-    cancel: Arc<AtomicBool>,
-) -> Result<TraeCliOutcome, String> {
-    run_traecli_subagent_with(spec, cancel, &traecli_binary(), TRAECLI_STARTUP_TIMEOUT).await
 }
 
 async fn run_traecli_subagent_with(
@@ -1324,32 +1316,6 @@ fn drain_stdout_events(
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TraeCliRunner;
-
-impl ExternalSubagentRunner for TraeCliRunner {
-    fn backend(&self) -> SubagentBackend {
-        SubagentBackend::TraeCli
-    }
-
-    async fn run(
-        &self,
-        spec: &ExternalSubagentSpec,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<ExternalSubagentOutcome, String> {
-        let outcome = run_traecli_subagent(spec, cancel).await?;
-        let progress = outcome
-            .num_turns
-            .map(|turns| format!("traecli turns {turns}"))
-            .unwrap_or_else(|| "traecli".to_string());
-        Ok(ExternalSubagentOutcome {
-            output: outcome.parent_payload(),
-            progress,
-            session_id: outcome.session_id,
-        })
-    }
-}
-
 /// Compatibility test view of the shared, backend-scoped session index.
 #[cfg(test)]
 static TRAECLI_SESSIONS: LazyLock<backend_session::SessionIndex> =
@@ -1498,8 +1464,6 @@ mod tests {
             agent_name: "explore".to_string(),
             backend,
             model: "backend-test-model".to_string(),
-            is_model_auto_selected: false,
-            auto_model_fallback: None,
             selection_explanation: "explicit override".to_string(),
             inherit: InheritOptions::default(),
             abort_handle: None,

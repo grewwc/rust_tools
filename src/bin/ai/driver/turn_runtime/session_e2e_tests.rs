@@ -423,7 +423,6 @@ impl TurnFixture {
         let probe = crate::ai::driver::mcp_init::McpConfigProbe {
             config_path: self.root.path().join("mcp.json").display().to_string(),
             exists: false,
-            server_count: 0,
         };
         let future =
             crate::ai::driver::run_loop(&mut self.app, &self.mcp, probe, &mut skills, &mut agents);

@@ -22,21 +22,18 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, params};
 
 use aios_kernel::primitives::LlmUsageRecord;
 
-use crate::ai::config_schema::AiConfig;
+use crate::ai::{config_schema::AiConfig, unix_secs};
 use crate::commonw::configw;
 
 /// Default retention days: records older than this are deleted during automatic cleanup.
 const DEFAULT_RETAIN_DAYS: u64 = 90;
 /// Number of writes that trigger one automatic cleanup pass (avoids a full-table scan on every write).
 const CLEANUP_EVERY_N_INSERTS: u64 = 100;
-/// Conversion factor from cost_micros to cents (1 cent = 10,000 μ$).
-const MICROS_PER_CENT: u64 = 10_000;
 
 /// Self-insertion counter used to trigger automatic cleanup at a fixed frequency.
 static INSERT_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -121,13 +118,6 @@ fn enabled() -> bool {
         .eq_ignore_ascii_case("false")
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 /// Current drain cursor: callers use it to fetch incremental ledger records from the kernel.
 pub(crate) fn drain_cursor() -> u64 {
     DRAIN_CURSOR.load(Ordering::Relaxed)
@@ -166,7 +156,7 @@ pub(crate) fn persist_drained(records: &[LlmUsageRecord], new_head: u64) {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let ts = now_secs() as i64;
+    let ts = unix_secs() as i64;
     let tx = match conn.transaction() {
         Ok(tx) => tx,
         Err(e) => {
@@ -227,7 +217,7 @@ pub(crate) fn persist_drained(records: &[LlmUsageRecord], new_head: u64) {
 
 /// Delete records older than `retain_days` days (call while holding the connection lock).
 fn cleanup_old_locked(conn: &mut Connection, retain_days: u64) {
-    let cutoff = now_secs().saturating_sub(retain_days * 86400);
+    let cutoff = unix_secs().saturating_sub(retain_days * 86400);
     if let Err(e) = conn.execute(
         "DELETE FROM token_usage WHERE created_at < ?1",
         params![cutoff as i64],
@@ -245,7 +235,6 @@ pub(crate) struct UsageTotals {
     /// The subset of `output` spent on reasoning/thinking.
     pub reasoning: u64,
     pub total: u64,
-    pub cost_micros: u64,
 }
 
 /// One usage row aggregated per model.
@@ -262,7 +251,6 @@ pub(crate) struct UsageByModel {
     /// The subset of `output` spent on reasoning/thinking.
     pub reasoning: u64,
     pub total: u64,
-    pub cost_micros: u64,
 }
 
 /// One usage row aggregated per day.
@@ -275,7 +263,6 @@ pub(crate) struct DailyUsage {
     /// The subset of `output` spent on reasoning/thinking.
     pub reasoning: u64,
     pub total: u64,
-    pub cost_micros: u64,
 }
 
 /// Query total usage over a time window. `window_secs=None` means all history;
@@ -286,7 +273,7 @@ pub(crate) fn query_totals(window_secs: Option<u64>) -> Option<UsageTotals> {
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let cutoff = window_secs.map(|w| now_secs().saturating_sub(w) as i64);
+    let cutoff = window_secs.map(|w| unix_secs().saturating_sub(w) as i64);
     let sql = "SELECT COUNT(*), \
                COALESCE(SUM(input_tokens),0), \
                COALESCE(SUM(output_tokens),0), \
@@ -301,7 +288,6 @@ pub(crate) fn query_totals(window_secs: Option<u64>) -> Option<UsageTotals> {
             output: row.get::<_, i64>(2)? as u64,
             reasoning: row.get::<_, i64>(3)? as u64,
             total: row.get::<_, i64>(4)? as u64,
-            cost_micros: row.get::<_, i64>(5)? as u64,
         })
     })
     .ok()
@@ -314,7 +300,7 @@ pub(crate) fn query_by_model(window_secs: Option<u64>) -> Option<Vec<UsageByMode
         Ok(g) => g,
         Err(p) => p.into_inner(),
     };
-    let cutoff = window_secs.map(|w| now_secs().saturating_sub(w) as i64);
+    let cutoff = window_secs.map(|w| unix_secs().saturating_sub(w) as i64);
     let sql = "SELECT model, COUNT(*), \
                COALESCE(SUM(input_tokens),0), \
                COALESCE(SUM(output_tokens),0), \
@@ -335,7 +321,6 @@ pub(crate) fn query_by_model(window_secs: Option<u64>) -> Option<Vec<UsageByMode
                 output: row.get::<_, i64>(3)? as u64,
                 reasoning: row.get::<_, i64>(4)? as u64,
                 total: row.get::<_, i64>(5)? as u64,
-                cost_micros: row.get::<_, i64>(6)? as u64,
             })
         })
         .ok()?;
@@ -369,7 +354,7 @@ fn query_daily_impl(days: u64, limit: Option<i64>) -> Option<Vec<DailyUsage>> {
     let cutoff = if days == 0 {
         0i64
     } else {
-        now_secs().saturating_sub(days * 86_400) as i64
+        unix_secs().saturating_sub(days * 86_400) as i64
     };
     let limit_clause = match limit {
         Some(n) if n > 0 => format!("LIMIT {n}"),
@@ -406,7 +391,6 @@ fn query_daily_impl(days: u64, limit: Option<i64>) -> Option<Vec<DailyUsage>> {
             output: row.get::<_, i64>(3)? as u64,
             reasoning: row.get::<_, i64>(4)? as u64,
             total: row.get::<_, i64>(5)? as u64,
-            cost_micros: row.get::<_, i64>(6)? as u64,
         })
     }) {
         Ok(r) => r,

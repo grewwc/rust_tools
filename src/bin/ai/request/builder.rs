@@ -603,25 +603,6 @@ pub(super) fn estimate_request_prompt_upper(
     measure_request_prompt(messages, tools, reasoning_items, None).upper_tokens()
 }
 
-/// Clamp the output cap to the estimated remaining context window. Any supplied
-/// prompt count must already describe this request, not an earlier response.
-/// The output floor is a last-resort allowance, not proof that input fits.
-pub(crate) fn clamp_max_tokens_for_prompt(
-    model: &str,
-    messages: &[Message],
-    tools: Option<&Value>,
-    model_max: u32,
-    current_prompt_tokens: Option<u64>,
-) -> u32 {
-    clamp_with_estimated_prompt(
-        model,
-        current_prompt_tokens
-            .map(|tokens| usize::try_from(tokens).unwrap_or(usize::MAX))
-            .unwrap_or_else(|| estimate_request_prompt_tokens(messages, tools, None)),
-        model_max,
-    )
-}
-
 /// Reuse a current-request estimate without walking the history again.
 pub(super) fn clamp_with_estimated_prompt(model: &str, est_prompt: usize, model_max: u32) -> u32 {
     clamp_with_estimated_prompt_from_parts(

@@ -290,32 +290,6 @@ pub(super) struct App {
 }
 
 impl App {
-    #[allow(dead_code)]
-    pub(super) fn register_observer(
-        &mut self,
-        observer: Box<dyn crate::ai::driver::observer::TurnObserver>,
-    ) {
-        let new_name = observer.name().to_string();
-        // Only dedup by name when the observer provides a non-default name.
-        // "anonymous" is the trait's default fallback — multiple anonymous
-        // observers are legitimate and must NOT be collapsed into one.
-        if new_name != "anonymous" && self.observers.iter().any(|o| o.name() == new_name) {
-            return;
-        }
-        self.observers.push(observer);
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn unregister_observer(&mut self, name: &str) -> bool {
-        if name == "anonymous" {
-            // Anonymous observers have no distinct name to target for removal.
-            return false;
-        }
-        let len_before = self.observers.len();
-        self.observers.retain(|o| o.name() != name);
-        self.observers.len() != len_before
-    }
-
     pub(super) fn refresh_prompt_editor_for_current_session(&mut self) {
         self.prompt_editor = Some(PromptEditor::new(
             &self.session_id,
@@ -628,14 +602,6 @@ pub(super) struct StreamResult {
     /// typically `tool_calls`), so this is a malformed-arguments retry, not a
     /// length truncation: shrinking the output budget does not address it.
     pub(super) dropped_malformed_tool_call: bool,
-    /// Server-text reconciliation ran: the Responses terminal event carried a
-    /// server-assembled output copy, so the finalize path could compare it
-    /// against the delta-assembled body. False on chat-completions wires.
-    pub(super) response_reconciled: bool,
-    /// Reconciliation found the delta-assembled body is a strict prefix of the
-    /// server copy with a substantive missing tail (transport lost events despite
-    /// declared completion). The outcome is upgraded to Truncated on mismatch.
-    pub(super) response_server_mismatch: bool,
     /// Raw finish_reason returned by the server (e.g. `stop` / `length` /
     /// `tool_calls`). Used for truncation diagnostics, distinguishing "output cap
     /// hit" from other causes.
@@ -708,10 +674,6 @@ mod tests {
     struct PassthroughToolMiddleware;
 
     impl ToolMiddleware for PassthroughToolMiddleware {
-        fn name(&self) -> &'static str {
-            "passthrough-tool"
-        }
-
         fn wrap(&self, inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor> {
             inner
         }
@@ -741,10 +703,6 @@ mod tests {
     }
 
     impl RequestMiddleware for PassthroughRequestMiddleware {
-        fn name(&self) -> &'static str {
-            "passthrough-request"
-        }
-
         fn wrap(&self, inner: Box<dyn LlmClient>) -> Box<dyn LlmClient> {
             inner
         }

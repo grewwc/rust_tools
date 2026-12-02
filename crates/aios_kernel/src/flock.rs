@@ -1,10 +1,12 @@
 //! Cross-process file locks for session history: per-path state locks that
 //! serialize SQLite writers, and advisory leases (`turn` / `open` / `work`)
-//! that establish session ownership across processes.
+//! that establish session ownership across processes. One-off critical
+//! sections on any lock file use the generic [`FlockGuard`] / [`with_flock`].
 //!
 //! Everything is `std` + `libc` only. Locks are advisory `flock(2)` locks on
-//! Unix and fail closed elsewhere. The in-process lock registry is a private
-//! process-wide table keyed by path; it never assumes a global PID.
+//! Unix; without them, leases fail closed while guard-based critical sections
+//! run unprotected. The in-process lock registry is a private process-wide
+//! table keyed by path; it never assumes a global PID.
 
 use std::{
     fs,
@@ -38,6 +40,116 @@ pub fn is_sqlite_path(path: &Path) -> bool {
         Path::new(logical_path).extension().and_then(|s| s.to_str()),
         Some("sqlite") | Some("db")
     )
+}
+
+// ---------------------------------------------------------------------------
+// Generic flock critical section
+// ---------------------------------------------------------------------------
+
+/// The `flock(2)` mode taken by [`FlockGuard`] and [`with_flock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlockMode {
+    /// `LOCK_EX`: the sole holder, excluding every other locker.
+    Exclusive,
+    /// `LOCK_SH`: shared with other shared holders, excluded by an exclusive one.
+    Shared,
+}
+
+impl FlockMode {
+    #[cfg(unix)]
+    fn operation(self) -> libc::c_int {
+        match self {
+            Self::Exclusive => libc::LOCK_EX,
+            Self::Shared => libc::LOCK_SH,
+        }
+    }
+}
+
+/// A held `flock(2)` lock on an open file; dropping it unlocks and closes the
+/// file, so the lock is released on every return path including unwinding.
+///
+/// Without `flock(2)` the guard only keeps the file open: the critical section
+/// then relies on the caller's in-process serialization, like
+/// [`with_session_state_lock`].
+#[derive(Debug)]
+pub struct FlockGuard {
+    file: fs::File,
+}
+
+impl FlockGuard {
+    /// Create the parent directory and the lock file when missing, then take a
+    /// blocking lock in `mode` on `path`.
+    pub fn acquire(path: &Path, mode: FlockMode) -> io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Self::lock(file, mode)
+    }
+
+    /// Take a blocking lock in `mode` on an already open `file`, for callers
+    /// that need their own open flags or validation.
+    pub fn lock(file: fs::File, mode: FlockMode) -> io::Result<Self> {
+        take_flock(&file, mode, false)?;
+        Ok(Self { file })
+    }
+
+    /// Like [`FlockGuard::lock`], but return `io::ErrorKind::WouldBlock`
+    /// instead of waiting while the lock is held.
+    pub fn try_lock(file: fs::File, mode: FlockMode) -> io::Result<Self> {
+        take_flock(&file, mode, true)?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for FlockGuard {
+    fn drop(&mut self) {
+        // Closing the descriptor would release the lock as well; unlocking
+        // explicitly keeps the release point independent of other descriptors
+        // that may share this open file description.
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Run `operation` while holding a blocking lock in `mode` on `path`.
+///
+/// Acquisition failures surface as `io::Error`; the operation's own result is
+/// returned unchanged and the lock is released on every return path.
+pub fn with_flock<T>(
+    path: &Path,
+    mode: FlockMode,
+    operation: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let _guard = FlockGuard::acquire(path, mode)?;
+    operation()
+}
+
+#[cfg(unix)]
+fn take_flock(file: &fs::File, mode: FlockMode, non_blocking: bool) -> io::Result<()> {
+    let mut operation = mode.operation();
+    if non_blocking {
+        operation |= libc::LOCK_NB;
+    }
+    // SAFETY: `flock` only manipulates the lock attached to this open file
+    // description; the descriptor is valid for the lifetime of `file`.
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(unix))]
+fn take_flock(_file: &fs::File, _mode: FlockMode, _non_blocking: bool) -> io::Result<()> {
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
