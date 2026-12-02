@@ -3412,6 +3412,7 @@ function fallbackChangesScope(view, refreshScopes = false) {
   return selectChangesScope(view, null, notice, false, refreshScopes);
 }
 function renderChangesEmptyList(view) {
+  // Other worktrees stay unnamed here; the scope picker above lists them.
   const dirty = view.dir || view.scope?.current === false ? [] : view.scopes.filter((scope) => !scope.current && scope.changed === true);
   const current = view.scope?.current ? view.scope : view.scopes.find((scope) => scope.current);
   const label = current ? current.label : "this worktree";
@@ -3420,20 +3421,6 @@ function renderChangesEmptyList(view) {
     : dirty.length === 1
       ? `No uncommitted changes in ${label}. 1 other worktree has changes.`
       : "No uncommitted changes");
-  if (!dirty.length) return;
-  const choices = $("changes-scope-choices");
-  for (const scope of dirty) {
-    const item = document.createElement("li"), button = document.createElement("button");
-    button.className = "changes-control";
-    button.type = "button";
-    button.textContent = scope.label;
-    button.title = scope.path;
-    setChangesRefName(button, scope.label);
-    button.onclick = () => pickChangesScope(view, scope);
-    item.appendChild(button);
-    choices.appendChild(item);
-  }
-  choices.hidden = false;
 }
 async function loadChangesScopes(view) {
   // The catalog describes the session root, not the Git status of a browsed directory.
@@ -3965,11 +3952,10 @@ function moveChangesFileListFocus() {
   const active = document.activeElement;
   if ($("changes-directories").contains(active) || $("changes-files").contains(active) || $("changes-file-groups").contains(active)) {
     $("changes-refresh").focus({ preventScroll: true });
-  } else if ($("changes-scope-choices").contains(active)) focusChangesScopePicker();
+  }
 }
 function clearChangesFileList(view) {
-  const files = $("changes-files"), groups = $("changes-file-groups"), choices = $("changes-scope-choices");
-  if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
+  const files = $("changes-files"), groups = $("changes-file-groups");
   moveChangesFileListFocus();
   view.list = null;
   view.conflictCount = 0;
@@ -3977,8 +3963,7 @@ function clearChangesFileList(view) {
   view.rows.clear();
   for (const { rows } of view.stageGroups.values()) rows.clear();
   for (const list of [files, $("changes-conflicts-files"), $("changes-staged-files"), $("changes-unstaged-files")]) list.textContent = "";
-  groups.hidden = choices.hidden = true;
-  choices.textContent = "";
+  groups.hidden = true;
   renderChangesDirectories(view);
   syncChangesWriteControls(view);
 }
@@ -4039,12 +4024,8 @@ function renderChangesInventory(view, data, discoverScopes = false) {
   changesText("changes-count", String(data.files.length) + (data.truncated ? "+" : ""));
   changesText("changes-list-warning", data.truncated ? changesNote("File list truncated.", data.reason) : "");
   const empty = !data.files.length && !data.truncated;
-  const choices = $("changes-scope-choices");
-  if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
   moveChangesFileListFocus();
   renderChangesDirectories(view);
-  choices.hidden = true;
-  choices.textContent = "";
   if (!plain && empty && !discoverScopes) renderChangesEmptyList(view);
   else setChangesStatus("list", data.files.length ? "" : !empty ? "No files could be listed."
     : plain ? (data.directories?.length ? "" : "No files in this directory.") : "No uncommitted changes");
