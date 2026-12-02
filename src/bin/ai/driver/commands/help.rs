@@ -113,6 +113,9 @@ fn print_commands_help() {
     println!();
     println!("  Skill management:");
     println!("    /skills                   list available skills");
+    println!("    /plugin list              list installed plugins");
+    println!("    /plugin install <source>  install a plugin from a directory or git URL");
+    println!("    /plugin remove <name>     remove an installed plugin");
     println!("    /skills <name>...          select & activate skills (multiple allowed)");
     println!();
     println!("  Session management:");

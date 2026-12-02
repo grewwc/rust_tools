@@ -105,7 +105,8 @@ const fn default_model_invocable() -> bool {
 enum SkillDiscoveryLevel {
     Builtin = 0,
     External = 1,
-    User = 2,
+    Plugin = 2,
+    User = 3,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +163,23 @@ impl SkillManifest {
                 prompt.push_str("\n\n");
             }
             prompt.push_str(self.prompt.as_str());
+        }
+
+        if let Some(resource_path) = self.resource_path.as_deref() {
+            prompt = prompt
+                .replace("${CLAUDE_SKILL_DIR}", resource_path)
+                .replace("$CLAUDE_SKILL_DIR", resource_path);
+        }
+        if let Some(plugin_root) = self
+            .source_path
+            .as_deref()
+            .and_then(|source| source.strip_prefix("plugin:"))
+            .and_then(|source| source.split_once(':'))
+            .map(|(_, root)| root)
+        {
+            prompt = prompt
+                .replace("${CLAUDE_PLUGIN_ROOT}", &plugin_root)
+                .replace("$CLAUDE_PLUGIN_ROOT", &plugin_root);
         }
 
         prompt
@@ -241,6 +259,23 @@ pub(super) fn load_all_skills() -> Vec<SkillManifest> {
         }
     }
 
+    for plugin in super::plugins::enabled_plugins() {
+        for root in &plugin.skills_roots {
+            for mut skill in load_skills_from_package_dir(root) {
+                if should_insert_skill(&by_name, &skill.name, SkillDiscoveryLevel::Plugin) {
+                    skill.source_path =
+                        Some(format!("plugin:{}:{}", plugin.name, plugin.root.display()));
+                    by_name.insert(skill.name.clone(), (SkillDiscoveryLevel::Plugin, skill));
+                } else {
+                    eprintln!(
+                        "[skills] plugin `{}` skill `{}` is shadowed by a higher-precedence skill",
+                        plugin.name, skill.name
+                    );
+                }
+            }
+        }
+    }
+
     for skill in load_skills_from_dir(&dir) {
         if should_insert_skill(&by_name, &skill.name, SkillDiscoveryLevel::User) {
             by_name.insert(skill.name.clone(), (SkillDiscoveryLevel::User, skill));
@@ -284,24 +319,19 @@ pub(super) fn skill_watch_roots() -> Vec<PathBuf> {
     let mut roots = BTreeSet::new();
     roots.insert(skills_dir());
     roots.extend(discover_external_skill_roots());
+    roots.extend(
+        super::plugins::plugin_skill_roots()
+            .into_iter()
+            .map(|(_, root)| root),
+    );
+    if let Ok(plugin_root) = super::plugins::ensure_plugins_dir() {
+        roots.insert(plugin_root);
+    }
     roots.into_iter().collect()
 }
 
 fn looks_like_front_matter_skill(content: &str) -> bool {
     content.lines().next().is_some_and(|l| l.trim() == "---")
-}
-
-fn parse_list_value(s: &str) -> Vec<String> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let s = s.trim_start_matches('[').trim_end_matches(']');
-    s.split(',')
-        .map(|x| x.trim().trim_matches('"').trim_matches('\''))
-        .filter(|x| !x.is_empty())
-        .map(|x| x.to_string())
-        .collect()
 }
 
 fn parse_bool_value(s: &str) -> Option<bool> {
@@ -313,118 +343,41 @@ fn parse_bool_value(s: &str) -> Option<bool> {
 }
 
 pub(crate) fn parse_skill_front_matter(content: &str) -> Result<SkillManifest, String> {
-    let mut lines = content.lines();
-    let Some(first) = lines.next() else {
-        return Err("empty skill file".to_string());
-    };
-    if first.trim() != "---" {
-        return Err("missing front matter start".to_string());
-    }
-
-    let mut name: Option<String> = None;
-    let mut version: Option<String> = None;
-    let mut description: Option<String> = None;
-    let mut author: Option<String> = None;
-    let mut tools: Vec<String> = Vec::new();
-    let mut tool_groups: Vec<String> = Vec::new();
-    let mut delegation: Option<String> = None;
-    let mut model_invocable = true;
-    let mut mcp_servers: Vec<String> = Vec::new();
-    let mut excludes: Vec<String> = Vec::new();
-    let mut disable_builtin_tools = false;
-    let mut disable_mcp_tools = false;
-    let mut system_prompt: Option<String> = None;
-    let mut priority: i32 = 0;
-    let mut parent: Option<String> = None;
-
-    let mut body = String::new();
-    let mut in_front_matter = true;
-    let mut pending_list_key: Option<String> = None;
-
-    for line in lines {
-        if in_front_matter {
-            if line.trim() == "---" {
-                in_front_matter = false;
-                pending_list_key = None;
-                continue;
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            if let Some(key) = pending_list_key.as_deref()
-                && trimmed.starts_with('-')
-            {
-                let v = trimmed.trim_start_matches('-').trim();
-                let v = v.trim_matches('"').trim_matches('\'').to_string();
-                if v.is_empty() {
-                    continue;
-                }
-                match key {
-                    "tools" => tools.push(v),
-                    "tool_groups" => tool_groups.push(v),
-                    "mcp_servers" => mcp_servers.push(v),
-                    "excludes" => excludes.push(v),
-                    _ => {}
-                }
-                continue;
-            }
-
-            pending_list_key = None;
-
-            let Some((k, v)) = trimmed.split_once(':') else {
-                continue;
-            };
-            let key = k.trim();
-            let value = v.trim();
-
-            if value.is_empty() {
-                pending_list_key = Some(key.to_string());
-                continue;
-            }
-
-            let unquoted = value.trim_matches('"').trim_matches('\'');
-            match key {
-                "name" => name = Some(unquoted.to_string()),
-                "version" => version = Some(unquoted.to_string()),
-                "description" => description = Some(unquoted.to_string()),
-                "author" => author = Some(unquoted.to_string()),
-                "disable_builtin_tools" => {
-                    disable_builtin_tools = parse_bool_value(unquoted).unwrap_or(false)
-                }
-                "disable_mcp_tools" => {
-                    disable_mcp_tools = parse_bool_value(unquoted).unwrap_or(false)
-                }
-                "system_prompt" => system_prompt = Some(unquoted.to_string()),
-                "priority" => {
-                    priority = unquoted.parse::<i32>().unwrap_or(0);
-                }
-                "tools" => tools = parse_list_value(unquoted),
-                "tool_groups" => tool_groups = parse_list_value(unquoted),
-                "delegation" => {
-                    delegation = Some(unquoted.to_string()).filter(|s| !s.trim().is_empty())
-                }
-                "model_invocable" => model_invocable = parse_bool_value(unquoted).unwrap_or(true),
-                "mcp_servers" => mcp_servers = parse_list_value(unquoted),
-                "excludes" => excludes = parse_list_value(unquoted),
-                "parent" => parent = Some(unquoted.to_string()).filter(|s| !s.trim().is_empty()),
-                _ => {}
-            }
-        } else {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-
-    if in_front_matter {
-        return Err("missing front matter end".to_string());
-    }
-
-    let Some(name) = name else {
+    let front_matter = super::front_matter::parse(content)?;
+    let Some(name) = front_matter
+        .scalar("name")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+    else {
         return Err("missing name".to_string());
     };
+
+    let tools: Vec<String> = front_matter.list("tools");
+    let tool_groups: Vec<String> = front_matter.list("tool_groups");
+    let mcp_servers: Vec<String> = front_matter.list("mcp_servers");
+    let excludes: Vec<String> = front_matter.list("excludes");
+    let description = front_matter.scalar("description").unwrap_or_default().to_string();
+    let author = front_matter
+        .scalar("author")
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .map(str::to_string);
+    let delegation = front_matter
+        .scalar("delegation")
+        .map(str::trim)
+        .filter(|delegation| !delegation.is_empty())
+        .map(str::to_string);
+    let parent = front_matter
+        .scalar("parent")
+        .map(str::trim)
+        .filter(|parent| !parent.is_empty())
+        .map(str::to_string);
+    let system_prompt = front_matter
+        .scalar("system_prompt")
+        .map(str::trim)
+        .filter(|prompt| !prompt.is_empty())
+        .map(str::to_string);
 
     // Unknown `tools:` entries are silently dropped later when the per-turn tool
     // set is built (`get_tool_definitions_by_names` skips names missing from the
@@ -440,21 +393,38 @@ pub(crate) fn parse_skill_front_matter(content: &str) -> Result<SkillManifest, S
 
     Ok(SkillManifest {
         name,
-        version: version.unwrap_or_else(default_skill_version),
-        description: description.unwrap_or_default(),
-        author: author.filter(|s| !s.trim().is_empty()),
+        version: front_matter
+            .scalar("version")
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(default_skill_version),
+        description,
+        author,
         tools,
         tool_groups,
         delegation,
-        model_invocable,
+        model_invocable: front_matter
+            .scalar("model_invocable")
+            .and_then(parse_bool_value)
+            .unwrap_or(true),
         mcp_servers,
-        disable_builtin_tools,
-        disable_mcp_tools,
-        prompt: body.trim().to_string(),
-        system_prompt: system_prompt.filter(|s| !s.trim().is_empty()),
-        priority,
+        disable_builtin_tools: front_matter
+            .scalar("disable_builtin_tools")
+            .and_then(parse_bool_value)
+            .unwrap_or(false),
+        disable_mcp_tools: front_matter
+            .scalar("disable_mcp_tools")
+            .and_then(parse_bool_value)
+            .unwrap_or(false),
+        prompt: front_matter.body.trim().to_string(),
+        system_prompt,
+        priority: front_matter
+            .scalar("priority")
+            .and_then(|priority| priority.trim().parse::<i32>().ok())
+            .unwrap_or(0),
         excludes,
-        parent: parent.filter(|s| !s.trim().is_empty()),
+        parent,
         source_path: None,
         resource_path: None,
     })

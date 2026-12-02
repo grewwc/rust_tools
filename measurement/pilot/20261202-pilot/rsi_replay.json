@@ -1,0 +1,130 @@
+{
+  "schema": "rsi_replay.v0",
+  "generated_at": "2026-12-02T08:24:16.648901+00:00",
+  "corpus": {
+    "dir": "measurement/corpus",
+    "tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+    "manifest_sha256": "59bf34ccc59128d92d2b2fe845ef9dc0b1a7c6ea745fcf56be097a3123e87e1e",
+    "manifest_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1"
+  },
+  "binary": {
+    "a_cmd": "target/release/a",
+    "path": "/data00/home/wangwenchao.129/rust_tools/target/release/a",
+    "rel": "target/release/a",
+    "sha256": "186cd1ccc4957d4a002b6fb21362debc47a67d4f3b60064fb9a9a7e32864502b",
+    "mtime": "2026-12-02T08:06:49.757191+00:00"
+  },
+  "rsi_cmd": "scripts/rsi.sh",
+  "isolate": {
+    "kind": "git-clone-detached-head",
+    "head": "1ad5d544c8d33f4ba0b637645275f84785c75389",
+    "branch": "feat/2026-11-30-prompt-optimization",
+    "cargo_target_dir": "inside the isolate"
+  },
+  "agent": {
+    "model": null,
+    "agent": null
+  },
+  "timeout_seconds": 600,
+  "baseline_turn": 1,
+  "tasks": [
+    {
+      "task_id": "rsi-day-2d5922a0",
+      "verdict": "replay",
+      "session_id": "rsi-replay-rsi-day-2d5922a0-20261202-pilot",
+      "replay": null,
+      "replay_error": "FileNotFoundError: [Errno 2] No such file or directory: 's'"
+    },
+    {
+      "task_id": "rsi-day-049f9fb9",
+      "verdict": "replay",
+      "session_id": "rsi-replay-rsi-day-049f9fb9-20261202-pilot",
+      "replay": null,
+      "replay_error": "FileNotFoundError: [Errno 2] No such file or directory: 's'"
+    }
+  ],
+  "main_repo": {
+    "status_before": [
+      " M Makefile",
+      " M src/bin/ai/agents.rs",
+      " M src/bin/ai/cli.rs",
+      " M src/bin/ai/config_schema.rs",
+      " M src/bin/ai/driver/commands/help.rs",
+      " M src/bin/ai/driver/commands/mod.rs",
+      " M src/bin/ai/driver/mcp_init.rs",
+      " M src/bin/ai/mod.rs",
+      " M src/bin/ai/skills.rs",
+      " M src/bin/ai/skills_tests.rs",
+      "?? measurement/",
+      "?? scripts/rsi.sh",
+      "?? scripts/rsi_corpus.py",
+      "?? scripts/rsi_replay.py",
+      "?? src/bin/ai/driver/commands/plugin.rs",
+      "?? src/bin/ai/front_matter.rs",
+      "?? src/bin/ai/plugins.rs",
+      "?? src/bin/rsi_signals.rs"
+    ],
+    "status_after": [
+      " M Makefile",
+      " M src/bin/ai/agents.rs",
+      " M src/bin/ai/cli.rs",
+      " M src/bin/ai/config_schema.rs",
+      " M src/bin/ai/driver/commands/help.rs",
+      " M src/bin/ai/driver/commands/mod.rs",
+      " M src/bin/ai/driver/mcp_init.rs",
+      " M src/bin/ai/mod.rs",
+      " M src/bin/ai/skills.rs",
+      " M src/bin/ai/skills_tests.rs",
+      "?? measurement/",
+      "?? scripts/rsi.sh",
+      "?? scripts/rsi_corpus.py",
+      "?? scripts/rsi_replay.py",
+      "?? src/bin/ai/driver/commands/plugin.rs",
+      "?? src/bin/ai/front_matter.rs",
+      "?? src/bin/ai/plugins.rs",
+      "?? src/bin/rsi_signals.rs"
+    ],
+    "status_unchanged": true,
+    "worktrees_before": [
+      "worktree /data00/home/wangwenchao.129/rust_tools",
+      "HEAD 1ad5d544c8d33f4ba0b637645275f84785c75389",
+      "branch refs/heads/feat/2026-11-30-prompt-optimization",
+      "worktree /data00/home/wangwenchao.129/rust_tools/bin/.release-sources/agent-evidence-b68a1a14",
+      "HEAD b68a1a147e4760f4393da643e202dc9f4fd4b8a3",
+      "detached",
+      "worktree /tmp/audit-92ffd14",
+      "HEAD 92ffd14c48f4234c20d26ee5ba69d2353832cb26",
+      "detached",
+      "worktree /tmp/rt-head-baseline2",
+      "HEAD 467d991bb9b86a03810efb7d11a112cc3b20e426",
+      "detached",
+      "worktree /tmp/rt_head_0b7fe95f",
+      "HEAD 0b7fe95ff5bbaf15d6e46f95f47ec0845f880a63",
+      "detached"
+    ],
+    "worktrees_after": [
+      "worktree /data00/home/wangwenchao.129/rust_tools",
+      "HEAD 1ad5d544c8d33f4ba0b637645275f84785c75389",
+      "branch refs/heads/feat/2026-11-30-prompt-optimization",
+      "worktree /data00/home/wangwenchao.129/rust_tools/bin/.release-sources/agent-evidence-b68a1a14",
+      "HEAD b68a1a147e4760f4393da643e202dc9f4fd4b8a3",
+      "detached",
+      "worktree /tmp/audit-92ffd14",
+      "HEAD 92ffd14c48f4234c20d26ee5ba69d2353832cb26",
+      "detached",
+      "worktree /tmp/rt-head-baseline2",
+      "HEAD 467d991bb9b86a03810efb7d11a112cc3b20e426",
+      "detached",
+      "worktree /tmp/rt_head_0b7fe95f",
+      "HEAD 0b7fe95ff5bbaf15d6e46f95f47ec0845f880a63",
+      "detached"
+    ],
+    "worktrees_unchanged": true
+  },
+  "summary": {
+    "tasks": 2,
+    "with_signals": 0,
+    "timed_out": 0,
+    "total_wall_seconds": 0
+  }
+}

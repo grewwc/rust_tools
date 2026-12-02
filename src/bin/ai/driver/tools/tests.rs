@@ -2627,6 +2627,45 @@ fn search_overflow_description_stays_in_sync_with_implementation() {
         "first_use_guidance must say refused directories leave their contents unsearched: {guidance}"
     );
 
+    // The file map is a second output shape, so its contract must be spelled
+    // out where the model reads it: the two views, the default, and the three
+    // controls the map ignores or rejects. A map that silently honored
+    // `max_results` or accepted a cursor would read as a partial listing.
+    let view = &schema["parameters"]["properties"]["view"];
+    let view_values: Vec<&str> = view["enum"]
+        .as_array()
+        .expect("view must declare an enum")
+        .iter()
+        .filter_map(|value| value.as_str())
+        .collect();
+    assert_eq!(
+        view_values,
+        ["excerpts", "files"],
+        "view enum must list excerpts then files"
+    );
+    assert_eq!(
+        view["default"].as_str(),
+        Some("excerpts"),
+        "view must default to excerpts so existing calls keep their output"
+    );
+    let view_desc = view["description"].as_str().unwrap_or_default();
+    assert!(
+        view_desc.contains("max_results")
+            && view_desc.contains("context_lines")
+            && view_desc.contains("cursor"),
+        "view description must say the map ignores max_results/context_lines and rejects cursor: {view_desc}"
+    );
+    assert!(
+        raw.contains("Set view:'files' for a path/count/line map without excerpts."),
+        "description must point at the file map: {raw}"
+    );
+    assert!(
+        guidance.contains("1-based")
+            && guidance.contains("view='files'")
+            && guidance.contains("match=any"),
+        "first_use_guidance must state the 1-based offsets, the file map, and the zero-hit match=any retry: {guidance}"
+    );
+
     // The parameter set is a stable model-facing contract: silently adding or
     // removing a parameter must fail this test rather than change the surface
     // the model can call.
@@ -2648,6 +2687,7 @@ fn search_overflow_description_stays_in_sync_with_implementation() {
         "context_lines",
         "max_results",
         "cursor",
+        "view",
     ]
     .into_iter()
     .map(str::to_string)

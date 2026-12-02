@@ -1,0 +1,14 @@
+{
+  "round": "prev",
+  "commit": null,
+  "model": null,
+  "notes": "Batch B (6 sessions). Stream span 2026-11-16T16:28Z..2026-11-24T15:18Z. Multi-model per session (deepseek-v4.1-flash variants, gpt-6.1-sol/terra, glm-5.3, hy4-flash-free); commit not attributable to a single SHA. 667b2064 starts 11-16 and carries 194 request_error + 16 request_failure records. 8fe2bcc5 shares its first 679 stream records with a7401b04 (Batch A).",
+  "sessions": [
+    "8fe2bcc5-ce03-4357-b17e-2e891c7873a9",
+    "ee4c4e10-c3f5-4bf2-bec1-63d05e50c6c8",
+    "cb92a06f-e668-41b4-aa6d-f44e84dc0205",
+    "c5a06c84-22b5-43ff-8941-76c0832aacb0",
+    "667b2064-ac8b-47de-9234-c02391a1f5c6",
+    "5086e34c-000e-41d5-ab4e-e005a007e285"
+  ]
+}

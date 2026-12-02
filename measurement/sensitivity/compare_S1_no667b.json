@@ -1,0 +1,76 @@
+{
+  "schema": "rsi_compare.v1",
+  "baseline": {
+    "path": "measurement/sensitivity/prev_no667b_result.json",
+    "schema": "rsi_signals.v1",
+    "session_count": 5
+  },
+  "current": {
+    "path": "measurement/round_week_result.json",
+    "schema": "rsi_signals.v1",
+    "session_count": 6
+  },
+  "policy": {
+    "min_sessions": 5,
+    "tolerance_pct": 5.0,
+    "targets": [
+      "request_error_rate",
+      "request_failure_rate",
+      "tool_calls_per_request"
+    ],
+    "guards": [
+      "check_failure_rate"
+    ],
+    "directions": {}
+  },
+  "policy_path": "measurement/gate_policy.json",
+  "metrics": [
+    {
+      "name": "check_failure_rate",
+      "role": "guard",
+      "before": 0.39344262295081966,
+      "after": 0.35555555555555557,
+      "delta_pct": -9.629629629629624,
+      "direction": "lower",
+      "tolerance_pct": 5.0,
+      "verdict": "improved"
+    },
+    {
+      "name": "request_error_rate",
+      "role": "target",
+      "before": 0.0,
+      "after": 0.0,
+      "delta_pct": null,
+      "direction": "lower",
+      "tolerance_pct": 5.0,
+      "verdict": "flat"
+    },
+    {
+      "name": "request_failure_rate",
+      "role": "target",
+      "before": 0.0015810276679841897,
+      "after": 0.0018935409215232485,
+      "delta_pct": 19.76646328634547,
+      "direction": "lower",
+      "tolerance_pct": 5.0,
+      "verdict": "regressed"
+    },
+    {
+      "name": "tool_calls_per_request",
+      "role": "target",
+      "before": 1.0298418972332015,
+      "after": 1.0608037029244688,
+      "delta_pct": 3.0064620379545657,
+      "direction": "lower",
+      "tolerance_pct": 5.0,
+      "verdict": "pass"
+    }
+  ],
+  "failed": [
+    "request_failure_rate"
+  ],
+  "verdict": "REJECT",
+  "warnings": [
+    "request_error_rate: baseline value is 0 so delta_pct is undefined; verdict \"flat\" from the raw change"
+  ]
+}

@@ -15,9 +15,11 @@
 //!
 //! The cache is bounded (entry count and total bytes) with LRU eviction and
 //! never stores files larger than 1 MiB, so it cannot balloon resident
-//! memory. It is a pure performance layer, never a scan or byte budget: the
-//! search still scans every archive file on every call, and absence results
-//! remain based on the full scan.
+//! memory. It is a pure performance layer, never a byte budget: every
+//! candidate is still opened and version-checked on every call, and absence
+//! results remain based on the whole candidate set. The scan-result cache in
+//! `overflow_search.rs` keys on the same [`FileVersion`] and is documented
+//! there.
 //!
 //! Bodies are shared as `Arc<str>`, so a cache hit is a reference-count bump
 //! instead of a full-text copy, and recency is a per-entry counter,
@@ -40,7 +42,9 @@ const MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_FILE_BYTES: usize = 1 * 1024 * 1024;
 
 /// Identity of one file version, as observed on an open file descriptor.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// `Hash` lets it key the scan-result cache, which pairs it with the path and
+/// the scan-affecting part of the query.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct FileVersion {
     /// File length in bytes, observed on the descriptor.
     pub len: u64,

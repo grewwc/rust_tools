@@ -1,0 +1,1338 @@
+#!/usr/bin/env python3
+"""Autonomous RSI loop driver: one complete iteration, no human in the loop.
+
+Purpose
+-------
+Run one recursion step of recursive self-improvement (RSI) end to end and
+leave an auditable record behind: take a candidate change (a unified diff
+and/or a commit), build it in isolation, measure it against the current
+binary with `scripts/rsi_replay.py`, decide KEEP / REJECT / INVALID /
+INCONCLUSIVE from the `--ab` exit code, and append the decision to
+`measurement/loop/ledger.jsonl`. Nothing is ever committed, pushed or
+checked out in the main tree.
+
+State machine (one iteration)
+-----------------------------
+  PREFLIGHT   read-only; fails closed (see below)
+  CANDIDATE   isolated clone under measurement/loop/<stamp>/isolate,
+              patch applied there, full candidate delta saved as
+              candidate.diff (`git diff --cached --binary <main HEAD>`)
+  BUILD       `cargo build --release` inside the isolate; log in build.log
+  MEASURE     two replays with identical corpus, timeout, model and agent:
+              baseline (main tree binary) and candidate (isolated binary)
+  DECIDE      `rsi_replay.py --ab BASE CAND --noise-report FLOOR
+              --expect-diff binary_sha256,head`
+              exit 0 KEEP, 1 REJECT, 2 INVALID, 3 INCONCLUSIVE
+  RAISE       only on INCONCLUSIVE with --raise-power: rerun each side up to
+              --max-rounds rounds, rebuild the floor from the BASELINE rounds
+              only, re-decide per round and aggregate (any INVALID wins, then
+              any REJECT, KEEP only when every round passes, else INCONCLUSIVE)
+  RECORD      one JSON line in measurement/loop/ledger.jsonl and
+              measurement/loop/<stamp>/decision.json
+  APPLY       only with --apply-on-keep (default OFF) and only on KEEP:
+              `git apply` candidate.diff to the main tree, refused when the
+              main tree is dirty
+
+Exit codes of this driver mirror the decision: 0 KEEP, 1 REJECT, 2 INVALID or
+ABORT (preflight, build, guardrail) or usage, 3 INCONCLUSIVE. `--dry-run`
+exits 0 when every preflight check passes and 2 otherwise; it writes nothing.
+
+Guardrails (enforced in code, each pinned by a --selftest check)
+----------------------------------------------------------------
+- git: `commit`, `push`, `reset`, `stash`, `rebase`, `merge`, `revert`,
+  `restore`, `switch`, `clean`, `worktree`, `fetch`, `pull`, `branch`, `tag`,
+  `add`, `rm`, `mv` are refused everywhere. `checkout` is refused unless it is
+  `checkout --detach` run inside the isolate. `apply`, `add`, `remote` and
+  `clone` are refused outside the isolate; the only `apply` on the main tree
+  is the gated APPLY step. Anything not explicitly allowed is refused.
+- writes: every file this driver creates goes through `guard_write`, which
+  only accepts paths under measurement/loop/.
+- main tree: `git status --porcelain -uall` is snapshotted at preflight and
+  re-checked after every phase; any change outside measurement/loop/ aborts
+  the iteration. HEAD is re-checked at the end.
+- decisions: derived from the `--ab` exit code alone; 2 and 3 (and any
+  unknown code) are never KEEP. A replay run that exits non-zero makes the
+  iteration INVALID before `--ab` is consulted.
+- apply: off by default; refused unless the decision is KEEP and the main
+  tree has no change at all outside measurement/loop/.
+
+Preflight (read-only, fails closed)
+------------------------------------
+- HEAD and `scripts/rsi_replay.py` sha256 are recorded.
+- The main tree is clean enough to attribute a build: no tracked change
+  (staged or unstaged) under src/, crates/, Cargo.toml, build.rs, .cargo/ or
+  rust-toolchain*. Untracked files and changes elsewhere are recorded, not
+  refused. The baseline binary is the main tree's target/release/a; its
+  sha256 and mtime are recorded and a warning is printed when it predates
+  HEAD.
+- The corpus exists and tasks.jsonl matches manifest.tasks_sha256.
+- The noise floor exists (`--noise-report`, default measurement/noise). When
+  it is missing the exact command to create it is printed.
+- The candidate patch exists and `git apply --check` succeeds against the
+  target tree (checked through a temporary index, so the main tree is not
+  touched); `--candidate-commit` resolves to a commit.
+
+Honest limits
+-------------
+- The baseline binary is whatever target/release/a is; this driver cannot
+  prove it was built from HEAD, it only records its bytes and mtime.
+- `rsi_replay.py --run` replays each prompt in its own clone of the main HEAD
+  and runs the binary by absolute path, so the candidate is measured through
+  its binary alone: files the agent reads from its cwd come from main HEAD.
+- `rsi_replay.py --run` launches `scripts/rsi.sh` for the signals, which
+  builds `rsi_signals` incrementally into the gitignored target/debug of the
+  main tree. Pass `--rsi-cmd target/debug/rsi_signals` to avoid that write.
+- Cargo.lock is gitignored here; it is copied into the isolate so the
+  candidate resolves the same dependency versions as the main tree.
+- The raised floor rests on the baseline rounds only: pooling the candidate
+  rounds would fold the treatment effect into the tolerance and could hide a
+  real regression.
+- `--expect-diff` names the fingerprint keys the hardened `rsi_replay.py`
+  accepts (`binary_sha256,head` by default: the candidate has another binary
+  and may sit on another commit). This driver never reads the A/B report's
+  internals to decide; the exit code alone is the verdict.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import io
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
+REPLAY = os.path.join(SCRIPT_DIR, "rsi_replay.py")
+LOOP_REL = "measurement/loop"
+# Overridden by --selftest so its writes land in a temp dir.
+LOOP_DIR = os.path.join(REPO_ROOT, LOOP_REL)
+CORPUS_DIR = os.path.join(REPO_ROOT, "measurement", "corpus")
+NOISE_DEFAULT = os.path.join(REPO_ROOT, "measurement", "noise")
+BASELINE_BINARY = "target/release/a"
+RSI_CMD_DEFAULT = "scripts/rsi.sh"
+DEFAULT_FEATURES = "serve"
+# Fingerprint keys `rsi_replay.py --ab --expect-diff` accepts: the candidate
+# necessarily has another binary and may sit on another commit. (The task brief
+# spelled this list `binary.sha256,binary.mtime_ms,isolate.head,git.head`; the
+# hardened CLI compares fingerprint keys and refuses the dotted names with
+# exit 2, so the equivalent accepted keys are the default and --expect-diff
+# overrides them.)
+EXPECT_DIFF = "binary_sha256,head"
+SCHEMA = "rsi_loop.v1"
+# Tracked changes under these cannot be attributed to HEAD, so the baseline
+# binary built from the main tree cannot be attributed either.
+BUILD_INPUT_PREFIXES = ("src/", "crates/", "Cargo.toml", "build.rs", ".cargo/", "rust-toolchain")
+DECISIONS = {0: "KEEP", 1: "REJECT", 2: "INVALID", 3: "INCONCLUSIVE"}
+EXIT_CODES = {"KEEP": 0, "REJECT": 1, "INVALID": 2, "INCONCLUSIVE": 3, "ABORT": 2}
+
+# git subcommands this driver refuses everywhere, whatever the cwd.
+GIT_NEVER = {"commit", "push", "reset", "stash", "rebase", "merge", "revert", "restore", "switch",
+             "clean", "worktree", "fetch", "pull", "branch", "tag", "rm", "mv"}
+# Read-only on the main tree; `apply` is read-only only with --check.
+GIT_MAIN_READ = {"rev-parse", "status", "rev-list", "cat-file", "log", "show", "diff", "merge-base",
+                 "ls-files", "describe"}
+# Mutating: allowed only with the cwd inside the isolate (under LOOP_DIR).
+GIT_ISOLATE_ONLY = {"checkout", "apply", "add", "remote", "clone"}
+
+
+class GuardError(RuntimeError):
+    """A guardrail refused an operation; the iteration aborts with it."""
+
+
+class Interrupted(BaseException):
+    """SIGINT, SIGTERM or SIGHUP delivered to the driver (a BaseException so
+    no `except Exception` files it as a phase failure and `finally` runs)."""
+
+    def __init__(self, signum):
+        super().__init__(signal.Signals(signum).name)
+        self.signum = signum
+
+
+class Abort(Exception):
+    """A phase failed; `execute` records the iteration with `decision`
+    (ABORT unless the phase makes the measurement INVALID)."""
+
+    def __init__(self, phase, reason, decision="ABORT"):
+        super().__init__(reason)
+        self.phase = phase
+        self.reason = reason
+        self.decision = decision
+
+
+# ---------------------------------------------------------------------------
+# Guards
+# ---------------------------------------------------------------------------
+
+def under(path, root):
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root + os.sep)
+
+
+def guard_write(path):
+    """Refuse any write outside measurement/loop/; returns the path."""
+    if not under(path, LOOP_DIR):
+        raise GuardError(f"refused to write outside {LOOP_REL}/: {path}")
+    return path
+
+
+def guard_git(args, cwd, main_apply=False, env=None):
+    """Refuse every git invocation the guardrails forbid (see the docstring).
+
+    `main_apply` is set only by the gated APPLY step and only unlocks
+    `apply` on the main tree. `env` is the child's extra environment; the
+    dry-run patch check uses it to point GIT_INDEX_FILE outside the repo.
+    """
+    if not args:
+        raise GuardError("refused empty git command")
+    sub = args[0]
+    if sub in GIT_NEVER:
+        raise GuardError(f"refused git {sub} (never run by the loop driver)")
+    in_isolate = cwd is not None and under(cwd, LOOP_DIR)
+    if sub == "apply":
+        if "--check" in args:
+            return
+        if main_apply and under(cwd, REPO_ROOT):
+            return
+        if in_isolate:
+            return
+        raise GuardError("refused git apply on the main tree without the --apply-on-keep gate")
+    if sub in GIT_ISOLATE_ONLY:
+        if sub == "clone":
+            # Reads the main repo, writes only its destination.
+            dest = args[-1]
+            if not under(dest, LOOP_DIR):
+                raise GuardError(f"refused git clone destination outside {LOOP_REL}/: {dest}")
+            return
+        if not in_isolate:
+            raise GuardError(f"refused git {sub} outside the isolate (cwd={cwd})")
+        if sub == "checkout" and "--detach" not in args:
+            raise GuardError("refused git checkout without --detach")
+        if sub == "remote" and args[1:3] != ["remove", "origin"]:
+            raise GuardError("refused git remote other than `remove origin`")
+        return
+    if sub == "read-tree":
+        # Only the dry-run patch check, through a temporary index outside the repo.
+        index = (env or {}).get("GIT_INDEX_FILE") or os.environ.get("GIT_INDEX_FILE") or ""
+        if index and not under(index, REPO_ROOT):
+            return
+        raise GuardError("refused git read-tree without a temporary index outside the repo")
+    if sub in GIT_MAIN_READ:
+        return
+    raise GuardError(f"refused git {sub}: not an allowed subcommand")
+
+
+def install_interrupt_handlers():
+    unwinding = []
+
+    def raise_interrupted(signum, frame):
+        if unwinding:
+            return
+        unwinding.append(signum)
+        raise Interrupted(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, raise_interrupted)
+
+
+def kill_group(proc):
+    """SIGTERM then SIGKILL the child's own process group (cargo, the agent)."""
+    for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 0)):
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        if not grace:
+            continue
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run(argv, cwd=None, env=None, log_path=None, timeout=None):
+    """Run one child in its own session; returns a CompletedProcess-like object.
+
+    With `log_path` the child's stdout and stderr go to that file (builds);
+    otherwise both are captured. An interrupt kills the child's process group
+    before it unwinds, so nothing outlives the driver.
+    """
+    full_env = dict(os.environ)
+    full_env.update(env or {})
+    full_env.setdefault("GIT_OPTIONAL_LOCKS", "0")
+    if log_path:
+        with open(guard_write(log_path), "ab") as log:
+            proc = subprocess.Popen(argv, cwd=cwd, env=full_env, stdin=subprocess.DEVNULL,
+                                    stdout=log, stderr=log, start_new_session=True)
+            try:
+                proc.wait(timeout=timeout)
+            except BaseException:
+                kill_group(proc)
+                raise
+        return subprocess.CompletedProcess(argv, proc.returncode, "", "")
+    proc = subprocess.Popen(argv, cwd=cwd, env=full_env, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                            start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        kill_group(proc)
+        raise
+    return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+
+
+def git(*args, cwd=None, env=None, main_apply=False, check=True):
+    """Guarded git: returns stdout; raises GuardError before running a refused
+    command and RuntimeError when the command fails under `check`."""
+    guard_git(list(args), cwd, main_apply=main_apply, env=env)
+    result = run(["git", *args], cwd=cwd, env=env)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed ({result.returncode}): {result.stderr.strip()}")
+    return result.stdout
+
+
+def git_code(*args, cwd=None, env=None):
+    """Guarded git: returns the exit code (for `--is-ancestor` style probes)."""
+    guard_git(list(args), cwd, env=env)
+    return run(["git", *args], cwd=cwd, env=env).returncode
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+def rel(path):
+    path = os.path.abspath(path)
+    return os.path.relpath(path, REPO_ROOT) if under(path, REPO_ROOT) else path
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def porcelain_paths(line):
+    """Paths of one `git status --porcelain` line: both sides of a rename."""
+    body = line[3:] if len(line) > 3 else ""
+    if "->" in body:
+        left, right = body.split("->", 1)
+        return [left.strip().strip('"'), right.strip().strip('"')]
+    return [body.strip().strip('"')]
+
+
+def outside_loop(lines):
+    """Status lines that are not under measurement/loop/."""
+    kept = []
+    for line in lines:
+        if not line.strip():
+            continue
+        if all(under(os.path.join(REPO_ROOT, path), os.path.join(REPO_ROOT, LOOP_REL))
+               for path in porcelain_paths(line)):
+            continue
+        kept.append(line)
+    return kept
+
+
+def dirty_build_inputs(lines):
+    """Tracked changes (anything but `??`) under the build inputs."""
+    found = []
+    for line in outside_loop(lines):
+        if line.startswith("??"):
+            continue
+        if any(path.startswith(BUILD_INPUT_PREFIXES) for path in porcelain_paths(line)):
+            found.append(line)
+    return found
+
+
+def decision_for(exit_code):
+    """The decision that follows an `--ab` exit code; anything unknown is INVALID."""
+    return DECISIONS.get(exit_code, "INVALID")
+
+
+def aggregate_verdicts(exit_codes):
+    """Decision over the per-round `--ab` exit codes after --raise-power."""
+    decisions = [decision_for(code) for code in exit_codes]
+    if not decisions or "INVALID" in decisions:
+        return "INVALID"
+    if "REJECT" in decisions:
+        return "REJECT"
+    if all(decision == "KEEP" for decision in decisions):
+        return "KEEP"
+    return "INCONCLUSIVE"
+
+
+def noise_floor_path(target):
+    """The rsi_noise.json behind a file or dir argument; None when missing."""
+    if os.path.isfile(target):
+        return target
+    candidate = os.path.join(target, "rsi_noise.json")
+    return candidate if os.path.isfile(candidate) else None
+
+
+def noise_hint(floor_arg, replay_dirs, task_ids):
+    """The exact commands that create a noise floor with full power (n >= 3)."""
+    tasks = " ".join(f"--task {task_id}" for task_id in task_ids) or "--task <task-id>"
+    lines = [f"noise floor missing: {floor_arg}",
+             "create it from at least 3 replays of ONE configuration (same binary, corpus, model, agent):"]
+    if len(replay_dirs) >= 2:
+        lines.append(f"  python3 scripts/rsi_replay.py --noise {' '.join(replay_dirs)} --out {floor_arg}"
+                     + ("  (only n=%d: low power, add more replays)" % len(replay_dirs) if len(replay_dirs) < 3 else ""))
+    for index in range(1, 4):
+        lines.append(f"  python3 scripts/rsi_replay.py --run {tasks} --out measurement/replay/noise-{index}")
+    lines.append(f"  python3 scripts/rsi_replay.py --noise measurement/replay/noise-1 measurement/replay/noise-2 "
+                 f"measurement/replay/noise-3 --out {floor_arg}")
+    return "\n".join(lines)
+
+
+def check_patch_against_tree(patch, rev):
+    """`git apply --check` of `patch` against the tree of `rev` through a
+    temporary index, so the main tree and its index are never touched.
+    Returns (ok, message)."""
+    with tempfile.TemporaryDirectory(prefix="rsi-loop-check-") as scratch:
+        index = os.path.join(scratch, "index")
+        env = {"GIT_INDEX_FILE": index}
+        git("read-tree", rev, env=env)
+        result = run(["git", "apply", "--cached", "--check", os.path.abspath(patch)], env=env)
+    if result.returncode == 0:
+        return True, "ok"
+    return False, (result.stderr or result.stdout).strip()[-800:]
+
+
+def resolve_default_tasks(corpus):
+    """Task ids `rsi_replay.py` classifies `replay` (its own default set),
+    read through `--list --jsonl`; the loop never imports its internals."""
+    result = run([sys.executable, REPLAY, "--list", "--jsonl", "--corpus", corpus])
+    if result.returncode != 0:
+        raise Abort("preflight", f"rsi_replay.py --list failed ({result.returncode}): {result.stderr.strip()[-400:]}")
+    ids = []
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("verdict") == "replay":
+            ids.append(row["task_id"])
+    return ids
+
+
+def format_step(step):
+    cwd = f"    # cwd={rel(step['cwd'])}" if step.get("cwd") else ""
+    note = f"    # {step['note']}" if step.get("note") else ""
+    return f"[{step['phase']}] {shlex.join(step['argv'])}{cwd}{note}"
+
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+def preflight(args, stamp):
+    """Read-only checks; returns a record with `problems` (empty when ok)."""
+    record = {"problems": [], "warnings": []}
+    record["head"] = git("rev-parse", "HEAD").strip()
+    status = git("status", "--porcelain", "-uall").splitlines()
+    record["status_outside_loop"] = outside_loop(status)
+    dirty = dirty_build_inputs(status)
+    record["dirty_build_inputs"] = dirty
+    if dirty:
+        record["problems"].append(
+            "main tree has tracked changes under the build inputs, so target/release/a cannot be "
+            "attributed to HEAD; commit or move them first:\n  " + "\n  ".join(dirty[:20]))
+    record["rsi_replay_sha256"] = sha256_file(REPLAY)
+
+    tasks_path = os.path.join(args.corpus, "tasks.jsonl")
+    manifest_path = os.path.join(args.corpus, "manifest.json")
+    if not (os.path.isfile(tasks_path) and os.path.isfile(manifest_path)):
+        record["problems"].append(f"corpus missing: {args.corpus} (expected tasks.jsonl and manifest.json)")
+    else:
+        with open(manifest_path, encoding="utf-8") as handle:
+            manifest = json.load(handle)
+        record["corpus"] = {"dir": rel(args.corpus), "tasks_sha256": sha256_file(tasks_path)}
+        if record["corpus"]["tasks_sha256"] != manifest.get("tasks_sha256"):
+            record["problems"].append("corpus integrity: tasks.jsonl does not match manifest.tasks_sha256")
+
+    floor = noise_floor_path(args.noise_report)
+    if floor is None:
+        replay_root = os.path.join(REPO_ROOT, "measurement", "replay")
+        replay_dirs = sorted(os.path.join("measurement", "replay", name) for name in os.listdir(replay_root)
+                             if os.path.isdir(os.path.join(replay_root, name))) if os.path.isdir(replay_root) else []
+        record["problems"].append(noise_hint(rel(args.noise_report), replay_dirs, args.task or []))
+    else:
+        record["noise"] = {"path": rel(floor), "abs": os.path.abspath(floor), "sha256": sha256_file(floor)}
+
+    binary = os.path.join(REPO_ROOT, BASELINE_BINARY)
+    if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
+        record["problems"].append(f"baseline binary not found or not executable: {BASELINE_BINARY} (build it with `make install-all`)")
+    else:
+        record["baseline_binary"] = {"path": BASELINE_BINARY, "sha256": sha256_file(binary),
+                                     "mtime": datetime.fromtimestamp(os.path.getmtime(binary)).isoformat()}
+        committed = int(git("log", "-1", "--format=%ct", record["head"]).strip() or 0)
+        if committed and os.path.getmtime(binary) < committed:
+            record["warnings"].append(f"baseline binary predates HEAD ({record['head'][:12]}); rebuild it with "
+                                      "`make install-all` or the A/B is not HEAD against HEAD+candidate")
+
+    record["candidate"] = {"patch": None, "commit": None}
+    if args.candidate_patch:
+        if not os.path.isfile(args.candidate_patch):
+            record["problems"].append(f"candidate patch not found: {args.candidate_patch}")
+        else:
+            record["candidate"]["patch"] = {"path": rel(args.candidate_patch), "sha256": sha256_file(args.candidate_patch)}
+    if args.candidate_commit:
+        resolved = git("rev-parse", "--verify", "--quiet", f"{args.candidate_commit}^{{commit}}", check=False).strip()
+        if not resolved:
+            record["problems"].append(f"candidate commit not found locally: {args.candidate_commit}")
+        else:
+            record["candidate"]["commit"] = {"rev": args.candidate_commit, "sha": resolved}
+            if git_code("merge-base", "--is-ancestor", record["head"], resolved) != 0:
+                record["warnings"].append(f"candidate commit {resolved[:12]} is not based on HEAD; --apply-on-keep "
+                                          "will be refused")
+    if not args.candidate_patch and not args.candidate_commit:
+        record["problems"].append("no candidate given: pass --candidate-patch PATH and/or --candidate-commit REV")
+    target = record["candidate"]["commit"]["sha"] if record["candidate"]["commit"] else record["head"]
+    record["candidate"]["base"] = target
+    if record["candidate"]["patch"] and not record["problems"]:
+        ok, message = check_patch_against_tree(args.candidate_patch, target)
+        record["candidate"]["apply_check"] = "ok" if ok else f"failed: {message}"
+        if not ok:
+            record["problems"].append(f"candidate patch does not apply to {target[:12]}: {message}")
+    if args.apply_on_keep and record["status_outside_loop"]:
+        record["problems"].append("--apply-on-keep refused: the main tree is dirty (changes outside "
+                                  "measurement/loop/):\n  " + "\n  ".join(record["status_outside_loop"][:20]))
+    return record
+
+
+# ---------------------------------------------------------------------------
+# Plan
+# ---------------------------------------------------------------------------
+
+def replay_run_cmd(args, side, round_index, a_cmd, out_dir):
+    command = [sys.executable, REPLAY, "--run"]
+    for task_id in args.task:
+        command += ["--task", task_id]
+    command += ["--corpus", args.corpus, "--timeout", str(args.timeout), "--rsi-cmd", args.rsi_cmd]
+    if args.model:
+        command += ["--model", args.model]
+    if args.agent:
+        command += ["--agent", args.agent]
+    command += ["--a-cmd", a_cmd, "--out", out_dir, "--stamp", f"{args.stamp}-{side}-r{round_index}"]
+    return command
+
+
+def ab_cmd(base_dir, cand_dir, floor, out_dir, expect_diff=EXPECT_DIFF):
+    return [sys.executable, REPLAY, "--ab", base_dir, cand_dir, "--noise-report", floor,
+            "--expect-diff", expect_diff, "--out", out_dir]
+
+
+def build_plan(args, pre):
+    """Every command the iteration may run, in order, as
+    {phase, kind, argv, cwd, note[, side, out]}."""
+    stamp_dir = os.path.join(LOOP_DIR, args.stamp)
+    isolate = os.path.join(stamp_dir, "isolate")
+    candidate_bin = os.path.join(isolate, "target", "release", "a")
+    base = pre["candidate"]["base"]
+    steps = []
+
+    def add(phase, kind, argv, cwd=None, note=None, **extra):
+        steps.append({"phase": phase, "kind": kind, "argv": argv, "cwd": cwd, "note": note, **extra})
+
+    add("candidate", "clone", ["git", "clone", "--quiet", "--local", "--no-hardlinks", "--no-checkout", REPO_ROOT, isolate], REPO_ROOT)
+    add("candidate", "checkout", ["git", "checkout", "--quiet", "--detach", base], isolate)
+    add("candidate", "remote", ["git", "remote", "remove", "origin"], isolate)
+    lock = os.path.join(REPO_ROOT, "Cargo.lock")
+    if os.path.isfile(lock):
+        add("candidate", "lockfile", ["cp", lock, guard_write(os.path.join(isolate, "Cargo.lock"))], None,
+            "pin dependency versions to the main tree's (gitignored) lockfile")
+    if pre["candidate"]["patch"]:
+        patch = os.path.abspath(args.candidate_patch)
+        add("candidate", "apply-check", ["git", "apply", "--check", patch], isolate, "abort when it fails")
+        add("candidate", "apply", ["git", "apply", patch], isolate)
+    add("candidate", "add", ["git", "add", "-A"], isolate, "stage so new files enter the delta")
+    add("candidate", "candidate-diff", ["git", "diff", "--cached", "--binary", pre["head"]], isolate,
+        "saved as candidate.diff")
+    features = [f"rust_tools/{name}" for name in args.features.split(",") if name.strip()]
+    add("build", "build", ["cargo", "build", "--release", "-p", "rust_tools", "--bin", "a"]
+        + (["--features", ",".join(features)] if features else []),
+        isolate, f"stdout+stderr -> {rel(os.path.join(stamp_dir, 'build.log'))}")
+    for side, a_cmd in (("baseline", BASELINE_BINARY), ("candidate", candidate_bin)):
+        out_dir = os.path.join(stamp_dir, side)
+        add("measure", "replay-run", replay_run_cmd(args, side, 1, a_cmd, out_dir), REPO_ROOT,
+            "real agent turns" if side == "baseline" else "real agent turns, isolated binary", side=side, out=out_dir)
+    # The floor is the recorded file, or the argument as given when preflight
+    # found none (the plan is still shown so the command is visible).
+    floor = pre.get("noise", {}).get("abs") or os.path.abspath(args.noise_report)
+    add("decide", "ab", ab_cmd(os.path.join(stamp_dir, "baseline"), os.path.join(stamp_dir, "candidate"),
+                               floor, os.path.join(stamp_dir, "ab"), args.expect_diff), REPO_ROOT,
+        "exit 0 KEEP, 1 REJECT, 2 INVALID, 3 INCONCLUSIVE")
+    if args.raise_power and args.max_rounds >= 2:
+        base_dirs = [os.path.join(stamp_dir, "baseline")]
+        for index in range(2, args.max_rounds + 1):
+            for side, a_cmd in (("baseline", BASELINE_BINARY), ("candidate", candidate_bin)):
+                out_dir = os.path.join(stamp_dir, f"{side}-r{index}")
+                add("raise", "replay-run", replay_run_cmd(args, side, index, a_cmd, out_dir), REPO_ROOT,
+                    "only if round 1 is INCONCLUSIVE", side=side, out=out_dir)
+            base_dirs.append(os.path.join(stamp_dir, f"baseline-r{index}"))
+        raised = os.path.join(stamp_dir, "noise-raised")
+        add("raise", "noise", [sys.executable, REPLAY, "--noise", *base_dirs, "--out", raised], REPO_ROOT,
+            "floor from the baseline rounds only")
+        for index in range(1, args.max_rounds + 1):
+            suffix = "" if index == 1 else f"-r{index}"
+            add("raise", "ab", ab_cmd(os.path.join(stamp_dir, f"baseline{suffix}"), os.path.join(stamp_dir, f"candidate{suffix}"),
+                                      raised, os.path.join(stamp_dir, f"ab{suffix}"), args.expect_diff), REPO_ROOT,
+                "re-decide per round, then aggregate")
+    if args.apply_on_keep:
+        add("apply", "apply-check", ["git", "apply", "--check", os.path.join(stamp_dir, "candidate.diff")], REPO_ROOT,
+            "only on KEEP and a clean main tree")
+        add("apply", "apply", ["git", "apply", os.path.join(stamp_dir, "candidate.diff")], REPO_ROOT)
+    return steps
+
+
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+def write_json(path, document):
+    guard_write(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump(document, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+
+
+def append_ledger(line):
+    guard_write(os.path.join(LOOP_DIR, "ledger.jsonl"))
+    os.makedirs(LOOP_DIR, exist_ok=True)
+    with open(os.path.join(LOOP_DIR, "ledger.jsonl"), "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n")
+
+
+def diff_paths(patch_text):
+    """Paths a unified diff touches (`diff --git a/x b/x` headers)."""
+    paths = []
+    for line in patch_text.splitlines():
+        if line.startswith("diff --git "):
+            body = line[len("diff --git "):]
+            if " b/" in body:
+                paths.append(body.split(" b/", 1)[1].strip().strip('"'))
+    return paths
+
+
+def execute(args, pre, plan, record):
+    """Run the plan; fills `record`; returns the decision name."""
+    started = time.monotonic()
+    stamp_dir = os.path.join(LOOP_DIR, args.stamp)
+    isolate = os.path.join(stamp_dir, "isolate")
+    candidate_bin = os.path.join(isolate, "target", "release", "a")
+    os.makedirs(guard_write(stamp_dir), exist_ok=False)
+    write_json(os.path.join(stamp_dir, "plan.json"), {"schema": SCHEMA, "stamp": args.stamp, "steps": plan})
+    write_json(os.path.join(stamp_dir, "preflight.json"), pre)
+    record["plan"] = [format_step(step) for step in plan]
+    record["candidate"] = dict(pre["candidate"])
+    record["noise"] = dict(pre["noise"])
+
+    def check_tree(phase):
+        now = outside_loop(git("status", "--porcelain", "-uall").splitlines())
+        if now != pre["status_outside_loop"]:
+            added = [line for line in now if line not in pre["status_outside_loop"]]
+            removed = [line for line in pre["status_outside_loop"] if line not in now]
+            raise Abort(phase, "main tree changed outside measurement/loop/ during the iteration; "
+                         f"added={added[:10]} removed={removed[:10]}")
+        if git("rev-parse", "HEAD").strip() != pre["head"]:
+            raise Abort(phase, "HEAD moved during the iteration")
+
+    def run_step(step):
+        print(f"+ {format_step(step)}", file=sys.stderr, flush=True)
+        argv = step["argv"]
+        if argv[0] == "git":
+            git(*argv[1:], cwd=step["cwd"], main_apply=step["phase"] == "apply")
+            return 0
+        if argv[0] == "cargo":
+            return run(argv, cwd=step["cwd"], log_path=os.path.join(stamp_dir, "build.log")).returncode
+        return run(argv, cwd=step["cwd"]).returncode
+
+    def replay(side, index, a_cmd):
+        out_dir = os.path.join(stamp_dir, side if index == 1 else f"{side}-r{index}")
+        code = run(replay_run_cmd(args, side, index, a_cmd, out_dir), cwd=REPO_ROOT).returncode
+        record["runs"][side].append(rel(out_dir))
+        return code
+
+    def ab(base_dir, cand_dir, floor, out_dir):
+        code = run(ab_cmd(base_dir, cand_dir, floor, out_dir, args.expect_diff), cwd=REPO_ROOT).returncode
+        record["ab"]["reports"].append(rel(os.path.join(out_dir, "rsi_ab.json")))
+        record["ab"]["exit_codes"].append(code)
+        record["ab"]["verdicts"].append(decision_for(code))
+        return code
+
+    record["ab"] = {"reports": [], "exit_codes": [], "verdicts": []}
+    try:
+        for step in plan:
+            if step["phase"] != "candidate" and step["phase"] != "build":
+                break
+            if step["kind"] == "candidate-diff":
+                text = git(*step["argv"][1:], cwd=step["cwd"])
+                with open(guard_write(os.path.join(stamp_dir, "candidate.diff")), "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                record["candidate"]["diff_sha256"] = sha256_file(os.path.join(stamp_dir, "candidate.diff"))
+                record["candidate"]["diff_paths"] = diff_paths(text)
+                print(f"+ {format_step(step)}    # -> {rel(os.path.join(stamp_dir, 'candidate.diff'))}", file=sys.stderr, flush=True)
+                continue
+            code = run_step(step)
+            if step["phase"] == "build":
+                check_tree("build")
+                if code != 0 or not os.path.isfile(candidate_bin):
+                    raise Abort("build", f"cargo build exited {code} (see {rel(os.path.join(stamp_dir, 'build.log'))})")
+                record["candidate_binary"] = {"path": rel(candidate_bin), "sha256": sha256_file(candidate_bin)}
+        check_tree("candidate")
+
+        # MEASURE: identical corpus, timeout, model and agent on both sides.
+        for step in plan:
+            if step["phase"] != "measure":
+                continue
+            record["run_exit_codes"][step["side"]] = replay(step["side"], 1, step["argv"][step["argv"].index("--a-cmd") + 1])
+        check_tree("measure")
+        if not (record["runs"]["baseline"] and record["runs"]["candidate"]):
+            raise Abort("measure", "both sides must be replayed before any decision")
+        bad = {side: code for side, code in record["run_exit_codes"].items() if code != 0}
+        if bad:
+            raise Abort("measure", f"replay run exited non-zero (a task produced no signals): {bad}", decision="INVALID")
+
+        # DECIDE
+        decision = decision_for(ab(os.path.join(stamp_dir, "baseline"), os.path.join(stamp_dir, "candidate"),
+                                   pre["noise"]["abs"], os.path.join(stamp_dir, "ab")))
+        check_tree("decide")
+
+        # RAISE
+        if decision == "INCONCLUSIVE" and args.raise_power and args.max_rounds >= 2:
+            base_dirs = [os.path.join(stamp_dir, "baseline")]
+            for index in range(2, args.max_rounds + 1):
+                for side, a_cmd in (("baseline", BASELINE_BINARY), ("candidate", candidate_bin)):
+                    code = replay(side, index, a_cmd)
+                    if code != 0:
+                        raise Abort("raise", f"replay run {side}-r{index} exited {code}")
+                    if side == "baseline":
+                        base_dirs.append(os.path.join(stamp_dir, f"baseline-r{index}"))
+            raised = os.path.join(stamp_dir, "noise-raised")
+            code_n = run([sys.executable, REPLAY, "--noise", *base_dirs, "--out", raised], cwd=REPO_ROOT).returncode
+            if code_n != 0:
+                raise Abort("raise", f"--noise over the baseline rounds exited {code_n} (configurations differ)")
+            record["noise"]["raised_path"] = rel(os.path.join(raised, "rsi_noise.json"))
+            record["noise"]["raised_sha256"] = sha256_file(os.path.join(raised, "rsi_noise.json"))
+            record["ab"] = {"reports": [], "exit_codes": [], "verdicts": []}
+            for index in range(1, args.max_rounds + 1):
+                suffix = "" if index == 1 else f"-r{index}"
+                ab(os.path.join(stamp_dir, f"baseline{suffix}"), os.path.join(stamp_dir, f"candidate{suffix}"),
+                   raised, os.path.join(stamp_dir, f"ab{suffix}"))
+            decision = aggregate_verdicts(record["ab"]["exit_codes"])
+            check_tree("raise")
+
+        record["decision"] = decision
+        record["exit_code"] = EXIT_CODES[decision]
+        record["reasons"] = [f"--ab exit {code}: {decision_for(code)}" for code in record["ab"]["exit_codes"]]
+
+        # APPLY: the only write to the main tree, gated twice.
+        if args.apply_on_keep and decision == "KEEP":
+            if outside_loop(git("status", "--porcelain", "-uall").splitlines()):
+                raise Abort("apply", "--apply-on-keep refused: the main tree is dirty")
+            commit = pre["candidate"]["commit"]
+            if commit and git_code("merge-base", "--is-ancestor", pre["head"], commit["sha"]) != 0:
+                raise Abort("apply", "--apply-on-keep refused: the candidate commit is not based on HEAD")
+            patch = os.path.join(stamp_dir, "candidate.diff")
+            git("apply", "--check", patch, cwd=REPO_ROOT, main_apply=True)
+            git("apply", patch, cwd=REPO_ROOT, main_apply=True)
+            after = outside_loop(git("status", "--porcelain", "-uall").splitlines())
+            touched = set(record["candidate"].get("diff_paths") or [])
+            stray = [line for line in after if line not in pre["status_outside_loop"]
+                     and not all(path in touched for path in porcelain_paths(line))]
+            record["applied"] = True
+            record["apply_stray_paths"] = stray
+            if stray:
+                record["reasons"].append(f"apply: paths changed that candidate.diff does not touch: {stray[:10]}")
+        else:
+            check_tree("record")
+    except Abort as exc:
+        record["decision"] = exc.decision
+        record["exit_code"] = EXIT_CODES[exc.decision]
+        record["aborted_in"] = exc.phase
+        record["reasons"] = [exc.reason]
+    finally:
+        if under(isolate, LOOP_DIR) and os.path.isdir(isolate):
+            shutil.rmtree(guard_write(isolate), ignore_errors=True)
+        record["wall_seconds"] = round(time.monotonic() - started, 1)
+    return record["decision"]
+
+
+def ledger_line(args, pre, record):
+    """The one JSON line appended to the ledger (see the docstring for the fields)."""
+    candidate = record.get("candidate") or pre["candidate"]
+    return {
+        "schema": SCHEMA, "stamp": args.stamp,
+        "candidate_patch_sha256": (candidate.get("patch") or {}).get("sha256"),
+        "candidate_commit": (candidate.get("commit") or {}).get("sha"),
+        "candidate_diff_sha256": candidate.get("diff_sha256"),
+        "head": pre["head"], "rsi_replay_sha256": pre["rsi_replay_sha256"],
+        "baseline_binary_sha256": (pre.get("baseline_binary") or {}).get("sha256"),
+        "candidate_binary_sha256": (record.get("candidate_binary") or {}).get("sha256"),
+        "baseline_run_dirs": record.get("runs", {}).get("baseline", []),
+        "candidate_run_dirs": record.get("runs", {}).get("candidate", []),
+        "noise_report_path": (record.get("noise") or pre.get("noise") or {}).get("path"),
+        "noise_report_sha256": (record.get("noise") or pre.get("noise") or {}).get("sha256"),
+        "ab_report_paths": (record.get("ab") or {}).get("reports", []),
+        "decision": record.get("decision"), "exit_code": record.get("exit_code"),
+        "aborted_in": record.get("aborted_in"),
+        "reasons": record.get("reasons", []), "wall_seconds": record.get("wall_seconds"),
+        "applied": bool(record.get("applied")),
+    }
+
+
+def finish(args, pre, record, dry_run):
+    """Record the iteration (ledger + decision.json) and print the summary."""
+    line = ledger_line(args, pre, record)
+    if not dry_run:
+        append_ledger(line)
+        write_json(os.path.join(LOOP_DIR, args.stamp, "decision.json"), line)
+    if args.json:
+        document = dict(line)
+        if dry_run:
+            document["mode"] = "dry-run"
+            document["plan"] = record.get("plan", [])
+            document["preflight_problems"] = pre["problems"]
+        print(json.dumps(document, indent=2, ensure_ascii=False, sort_keys=True))
+        return record.get("exit_code", 2)
+    print(f"decision: {record.get('decision')} (exit {record.get('exit_code')})", file=sys.stderr)
+    for reason in record.get("reasons", []):
+        print(f"  - {reason}", file=sys.stderr)
+    if not dry_run:
+        print(f"ledger: {LOOP_REL}/ledger.jsonl", file=sys.stderr)
+        print(f"record: {rel(os.path.join(LOOP_DIR, args.stamp, 'decision.json'))}", file=sys.stderr)
+    return record.get("exit_code", 2)
+
+
+# ---------------------------------------------------------------------------
+# Selftest
+# ---------------------------------------------------------------------------
+
+class FakeRun:
+    """Stand-in for `run`: records every call, answers git / cargo / cp /
+    rsi_replay.py from canned results and creates the files the driver later
+    reads (candidate binary, rsi_ab.json, rsi_noise.json). No model call, no
+    build, no real git."""
+
+    def __init__(self, status=None, statuses=None, ab_codes=(0,), run_codes=None, build_code=0, noise_code=0):
+        self.calls = []
+        self.statuses = [list(statuses[0])] if statuses else [list(status or [])]
+        if statuses:
+            self.statuses = [list(entry) for entry in statuses]
+        self.ab_codes = list(ab_codes)
+        self.run_codes = dict(run_codes or {})
+        self.build_code = build_code
+        self.noise_code = noise_code
+        self.head = "h" * 40
+
+    def status(self):
+        return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+
+    def __call__(self, argv, cwd=None, env=None, log_path=None, timeout=None):
+        self.calls.append((list(argv), cwd))
+        program = argv[0]
+        if program == "git":
+            sub = argv[1]
+            if sub == "status":
+                lines = self.status()
+                return subprocess.CompletedProcess(argv, 0, "".join(line + "\n" for line in lines), "")
+            if sub == "rev-parse":
+                return subprocess.CompletedProcess(argv, 0, ("c" * 40 if "--verify" in argv else self.head) + "\n", "")
+            if sub == "log":
+                return subprocess.CompletedProcess(argv, 0, "0\n", "")
+            if sub == "clone":
+                os.makedirs(argv[-1], exist_ok=True)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if program == "cp":
+            shutil.copy(argv[1], argv[2])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if program == "cargo":
+            if self.build_code == 0:
+                binary = os.path.join(cwd, "target", "release", "a")
+                os.makedirs(os.path.dirname(binary), exist_ok=True)
+                with open(binary, "wb") as handle:
+                    handle.write(b"candidate-binary")
+            return subprocess.CompletedProcess(argv, self.build_code, "", "")
+        if program == sys.executable and len(argv) > 1 and argv[1].endswith("rsi_replay.py"):
+            rest = argv[2:]
+            if "--list" in rest:
+                rows = [{"task_id": "rsi-day-aaaa1111", "verdict": "replay"},
+                        {"task_id": "rsi-week-bbbb2222", "verdict": "unsafe"}]
+                return subprocess.CompletedProcess(argv, 0, "".join(json.dumps(row) + "\n" for row in rows), "")
+            if "--run" in rest:
+                out_dir = rest[rest.index("--out") + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, "rsi_replay.json"), "w", encoding="utf-8") as handle:
+                    handle.write("{}\n")
+                side = "baseline" if rest[rest.index("--a-cmd") + 1] == BASELINE_BINARY else "candidate"
+                return subprocess.CompletedProcess(argv, self.run_codes.get(side, 0), "", "")
+            if "--ab" in rest:
+                out_dir = rest[rest.index("--out") + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                code = self.ab_codes.pop(0) if self.ab_codes else 3
+                with open(os.path.join(out_dir, "rsi_ab.json"), "w", encoding="utf-8") as handle:
+                    json.dump({"verdict": decision_for(code)}, handle)
+                return subprocess.CompletedProcess(argv, code, "", "")
+            if "--noise" in rest:
+                out_dir = rest[rest.index("--out") + 1]
+                os.makedirs(out_dir, exist_ok=True)
+                with open(os.path.join(out_dir, "rsi_noise.json"), "w", encoding="utf-8") as handle:
+                    handle.write("{}\n")
+                return subprocess.CompletedProcess(argv, self.noise_code, "", "")
+        return subprocess.CompletedProcess(argv, 1, "", f"unexpected command {argv}")
+
+
+def cmd_selftest():
+    failures = []
+
+    def check(name, condition):
+        print(f"  {'ok  ' if condition else 'FAIL'} {name}")
+        if not condition:
+            failures.append(name)
+
+    def raises_guard(func, *func_args, **kwargs):
+        try:
+            func(*func_args, **kwargs)
+        except GuardError:
+            return True
+        return False
+
+    # ---- Pure logic -------------------------------------------------------
+    check("decision: --ab exit codes map to KEEP/REJECT/INVALID/INCONCLUSIVE",
+          [decision_for(code) for code in (0, 1, 2, 3)] == ["KEEP", "REJECT", "INVALID", "INCONCLUSIVE"])
+    check("decision: an unknown exit code is INVALID, never KEEP",
+          decision_for(4) == "INVALID" and decision_for(-9) == "INVALID" and decision_for(None) == "INVALID")
+    check("aggregate: KEEP only when every round passes",
+          aggregate_verdicts([0, 0, 0]) == "KEEP" and aggregate_verdicts([0, 3]) == "INCONCLUSIVE"
+          and aggregate_verdicts([3, 3]) == "INCONCLUSIVE" and aggregate_verdicts([]) == "INVALID")
+    check("aggregate: any REJECT wins over INCONCLUSIVE, any INVALID wins over REJECT",
+          aggregate_verdicts([0, 1]) == "REJECT" and aggregate_verdicts([1, 3]) == "REJECT"
+          and aggregate_verdicts([1, 2]) == "INVALID" and aggregate_verdicts([0, 2]) == "INVALID")
+    check("expect-diff: the default names fingerprint keys (no dotted form the CLI refuses)",
+          EXPECT_DIFF == "binary_sha256,head" and "." not in EXPECT_DIFF)
+    check("diff paths: read from diff --git headers",
+          diff_paths("diff --git a/x.rs b/x.rs\n--- a/x.rs\n+++ b/x.rs\ndiff --git a/y b/y\n") == ["x.rs", "y"])
+    hint = noise_hint("measurement/noise", ["measurement/replay/a", "measurement/replay/b"], ["rsi-day-1"])
+    check("noise hint: names the floor and the exact --noise command over the existing replays",
+          "noise floor missing: measurement/noise" in hint
+          and "--noise measurement/replay/a measurement/replay/b --out measurement/noise" in hint and "n=2" in hint)
+    check("noise hint: three replays are spelled out for full power",
+          all(f"noise-{index}" in hint for index in (1, 2, 3)) and "--task rsi-day-1" in hint)
+
+    # ---- Guards (real functions, no subprocess) ---------------------------
+    scratch = tempfile.mkdtemp(prefix="rsi-loop-selftest-")
+    real_run, real_loop_dir = run, LOOP_DIR
+    globals()["LOOP_DIR"] = scratch
+    isolate = os.path.join(scratch, "stamp", "isolate")
+    try:
+        check("git guard: commit/push/reset/stash are refused everywhere",
+              all(raises_guard(guard_git, [sub], isolate) and raises_guard(guard_git, [sub], REPO_ROOT)
+                  for sub in ("commit", "push", "reset", "stash")))
+        check("git guard: checkout of the main tree is refused; only --detach inside the isolate passes",
+              raises_guard(guard_git, ["checkout", "main"], REPO_ROOT)
+              and raises_guard(guard_git, ["checkout", "--detach", "abc"], REPO_ROOT)
+              and raises_guard(guard_git, ["checkout", "main"], isolate)
+              and not raises_guard(guard_git, ["checkout", "--detach", "abc"], isolate))
+        check("git guard: apply/add/remote are isolate-only and remote is `remove origin` only",
+              raises_guard(guard_git, ["apply", "p"], REPO_ROOT) and raises_guard(guard_git, ["add", "-A"], REPO_ROOT)
+              and raises_guard(guard_git, ["remote", "remove", "origin"], REPO_ROOT)
+              and not raises_guard(guard_git, ["add", "-A"], isolate)
+              and not raises_guard(guard_git, ["remote", "remove", "origin"], isolate)
+              and raises_guard(guard_git, ["remote", "add", "x", "y"], isolate))
+        check("git guard: apply on the main tree needs the gate; --check is read-only",
+              not raises_guard(guard_git, ["apply", "--check", "p"], REPO_ROOT)
+              and raises_guard(guard_git, ["apply", "p"], REPO_ROOT)
+              and not raises_guard(guard_git, ["apply", "p"], REPO_ROOT, main_apply=True)
+              and not raises_guard(guard_git, ["apply", "p"], isolate))
+        check("git guard: clone destination must be under measurement/loop/",
+              raises_guard(guard_git, ["clone", "--local", "x", "/tmp/elsewhere"], REPO_ROOT)
+              and not raises_guard(guard_git, ["clone", "--local", "x", isolate], REPO_ROOT))
+        check("git guard: read-tree needs a temporary index outside the repo",
+              raises_guard(guard_git, ["read-tree", "HEAD"], REPO_ROOT)
+              and raises_guard(guard_git, ["read-tree", "HEAD"], REPO_ROOT,
+                               env={"GIT_INDEX_FILE": os.path.join(REPO_ROOT, ".git", "index")})
+              and not raises_guard(guard_git, ["read-tree", "HEAD"], REPO_ROOT,
+                                   env={"GIT_INDEX_FILE": os.path.join(tempfile.gettempdir(), "idx")}))
+        check("git guard: an unlisted subcommand is refused, read-only ones pass on the main tree",
+              raises_guard(guard_git, ["gc"], REPO_ROOT) and raises_guard(guard_git, ["reflog"], REPO_ROOT)
+              and not raises_guard(guard_git, ["rev-parse", "HEAD"], REPO_ROOT)
+              and not raises_guard(guard_git, ["status", "--porcelain"], REPO_ROOT)
+              and not raises_guard(guard_git, ["diff", "--cached"], REPO_ROOT))
+
+        def write_refused(path):
+            return raises_guard(guard_write, path)
+
+        check("write guard: only measurement/loop/ is writable",
+              write_refused(os.path.join(REPO_ROOT, "Makefile"))
+              and write_refused(os.path.join(REPO_ROOT, "measurement", "replay", "x"))
+              and write_refused("/etc/passwd")
+              and not write_refused(os.path.join(scratch, "stamp", "decision.json")))
+        check("status: lines under measurement/loop/ are ignored, others kept",
+              outside_loop(["?? measurement/loop/", " M src/x.rs", "?? measurement/loop/s/ab/rsi_ab.json"]) == [" M src/x.rs"])
+        check("status: a rename is ignored only when both sides are under measurement/loop/",
+              outside_loop(["R  measurement/loop/a -> measurement/loop/b"]) == []
+              and outside_loop(["R  src/a -> measurement/loop/b"]) != [])
+        check("preflight: tracked changes under the build inputs are dirty; untracked and other paths are not",
+              dirty_build_inputs(["M  src/bin/ai/mod.rs", " M crates/x/src/lib.rs", "?? src/new.rs",
+                                  "M  docs/readme.md", "?? measurement/loop/x"])
+              == ["M  src/bin/ai/mod.rs", " M crates/x/src/lib.rs"])
+
+        # ---- Fixtures -----------------------------------------------------
+        corpus = os.path.join(scratch, "corpus")
+        os.makedirs(corpus)
+        tasks_bytes = b'{"task_id": "rsi-day-aaaa1111"}\n'
+        with open(os.path.join(corpus, "tasks.jsonl"), "wb") as handle:
+            handle.write(tasks_bytes)
+        with open(os.path.join(corpus, "manifest.json"), "w", encoding="utf-8") as handle:
+            json.dump({"tasks_sha256": hashlib.sha256(tasks_bytes).hexdigest()}, handle)
+        floor = os.path.join(scratch, "floor", "rsi_noise.json")
+        os.makedirs(os.path.dirname(floor))
+        with open(floor, "w", encoding="utf-8") as handle:
+            handle.write('{"schema": "rsi_noise.v1"}\n')
+        patch = os.path.join(scratch, "noop.patch")
+        with open(patch, "w", encoding="utf-8") as handle:
+            handle.write("diff --git a/README.md b/README.md\n")
+
+        def iterate(extra, fake, stamp, with_task=True):
+            globals()["run"] = fake
+            out, err = io.StringIO(), io.StringIO()
+            argv = ["--stamp", stamp, "--noise-report", floor, "--corpus", corpus]
+            if with_task:
+                argv += ["--task", "rsi-day-aaaa1111"]
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = main([*argv, *extra])
+            ledger_path = os.path.join(scratch, "ledger.jsonl")
+            lines = []
+            if os.path.isfile(ledger_path):
+                with open(ledger_path, encoding="utf-8") as handle:
+                    lines = [json.loads(line) for line in handle if line.strip()]
+            return code, fake, [line for line in lines if line["stamp"] == stamp], out.getvalue(), err.getvalue()
+
+        def calls_with(fake, flag):
+            return [argv for argv, _ in fake.calls if flag in argv]
+
+        def main_applies(fake):
+            return [argv for argv, cwd in fake.calls if argv[:2] == ["git", "apply"] and cwd == REPO_ROOT]
+
+        required = {"stamp", "candidate_patch_sha256", "candidate_commit", "head", "baseline_binary_sha256",
+                    "candidate_binary_sha256", "baseline_run_dirs", "candidate_run_dirs", "noise_report_path",
+                    "noise_report_sha256", "ab_report_paths", "decision", "exit_code", "reasons", "wall_seconds"}
+
+        # ---- Guard reaches the real call path -----------------------------
+        fake = FakeRun()
+        globals()["run"] = fake
+        check("git(): a refused command raises GuardError before any subprocess runs",
+              raises_guard(git, "commit", "-m", "x", cwd=isolate)
+              and raises_guard(git, "checkout", "main", cwd=REPO_ROOT)
+              and not [argv for argv, _ in fake.calls if argv[0] == "git"])
+
+        # ---- KEEP, no apply ------------------------------------------------
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "keep")
+        line = ledger[-1] if ledger else {}
+        stamp_dir = os.path.join(scratch, "keep")
+        check("iteration: --ab exit 0 is KEEP, driver exit 0, nothing applied",
+              code == 0 and line.get("decision") == "KEEP" and line.get("exit_code") == 0 and line.get("applied") is False)
+        check("iteration: the ledger line carries every required field",
+              required <= set(line) and line.get("candidate_patch_sha256") == hashlib.sha256(open(patch, "rb").read()).hexdigest()
+              and line.get("head") == fake.head and line.get("candidate_commit") is None
+              and line.get("baseline_run_dirs") == [os.path.join(stamp_dir, "baseline")]
+              and line.get("candidate_run_dirs") == [os.path.join(stamp_dir, "candidate")]
+              and line.get("ab_report_paths") == [os.path.join(stamp_dir, "ab", "rsi_ab.json")]
+              and line.get("noise_report_path") == floor and line.get("noise_report_sha256") == sha256_file(floor))
+        with open(os.path.join(stamp_dir, "decision.json"), encoding="utf-8") as handle:
+            check("iteration: decision.json mirrors the ledger line", json.load(handle) == line)
+        runs = calls_with(fake, "--run")
+        check("measure: two replays with identical corpus/timeout/model/agent, different --a-cmd, --out and --stamp",
+              len(runs) == 2
+              and [run[run.index("--a-cmd") + 1] for run in runs]
+              == [BASELINE_BINARY, os.path.join(stamp_dir, "isolate", "target", "release", "a")]
+              and [run[run.index("--out") + 1] for run in runs] == [os.path.join(stamp_dir, "baseline"), os.path.join(stamp_dir, "candidate")]
+              and all(run[run.index("--corpus") + 1] == corpus and run[run.index("--timeout") + 1] == "600"
+                      and "--model" not in run and "--agent" not in run for run in runs)
+              and runs[0][runs[0].index("--stamp") + 1] != runs[1][runs[1].index("--stamp") + 1])
+        ab = calls_with(fake, "--ab")
+        check("decide: --ab carries the floor and --expect-diff and writes its report under the stamp dir",
+              len(ab) == 1 and ab[0][ab[0].index("--noise-report") + 1] == floor
+              and ab[0][ab[0].index("--expect-diff") + 1] == EXPECT_DIFF
+              and ab[0][ab[0].index("--out") + 1] == os.path.join(stamp_dir, "ab"))
+        isolate = os.path.join(stamp_dir, "isolate")
+        git_calls = [(argv, cwd) for argv, cwd in fake.calls
+                     if argv[0] == "git" and (cwd == isolate or argv[1] == "clone")]
+        check("candidate: clone, detached checkout, remote removed, patch checked then applied inside the isolate, delta staged",
+              [argv[1] for argv, _ in git_calls] == ["clone", "checkout", "remote", "apply", "apply", "add", "diff"]
+              and "--check" in git_calls[3][0] and "--check" not in git_calls[4][0]
+              and all(cwd == isolate for _, cwd in git_calls[1:])
+              and git_calls[0][1] == REPO_ROOT and git_calls[1][0][-1] == fake.head and "--detach" in git_calls[1][0])
+        check("candidate: the gitignored Cargo.lock is pinned into the isolate",
+              any(argv[0] == "cp" and argv[1] == os.path.join(REPO_ROOT, "Cargo.lock")
+                  and argv[2] == os.path.join(stamp_dir, "isolate", "Cargo.lock") for argv, _ in fake.calls))
+        check("build: cargo runs inside the isolate with --release and the features; binary sha recorded",
+              any(argv[:2] == ["cargo", "build"] and cwd == os.path.join(stamp_dir, "isolate")
+                  and "--release" in argv and "rust_tools/serve" in argv for argv, cwd in fake.calls)
+              and line.get("candidate_binary_sha256") == hashlib.sha256(b"candidate-binary").hexdigest())
+        check("isolate: removed at the end of the iteration", not os.path.exists(os.path.join(stamp_dir, "isolate")))
+        check("candidate.diff: saved under the stamp dir with its sha in the ledger",
+              os.path.isfile(os.path.join(stamp_dir, "candidate.diff")) and line.get("candidate_diff_sha256"))
+
+        # ---- Other verdicts ------------------------------------------------
+        for ab_code, name, exit_code in ((1, "REJECT", 1), (2, "INVALID", 2), (3, "INCONCLUSIVE", 3)):
+            fake = FakeRun(ab_codes=[ab_code])
+            code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, name.lower())
+            check(f"iteration: --ab exit {ab_code} is {name}, driver exit {exit_code}, never KEEP",
+                  code == exit_code and ledger[-1]["decision"] == name and ledger[-1]["applied"] is False)
+
+        # ---- Apply gate ----------------------------------------------------
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--apply-on-keep"], fake, "apply")
+        applies = main_applies(fake)
+        check("apply: --apply-on-keep on KEEP applies candidate.diff to the main tree, --check first",
+              code == 0 and ledger[-1]["applied"] is True and len(applies) == 2 and "--check" in applies[0]
+              and applies[1] == ["git", "apply", os.path.join(scratch, "apply", "candidate.diff")])
+        fake = FakeRun(ab_codes=[3])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--apply-on-keep"], fake, "apply3")
+        check("apply: nothing is applied on INCONCLUSIVE even with the flag",
+              code == 3 and ledger[-1]["applied"] is False and not main_applies(fake))
+        fake = FakeRun(ab_codes=[0], status=[" M docs/x.md"])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--apply-on-keep"], fake, "applydirty")
+        check("apply: refused at preflight when the main tree is dirty outside measurement/loop/",
+              code == 2 and ledger[-1]["decision"] == "ABORT" and ledger[-1]["aborted_in"] == "preflight"
+              and "dirty" in ledger[-1]["reasons"][0] and not main_applies(fake))
+        fake = FakeRun(ab_codes=[0], status=[" M docs/x.md"])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "dirtyok")
+        check("preflight: dirt outside the build inputs is recorded, not refused",
+              code == 0 and ledger[-1]["decision"] == "KEEP")
+
+        # ---- Preflight failures --------------------------------------------
+        missing = os.path.join(scratch, "missing-floor")
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--noise-report", missing], fake, "nofloor")
+        check("preflight: a missing noise floor aborts and prints the exact command to create it",
+              code == 2 and ledger[-1]["aborted_in"] == "preflight" and f"--out {missing}" in ledger[-1]["reasons"][0]
+              and "--noise" in ledger[-1]["reasons"][0] and not calls_with(fake, "--run"))
+        fake = FakeRun(status=["M  src/bin/ai/mod.rs"])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "dirty")
+        check("preflight: a tracked change under src/ aborts (baseline not attributable) before any build",
+              code == 2 and "build inputs" in ledger[-1]["reasons"][0] and not [a for a, _ in fake.calls if a[0] == "cargo"])
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--corpus", os.path.join(scratch, "nocorpus")], fake, "nocorpus")
+        check("preflight: a missing corpus aborts", code == 2 and "corpus missing" in ledger[-1]["reasons"][0])
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate([], fake, "nocand")
+        check("preflight: no candidate aborts", code == 2 and "no candidate" in ledger[-1]["reasons"][0])
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", os.path.join(scratch, "nope.patch")], fake, "nopatch")
+        check("preflight: a missing patch aborts", code == 2 and "not found" in ledger[-1]["reasons"][0])
+
+        # ---- Dry run -------------------------------------------------------
+        fake = FakeRun()
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--dry-run"], fake, "dry")
+        check("dry-run: exit 0 on a passing preflight, prints the plan, runs nothing, writes nothing",
+              code == 0 and "planned commands:" in err and "[decide]" in err and EXPECT_DIFF in err
+              and not os.path.exists(os.path.join(scratch, "dry")) and not calls_with(fake, "--run")
+              and not [a for a, _ in fake.calls if a[0] == "cargo"] and not ledger)
+        fake = FakeRun()
+        code, fake, ledger, out, _ = iterate(["--candidate-patch", patch, "--dry-run", "--json"], fake, "dry2")
+        document = json.loads(out)
+        check("dry-run --json: the plan and the preflight result are in the document",
+              code == 0 and document["mode"] == "dry-run" and any("[decide]" in step for step in document["plan"])
+              and document["preflight_problems"] == [])
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--dry-run", "--noise-report", missing], fake, "dry3")
+        check("dry-run: exit 2 when preflight fails, still writes nothing",
+              code == 2 and not os.path.exists(os.path.join(scratch, "dry3")) and not ledger)
+        fake = FakeRun()
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--dry-run", "--raise-power", "--apply-on-keep"], fake, "dryfull")
+        check("dry-run: the plan shows the raise and apply steps",
+              code == 0 and "[raise]" in err and "[apply]" in err and err.count("[measure]") == 2 and "noise-raised" in err)
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "deftask", with_task=False)
+        check("tasks: without --task the set is what rsi_replay.py classifies `replay` (--list --jsonl)",
+              code == 0 and all(run[run.index("--task") + 1] == "rsi-day-aaaa1111" for run in calls_with(fake, "--run")))
+
+        # ---- Build / measure failures --------------------------------------
+        fake = FakeRun(build_code=101)
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "buildfail")
+        check("build: a failed cargo build aborts with the log path and never reaches --run",
+              code == 2 and ledger[-1]["decision"] == "ABORT" and ledger[-1]["aborted_in"] == "build"
+              and "build.log" in ledger[-1]["reasons"][0] and not calls_with(fake, "--run"))
+        fake = FakeRun(run_codes={"candidate": 1})
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "runfail")
+        check("measure: a replay that exits non-zero is INVALID before --ab is consulted",
+              code == 2 and ledger[-1]["decision"] == "INVALID" and ledger[-1]["aborted_in"] == "measure"
+              and not calls_with(fake, "--ab"))
+
+        # ---- Guardrail during the run --------------------------------------
+        fake = FakeRun(statuses=[[], [" M src/other.rs"]])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "drift")
+        check("guardrail: a change outside measurement/loop/ during the iteration aborts",
+              code == 2 and ledger[-1]["decision"] == "ABORT" and "changed outside measurement/loop/" in ledger[-1]["reasons"][0]
+              and not calls_with(fake, "--run"))
+        fake = FakeRun(statuses=[[], []], ab_codes=[0])
+        fake.head = "h" * 40
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "headsame")
+        check("guardrail: an unchanged tree and HEAD let the iteration finish", code == 0 and ledger[-1]["decision"] == "KEEP")
+
+        # ---- Raise power ---------------------------------------------------
+        fake = FakeRun(ab_codes=[3, 0, 0, 0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--raise-power", "--max-rounds", "3"], fake, "raise")
+        noises = calls_with(fake, "--noise")
+        stamp_dir = os.path.join(scratch, "raise")
+        check("raise: INCONCLUSIVE reruns each side to --max-rounds, floor from the baseline dirs only, re-decides per round",
+              code == 0 and ledger[-1]["decision"] == "KEEP" and len(calls_with(fake, "--run")) == 6 and len(noises) == 1
+              and noises[0][noises[0].index("--noise") + 1:noises[0].index("--out")]
+              == [os.path.join(stamp_dir, "baseline"), os.path.join(stamp_dir, "baseline-r2"), os.path.join(stamp_dir, "baseline-r3")]
+              and noises[0][noises[0].index("--out") + 1] == os.path.join(stamp_dir, "noise-raised")
+              and ledger[-1]["ab_report_paths"] == [os.path.join(stamp_dir, name, "rsi_ab.json") for name in ("ab", "ab-r2", "ab-r3")]
+              and len(calls_with(fake, "--ab")) == 4
+              and all(ab[ab.index("--noise-report") + 1] == os.path.join(stamp_dir, "noise-raised")
+                      for ab in calls_with(fake, "--ab")[1:]))
+        fake = FakeRun(ab_codes=[3, 0, 3, 0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--raise-power"], fake, "raise2")
+        check("raise: a mix of PASS and INCONCLUSIVE stays INCONCLUSIVE (exit 3)",
+              code == 3 and ledger[-1]["decision"] == "INCONCLUSIVE")
+        fake = FakeRun(ab_codes=[3, 0, 1, 0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--raise-power"], fake, "raise3")
+        check("raise: any REJECT round is REJECT", code == 1 and ledger[-1]["decision"] == "REJECT")
+        fake = FakeRun(ab_codes=[3, 0, 0, 2])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--raise-power"], fake, "raise4")
+        check("raise: any INVALID round is INVALID, never KEEP", code == 2 and ledger[-1]["decision"] == "INVALID")
+        fake = FakeRun(ab_codes=[3])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "incon")
+        check("without --raise-power an INCONCLUSIVE round 1 is recorded honestly (exit 3, two replays only)",
+              code == 3 and len(calls_with(fake, "--run")) == 2 and not calls_with(fake, "--noise"))
+
+        # ---- Candidate commit ----------------------------------------------
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-commit", "HEAD~1"], fake, "commit")
+        checkouts = [(argv, cwd) for argv, cwd in fake.calls if argv[:2] == ["git", "checkout"]]
+        check("candidate: --candidate-commit is resolved, recorded, and checked out detached in the isolate",
+              code == 0 and ledger[-1]["candidate_commit"] == "c" * 40 and len(checkouts) == 1
+              and "--detach" in checkouts[0][0] and checkouts[0][0][-1] == "c" * 40
+              and checkouts[0][1] == os.path.join(scratch, "commit", "isolate"))
+
+        # ---- Usage ---------------------------------------------------------
+        def exit_code_of(argv):
+            with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    return main(argv)
+                except SystemExit as exc:
+                    return exc.code
+
+        check("usage: --max-rounds 0 and conflicting modes exit 2",
+              exit_code_of(["--max-rounds", "0"]) == 2 and exit_code_of(["--dry-run", "--iteration"]) == 2)
+    finally:
+        globals()["run"], globals()["LOOP_DIR"] = real_run, real_loop_dir
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    print(f"\n{len(failures)} failure(s)")
+    return 1 if failures else 0
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--iteration", action="store_true",
+                      help="run one complete iteration for real (the default when no other mode is given)")
+    mode.add_argument("--dry-run", action="store_true", help="print every planned command and the preflight result; write nothing")
+    mode.add_argument("--selftest", action="store_true", help="offline unit tests (mocked subprocess, no model calls, no builds)")
+    parser.add_argument("--candidate-patch", metavar="PATH", help="unified diff applied in the isolate")
+    parser.add_argument("--candidate-commit", metavar="REV", help="commit the isolate checks out (detached) before the patch")
+    parser.add_argument("--apply-on-keep", action="store_true", help="on KEEP, git apply candidate.diff to the main tree (refused when it is dirty)")
+    parser.add_argument("--raise-power", action="store_true", help="on INCONCLUSIVE, rerun each side up to --max-rounds and re-decide")
+    parser.add_argument("--max-rounds", type=int, default=3, metavar="N", help="rounds per side with --raise-power (default: %(default)s)")
+    parser.add_argument("--timeout", type=int, default=600, metavar="S", help="per-turn wall-clock limit forwarded to rsi_replay.py (default: %(default)s)")
+    parser.add_argument("--json", action="store_true", help="print the decision record as JSON on stdout")
+    parser.add_argument("--task", action="append", default=[], metavar="ID",
+                        help="task id or unique fragment, repeatable (default: every task rsi_replay.py classifies `replay`)")
+    parser.add_argument("--corpus", default=CORPUS_DIR, metavar="DIR", help="corpus directory (default: %(default)s)")
+    parser.add_argument("--noise-report", default=NOISE_DEFAULT, metavar="FILE_OR_DIR",
+                        help="rsi_noise.json or a dir holding one, the noise floor (default: %(default)s)")
+    parser.add_argument("--model", help="pass --model to the agent on both sides")
+    parser.add_argument("--agent", help="pass --agent to the agent on both sides")
+    parser.add_argument("--rsi-cmd", default=RSI_CMD_DEFAULT, help="rsi_signals launcher forwarded to rsi_replay.py (default: %(default)s)")
+    parser.add_argument("--features", default=DEFAULT_FEATURES, metavar="F1,F2",
+                        help="cargo features of the candidate build, as rust_tools/<name> (default: %(default)s; empty for none)")
+    parser.add_argument("--expect-diff", default=EXPECT_DIFF, metavar="KEY[,KEY]",
+                        help="fingerprint keys rsi_replay.py --ab may see differ (default: %(default)s)")
+    parser.add_argument("--stamp", default=datetime.now().strftime("%Y%m%d-%H%M%S"), help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return cmd_selftest()
+    if args.max_rounds < 1:
+        parser.error("--max-rounds must be at least 1")
+    if os.path.isdir(os.path.join(LOOP_DIR, args.stamp)):
+        print(f"rsi_loop: stamp already exists: {LOOP_REL}/{args.stamp}", file=sys.stderr)
+        return 2
+    if not args.task:
+        args.task = resolve_default_tasks(args.corpus)
+        if not args.task:
+            print("rsi_loop: no task classified `replay` in the corpus; pass --task", file=sys.stderr)
+            return 2
+
+    install_interrupt_handlers()
+    record = {"runs": {"baseline": [], "candidate": []}, "run_exit_codes": {}, "applied": False}
+    try:
+        pre = preflight(args, args.stamp)
+        for warning in pre["warnings"]:
+            print(f"warning: {warning}", file=sys.stderr)
+        if args.dry_run:
+            # The plan is always shown, so a failing preflight still exposes
+            # every command the iteration would have run.
+            plan = build_plan(args, pre)
+            record["plan"] = [format_step(step) for step in plan]
+            print("planned commands:", file=sys.stderr)
+            for step in plan:
+                print(f"  {format_step(step)}", file=sys.stderr)
+            if pre["problems"]:
+                record["decision"] = "ABORT"
+                record["exit_code"] = 2
+                record["aborted_in"] = "preflight"
+                record["reasons"] = pre["problems"]
+                print("preflight: the iteration would abort here (reasons below)", file=sys.stderr)
+                return finish(args, pre, record, True)
+            record["decision"] = "DRY-RUN"
+            record["exit_code"] = 0
+            record["reasons"] = ["preflight ok; nothing was executed"]
+            return finish(args, pre, record, True)
+        if pre["problems"]:
+            record["decision"] = "ABORT"
+            record["exit_code"] = 2
+            record["aborted_in"] = "preflight"
+            record["reasons"] = pre["problems"]
+            os.makedirs(guard_write(os.path.join(LOOP_DIR, args.stamp)), exist_ok=False)
+            return finish(args, pre, record, False)
+        plan = build_plan(args, pre)
+        decision = execute(args, pre, plan, record)
+        return finish(args, pre, record, False)
+    except GuardError as exc:
+        print(f"rsi_loop: guardrail: {exc}", file=sys.stderr)
+        return 2
+    except Interrupted as exc:
+        print(f"rsi_loop: interrupted by {exc}", file=sys.stderr)
+        return 128 + exc.signum
+    except Exception as exc:  # a crashed driver must not look like a decision
+        print(f"rsi_loop: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

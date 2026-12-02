@@ -90,6 +90,12 @@ impl AiConfig {
     #[cfg_attr(test, allow(dead_code))]
     pub const AGENTS_DIR: &str = "ai.agents.dir";
 
+    // ── Plugins ────────────────────────────────────────────
+    /// Installed plugin root. Each direct child is one plugin with a manifest
+    /// and conventional component directories (`skills/`, `agents/`, `commands/`,
+    /// `.mcp.json`). Defaults to `~/.config/rust_tools/plugins`.
+    pub const PLUGINS_DIR: &str = "ai.plugins.dir";
+
     // ── Agent-team optimizations ───────────────────────────
     /// Master switch for agent-team optimizations. Default false; each
     /// optimization also requires its own switch to be enabled.

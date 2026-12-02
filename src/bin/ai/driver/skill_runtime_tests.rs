@@ -1087,19 +1087,26 @@ fn system_prompt_bridges_compressed_context_recovery_via_search_overflow() {
     assert!(prompt.contains("Claims about current source or external state should be checked against that object, not the session archive"));
     assert!(prompt.contains("verbatim excerpts"));
     assert!(prompt.contains("scope=all"));
-    // Narrowing guidance: prefer scope/file_pattern over the widest search, so
-    // the model does not default to the slowest path for every query.
-    assert!(prompt.contains("narrow the search with `scope` or `file_pattern` first"));
-    assert!(prompt.contains("use `scope=all` only as a last resort"));
+    // Search-order guidance: the default scope is the starting point, and
+    // narrowing is a response to a footer that reports hidden lines or
+    // unneeded files, not a guess made before the archive root is known.
+    assert!(prompt.contains("Start at the default `scope=all`"));
+    assert!(prompt.contains(
+        "narrow with `file_pattern`, `kind` or `scope` only when the footer reports many hidden lines"
+    ));
+    assert!(
+        prompt.contains("narrowing before knowing which archive root holds the text is a guess")
+    );
+    assert!(!prompt.contains("only as a last resort"));
     // A >b marker only proves a shared CJK character pair, never that the
     // wording exists; the model must verify the full line before asserting a
     // phrase is present.
     assert!(prompt.contains("does not establish that the wording exists"));
     assert!(prompt.contains("confirm the full line with `read_file`"));
-    // The resident guidance must also state the matching mode, so a hit's
-    // casing difference from the query is never read as "absent" or as an
-    // exact-casing quote.
-    assert!(prompt.contains("Matching ignores case by default"));
+    // The casing sentence lives in the tool's MARKER_LEGEND, which is emitted
+    // with every excerpt answer; repeating it in the resident prompt would
+    // duplicate instructions across prompts.
+    assert!(!prompt.contains("Matching ignores case by default"));
 }
 
 #[test]

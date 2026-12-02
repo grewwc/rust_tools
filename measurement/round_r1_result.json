@@ -1,0 +1,90 @@
+{
+  "schema": "rsi_signals.v1",
+  "round": {
+    "round": "r1",
+    "commit": "1ad5d544",
+    "model": "unknown",
+    "notes": "first real round",
+    "manifest": "measurement/round_r1.json"
+  },
+  "generated_at": "2026-12-02T07:21:18.340420012+00:00",
+  "session_count": 1,
+  "sessions": [
+    {
+      "session": "2788a08b-1593-4fe6-bfa0-6618a8779db2",
+      "assets_dir": "/home/wangwenchao.129/.history_file.sessions/2788a08b-1593-4fe6-bfa0-6618a8779db2.assets",
+      "requests": 231,
+      "request_errors": 0,
+      "request_failures": 0,
+      "tool_calls": 310,
+      "prompt_tokens": 18068324,
+      "cached_prompt_tokens": 14244352,
+      "completion_tokens": 239149,
+      "reasoning_tokens": 153308,
+      "session_totals": {
+        "requests": 231,
+        "responses": 230,
+        "request_errors": 0,
+        "request_failures": 0,
+        "prompt_tokens": 18068324,
+        "cached_prompt_tokens": 14244352,
+        "completion_tokens": 239149,
+        "reasoning_tokens": 153308,
+        "tool_calls": 310,
+        "checks": {
+          "success": 2,
+          "failure": 0,
+          "running": 4,
+          "unknown": 2
+        },
+        "mutations": {
+          "write": 0,
+          "delete": 0
+        },
+        "tasks": {
+          "total": 23,
+          "integrated": 22
+        },
+        "unscoped_turn0_records": 6
+      },
+      "warnings": []
+    }
+  ],
+  "round_totals": {
+    "requests": 231,
+    "responses": 230,
+    "request_errors": 0,
+    "request_failures": 0,
+    "prompt_tokens": 18068324,
+    "cached_prompt_tokens": 14244352,
+    "completion_tokens": 239149,
+    "reasoning_tokens": 153308,
+    "tool_calls": 310,
+    "checks": {
+      "success": 2,
+      "failure": 0,
+      "running": 4,
+      "unknown": 2
+    },
+    "mutations": {
+      "write": 0,
+      "delete": 0
+    },
+    "tasks": {
+      "total": 23,
+      "integrated": 22
+    },
+    "unscoped_turn0_records": 6
+  },
+  "rates": {
+    "check_failure_rate": 0.0,
+    "completion_tokens_per_request": 1035.2770562770563,
+    "mutation_delete_rate": 0.0,
+    "request_error_rate": 0.0,
+    "request_failure_rate": 0.0,
+    "tool_calls_per_request": 1.341991341991342
+  },
+  "warnings": [
+    "small sample: 1 session(s) in this round; rates are noisy below 5 sessions"
+  ]
+}

@@ -1,0 +1,633 @@
+{
+  "schema": "rsi_noise.v1",
+  "generated_at": "2026-12-02T11:25:46.605712+00:00",
+  "inputs": [
+    {
+      "dir": "measurement/replay/20261202-170048",
+      "report_generated_at": "2026-12-02T09:00:48.252420+00:00",
+      "fingerprint": {
+        "prompt_sha256": {
+          "rsi-day-2d5922a0": "03e27fa20f0c4b7aaa6c699e51909a49f99ab6e29e92e23a28d357fa30e1bd69"
+        },
+        "binary_sha256": "186cd1ccc4957d4a002b6fb21362debc47a67d4f3b60064fb9a9a7e32864502b",
+        "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+        "model": null,
+        "agent": null,
+        "head": "1ad5d544c8d33f4ba0b637645275f84785c75389"
+      }
+    },
+    {
+      "dir": "measurement/replay/20261202-171250",
+      "report_generated_at": "2026-12-02T09:12:50.453658+00:00",
+      "fingerprint": {
+        "prompt_sha256": {
+          "rsi-day-2d5922a0": "03e27fa20f0c4b7aaa6c699e51909a49f99ab6e29e92e23a28d357fa30e1bd69"
+        },
+        "binary_sha256": "186cd1ccc4957d4a002b6fb21362debc47a67d4f3b60064fb9a9a7e32864502b",
+        "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+        "model": null,
+        "agent": null,
+        "head": "1ad5d544c8d33f4ba0b637645275f84785c75389"
+      }
+    },
+    {
+      "dir": "measurement/replay/20261202-191926",
+      "report_generated_at": "2026-12-02T11:19:26.987875+00:00",
+      "fingerprint": {
+        "prompt_sha256": {
+          "rsi-day-2d5922a0": "03e27fa20f0c4b7aaa6c699e51909a49f99ab6e29e92e23a28d357fa30e1bd69"
+        },
+        "binary_sha256": "186cd1ccc4957d4a002b6fb21362debc47a67d4f3b60064fb9a9a7e32864502b",
+        "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+        "model": null,
+        "agent": null,
+        "head": "1ad5d544c8d33f4ba0b637645275f84785c75389"
+      }
+    }
+  ],
+  "identical_config": true,
+  "config_differences": [],
+  "verdict": "comparable",
+  "common_tasks": [
+    "rsi-day-2d5922a0"
+  ],
+  "excluded_tasks": {},
+  "tasks": [
+    {
+      "task_id": "rsi-day-2d5922a0",
+      "metrics": [
+        {
+          "metric": "requests",
+          "n": 3,
+          "values": [
+            18,
+            15,
+            19
+          ],
+          "min": 15,
+          "max": 19,
+          "median": 18,
+          "spread": 4,
+          "spread_pct": 22.2
+        },
+        {
+          "metric": "responses",
+          "n": 3,
+          "values": [
+            18,
+            15,
+            19
+          ],
+          "min": 15,
+          "max": 19,
+          "median": 18,
+          "spread": 4,
+          "spread_pct": 22.2
+        },
+        {
+          "metric": "request_errors",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "request_failures",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "prompt_tokens",
+          "n": 3,
+          "values": [
+            753066,
+            579534,
+            957638
+          ],
+          "min": 579534,
+          "max": 957638,
+          "median": 753066,
+          "spread": 378104,
+          "spread_pct": 50.2
+        },
+        {
+          "metric": "cached_prompt_tokens",
+          "n": 3,
+          "values": [
+            639104,
+            427136,
+            694272
+          ],
+          "min": 427136,
+          "max": 694272,
+          "median": 639104,
+          "spread": 267136,
+          "spread_pct": 41.8
+        },
+        {
+          "metric": "completion_tokens",
+          "n": 3,
+          "values": [
+            20105,
+            17957,
+            27647
+          ],
+          "min": 17957,
+          "max": 27647,
+          "median": 20105,
+          "spread": 9690,
+          "spread_pct": 48.2
+        },
+        {
+          "metric": "reasoning_tokens",
+          "n": 3,
+          "values": [
+            14482,
+            14417,
+            20297
+          ],
+          "min": 14417,
+          "max": 20297,
+          "median": 14482,
+          "spread": 5880,
+          "spread_pct": 40.6
+        },
+        {
+          "metric": "tool_calls",
+          "n": 3,
+          "values": [
+            22,
+            22,
+            26
+          ],
+          "min": 22,
+          "max": 26,
+          "median": 22,
+          "spread": 4,
+          "spread_pct": 18.2
+        },
+        {
+          "metric": "checks.success",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "checks.failure",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "checks.running",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "checks.unknown",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "mutations.write",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "mutations.delete",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "tasks.total",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "tasks.integrated",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "unscoped_turn0_records",
+          "n": 3,
+          "values": [
+            36,
+            30,
+            38
+          ],
+          "min": 30,
+          "max": 38,
+          "median": 36,
+          "spread": 8,
+          "spread_pct": 22.2
+        },
+        {
+          "metric": "crashed_runs",
+          "n": 3,
+          "values": [
+            0,
+            0,
+            0
+          ],
+          "min": 0,
+          "max": 0,
+          "median": 0,
+          "spread": 0,
+          "spread_pct": null
+        },
+        {
+          "metric": "wall_seconds",
+          "n": 3,
+          "values": [
+            260.6,
+            155.4,
+            372.7
+          ],
+          "min": 155.4,
+          "max": 372.7,
+          "median": 260.6,
+          "spread": 217.29999999999998,
+          "spread_pct": 83.4
+        }
+      ]
+    }
+  ],
+  "overall": {
+    "tasks": 1,
+    "metrics": [
+      {
+        "metric": "requests",
+        "n": 3,
+        "values": [
+          18,
+          15,
+          19
+        ],
+        "min": 15,
+        "max": 19,
+        "median": 18,
+        "spread": 4,
+        "spread_pct": 22.2
+      },
+      {
+        "metric": "responses",
+        "n": 3,
+        "values": [
+          18,
+          15,
+          19
+        ],
+        "min": 15,
+        "max": 19,
+        "median": 18,
+        "spread": 4,
+        "spread_pct": 22.2
+      },
+      {
+        "metric": "request_errors",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "request_failures",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "prompt_tokens",
+        "n": 3,
+        "values": [
+          753066,
+          579534,
+          957638
+        ],
+        "min": 579534,
+        "max": 957638,
+        "median": 753066,
+        "spread": 378104,
+        "spread_pct": 50.2
+      },
+      {
+        "metric": "cached_prompt_tokens",
+        "n": 3,
+        "values": [
+          639104,
+          427136,
+          694272
+        ],
+        "min": 427136,
+        "max": 694272,
+        "median": 639104,
+        "spread": 267136,
+        "spread_pct": 41.8
+      },
+      {
+        "metric": "completion_tokens",
+        "n": 3,
+        "values": [
+          20105,
+          17957,
+          27647
+        ],
+        "min": 17957,
+        "max": 27647,
+        "median": 20105,
+        "spread": 9690,
+        "spread_pct": 48.2
+      },
+      {
+        "metric": "reasoning_tokens",
+        "n": 3,
+        "values": [
+          14482,
+          14417,
+          20297
+        ],
+        "min": 14417,
+        "max": 20297,
+        "median": 14482,
+        "spread": 5880,
+        "spread_pct": 40.6
+      },
+      {
+        "metric": "tool_calls",
+        "n": 3,
+        "values": [
+          22,
+          22,
+          26
+        ],
+        "min": 22,
+        "max": 26,
+        "median": 22,
+        "spread": 4,
+        "spread_pct": 18.2
+      },
+      {
+        "metric": "checks.success",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "checks.failure",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "checks.running",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "checks.unknown",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "mutations.write",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "mutations.delete",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "tasks.total",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "tasks.integrated",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "unscoped_turn0_records",
+        "n": 3,
+        "values": [
+          36,
+          30,
+          38
+        ],
+        "min": 30,
+        "max": 38,
+        "median": 36,
+        "spread": 8,
+        "spread_pct": 22.2
+      },
+      {
+        "metric": "crashed_runs",
+        "n": 3,
+        "values": [
+          0,
+          0,
+          0
+        ],
+        "min": 0,
+        "max": 0,
+        "median": 0,
+        "spread": 0,
+        "spread_pct": null
+      },
+      {
+        "metric": "wall_seconds",
+        "n": 3,
+        "values": [
+          260.6,
+          155.4,
+          372.7
+        ],
+        "min": 155.4,
+        "max": 372.7,
+        "median": 260.6,
+        "spread": 217.29999999999998,
+        "spread_pct": 83.4
+      }
+    ]
+  },
+  "descriptive": [
+    "responses",
+    "tasks.total",
+    "tool_calls",
+    "wall_seconds"
+  ]
+}

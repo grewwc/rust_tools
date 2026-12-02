@@ -12,6 +12,7 @@ pub mod help;
 pub mod memo;
 pub mod model;
 pub mod persona;
+pub mod plugin;
 pub mod proc;
 pub mod session;
 pub mod share;
@@ -45,6 +46,7 @@ pub use goal::try_handle_goal_command;
 pub use help::try_handle_help_command;
 pub use model::try_handle_model_command;
 pub use persona::try_handle_persona_command;
+pub use plugin::{try_handle_plugin_command, try_handle_plugin_invocation};
 pub use proc::try_handle_proc_command;
 pub use session::try_handle_clear_command;
 pub use session::try_handle_session_command;
@@ -125,6 +127,8 @@ pub fn is_local_command_start(token: &str) -> bool {
             | "models"
             | "persona"
             | "personas"
+            | "plugin"
+            | "plugins"
             | "proc"
             | "pwd"
             | "s"
@@ -417,6 +421,9 @@ pub fn try_handle_local_command(
     if try_handle_help_command(input) {
         return Ok(true);
     }
+    if try_handle_plugin_command(input)? {
+        return Ok(true);
+    }
     if try_handle_clear_command(input) {
         return Ok(true);
     }
@@ -534,6 +541,9 @@ pub fn try_handle_interactive_command(
         return Ok(true);
     }
     if try_handle_skills_command(app, input, skill_manifests)? {
+        return Ok(true);
+    }
+    if try_handle_plugin_invocation(app, input) {
         return Ok(true);
     }
     // A slash-looking invocation no handler claimed is a usage error, not a
