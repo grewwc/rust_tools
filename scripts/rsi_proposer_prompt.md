@@ -29,6 +29,14 @@ Metrics the judge compares, by class, with the run-to-run noise of this corpus w
 - `guard`: any increase is an automatic REGRESS, whatever the noise.
 - `descriptive`: reported only; it never decides.
 
+Patches earlier iterations already had measured, and the verdict each one got:
+
+{{ATTEMPTS}}
+
+Do not propose a change that would reproduce one of those patches: the judge
+refuses a patch it has already measured, so repeating one wastes the attempt.
+Propose a different change, or decline.
+
 ## Rules
 
 1. Edit only files inside this clone, your working directory. Never write
@@ -46,6 +54,11 @@ Metrics the judge compares, by class, with the run-to-run noise of this corpus w
 5. You have at most {{TIMEOUT}} seconds of wall-clock time; a timeout discards
    the proposal. A cold build of this workspace is slow (see AGENTS.md), so
    prefer a change you can check narrowly over one that needs a full build.
+6. The judge sees only the clone's `git diff`: a turn that ends in analysis
+   and no applied patch scores as nothing. Read whatever the change needs,
+   but end in one of exactly two ways: the smallest correct change applied
+   and checked, or an explicit statement that no safe change was found, with
+   the reason. A plan or a suggestion that was not applied is not a result.
 
 ## Reply
 

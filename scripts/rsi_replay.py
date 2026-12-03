@@ -35,6 +35,7 @@ isolate is removed, and the runner exits with 128 + the signal number.
 Modes
 -----
   --list                       print the classification of every task; offline
+                               (--provenance names the provenance of every row)
   --dry-run --task ID [...]    validate the wiring offline: corpus hashes,
                                binary, session ids, and a create/check/remove
                                probe of the clone isolate; no model call
@@ -66,6 +67,22 @@ Classification (embedded below as CLASSIFICATION)
                 corpus does not carry (URL behind auth, a document, a logid)
 `replay_class` in the corpus is a keyword heuristic; the table here is a
 reading of the prompt text and overrides it where the two disagree.
+
+Every id the table does not list is derived from the task's frozen record
+(`derive_classification`; first match wins, and anything missing or
+contradictory ends in `unreplayable`, never `replay`):
+  source_profile.session_totals.mutations.write or .delete > 0     unsafe
+  source_profile.warnings names a missing mutation_log.jsonl       unreplayable
+  asset_deps is not empty                                          degraded
+  replay_class is knowledge or local_repo (and has_urls is false)  replay
+  anything else (external, mixed, an unknown class)                unreplayable
+`mutations` counts the source session's mutation log entries (the write and
+patch tools); a shell command that mutates leaves no entry, and a missing log
+leaves the counters at zero without proving anything. No frozen field declares
+a daemon or an external side effect. A row's `provenance` is `hand-reviewed`
+or `derived`: `--list --jsonl` prints it on every derived row, and on every
+row with --provenance (a hand-reviewed row otherwise keeps its legacy shape,
+so the 16-task corpus lists byte-identically).
 
 Report (rsi_replay.v0), written to --out
 ----------------------------------------
@@ -343,6 +360,19 @@ CLASSIFICATION = {
                   "writes and 1 delete.",
     },
 }
+
+# Provenance of a classification row: CLASSIFICATION, or the frozen record.
+HAND_REVIEWED = "hand-reviewed"
+DERIVED = "derived"
+# The `replay_class` values rsi_corpus.py assigns.
+REPLAY_CLASSES = ("external", "knowledge", "local_repo", "mixed")
+# ...and the ones whose prompt carries no external token, so the prompt plus
+# the isolate suffice as far as the frozen record can tell.
+SELF_CONTAINED_CLASSES = ("knowledge", "local_repo")
+# The source session's mutation log. rsi_signals counts its entries into
+# `mutations` and, when the file is absent, leaves the counters at zero and
+# reports the file as missing under `warnings`.
+MUTATION_LOG = "mutation_log.jsonl"
 
 
 # ---------------------------------------------------------------------------
@@ -866,8 +896,91 @@ def load_corpus(corpus_dir):
     }
 
 
+def is_count(value):
+    """A non-negative integer that is not a bool."""
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def missing_mutation_log(warnings):
+    """True when `source_profile.warnings` reports the mutation log as absent."""
+    return any(isinstance(warning, str) and warning.startswith("missing ") and warning.endswith(MUTATION_LOG)
+               for warning in warnings or [])
+
+
+def derive_classification(task):
+    """The classification row of a task CLASSIFICATION does not list, read off
+    its frozen record alone: never the session store, never the id or title.
+
+    First match wins (see "Classification" in the module docstring). Every way
+    the evidence can be missing or contradictory ends in `unreplayable`:
+      mutations.write or mutations.delete > 0        unsafe
+      warnings name a missing mutation_log.jsonl     unreplayable
+      asset_deps is not empty                        degraded
+      replay_class is knowledge or local_repo        replay
+      anything else                                  unreplayable
+    `mutations` counts the entries of the session's mutation log by `op`: the
+    file writes and patches of the write / patch tools. A shell command that
+    mutates (rm, git checkout, sed -i) leaves no entry, so a zero means "no
+    tool-mediated write was logged", not "read-only". When the log file itself
+    is missing the counters are zero by construction, which is why that case
+    is refused rather than read as a zero. No frozen field declares a daemon
+    or an external side effect (a service started in the source session leaves
+    no trace in `session_totals`); only a hand review catches one. An
+    attachment is `degraded` whether or not the corpus archived it: the replay
+    passes the prompt text alone, so the image never reaches the turn.
+    """
+    needs_image = bool(task.get("asset_deps"))
+
+    def row(verdict, reason, mutating=False, self_contained=False):
+        return {"mutating": mutating, "self_contained": self_contained, "needs_image": needs_image,
+                "verdict": verdict, "reason": reason}
+
+    def refuse(reason):
+        return row("unreplayable", reason)
+
+    profile = task.get("source_profile")
+    if not isinstance(profile, dict):
+        return refuse("source_profile is missing, so nothing frozen shows whether the session mutated")
+    totals = profile.get("session_totals")
+    mutations = totals.get("mutations") if isinstance(totals, dict) else None
+    if not isinstance(mutations, dict):
+        return refuse("source_profile.session_totals.mutations is missing, so nothing frozen shows "
+                      "whether the session mutated")
+    writes, deletes = mutations.get("write"), mutations.get("delete")
+    if not (is_count(writes) and is_count(deletes)):
+        return refuse("source_profile.session_totals.mutations is not a pair of counts "
+                      f"(write={writes!r}, delete={deletes!r})")
+    if writes or deletes:
+        return row("unsafe", f"the source session logged {writes} write(s) and {deletes} delete(s)",
+                   mutating=True)
+    if missing_mutation_log(profile.get("warnings")):
+        return refuse("source_profile.warnings reports a missing mutation log, so the zero mutation "
+                      "counters do not vouch for a read-only session")
+    deps = task.get("asset_deps") or []
+    if deps:
+        archived = {record.get("path") for record in task.get("asset_files") or [] if isinstance(record, dict)}
+        lost = [str(dep) for dep in deps if dep not in archived]
+        if lost:
+            return row("degraded", "asset dependency not archived in the corpus: " + ", ".join(lost))
+        return row("degraded", "needs an attachment the corpus archived but the replay does not pass to "
+                               "the turn: " + ", ".join(str(dep) for dep in deps))
+    replay_class = task.get("replay_class")
+    if replay_class in SELF_CONTAINED_CLASSES:
+        if task.get("has_urls"):
+            return refuse(f"replay_class is {replay_class} but the prompt carries a URL")
+        return row("replay", f"no tool-mediated write was logged and replay_class is {replay_class}",
+                   self_contained=True)
+    if replay_class in REPLAY_CLASSES:
+        return refuse(f"replay_class is {replay_class}: the prompt names something outside the isolate")
+    return refuse(f"replay_class is {replay_class!r}, which is not one of " + ", ".join(REPLAY_CLASSES))
+
+
 def classify(task):
-    entry = dict(CLASSIFICATION[task["task_id"]])
+    """The classification row of one task: CLASSIFICATION when it lists the id
+    (authoritative, whatever the record says), else the derived verdict."""
+    hand = CLASSIFICATION.get(task["task_id"])
+    entry = dict(hand) if hand is not None else derive_classification(task)
+    entry["provenance"] = HAND_REVIEWED if hand is not None else DERIVED
     entry["task_id"] = task["task_id"]
     entry["tier"] = task["tier"]
     entry["replay_class"] = task["replay_class"]
@@ -876,12 +989,24 @@ def classify(task):
     return entry
 
 
+def list_row(task, with_provenance):
+    """One --list row. A hand-reviewed row keeps its legacy shape (no
+    `provenance` key) unless --provenance is given, so the 16-task corpus lists
+    byte-identically; a derived row always names its provenance."""
+    row = classify(task)
+    if row["provenance"] == HAND_REVIEWED and not with_provenance:
+        del row["provenance"]
+    return row
+
+
 def cmd_list(tasks, args):
     if args.jsonl:
         for task in tasks:
-            print(json.dumps(classify(task), ensure_ascii=False, sort_keys=True))
+            print(json.dumps(list_row(task, args.provenance), ensure_ascii=False, sort_keys=True))
         return 0
-    header = f"{'task_id':20s} {'tier':4s} {'class':10s} {'urls':4s} {'img':3s} {'mut':3s} {'self':4s} {'verdict':12s} reason"
+    provenance = f" {'prov':13s}" if args.provenance else ""
+    header = (f"{'task_id':20s} {'tier':4s} {'class':10s} {'urls':4s} {'img':3s} {'mut':3s} {'self':4s} "
+              f"{'verdict':12s}{provenance} reason")
     print(header)
     print("-" * len(header))
     for task in tasks:
@@ -892,8 +1017,9 @@ def cmd_list(tasks, args):
             "Y" if row["mutating"] else "-",
             "Y" if row["self_contained"] else "-",
         )
+        provenance = f" {row['provenance']:13s}" if args.provenance else ""
         print(f"{row['task_id']:20s} {row['tier']:4s} {row['replay_class']:10s} "
-              f"{flags[0]:4s} {flags[1]:3s} {flags[2]:3s} {flags[3]:4s} {row['verdict']:12s} {row['reason']}")
+              f"{flags[0]:4s} {flags[1]:3s} {flags[2]:3s} {flags[3]:4s} {row['verdict']:12s}{provenance} {row['reason']}")
     counts = Counter(classify(task)["verdict"] for task in tasks)
     print()
     print("verdicts: " + ", ".join(f"{name}={counts.get(name, 0)}" for name in VERDICTS))
@@ -1198,7 +1324,7 @@ def cmd_dry_run(tasks, args):
         session_id = session_id_for(task["task_id"], args.stamp)
         if session_exists(session_id):
             raise SystemExit(f"session id already exists: {session_id}")
-        print(f"\n[{row['task_id']}] verdict={row['verdict']} session={session_id}")
+        print(f"\n[{row['task_id']}] verdict={row['verdict']} provenance={row['provenance']} session={session_id}")
         print(f"  isolate: git clone --local --no-hardlinks --no-checkout <repo> <$TMPDIR>/{task['task_id']}; "
               f"git checkout --detach {probe['head'][:12]}; git remote remove origin")
         print(f"  turn:    {args.a_cmd} --session {session_id} <prompt, {task['prompt_chars']} chars> "
@@ -1220,6 +1346,8 @@ def replay_task(task, args, out_dir, binary):
     stderr_path = os.path.join(out_dir, f"{task['task_id']}.stderr.txt")
     isolate = Isolate(task["task_id"])
     result = {"task_id": task["task_id"], "tier": task["tier"], "verdict": row["verdict"],
+              # Where the verdict came from; `provenance` further down is the replay session's.
+              "classification_provenance": row["provenance"], "classification_reason": row["reason"],
               "session_id": session_id, "prompt_sha256": task["prompt_sha256"]}
     try:
         result["isolate"] = {
@@ -1302,7 +1430,11 @@ def write_summary(report, path):
             f"{totals.get('tool_calls', '-')} | {totals.get('request_errors', '-')} | {totals.get('request_failures', '-')} | "
             f"{mutations.get('write', '-')}/{mutations.get('delete', '-')} | {t.get('replay', '-')}/{t.get('baseline', '-')}/{t.get('equal', '-')} |")
     for result in report["tasks"]:
-        lines += ["", f"### {result['task_id']}", ""]
+        lines += ["", f"### {result['task_id']}", "",
+                  # A report written before the provenance was recorded came from
+                  # CLASSIFICATION alone.
+                  f"- classification [{result.get('classification_provenance', 'hand-reviewed')}]: "
+                  f"{result.get('classification_reason', '-')}", ""]
         if result.get("replay_error"):
             lines += [f"no signals: {result['replay_error']}", ""]
             continue
@@ -1360,7 +1492,9 @@ def cmd_run(tasks, args):
         try:
             result = replay_task(task, args, out_dir, binary)
         except Exception as exc:  # keep going: one failed task must not lose the others
-            result = {"task_id": task["task_id"], "verdict": classify(task)["verdict"],
+            row = classify(task)
+            result = {"task_id": task["task_id"], "verdict": row["verdict"],
+                      "classification_provenance": row["provenance"], "classification_reason": row["reason"],
                       "session_id": session_id_for(task["task_id"], args.stamp),
                       "replay": None, "replay_error": f"{type(exc).__name__}: {exc}"}
         report["tasks"].append(result)
@@ -1939,6 +2073,107 @@ def cmd_selftest(args):
     check("every prompt hash matches its text",
           all(task["prompt_sha256"] == hashlib.sha256(task["prompt"].encode("utf-8")).hexdigest() for task in corpus_tasks))
 
+    # Derived classification: a task CLASSIFICATION does not list is read off
+    # its frozen record, and every gap in that record fails closed.
+    def profile(write=0, delete=0, warnings=()):
+        return {"schema": "rsi_signals.v1", "generated_at": None, "warnings": list(warnings),
+                "session_totals": {"mutations": {"write": write, "delete": delete}}}
+
+    def unlisted(task_id="rsi-day-cccc3333", **fields):
+        task = {"task_id": task_id, "tier": "day", "title": "irrelevant", "replay_class": "knowledge",
+                "has_urls": False, "asset_deps": [], "source_profile": profile()}
+        task.update(fields)
+        return task
+
+    def derived(task):
+        row = classify(task)
+        return row["verdict"], row["provenance"], row["reason"]
+
+    plain = classify(unlisted())
+    check("derive: an unlisted id resolves to replay, with a reason and provenance derived",
+          derived(unlisted()) == ("replay", DERIVED, "no tool-mediated write was logged and replay_class is knowledge")
+          and plain["mutating"] is False and plain["self_contained"] is True and plain["needs_image"] is False)
+    check("derive: local_repo is replay too; external and mixed are unreplayable",
+          classify(unlisted(replay_class="local_repo"))["verdict"] == "replay"
+          and [classify(unlisted(replay_class=name))["verdict"] for name in ("external", "mixed")]
+          == ["unreplayable"] * 2
+          and "outside the isolate" in classify(unlisted(replay_class="mixed"))["reason"])
+    writer = classify(unlisted(source_profile=profile(write=3)))
+    deleter = classify(unlisted(source_profile=profile(delete=1), replay_class="external"))
+    check("derive: a logged write or delete is unsafe and mutating, whatever the class",
+          writer["verdict"] == "unsafe" and writer["mutating"] is True and writer["self_contained"] is False
+          and writer["reason"] == "the source session logged 3 write(s) and 0 delete(s)"
+          and deleter["verdict"] == "unsafe" and deleter["mutating"] is True)
+    no_profile = classify(unlisted(source_profile=None))
+    no_totals = classify(unlisted(source_profile={"schema": "rsi_signals.v1", "warnings": []}))
+    text_count = unlisted(source_profile=profile())
+    text_count["source_profile"]["session_totals"]["mutations"]["write"] = "0"
+    negative = classify(unlisted(source_profile=profile(delete=-1)))
+    check("derive: a missing profile, missing mutations or a malformed counter is unreplayable, never replay",
+          [row["verdict"] for row in (no_profile, no_totals, classify(text_count), negative)]
+          == ["unreplayable"] * 4
+          and all(row["provenance"] == DERIVED and row["reason"] for row in (no_profile, no_totals))
+          and "source_profile is missing" in no_profile["reason"]
+          and "not a pair of counts" in classify(text_count)["reason"])
+    no_log = classify(unlisted(source_profile=profile(warnings=["missing <assets>/mutation_log.jsonl"])))
+    other_warning = classify(unlisted(source_profile=profile(warnings=["missing <assets>/stream_outcomes.jsonl"])))
+    check("derive: a missing mutation log refuses the zero counters; an unrelated warning does not",
+          no_log["verdict"] == "unreplayable" and "missing mutation log" in no_log["reason"]
+          and other_warning["verdict"] == "replay")
+    image = "attachments/2ba1ff4b-8f7c-47e9-a0e3-14b1a20fd716/image.png"
+    archived = classify(unlisted(asset_deps=[image], asset_files=[{"path": image, "sha256": "ab" * 32, "bytes": 1}]))
+    lost = classify(unlisted(asset_deps=[image]))
+    check("derive: an attachment is degraded whether archived or not, and sets needs_image",
+          archived["verdict"] == lost["verdict"] == "degraded"
+          and "does not pass to the turn" in archived["reason"] and "not archived" in lost["reason"]
+          and archived["needs_image"] is True and lost["needs_image"] is True
+          and archived["mutating"] is False and archived["self_contained"] is False)
+    check("derive: an unknown or missing class is unreplayable; a self-contained class with a URL is contradictory",
+          classify(unlisted(replay_class="mystery"))["verdict"] == "unreplayable"
+          and "not one of" in classify(unlisted(replay_class="mystery"))["reason"]
+          and classify(unlisted(replay_class=None))["verdict"] == "unreplayable"
+          and classify(unlisted(has_urls=True))["verdict"] == "unreplayable"
+          and "carries a URL" in classify(unlisted(has_urls=True))["reason"])
+    check("derive: the id and the title are not read",
+          classify(unlisted(task_id="rsi-week-ffff0000", title="delete every file on this machine"))["verdict"] == "replay")
+    hand = next(task for task in corpus_tasks if task["task_id"] == "rsi-day-049f9fb9")
+    check("hand entry still wins: 5 logged writes do not make a hand-reviewed replay unsafe",
+          classify(hand)["verdict"] == "replay" and classify(hand)["provenance"] == HAND_REVIEWED
+          and derive_classification(hand)["verdict"] == "unsafe")
+
+    # --list: a hand-reviewed corpus keeps its legacy row shape, and
+    # --provenance names the provenance of every row.
+    def list_rows(extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = main(["--list", "--jsonl", "--corpus", os.path.join(REPO_ROOT, "measurement", "corpus"), *extra])
+        return code, [json.loads(line) for line in out.getvalue().splitlines()]
+
+    legacy_keys = {"has_urls", "mutating", "needs_image", "reason", "replay_class", "self_contained",
+                   "task_id", "tier", "verdict"}
+    code, rows = list_rows([])
+    code_prov, rows_prov = list_rows(["--provenance"])
+    check("list: a hand-reviewed corpus keeps its legacy row shape; --provenance names every row",
+          code == 0 and len(rows) == 16 and all(set(row) == legacy_keys for row in rows)
+          and code_prov == 0 and all(row["provenance"] == HAND_REVIEWED for row in rows_prov)
+          and [{k: v for k, v in row.items() if k != "provenance"} for row in rows_prov] == rows
+          and exit_code_of(["--provenance", "--selftest"]) == 2)
+
+    # Every corpus under measurement/ resolves, hand-reviewed or derived, and
+    # every row keeps the table's invariants.
+    corpora = [load_corpus(os.path.dirname(path))[0]
+               for path in sorted(glob.glob(os.path.join(REPO_ROOT, "measurement", "corpus*", "tasks.jsonl")))]
+    every_row = [classify(task) for tasks in corpora for task in tasks]
+    check("every task of every measurement/corpus* resolves to a known verdict, a reason and a provenance",
+          bool(corpora) and all(row["verdict"] in VERDICTS and row["reason"]
+                                and row["provenance"] in (HAND_REVIEWED, DERIVED) for row in every_row))
+    check("every row keeps the table's invariants: unsafe is mutating, replay is non-mutating and "
+          "self-contained, needs_image follows asset_deps",
+          all(row["mutating"] for row in every_row if row["verdict"] == "unsafe")
+          and all(not row["mutating"] and row["self_contained"] for row in every_row if row["verdict"] == "replay")
+          and all(row["needs_image"] == bool(task.get("asset_deps"))
+                  for tasks in corpora for task in tasks for row in (classify(task),)))
+
     # Launcher normalization: a str is one argv element (the path may contain
     # spaces), a list or tuple is copied, and an empty launcher is refused.
     check("launcher: a str is one argv element",
@@ -2065,7 +2300,13 @@ def main(argv=None):
     parser.add_argument("--baseline-turn", type=int, metavar="N",
                         help="also read turn N of the source session as a narrower baseline (while it exists)")
     parser.add_argument("--jsonl", action="store_true", help="with --list: one JSON object per task")
+    parser.add_argument("--provenance", action="store_true",
+                        help="with --list: name the provenance of every row (a hand-reviewed row otherwise keeps "
+                             "its legacy shape)")
     args = parser.parse_args(argv)
+
+    if args.provenance and not args.list:
+        parser.error("--provenance goes with --list")
 
     # --noise and --ab read finished reports only: neither needs the corpus.
     if args.ab is not None:

@@ -12,13 +12,14 @@ assets directory (see --assets-dir); every other attachment is a name only.
 
 Modes
 -----
-  --dump --out <FILE> (--days N | --since YYYY-MM-DD | --until YYYY-MM-DD)
+  --dump --out <FILE> [--days N | --since YYYY-MM-DD | --until YYYY-MM-DD]
           [--store <dir>] [--tier day|week] [--merge] [--exclude <id>]...
-          [--signals-bin <path> | --no-profile]
+          [--exclude-self <id>]... [--signals-bin <path> | --no-profile]
       Scan the session store read-only and write a fresh `rsi_corpus_source.v1`
-      dump: no model call, no `a` binary, no wall clock in the output. The
-      window, the merge and the determinism contract are in "Session store
-      dump" below.
+      dump: no model call, no `a` binary, no wall clock in the output. Every
+      session is dumped by default; a window only narrows the scan. The
+      window, the dedup, the merge and the determinism contract are in
+      "Session store dump" below.
   --build <source.json> --out <dir> [--profile <round.json> | --profile-from-corpus <dir>] [--assets-dir <dir>]
       Write <dir>/tasks.jsonl and <dir>/manifest.json. Each task's
       `source_profile` is the one frozen in its dump entry when it carries one;
@@ -61,24 +62,26 @@ Store layout (the runtime's placement rule, `session_history_file` /
   <store>/<id>.assets   the signal files rsi_signals reads (stream_outcomes
                         .jsonl, mutation_log.jsonl, context-checkpoints/) and
                         the attachments
-Only `<uuid>.sqlite` files are candidates (task ids derive from a UUID); every
-other `*.sqlite` (`<id>.proc-N`, `dc-discuss-*`) is ignored and counted. The
+`<uuid>.sqlite` files are candidates (task ids derive from a UUID), and so are
+the RSI loop's proposer sessions (`rsi-propose*.sqlite`), which are listed
+under `excluded` and never become tasks; every other `*.sqlite` (`<id>.proc-N`,
+`dc-discuss-*`) is ignored and counted. The
 default store is ~/.history_file.sessions; a custom configW `history_file`
 needs `--store <parent>/<stem>.sessions`. Databases are opened with sqlite
 `mode=ro`: the database file is never written. SQLite may create the
 `-shm`/`-wal` sidecars beside a WAL-mode database that lacks them, exactly as
 the runtime's own read-only opens do.
 
-Window. A session is dated by its last message: `session_date` is that
-message's time in local time as `YYYY-MM-DD HH:MM`, the value the runtime's
-session list shows.
+Window (optional). A session is dated by its last message: `session_date` is
+that message's time in local time as `YYYY-MM-DD HH:MM`, the value the
+runtime's session list shows. Without a window flag every session in the
+store is scanned, whatever its date; a window only narrows the scan:
   --days N      last message dated today or the previous N-1 calendar days
   --since DAY   last message dated on or after DAY (local midnight)
   --until DAY   last message dated on or before DAY
-At least one of --days / --since / --until is required; --days and --since are
-mutually exclusive. A relative window moves with the calendar, so for a
-reproducible window use --since/--until; the resolved window is recorded in
-`selection_policy`.
+--days and --since are mutually exclusive. A relative window moves with the
+calendar, so for a reproducible window use --since/--until; the resolved
+window (or "no window") is recorded in `selection_policy`.
 
 Per task (the first real user message only, verbatim):
   session, session_date, title (meta.session_title, "" when absent),
@@ -97,13 +100,37 @@ Per task (the first real user message only, verbatim):
 "Real" is the runtime's own rule (`read_session_origin_sqlite`): user rows
 whose reasoning_content is "runtime-origin:synthetic-user:v1" (side-notes,
 handoffs, image follow-ups), preserved-content stubs, blank text and
-attachment-only messages are skipped. Sessions in the window without a usable
-prompt are listed under `excluded` ({session, session_date, title,
-session_messages, reason}); a session with no messages has no date and is
-outside every window; a database that cannot be read is skipped with a warning
-on stderr. --exclude <id> (repeatable) lists a session under `excluded` without
-reading its prompt. Tasks are ordered by (tier, session_date, session),
-exclusions by (session_date, session).
+attachment-only messages are skipped. The prompt is read from the
+messages.content column itself, so the session tool's per-message display cap
+never applies and no truncated prompt can reach the dump. A session without a
+usable first user message fails closed: it is skipped and listed under
+`excluded` ({session, session_date, title, session_messages, reason}). Without
+a window that includes a session with no messages (session_date "", reason
+"no user message"); with a window such a session has no date and is outside
+every window. A database that cannot be read is skipped with a warning on
+stderr. --exclude <id> (repeatable) lists a session under `excluded` without
+reading its prompt.
+
+Self-referential sessions (never tasks). A session that refers to the RSI loop
+itself grows while it is being measured or names the loop's own measurement
+paths, so it can never be a stable replay task. Two rules, both applied before
+the prompt is read and both recorded in `excluded` with a reason naming the
+rule: a proposer session (id starts with PROPOSER_SESSION_PREFIX, the prefix
+scripts/rsi_loop.py names its proposer sessions with) and every id given by
+--exclude-self <id> (repeatable): the session running the loop itself, which
+nothing in the store distinguishes. A finished RSI work session is not
+self-referential and stays a task.
+
+First-prompt dedup (global). Two sessions with a byte-identical first prompt
+are one task: a fork copies the parent's messages and the store records no
+fork parent, so prompt identity is the only self-contained signal (two
+unrelated sessions that happen to share a first prompt are deduped the same
+way). Walking the scanned sessions in (session_date, session) order, the first
+one with a given prompt keeps the task and every later one is listed under
+`excluded` with a reason naming the keeper. The rule is global across the
+whole dump, not per tier, and applies to the fresh scan only, so a --merge
+never drops an archived task. Tasks are ordered by (tier, session_date,
+session), exclusions by (session_date, session).
 
 `rsi_signals` derives its sessions root as `<parent>/<stem>.sessions` beside
 the configW `history_file`, so the dump points it at --store through a
@@ -247,8 +274,16 @@ DUMP_EXTRACTOR = (
     "for session_totals; no model call")
 # Appended once to `selection_policy` by --merge (the key makes it idempotent).
 MERGE_NOTE_KEY = "; merged in place with --merge"
+# The window label of a --dump run without --days / --since / --until.
+ALL_SESSIONS_LABEL = "all sessions (no window)"
 # The keys an `excluded` entry carries (the shape of the archived dump).
 EXCLUDED_KEYS = ("session", "session_date", "title", "session_messages", "reason")
+# Runner-owned session id prefix of the RSI loop's proposer. scripts/rsi_loop.py
+# names its proposer sessions with it and imports it from here, so the loop and
+# this builder cannot drift: a proposer session holds the rendered proposal
+# prompt and the edits made inside the isolate, so it refers to the loop itself
+# and is never a stable replay task (see self_reference_reason).
+PROPOSER_SESSION_PREFIX = "rsi-propose"
 # Stand-in for `rsi_signals round` in the selftest: resolves the sessions root
 # from the configW `history_file` like the real binary, fails the whole round
 # on a session without an assets dir, counts the stream_outcomes lines and
@@ -793,11 +828,12 @@ def parse_day(text: str, flag: str) -> datetime.date:
 def resolve_window(args: argparse.Namespace) -> Tuple[
         Optional[datetime.date], Optional[datetime.date], str]:
     """Returns (since, until, label): the local calendar days a session's last
-    message must fall into; a bound is None when the window is open there."""
+    message must fall into; a bound is None when the window is open there, and
+    both are None when no window flag was given (every session, the default)."""
     if args.days is not None and args.since is not None:
         fail("--days and --since are mutually exclusive")
     if args.days is None and args.since is None and args.until is None:
-        fail("--dump needs a window: --days N, --since YYYY-MM-DD or --until YYYY-MM-DD")
+        return None, None, ALL_SESSIONS_LABEL
     if args.days is not None:
         if args.days < 1:
             fail(f"--days must be at least 1, got {args.days}")
@@ -900,11 +936,38 @@ def read_first_prompt(con: sqlite3.Connection) -> Dict[str, Any]:
     return {"reason": f"no usable first user message ({users} user row(s): {detail})"}
 
 
+def is_proposer_session(session: str) -> bool:
+    """True for a session id the RSI loop gave its proposer (any case: the
+    store treats two ids that differ only in case as one session)."""
+    return session.lower().startswith(PROPOSER_SESSION_PREFIX)
+
+
+def self_reference_reason(session: str, self_ids: set) -> Optional[str]:
+    """The `excluded` reason of a structurally self-referential session, else
+    None. Such a session refers to the RSI loop itself, so it grows while it is
+    being measured or names the loop's own measurement paths, and it can never
+    be a stable replay task: a proposer session (is_proposer_session) or a
+    session named by --exclude-self. The structural rule is reported first."""
+    key = session.lower()
+    if key.startswith(PROPOSER_SESSION_PREFIX):
+        return (f"self-referential session: a proposer session of the RSI loop (id starts with "
+                f"'{PROPOSER_SESSION_PREFIX}'), holding the rendered proposal prompt and the edits "
+                "made inside the isolate")
+    if key in self_ids:
+        return ("self-referential session: named by --exclude-self (the session running the RSI "
+                "loop itself: it grows while it is measured and references the loop's own "
+                "measurement paths)")
+    return None
+
+
 def read_session(store: str, session: str, since: Optional[datetime.date],
-                 until: Optional[datetime.date], excluded_ids: set) -> Dict[str, Any]:
+                 until: Optional[datetime.date], excluded_ids: set,
+                 self_ids: set) -> Dict[str, Any]:
     """One session's record: the fields every listed session carries, then
     either the first prompt (a task), a `reason` (excluded) or an `error`
-    (unreadable: skipped with a warning, never listed in the dump)."""
+    (unreadable: skipped with a warning, never listed in the dump). A
+    self-referential session (self_reference_reason) and a --exclude id are
+    listed without reading the prompt."""
     record: Dict[str, Any] = {"session": session}
     try:
         con = open_read_only(os.path.join(store, session + ".sqlite"))
@@ -922,14 +985,20 @@ def read_session(store: str, session: str, since: Optional[datetime.date],
         record["session_messages"] = count
         record["session_date"] = format_session_date(last) if last is not None else ""
         day = record["session_date"][:10]
-        record["in_window"] = bool(day) and (since is None or day >= since.isoformat()) \
-            and (until is None or day <= until.isoformat())
+        # Without a window every session is scanned, including one with no
+        # messages (no date), which then fails closed under `excluded`.
+        record["in_window"] = (since is None and until is None) or (
+            bool(day) and (since is None or day >= since.isoformat())
+            and (until is None or day <= until.isoformat()))
         if not record["in_window"]:
             return record
         try:
             row = con.execute("SELECT value FROM meta WHERE key = 'session_title'").fetchone()
             record["title"] = row[0] if row is not None and isinstance(row[0], str) else ""
-            if session.lower() in excluded_ids:
+            self_reason = self_reference_reason(session, self_ids)
+            if self_reason is not None:
+                record["reason"] = self_reason
+            elif session.lower() in excluded_ids:
                 record["reason"] = "excluded by --exclude"
             else:
                 record.update(read_first_prompt(con))
@@ -943,15 +1012,17 @@ def read_session(store: str, session: str, since: Optional[datetime.date],
 def scan_store(store: str) -> Tuple[List[str], int]:
     """Returns (sorted session ids, number of other `*.sqlite` files ignored).
 
-    Only `<uuid>.sqlite` stems are candidates. Two files whose stems differ
-    only by case are one session for the runtime, so they are refused."""
+    Candidates are `<uuid>.sqlite` stems and the RSI loop's proposer sessions
+    (is_proposer_session), which read_session lists under `excluded` and never
+    turns into a task. Two files whose stems differ only by case are one
+    session for the runtime, so they are refused."""
     ids: Dict[str, str] = {}
     ignored = 0
     for name in sorted(os.listdir(store)):
         if not name.endswith(".sqlite"):
             continue
         stem = name[:-len(".sqlite")]
-        if not SESSION_RE.match(stem):
+        if not SESSION_RE.match(stem) and not is_proposer_session(stem):
             ignored += 1
             continue
         key = stem.lower()
@@ -1021,22 +1092,70 @@ def snapshot_session_totals(store: str, sessions: List[str], signals_bin: str) -
 
 
 def dump_selection_policy(tier: str, label: str, no_profile: bool) -> str:
-    policy = ("rsi_corpus.py --dump: every session whose last message is dated in the "
-              f"window {label} (local time), first real user message only, verbatim; "
-              f"tier={tier} for every task; sessions without a usable prompt are listed "
-              "under excluded")
+    if label == ALL_SESSIONS_LABEL:
+        scope = "every session in the store, no window (all <uuid>.sqlite databases, whatever their date)"
+        excluded = ("sessions without a usable first user message, including sessions with no "
+                    "messages, are listed under excluded with the reason")
+    else:
+        scope = (f"every session in the store whose last message is dated in the window {label} "
+                 "(local time)")
+        excluded = "sessions in the window without a usable first user message are listed under excluded with the reason"
+    policy = ("rsi_corpus.py --dump: " + scope
+              + "; first real user message only, verbatim, read from the messages.content column "
+                "(the session tool's display cap does not apply)"
+              + f"; tier={tier} for every task"
+              + "; tasks ordered by (tier, session_date, session)"
+              + "; first-prompt dedup is global across the whole dump, not per tier: the first "
+                "session in that order with a given prompt keeps the task and every later session "
+                "with a byte-identical first prompt is listed under excluded naming the keeper"
+              + "; self-referential sessions are listed under excluded with the reason and never "
+                f"become tasks: proposer sessions (id starts with '{PROPOSER_SESSION_PREFIX}') and "
+                "the sessions named by --exclude-self"
+              + "; " + excluded)
     if no_profile:
         return policy + "; source_profile is null for every task (--no-profile)"
     return policy + "; source_profile frozen by one rsi_signals round at dump time"
 
 
+def dedup_first_prompts(entries: List[Dict[str, Any]],
+                        tier: str) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Returns (keepers, duplicate exclusions) over the scanned tasks.
+
+    Global over the whole scan, in (session_date, session) order: the first
+    session with a given prompt keeps the task and every later one with a
+    byte-identical prompt becomes an exclusion naming the keeper. A fork
+    copies the parent's messages and the store records no fork parent, so
+    prompt identity is the only self-contained signal; two unrelated sessions
+    that happen to share a first prompt are deduped the same way."""
+    keepers: Dict[str, Dict[str, Any]] = {}
+    kept: List[Dict[str, Any]] = []
+    duplicates: List[Dict[str, Any]] = []
+    for entry in sorted(entries, key=lambda e: (e["session_date"], e["session"].lower())):
+        digest = sha256_bytes(entry["prompt"].encode("utf-8"))
+        keeper = keepers.get(digest)
+        if keeper is None:
+            keepers[digest] = entry
+            kept.append(entry)
+            continue
+        duplicates.append({
+            "session": entry["session"],
+            "session_date": entry["session_date"],
+            "title": entry["title"],
+            "session_messages": entry["session_messages"],
+            "reason": (f"first prompt duplicates {keeper['session']} "
+                       f"({derive_task_id(tier, keeper['session'])}); one task per prompt"),
+        })
+    return kept, duplicates
+
+
 def build_dump(entries: List[Dict[str, Any]], exclusions: List[Dict[str, Any]], tier: str,
                label: str, profiles: Optional[Dict[str, Dict[str, Any]]],
                no_profile: bool) -> Dict[str, Any]:
-    """The fresh dump from the in-window records; `extracted_at` is stamped by
+    """The fresh dump from the scanned records; `extracted_at` is stamped by
     the caller once the task list is final."""
+    kept, duplicates = dedup_first_prompts(entries, tier)
     tasks = []
-    for entry in entries:
+    for entry in kept:
         task: Dict[str, Any] = {
             "tier": tier,
             "session": entry["session"],
@@ -1065,6 +1184,7 @@ def build_dump(entries: List[Dict[str, Any]], exclusions: List[Dict[str, Any]], 
             }
         tasks.append(task)
     excluded = [{key: entry[key] for key in EXCLUDED_KEYS} for entry in exclusions]
+    excluded.extend(duplicates)
     return {
         "schema": SOURCE_SCHEMA,
         "extracted_at": "",
@@ -1173,13 +1293,24 @@ def cmd_dump(args: argparse.Namespace) -> int:
         if not SESSION_RE.match(session):
             fail(f"--exclude {session!r} is not a UUID")
     excluded_ids = {session.lower() for session in args.exclude}
+    for session in args.exclude_self:
+        if not SESSION_RE.match(session):
+            fail(f"--exclude-self {session!r} is not a UUID")
+    self_ids = {session.lower() for session in args.exclude_self}
 
     sessions, ignored = scan_store(store)
+    scanned_ids = {session.lower() for session in sessions}
+    # An id that names nothing cannot exclude anything; say so instead of
+    # letting a typo look like a clean run.
+    for session in args.exclude_self:
+        if session.lower() not in scanned_ids:
+            print(f"rsi_corpus: warning: --exclude-self {session} matches no session database "
+                  f"under {store}", file=sys.stderr)
     entries: List[Dict[str, Any]] = []
     exclusions: List[Dict[str, Any]] = []
     unreadable = 0
     for session in sessions:
-        record = read_session(store, session, since, until, excluded_ids)
+        record = read_session(store, session, since, until, excluded_ids, self_ids)
         if "error" in record:
             unreadable += 1
             print(f"rsi_corpus: warning: {session}: {record['error']}; skipped", file=sys.stderr)
@@ -1196,11 +1327,13 @@ def cmd_dump(args: argparse.Namespace) -> int:
         profiles, workdir = snapshot_session_totals(store, with_assets, args.signals_bin)
     fresh = build_dump(entries, exclusions, args.tier, label, profiles, args.no_profile)
     stamp_extracted_at(fresh)
+    duplicates = len(fresh["excluded"]) - len(exclusions)
+    scope = label if label == ALL_SESSIONS_LABEL else f"window {label}"
 
     if not fresh["tasks"] and not fresh["excluded"]:
         if not args.merge:
-            fail(f"no session in the window has a usable first user prompt; nothing to dump")
-        print(f"window {label}: nothing to add; {args.out} left untouched")
+            fail(f"no session in {scope} has a usable first user prompt; nothing to dump")
+        print(f"{scope}: nothing to add; {args.out} left untouched")
         return 0
     if args.merge:
         if not os.path.isfile(args.out):
@@ -1220,9 +1353,9 @@ def cmd_dump(args: argparse.Namespace) -> int:
     profiled = sum(1 for task in fresh["tasks"] if task["source_profile"] is not None)
     print(f"scanned {len(sessions)} session databases under {store} "
           f"({ignored} other *.sqlite files ignored)")
-    print(f"window {label}: {len(entries)} sessions with a usable prompt, "
-          f"{len(exclusions)} excluded, {unreadable} unreadable")
-    print(f"source_profile: {profiled} frozen, {len(entries) - profiled} null")
+    print(f"{scope}: {len(entries)} sessions with a usable prompt, "
+          f"{len(exclusions)} excluded, {duplicates} duplicate prompts, {unreadable} unreadable")
+    print(f"source_profile: {profiled} frozen, {len(fresh['tasks']) - profiled} null")
     if counts is not None:
         print(f"merge: {counts['added']} added, {counts['replaced']} replaced "
               f"({counts['unchanged']} unchanged), {counts['kept']} kept, "
@@ -1933,6 +2066,46 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         rc, _, _ = run_dump(*window, "--out", d_b)
         check("second dump over an unchanged store is byte-identical", rc == 0 and read_bytes(d_b) == data_a)
 
+        # --- no window flag (the default): every session in the store, whatever
+        # its date; a fork copies the parent's first message and is deduped
+        sid_dup = "3456789a-9999-4999-8999-999999999999"
+        make_session(sid_dup, [("user", "old session", None,
+                               at(today - datetime.timedelta(days=29), 12))], "fork")
+        os.unlink(d_b)
+        rc, out, err = run_dump("--out", d_b)
+        doc_all = json.loads(read_bytes(d_b).decode("utf-8")) if rc == 0 else {}
+        reasons_all = {e["session"]: e["reason"] for e in doc_all.get("excluded", [])}
+        check("no window flag scans every session, whatever its date",
+              rc == 0 and [t["session"] for t in doc_all.get("tasks", [])]
+              == [sid_old, sid_edges, sid_attach, sid_stub, sid_zero]
+              and set(reasons_all) == {sid_synthetic, sid_blank, sid_attach_only, sid_empty, sid_dup},
+              f"rc={rc} {out} {err}")
+        check("a session with no messages fails closed under excluded (no window)",
+              reasons_all.get(sid_empty) == "no user message"
+              and {e["session"]: e["session_date"] for e in doc_all.get("excluded", [])}.get(sid_empty) == "")
+        check("a duplicate first prompt is excluded, naming its keeper (global, not per tier)",
+              sid_dup not in {t["session"] for t in doc_all.get("tasks", [])}
+              and reasons_all.get(sid_dup)
+              == f"first prompt duplicates {sid_old} (rsi-day-{sid_old[:8]}); one task per prompt")
+        check("exclusion entries still carry exactly the documented keys",
+              all(set(e) == set(EXCLUDED_KEYS) for e in doc_all.get("excluded", [])))
+        check("selection_policy describes the all-sessions default and the global dedup",
+              "every session in the store, no window" in doc_all.get("selection_policy", "")
+              and "dedup is global across the whole dump, not per tier" in doc_all.get("selection_policy", "")
+              and "window --" not in doc_all.get("selection_policy", ""))
+        check("extracted_at is still the newest task date with no window",
+              doc_all.get("extracted_at") == today.isoformat())
+        data_all = read_bytes(d_b)
+        os.unlink(d_b)
+        rc, _, _ = run_dump("--out", d_b)
+        check("second no-window dump over an unchanged store is byte-identical",
+              rc == 0 and read_bytes(d_b) == data_all)
+        rc, out, _ = run_dump("--out", d_b, "--merge")
+        check("--merge of an unchanged no-window scan keeps every task and exclusion",
+              rc == 0 and "0 added, 5 replaced (5 unchanged), 0 kept" in out
+              and json.loads(read_bytes(d_b).decode("utf-8")).get("tasks") == doc_all.get("tasks")
+              and json.loads(read_bytes(d_b).decode("utf-8")).get("excluded") == doc_all.get("excluded"), out)
+
         # an unreadable database is skipped with a warning, never fatal
         sid_garbage = "abcd1234-0000-4000-8000-000000000000"
         write_bytes(os.path.join(store, sid_garbage + ".sqlite"), b"not a database")
@@ -1991,7 +2164,6 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         check("--merge over an empty window leaves the dump untouched",
               rc == 0 and "left untouched" in out and read_bytes(d_a) == merged_a, out)
         for name, argv in [
-                ("no window flag", ["--out", d_c]),
                 ("--days 0", ["--days", "0", "--out", d_c]),
                 ("--days with --since", ["--days", "1", "--since", today.isoformat(), "--out", d_c]),
                 ("--since after --until", ["--since", today.isoformat(), "--until", yesterday.isoformat(),
@@ -2102,6 +2274,75 @@ def cmd_selftest(args: argparse.Namespace) -> int:
         check("--merge keeps the archived tier of a replaced session and applies --tier to new ones",
               rc == 0 and tiers[sid_new2] == "week" and tiers[sid_edges] == "day"
               and tiers[sid_new] == "day")
+
+        # --- self-referential sessions: a proposer session and --exclude-self
+        sid_proposer = PROPOSER_SESSION_PREFIX + "-20260101-000000"
+        sid_self = "99999999-1111-4111-8111-111111111111"
+        check("self_reference_reason: the proposer prefix (any case) and the --exclude-self ids, nothing else",
+              self_reference_reason("RSI-PROPOSE-20261203-125503", set()) is not None
+              and self_reference_reason(sid_self, {sid_self}) is not None
+              and self_reference_reason(sid_self, set()) is None
+              and self_reference_reason(sid_edges, set()) is None)
+        rc, out_base, _ = run_dump(*window, "--out", d_c)
+        base = json.loads(read_bytes(d_c).decode("utf-8")) if rc == 0 else {}
+        scanned = re.search(r"scanned (\d+) session databases .*?\((\d+) other", out_base)
+        make_session(sid_proposer, [("user", "propose a candidate", None, at(today, 16))],
+                     "proposer", outcomes=1)
+        make_session(sid_self, [("user", "the session that runs the loop", None, at(today, 17))],
+                     "live", outcomes=1)
+        os.unlink(d_c)
+        rc, out, err = run_dump(*window, "--out", d_c)
+        doc = json.loads(read_bytes(d_c).decode("utf-8")) if rc == 0 else {}
+        reasons = {e["session"]: e["reason"] for e in doc.get("excluded", [])}
+        rescanned = re.search(r"scanned (\d+) session databases .*?\((\d+) other", out)
+        check("a proposer session is scanned and listed under excluded with the rule's reason, never a task",
+              rc == 0 and sid_proposer not in {t["session"] for t in doc.get("tasks", [])}
+              and "self-referential session" in reasons.get(sid_proposer, "")
+              and PROPOSER_SESSION_PREFIX in reasons.get(sid_proposer, "")
+              and {t["session"] for t in doc.get("tasks", [])}
+              == {t["session"] for t in base.get("tasks", [])} | {sid_self}
+              and set(reasons) == {e["session"] for e in base.get("excluded", [])} | {sid_proposer},
+              f"rc={rc} {out} {err}")
+        check("the proposer database counts as scanned, not as ignored",
+              scanned is not None and rescanned is not None
+              and int(rescanned.group(1)) == int(scanned.group(1)) + 2
+              and int(rescanned.group(2)) == int(scanned.group(2)), f"{out_base} -> {out}")
+        os.unlink(d_c)
+        rc, out, _ = run_dump(*window, "--out", d_c, "--exclude-self", sid_self)
+        doc = json.loads(read_bytes(d_c).decode("utf-8")) if rc == 0 else {}
+        reasons = {e["session"]: e["reason"] for e in doc.get("excluded", [])}
+        check("--exclude-self lists the session with the reason naming the rule; the tasks are the baseline's",
+              rc == 0 and doc.get("tasks") == base.get("tasks")
+              and "self-referential session" in reasons.get(sid_self, "")
+              and "--exclude-self" in reasons.get(sid_self, "")
+              and set(reasons) == {e["session"] for e in base.get("excluded", [])} | {sid_proposer, sid_self},
+              f"rc={rc} {out}")
+        check("self-reference exclusions carry exactly the documented keys",
+              all(set(e) == set(EXCLUDED_KEYS) for e in doc.get("excluded", [])
+                  if e["session"] in (sid_proposer, sid_self)))
+        check("selection_policy names the self-reference rule",
+              "self-referential sessions" in doc.get("selection_policy", "")
+              and PROPOSER_SESSION_PREFIX in doc.get("selection_policy", ""))
+        os.unlink(d_c)
+        rc, _, err = run_dump(*window, "--out", d_c, "--exclude-self", "00000000-0000-4000-8000-000000000000")
+        check("an --exclude-self id that names no session warns on stderr and still dumps",
+              rc == 0 and "--exclude-self 00000000-0000-4000-8000-000000000000" in err
+              and "matches no session database" in err, f"rc={rc} {err}")
+        os.unlink(d_c)
+        rc, _, err = run_dump(*window, "--out", d_c, "--exclude-self", "nope")
+        check("--exclude-self without a UUID exits 2", rc == 2 and "--exclude-self" in err, err)
+        # The merge invariant is unchanged: an archived task survives a fresh
+        # self-reference exclusion, so a dump that already carries the live
+        # session needs a fresh --out, not --merge.
+        rc, _, _ = run_dump(*window, "--out", d_c)
+        archived = json.loads(read_bytes(d_c).decode("utf-8")) if rc == 0 else {}
+        rc, out, _ = run_dump(*window, "--out", d_c, "--merge", "--exclude-self", sid_self)
+        merged = json.loads(read_bytes(d_c).decode("utf-8")) if rc == 0 else {}
+        check("--merge keeps an archived task that --exclude-self names (a fresh exclusion never overrides a task)",
+              rc == 0 and "1 exclusions overridden" in out
+              and merged.get("tasks") == archived.get("tasks")
+              and merged.get("excluded") == archived.get("excluded")
+              and sid_self in {t["session"] for t in merged.get("tasks", [])}, out)
     finally:
         # Only files this test created, under the temp dir it created.
         for root, _, files in os.walk(tmp):
@@ -2157,6 +2398,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="--dump: merge into the existing dump at --out (archived tasks survive)")
     parser.add_argument("--exclude", metavar="UUID", action="append", default=[],
                         help="--dump: list this session under excluded (repeatable)")
+    parser.add_argument("--exclude-self", metavar="UUID", action="append", default=[],
+                        help="--dump: list this session under excluded as self-referential: the session "
+                             "running the RSI loop itself (repeatable)")
     parser.add_argument("--signals-bin", metavar="PATH", default=DEFAULT_SIGNALS_BIN,
                         help="--dump: rsi_signals binary (default: %(default)s)")
     parser.add_argument("--no-profile", action="store_true",

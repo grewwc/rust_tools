@@ -11,6 +11,10 @@ decide KEEP / REJECT / INVALID / INCONCLUSIVE from the `--ab` exit code, and
 append the decision to `measurement/loop/ledger.jsonl`. Nothing is ever
 committed, pushed or checked out in the main tree.
 
+The ledger is also read back on every run: the decided patches are refused as
+duplicates (--allow-repeat overrides) and the newest ones are shown to the
+proposer, so a rerun cannot silently re-measure what was already judged.
+
 State machine (one iteration)
 -----------------------------
   PREFLIGHT   read-only; fails closed (see below)
@@ -100,9 +104,17 @@ Preflight (read-only, fails closed)
   rust-toolchain*. Untracked files and changes elsewhere are recorded, not
   refused. The baseline binary is the main tree's target/release/a; its
   sha256, mtime and attribution to HEAD are recorded (see BASELINE).
-- The corpus exists and tasks.jsonl matches manifest.tasks_sha256.
+- The corpus exists and tasks.jsonl matches manifest.tasks_sha256. No task
+  this iteration replays comes from a self-referential session (a proposer
+  session, or one named by --exclude-self): such a task can never be a stable
+  replay task, so the iteration aborts here and names the rebuild.
 - The noise floor exists (`--noise-report`, default measurement/noise). When
-  it is missing the exact command to create it is printed.
+  it is missing the exact command to create it is printed. It must also have
+  a per-task row for at least one task this iteration replays: a floor that
+  covers none of them was measured on other tasks, so the iteration aborts
+  here and names the repairs (--allow-floor-gap overrides it, recorded as
+  floor_gap_allowed). A partial floor proceeds: the selected tasks it has no
+  row for are recorded as floor_uncovered.
 - The candidate patch exists and `git apply --check` succeeds against the
   target tree (checked through a temporary index, so the main tree is not
   touched); `--candidate-commit` resolves to a commit.
@@ -129,6 +141,11 @@ Honest limits
 - The raised floor rests on the baseline rounds only: pooling the candidate
   rounds would fold the treatment effect into the tolerance and could hide a
   real regression.
+- `rsi_replay.py --ab` judges every task, and the overall scope, against the
+  floor's `overall` rows, never per task: a selected task the floor has no row
+  for is judged against a spread measured on other tasks, not INCONCLUSIVE by
+  itself. The coverage preflight is what refuses a floor that saw none of the
+  selected tasks; a partial gap is recorded (floor_uncovered), not refused.
 - `--expect-diff` names the fingerprint keys the hardened `rsi_replay.py`
   accepts (`binary_sha256,head` by default: the candidate is built in
   another target dir, so the same source yields other bytes, and it may sit
@@ -138,7 +155,17 @@ Honest limits
   loop runs them. KEEP means "cheaper on the replayed corpus, with no guard
   or cost regression", not "tests pass".
 - The proposer's session is written by the agent itself, in its own session
-  store outside the repository; the loop records only its id.
+  store outside the repository; the loop records only its id. That id starts
+  with rsi_corpus.PROPOSER_SESSION_PREFIX, the one constant both scripts read,
+  so the corpus builder excludes every proposer session without a flag.
+- The loop cannot know the id of the session it runs in: the runtime exports
+  no session id to the commands an agent runs, except the serve turn child's
+  A_SERVE_TITLE_SESSION, and only under a non-legacy title policy. So the
+  session is named for it: `scripts/rsi.sh run` passes RSI_SELF_SESSION, else
+  that variable, as `--exclude-self UUID` and warns once when neither is set;
+  the loop records what it gets and refuses a corpus task that still comes
+  from it. The corpus builder needs the same id at dump time
+  (`rsi_corpus.py --dump --exclude-self <id>`). Nothing detects a forgotten id.
 - The metric classes the prompt renders are this file's METRIC_CLASSES table,
   pinned to rsi_replay.py's AB_CLASSES by a --selftest check rather than read
   from the harness at run time.
@@ -163,7 +190,15 @@ import tempfile
 import time
 from datetime import datetime
 
+# The corpus builder (scripts/rsi_corpus.py) is a sibling script, not a
+# package: its directory is sys.path[0] when the loop runs as a program and is
+# added here for any other entry point. The loop takes the self-reference rule
+# from it, so the proposer prefix cannot drift between the two.
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+import rsi_corpus  # noqa: E402
+
 REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 REPLAY = os.path.join(SCRIPT_DIR, "rsi_replay.py")
 LOOP_REL = "measurement/loop"
@@ -184,10 +219,16 @@ EXPECT_DIFF = "binary_sha256,head"
 SCHEMA = "rsi_loop.v1"
 # The proposer's instruction, rendered per iteration (see render_proposer_prompt).
 PROPOSER_PROMPT = os.path.join(SCRIPT_DIR, "rsi_proposer_prompt.md")
-PROPOSE_TIMEOUT = 900
-# Runner-owned session id prefix of the proposer; the runtime allows only
-# [A-Za-z0-9_-] and 128 bytes (the rule rsi_replay.py applies to its replays).
-PROPOSER_SESSION_PREFIX = "rsi-propose"
+# Wall-clock budget of one proposer run (--propose-timeout): long enough for
+# the agent to read the repository, make a change and check it.
+PROPOSE_TIMEOUT = 7200
+# How many past iterations the proposer is shown, and how far back the
+# duplicate check looks (the ledger is read back, never appended blindly).
+ATTEMPT_HISTORY = 5
+# Runner-owned session id prefix of the proposer: rsi_corpus.PROPOSER_SESSION_PREFIX
+# is the single source (the corpus builder excludes every session that carries
+# it); the runtime allows only [A-Za-z0-9_-] and 128 bytes (the rule
+# rsi_replay.py applies to its replays).
 # How `rsi_replay.py --ab` reads each metric (its AB_CLASSES). The proposer
 # prompt is rendered from this table, never from prose about metrics; a
 # --selftest check pins it to the harness so the two cannot drift apart.
@@ -482,19 +523,69 @@ def noise_floor_path(target):
     return candidate if os.path.isfile(candidate) else None
 
 
+def floor_recipe(task_ids, floor_arg):
+    """The commands that measure a noise floor over `task_ids` with full power
+    (n >= 3): three replays of one configuration, then --noise over them."""
+    tasks = " ".join(f"--task {task_id}" for task_id in task_ids) or "--task <task-id>"
+    lines = [f"  python3 scripts/rsi_replay.py --run {tasks} --out measurement/replay/noise-{index}"
+             for index in (1, 2, 3)]
+    lines.append(f"  python3 scripts/rsi_replay.py --noise measurement/replay/noise-1 measurement/replay/noise-2 "
+                 f"measurement/replay/noise-3 --out {floor_arg}")
+    return lines
+
+
 def noise_hint(floor_arg, replay_dirs, task_ids):
     """The exact commands that create a noise floor with full power (n >= 3)."""
-    tasks = " ".join(f"--task {task_id}" for task_id in task_ids) or "--task <task-id>"
     lines = [f"noise floor missing: {floor_arg}",
              "create it from at least 3 replays of ONE configuration (same binary, corpus, model, agent):"]
     if len(replay_dirs) >= 2:
         lines.append(f"  python3 scripts/rsi_replay.py --noise {' '.join(replay_dirs)} --out {floor_arg}"
                      + ("  (only n=%d: low power, add more replays)" % len(replay_dirs) if len(replay_dirs) < 3 else ""))
-    for index in range(1, 4):
-        lines.append(f"  python3 scripts/rsi_replay.py --run {tasks} --out measurement/replay/noise-{index}")
-    lines.append(f"  python3 scripts/rsi_replay.py --noise measurement/replay/noise-1 measurement/replay/noise-2 "
-                 f"measurement/replay/noise-3 --out {floor_arg}")
+    lines += floor_recipe(task_ids, floor_arg)
     return "\n".join(lines)
+
+
+def floor_task_ids(floor_path):
+    """The task ids the noise floor has a per-task row for (rsi_noise.v1
+    `tasks`, the rows rsi_replay.py --noise writes); a floor that carries no
+    such list covers nothing. ValueError / OSError when it cannot be read."""
+    with open(floor_path, encoding="utf-8") as handle:
+        rows = (json.load(handle) or {}).get("tasks")
+    if not isinstance(rows, list):
+        return []
+    return [row["task_id"] for row in rows if isinstance(row, dict) and isinstance(row.get("task_id"), str)]
+
+
+def floor_gap_reason(floor_arg, selected_ids, covered_ids):
+    """Why a noise floor with no row for any selected task aborts the iteration
+    before anything is built: --ab judges every task against the floor's
+    overall spread, which was measured without any of them, so no verdict could
+    be attributed to the candidate. Names both repairs and the opt-out."""
+    # Widening keeps the tasks the floor already covers: other runs use them.
+    widen = list(selected_ids) + [task_id for task_id in covered_ids if task_id not in selected_ids]
+    lines = [f"noise floor {floor_arg} covers none of the {len(selected_ids)} task(s) selected for this iteration "
+             f"(it has rows for {len(covered_ids)} other task(s): {', '.join(covered_ids[:10]) or 'none'}); --ab "
+             "would judge every selected task against a spread measured without any of them, so no KEEP or REJECT "
+             "could be attributed to the candidate; stopped before the build and the replays, nothing was built "
+             "or replayed",
+             "widen the floor: replay these tasks with ONE configuration (same binary, corpus, model, agent), "
+             "at least 3 times, then rebuild it over those replays:"]
+    lines += floor_recipe(widen, floor_arg)
+    if covered_ids:
+        lines.append(f"or narrow the run to a task the floor covers: --task {covered_ids[0]}")
+    lines.append("or pass --allow-floor-gap to measure anyway (recorded as floor_gap_allowed: true)")
+    return "\n".join(lines)
+
+
+def floor_gap_warning(floor_arg, selected_ids, uncovered):
+    """A floor gap that does not abort: the selected tasks the floor has no row
+    for, which --ab judges against its overall spread. Said aloud, and recorded."""
+    if len(uncovered) == len(selected_ids):
+        return (f"noise floor {floor_arg} covers none of the {len(selected_ids)} selected task(s); measuring "
+                "anyway because of --allow-floor-gap (recorded as floor_gap_allowed: true)")
+    return (f"noise floor {floor_arg} has no row for {len(uncovered)} of the {len(selected_ids)} selected task(s): "
+            f"{', '.join(uncovered[:10])}; --ab judges them against the floor's overall spread, measured on other "
+            "tasks (recorded as floor_uncovered)")
 
 
 def check_patch_against_tree(patch, rev):
@@ -534,8 +625,9 @@ def resolve_command(cmd):
 
 
 def proposer_session_id(stamp):
-    """Runner-owned session id of the proposer (see PROPOSER_SESSION_PREFIX)."""
-    return re.sub(r"[^A-Za-z0-9_-]", "-", f"{PROPOSER_SESSION_PREFIX}-{stamp}")[:128]
+    """Runner-owned session id of the proposer (see rsi_corpus.PROPOSER_SESSION_PREFIX)."""
+    return re.sub(r"[^A-Za-z0-9_-]", "-",
+                  f"{rsi_corpus.PROPOSER_SESSION_PREFIX}-{stamp}")[:128]
 
 
 def floor_rows(floor_path):
@@ -568,11 +660,13 @@ def corpus_tasks(corpus, fragments):
     return selected
 
 
-def render_proposer_prompt(template, head, timeout, tasks, classes, floor):
+def render_proposer_prompt(template, head, timeout, tasks, classes, floor, attempts=()):
     """Fill scripts/rsi_proposer_prompt.md with this iteration's data: the
     commit, the time budget, the replayed tasks and the metrics of every
-    class (the floor's spread where it has a row). Plain placeholder
-    substitution; returns (text, placeholders the loop could not fill)."""
+    class (the floor's spread where it has a row), plus the patches earlier
+    iterations already had judged so the proposer does not repeat them.
+    Plain placeholder substitution; returns (text, placeholders the loop
+    could not fill)."""
     task_lines = []
     for task in tasks:
         # One line per task: the prompt's wording, its line breaks collapsed.
@@ -593,7 +687,8 @@ def render_proposer_prompt(template, head, timeout, tasks, classes, floor):
             parts.append(f"{metric} ({note})")
         metric_lines.append(f"- {kind}: " + ", ".join(parts))
     values = {"HEAD": head, "TIMEOUT": str(timeout), "TASK_COUNT": str(len(tasks)),
-              "TASKS": "\n".join(task_lines), "METRICS": "\n".join(metric_lines)}
+              "TASKS": "\n".join(task_lines), "METRICS": "\n".join(metric_lines),
+              "ATTEMPTS": "\n".join(attempts) or "- none yet: this is the first measured attempt"}
     text = template
     for key, value in values.items():
         text = text.replace("{{" + key + "}}", value)
@@ -689,6 +784,12 @@ def preflight(args, stamp):
             "attributed to HEAD; commit or move them first:\n  " + "\n  ".join(dirty[:20]))
     record["rsi_replay_sha256"] = sha256_file(REPLAY)
 
+    # The sessions the caller names as self-referential (--exclude-self): the
+    # loop cannot know the id of the session it runs in.
+    self_ids = {session.lower() for session in args.exclude_self}
+    record["self_sessions"] = sorted(self_ids)
+    # The tasks this iteration replays, None until the corpus yields them.
+    selected = None
     tasks_path = os.path.join(args.corpus, "tasks.jsonl")
     manifest_path = os.path.join(args.corpus, "manifest.json")
     if not (os.path.isfile(tasks_path) and os.path.isfile(manifest_path)):
@@ -699,6 +800,24 @@ def preflight(args, stamp):
         record["corpus"] = {"dir": rel(args.corpus), "tasks_sha256": sha256_file(tasks_path)}
         if record["corpus"]["tasks_sha256"] != manifest.get("tasks_sha256"):
             record["problems"].append("corpus integrity: tasks.jsonl does not match manifest.tasks_sha256")
+        # A task that refers to the loop itself can never be a stable replay
+        # task. The corpus builder excludes such sessions, so one that is still
+        # a task means the corpus predates the rule or was dumped without
+        # --exclude-self; only the tasks this iteration replays are checked.
+        try:
+            selected = corpus_tasks(args.corpus, args.task)
+            self_tasks = [(task.get("task_id", "?"), task.get("source_session") or "")
+                          for task in selected
+                          if rsi_corpus.self_reference_reason(task.get("source_session") or "", self_ids)]
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            selected = None
+            record["problems"].append(f"corpus tasks cannot be read: {type(exc).__name__}: {exc}")
+        else:
+            for task_id, session in self_tasks:
+                record["problems"].append(
+                    f"corpus contains a self-referential task: {task_id} (source session {session}): "
+                    f"{rsi_corpus.self_reference_reason(session, self_ids)}. Replay other tasks with --task, or "
+                    "rebuild the corpus into a fresh dump with rsi_corpus.py --dump --exclude-self <id>")
 
     floor = noise_floor_path(args.noise_report)
     if floor is None:
@@ -708,6 +827,25 @@ def preflight(args, stamp):
         record["problems"].append(noise_hint(rel(args.noise_report), replay_dirs, args.task or []))
     else:
         record["noise"] = {"path": rel(floor), "abs": os.path.abspath(floor), "sha256": sha256_file(floor)}
+        # Floor coverage: --ab judges every replayed task against the floor's
+        # overall spread, whichever tasks that spread was measured on. A floor
+        # with no row for any selected task says nothing about them, so the
+        # iteration stops here unless --allow-floor-gap; a partial one proceeds
+        # and the gap is recorded.
+        if selected is not None:
+            try:
+                covered = floor_task_ids(record["noise"]["abs"])
+            except (OSError, ValueError) as exc:
+                record["problems"].append(f"noise floor cannot be read: {rel(floor)}: {type(exc).__name__}: {exc}")
+            else:
+                selected_ids = [task.get("task_id") for task in selected]
+                uncovered = [task_id for task_id in selected_ids if task_id not in covered]
+                record["floor_uncovered"] = uncovered
+                record["floor_gap_allowed"] = bool(args.allow_floor_gap)
+                if uncovered and len(uncovered) == len(selected_ids) and not args.allow_floor_gap:
+                    record["problems"].append(floor_gap_reason(record["noise"]["path"], selected_ids, covered))
+                elif uncovered:
+                    record["warnings"].append(floor_gap_warning(record["noise"]["path"], selected_ids, uncovered))
 
     binary = os.path.join(REPO_ROOT, BASELINE_BINARY)
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
@@ -735,7 +873,10 @@ def preflight(args, stamp):
                     template = handle.read()
                 text, unresolved = render_proposer_prompt(
                     template, record["head"], args.propose_timeout, corpus_tasks(args.corpus, args.task),
-                    METRIC_CLASSES, floor_rows(record["noise"]["abs"]))
+                    METRIC_CLASSES, floor_rows(record["noise"]["abs"]),
+                    # Older iterations, so the proposer can avoid re-proposing
+                    # what the loop already judged.
+                    prior_attempts(read_ledger()))
             except (ValueError, OSError, KeyError, TypeError) as exc:
                 record["problems"].append(f"proposer prompt cannot be rendered: {type(exc).__name__}: {exc}")
             else:
@@ -905,6 +1046,64 @@ def append_ledger(line):
         handle.write(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+def read_ledger():
+    """Every finished iteration appended so far, oldest first.
+
+    The ledger is the loop's only memory: without reading it back, a rerun
+    re-proposes the same patch forever. An unreadable line is skipped rather
+    than fatal, so one truncated write cannot block the loop."""
+    path = os.path.join(LOOP_DIR, "ledger.jsonl")
+    if not os.path.isfile(path):
+        return []
+    entries = []
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                entries.append(entry)
+    return entries
+
+
+def prior_attempts(entries, limit=ATTEMPT_HISTORY):
+    """The newest attempts, as prompt bullets: what was proposed, what the
+    loop decided, and which files it touched."""
+    lines = []
+    for entry in entries[-limit:]:
+        sha = (entry.get("candidate_diff_sha256") or "?")[:12]
+        paths = ", ".join(entry.get("candidate_paths") or []) or "no files"
+        reasons = entry.get("reasons") or []
+        why = " ".join(str(reasons[0]).split())[:160] if reasons else "no reason recorded"
+        lines.append(f"- {entry.get('stamp', '?')}: {entry.get('decision', '?')} "
+                     f"(exit {entry.get('exit_code', '?')}, aborted in {entry.get('aborted_in') or 'n/a'}); "
+                     f"patch {sha}; files {paths}. {why}")
+    return lines
+
+
+def duplicate_attempt(entries, diff_sha256):
+    """The earlier iteration that produced this exact patch, if any."""
+    for entry in reversed(entries):
+        if entry.get("candidate_diff_sha256") == diff_sha256:
+            return entry
+    return None
+
+
+def duplicate_patch_reason(entry, diff_sha256):
+    """Why a patch the loop already judged is not measured again: the same
+    bytes cannot produce a new decision, so the replays would only add noise."""
+    paths = ", ".join(entry.get("candidate_paths") or []) or "no files"
+    reasons = entry.get("reasons") or [entry.get("decision", "?")]
+    return (f"duplicate patch: {diff_sha256[:12]} was already measured in "
+            f"{entry.get('stamp', '?')} and decided {entry.get('decision', '?')} "
+            f"({paths}); first reason: {' '.join(str(reasons[0]).split())[:200]}. "
+            f"Pass --allow-repeat to measure the same patch again.")
+
+
 def unquote_path(token):
     """Undo git's C-style quoting of a path in a `diff --git` header
     (`"a/\\346\\226\\207.txt"`): its escapes are a subset of Python's string
@@ -972,7 +1171,10 @@ def execute(args, pre, plan, record):
     isolate = os.path.join(stamp_dir, "isolate")
     candidate_bin = os.path.join(isolate, "target", "release", "a")
     os.makedirs(guard_write(stamp_dir), exist_ok=False)
-    write_json(os.path.join(stamp_dir, "plan.json"), {"schema": SCHEMA, "stamp": args.stamp, "steps": plan})
+    # The floor gap travels with the plan: what --ab will judge without a row.
+    write_json(os.path.join(stamp_dir, "plan.json"),
+               {"schema": SCHEMA, "stamp": args.stamp, "steps": plan,
+                "floor_uncovered": pre.get("floor_uncovered", []), "floor_gap_allowed": bool(pre.get("floor_gap_allowed"))})
     write_json(os.path.join(stamp_dir, "preflight.json"), pre)
     record["plan"] = [format_step(step) for step in plan]
     record["candidate"] = dict(pre["candidate"])
@@ -1071,6 +1273,15 @@ def execute(args, pre, plan, record):
                             os.path.join(stamp_dir, "proposer.log"), args.propose_timeout), decision="INVALID")
                     raise Abort("candidate", empty_diff_reason(record["candidate"]["diff_sha256"], pre["head"]),
                                 decision="INCONCLUSIVE")
+                if not getattr(args, "allow_repeat", False):
+                    # The ledger is the loop's memory. A patch it already judged
+                    # cannot yield a new decision, so re-measuring it spends a
+                    # build and two replays to reproduce the same verdict.
+                    earlier = duplicate_attempt(read_ledger(), record["candidate"]["diff_sha256"])
+                    if earlier is not None:
+                        raise Abort("propose" if args.propose else "candidate",
+                                    duplicate_patch_reason(earlier, record["candidate"]["diff_sha256"]),
+                                    decision="INVALID")
                 continue
             code = run_step(step)
             if step["phase"] == "build":
@@ -1204,6 +1415,11 @@ def ledger_line(args, pre, record):
         "candidate_run_dirs": record.get("runs", {}).get("candidate", []),
         "noise_report_path": (record.get("noise") or pre.get("noise") or {}).get("path"),
         "noise_report_sha256": (record.get("noise") or pre.get("noise") or {}).get("sha256"),
+        # Selected tasks the noise floor has no row for (None when the selection
+        # or the floor could not be read), and whether --allow-floor-gap let an
+        # empty intersection proceed.
+        "floor_uncovered": pre.get("floor_uncovered"),
+        "floor_gap_allowed": bool(pre.get("floor_gap_allowed")),
         "ab_report_paths": (record.get("ab") or {}).get("reports", []),
         "decision": record.get("decision"), "exit_code": record.get("exit_code"),
         "aborted_in": record.get("aborted_in"),
@@ -1442,6 +1658,13 @@ def cmd_selftest():
     check("proposer session id: the prefix and the stamp, only [A-Za-z0-9_-], at most 128 bytes",
           proposer_session_id("20261203-121435") == "rsi-propose-20261203-121435"
           and re.fullmatch(r"[A-Za-z0-9_-]+", proposer_session_id("a.b c")) and len(proposer_session_id("x" * 200)) == 128)
+    check("self-reference rule: taken from the corpus builder, so every proposer id the loop derives is excluded there",
+          rsi_corpus.self_reference_reason(proposer_session_id("20261203-121435"), set()) is not None
+          and rsi_corpus.self_reference_reason(proposer_session_id("a.b c"), set()) is not None
+          and rsi_corpus.self_reference_reason(proposer_session_id("x" * 200), set()) is not None
+          and rsi_corpus.self_reference_reason("aaaaaaaa-0000-4000-8000-000000000000", set()) is None
+          and rsi_corpus.self_reference_reason("aaaaaaaa-0000-4000-8000-000000000000",
+                                               {"aaaaaaaa-0000-4000-8000-000000000000"}) is not None)
     check("diff paths: both sides of a rename, a quoted non-ASCII name and a plain space are read exactly",
           diff_paths("diff --git a/docs/a.txt b/docs/renamed.txt\n") == ["docs/a.txt", "docs/renamed.txt"]
           and diff_paths('diff --git "a/\\346\\226\\207.txt" "b/\\346\\226\\207.txt"\n') == ["文.txt"]
@@ -1514,21 +1737,29 @@ def cmd_selftest():
             handle.write(tasks_bytes)
         with open(os.path.join(corpus, "manifest.json"), "w", encoding="utf-8") as handle:
             json.dump({"tasks_sha256": hashlib.sha256(tasks_bytes).hexdigest()}, handle)
-        floor = os.path.join(scratch, "floor", "rsi_noise.json")
-        os.makedirs(os.path.dirname(floor))
-        with open(floor, "w", encoding="utf-8") as handle:
-            handle.write('{"schema": "rsi_noise.v1"}\n')
+        def write_floor(path, task_ids, overall=None):
+            # A rsi_noise.v1 file as rsi_replay.py --noise writes it: one row
+            # per task it covers (what the coverage preflight reads) and, with
+            # --propose, the overall rows the prompt is rendered from.
+            document = {"schema": "rsi_noise.v1", "common_tasks": list(task_ids),
+                        "tasks": [{"task_id": task_id, "metrics": []} for task_id in task_ids]}
+            if overall is not None:
+                document["overall"] = {"tasks": len(task_ids), "metrics": overall}
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(document, handle)
+            return path
+
+        # No overall rows: --propose must refuse it.
+        floor = write_floor(os.path.join(scratch, "floor", "rsi_noise.json"), ["rsi-day-aaaa1111"])
         patch = os.path.join(scratch, "noop.patch")
         with open(patch, "w", encoding="utf-8") as handle:
             handle.write("diff --git a/README.md b/README.md\n")
 
         # A floor with overall rows: --propose renders the prompt from them.
-        rich_floor = os.path.join(scratch, "floor-rich", "rsi_noise.json")
-        os.makedirs(os.path.dirname(rich_floor))
-        with open(rich_floor, "w", encoding="utf-8") as handle:
-            json.dump({"schema": "rsi_noise.v1", "overall": {"metrics": [
-                {"metric": "requests", "n": 3, "spread_pct": 22.2},
-                {"metric": "request_errors", "n": 3, "spread_pct": None}]}}, handle)
+        rich_floor = write_floor(os.path.join(scratch, "floor-rich", "rsi_noise.json"), ["rsi-day-aaaa1111"],
+                                 overall=[{"metric": "requests", "n": 3, "spread_pct": 22.2},
+                                          {"metric": "request_errors", "n": 3, "spread_pct": None}])
 
         # Fake proposers: real scripts, run for real inside the isolate, each
         # standing for one way a proposer run can end.
@@ -1569,12 +1800,18 @@ def cmd_selftest():
               corpus_tasks(corpus, ["aaaa"]) == [{"task_id": "rsi-day-aaaa1111"}]
               and raises(ValueError, corpus_tasks, corpus, ["zzz"]))
 
-        def iterate(extra, fake, stamp, with_task=True, floor_path=floor):
+        def iterate(extra, fake, stamp, with_task=True, floor_path=floor, allow_repeat=True,
+                    corpus_path=corpus, task="rsi-day-aaaa1111"):
+            # Every case below measures the same fixture patch to exercise the
+            # decision mapping, so the duplicate guard is waived by default
+            # here; the duplicate cases pass allow_repeat=False to pin it.
             globals()["run"] = fake
             out, err = io.StringIO(), io.StringIO()
-            argv = ["--stamp", stamp, "--noise-report", floor_path, "--corpus", corpus]
+            argv = ["--stamp", stamp, "--noise-report", floor_path, "--corpus", corpus_path]
             if with_task:
-                argv += ["--task", "rsi-day-aaaa1111"]
+                argv += ["--task", task]
+            if allow_repeat:
+                argv += ["--allow-repeat"]
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = main([*argv, *extra])
             # LOOP_DIR, not scratch: the real-git cases move it into their repo.
@@ -1591,9 +1828,13 @@ def cmd_selftest():
         def main_applies(fake):
             return [argv for argv, cwd in fake.calls if argv[:2] == ["git", "apply"] and cwd == REPO_ROOT]
 
+        def no_clone(fake):
+            return not [a for a, _ in fake.calls if a[1:2] == ["clone"]]
+
         required = {"stamp", "candidate_patch_sha256", "candidate_commit", "head", "baseline_binary_sha256",
                     "candidate_binary_sha256", "baseline_run_dirs", "candidate_run_dirs", "noise_report_path",
-                    "noise_report_sha256", "ab_report_paths", "decision", "exit_code", "reasons", "wall_seconds"}
+                    "noise_report_sha256", "ab_report_paths", "decision", "exit_code", "reasons", "wall_seconds",
+                    "floor_uncovered", "floor_gap_allowed"}
 
         # ---- Guard reaches the real call path -----------------------------
         fake = FakeRun()
@@ -1619,6 +1860,19 @@ def cmd_selftest():
               and line.get("noise_report_path") == floor and line.get("noise_report_sha256") == sha256_file(floor))
         with open(os.path.join(stamp_dir, "decision.json"), encoding="utf-8") as handle:
             check("iteration: decision.json mirrors the ledger line", json.load(handle) == line)
+        # ---- The ledger is read back: a patch already judged is refused ------
+        dup_fake = FakeRun(ab_codes=[0])
+        dup_code, dup_fake, dup_ledger, _, _ = iterate(["--candidate-patch", patch], dup_fake, "dup",
+                                                       allow_repeat=False)
+        dup = dup_ledger[-1] if dup_ledger else {}
+        check("duplicate: a patch the ledger already judged is refused, exit 2, before any build or replay",
+              dup_code == 2 and dup.get("decision") == "INVALID"
+              and "duplicate patch" in (dup.get("reasons") or [""])[0]
+              and dup.get("aborted_in") == "candidate"
+              and not calls_with(dup_fake, "--run")
+              and not [argv for argv, _ in dup_fake.calls if argv[:2] == ["cargo", "build"]])
+        check("duplicate: --allow-repeat measures the very same patch again",
+              iterate(["--candidate-patch", patch], FakeRun(ab_codes=[0]), "dup2")[0] == 0)
         runs = calls_with(fake, "--run")
         check("measure: two replays with identical corpus/timeout/model/agent, different --a-cmd, --out and --stamp",
               len(runs) == 2
@@ -1700,6 +1954,188 @@ def cmd_selftest():
         fake = FakeRun()
         code, fake, ledger, _, _ = iterate(["--candidate-patch", os.path.join(scratch, "nope.patch")], fake, "nopatch")
         check("preflight: a missing patch aborts", code == 2 and "not found" in ledger[-1]["reasons"][0])
+
+        # ---- Floor coverage: the floor must have a row for a replayed task --
+        # --ab judges every task against the floor's overall spread, so a floor
+        # that never saw the selected tasks cannot back a verdict. The pair
+        # corpus replays two tasks while `floor` has a row for the first only.
+        pair_corpus = os.path.join(scratch, "corpus-pair")
+        os.makedirs(pair_corpus)
+        pair_bytes = "".join(json.dumps(task) + "\n" for task in (
+            {"task_id": "rsi-day-aaaa1111"}, {"task_id": "rsi-day-ffff6666"})).encode("utf-8")
+        with open(os.path.join(pair_corpus, "tasks.jsonl"), "wb") as handle:
+            handle.write(pair_bytes)
+        with open(os.path.join(pair_corpus, "manifest.json"), "w", encoding="utf-8") as handle:
+            json.dump({"tasks_sha256": hashlib.sha256(pair_bytes).hexdigest()}, handle)
+
+        def flag_values(argv, flag):
+            return [argv[index + 1] for index, token in enumerate(argv) if token == flag]
+
+        def read_json(path):
+            with open(path, encoding="utf-8") as handle:
+                return json.load(handle)
+
+        bare_floor = write_floor(os.path.join(scratch, "floor-bare", "rsi_noise.json"), [])
+        check("floor coverage: the task ids the floor has per-task rows for; a floor without rows covers nothing",
+              floor_task_ids(rich_floor) == ["rsi-day-aaaa1111"] and floor_task_ids(floor) == ["rsi-day-aaaa1111"]
+              and floor_task_ids(bare_floor) == [])
+
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch], fake, "floor-full")
+        check("floor coverage: a floor with a row for every selected task records an empty floor_uncovered and warns nobody",
+              code == 0 and ledger[-1]["decision"] == "KEEP" and ledger[-1]["floor_uncovered"] == []
+              and ledger[-1]["floor_gap_allowed"] is False and "warning: noise floor" not in err
+              and read_json(os.path.join(scratch, "floor-full", "plan.json"))["floor_uncovered"] == [])
+
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--task", "rsi-day-ffff6666"], fake,
+                                             "floor-partial", corpus_path=pair_corpus)
+        line = ledger[-1] if ledger else {}
+        plan_document = read_json(os.path.join(scratch, "floor-partial", "plan.json")) if code == 0 else {}
+        runs = calls_with(fake, "--run")
+        check("floor coverage: a partial floor does not abort; plan.json and the record name the uncovered task, "
+              "every selected task is replayed, and the gap is said aloud",
+              code == 0 and line.get("decision") == "KEEP" and line.get("aborted_in") is None
+              and line.get("floor_uncovered") == ["rsi-day-ffff6666"] and line.get("floor_gap_allowed") is False
+              and plan_document.get("floor_uncovered") == ["rsi-day-ffff6666"]
+              and plan_document.get("floor_gap_allowed") is False and plan_document.get("steps")
+              and len(runs) == 2
+              and all(flag_values(run, "--task") == ["rsi-day-aaaa1111", "rsi-day-ffff6666"] for run in runs)
+              and len(calls_with(fake, "--ab")) == 1
+              and "warning: noise floor" in err and "no row for 1 of the 2 selected task(s): rsi-day-ffff6666" in err)
+
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch], fake, "floor-empty",
+                                             corpus_path=pair_corpus, task="rsi-day-ffff6666")
+        line = ledger[-1] if ledger else {}
+        reason = (line.get("reasons") or [""])[0]
+        check("floor coverage: a floor with no row for any selected task aborts at preflight (exit 2) before any "
+              "clone, build, replay or --ab; the stamp dir holds only the record",
+              code == 2 and line.get("decision") == "ABORT" and line.get("aborted_in") == "preflight"
+              and line.get("floor_uncovered") == ["rsi-day-ffff6666"] and line.get("floor_gap_allowed") is False
+              and no_clone(fake) and not [a for a, _ in fake.calls if a[0] == "cargo"]
+              and not calls_with(fake, "--run") and not calls_with(fake, "--ab")
+              and os.path.isfile(os.path.join(scratch, "floor-empty", "decision.json"))
+              and not os.path.exists(os.path.join(scratch, "floor-empty", "plan.json"))
+              and "decision: ABORT (exit 2)" in err)
+        check("floor coverage: the reason names both counts, the exact commands to widen the floor, the narrow "
+              "alternative and the opt-out",
+              "covers none of the 1 task(s) selected" in reason
+              and "rows for 1 other task(s): rsi-day-aaaa1111" in reason
+              and "--run --task rsi-day-ffff6666 --task rsi-day-aaaa1111 --out measurement/replay/noise-1" in reason
+              and f"--noise measurement/replay/noise-1 measurement/replay/noise-2 measurement/replay/noise-3 --out {floor}" in reason
+              and "or narrow the run to a task the floor covers: --task rsi-day-aaaa1111" in reason
+              and "--allow-floor-gap" in reason)
+
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--allow-floor-gap"], fake, "floor-allowed",
+                                             corpus_path=pair_corpus, task="rsi-day-ffff6666")
+        line = ledger[-1] if ledger else {}
+        plan_document = read_json(os.path.join(scratch, "floor-allowed", "plan.json")) if code == 0 else {}
+        check("--allow-floor-gap: the empty intersection proceeds through the clone, the build, both replays and --ab; "
+              "the record and plan.json say the gap was allowed",
+              code == 0 and line.get("decision") == "KEEP" and line.get("aborted_in") is None
+              and line.get("floor_gap_allowed") is True and line.get("floor_uncovered") == ["rsi-day-ffff6666"]
+              and plan_document.get("floor_gap_allowed") is True
+              and plan_document.get("floor_uncovered") == ["rsi-day-ffff6666"]
+              and [a for a, _ in fake.calls if a[:2] == ["git", "clone"]]
+              and len(calls_with(fake, "--run")) == 2 and len(calls_with(fake, "--ab")) == 1
+              and "warning: noise floor" in err and "covers none of the 1 selected task(s)" in err
+              and "--allow-floor-gap" in err)
+
+        fake = FakeRun()
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--dry-run"], fake, "floor-dry",
+                                             corpus_path=pair_corpus, task="rsi-day-ffff6666")
+        check("dry-run: the empty intersection exits 2 with the reason and still writes nothing",
+              code == 2 and not os.path.exists(os.path.join(scratch, "floor-dry")) and not ledger
+              and "preflight: the iteration would abort here" in err
+              and "covers none of the 1 task(s) selected" in err and no_clone(fake) and not calls_with(fake, "--run"))
+        fake = FakeRun()
+        code, fake, ledger, out, err = iterate(["--candidate-patch", patch, "--dry-run", "--json", "--allow-floor-gap"],
+                                               fake, "floor-dry2", corpus_path=pair_corpus, task="rsi-day-ffff6666")
+        document = json.loads(out)
+        check("dry-run: --allow-floor-gap passes (exit 0) and the document records the allowed gap; nothing runs or "
+              "is written",
+              code == 0 and document["decision"] == "DRY-RUN" and document["preflight_problems"] == []
+              and document["floor_gap_allowed"] is True and document["floor_uncovered"] == ["rsi-day-ffff6666"]
+              and not os.path.exists(os.path.join(scratch, "floor-dry2")) and no_clone(fake) and not calls_with(fake, "--run"))
+
+        # The stamps differ from the floor directories above: a stamp dir that
+        # already exists is refused before anything is recorded.
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "barefloor", floor_path=bare_floor)
+        check("floor coverage: a floor without per-task rows covers nothing and aborts (fail closed), with no task "
+              "to narrow the run to",
+              code == 2 and ledger[-1]["aborted_in"] == "preflight"
+              and "covers none of the 1 task(s) selected" in ledger[-1]["reasons"][0]
+              and "rows for 0 other task(s): none" in ledger[-1]["reasons"][0]
+              and "narrow the run" not in ledger[-1]["reasons"][0] and no_clone(fake))
+        bad_floor = os.path.join(scratch, "floor-bad", "rsi_noise.json")
+        os.makedirs(os.path.dirname(bad_floor))
+        with open(bad_floor, "w", encoding="utf-8") as handle:
+            handle.write("not json\n")
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "badfloor", floor_path=bad_floor)
+        check("floor coverage: a floor that cannot be read aborts at preflight as a recorded problem, not a crashed driver",
+              code == 2 and ledger[-1]["decision"] == "ABORT" and ledger[-1]["aborted_in"] == "preflight"
+              and "noise floor cannot be read" in ledger[-1]["reasons"][0]
+              and ledger[-1].get("floor_uncovered") is None and no_clone(fake))
+
+        # ---- Self-referential corpus tasks -----------------------------------
+        # The loop cannot know its own session id: a plain UUID task is
+        # refused only when --exclude-self names it, a proposer-prefixed one
+        # always (the prefix is the corpus builder's own constant).
+        sid_live = "99999999-1111-4111-8111-111111111111"
+        sid_proposer = proposer_session_id("20261203-125503")
+        self_corpus = os.path.join(scratch, "corpus-self")
+        os.makedirs(self_corpus)
+        self_tasks_bytes = "".join(json.dumps(task) + "\n" for task in (
+            {"task_id": "rsi-day-cccc3333", "source_session": sid_proposer},
+            {"task_id": "rsi-day-dddd4444", "source_session": sid_live},
+            {"task_id": "rsi-day-eeee5555", "source_session": "aaaaaaaa-0000-4000-8000-000000000000"})).encode("utf-8")
+        with open(os.path.join(self_corpus, "tasks.jsonl"), "wb") as handle:
+            handle.write(self_tasks_bytes)
+        with open(os.path.join(self_corpus, "manifest.json"), "w", encoding="utf-8") as handle:
+            json.dump({"tasks_sha256": hashlib.sha256(self_tasks_bytes).hexdigest()}, handle)
+        # These cases replay other tasks, so their floor covers those.
+        self_floor = write_floor(os.path.join(scratch, "floor-self", "rsi_noise.json"),
+                                 ["rsi-day-cccc3333", "rsi-day-dddd4444", "rsi-day-eeee5555"])
+
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "self-propose",
+                                           corpus_path=self_corpus, task="rsi-day-cccc3333", floor_path=self_floor)
+        check("preflight: a replayed task from a proposer session aborts before any clone, with no flag",
+              code == 2 and ledger[-1]["decision"] == "ABORT" and ledger[-1]["aborted_in"] == "preflight"
+              and "self-referential task: rsi-day-cccc3333" in ledger[-1]["reasons"][0]
+              and sid_proposer in ledger[-1]["reasons"][0]
+              and rsi_corpus.PROPOSER_SESSION_PREFIX in ledger[-1]["reasons"][0]
+              and "--exclude-self" in ledger[-1]["reasons"][0]
+              and no_clone(fake) and not calls_with(fake, "--run"))
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch], fake, "self-unnamed",
+                                           corpus_path=self_corpus, task="rsi-day-dddd4444", floor_path=self_floor)
+        check("preflight: a plain UUID task is not refused when the loop was not told it is its own session",
+              code == 0 and ledger[-1]["decision"] == "KEEP" and ledger[-1].get("aborted_in") is None)
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--exclude-self", sid_live], fake, "self-named",
+                                           corpus_path=self_corpus, task="rsi-day-dddd4444", floor_path=self_floor)
+        check("preflight: --exclude-self makes the loop refuse the task that comes from that session",
+              code == 2 and ledger[-1]["aborted_in"] == "preflight"
+              and "self-referential task: rsi-day-dddd4444" in ledger[-1]["reasons"][0]
+              and f"source session {sid_live}" in ledger[-1]["reasons"][0]
+              and "named by --exclude-self" in ledger[-1]["reasons"][0]
+              and no_clone(fake) and not calls_with(fake, "--run"))
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--exclude-self", sid_live], fake, "self-other",
+                                           corpus_path=self_corpus, task="rsi-day-eeee5555", floor_path=self_floor)
+        preflight = {}
+        preflight_path = os.path.join(scratch, "self-other", "preflight.json")
+        if os.path.isfile(preflight_path):
+            with open(preflight_path, encoding="utf-8") as handle:
+                preflight = json.load(handle)
+        check("preflight: --exclude-self alone blocks nothing; only replayed tasks are checked, and the id is recorded",
+              code == 0 and ledger[-1]["decision"] == "KEEP" and preflight.get("self_sessions") == [sid_live]
+              and len(calls_with(fake, "--run")) == 2)
 
         # ---- Stale baseline: INVALID unless rebuilt or explicitly accepted --
         real_binary = os.path.join(REPO_ROOT, BASELINE_BINARY)
@@ -1960,9 +2396,12 @@ def cmd_selftest():
             return (not [a for a, _ in fake.calls if a[0] == "cargo"]
                     and not calls_with(fake, "--run") and not calls_with(fake, "--ab"))
 
-        def no_clone(fake):
-            return not [a for a, _ in fake.calls if a[1:2] == ["clone"]]
-
+        # A first attempt sees an empty ledger, so the prompt's attempt section
+        # is the fixed "none yet" line and the expected render below needs no
+        # per-case history.
+        ledger_file = os.path.join(LOOP_DIR, "ledger.jsonl")
+        if os.path.isfile(ledger_file):
+            os.remove(ledger_file)
         fake = FakeRun(ab_codes=[0], real=recording_run, real_programs=(writer,))
         code, fake, ledger, _, err = iterate(["--propose", "--proposer-cmd", writer, "--model", "m1", "--agent", "a1"],
                                              fake, "propose", floor_path=rich_floor)
@@ -1971,7 +2410,7 @@ def cmd_selftest():
         isolate = os.path.join(stamp_dir, "isolate")
         runs = proposer_calls(fake)
         order = [argv[0] if argv[0] != "git" else "git " + argv[1] for argv, _ in fake.calls]
-        expected_prompt, _ = render_proposer_prompt(read_text(PROPOSER_PROMPT), fake.head, 900,
+        expected_prompt, _ = render_proposer_prompt(read_text(PROPOSER_PROMPT), fake.head, PROPOSE_TIMEOUT,
                                                     [{"task_id": "rsi-day-aaaa1111"}], METRIC_CLASSES,
                                                     floor_rows(rich_floor))
         check("propose: the proposer runs once inside the isolate with --session, --model, --agent and the rendered "
@@ -1986,13 +2425,13 @@ def cmd_selftest():
         check("propose: the proposer's cwd, log, timeout and CARGO_TARGET_DIR are the isolate's",
               len(real_calls) == 1 and real_calls[0][1] == isolate
               and real_calls[0][2] == {"CARGO_TARGET_DIR": os.path.join(isolate, "target")}
-              and real_calls[0][3] == os.path.join(stamp_dir, "proposer.log") and real_calls[0][4] == 900
+              and real_calls[0][3] == os.path.join(stamp_dir, "proposer.log") and real_calls[0][4] == PROPOSE_TIMEOUT
               and "proposer: wrote PROPOSED.md" in read_text(os.path.join(stamp_dir, "proposer.log")))
         proposal = line.get("proposal") or {}
         check("propose: the ledger carries the proposal's provenance: producer, budget, session, prompt, attempts, "
               "outcome and the patch it produced",
               {key: proposal.get(key) for key in proposal if key != "wall_seconds"} == {
-                  "cmd": writer, "path": writer, "timeout": 900, "session_id": "rsi-propose-propose",
+                  "cmd": writer, "path": writer, "timeout": PROPOSE_TIMEOUT, "session_id": "rsi-propose-propose",
                   "prompt": expected_prompt,
                   "prompt_sha256": hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest(),
                   "prompt_chars": len(expected_prompt), "template": "scripts/rsi_proposer_prompt.md",
@@ -2021,7 +2460,7 @@ def cmd_selftest():
               and os.path.getsize(os.path.join(scratch, "propose-empty", "candidate.diff")) == 0)
         check("propose: the empty-proposal reason names the log, the timeout and the alternatives",
               bool(line.get("reasons")) and "the proposer changed nothing" in line["reasons"][0]
-              and "proposer.log" in line["reasons"][0] and "--propose-timeout (now 900s)" in line["reasons"][0]
+              and "proposer.log" in line["reasons"][0] and f"--propose-timeout (now {PROPOSE_TIMEOUT}s)" in line["reasons"][0]
               and "--candidate-patch" in line["reasons"][0] and "decision: INVALID (exit 2)" in err)
 
         fake = FakeRun(ab_codes=[0], real=real_run, real_programs=(failing,))
@@ -2195,6 +2634,7 @@ def cmd_selftest():
               exit_code_of(["--max-rounds", "0"]) == 2 and exit_code_of(["--dry-run", "--iteration"]) == 2)
         check("usage: --allow-stale-baseline and --rebuild-baseline are mutually exclusive (exit 2)",
               exit_code_of(["--allow-stale-baseline", "--rebuild-baseline"]) == 2)
+        check("usage: --exclude-self without a UUID exits 2", exit_code_of(["--exclude-self", "nope"]) == 2)
     finally:
         globals()["run"], globals()["LOOP_DIR"] = real_run, real_loop_dir
         shutil.rmtree(scratch, ignore_errors=True)
@@ -2206,6 +2646,15 @@ def cmd_selftest():
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+class GivenAction(argparse.Action):
+    """Store the value and mark the flag as given, so an option whose default
+    is itself a usable value can still tell the two apart."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self.dest + "_given", True)
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -2219,8 +2668,8 @@ def main(argv=None):
     parser.add_argument("--propose", action="store_true",
                         help="the agent writes the candidate itself: it runs non-interactively inside the isolate and its "
                              "uncommitted change becomes candidate.diff")
-    parser.add_argument("--propose-timeout", type=int, default=None, metavar="S",
-                        help="wall-clock limit of the proposer run, with --propose (default: 900)")
+    parser.add_argument("--propose-timeout", type=int, default=PROPOSE_TIMEOUT, action=GivenAction, metavar="S",
+                        help="wall-clock limit of the proposer run, with --propose (default: %(default)s)")
     parser.add_argument("--proposer-cmd", default=None, metavar="CMD",
                         help="agent binary that proposes, with --propose; a path relative to the repo root "
                              "(default: target/release/a)")
@@ -2232,6 +2681,11 @@ def main(argv=None):
     parser.add_argument("--task", action="append", default=[], metavar="ID",
                         help="task id or unique fragment, repeatable (default: every task rsi_replay.py classifies `replay`)")
     parser.add_argument("--corpus", default=CORPUS_DIR, metavar="DIR", help="corpus directory (default: %(default)s)")
+    parser.add_argument("--exclude-self", action="append", default=[], metavar="UUID",
+                        help="a session this loop runs in, repeatable (the loop cannot know it; scripts/rsi.sh run "
+                             "passes RSI_SELF_SESSION, else the serve turn's A_SERVE_TITLE_SESSION): the corpus "
+                             "builder excludes it (rsi_corpus.py --dump --exclude-self UUID) and the loop refuses to "
+                             "replay a corpus task that still comes from it")
     parser.add_argument("--noise-report", default=NOISE_DEFAULT, metavar="FILE_OR_DIR",
                         help="rsi_noise.json or a dir holding one, the noise floor (default: %(default)s)")
     parser.add_argument("--model", help="pass --model to the agent on both sides")
@@ -2246,6 +2700,11 @@ def main(argv=None):
                           help="proceed against a baseline binary that predates HEAD (recorded as stale_baseline: true)")
     baseline.add_argument("--rebuild-baseline", action="store_true",
                           help="when the baseline binary predates HEAD, rebuild target/release/a from the main tree first (slow)")
+    parser.add_argument("--allow-repeat", action="store_true",
+                        help="measure a patch the ledger already judged instead of refusing it as a duplicate")
+    parser.add_argument("--allow-floor-gap", action="store_true",
+                        help="measure even when the noise floor has no row for any selected task (recorded as "
+                             "floor_gap_allowed: true)")
     parser.add_argument("--stamp", default=datetime.now().strftime("%Y%m%d-%H%M%S"), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -2253,12 +2712,15 @@ def main(argv=None):
         return cmd_selftest()
     if args.max_rounds < 1:
         parser.error("--max-rounds must be at least 1")
-    # None until here so that a value given without --propose is a usage error
-    # rather than a flag silently ignored.
-    if (args.propose_timeout is not None or args.proposer_cmd is not None) and not args.propose:
+    for session in args.exclude_self:
+        if not rsi_corpus.SESSION_RE.match(session):
+            parser.error(f"--exclude-self {session!r} is not a UUID")
+    # A value given without --propose is a usage error rather than a flag
+    # silently ignored. --proposer-cmd is None until here for that reason;
+    # --propose-timeout defaults to the budget itself, so the marker
+    # GivenAction sets is what tells a given value from the default.
+    if (getattr(args, "propose_timeout_given", False) or args.proposer_cmd is not None) and not args.propose:
         parser.error("--propose-timeout and --proposer-cmd go with --propose")
-    if args.propose_timeout is None:
-        args.propose_timeout = PROPOSE_TIMEOUT
     if args.proposer_cmd is None:
         args.proposer_cmd = BASELINE_BINARY
     if args.propose_timeout < 1:

@@ -1,0 +1,3069 @@
+{
+  "excluded": [
+    {
+      "reason": "first prompt duplicates 8a8768ed-0045-4a43-8c75-9d29cb635dcf (rsi-day-8a8768ed); one task per prompt",
+      "session": "d3842eda-5fd9-4def-a45e-184ac707f373",
+      "session_date": "2026-09-14 11:51",
+      "session_messages": 3804,
+      "title": "OpenSearch索引膨胀优化方案"
+    },
+    {
+      "reason": "first prompt duplicates 30f1676c-a868-4564-8cd7-503a0a6fa626 (rsi-day-30f1676c); one task per prompt",
+      "session": "15edc6c7-247b-4b6a-921e-e51e5854ca8d",
+      "session_date": "2026-09-16 22:49",
+      "session_messages": 3971,
+      "title": "回滚本地eventtrigger和sysconf"
+    },
+    {
+      "reason": "first prompt duplicates 7dbd9a69-60a0-4edd-b5a6-2b77ffe0247d (rsi-day-7dbd9a69); one task per prompt",
+      "session": "f830931f-3ba6-4046-95df-aca20bef6a4a",
+      "session_date": "2026-11-10 11:17",
+      "session_messages": 14788,
+      "title": "[fork] 启动服务"
+    },
+    {
+      "reason": "first prompt duplicates dde5d2b6-5d7c-4c01-b947-4ce78bbc503f (rsi-day-dde5d2b6); one task per prompt",
+      "session": "afba6283-5c19-4389-86d3-12e76ebd9390",
+      "session_date": "2026-11-17 01:45",
+      "session_messages": 4676,
+      "title": "以用户身份在 AI-coding 节点 commit 并建"
+    },
+    {
+      "reason": "first prompt duplicates cfb2d3a4-1c9e-479c-8cc7-a6cd2d776ec0 (rsi-day-cfb2d3a4); one task per prompt",
+      "session": "42b8f662-55bc-44ad-84ef-7fc4f63aa5ad",
+      "session_date": "2026-11-18 14:51",
+      "session_messages": 671,
+      "title": "Review Conciliator MR !79"
+    },
+    {
+      "reason": "first prompt duplicates f3ad7ca2-4509-4ea0-bdbc-024f7dec4dba (rsi-day-f3ad7ca2); one task per prompt",
+      "session": "e2b3298a-7bdb-41eb-9af6-0a4e7f5b7905",
+      "session_date": "2026-11-18 17:11",
+      "session_messages": 206,
+      "title": "仔细评审 Conciliator MR 83 的代码变更"
+    },
+    {
+      "reason": "first prompt duplicates f3ad7ca2-4509-4ea0-bdbc-024f7dec4dba (rsi-day-f3ad7ca2); one task per prompt",
+      "session": "76001a61-dc25-4ec3-9772-ffaebd67fcad",
+      "session_date": "2026-11-18 17:23",
+      "session_messages": 323,
+      "title": "仔细评审 Conciliator MR #83"
+    },
+    {
+      "reason": "first prompt duplicates d40d18fc-c2d5-4e20-bb92-ab96485265b0 (rsi-day-d40d18fc); one task per prompt",
+      "session": "667b2064-ac8b-47de-9234-c02391a1f5c6",
+      "session_date": "2026-11-23 15:40",
+      "session_messages": 9542,
+      "title": "Codebase Auth"
+    },
+    {
+      "reason": "first prompt duplicates 8fe2bcc5-ce03-4357-b17e-2e891c7873a9 (rsi-day-8fe2bcc5); one task per prompt",
+      "session": "a7401b04-8096-4cc8-9778-c37cf9d583da",
+      "session_date": "2026-11-25 14:30",
+      "session_messages": 2319,
+      "title": "[fork] 排查 bytedcli /skills 会话频繁报错"
+    },
+    {
+      "reason": "first prompt duplicates 84f6ee09-af78-49eb-9047-321474b20aad (rsi-day-84f6ee09); one task per prompt",
+      "session": "c8debc59-c281-4369-8eb6-eaf6881d3101",
+      "session_date": "2026-11-27 11:07",
+      "session_messages": 2632,
+      "title": "审查当前改动"
+    },
+    {
+      "reason": "first prompt duplicates 7ae014e9-3362-4366-b98f-e716e8b33e70 (rsi-day-7ae014e9); one task per prompt",
+      "session": "463da44c-293e-45bc-abe2-0d2976d41400",
+      "session_date": "2026-12-02 22:39",
+      "session_messages": 906,
+      "title": "[fork] 检查项目是否包含 TCC 组件并对比 AeolusLLM"
+    },
+    {
+      "reason": "first prompt duplicates 1a56c33a-3d1a-46c7-8b8b-e4fd0fdb92e9 (rsi-day-1a56c33a); one task per prompt",
+      "session": "960a729c-5a2e-433b-9d85-9246bca98f9c",
+      "session_date": "2026-12-03 14:25",
+      "session_messages": 1294,
+      "title": "飞书评测表23题及分析画卷/DT会话链接提取"
+    },
+    {
+      "reason": "first prompt duplicates 1a56c33a-3d1a-46c7-8b8b-e4fd0fdb92e9 (rsi-day-1a56c33a); one task per prompt",
+      "session": "3fb41781-43f8-4432-8830-aafd5a05d668",
+      "session_date": "2026-12-03 14:27",
+      "session_messages": 908,
+      "title": "提取飞书表格 23 道题及会话链接"
+    }
+  ],
+  "extracted_at": "2026-12-03",
+  "extractor": "rsi_corpus.py --dump: read-only scan of the session store's <uuid>.sqlite databases (first real user message, verbatim) plus one rsi_signals round for session_totals; no model call",
+  "schema": "rsi_corpus_source.v1",
+  "selection_policy": "rsi_corpus.py --dump: every session in the store, no window (all <uuid>.sqlite databases, whatever their date); first real user message only, verbatim, read from the messages.content column (the session tool's display cap does not apply); tier=day for every task; tasks ordered by (tier, session_date, session); first-prompt dedup is global across the whole dump, not per tier: the first session in that order with a given prompt keeps the task and every later session with a byte-identical first prompt is listed under excluded naming the keeper; sessions without a usable first user message, including sessions with no messages, are listed under excluded with the reason; source_profile frozen by one rsi_signals round at dump time",
+  "tasks": [
+    {
+      "prompt": "opensearch 的dim_value_index 索引太大，怎么解决？",
+      "session": "8a8768ed-0045-4a43-8c75-9d29cb635dcf",
+      "session_date": "2026-09-11 21:34",
+      "session_messages": 3138,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 0,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 0,
+          "mutations": {
+            "delete": 39,
+            "write": 224
+          },
+          "prompt_tokens": 0,
+          "reasoning_tokens": 0,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 0,
+          "responses": 0,
+          "tasks": {
+            "integrated": 14,
+            "total": 14
+          },
+          "tool_calls": 0,
+          "unscoped_turn0_records": 263
+        },
+        "warnings": [
+          "missing <assets>/stream_outcomes.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "[fork] OpenSearch索引膨胀优化方案"
+    },
+    {
+      "prompt": "看看 aeolus_llm/scripts/re_embedding_to_open_search.py 这个脚本是做什么的？重建索引时，可以指定shard数量嘛？",
+      "session": "d4d0ffac-b7e0-468e-8995-1bd4c7f46153",
+      "session_date": "2026-09-11 21:45",
+      "session_messages": 1206,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 0,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 0,
+          "mutations": {
+            "delete": 0,
+            "write": 21
+          },
+          "prompt_tokens": 0,
+          "reasoning_tokens": 0,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 0,
+          "responses": 0,
+          "tasks": {
+            "integrated": 4,
+            "total": 4
+          },
+          "tool_calls": 0,
+          "unscoped_turn0_records": 21
+        },
+        "warnings": [
+          "missing <assets>/stream_outcomes.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "OpenSearch重建索引脚本shard配置解析"
+    },
+    {
+      "prompt": "帮我先回滚本地的 eventtrigger 和 sysconf",
+      "session": "30f1676c-a868-4564-8cd7-503a0a6fa626",
+      "session_date": "2026-09-14 23:33",
+      "session_messages": 3193,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 0,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 0,
+          "mutations": {
+            "delete": 2,
+            "write": 157
+          },
+          "prompt_tokens": 0,
+          "reasoning_tokens": 0,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 0,
+          "responses": 0,
+          "tasks": {
+            "integrated": 3,
+            "total": 3
+          },
+          "tool_calls": 0,
+          "unscoped_turn0_records": 159
+        },
+        "warnings": [
+          "missing <assets>/stream_outcomes.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "[fork] 回滚本地eventtrigger和sysconf"
+    },
+    {
+      "prompt": "我现在想把创建表达式的功能，从通用agent，迁移到垂类agent。请求在 create_session.txt 和 conversation.txt 中。\n应该怎么做？",
+      "session": "f0a0a35e-d7ca-44dc-b110-b72ab65c318b",
+      "session_date": "2026-09-15 17:40",
+      "session_messages": 459,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 0,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 0,
+          "mutations": {
+            "delete": 0,
+            "write": 9
+          },
+          "prompt_tokens": 0,
+          "reasoning_tokens": 0,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 0,
+          "responses": 0,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 0,
+          "unscoped_turn0_records": 9
+        },
+        "warnings": [
+          "missing <assets>/stream_outcomes.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "迁移表达式创建至垂类agent（create_session"
+    },
+    {
+      "prompt": "帮我启动一下这个服务吧",
+      "session": "7dbd9a69-60a0-4edd-b5a6-2b77ffe0247d",
+      "session_date": "2026-10-09 17:49",
+      "session_messages": 1076,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 0,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 0,
+          "mutations": {
+            "delete": 0,
+            "write": 44
+          },
+          "prompt_tokens": 0,
+          "reasoning_tokens": 0,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 0,
+          "responses": 0,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 0,
+          "unscoped_turn0_records": 44
+        },
+        "warnings": [
+          "missing <assets>/stream_outcomes.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "启动服务"
+    },
+    {
+      "prompt": "这个项目，目前好像没有接入argos。这个项目的psm是：data.aeolus.conciliator，我希望接入华北的argos，怎么做呢？\n\n帮我在新的worktree中，基于ai/meego-coding 分支新建一个分支（以wangwenchao.129/feat/开头），开发吧。\n\n备注：argos链接：https://cloud.bytedance.net/argos/streamlog/info_overview/keyword_search?auto_search=false&data_source_uid=2360603472&dcs=&enableDelimiter=&end_time=1792681240&expired_time=&filter_tag=_idc%7C%7Cgl%3A%3Ahl%3A%3Alf%3A%3Alq%3A%3Atjdt%3A%3Ayg&or=false&otherPsm=&patterns=&psm=data.aeolus.conciliator&region=China-North&showed_column=&start_time=1792677640&unCapSpell=false&unIncludeOr=false&unIncludePatterns=&x-bc-region-id=bytedance&x-resource-account=public",
+      "session": "90477b14-6fdc-4f0a-905d-05e02239b302",
+      "session_date": "2026-10-27 14:31",
+      "session_messages": 4301,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 47764352,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 566865,
+          "mutations": {
+            "delete": 4,
+            "write": 76
+          },
+          "prompt_tokens": 55053381,
+          "reasoning_tokens": 399250,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 623,
+          "responses": 2064,
+          "tasks": {
+            "integrated": 5,
+            "total": 5
+          },
+          "tool_calls": 647,
+          "unscoped_turn0_records": 1627
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "为 data.aeolus.conciliator 接入华北"
+    },
+    {
+      "prompt": "你看这个coco 上的 aeolus-be-pytest-env 环境：https://code.byted.org/managed-agents/conciliator-service/environments/801077484080123\n这个环境应该是基于python3 的。\n我现在希望新建一个 基于 python 2.7 版本的环境，名字就叫：aeolus-be-pytest-py27-env 。\n你看能不能帮我参考 aeolus-be-pytest-env ，新建一个python27 的环境？\n重要：绝对不要修改 aeolus-be-pytest-env 这个原始的环境！不要做任何不可逆的删除操作！",
+      "session": "7a6bc755-13f0-4f7c-8225-0f07438e3bee",
+      "session_date": "2026-10-29 18:21",
+      "session_messages": 1843,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 47761024,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 412799,
+          "mutations": {
+            "delete": 0,
+            "write": 44
+          },
+          "prompt_tokens": 51208789,
+          "reasoning_tokens": 266871,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 671,
+          "responses": 931,
+          "tasks": {
+            "integrated": 3,
+            "total": 3
+          },
+          "tool_calls": 687,
+          "unscoped_turn0_records": 358
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "新建 aeolus-be-pytest-py27-env 环"
+    },
+    {
+      "prompt": "这个项目，有一块是根据需求文档，自动ai-coding的功能。\n现在流程都已经通了，但是，我不知道要怎么测试。你有什么好方案吗？",
+      "session": "4bd4baf8-4f05-4c2c-b507-4951a36d44aa",
+      "session_date": "2026-11-05 02:25",
+      "session_messages": 3025,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 305370398,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 3309856,
+          "mutations": {
+            "delete": 1,
+            "write": 75
+          },
+          "prompt_tokens": 401983573,
+          "reasoning_tokens": 1932371,
+          "request_errors": 4,
+          "request_failures": 0,
+          "requests": 4850,
+          "responses": 4826,
+          "tasks": {
+            "integrated": 64,
+            "total": 69
+          },
+          "tool_calls": 5519,
+          "unscoped_turn0_records": 3948
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "【效果】批量测试AI-Coding Bugfix"
+    },
+    {
+      "prompt": "帮我看看这个文档中描述的问题：https://bytedance.sg.larkoffice.com/docx/LIe5dYn3CoPG6nxHkOWlKnG4gA6 如果存在，就帮我修复吧",
+      "session": "7fa1c332-de98-429b-87dd-0c3048441f23",
+      "session_date": "2026-11-07 13:46",
+      "session_messages": 2880,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 108265269,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 642477,
+          "mutations": {
+            "delete": 0,
+            "write": 189
+          },
+          "prompt_tokens": 117924620,
+          "reasoning_tokens": 363431,
+          "request_errors": 0,
+          "request_failures": 2,
+          "requests": 1369,
+          "responses": 1366,
+          "tasks": {
+            "integrated": 2,
+            "total": 2
+          },
+          "tool_calls": 1319,
+          "unscoped_turn0_records": 305
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "MR64-review"
+    },
+    {
+      "prompt": "看看这个会话：f830931f-3ba6-4046-95df-aca20bef6a4a\n为什么上一轮用户输入完之后，cpu飙升，然后卡住了？会话应该是在做一些压缩的事情。这里面应该是有bug的。",
+      "session": "0c1bd5bd-5e7d-440f-afcd-51c0d2d69c9e",
+      "session_date": "2026-11-09 12:51",
+      "session_messages": 624,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 12174459,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 73355,
+          "mutations": {
+            "delete": 0,
+            "write": 15
+          },
+          "prompt_tokens": 17390912,
+          "reasoning_tokens": 40004,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 288,
+          "responses": 288,
+          "tasks": {
+            "integrated": 4,
+            "total": 4
+          },
+          "tool_calls": 292,
+          "unscoped_turn0_records": 109
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "修复会话压缩时 CPU 飙升卡死"
+    },
+    {
+      "prompt": "看看这个coco会话：https://code.byted.org/managed-agents/conciliator-service/session/806926017372043 模型的表现是符合预期的吗？prompt中有禁止模型读取文档链接吗？",
+      "session": "e36eab8d-c96e-4af2-ac12-c83d82a44f9b",
+      "session_date": "2026-11-11 11:06",
+      "session_messages": 583,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 16779648,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 204558,
+          "mutations": {
+            "delete": 0,
+            "write": 8
+          },
+          "prompt_tokens": 19223042,
+          "reasoning_tokens": 140858,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 264,
+          "responses": 263,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 317,
+          "unscoped_turn0_records": 90
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "检查 conciliator-service 会话模型表现"
+    },
+    {
+      "prompt": "现在这个项目在 ai-coding节点完成coding后，应该是在coco会话中，以机器人身份commit和建立的MR。 但是，这样会导致很难定位\"需求是谁做的\"。 所以，我希望以用户身份commit并建立MR。 你可以参考这个飞书文档，看看有什么好的方案？ https://bytedance.larkoffice.com/wiki/PM5nwtS2XiTchKkLVqac5XvUnMc",
+      "session": "dde5d2b6-5d7c-4c01-b947-4ce78bbc503f",
+      "session_date": "2026-11-12 20:10",
+      "session_messages": 2378,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 68169503,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 378496,
+          "mutations": {
+            "delete": 0,
+            "write": 30
+          },
+          "prompt_tokens": 103777365,
+          "reasoning_tokens": 161656,
+          "request_errors": 1,
+          "request_failures": 2,
+          "requests": 1246,
+          "responses": 1235,
+          "tasks": {
+            "integrated": 16,
+            "total": 16
+          },
+          "tool_calls": 1289,
+          "unscoped_turn0_records": 489
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "[fork] 以用户身份在 AI-coding 节点 commit 并建"
+    },
+    {
+      "prompt": "关于agent的webui的优化。\n现在在 webui（app.html）的输入框中，输入任何指令（例如 \"/audit\"等），没有任何自动补全。这个能加一下吗？",
+      "session": "1c2e1c66-c3f4-49c5-8e63-2ff4b77b9731",
+      "session_date": "2026-11-12 23:07",
+      "session_messages": 375,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 15910016,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 166960,
+          "mutations": {
+            "delete": 0,
+            "write": 24
+          },
+          "prompt_tokens": 17872123,
+          "reasoning_tokens": 119068,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 205,
+          "responses": 205,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 289,
+          "unscoped_turn0_records": 312
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "为 webui 输入框添加指令自动补全"
+    },
+    {
+      "prompt": "做一条约 5 分钟、1920×1080、30fps 的 MP4 视频，主题：AI 大模型的发展史（从早期神经网络到 Transformer、ChatGPT，再到今天）。目标只有一个：让观众看完觉得震撼。\n\n技术要求：用 Remotion 搭项目并渲染出 MP4。不要使用 vibe-knowledge-film、vibe-bgm-skill 或任何其他已安装的创作类 skill。\n\n其余完全由你决定：叙事结构、视觉风格、要不要字幕或画外文字、配乐和音效怎么做、用什么技术表现（3D、粒子、着色器都可以）。唯一的底线是史实准确，年份和事件要能核实，不确定的就不写。\n\n全程自主完成，不要中途停下来问我。做的过程中自己渲染关键帧截图检查画面，不满意就改。最后告诉我：成片路径、实际时长、你的创作思路，以及核实过的史实清单。",
+      "session": "a86649de-1ac8-480f-aa1a-4d63018d2b08",
+      "session_date": "2026-11-13 11:00",
+      "session_messages": 460,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 18061184,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 155128,
+          "mutations": {
+            "delete": 0,
+            "write": 34
+          },
+          "prompt_tokens": 19259263,
+          "reasoning_tokens": 74022,
+          "request_errors": 3,
+          "request_failures": 1,
+          "requests": 192,
+          "responses": 188,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 217,
+          "unscoped_turn0_records": 37
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Remotion 制作 AI 大模型发展史视频"
+    },
+    {
+      "prompt": "wangwenchao.129/feat/user-identity-create-mr\nwangwenchao.129/fix/doc-read-3380004 \n这两个分支的相关改动，都已经pick到 wangwenchao.129/dev/ai-coding-v2 分支了吗？",
+      "session": "f1af84c6-ee5e-4701-9b83-de63c0917a9a",
+      "session_date": "2026-11-13 16:11",
+      "session_messages": 78,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1521664,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 33253,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 1645993,
+          "reasoning_tokens": 21286,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 40,
+          "responses": 40,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 38,
+          "unscoped_turn0_records": 80
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "核对两个分支改动是否已 pick 到 dev/ai-coding-v2"
+    },
+    {
+      "prompt": "看看如何能以用户身份创建coco会话呢？例如wangwenchao.129。\n你试试",
+      "session": "4d5ad0f9-0b10-4ac2-bfdf-63fee399583b",
+      "session_date": "2026-11-13 16:19",
+      "session_messages": 203,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 4226816,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 54758,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 4546604,
+          "reasoning_tokens": 38574,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 73,
+          "responses": 73,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 115,
+          "unscoped_turn0_records": 30
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "以 wangwenchao.129 创建 coco 会话"
+    },
+    {
+      "prompt": "wangwenchao.129/fix/doc-read-3380004\n重点看这个分支。这个分支本质上是处理 飞书授权的问题。\n但是，在ai-coding节点（文档评估之后的那个节点），没有把完整的飞书文档内容直接以prompt的形式传给coco会话，而是传链接。\n但是，在coco会话中，lark-cli默认是用bot身份读文档的。\n目标是：在ai-coding阶段，先看bot是否有读飞书文档的权限。如果没有，就引导模型用user的身份读飞书文档。\n如何引导，我已经写到skill中了。你重点看一下，ai-coding节点，传给coco会话的prompt，是不是可以优化？\n你可以以这个会话为例：https://code.byted.org/managed-agents/conciliator-service/session/807331937956229",
+      "session": "404b08ef-be00-47c2-996f-0b024be36218",
+      "session_date": "2026-11-16 11:28",
+      "session_messages": 423,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 10938752,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 142773,
+          "mutations": {
+            "delete": 0,
+            "write": 3
+          },
+          "prompt_tokens": 13078696,
+          "reasoning_tokens": 94678,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 174,
+          "responses": 173,
+          "tasks": {
+            "integrated": 20,
+            "total": 20
+          },
+          "tool_calls": 171,
+          "unscoped_turn0_records": 5
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "【fix/doc-read-3380004】优化读飞书文档提示词"
+    },
+    {
+      "prompt": "排查一下这个会话为什么失败吧：d557c08f\n是agent的问题吗？",
+      "session": "93da728b-3b80-4e7a-a220-ed591a7c9755",
+      "session_date": "2026-11-16 11:39",
+      "session_messages": 45,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 720896,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 24149,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 906925,
+          "reasoning_tokens": 20624,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 18,
+          "responses": 18,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 22,
+          "unscoped_turn0_records": 36
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查会话 d557c08f 失败是否因 agent 问题"
+    },
+    {
+      "asset_deps": [
+        "attachments/e17534f1-b047-42d2-862c-57de069b5e24/image.png"
+      ],
+      "prompt": "\n看截图。webui在只有一条用户消息时，我正在看第一条用户消息内容。此时好像会自动向下滚动？然后用户消息就不可见了？",
+      "prompt_raw": "[{\"type\":\"reference\",\"kind\":\"image\",\"name\":\"image.png\",\"asset\":\"attachments/e17534f1-b047-42d2-862c-57de069b5e24/image.png\"},{\"type\":\"text\",\"text\":\"\\n看截图。webui在只有一条用户消息时，我正在看第一条用户消息内容。此时好像会自动向下滚动？然后用户消息就不可见了？\"}]",
+      "session": "d557c08f-183e-4fff-88d7-797014723387",
+      "session_date": "2026-11-16 15:02",
+      "session_messages": 641,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 26781568,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 293890,
+          "mutations": {
+            "delete": 0,
+            "write": 29
+          },
+          "prompt_tokens": 29760965,
+          "reasoning_tokens": 235144,
+          "request_errors": 0,
+          "request_failures": 2,
+          "requests": 321,
+          "responses": 318,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 419,
+          "unscoped_turn0_records": 177
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "WebUI 单条用户消息时自动滚动导致消息不可见"
+    },
+    {
+      "prompt": "仔细帮我review一下这个agent-team模式的一些流程。我发现mainagent还是会消耗不少token，有没有优化方案？\n注意，agent的功能和效果绝对不能劣化",
+      "session": "30ac7065-3cd6-458d-b5b2-6d1fd7e28b3b",
+      "session_date": "2026-11-16 21:12",
+      "session_messages": 299,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 6914048,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 135522,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 8344270,
+          "reasoning_tokens": 85649,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 113,
+          "responses": 113,
+          "tasks": {
+            "integrated": 18,
+            "total": 18
+          },
+          "tool_calls": 137,
+          "unscoped_turn0_records": 6
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "agent-team 模式主 agent token 消耗分析与优化"
+    },
+    {
+      "prompt": "对比一下这两个meego卡片： 1. https://meego.larkoffice.com/openapp/MII_6AAF4159C3C0CCDB#app_feature 2. https://meego.larkoffice.com/openapp/MII_6AFAF00A49014C19#app_feature 第一个卡片，对应的是这个仓库的 frontend 下面的代码。 第二个卡片，是我要做测试的卡片。目前希望和 第一个卡片保持完全一致。 现在第二个卡片是空的（今天刚建的），你帮我基于第一个卡片publish一下。 注意，绝对不要修改第一个卡片！",
+      "session": "f00a5bac-d092-431f-afb6-9cdbe6f64eea",
+      "session_date": "2026-11-16 21:34",
+      "session_messages": 622,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 22029824,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 212896,
+          "mutations": {
+            "delete": 0,
+            "write": 3
+          },
+          "prompt_tokens": 23800039,
+          "reasoning_tokens": 154090,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 257,
+          "responses": 256,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 326,
+          "unscoped_turn0_records": 99
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "对比 Meego 卡片并按第一个发布第二个卡片"
+    },
+    {
+      "prompt": "仔细review这个MR：https://code.byted.org/xiahaitao/Conciliator/merge_requests/80/",
+      "session": "1be5971c-2bb9-428f-ab1d-db8b12d666fe",
+      "session_date": "2026-11-16 23:18",
+      "session_messages": 183,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 6451213,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 42343,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 9673511,
+          "reasoning_tokens": 15117,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 150,
+          "responses": 150,
+          "tasks": {
+            "integrated": 2,
+            "total": 2
+          },
+          "tool_calls": 147,
+          "unscoped_turn0_records": 190
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "使用 bytedcli 审查 Conciliator MR #80 并给出结论"
+    },
+    {
+      "prompt": "在webui界面（app.html），我发现自动补全有点问题。例如输入:\"/models free\"， terminal界面可以补全，但是webui无法补全。\n感觉wenui界面的补全功能是不是有问题？",
+      "session": "26f23d9f-0da9-4c76-a464-20e75e54ecc0",
+      "session_date": "2026-11-16 23:20",
+      "session_messages": 299,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 8169472,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 119531,
+          "mutations": {
+            "delete": 0,
+            "write": 4
+          },
+          "prompt_tokens": 9525771,
+          "reasoning_tokens": 97038,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 139,
+          "responses": 139,
+          "tasks": {
+            "integrated": 2,
+            "total": 2
+          },
+          "tool_calls": 182,
+          "unscoped_turn0_records": 134
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "修复 WebUI app.html 无法补全 /models free"
+    },
+    {
+      "asset_deps": [
+        "attachments/1385e218-418b-4aa7-9f28-6373c7548001/image.png"
+      ],
+      "prompt": "排查一个webui的bug。\n\n看截图。为什么这种user input无法发送？",
+      "prompt_raw": "[{\"type\":\"reference\",\"kind\":\"image\",\"name\":\"image.png\",\"asset\":\"attachments/1385e218-418b-4aa7-9f28-6373c7548001/image.png\"},{\"type\":\"text\",\"text\":\"排查一个webui的bug。\\n\\n看截图。为什么这种user input无法发送？\"}]",
+      "session": "35bb3761-3013-4816-badc-3e61992cc6e6",
+      "session_date": "2026-11-16 23:53",
+      "session_messages": 577,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 24436992,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 356489,
+          "mutations": {
+            "delete": 0,
+            "write": 25
+          },
+          "prompt_tokens": 27247901,
+          "reasoning_tokens": 283560,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 366,
+          "responses": 366,
+          "tasks": {
+            "integrated": 4,
+            "total": 4
+          },
+          "tool_calls": 407,
+          "unscoped_turn0_records": 249
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "排查 WebUI 中 user input 无法发送"
+    },
+    {
+      "prompt": "你看看这个ai-coding项目。这个项目本身只支持dp/aeolus 和vqs 这两个项目的ai-coding。\n但是，我希望让这个项目能ai-coding自己本身（有点像rsi）。\n首先是不是得在这里面新建一个环境：https://code.byted.org/managed-agents/conciliator-service/environments\n然后看看prompt是否需要修改？",
+      "session": "75558476-22db-49bc-945d-6db3e5f055ae",
+      "session_date": "2026-11-17 00:14",
+      "session_messages": 38,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 351488,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 8745,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 428053,
+          "reasoning_tokens": 5350,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 14,
+          "responses": 14,
+          "tasks": {
+            "integrated": 3,
+            "total": 3
+          },
+          "tool_calls": 19,
+          "unscoped_turn0_records": 6
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": ""
+    },
+    {
+      "asset_deps": [
+        "attachments/c191d829-90b6-4b2b-b7bd-b2ff7c199005/image.png"
+      ],
+      "prompt": "\nwebui的filter sessions，体验太差了。首先，只能匹配已经加载出来的sessions（页面没加载的搜不出来）。\n其次，只能是字符串精确匹配",
+      "prompt_raw": "[{\"type\":\"reference\",\"kind\":\"image\",\"name\":\"image.png\",\"asset\":\"attachments/c191d829-90b6-4b2b-b7bd-b2ff7c199005/image.png\"},{\"type\":\"text\",\"text\":\"\\nwebui的filter sessions，体验太差了。首先，只能匹配已经加载出来的sessions（页面没加载的搜不出来）。\\n其次，只能是字符串精确匹配\"}]",
+      "session": "fe1c0403-9aa5-491d-a071-57318dba1942",
+      "session_date": "2026-11-17 02:12",
+      "session_messages": 181,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 3110912,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 31440,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 3567805,
+          "reasoning_tokens": 17185,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 71,
+          "responses": 71,
+          "tasks": {
+            "integrated": 12,
+            "total": 12
+          },
+          "tool_calls": 70,
+          "unscoped_turn0_records": 4
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "WebUI filter sessions 只能搜已加载且需精确匹配"
+    },
+    {
+      "prompt": "看看这个项目的agents.md(所有的，包括子目录的)是否有需要优化的？\n",
+      "session": "12085c33-3099-42c0-8031-a0652ddbdd17",
+      "session_date": "2026-11-17 02:21",
+      "session_messages": 30,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 292608,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 6350,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 365363,
+          "reasoning_tokens": 2804,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 11,
+          "responses": 11,
+          "tasks": {
+            "integrated": 3,
+            "total": 3
+          },
+          "tool_calls": 14,
+          "unscoped_turn0_records": 4
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "审查项目所有 agents.md（含子目录）优化点"
+    },
+    {
+      "prompt": "这个agent，是否存在废弃的代码？是否存在性能非常差的代码？\n如果存在就帮我优化吧。注意，功能和效果上一定的保证100％一致",
+      "session": "e12524e3-099c-42f9-a0c0-604ba9f69be2",
+      "session_date": "2026-11-17 02:53",
+      "session_messages": 111,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1800192,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 22165,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 2064634,
+          "reasoning_tokens": 10241,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 46,
+          "responses": 46,
+          "tasks": {
+            "integrated": 9,
+            "total": 9
+          },
+          "tool_calls": 46,
+          "unscoped_turn0_records": 8
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "优化 agent 废弃与低效代码并保持功能100%一致"
+    },
+    {
+      "prompt": "帮我排查一下这个meego：https://meego.larkoffice.com/4ebse5/story/detail/7396037469?parentUrl=%2F4ebse5%2Fstory%2Fhomepage&openScene=2 里面有个\"AI Coding\"节点，为什么文档评估失败了？",
+      "session": "7f3fe226-3b8f-4c55-bf4d-de8be6b2d0b9",
+      "session_date": "2026-11-17 11:25",
+      "session_messages": 1466,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 83568512,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 660249,
+          "mutations": {
+            "delete": 0,
+            "write": 6
+          },
+          "prompt_tokens": 89179976,
+          "reasoning_tokens": 445685,
+          "request_errors": 32,
+          "request_failures": 1,
+          "requests": 829,
+          "responses": 797,
+          "tasks": {
+            "integrated": 2,
+            "total": 2
+          },
+          "tool_calls": 1172,
+          "unscoped_turn0_records": 226
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "排查 Meego AI Coding 文档评估失败"
+    },
+    {
+      "asset_deps": [
+        "attachments/57218285-8d03-4b8f-b059-746d66fe7fc1/Screenshot_2026-11-17-19-43-28-98_bf18f4b4179f2418115bc1832a9c938e.jpg"
+      ],
+      "prompt": "\n排查一个移动端的问题。这里的completed execution，怎么可能都是thinking呢？",
+      "prompt_raw": "[{\"type\":\"reference\",\"kind\":\"image\",\"name\":\"Screenshot_2026-11-17-19-43-28-98_bf18f4b4179f2418115bc1832a9c938e.jpg\",\"asset\":\"attachments/57218285-8d03-4b8f-b059-746d66fe7fc1/Screenshot_2026-11-17-19-43-28-98_bf18f4b4179f2418115bc1832a9c938e.jpg\"},{\"type\":\"text\",\"text\":\"\\n排查一个移动端的问题。这里的completed execution，怎么可能都是thinking呢？\"}]",
+      "session": "1d2aed77-ab5c-4c82-a2bd-1326403c0703",
+      "session_date": "2026-11-17 20:00",
+      "session_messages": 136,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 3097472,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 76875,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 3628205,
+          "reasoning_tokens": 66105,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 53,
+          "responses": 53,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 72,
+          "unscoped_turn0_records": 84
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Completed execution 分组为何全是 thinking"
+    },
+    {
+      "prompt": "仔细review这个MR：https://code.byted.org/xiahaitao/Conciliator/merge_requests/79",
+      "session": "d40d18fc-c2d5-4e20-bb92-ab96485265b0",
+      "session_date": "2026-11-17 20:53",
+      "session_messages": 440,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 22529408,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 215031,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 24356506,
+          "reasoning_tokens": 162625,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 220,
+          "responses": 220,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 247,
+          "unscoped_turn0_records": 190
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Review MR !79 的 Codebase 授权入口缺失"
+    },
+    {
+      "prompt": "你重点看看这个会话：7f3fe226 。为什么最后会犯很严重的错误？agent runtime应该如何优化去尽量避免这种问题？",
+      "session": "6cd014cb-4e9e-4838-9e36-8d8cd8aeb7f8",
+      "session_date": "2026-11-17 21:57",
+      "session_messages": 2058,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 74631739,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 556184,
+          "mutations": {
+            "delete": 0,
+            "write": 96
+          },
+          "prompt_tokens": 125522764,
+          "reasoning_tokens": 226714,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 1938,
+          "responses": 1926,
+          "tasks": {
+            "integrated": 29,
+            "total": 29
+          },
+          "tool_calls": 1869,
+          "unscoped_turn0_records": 2178
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "feat/2026-11-17-critical-premises"
+    },
+    {
+      "prompt": "帮我发布这个卡片吧。分支：wangwenchao.129/feat/user-identity-create-mr",
+      "session": "d3871568-7384-4189-9682-c08db33e3974",
+      "session_date": "2026-11-17 22:47",
+      "session_messages": 84,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1077632,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 11144,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 1162564,
+          "reasoning_tokens": 6529,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 35,
+          "responses": 35,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 44,
+          "unscoped_turn0_records": 32
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "发布 test_aeolus_coding_node 卡片"
+    },
+    {
+      "prompt": "看看这个会话：667b2064\n我觉得这个agent的task系列工具是不是有问题。为什么 明明mainagent还能做别的事情，就开始停下来等了？",
+      "session": "2bbc23a7-32df-4064-8e89-f6bf4e0ac997",
+      "session_date": "2026-11-18 00:40",
+      "session_messages": 201,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 7494528,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 178412,
+          "mutations": {
+            "delete": 0,
+            "write": 24
+          },
+          "prompt_tokens": 8702074,
+          "reasoning_tokens": 145823,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 117,
+          "responses": 117,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 174,
+          "unscoped_turn0_records": 124
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "排查 agent task 工具导致 mainagent 提前等待"
+    },
+    {
+      "prompt": "仔细review这个mr：https://code.byted.org/xiahaitao/Conciliator/merge_requests/79/",
+      "session": "cfb2d3a4-1c9e-479c-8cc7-a6cd2d776ec0",
+      "session_date": "2026-11-18 13:58",
+      "session_messages": 247,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 10575872,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 92990,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 11519125,
+          "reasoning_tokens": 64521,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 120,
+          "responses": 119,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 118,
+          "unscoped_turn0_records": 132
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "审查 Conciliator MR #79"
+    },
+    {
+      "prompt": "仔细review这个MR：https://code.byted.org/xiahaitao/Conciliator/merge_requests/83",
+      "session": "f3ad7ca2-4509-4ea0-bdbc-024f7dec4dba",
+      "session_date": "2026-11-18 17:10",
+      "session_messages": 145,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 4640512,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 52097,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 5117910,
+          "reasoning_tokens": 36606,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 49,
+          "responses": 49,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 89,
+          "unscoped_turn0_records": 98
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Review Conciliator MR 83 via bytedcli"
+    },
+    {
+      "prompt": "看看这个coco会话：https://code.byted.org/managed-agents/conciliator-service/session/808394063623775 他读不了tcc吗？",
+      "session": "55364bce-e97f-4f80-b65d-17fb59eb750b",
+      "session_date": "2026-11-19 11:31",
+      "session_messages": 439,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 13663744,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 115679,
+          "mutations": {
+            "delete": 1,
+            "write": 4
+          },
+          "prompt_tokens": 15045754,
+          "reasoning_tokens": 73861,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 190,
+          "responses": 190,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 216,
+          "unscoped_turn0_records": 65
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查 coco 会话无法读取 TCC"
+    },
+    {
+      "prompt": "当前项目有一个frontend目录下，是线上正式的meego卡片。 这个分支 wangwenchao.129/feat/user-identity-on-main 对meego卡片做了一些变更。 我要测试这个分支的前端卡片。我的测试卡片在 /data00/home/wangwenchao.129/meego-card 目录下。 你帮我同步过来这些新的变更，然后 帮我publish",
+      "session": "cb378687-0619-4c5c-99e6-fe78128d5d27",
+      "session_date": "2026-11-20 00:08",
+      "session_messages": 408,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 9927808,
+          "checks": {
+            "failure": 1,
+            "running": 40,
+            "success": 19,
+            "unknown": 20
+          },
+          "completion_tokens": 111344,
+          "mutations": {
+            "delete": 0,
+            "write": 9
+          },
+          "prompt_tokens": 11035766,
+          "reasoning_tokens": 74947,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 163,
+          "responses": 163,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 195,
+          "unscoped_turn0_records": 59
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "发布 wwc_meego-card-publish 前端卡片变更"
+    },
+    {
+      "prompt": "帮我清理掉本地的codebase token吧（包括refreshtoken）",
+      "session": "b4b6636a-9480-462a-af9a-dd6dbaf2e92d",
+      "session_date": "2026-11-20 00:40",
+      "session_messages": 137,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1627392,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 30180,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 1922139,
+          "reasoning_tokens": 18780,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 55,
+          "responses": 55,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 60,
+          "unscoped_turn0_records": 32
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "清理本地 codebase token 与 refresh token"
+    },
+    {
+      "prompt": "gpt-6.1-sol ，gpt-6.1-terra max_output_tokens 和max_context_window分别是多少呢？",
+      "session": "e51ef0df-498c-4ad1-ad39-4c4ac710bf76",
+      "session_date": "2026-11-20 12:13",
+      "session_messages": 181,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 7990016,
+          "checks": {
+            "failure": 0,
+            "running": 5,
+            "success": 5,
+            "unknown": 0
+          },
+          "completion_tokens": 186279,
+          "mutations": {
+            "delete": 0,
+            "write": 1
+          },
+          "prompt_tokens": 10200070,
+          "reasoning_tokens": 136573,
+          "request_errors": 44,
+          "request_failures": 2,
+          "requests": 251,
+          "responses": 207,
+          "tasks": {
+            "integrated": 8,
+            "total": 8
+          },
+          "tool_calls": 267,
+          "unscoped_turn0_records": 348
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "gpt-6.1-sol/terra 的输出与上下文窗口上限"
+    },
+    {
+      "prompt": "“关于MR还发现一个问题：coding的MR描述在recoding阶段不会变。。。 就算你改了需求，或者更新了进度，还是老的描述”\n你看看这个问题，有什么好的解决方案吗？先讨论，不改代码",
+      "session": "a970e014-63dd-4a7f-bbc7-44a79905a998",
+      "session_date": "2026-11-20 15:31",
+      "session_messages": 109,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1478528,
+          "checks": {
+            "failure": 0,
+            "running": 1,
+            "success": 1,
+            "unknown": 0
+          },
+          "completion_tokens": 46841,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 1835704,
+          "reasoning_tokens": 24184,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 50,
+          "responses": 49,
+          "tasks": {
+            "integrated": 5,
+            "total": 5
+          },
+          "tool_calls": 40,
+          "unscoped_turn0_records": 1
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "MR recoding 阶段描述不更新"
+    },
+    {
+      "prompt": "什么是假设检验？详细帮我讲讲吧。",
+      "session": "fc1b69d4-a2a8-4907-a105-97365c13778a",
+      "session_date": "2026-11-20 18:25",
+      "session_messages": 6,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 0,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 19349,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 43699,
+          "reasoning_tokens": 14051,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 3,
+          "responses": 3,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 0,
+          "unscoped_turn0_records": 2
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "假设检验概念与步骤详解"
+    },
+    {
+      "prompt": "这个MR的改动:https://code.byted.org/xiahaitao/Conciliator/merge_requests/79/ 你可以找到对应的本地分支。 我感觉改动量有点大了。首先，是不是很多测试都是无用的？",
+      "session": "5086e34c-000e-41d5-ab4e-e005a007e285",
+      "session_date": "2026-11-20 20:39",
+      "session_messages": 2234,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 98655981,
+          "checks": {
+            "failure": 19,
+            "running": 179,
+            "success": 17,
+            "unknown": 149
+          },
+          "completion_tokens": 1004966,
+          "mutations": {
+            "delete": 0,
+            "write": 60
+          },
+          "prompt_tokens": 140498171,
+          "reasoning_tokens": 643697,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 1758,
+          "responses": 1697,
+          "tasks": {
+            "integrated": 21,
+            "total": 27
+          },
+          "tool_calls": 1701,
+          "unscoped_turn0_records": 1397
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "Codebase Oauth-V2"
+    },
+    {
+      "prompt": "帮我仔细看看这个logid：202611241131332BB4BB22E13CF74B1939。region是华北 为什么报错了？",
+      "session": "c5a06c84-22b5-43ff-8941-76c0832aacb0",
+      "session_date": "2026-11-24 13:47",
+      "session_messages": 42,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 641024,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 13771,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 806314,
+          "reasoning_tokens": 9735,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 17,
+          "responses": 17,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 20,
+          "unscoped_turn0_records": 16
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查 logid 权限不足报错及报错服务"
+    },
+    {
+      "prompt": "这个链接：https://bytedance.larkoffice.com/wiki/ZMJpwoSWFingDRk1Fylc3WHCngd?sheet=db479b 帮我把里面的内容都保存成一个json吧+一个csv文件吧",
+      "session": "cb92a06f-e668-41b4-aa6d-f44e84dc0205",
+      "session_date": "2026-11-24 14:24",
+      "session_messages": 4174,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 354500818,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 1637333,
+          "mutations": {
+            "delete": 10,
+            "write": 20
+          },
+          "prompt_tokens": 379339648,
+          "reasoning_tokens": 963637,
+          "request_errors": 0,
+          "request_failures": 4,
+          "requests": 1979,
+          "responses": 1970,
+          "tasks": {
+            "integrated": 16,
+            "total": 16
+          },
+          "tool_calls": 2090,
+          "unscoped_turn0_records": 325
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "导出飞书表格为 JSON 和 CSV"
+    },
+    {
+      "prompt": "帮我排查一个AeolusCopilot的问题。 AeolusCopilot是从/data01/dataagent_be 迁移过来的。 但是，对于 “查询报错诊断”场景，AeolusCopilot耗时过长了。 1. AeolusCopilot的logid： （1） createSession：20261123235528C54BDF2A83BC62ACF50B （2）conversation：20261123235530C54BDF2A83BC62ACF56D （3）stream：20261123235533C54BDF2A83BC62ACF615 2. dataagent_be （1）createSession: 2026112320402209A45E80BEADAF2BA92D （2）conversation：2026112320402309A45E80BEADAF2BA9B2 （3）stream：2026112320402409A45E80BEADAF2BAA5E 都是cn区域的",
+      "session": "ee4c4e10-c3f5-4bf2-bec1-63d05e50c6c8",
+      "session_date": "2026-11-24 17:27",
+      "session_messages": 1625,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 80650496,
+          "checks": {
+            "failure": 5,
+            "running": 59,
+            "success": 20,
+            "unknown": 34
+          },
+          "completion_tokens": 719895,
+          "mutations": {
+            "delete": 1,
+            "write": 58
+          },
+          "prompt_tokens": 89488762,
+          "reasoning_tokens": 490058,
+          "request_errors": 0,
+          "request_failures": 2,
+          "requests": 767,
+          "responses": 763,
+          "tasks": {
+            "integrated": 17,
+            "total": 17
+          },
+          "tool_calls": 876,
+          "unscoped_turn0_records": 211
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "排查 AeolusCopilot 查询报错诊断耗时过长"
+    },
+    {
+      "prompt": "看看这个会话：https://lyq-dt-copilot-sdk.maat.bytedance.net/agent/session?agentId=1973060&sessionId=330933489 为什么频繁报错了？",
+      "session": "8fe2bcc5-ce03-4357-b17e-2e891c7873a9",
+      "session_date": "2026-11-24 23:18",
+      "session_messages": 1113,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 61558528,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 390897,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 64358457,
+          "reasoning_tokens": 242163,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 539,
+          "responses": 537,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 524,
+          "unscoped_turn0_records": 268
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查 bytedcli /skills 会话频繁报错"
+    },
+    {
+      "prompt": "仔细对比下面的两个链接：https://data.bytedance.net/tea-next/project/31316551/llm-workbench/operations-agent/trace/1003221/zfd9b4f455e7d9c1a9e10?trace_tab=span&session_id=330939722&trace_id=202611242208589F867E0B4714BE07C5EA&start_time=1795442940596&end_time=1795615740596&id=9a09218e352ebaef https://data.bytedance.net/tea-next/project/31005012/llm-workbench/operations-agent/cozeloop/1000002/observation/traces/result/zfd9b17e47f07ef88b73d81?relation=and&trace_preset_time_range=3d&trace_tab=span&session_id=38040909&trace_id=202611242212159B328EBE85315399F9A9&start_time=1795443136695&end_time=1795615936695&id=2f5045a4cc033608 这两个链接里面有2个会话。为什么相同的问题和上下文，一个会话向用户反问，一个会话没有呢？",
+      "session": "03b3f9d2-133e-4289-b361-7d8e070153dc",
+      "session_date": "2026-11-25 03:05",
+      "session_messages": 378,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 7765482,
+          "checks": {
+            "failure": 1,
+            "running": 5,
+            "success": 0,
+            "unknown": 4
+          },
+          "completion_tokens": 101985,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 15979606,
+          "reasoning_tokens": 34656,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 266,
+          "responses": 263,
+          "tasks": {
+            "integrated": 3,
+            "total": 3
+          },
+          "tool_calls": 276,
+          "unscoped_turn0_records": 207
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "对比两个 Trace 会话相同问题和上下文下的反问差异"
+    },
+    {
+      "prompt": "仔细review一下这个文档。 重点看 1：表格中的每一行的链接，里面的问题是不是一样",
+      "session": "28e16703-99c8-44aa-900a-f40fd8e22988",
+      "session_date": "2026-11-25 11:54",
+      "session_messages": 440,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 16326528,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 165475,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 17446102,
+          "reasoning_tokens": 108106,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 194,
+          "responses": 194,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 220,
+          "unscoped_turn0_records": 8
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Review wwc-feishu-doc-ops 文档表格链接"
+    },
+    {
+      "prompt": "看看下面的这2个会话：9714217e-2bcc-489e-8eb1-d3e7bae7dbe5和 ee4c4e10-c3f5-4bf2-bec1-63d05e50c6c8\n仅仅作为参考。\n我发现 这个agent整体效果非常差。经常不知道自己在做什么，重复做奇怪的事情。\n而且 code 这个skill也很差（可能更差）\n是agent的bug吗？\n",
+      "session": "011ded85-0500-4a86-b34a-34f6ffa74fc7",
+      "session_date": "2026-11-25 15:18",
+      "session_messages": 2090,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 50240394,
+          "checks": {
+            "failure": 13,
+            "running": 93,
+            "success": 22,
+            "unknown": 43
+          },
+          "completion_tokens": 431455,
+          "mutations": {
+            "delete": 0,
+            "write": 65
+          },
+          "prompt_tokens": 91313554,
+          "reasoning_tokens": 229365,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 1248,
+          "responses": 1236,
+          "tasks": {
+            "integrated": 11,
+            "total": 11
+          },
+          "tool_calls": 1263,
+          "unscoped_turn0_records": 704
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "排查 agent 重复异常操作与 code skill 效果差的问题"
+    },
+    {
+      "prompt": "\n帮我启动这个服务",
+      "session": "1dbd53a8-7561-4ac4-951d-6231850332d1",
+      "session_date": "2026-11-25 17:37",
+      "session_messages": 240,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 5646848,
+          "checks": {
+            "failure": 1,
+            "running": 3,
+            "success": 0,
+            "unknown": 2
+          },
+          "completion_tokens": 64261,
+          "mutations": {
+            "delete": 0,
+            "write": 1
+          },
+          "prompt_tokens": 6551097,
+          "reasoning_tokens": 44704,
+          "request_errors": 0,
+          "request_failures": 5,
+          "requests": 104,
+          "responses": 99,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 135,
+          "unscoped_turn0_records": 2
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "咨询重启服务的操作步骤"
+    },
+    {
+      "prompt": "帮我看看二次查询的一个问题：为什么返回的结果有4行数据？ 请求在 req.txt 中。 logid：2026112511351331444B5943B075B5D99A，cn华北region。",
+      "session": "93cc5ca8-f5b8-46dc-9d0c-167de8897bdd",
+      "session_date": "2026-11-25 23:55",
+      "session_messages": 2144,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 94322176,
+          "checks": {
+            "failure": 1,
+            "running": 28,
+            "success": 7,
+            "unknown": 20
+          },
+          "completion_tokens": 884375,
+          "mutations": {
+            "delete": 1,
+            "write": 42
+          },
+          "prompt_tokens": 100724349,
+          "reasoning_tokens": 619974,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 908,
+          "responses": 907,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 1175,
+          "unscoped_turn0_records": 204
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "二次查询返回4行的原因排查"
+    },
+    {
+      "prompt": "帮我review一下当前的改动",
+      "session": "84f6ee09-af78-49eb-9047-321474b20aad",
+      "session_date": "2026-11-26 04:34",
+      "session_messages": 1259,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 45135104,
+          "checks": {
+            "failure": 2,
+            "running": 57,
+            "success": 12,
+            "unknown": 43
+          },
+          "completion_tokens": 421462,
+          "mutations": {
+            "delete": 0,
+            "write": 20
+          },
+          "prompt_tokens": 50891372,
+          "reasoning_tokens": 284480,
+          "request_errors": 0,
+          "request_failures": 2,
+          "requests": 520,
+          "responses": 514,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 716,
+          "unscoped_turn0_records": 58
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "[fork] 审查当前改动"
+    },
+    {
+      "prompt": "帮我仔细review这个MR：https://bits.bytedance.net/devops/284273157378/develop/detail/3119227/change/4675980 改动非常小，但是确保是优化，而不能是劣化（从理论上来看）",
+      "session": "41c87405-d84e-4af7-b047-3bf000f544fc",
+      "session_date": "2026-11-26 14:49",
+      "session_messages": 124,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 4219520,
+          "checks": {
+            "failure": 0,
+            "running": 2,
+            "success": 1,
+            "unknown": 1
+          },
+          "completion_tokens": 34700,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 4454318,
+          "reasoning_tokens": 22404,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 51,
+          "responses": 51,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 69,
+          "unscoped_turn0_records": 106
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Review bytedcli MR 4675980 优化还是劣化"
+    },
+    {
+      "prompt": "根据这个文档看看：https://deepcoldy.github.io/botmux/en/quickstart.html\n我在这个机器上创建了 飞书机器人，但是为什么我对话收不到回复？没有响应。",
+      "session": "93f0ffeb-e859-48c5-bd47-c890cf34dd88",
+      "session_date": "2026-11-26 22:16",
+      "session_messages": 130,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 2866560,
+          "checks": {
+            "failure": 0,
+            "running": 4,
+            "success": 0,
+            "unknown": 4
+          },
+          "completion_tokens": 88748,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 3667116,
+          "reasoning_tokens": 63437,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 49,
+          "responses": 48,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 78,
+          "unscoped_turn0_records": 2
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "查看 botmux 快速入门文档"
+    },
+    {
+      "prompt": "nba今日战报",
+      "session": "e12c7429-3854-4f54-ba03-9321db86d7ba",
+      "session_date": "2026-11-28 13:38",
+      "session_messages": 154,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1224576,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 18560,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 1581339,
+          "reasoning_tokens": 5917,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 30,
+          "responses": 71,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 15,
+          "unscoped_turn0_records": 41
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "常识问题"
+    },
+    {
+      "prompt": "aeolus 这个cli，能帮我本地编译一份吗？",
+      "session": "b9b11ad0-2154-45a4-8524-619ce64722e5",
+      "session_date": "2026-11-30 12:01",
+      "session_messages": 150,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 2917760,
+          "checks": {
+            "failure": 0,
+            "running": 6,
+            "success": 2,
+            "unknown": 4
+          },
+          "completion_tokens": 50961,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 3191784,
+          "reasoning_tokens": 37542,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 54,
+          "responses": 54,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 87,
+          "unscoped_turn0_records": 96
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "本地编译 aeolus CLI"
+    },
+    {
+      "prompt": "帮我看看当前的改动，目的是什么？",
+      "session": "2b267637-79fc-4453-b4a2-85af0c5468a4",
+      "session_date": "2026-11-30 18:46",
+      "session_messages": 1175,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 31946616,
+          "checks": {
+            "failure": 3,
+            "running": 63,
+            "success": 33,
+            "unknown": 28
+          },
+          "completion_tokens": 341953,
+          "mutations": {
+            "delete": 0,
+            "write": 1
+          },
+          "prompt_tokens": 39716651,
+          "reasoning_tokens": 247327,
+          "request_errors": 1,
+          "request_failures": 0,
+          "requests": 535,
+          "responses": 520,
+          "tasks": {
+            "integrated": 1,
+            "total": 1
+          },
+          "tool_calls": 610,
+          "unscoped_turn0_records": 78
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "分析当前代码改动及目的"
+    },
+    {
+      "prompt": "我是王文超。你帮我看看，这部分的优化，我应该怎么做？ 效果优化需求： 1. 搜查一体，但我们在创建新节点，（@王文超 ） - 放原始图表 - 新图表，但是查询条件/口径尽量一致 ✅ - 1. ida 搜素 - 2. 然后 skill 里 pull 下来之后，要说明画卷可视化查询节点复用本地图表文件 - 3. 新节点保存要带上原始图表信息（存储在 node feConfig） 下面是一些背景： - 仓库/分支：`dp/agent-aeolus` 的 `feat/data-canvas-v2`（基于 `feat/data-canvas` 切出） - 本次已完成： 1. 新增 `platforms.datacanvas` 平台与构建期 `prunePaths` 裁剪机制（复用 `@aeolus/cli`，不影响通用 `aeolus` 和 `datatalks` 平台）；专版覆盖文档在 `platforms/datacanvas/aeolus/`，产物 Markdown 从 64 份 / 481 KB 压到 14 份 / 65.7 KB（-86.3%），同步精简了开局与核心 workflow。 2. 合入 3 项向后兼容 CLI 提速：`chart compile --chart-stdin --out` 管道直编、`deploy` 同层最多 4 路并发 `node/create`（逐节点即时落盘支持续传）、`node run --result-out` 紧凑回执（小表直接内联减少二次读盘）。 3. 本地离线构建、产物/链接校验与相关单测已通过（暂未上传测试包与跑线上盲测）。 - 后续协作直接基于 `feat/data-canvas-v2` 推进，对应文档已留好扩展位： - @梁煜其：`platforms/datacanvas/aeolus/references/datacanvas/workflow.md`（分析指南）& `html.md`（顶部结论总结） - @华国进：`platforms/datacanvas/aeolus/references/dataset/read.md` & `workflow.md`（`dataset pull` 示例行规范） - @王文超：`platforms/datacanvas/aeolus/references/datacanvas/workflow.md` & `references/chart/pull-only.md`（存量口径复用 & `feConfig` 溯源） - 测试打包命令：`SKILL_BUILD_PLATFORM=datacanvas SKILL_BUILD_MODE=test SKILL_BUILD_SKILL_NAME=aeolus-test-datacanvas-2 node skills/aeolus/build`",
+      "session": "af395b88-ba66-4fcb-a9d9-036d017aa1b5",
+      "session_date": "2026-11-30 21:17",
+      "session_messages": 3421,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 211329664,
+          "checks": {
+            "failure": 9,
+            "running": 197,
+            "success": 35,
+            "unknown": 153
+          },
+          "completion_tokens": 1337258,
+          "mutations": {
+            "delete": 1,
+            "write": 129
+          },
+          "prompt_tokens": 225891502,
+          "reasoning_tokens": 867076,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 1649,
+          "responses": 1645,
+          "tasks": {
+            "integrated": 13,
+            "total": 13
+          },
+          "tool_calls": 2221,
+          "unscoped_turn0_records": 774
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "画卷图表复用方案与 feConfig 溯源"
+    },
+    {
+      "prompt": "重点帮我看看 这个agent的 search_overflow工具，是否好用？\n因为 这个agent的特点是支持长会话，上下文压缩是必不可少的。让模型能快速准确的找到压缩内容是非常重要的。\n",
+      "session": "2d5922a0-9c74-437b-a7ba-008672ba6413",
+      "session_date": "2026-12-01 07:18",
+      "session_messages": 286,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 5778176,
+          "checks": {
+            "failure": 0,
+            "running": 6,
+            "success": 3,
+            "unknown": 3
+          },
+          "completion_tokens": 131598,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 8200571,
+          "reasoning_tokens": 96392,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 117,
+          "responses": 115,
+          "tasks": {
+            "integrated": 12,
+            "total": 13
+          },
+          "tool_calls": 124,
+          "unscoped_turn0_records": 2
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "评估 search_overflow 工具在长会话上下文压缩中的检索效果"
+    },
+    {
+      "prompt": "帮我重点看看这个项目是什么。有一些相关的项目，在 home 目录下。如果有关，也一起看看",
+      "session": "7da6a852-6cc3-4b7a-8dc8-9fc779753140",
+      "session_date": "2026-12-01 16:28",
+      "session_messages": 584,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 17289728,
+          "checks": {
+            "failure": 0,
+            "running": 1,
+            "success": 0,
+            "unknown": 1
+          },
+          "completion_tokens": 160892,
+          "mutations": {
+            "delete": 0,
+            "write": 1
+          },
+          "prompt_tokens": 19425158,
+          "reasoning_tokens": 84465,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 222,
+          "responses": 222,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 320,
+          "unscoped_turn0_records": 46
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "项目概览与 home 目录相关项目关联排查"
+    },
+    {
+      "prompt": "give me a detailed and formal report of this project. ",
+      "session": "049f9fb9-cd5a-4ed4-a23e-af59ecbe9d8d",
+      "session_date": "2026-12-01 21:16",
+      "session_messages": 623,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 19638272,
+          "checks": {
+            "failure": 0,
+            "running": 4,
+            "success": 0,
+            "unknown": 4
+          },
+          "completion_tokens": 246722,
+          "mutations": {
+            "delete": 0,
+            "write": 5
+          },
+          "prompt_tokens": 21986893,
+          "reasoning_tokens": 140292,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 254,
+          "responses": 254,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 322,
+          "unscoped_turn0_records": 56
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Project Report Request"
+    },
+    {
+      "prompt": "帮我看看这个 era 会话：330995380 为什么模型自动按照“内容 ID”去重了？是systemprompt的引导吗？",
+      "session": "8c3fd6de-050d-4323-9037-a50e7dbeeaa3",
+      "session_date": "2026-12-01 23:40",
+      "session_messages": 473,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 24954368,
+          "checks": {
+            "failure": 0,
+            "running": 1,
+            "success": 1,
+            "unknown": 0
+          },
+          "completion_tokens": 248351,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 26468131,
+          "reasoning_tokens": 187959,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 282,
+          "responses": 281,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 272,
+          "unscoped_turn0_records": 42
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查 era 会话 330995380 按内容 ID 自动去重原因"
+    },
+    {
+      "asset_deps": [
+        "attachments/2ba1ff4b-8f7c-47e9-a0e3-14b1a20fd716/image.png"
+      ],
+      "prompt": "看看这个MR：https://code.byted.org/dp/aeolus/merge_requests/51334 里面的“/resolve\"为什么失败了？",
+      "prompt_raw": "[{\"type\":\"reference\",\"kind\":\"image\",\"name\":\"image.png\",\"asset\":\"attachments/2ba1ff4b-8f7c-47e9-a0e3-14b1a20fd716/image.png\"},{\"type\":\"text\",\"text\":\"看看这个MR：https://code.byted.org/dp/aeolus/merge_requests/51334 里面的“/resolve\\\"为什么失败了？\"}]",
+      "session": "4c58cac7-9bf2-4083-ac73-0c903519450e",
+      "session_date": "2026-12-02 14:52",
+      "session_messages": 274,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 8122624,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 60892,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 8953982,
+          "reasoning_tokens": 34906,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 140,
+          "responses": 140,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 121,
+          "unscoped_turn0_records": 80
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查 MR 51334 中 /resolve 因文档校验失败的问题"
+    },
+    {
+      "prompt": "帮我仔细看看这个分支：wangwenchao.129/feat/user-identity-on-main\n是不是有下面的问题？如果有，就修复。注意，这个分支相对于main分支的改动非常大，可能工程架构上有问题，看看架构上是否可以优化？\n目标是尽量减小这个分支相对于main的改动，而且实现上得健壮合理\n\n1. 业务语义问题\n待授权或未知写入结果的任务可以提前完成，永久丢失 MR 恢复\nsrc/conciliator/services/aeolus_service.py:2520-2524\n问题描述\n成功编码因缺少 Codebase 授权或 MR 写入响应丢失进入 CODING_BLOCKED。该状态映射到两个卡片的 Review 页面，并可通过接受风险、跳过验证调用 confirm。begin_completion 只检查完整 SHA 和风险确认，没有检查 mr_authorization_required 或未解决的 MR 写入意图。任务因此能完成到 COMPLETED；新 mr_blocked_task_ids 和 codebase_pending_for_user 仅选 CODING_BLOCKED/FAILED，后续授权回调与恢复扫描均不会再处理该提交。缺授权场景会永远不创建 MR，未知写入场景可能让已创建的远端 MR 永远不能挂回任务。 用真实 registry/service 状态探针复现两条路径：before=coding_blocked，after_confirm=completed，after_authorization=completed，resumed=0，mr_id=''，mr_host_calls_after_completion=0；未知写入意图仍留在 completed 任务中。这不是普通部分实现的风险接受：尚未解决的是平台交付事务。\n\n2. 明确的限流拒绝被当作未知写入，强制等待 600 秒保护窗口\n问题描述\n用户 MR 客户端只重试明确的 429/TooManyRequests 拒绝，耗尽时仍抛同一类明确拒绝；_create_review 却把 429 排除在清理写入意图的分支之外。于是所有 POST 已确定被拒绝的请求仍携带mr_write_attempted_round，_finish_coding_review 将其转入 CODING_BLOCKED。恢复扫描虽然确认所有状态都没有 MR，仍须等从首次记录意图起算的 600 秒窗口结束才允许新建。限流已经恢复也不能按普通退避及时重试。 探针：明确抛 NextCodeError(429, code=TooManyRequests)，得到 state=coding_blocked、pending_write=true、window_pending=true、mr_id=''。\n\n3. 授权阻断轮次无法手动重试创建 MR\n问题描述\n本 MR 将缺授权的成功结果保存在 CODING_BLOCKED，并在功能文档宣称可用现有 retry-coding 同轮重试 MR。实际 retry_coding 无条件调用 start_coding_retry，而后者仍用 can_retry_coding 检查资格；该函数只接受 FAILED。合法 CODING_BLOCKED 调用必然抛 InvalidTaskTransition，快照 can_retry_coding=false，两个卡片也不显示重试入口。授权已完成但回调挂载失败、或者用户修复仓库权限后，无法立即手动重试，只能等待最长 300 秒的后台扫描或重新发起 OAuth。 \n\n\n\n\n",
+      "session": "5ee7db2c-d92a-4b3a-96c8-f2ad09c53b91",
+      "session_date": "2026-12-02 16:32",
+      "session_messages": 2546,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 160580096,
+          "checks": {
+            "failure": 18,
+            "running": 211,
+            "success": 26,
+            "unknown": 167
+          },
+          "completion_tokens": 1280501,
+          "mutations": {
+            "delete": 4,
+            "write": 94
+          },
+          "prompt_tokens": 177098090,
+          "reasoning_tokens": 832733,
+          "request_errors": 0,
+          "request_failures": 2,
+          "requests": 1381,
+          "responses": 1376,
+          "tasks": {
+            "integrated": 47,
+            "total": 51
+          },
+          "tool_calls": 1491,
+          "unscoped_turn0_records": 334
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "重构Codebase Oauth"
+    },
+    {
+      "prompt": "帮我切换到 wangwenchao.129/feat/tcc-dynamic-config 分支",
+      "session": "62af43da-1798-4d02-9ce5-d5367ae9be1b",
+      "session_date": "2026-12-02 17:17",
+      "session_messages": 11,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 66048,
+          "checks": {
+            "failure": 0,
+            "running": 3,
+            "success": 2,
+            "unknown": 1
+          },
+          "completion_tokens": 2654,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 86110,
+          "reasoning_tokens": 2117,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 5,
+          "responses": 5,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 4,
+          "unscoped_turn0_records": 16
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "切换到 wangwenchao.129/feat/tcc-dynamic-config 分支"
+    },
+    {
+      "prompt": "这个项目有TCC的组件吗？关于tcc，你可以参考 /data01/AeolusLLM 项目。",
+      "session": "7ae014e9-3362-4366-b98f-e716e8b33e70",
+      "session_date": "2026-12-02 20:51",
+      "session_messages": 646,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 19656576,
+          "checks": {
+            "failure": 0,
+            "running": 29,
+            "success": 26,
+            "unknown": 3
+          },
+          "completion_tokens": 178404,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 22658361,
+          "reasoning_tokens": 103291,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 252,
+          "responses": 251,
+          "tasks": {
+            "integrated": 24,
+            "total": 24
+          },
+          "tool_calls": 286,
+          "unscoped_turn0_records": 4
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "检查项目是否包含 TCC 组件并对比 AeolusLLM"
+    },
+    {
+      "prompt": "帮我仔细review这个MR：https://code.byted.org/xiahaitao/Conciliator/merge_requests/97",
+      "session": "43d0d5b1-d466-4b39-9ba1-c862f2ad7e16",
+      "session_date": "2026-12-02 20:59",
+      "session_messages": 253,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 13329792,
+          "checks": {
+            "failure": 0,
+            "running": 9,
+            "success": 5,
+            "unknown": 4
+          },
+          "completion_tokens": 78433,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 14027974,
+          "reasoning_tokens": 58905,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 115,
+          "responses": 114,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 145,
+          "unscoped_turn0_records": 17
+        },
+        "warnings": [
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "Review Conciliator MR 97"
+    },
+    {
+      "prompt": "帮我排查一下这个会话：331006695",
+      "session": "6c0f596f-45d0-41f8-945d-57c3300b43cd",
+      "session_date": "2026-12-02 21:18",
+      "session_messages": 163,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 3862656,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 79566,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 4282082,
+          "reasoning_tokens": 64473,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 66,
+          "responses": 66,
+          "tasks": {
+            "integrated": 0,
+            "total": 0
+          },
+          "tool_calls": 87,
+          "unscoped_turn0_records": 32
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl",
+          "missing <assets>/context-checkpoints/task-evidence.sqlite"
+        ]
+      },
+      "tier": "day",
+      "title": "排查会话 331006695 的飞书授权失败"
+    },
+    {
+      "prompt": "I would like to add this \"plugin\" to this agent : https://github.com/QingYunA/answer-me-with-html\nhow to do it? \nI'm considering this agent lacks the Plugin concept. \nRequirement: the plugin itself is not important( because I would like to install more plugins later) , and the important thing is to figure out a mechenism  to easily integrate more plugins. ",
+      "session": "18aaa8a3-084c-4757-a074-fa3013b76903",
+      "session_date": "2026-12-03 11:10",
+      "session_messages": 650,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 26421248,
+          "checks": {
+            "failure": 6,
+            "running": 29,
+            "success": 4,
+            "unknown": 19
+          },
+          "completion_tokens": 204005,
+          "mutations": {
+            "delete": 0,
+            "write": 34
+          },
+          "prompt_tokens": 29703844,
+          "reasoning_tokens": 133820,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 313,
+          "responses": 312,
+          "tasks": {
+            "integrated": 7,
+            "total": 7
+          },
+          "tool_calls": 368,
+          "unscoped_turn0_records": 109
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "将的 answer-me-with-html 插件机制接入 Agent"
+    },
+    {
+      "prompt": "仔细看看这个会话：960a729c-5a2e-433b-9d85-9246bca98f9c\n为什么search_overflow 这个工具好像有问题？返回了错误的信息？",
+      "session": "516005ef-f639-4f44-8d8b-c9f432eba13a",
+      "session_date": "2026-12-03 11:42",
+      "session_messages": 105,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 1643264,
+          "checks": {
+            "failure": 0,
+            "running": 0,
+            "success": 0,
+            "unknown": 0
+          },
+          "completion_tokens": 54764,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 2444883,
+          "reasoning_tokens": 46383,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 30,
+          "responses": 30,
+          "tasks": {
+            "integrated": 2,
+            "total": 2
+          },
+          "tool_calls": 64,
+          "unscoped_turn0_records": 4
+        },
+        "warnings": [
+          "missing <assets>/mutation_log.jsonl"
+        ]
+      },
+      "tier": "day",
+      "title": "排查会话 960a729c 中 search_overflow 工具返回错误信息"
+    },
+    {
+      "prompt": "仔细看看这个飞书表格：https://bytedance.larkoffice.com/sheets/CRmIs5xujhqXPat91S2ch42ln56 里面有23道题目，每道题 分别跑了 “分析画卷”和 ”DT“ 2个服务。 你帮我把这些题目都摘出来，同时也把每道题的2个会话链接 摘出来",
+      "session": "1a56c33a-3d1a-46c7-8b8b-e4fd0fdb92e9",
+      "session_date": "2026-12-03 12:43",
+      "session_messages": 791,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 41419392,
+          "checks": {
+            "failure": 0,
+            "running": 1,
+            "success": 0,
+            "unknown": 1
+          },
+          "completion_tokens": 518644,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 44273701,
+          "reasoning_tokens": 345693,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 389,
+          "responses": 384,
+          "tasks": {
+            "integrated": 2,
+            "total": 7
+          },
+          "tool_calls": 461,
+          "unscoped_turn0_records": 61
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "[fork] 飞书评测表23题及分析画卷/DT会话链接提取"
+    },
+    {
+      "prompt": "check if the agent contains dead code, or duplicated implementations",
+      "session": "2788a08b-1593-4fe6-bfa0-6618a8779db2",
+      "session_date": "2026-12-03 14:25",
+      "session_messages": 1944,
+      "source_profile": {
+        "generated_at": null,
+        "schema": "rsi_signals.v1",
+        "session_totals": {
+          "cached_prompt_tokens": 70777728,
+          "checks": {
+            "failure": 3,
+            "running": 39,
+            "success": 3,
+            "unknown": 32
+          },
+          "completion_tokens": 581201,
+          "mutations": {
+            "delete": 0,
+            "write": 14
+          },
+          "prompt_tokens": 80707578,
+          "reasoning_tokens": 341965,
+          "request_errors": 0,
+          "request_failures": 0,
+          "requests": 756,
+          "responses": 755,
+          "tasks": {
+            "integrated": 64,
+            "total": 65
+          },
+          "tool_calls": 879,
+          "unscoped_turn0_records": 6
+        },
+        "warnings": []
+      },
+      "tier": "day",
+      "title": "RSI-test"
+    }
+  ]
+}

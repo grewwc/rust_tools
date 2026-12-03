@@ -82,7 +82,17 @@
 #                               --raise-power, --max-rounds N, --timeout S,
 #                               --model M, --agent A, --rsi-cmd CMD, --features
 #                               F1,F2, --expect-diff KEY[,KEY], --propose-timeout
-#                               S, --proposer-cmd CMD.
+#                               S (default 7200), --proposer-cmd CMD,
+#                               --exclude-self UUID.
+#                               Self-exclusion: the loop refuses a corpus task
+#                               that comes from the session `run` itself runs
+#                               in, so that session is passed as
+#                               --exclude-self: RSI_SELF_SESSION, else the
+#                               serve turn's A_SERVE_TITLE_SESSION when the
+#                               runtime set one. With neither, one warning and
+#                               no self-exclusion: the session store cannot
+#                               name the live session (its newest directory is
+#                               not it), so nothing is guessed.
 #                               Examples:
 #                                 scripts/rsi.sh run --dry-run
 #                                 scripts/rsi.sh run
@@ -108,6 +118,9 @@
 #                         file).
 #   RSI_CORPUS_DIR        Corpus directory for `corpus`
 #                         (default: measurement/corpus).
+#   RSI_SELF_SESSION      Session `run` is executed in (a UUID), passed to the
+#                         loop as --exclude-self. Falls back to the serve
+#                         turn's A_SERVE_TITLE_SESSION when the runtime set it.
 #
 # The repo root is resolved from this script's own path, so it works from any
 # cwd; the binary then runs with the repo root as its cwd, so relative paths in
@@ -140,7 +153,7 @@ if [ "${1:-}" = "run" ]; then
     for arg in "$@"; do
         case "$arg" in
             --candidate-commit=*|--candidate-patch=*|--task=*|--corpus=*|--noise-report=*|--stamp=*|\
-            --propose-timeout=*|--proposer-cmd=*)
+            --propose-timeout=*|--proposer-cmd=*|--exclude-self=*)
                 argv+=("${arg%%=*}" "${arg#*=}") ;;
             *) argv+=("$arg") ;;
         esac
@@ -156,6 +169,7 @@ if [ "${1:-}" = "run" ]; then
     noise_report=measurement/noise
     stamp=
     stamp_given=0
+    exclude_self=0
     tasks=()
     loop_args=()
     while [ "$#" -gt 0 ]; do
@@ -170,7 +184,7 @@ if [ "${1:-}" = "run" ]; then
             -h|--help)
                 sed -n '2,/^$/p' "$script_dir/$(basename "$0")" | sed 's/^# \{0,1\}//'
                 exit 0 ;;
-            --candidate-commit|--candidate-patch|--task|--corpus|--noise-report|--stamp)
+            --candidate-commit|--candidate-patch|--task|--corpus|--noise-report|--stamp|--exclude-self)
                 if [ "$#" -lt 2 ]; then
                     echo "rsi run: $1 needs a value" >&2
                     exit 2
@@ -182,6 +196,7 @@ if [ "${1:-}" = "run" ]; then
                     --corpus) corpus=$2 ;;
                     --noise-report) noise_report=$2 ;;
                     --stamp) stamp=$2; stamp_given=1 ;;
+                    --exclude-self) exclude_self=1 ;;
                 esac
                 loop_args+=("$1" "$2")
                 shift 2 ;;
@@ -293,6 +308,34 @@ for line in sys.stdin:
     fi
     if [ "$stamp_given" -eq 0 ]; then
         loop_args+=(--stamp "$stamp")
+    fi
+
+    # Self-exclusion: the session this command runs in, which the loop refuses
+    # to replay a corpus task from. The runtime exports no session id to the
+    # commands an agent runs (AI_AGENT_COMMAND is a bare marker) except the
+    # serve turn child's A_SERVE_TITLE_SESSION, inherited by the tools it runs;
+    # RSI_SELF_SESSION overrides it. Nothing is guessed from the session store:
+    # its newest directory is not the live session (asset directories and
+    # databases do not correspond one to one, and several sessions can be live
+    # at once), so with no value the run proceeds and says so.
+    if [ "$exclude_self" -eq 0 ]; then
+        self_session=
+        self_source=
+        if [ -n "${RSI_SELF_SESSION:-}" ]; then
+            self_session=$RSI_SELF_SESSION
+            self_source=RSI_SELF_SESSION
+        elif [ -n "${A_SERVE_TITLE_SESSION:-}" ]; then
+            self_session=$A_SERVE_TITLE_SESSION
+            self_source=A_SERVE_TITLE_SESSION
+        fi
+        uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+        if [ -z "$self_session" ]; then
+            echo "rsi run: self-exclusion skipped: no session id (set RSI_SELF_SESSION=<uuid> or pass --exclude-self <uuid>)" >&2
+        elif [[ "$self_session" =~ $uuid_re ]]; then
+            loop_args+=(--exclude-self "$self_session")
+        else
+            echo "rsi run: self-exclusion skipped: $self_source='$self_session' is not a UUID" >&2
+        fi
     fi
 
     if [ "$dry_run" -eq 1 ]; then
