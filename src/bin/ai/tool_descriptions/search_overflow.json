@@ -69,7 +69,7 @@
         "type": "string",
         "enum": ["excerpts", "files"],
         "default": "excerpts",
-        "description": "Default excerpts: verbatim lines with markers. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five ranked 1-based read_file offsets in ascending order), with no excerpts or markers; every matching file is listed in one call, so max_results and context_lines are ignored and cursor is rejected with an error. The map footer reports listed/matching files, matching lines and files scanned."
+        "description": "Default excerpts: verbatim lines with markers. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five ranked 1-based read_file offsets in ascending order), with no excerpts or markers; every matching file is listed in one call, so max_results and context_lines are ignored and cursor is rejected with an error."
       }
     },
     "required": [

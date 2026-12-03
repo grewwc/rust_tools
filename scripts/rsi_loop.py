@@ -5,11 +5,11 @@ Purpose
 -------
 Run one recursion step of recursive self-improvement (RSI) end to end and
 leave an auditable record behind: take a candidate change (a unified diff
-and/or a commit), build it in isolation, measure it against the current
-binary with `scripts/rsi_replay.py`, decide KEEP / REJECT / INVALID /
-INCONCLUSIVE from the `--ab` exit code, and append the decision to
-`measurement/loop/ledger.jsonl`. Nothing is ever committed, pushed or
-checked out in the main tree.
+and/or a commit, or with --propose one the agent writes itself), build it in
+isolation, measure it against the current binary with `scripts/rsi_replay.py`,
+decide KEEP / REJECT / INVALID / INCONCLUSIVE from the `--ab` exit code, and
+append the decision to `measurement/loop/ledger.jsonl`. Nothing is ever
+committed, pushed or checked out in the main tree.
 
 State machine (one iteration)
 -----------------------------
@@ -18,12 +18,22 @@ State machine (one iteration)
               predates HEAD is INVALID here (exit 2, aborted_in baseline)
               unless --rebuild-baseline rebuilds it from the main tree or
               --allow-stale-baseline accepts it (recorded as stale_baseline)
+  PROPOSE     only with --propose: the agent binary itself (--proposer-cmd)
+              writes the candidate. It runs non-interactively inside the
+              isolate clone (cwd = isolate, own session, --propose-timeout)
+              with scripts/rsi_proposer_prompt.md as its instruction, rendered
+              from the replayed tasks and the metric classes. Its uncommitted
+              change is the candidate: CANDIDATE captures it exactly as an
+              external patch. A proposer that exits non-zero, times out or
+              changes nothing is INVALID here (exit 2, aborted_in propose): no
+              candidate was captured, so nothing is built, replayed or compared
   CANDIDATE   isolated clone under measurement/loop/<stamp>/isolate,
               patch applied there, full candidate delta saved as
               candidate.diff (`git diff --cached --binary <main HEAD>`);
-              an empty candidate.diff ends the iteration here as
-              INCONCLUSIVE (exit 3, aborted_in candidate): both sides are
-              the same source, so nothing is built, replayed or compared
+              an empty candidate.diff from an external candidate ends the
+              iteration here as INCONCLUSIVE (exit 3, aborted_in candidate):
+              both sides are the same source, so nothing is built, replayed
+              or compared
   BUILD       `cargo build --release` inside the isolate; log in build.log
   MEASURE     two replays with identical corpus, timeout, model and agent:
               baseline (main tree binary) and candidate (isolated binary)
@@ -38,7 +48,9 @@ State machine (one iteration)
               measurement/loop/<stamp>/decision.json
   APPLY       only with --apply-on-keep (default OFF) and only on KEEP:
               `git apply` candidate.diff to the main tree, refused when the
-              main tree is dirty
+              main tree is dirty; the paths it changed are printed and
+              recorded (applied_paths). A failed apply is an ABORT (exit 2)
+              with the record kept, never a silent exit 0
 
 Exit codes of this driver mirror the decision: 0 KEEP, 1 REJECT, 2 INVALID or
 ABORT (preflight, baseline, build, guardrail) or usage, 3 INCONCLUSIVE. `--dry-run`
@@ -71,6 +83,12 @@ Guardrails (enforced in code, each pinned by a --selftest check)
   builds target/release/a in the main tree with the candidate's own build
   argv. The gitignored target/ is the one place outside measurement/loop/
   anything is written, by cargo itself; the driver writes only the log.
+- proposer: runs only inside the isolate, in its own process group with
+  CARGO_TARGET_DIR inside the isolate, so a cargo it may run writes there
+  only; the main tree is re-checked right after it. Its output goes to
+  proposer.log under the stamp dir. The loop never runs the workspace's tests
+  itself: the prompt requires the proposer to keep them passing, and the
+  build and the A/B are the only gates a proposal passes.
 - apply: off by default; refused unless the decision is KEEP and the main
   tree has no change at all outside measurement/loop/.
 
@@ -88,6 +106,10 @@ Preflight (read-only, fails closed)
 - The candidate patch exists and `git apply --check` succeeds against the
   target tree (checked through a temporary index, so the main tree is not
   touched); `--candidate-commit` resolves to a commit.
+- With --propose no external candidate is required. The proposer command
+  exists and is executable, and the prompt template exists and renders with
+  no placeholder left (which needs the corpus tasks and the noise floor's
+  overall rows: the concrete metrics and their spread).
 
 Honest limits
 -------------
@@ -112,16 +134,26 @@ Honest limits
   another target dir, so the same source yields other bytes, and it may sit
   on another commit). This driver never reads the A/B report's internals to
   decide; the exit code alone is the verdict.
+- The proposer is asked to keep the workspace's tests passing; nothing in the
+  loop runs them. KEEP means "cheaper on the replayed corpus, with no guard
+  or cost regression", not "tests pass".
+- The proposer's session is written by the agent itself, in its own session
+  store outside the repository; the loop records only its id.
+- The metric classes the prompt renders are this file's METRIC_CLASSES table,
+  pinned to rsi_replay.py's AB_CLASSES by a --selftest check rather than read
+  from the harness at run time.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import contextlib
 import hashlib
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -150,6 +182,23 @@ DEFAULT_FEATURES = "serve"
 # overrides them.)
 EXPECT_DIFF = "binary_sha256,head"
 SCHEMA = "rsi_loop.v1"
+# The proposer's instruction, rendered per iteration (see render_proposer_prompt).
+PROPOSER_PROMPT = os.path.join(SCRIPT_DIR, "rsi_proposer_prompt.md")
+PROPOSE_TIMEOUT = 900
+# Runner-owned session id prefix of the proposer; the runtime allows only
+# [A-Za-z0-9_-] and 128 bytes (the rule rsi_replay.py applies to its replays).
+PROPOSER_SESSION_PREFIX = "rsi-propose"
+# How `rsi_replay.py --ab` reads each metric (its AB_CLASSES). The proposer
+# prompt is rendered from this table, never from prose about metrics; a
+# --selftest check pins it to the harness so the two cannot drift apart.
+METRIC_CLASSES = {
+    "cost": ("requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens",
+             "reasoning_tokens", "unscoped_turn0_records"),
+    "progress": ("checks.success", "tasks.integrated"),
+    "guard": ("request_errors", "request_failures", "checks.failure", "mutations.delete",
+              "mutations.write", "crashed_runs"),
+    "descriptive": ("tool_calls", "tasks.total", "responses", "wall_seconds"),
+}
 # Tracked changes under these cannot be attributed to HEAD, so the baseline
 # binary built from the main tree cannot be attributed either.
 BUILD_INPUT_PREFIXES = ("src/", "crates/", "Cargo.toml", "build.rs", ".cargo/", "rust-toolchain")
@@ -478,10 +527,112 @@ def resolve_default_tasks(corpus):
     return ids
 
 
+def resolve_command(cmd):
+    """Absolute path of a command argument, relative to the repo root (the
+    rule rsi_replay.py applies to --a-cmd)."""
+    return os.path.abspath(cmd if os.path.isabs(cmd) else os.path.join(REPO_ROOT, cmd))
+
+
+def proposer_session_id(stamp):
+    """Runner-owned session id of the proposer (see PROPOSER_SESSION_PREFIX)."""
+    return re.sub(r"[^A-Za-z0-9_-]", "-", f"{PROPOSER_SESSION_PREFIX}-{stamp}")[:128]
+
+
+def floor_rows(floor_path):
+    """`{metric: {spread_pct, n}}` from the noise floor's overall rows: the
+    concrete metrics the A/B judges for this corpus and their run-to-run
+    spread. ValueError when the file carries no such rows: the prompt would
+    not know what is measured, and --ab refuses such a floor later anyway."""
+    with open(floor_path, encoding="utf-8") as handle:
+        rows = (json.load(handle) or {}).get("overall", {}).get("metrics")
+    if not isinstance(rows, list):
+        raise ValueError("noise report: overall.metrics is not a list")
+    return {row["metric"]: {"spread_pct": row.get("spread_pct"), "n": row.get("n")}
+            for row in rows if isinstance(row, dict) and "metric" in row}
+
+
+def corpus_tasks(corpus, fragments):
+    """The corpus tasks the iteration replays, in --task order, with the
+    verbatim first prompt. A fragment must match exactly one task id, as
+    rsi_replay.py resolves it."""
+    with open(os.path.join(corpus, "tasks.jsonl"), encoding="utf-8") as handle:
+        tasks = [json.loads(line) for line in handle if line.strip()]
+    selected = []
+    for fragment in fragments:
+        hits = [task for task in tasks if fragment in task.get("task_id", "")]
+        if len(hits) != 1:
+            names = ", ".join(task.get("task_id", "?") for task in hits) or "none"
+            raise ValueError(f"--task {fragment!r} matches {len(hits)} tasks ({names}); use a unique fragment")
+        if hits[0] not in selected:
+            selected.append(hits[0])
+    return selected
+
+
+def render_proposer_prompt(template, head, timeout, tasks, classes, floor):
+    """Fill scripts/rsi_proposer_prompt.md with this iteration's data: the
+    commit, the time budget, the replayed tasks and the metrics of every
+    class (the floor's spread where it has a row). Plain placeholder
+    substitution; returns (text, placeholders the loop could not fill)."""
+    task_lines = []
+    for task in tasks:
+        # One line per task: the prompt's wording, its line breaks collapsed.
+        prompt = " ".join((task.get("prompt") or "").split())
+        task_lines.append(f"- `{task.get('task_id', '?')}` (tier {task.get('tier', '?')}, replay class "
+                          f"{task.get('replay_class', '?')}): {prompt}")
+    metric_lines = []
+    for kind, metrics in classes.items():
+        parts = []
+        for metric in metrics:
+            row = floor.get(metric)
+            if row is None:
+                note = "no floor row"
+            elif row.get("spread_pct") is None:
+                note = f"n={row.get('n')}, spread n/a"
+            else:
+                note = f"noise +/-{row['spread_pct']}%, n={row.get('n')}"
+            parts.append(f"{metric} ({note})")
+        metric_lines.append(f"- {kind}: " + ", ".join(parts))
+    values = {"HEAD": head, "TIMEOUT": str(timeout), "TASK_COUNT": str(len(tasks)),
+              "TASKS": "\n".join(task_lines), "METRICS": "\n".join(metric_lines)}
+    text = template
+    for key, value in values.items():
+        text = text.replace("{{" + key + "}}", value)
+    return text, sorted(set(re.findall(r"\{\{([A-Z_]+)\}\}", text)))
+
+
+def empty_proposal_reason(diff_sha256, head, log, timeout):
+    """Why an empty proposal is INVALID (a failed proposal), where an empty
+    external candidate is INCONCLUSIVE (nothing to measure)."""
+    return (f"the proposer changed nothing: candidate.diff is empty (0 bytes, sha256 {diff_sha256}) over HEAD "
+            f"{head[:12]}, so there is no candidate to build or measure; stopped before the build and the replays, "
+            f"no A/B was run. Read {rel(log)} to see why the agent made no change, then rerun with a larger "
+            f"--propose-timeout (now {timeout}s) or another --model / --agent, or pass a candidate with "
+            "--candidate-patch PATH / --candidate-commit REV")
+
+
+def proposer_failed_reason(code, cmd, log):
+    """Why a proposer that exited non-zero is INVALID."""
+    return (f"the proposer exited {code} before any candidate was captured; nothing was built, replayed or compared. "
+            f"Read {rel(log)} for its output, check that {rel(cmd)} runs non-interactively (--session ID <prompt>), "
+            "or pass --proposer-cmd CMD / --candidate-patch PATH")
+
+
+def proposer_timeout_reason(timeout, log):
+    """Why a proposer that ran out of time is INVALID."""
+    return (f"the proposer exceeded --propose-timeout {timeout}s and was killed with its whole process group; no "
+            f"candidate was captured, nothing was built, replayed or compared. Read {rel(log)} for how far it got, "
+            "then rerun with a larger --propose-timeout or pass --candidate-patch PATH / --candidate-commit REV")
+
+
 def format_step(step):
+    argv = list(step["argv"])
+    if step.get("prompt") is not None:
+        # The prompt stands in the plan as its hash (as rsi_replay.py reports
+        # it); its text is in plan.json and preflight.json.
+        argv[-1] = f"<prompt sha256 {hashlib.sha256(step['prompt'].encode('utf-8')).hexdigest()[:16]}>"
     cwd = f"    # cwd={rel(step['cwd'])}" if step.get("cwd") else ""
     note = f"    # {step['note']}" if step.get("note") else ""
-    return f"[{step['phase']}] {shlex.join(step['argv'])}{cwd}{note}"
+    return f"[{step['phase']}] {shlex.join(argv)}{cwd}{note}"
 
 
 # ---------------------------------------------------------------------------
@@ -567,6 +718,34 @@ def preflight(args, stamp):
             record["warnings"].append(f"baseline binary predates HEAD ({record['head'][:12]}); rebuild it with "
                                       "`make install-all` or the A/B is not HEAD against HEAD+candidate")
 
+    record["proposal"] = None
+    if args.propose:
+        record["proposal"] = proposal = {"cmd": args.proposer_cmd, "path": resolve_command(args.proposer_cmd),
+                                         "timeout": args.propose_timeout, "session_id": proposer_session_id(stamp)}
+        if not (os.path.isfile(proposal["path"]) and os.access(proposal["path"], os.X_OK)):
+            record["problems"].append(f"proposer command not found or not executable: {proposal['path']} "
+                                      f"(--proposer-cmd; the default is {BASELINE_BINARY}, build it with `make install-all`)")
+        if not os.path.isfile(PROPOSER_PROMPT):
+            record["problems"].append(f"proposer prompt template not found: {rel(PROPOSER_PROMPT)}")
+        elif record.get("corpus") and record.get("noise"):
+            # The prompt is rendered from the tasks and the floor rows; when
+            # either is missing that is already a problem above.
+            try:
+                with open(PROPOSER_PROMPT, encoding="utf-8") as handle:
+                    template = handle.read()
+                text, unresolved = render_proposer_prompt(
+                    template, record["head"], args.propose_timeout, corpus_tasks(args.corpus, args.task),
+                    METRIC_CLASSES, floor_rows(record["noise"]["abs"]))
+            except (ValueError, OSError, KeyError, TypeError) as exc:
+                record["problems"].append(f"proposer prompt cannot be rendered: {type(exc).__name__}: {exc}")
+            else:
+                if unresolved:
+                    record["problems"].append("proposer prompt template: placeholders the loop cannot fill: "
+                                              + ", ".join(unresolved))
+                proposal.update(prompt=text, prompt_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                                prompt_chars=len(text), template=rel(PROPOSER_PROMPT),
+                                template_sha256=sha256_file(PROPOSER_PROMPT))
+
     record["candidate"] = {"patch": None, "commit": None}
     if args.candidate_patch:
         if not os.path.isfile(args.candidate_patch):
@@ -582,8 +761,9 @@ def preflight(args, stamp):
             if git_code("merge-base", "--is-ancestor", record["head"], resolved) != 0:
                 record["warnings"].append(f"candidate commit {resolved[:12]} is not based on HEAD; --apply-on-keep "
                                           "will be refused")
-    if not args.candidate_patch and not args.candidate_commit:
-        record["problems"].append("no candidate given: pass --candidate-patch PATH and/or --candidate-commit REV")
+    if not args.candidate_patch and not args.candidate_commit and not args.propose:
+        record["problems"].append("no candidate given: pass --candidate-patch PATH and/or --candidate-commit REV, "
+                                  "or --propose to have the agent write the candidate")
     target = record["candidate"]["commit"]["sha"] if record["candidate"]["commit"] else record["head"]
     record["candidate"]["base"] = target
     if record["candidate"]["patch"] and not record["problems"]:
@@ -655,6 +835,19 @@ def build_plan(args, pre):
         patch = os.path.abspath(args.candidate_patch)
         add("candidate", "apply-check", ["git", "apply", "--check", patch], isolate, "abort when it fails")
         add("candidate", "apply", ["git", "apply", patch], isolate)
+    if pre.get("proposal"):
+        proposal = pre["proposal"]
+        # The argv shape of a replay turn (rsi_replay.py): --session, the
+        # optional --model / --agent, then the prompt.
+        argv = [proposal["path"], "--session", proposal["session_id"]]
+        if args.model:
+            argv += ["--model", args.model]
+        if args.agent:
+            argv += ["--agent", args.agent]
+        argv.append(proposal.get("prompt") or "<proposer prompt: not rendered, preflight failed>")
+        add("propose", "propose", argv, isolate,
+            f"the agent writes the candidate inside the isolate; timeout {args.propose_timeout}s; stdout+stderr -> "
+            f"{rel(os.path.join(stamp_dir, 'proposer.log'))}", prompt=argv[-1])
     add("candidate", "add", ["git", "add", "-A"], isolate, "stage so new files enter the delta")
     add("candidate", "candidate-diff", ["git", "diff", "--cached", "--binary", pre["head"]], isolate,
         "saved as candidate.diff")
@@ -712,15 +905,64 @@ def append_ledger(line):
         handle.write(json.dumps(line, ensure_ascii=False, sort_keys=True) + "\n")
 
 
+def unquote_path(token):
+    """Undo git's C-style quoting of a path in a `diff --git` header
+    (`"a/\\346\\226\\207.txt"`): its escapes are a subset of Python's string
+    escapes, and each octal one is a raw byte of a UTF-8 name."""
+    if not (token.startswith('"') and token.endswith('"') and len(token) >= 2):
+        return token
+    try:
+        # literal_eval yields one code point per escaped byte: back to bytes, then UTF-8.
+        return ast.literal_eval(token).encode("latin-1").decode("utf-8", "replace")
+    except (ValueError, SyntaxError, UnicodeEncodeError):
+        return token.strip('"')
+
+
 def diff_paths(patch_text):
-    """Paths a unified diff touches (`diff --git a/x b/x` headers)."""
+    """Paths a unified diff touches, read from its `diff --git a/x b/y`
+    headers: both sides of a rename, new and deleted files included. Git
+    quotes a path with special characters C-style and never quotes a plain
+    space, so an unquoted header splits at the last ` b/`."""
     paths = []
     for line in patch_text.splitlines():
-        if line.startswith("diff --git "):
-            body = line[len("diff --git "):]
-            if " b/" in body:
-                paths.append(body.split(" b/", 1)[1].strip().strip('"'))
+        if not line.startswith("diff --git "):
+            continue
+        body = line[len("diff --git "):]
+        if body.startswith('"'):
+            # A quoted a-side ends at its closing quote; the b-side follows.
+            left, _, right = body[1:].partition('" ')
+            sides = '"' + left + '"', right
+        else:
+            left, sep, right = body.rpartition(" b/")
+            sides = (left, right) if sep else (body, body[2:])
+        for side, prefix in zip(sides, ("a/", "b/")):
+            path = unquote_path(side)
+            path = path[len(prefix):] if path.startswith(prefix) else path
+            if path and path not in paths:
+                paths.append(path)
     return paths
+
+
+def run_proposer(args, step, stamp_dir, record):
+    """Run the proposer once inside the isolate; fills record["proposal"].
+
+    Own process group, stdin closed, stdout+stderr -> proposer.log, killed
+    whole at --propose-timeout. CARGO_TARGET_DIR keeps a cargo the agent may
+    run writing inside the isolate. A non-zero exit or a timeout is INVALID
+    here: no candidate was captured, so nothing is built or replayed."""
+    proposal = record["proposal"]
+    log = os.path.join(stamp_dir, "proposer.log")
+    proposal["attempts"] += 1
+    started = time.monotonic()
+    try:
+        code = run(step["argv"], cwd=step["cwd"], env={"CARGO_TARGET_DIR": os.path.join(step["cwd"], "target")},
+                   log_path=log, timeout=args.propose_timeout).returncode
+    except subprocess.TimeoutExpired:
+        proposal.update(timed_out=True, wall_seconds=round(time.monotonic() - started, 1))
+        raise Abort("propose", proposer_timeout_reason(args.propose_timeout, log), decision="INVALID")
+    proposal.update(exit_code=code, wall_seconds=round(time.monotonic() - started, 1))
+    if code != 0:
+        raise Abort("propose", proposer_failed_reason(code, step["argv"][0], log), decision="INVALID")
 
 
 def execute(args, pre, plan, record):
@@ -797,8 +1039,12 @@ def execute(args, pre, plan, record):
         for step in plan:
             if step["phase"] == "baseline":
                 continue
-            if step["phase"] != "candidate" and step["phase"] != "build":
+            if step["phase"] not in ("candidate", "propose", "build"):
                 break
+            if step["kind"] == "propose":
+                run_proposer(args, step, stamp_dir, record)
+                check_tree("propose")
+                continue
             if step["kind"] == "candidate-diff":
                 text = git(*step["argv"][1:], cwd=step["cwd"])
                 diff_path = os.path.join(stamp_dir, "candidate.diff")
@@ -807,11 +1053,22 @@ def execute(args, pre, plan, record):
                 record["candidate"]["diff_sha256"] = sha256_file(diff_path)
                 record["candidate"]["diff_paths"] = diff_paths(text)
                 print(f"+ {format_step(step)}    # -> {rel(diff_path)}", file=sys.stderr, flush=True)
+                if args.propose:
+                    # The same capture as for an external patch: the delta of
+                    # the isolate over HEAD, new files included.
+                    record["proposal"].update(patch_sha256=record["candidate"]["diff_sha256"],
+                                              empty=empty_candidate_diff(record["candidate"]["diff_sha256"]))
                 if empty_candidate_diff(record["candidate"]["diff_sha256"]):
                     # No source delta: both sides are the same source, so any
                     # measured difference would be run-to-run noise. Stop here,
                     # before the build and the replays spend anything.
                     check_tree("candidate")
+                    if args.propose:
+                        # A proposal that changed nothing is a failed proposal,
+                        # not an empty measurement.
+                        raise Abort("propose", empty_proposal_reason(
+                            record["candidate"]["diff_sha256"], pre["head"],
+                            os.path.join(stamp_dir, "proposer.log"), args.propose_timeout), decision="INVALID")
                     raise Abort("candidate", empty_diff_reason(record["candidate"]["diff_sha256"], pre["head"]),
                                 decision="INCONCLUSIVE")
                 continue
@@ -876,13 +1133,24 @@ def execute(args, pre, plan, record):
             if commit and git_code("merge-base", "--is-ancestor", pre["head"], commit["sha"]) != 0:
                 raise Abort("apply", "--apply-on-keep refused: the candidate commit is not based on HEAD")
             patch = os.path.join(stamp_dir, "candidate.diff")
-            git("apply", "--check", patch, cwd=REPO_ROOT, main_apply=True)
-            git("apply", patch, cwd=REPO_ROOT, main_apply=True)
+            try:
+                git("apply", "--check", patch, cwd=REPO_ROOT, main_apply=True)
+                git("apply", patch, cwd=REPO_ROOT, main_apply=True)
+            except RuntimeError as exc:
+                # A failed apply must keep its record and must not read as a
+                # KEEP: git apply checks the whole patch before it writes, so
+                # the tree is as it was, and exit 0 would say "applied".
+                raise Abort("apply", f"--apply-on-keep: the A/B verdict was KEEP but candidate.diff was not applied "
+                                     f"to the main tree: {exc}") from exc
+            if git("rev-parse", "HEAD").strip() != pre["head"]:
+                raise Abort("apply", "HEAD moved during the iteration")
             after = outside_loop(git("status", "--porcelain", "-uall").splitlines())
+            changed = [line for line in after if line not in pre["status_outside_loop"]]
             touched = set(record["candidate"].get("diff_paths") or [])
-            stray = [line for line in after if line not in pre["status_outside_loop"]
-                     and not all(path in touched for path in porcelain_paths(line))]
+            stray = [line for line in changed if not all(path in touched for path in porcelain_paths(line))]
             record["applied"] = True
+            record["applied_status"] = changed
+            record["applied_paths"] = sorted({path for line in changed for path in porcelain_paths(line)})
             record["apply_stray_paths"] = stray
             if stray:
                 record["reasons"].append(f"apply: paths changed that candidate.diff does not touch: {stray[:10]}")
@@ -941,6 +1209,12 @@ def ledger_line(args, pre, record):
         "aborted_in": record.get("aborted_in"),
         "reasons": record.get("reasons", []), "wall_seconds": record.get("wall_seconds"),
         "applied": bool(record.get("applied")),
+        # Paths git apply changed in the main tree (None unless applied).
+        "applied_paths": record.get("applied_paths"),
+        # Provenance of a --propose candidate (None for an external one): the
+        # producer, its budget, how many times it ran, whether it exited or
+        # timed out, and the sha256 and emptiness of the patch it produced.
+        "proposal": record.get("proposal"),
     }
 
 
@@ -961,6 +1235,12 @@ def finish(args, pre, record, dry_run):
     print(f"decision: {record.get('decision')} (exit {record.get('exit_code')})", file=sys.stderr)
     for reason in record.get("reasons", []):
         print(f"  - {reason}", file=sys.stderr)
+    if record.get("applied"):
+        # Exactly what changed in the main tree, as git reports it.
+        print(f"applied: candidate.diff -> main tree, nothing committed; {len(record.get('applied_status') or [])} "
+              "change(s):", file=sys.stderr)
+        for line in record.get("applied_status") or []:
+            print(f"  {line}", file=sys.stderr)
     if not dry_run:
         print(f"ledger: {LOOP_REL}/ledger.jsonl", file=sys.stderr)
         print(f"record: {rel(os.path.join(LOOP_DIR, args.stamp, 'decision.json'))}", file=sys.stderr)
@@ -984,7 +1264,7 @@ class FakeRun:
     build, no real git."""
 
     def __init__(self, status=None, statuses=None, ab_codes=(0,), run_codes=None, build_code=0, noise_code=0,
-                 diff_text=FAKE_DIFF):
+                 diff_text=FAKE_DIFF, real=None, real_programs=(), apply_code=0):
         self.calls = []
         self.statuses = [list(statuses[0])] if statuses else [list(status or [])]
         if statuses:
@@ -995,6 +1275,11 @@ class FakeRun:
         self.noise_code = noise_code
         self.diff_text = diff_text
         self.head = "h" * 40
+        # Programs run for real through `real` (the original run): a fake
+        # proposer script, or git over a throwaway repository.
+        self.real, self.real_programs = real, tuple(real_programs)
+        # What `git apply --check` on the main tree exits (the APPLY gate).
+        self.apply_code = apply_code
 
     def status(self):
         return self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
@@ -1002,6 +1287,8 @@ class FakeRun:
     def __call__(self, argv, cwd=None, env=None, log_path=None, timeout=None):
         self.calls.append((list(argv), cwd))
         program = argv[0]
+        if self.real and program in self.real_programs:
+            return self.real(argv, cwd=cwd, env=env, log_path=log_path, timeout=timeout)
         if program == "git":
             sub = argv[1]
             if sub == "status":
@@ -1015,6 +1302,8 @@ class FakeRun:
                 return subprocess.CompletedProcess(argv, 0, self.diff_text, "")
             if sub == "clone":
                 os.makedirs(argv[-1], exist_ok=True)
+            if sub == "apply" and "--check" in argv and cwd == REPO_ROOT and self.apply_code:
+                return subprocess.CompletedProcess(argv, self.apply_code, "", "error: patch failed: src/x.rs:1\n")
             return subprocess.CompletedProcess(argv, 0, "", "")
         if program == "cp":
             shutil.copy(argv[1], argv[2])
@@ -1122,6 +1411,43 @@ def cmd_selftest():
     check("noise hint: three replays are spelled out for full power",
           all(f"noise-{index}" in hint for index in (1, 2, 3)) and "--task rsi-day-1" in hint)
 
+    # ---- Proposer prompt --------------------------------------------------
+    # The mirror must equal the harness's own table: rsi_replay.py is read as
+    # data here (ast), never imported.
+    with open(REPLAY, encoding="utf-8") as handle:
+        harness_classes = [ast.literal_eval(node.value) for node in ast.parse(handle.read()).body
+                           if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Name) and target.id == "AB_CLASSES" for target in node.targets)]
+    check("metric classes: METRIC_CLASSES mirrors rsi_replay.py AB_CLASSES exactly",
+          harness_classes == [METRIC_CLASSES] and set(METRIC_CLASSES) == {"cost", "progress", "guard", "descriptive"}
+          and "requests" in METRIC_CLASSES["cost"] and "request_errors" in METRIC_CLASSES["guard"])
+    with open(PROPOSER_PROMPT, encoding="utf-8") as handle:
+        template = handle.read()
+    text, unresolved = render_proposer_prompt(
+        template, "h" * 40, 900,
+        [{"task_id": "rsi-day-aaaa1111", "tier": "day", "replay_class": "local_repo", "prompt": "a\nb"}],
+        METRIC_CLASSES, {"requests": {"spread_pct": 22.2, "n": 3}})
+    check("proposer prompt: every placeholder is filled from the tasks, the classes and the floor; none is left",
+          unresolved == [] and "{{" not in text and "h" * 40 in text and "at most 900 seconds" in text
+          and "`rsi-day-aaaa1111` (tier day, replay class local_repo): a b" in text
+          and "- cost: requests (noise +/-22.2%, n=3), prompt_tokens (no floor row)" in text
+          and "- guard: request_errors (no floor row)" in text and "1 total" in text)
+    check("proposer prompt: states the objective (a measured cost metric, no behaviour change), the tests and the clone boundary",
+          all(phrase in text for phrase in ("Reduce a measured **cost** metric", "without changing behaviour",
+                                            "keep the workspace's own tests passing", "Edit only files inside this clone",
+                                            "uncommitted", "INVALID")))
+    check("proposer prompt: a placeholder the loop cannot fill is reported, never rendered silently",
+          render_proposer_prompt("x {{NOPE}} {{HEAD}}", "h", 1, [], METRIC_CLASSES, {})[1] == ["NOPE"]
+          and render_proposer_prompt("no placeholders", "h", 1, [], METRIC_CLASSES, {})[1] == [])
+    check("proposer session id: the prefix and the stamp, only [A-Za-z0-9_-], at most 128 bytes",
+          proposer_session_id("20261203-121435") == "rsi-propose-20261203-121435"
+          and re.fullmatch(r"[A-Za-z0-9_-]+", proposer_session_id("a.b c")) and len(proposer_session_id("x" * 200)) == 128)
+    check("diff paths: both sides of a rename, a quoted non-ASCII name and a plain space are read exactly",
+          diff_paths("diff --git a/docs/a.txt b/docs/renamed.txt\n") == ["docs/a.txt", "docs/renamed.txt"]
+          and diff_paths('diff --git "a/\\346\\226\\207.txt" "b/\\346\\226\\207.txt"\n') == ["文.txt"]
+          and diff_paths("diff --git a/docs/with space.txt b/docs/with space.txt\n") == ["docs/with space.txt"]
+          and unquote_path("plain") == "plain")
+
     # ---- Guards (real functions, no subprocess) ---------------------------
     scratch = tempfile.mkdtemp(prefix="rsi-loop-selftest-")
     real_run, real_loop_dir = run, LOOP_DIR
@@ -1196,15 +1522,63 @@ def cmd_selftest():
         with open(patch, "w", encoding="utf-8") as handle:
             handle.write("diff --git a/README.md b/README.md\n")
 
-        def iterate(extra, fake, stamp, with_task=True):
+        # A floor with overall rows: --propose renders the prompt from them.
+        rich_floor = os.path.join(scratch, "floor-rich", "rsi_noise.json")
+        os.makedirs(os.path.dirname(rich_floor))
+        with open(rich_floor, "w", encoding="utf-8") as handle:
+            json.dump({"schema": "rsi_noise.v1", "overall": {"metrics": [
+                {"metric": "requests", "n": 3, "spread_pct": 22.2},
+                {"metric": "request_errors", "n": 3, "spread_pct": None}]}}, handle)
+
+        # Fake proposers: real scripts, run for real inside the isolate, each
+        # standing for one way a proposer run can end.
+        proposers = os.path.join(scratch, "proposers")
+        os.makedirs(proposers)
+
+        def script(name, body):
+            path = os.path.join(proposers, name)
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write("#!/bin/sh\n" + body)
+            os.chmod(path, 0o755)
+            return path
+
+        def read_text(path):
+            with open(path, encoding="utf-8") as handle:
+                return handle.read()
+
+        def raises(exc_class, func, *func_args):
+            try:
+                func(*func_args)
+            except exc_class:
+                return True
+            return False
+
+        writer = script("writer", 'echo "proposer: wrote PROPOSED.md"\necho proposed > PROPOSED.md\n')
+        nothing = script("nothing", 'echo "proposer: nothing to change"\n')
+        failing = script("failing", 'echo "proposer: boom" >&2\nexit 3\n')
+        slow = script("slow", 'echo "proposer: starting"\nsleep 30\n')
+        # A real change for the real-git cases: one modified file, one new file.
+        git_writer = script("git_writer", "printf 'fn main() { println!(\"proposed\"); }\\n' > src/lib.rs\n"
+                                          "printf 'pub fn new() {}\\n' > src/new_file.rs\necho \"proposer: done\"\n")
+
+        check("floor rows: the overall metrics with their spread and n; a floor without rows is refused",
+              floor_rows(rich_floor) == {"requests": {"spread_pct": 22.2, "n": 3},
+                                         "request_errors": {"spread_pct": None, "n": 3}}
+              and raises(ValueError, floor_rows, floor))
+        check("corpus tasks: a unique fragment selects its task; no or several hits are refused",
+              corpus_tasks(corpus, ["aaaa"]) == [{"task_id": "rsi-day-aaaa1111"}]
+              and raises(ValueError, corpus_tasks, corpus, ["zzz"]))
+
+        def iterate(extra, fake, stamp, with_task=True, floor_path=floor):
             globals()["run"] = fake
             out, err = io.StringIO(), io.StringIO()
-            argv = ["--stamp", stamp, "--noise-report", floor, "--corpus", corpus]
+            argv = ["--stamp", stamp, "--noise-report", floor_path, "--corpus", corpus]
             if with_task:
                 argv += ["--task", "rsi-day-aaaa1111"]
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 code = main([*argv, *extra])
-            ledger_path = os.path.join(scratch, "ledger.jsonl")
+            # LOOP_DIR, not scratch: the real-git cases move it into their repo.
+            ledger_path = os.path.join(LOOP_DIR, "ledger.jsonl")
             lines = []
             if os.path.isfile(ledger_path):
                 with open(ledger_path, encoding="utf-8") as handle:
@@ -1569,6 +1943,242 @@ def cmd_selftest():
               and ledger[-1].get("source_identity", {}).get("same_source") is False
               and len(calls_with(fake, "--run")) == 2 and len(calls_with(fake, "--ab")) == 1)
 
+        # ---- Propose: the agent writes the candidate ------------------------
+        # The proposer is a real script run for real inside the isolate; git,
+        # cargo and rsi_replay.py stay canned.
+        real_calls = []
+
+        def recording_run(argv, cwd=None, env=None, log_path=None, timeout=None):
+            real_calls.append((list(argv), cwd, dict(env or {}), log_path, timeout))
+            return real_run(argv, cwd=cwd, env=env, log_path=log_path, timeout=timeout)
+
+        def proposer_calls(fake):
+            return [(argv, cwd) for argv, cwd in fake.calls if os.path.dirname(argv[0]) == proposers]
+
+        def no_spend(fake):
+            # Nothing that costs a build or a model turn.
+            return (not [a for a, _ in fake.calls if a[0] == "cargo"]
+                    and not calls_with(fake, "--run") and not calls_with(fake, "--ab"))
+
+        def no_clone(fake):
+            return not [a for a, _ in fake.calls if a[1:2] == ["clone"]]
+
+        fake = FakeRun(ab_codes=[0], real=recording_run, real_programs=(writer,))
+        code, fake, ledger, _, err = iterate(["--propose", "--proposer-cmd", writer, "--model", "m1", "--agent", "a1"],
+                                             fake, "propose", floor_path=rich_floor)
+        line = ledger[-1] if ledger else {}
+        stamp_dir = os.path.join(scratch, "propose")
+        isolate = os.path.join(stamp_dir, "isolate")
+        runs = proposer_calls(fake)
+        order = [argv[0] if argv[0] != "git" else "git " + argv[1] for argv, _ in fake.calls]
+        expected_prompt, _ = render_proposer_prompt(read_text(PROPOSER_PROMPT), fake.head, 900,
+                                                    [{"task_id": "rsi-day-aaaa1111"}], METRIC_CLASSES,
+                                                    floor_rows(rich_floor))
+        check("propose: the proposer runs once inside the isolate with --session, --model, --agent and the rendered "
+              "prompt, after the clone and before the delta is captured; then the existing pipeline judges it",
+              code == 0 and line.get("decision") == "KEEP" and len(runs) == 1
+              and runs[0][0] == [writer, "--session", "rsi-propose-propose", "--model", "m1", "--agent", "a1",
+                                 expected_prompt]
+              and runs[0][1] == isolate
+              and order.index("git clone") < order.index(writer) < order.index("git add") < order.index("git diff")
+              < order.index("cargo")
+              and len(calls_with(fake, "--run")) == 2 and len(calls_with(fake, "--ab")) == 1)
+        check("propose: the proposer's cwd, log, timeout and CARGO_TARGET_DIR are the isolate's",
+              len(real_calls) == 1 and real_calls[0][1] == isolate
+              and real_calls[0][2] == {"CARGO_TARGET_DIR": os.path.join(isolate, "target")}
+              and real_calls[0][3] == os.path.join(stamp_dir, "proposer.log") and real_calls[0][4] == 900
+              and "proposer: wrote PROPOSED.md" in read_text(os.path.join(stamp_dir, "proposer.log")))
+        proposal = line.get("proposal") or {}
+        check("propose: the ledger carries the proposal's provenance: producer, budget, session, prompt, attempts, "
+              "outcome and the patch it produced",
+              {key: proposal.get(key) for key in proposal if key != "wall_seconds"} == {
+                  "cmd": writer, "path": writer, "timeout": 900, "session_id": "rsi-propose-propose",
+                  "prompt": expected_prompt,
+                  "prompt_sha256": hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest(),
+                  "prompt_chars": len(expected_prompt), "template": "scripts/rsi_proposer_prompt.md",
+                  "template_sha256": sha256_file(PROPOSER_PROMPT),
+                  "attempts": 1, "exit_code": 0, "timed_out": False, "empty": False,
+                  "patch_sha256": hashlib.sha256(FAKE_DIFF.encode("utf-8")).hexdigest()}
+              and isinstance(proposal.get("wall_seconds"), (int, float))
+              and line.get("candidate_diff_sha256") == proposal.get("patch_sha256")
+              and line.get("candidate_patch_sha256") is None and line.get("candidate_commit") is None
+              and line.get("applied") is False)
+
+        fake = FakeRun(ab_codes=[0], diff_text="", real=real_run, real_programs=(nothing,))
+        code, fake, ledger, _, err = iterate(["--propose", "--proposer-cmd", nothing], fake, "propose-empty",
+                                             floor_path=rich_floor)
+        line = ledger[-1] if ledger else {}
+        check("propose: a proposer that changes nothing is INVALID (exit 2) at the propose stage, recorded, with no "
+              "build, replay or --ab and nothing applied",
+              code == 2 and line.get("decision") == "INVALID" and line.get("exit_code") == 2
+              and line.get("aborted_in") == "propose" and line.get("applied") is False
+              and (line.get("proposal") or {}).get("empty") is True
+              and line["proposal"]["patch_sha256"] == line.get("candidate_diff_sha256") == EMPTY_SHA256
+              and line["proposal"]["attempts"] == 1 and line["proposal"]["exit_code"] == 0
+              and line["proposal"]["timed_out"] is False
+              and no_spend(fake) and not main_applies(fake)
+              and os.path.isfile(os.path.join(scratch, "propose-empty", "decision.json"))
+              and os.path.getsize(os.path.join(scratch, "propose-empty", "candidate.diff")) == 0)
+        check("propose: the empty-proposal reason names the log, the timeout and the alternatives",
+              bool(line.get("reasons")) and "the proposer changed nothing" in line["reasons"][0]
+              and "proposer.log" in line["reasons"][0] and "--propose-timeout (now 900s)" in line["reasons"][0]
+              and "--candidate-patch" in line["reasons"][0] and "decision: INVALID (exit 2)" in err)
+
+        fake = FakeRun(ab_codes=[0], real=real_run, real_programs=(failing,))
+        code, fake, ledger, _, _ = iterate(["--propose", "--proposer-cmd", failing], fake, "propose-fail",
+                                           floor_path=rich_floor)
+        line = ledger[-1] if ledger else {}
+        check("propose: a proposer that exits non-zero is INVALID (exit 2) with its code and log; no candidate is captured",
+              code == 2 and line.get("decision") == "INVALID" and line.get("aborted_in") == "propose"
+              and line["proposal"]["exit_code"] == 3 and line["proposal"]["empty"] is None
+              and line["proposal"]["patch_sha256"] is None and line["proposal"]["attempts"] == 1
+              and line["proposal"]["timed_out"] is False and line.get("candidate_diff_sha256") is None
+              and no_spend(fake) and not main_applies(fake)
+              and "proposer: boom" in read_text(os.path.join(scratch, "propose-fail", "proposer.log"))
+              and "exited 3" in line["reasons"][0] and "proposer.log" in line["reasons"][0])
+
+        fake = FakeRun(ab_codes=[0], real=real_run, real_programs=(slow,))
+        code, fake, ledger, _, _ = iterate(["--propose", "--proposer-cmd", slow, "--propose-timeout", "1"], fake,
+                                           "propose-slow", floor_path=rich_floor)
+        line = ledger[-1] if ledger else {}
+        check("propose: a proposer that exceeds --propose-timeout is killed with its process group and is INVALID (exit 2)",
+              code == 2 and line.get("decision") == "INVALID" and line.get("aborted_in") == "propose"
+              and line["proposal"]["timed_out"] is True and line["proposal"]["exit_code"] is None
+              and line["proposal"]["timeout"] == 1 and line["proposal"]["empty"] is None
+              and line["proposal"]["attempts"] == 1 and no_spend(fake)
+              and "exceeded --propose-timeout 1s" in line["reasons"][0]
+              and "proposer: starting" in read_text(os.path.join(scratch, "propose-slow", "proposer.log")))
+
+        fake = FakeRun()
+        code, fake, ledger, _, _ = iterate(["--propose", "--proposer-cmd", os.path.join(scratch, "no-such-proposer")],
+                                           fake, "propose-missing", floor_path=rich_floor)
+        check("propose: a --proposer-cmd that is not an executable file aborts at preflight, before anything runs",
+              code == 2 and ledger[-1]["aborted_in"] == "preflight"
+              and "not found or not executable" in ledger[-1]["reasons"][0]
+              and ledger[-1]["proposal"]["attempts"] == 0 and no_spend(fake) and no_clone(fake)
+              and not proposer_calls(fake))
+        fake = FakeRun(ab_codes=[0], real=real_run, real_programs=(writer,))
+        code, fake, ledger, _, _ = iterate(["--propose", "--proposer-cmd", writer], fake, "propose-norows")
+        check("propose: a noise floor without overall rows cannot render the prompt; preflight aborts, nothing runs",
+              code == 2 and ledger[-1]["aborted_in"] == "preflight"
+              and "proposer prompt cannot be rendered" in ledger[-1]["reasons"][0]
+              and "overall.metrics" in ledger[-1]["reasons"][0]
+              and no_spend(fake) and no_clone(fake) and not proposer_calls(fake))
+
+        fake = FakeRun(real=real_run, real_programs=(writer,))
+        code, fake, ledger, _, err = iterate(["--propose", "--proposer-cmd", writer, "--dry-run"], fake,
+                                             "propose-dry", floor_path=rich_floor)
+        check("dry-run --propose: exit 0, the plan shows the propose step with the prompt as a hash, nothing runs or "
+              "is written",
+              code == 0 and "[propose]" in err and "<prompt sha256 " in err and "rsi-propose-propose-dry" in err
+              and expected_prompt not in err
+              and no_spend(fake) and no_clone(fake) and not proposer_calls(fake)
+              and not ledger and not os.path.exists(os.path.join(scratch, "propose-dry")))
+
+        # ---- Propose + apply over a real throwaway repository ---------------
+        # git runs for real here (clone, checkout, add, diff, apply); cargo and
+        # rsi_replay.py stay canned. REPO_ROOT and LOOP_DIR point at the
+        # throwaway repo for the duration of each case.
+        def raw_git(cwd, *argv):
+            return subprocess.run(["git", "-c", "user.name=selftest", "-c", "user.email=selftest@localhost",
+                                   "-c", "commit.gpgsign=false", *argv],
+                                  cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+        def make_repo(path):
+            os.makedirs(os.path.join(path, "src"))
+            for name, text in (("src/lib.rs", "fn main() {}\n"), ("README.md", "base\n"),
+                               (".gitignore", "target/\nmeasurement/\nCargo.lock\n"), ("Cargo.lock", "# selftest\n")):
+                with open(os.path.join(path, name), "w", encoding="utf-8") as handle:
+                    handle.write(text)
+            raw_git(path, "init", "--quiet", "-b", "main")
+            raw_git(path, "add", "-A")
+            raw_git(path, "commit", "--quiet", "-m", "base")
+            # Written after the commit, so its mtime does not predate HEAD.
+            binary = os.path.join(path, "target", "release", "a")
+            os.makedirs(os.path.dirname(binary))
+            with open(binary, "wb") as handle:
+                handle.write(b"baseline-binary")
+            os.chmod(binary, 0o755)
+            return path
+
+        def in_fresh_repo(extra, fake, stamp):
+            repo = make_repo(os.path.join(scratch, "repo-" + stamp))
+            # The driver reads the main tree with cwd=None (rev-parse, status,
+            # log), i.e. from the process cwd: rsi.sh launches it from the repo
+            # root, so the case does the same.
+            saved = REPO_ROOT, LOOP_DIR, os.getcwd()
+            globals()["REPO_ROOT"], globals()["LOOP_DIR"] = repo, os.path.join(repo, "measurement", "loop")
+            os.chdir(repo)
+            try:
+                return iterate(extra, fake, stamp, floor_path=rich_floor)
+            finally:
+                os.chdir(saved[2])
+                globals()["REPO_ROOT"], globals()["LOOP_DIR"] = saved[0], saved[1]
+
+        def real_fake(*programs, **kwargs):
+            return FakeRun(real=real_run, real_programs=("git", *programs), **kwargs)
+
+        repo = os.path.join(scratch, "repo-realkeep")
+        fake = real_fake(git_writer, ab_codes=[0])
+        code, fake, ledger, _, err = in_fresh_repo(["--propose", "--proposer-cmd", git_writer, "--apply-on-keep"],
+                                                   fake, "realkeep")
+        line = ledger[-1] if ledger else {}
+        diff_text = read_text(os.path.join(repo, "measurement", "loop", "realkeep", "candidate.diff"))
+        check("apply (real git): a KEEP proposal is applied to the main tree with git apply; exactly its paths change, "
+              "nothing is committed",
+              code == 0 and line.get("decision") == "KEEP" and line.get("applied") is True
+              and line.get("applied_paths") == ["src/lib.rs", "src/new_file.rs"]
+              and raw_git(repo, "status", "--porcelain", "-uall").splitlines() == [" M src/lib.rs", "?? src/new_file.rs"]
+              and read_text(os.path.join(repo, "src", "lib.rs")) == 'fn main() { println!("proposed"); }\n'
+              and read_text(os.path.join(repo, "src", "new_file.rs")) == "pub fn new() {}\n"
+              and raw_git(repo, "rev-list", "--count", "HEAD").strip() == "1"
+              and "diff --git a/src/lib.rs b/src/lib.rs" in diff_text
+              and "diff --git a/src/new_file.rs b/src/new_file.rs" in diff_text
+              and line.get("candidate_diff_sha256") == hashlib.sha256(diff_text.encode("utf-8")).hexdigest()
+              and line["proposal"]["patch_sha256"] == line["candidate_diff_sha256"]
+              and line["proposal"]["empty"] is False and line["proposal"]["exit_code"] == 0
+              and "applied: candidate.diff -> main tree, nothing committed; 2 change(s):" in err
+              and " M src/lib.rs" in err and "?? src/new_file.rs" in err)
+        for ab_code, name, exit_code in ((1, "REJECT", 1), (3, "INCONCLUSIVE", 3)):
+            repo = os.path.join(scratch, "repo-real" + name.lower())
+            fake = real_fake(git_writer, ab_codes=[ab_code])
+            code, fake, ledger, _, err = in_fresh_repo(["--propose", "--proposer-cmd", git_writer, "--apply-on-keep"],
+                                                       fake, "real" + name.lower())
+            check(f"apply (real git): a {name} proposal with --apply-on-keep leaves the main tree untouched "
+                  f"(exit {exit_code})",
+                  code == exit_code and ledger[-1]["decision"] == name and ledger[-1]["applied"] is False
+                  and ledger[-1].get("applied_paths") is None
+                  and raw_git(repo, "status", "--porcelain", "-uall") == ""
+                  and read_text(os.path.join(repo, "src", "lib.rs")) == "fn main() {}\n"
+                  and not os.path.exists(os.path.join(repo, "src", "new_file.rs"))
+                  and "applied:" not in err)
+        repo = os.path.join(scratch, "repo-realempty")
+        fake = real_fake(nothing, ab_codes=[0])
+        code, fake, ledger, _, _ = in_fresh_repo(["--propose", "--proposer-cmd", nothing], fake, "realempty")
+        check("propose (real git): a proposer that writes nothing yields an empty candidate.diff from the real "
+              "`git diff`; INVALID (exit 2), no build, the main tree untouched",
+              code == 2 and ledger[-1]["decision"] == "INVALID" and ledger[-1]["aborted_in"] == "propose"
+              and ledger[-1]["proposal"]["empty"] is True
+              and os.path.getsize(os.path.join(repo, "measurement", "loop", "realempty", "candidate.diff")) == 0
+              and no_spend(fake) and raw_git(repo, "status", "--porcelain", "-uall") == "")
+        repo = os.path.join(scratch, "repo-realdry")
+        fake = real_fake(git_writer)
+        code, fake, ledger, _, err = in_fresh_repo(["--propose", "--proposer-cmd", git_writer, "--dry-run"], fake,
+                                                   "realdry")
+        check("dry-run --propose (real git): exit 0 over a real repository, the plan is printed, no measurement/ dir "
+              "is created",
+              code == 0 and "[propose]" in err and "[apply]" not in err
+              and not os.path.exists(os.path.join(repo, "measurement")) and not ledger
+              and raw_git(repo, "status", "--porcelain", "-uall") == "")
+
+        fake = FakeRun(ab_codes=[0], apply_code=1)
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--apply-on-keep"], fake, "applyfail")
+        check("apply: a candidate.diff git refuses on KEEP is ABORT (exit 2) at the apply stage, recorded as not applied",
+              code == 2 and ledger[-1]["decision"] == "ABORT" and ledger[-1]["aborted_in"] == "apply"
+              and ledger[-1]["applied"] is False and "the A/B verdict was KEEP" in ledger[-1]["reasons"][0]
+              and "patch failed" in ledger[-1]["reasons"][0]
+              and os.path.isfile(os.path.join(scratch, "applyfail", "decision.json")))
+
         # ---- Usage ---------------------------------------------------------
         def exit_code_of(argv):
             with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
@@ -1577,6 +2187,10 @@ def cmd_selftest():
                 except SystemExit as exc:
                     return exc.code
 
+        check("usage: --propose-timeout below 1, or a proposer flag without --propose, exits 2",
+              exit_code_of(["--propose", "--propose-timeout", "0"]) == 2
+              and exit_code_of(["--proposer-cmd", "x"]) == 2
+              and exit_code_of(["--propose-timeout", "5"]) == 2)
         check("usage: --max-rounds 0 and conflicting modes exit 2",
               exit_code_of(["--max-rounds", "0"]) == 2 and exit_code_of(["--dry-run", "--iteration"]) == 2)
         check("usage: --allow-stale-baseline and --rebuild-baseline are mutually exclusive (exit 2)",
@@ -1602,6 +2216,14 @@ def main(argv=None):
     mode.add_argument("--selftest", action="store_true", help="offline unit tests (mocked subprocess, no model calls, no builds)")
     parser.add_argument("--candidate-patch", metavar="PATH", help="unified diff applied in the isolate")
     parser.add_argument("--candidate-commit", metavar="REV", help="commit the isolate checks out (detached) before the patch")
+    parser.add_argument("--propose", action="store_true",
+                        help="the agent writes the candidate itself: it runs non-interactively inside the isolate and its "
+                             "uncommitted change becomes candidate.diff")
+    parser.add_argument("--propose-timeout", type=int, default=None, metavar="S",
+                        help="wall-clock limit of the proposer run, with --propose (default: 900)")
+    parser.add_argument("--proposer-cmd", default=None, metavar="CMD",
+                        help="agent binary that proposes, with --propose; a path relative to the repo root "
+                             "(default: target/release/a)")
     parser.add_argument("--apply-on-keep", action="store_true", help="on KEEP, git apply candidate.diff to the main tree (refused when it is dirty)")
     parser.add_argument("--raise-power", action="store_true", help="on INCONCLUSIVE, rerun each side up to --max-rounds and re-decide")
     parser.add_argument("--max-rounds", type=int, default=3, metavar="N", help="rounds per side with --raise-power (default: %(default)s)")
@@ -1631,6 +2253,16 @@ def main(argv=None):
         return cmd_selftest()
     if args.max_rounds < 1:
         parser.error("--max-rounds must be at least 1")
+    # None until here so that a value given without --propose is a usage error
+    # rather than a flag silently ignored.
+    if (args.propose_timeout is not None or args.proposer_cmd is not None) and not args.propose:
+        parser.error("--propose-timeout and --proposer-cmd go with --propose")
+    if args.propose_timeout is None:
+        args.propose_timeout = PROPOSE_TIMEOUT
+    if args.proposer_cmd is None:
+        args.proposer_cmd = BASELINE_BINARY
+    if args.propose_timeout < 1:
+        parser.error("--propose-timeout must be at least 1")
     if os.path.isdir(os.path.join(LOOP_DIR, args.stamp)):
         print(f"rsi_loop: stamp already exists: {LOOP_REL}/{args.stamp}", file=sys.stderr)
         return 2
@@ -1644,6 +2276,11 @@ def main(argv=None):
     record = {"runs": {"baseline": [], "candidate": []}, "run_exit_codes": {}, "applied": False}
     try:
         pre = preflight(args, args.stamp)
+        if args.propose:
+            # What preflight knows about the proposer, then the run's outcome
+            # as run_proposer and the candidate capture fill it in.
+            record["proposal"] = {**(pre.get("proposal") or {}), "attempts": 0, "exit_code": None, "timed_out": False,
+                                  "wall_seconds": None, "empty": None, "patch_sha256": None}
         for warning in pre["warnings"]:
             print(f"warning: {warning}", file=sys.stderr)
         if args.dry_run:

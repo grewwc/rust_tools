@@ -44,7 +44,15 @@
 #                                                           checks out (detached)
 #                                 --candidate-patch PATH   unified diff applied
 #                                                           in the isolate
-#                                 (neither)                the worktree diff of
+#                                 --propose                the agent writes the
+#                                                           candidate itself,
+#                                                           non-interactively in
+#                                                           the isolate (its
+#                                                           uncommitted change is
+#                                                           candidate.diff); a
+#                                                           commit / patch given
+#                                                           too is applied first
+#                                 (none)                   the worktree diff of
 #                                                           the tracked files,
 #                                                           `git diff HEAD
 #                                                           --binary`, saved as
@@ -73,13 +81,15 @@
 #                               Flags forwarded verbatim: --apply-on-keep, --json,
 #                               --raise-power, --max-rounds N, --timeout S,
 #                               --model M, --agent A, --rsi-cmd CMD, --features
-#                               F1,F2, --expect-diff KEY[,KEY].
+#                               F1,F2, --expect-diff KEY[,KEY], --propose-timeout
+#                               S, --proposer-cmd CMD.
 #                               Examples:
 #                                 scripts/rsi.sh run --dry-run
 #                                 scripts/rsi.sh run
 #                                 scripts/rsi.sh run --task rsi-day-2d5922a0 --raise-power
 #                                 scripts/rsi.sh run --candidate-commit feat/x --apply-on-keep
 #                                 scripts/rsi.sh run --candidate-patch measurement/candidates/my.diff --json
+#                                 scripts/rsi.sh run --propose --apply-on-keep
 #   scripts/rsi.sh loop <args...>
 #                               One autonomous RSI iteration
 #                               (scripts/rsi_loop.py): preflight, candidate
@@ -129,7 +139,8 @@ if [ "${1:-}" = "run" ]; then
     argv=()
     for arg in "$@"; do
         case "$arg" in
-            --candidate-commit=*|--candidate-patch=*|--task=*|--corpus=*|--noise-report=*|--stamp=*)
+            --candidate-commit=*|--candidate-patch=*|--task=*|--corpus=*|--noise-report=*|--stamp=*|\
+            --propose-timeout=*|--proposer-cmd=*)
                 argv+=("${arg%%=*}" "${arg#*=}") ;;
             *) argv+=("$arg") ;;
         esac
@@ -138,6 +149,7 @@ if [ "${1:-}" = "run" ]; then
 
     dry_run=0
     apply_on_keep=0
+    propose=0
     candidate_commit=
     candidate_patch=
     corpus=measurement/corpus
@@ -151,6 +163,7 @@ if [ "${1:-}" = "run" ]; then
             --dry-run) dry_run=1; shift ;;
             --iteration) dry_run=0; shift ;;
             --apply-on-keep) apply_on_keep=1; loop_args+=("$1"); shift ;;
+            --propose) propose=1; loop_args+=("$1"); shift ;;
             --selftest)
                 echo "rsi run: --selftest is a loop mode: scripts/rsi.sh loop --selftest" >&2
                 exit 2 ;;
@@ -249,10 +262,15 @@ for line in sys.stdin:
         exit 2
     fi
 
-    # Candidate: explicit, or the worktree diff of the tracked files. The stamp
-    # names both the patch and the iteration directory.
+    # Candidate: explicit, the agent's own (--propose), or the worktree diff of
+    # the tracked files. The stamp names both the patch and the iteration
+    # directory. With --propose the worktree diff is never taken: the candidate
+    # is what the agent writes in the isolate, so an idle worktree is not an
+    # error (a commit / patch given too is applied there first, by the loop).
     [ -n "$stamp" ] || stamp=$(date +%Y%m%d-%H%M%S)
-    if [ -z "$candidate_commit" ] && [ -z "$candidate_patch" ]; then
+    if [ "$propose" -eq 1 ]; then
+        echo "rsi run: candidate = the agent's own proposal (--propose)" >&2
+    elif [ -z "$candidate_commit" ] && [ -z "$candidate_patch" ]; then
         mkdir -p measurement/candidates
         # Self-ignoring: the patches are transient, and the loop refuses
         # --apply-on-keep on any untracked file outside measurement/loop/.
@@ -333,8 +351,16 @@ out(f"decision {record.get('decision')} (exit {rc}), aborted in: {record.get('ab
 for reason in record.get("reasons") or []:
     out(f"  - {reason}")
 out(f"iteration {iter_dir}/ (decision.json; ledger measurement/loop/ledger.jsonl)")
+proposal = record.get("proposal")
+if proposal:
+    outcome = f"timed out after {proposal.get('timeout')}s" if proposal.get("timed_out") else f"exit {proposal.get('exit_code')}"
+    patch = "empty" if proposal.get("empty") else (proposal.get("patch_sha256") or "not captured")[:12]
+    out(f"proposal: {proposal.get('cmd')} ({outcome}, {num(proposal.get('wall_seconds'))}s, attempts "
+        f"{proposal.get('attempts')}); candidate.diff sha256 {patch}")
 if record.get("applied"):
-    out("applied: candidate.diff was applied to the main tree (--apply-on-keep)")
+    out("applied: candidate.diff was applied to the main tree (--apply-on-keep); nothing committed")
+    for path in record.get("applied_paths") or []:
+        out(f"  {path}")
 for index, path in enumerate(record.get("ab_report_paths") or []):
     with open(path, encoding="utf-8") as handle:
         report = json.load(handle)
