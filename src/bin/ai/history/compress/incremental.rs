@@ -7,6 +7,9 @@
 //! instead, with older records archived verbatim before they leave the projection
 //! (`overflow_sink::trim_incremental_summary_notes_to_inline_budget`).
 
+use std::cmp::Reverse;
+use std::fmt::Write;
+
 use super::summary_input::{
     LATEST_USER_EXCERPT_MAX_CHARS, SUMMARY_TRANSCRIPT_MAX_CHARS, build_summary_history_input,
     latest_real_user_excerpt,
@@ -123,6 +126,136 @@ fn memory_entries(draft: &str) -> Vec<Value> {
             })
         })
         .collect()
+}
+
+/// Match original text fields without joining parts or rendering attachment markers.
+/// Return the archive row and an anchor only for a partial entry match.
+fn locate_entry_source<'a>(
+    text: &'a str,
+    sources: &[(usize, &Message)],
+) -> Option<(usize, Option<&'a str>)> {
+    const MIN_ANCHOR_CHARS: usize = 16;
+    const MAX_ANCHOR_CANDIDATES: usize = 5;
+
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let unique_line = |anchor: &str| {
+        let mut matches = sources.iter().filter_map(|&(index, message)| {
+            let matched = match &message.content {
+                Value::String(text) => text.contains(anchor),
+                Value::Array(parts) => parts.iter().any(|part| {
+                    part["type"] == "text"
+                        && part["text"]
+                            .as_str()
+                            .is_some_and(|text| text.contains(anchor))
+                }),
+                _ => false,
+            };
+            matched.then_some(index + 1)
+        });
+        let line = matches.next()?;
+        matches.next().is_none().then_some(line)
+    };
+    if let Some(line) = unique_line(text) {
+        return Some((line, None));
+    }
+
+    let normalized_lines = text.lines().map(|line| {
+        let trimmed = line.trim_start();
+        trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .map_or(line, str::trim_start)
+    });
+    let normalized = normalized_lines.clone().collect::<Vec<_>>().join("\n");
+    let normalized = normalized.trim();
+    if normalized != text
+        && !normalized.is_empty()
+        && let Some(line) = unique_line(normalized)
+    {
+        return Some((line, None));
+    }
+
+    let mut candidates: Vec<_> = normalized_lines
+        .map(str::trim)
+        .map(|line| (line, line.chars().count()))
+        .filter(|&(line, chars)| line != normalized && chars >= MIN_ANCHOR_CHARS)
+        .collect();
+    // Stable sorting keeps the draft's order when lines have equal lengths.
+    candidates.sort_by_key(|&(_, chars)| Reverse(chars));
+    candidates
+        .into_iter()
+        .take(MAX_ANCHOR_CANDIDATES)
+        .find_map(|(anchor, _)| unique_line(anchor).map(|line| (line, Some(anchor))))
+}
+
+fn bind_entry_sources(
+    entries: &[Value],
+    messages: &[Message],
+    archive_file_path: &str,
+) -> Vec<Value> {
+    // Enumerate before filtering so each locator addresses the actual JSONL row.
+    let sources: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| is_summary_delta_message(message))
+        .collect();
+    let mut entries = entries.to_vec();
+    for entry in &mut entries {
+        let found = entry["text"]
+            .as_str()
+            .and_then(|text| locate_entry_source(text, &sources));
+        if let Some((line, anchor)) = found {
+            let mut source_ref = serde_json::json!({
+                "archive_file_path": archive_file_path,
+                "line": line,
+            });
+            let coverage = if let Some(anchor) = anchor {
+                source_ref["anchor"] = anchor.into();
+                "anchor_fragment"
+            } else {
+                "verbatim_fragment"
+            };
+            entry["source_ref"] = source_ref;
+            entry["coverage"] = coverage.into();
+        } else {
+            entry["coverage"] = "unlocated".into();
+        }
+    }
+    entries
+}
+
+fn render_entry_sources(entries: &[Value]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut rendered = String::from("\nEntry sources in order");
+    for (index, entry) in entries.iter().enumerate() {
+        let _ = write!(rendered, "\n[{}] ↳ source: ", index + 1);
+        let source = &entry["source_ref"];
+        let path = &source["archive_file_path"];
+        if path.as_str().is_some_and(|path| !path.is_empty())
+            && let Some(line) = source["line"].as_u64().filter(|&line| line > 0)
+        {
+            let _ = write!(rendered, "read_file({path}, offset={line}, limit=1)");
+            if entry["coverage"] == "anchor_fragment" {
+                rendered.push_str(" (fragment; read the source line before relying on it)");
+            }
+        } else {
+            rendered
+                .push_str("not pinned (derived paraphrase; recover from session before acting)");
+        }
+    }
+    rendered
+}
+
+/// Keep the persisted JSON intact and render its locators in entry order for requests.
+pub(in crate::ai) fn render_incremental_summary_sources(text: &str) -> Option<String> {
+    let body = text.trim_start().strip_prefix(INCREMENTAL_SUMMARY_PREFIX)?;
+    let record: Value = serde_json::from_str(body).ok()?;
+    Some(render_entry_sources(record.get("entries")?.as_array()?))
 }
 
 /// Carry only the runtime quotation, never a draft's claimed corrections. The
@@ -247,8 +380,9 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
     let archive_path = root
         .join(SOURCE_DIR)
         .join(format!("{}.jsonl", &digest[..24]));
+    let archive_file_path = stub_archive_display_path(&archive_path);
     let source = serde_json::json!({
-        "archive_file_path": stub_archive_display_path(&archive_path),
+        "archive_file_path": archive_file_path,
         "sha256": digest,
         // Message projections do not carry per-message model provenance. Never
         // substitute the active summarizer's model for an unknown source model.
@@ -314,16 +448,22 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
             &body[1..]
         ))
     };
+    let fits = |selected: &[Value]| {
+        let record = render(selected)?;
+        let sources = render_entry_sources(selected);
+        Some(record.chars().count() + sources.chars().count() <= max_chars)
+    };
     // Never truncate the locator, raw quotation, reuse guard, or entry conditions.
     // If no complete entry fits, refuse the candidate and retain source messages.
-    if render(&[])?.chars().count() > max_chars {
+    if !fits(&[])? {
         return None;
     }
+    let entries = bind_entry_sources(entries, messages, &archive_file_path);
     let mut selected = Vec::new();
     // Keep the opening complete entry before filling the remaining window from
     // recent segments. A long rebuild must not preferentially evict its start,
     // and the synchronous fallback owes the initial goal the same guarantee.
-    let preserve_start = render(&entries[..1])?.chars().count() <= max_chars;
+    let preserve_start = fits(&entries[..1])?;
     if request_coverage.is_some() && !preserve_start {
         return None;
     }
@@ -331,12 +471,12 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
         selected.push(entries[0].clone());
         &entries[1..]
     } else {
-        entries
+        &entries
     };
     for entry in remaining.iter().rev() {
         let mut candidate = selected.clone();
         candidate.insert(usize::from(preserve_start), entry.clone());
-        if render(&candidate)?.chars().count() <= max_chars {
+        if fits(&candidate)? {
             selected = candidate;
         }
     }
@@ -593,13 +733,167 @@ mod tests {
     }
 
     #[test]
+    fn incremental_memory_pins_single_bullets_to_verbatim_source() {
+        let dir = TestDir::new();
+        let constraint = "Restrict rollout to production.";
+        let bullet = format!("- {constraint}");
+        let literal_bullet = "* Keep the canary disabled.";
+        let input = [
+            msg("system", "archived policy"),
+            msg("assistant", constraint),
+            msg("assistant", "Keep the canary disabled."),
+            msg("assistant", literal_bullet),
+        ];
+        let draft = format!("Constraints:\n{bullet}\nDecisions:\n{literal_bullet}");
+        let plan = plan_incremental_summary(&input, &draft, 4_000, Some(dir.path())).unwrap();
+        let record = record(&plan);
+        let entries = record["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        for (entry, (text, line)) in entries
+            .iter()
+            .zip([(bullet.as_str(), 2), (literal_bullet, 4)])
+        {
+            assert_eq!(entry["text"], text);
+            assert_eq!(entry["coverage"], "verbatim_fragment");
+            assert_eq!(entry["source_ref"]["line"], line);
+            assert!(entry["source_ref"].get("anchor").is_none());
+        }
+    }
+
+    #[test]
+    fn incremental_memory_pins_verbatim_and_anchor_entries_to_their_archive_lines() {
+        let dir = TestDir::new();
+        let verbatim = "Preserve the heading.\nKeep the original wording.";
+        let anchor = "The archive holds one raw message per JSONL line.";
+        let short_constraint = "TCC 配置仅在生产环境生效，其他环境禁用。";
+        assert!((16..32).contains(&short_constraint.chars().count()));
+        let input = [
+            msg("system", "archived policy"),
+            msg("assistant", &format!("{verbatim}\nAdditional context.")),
+            Message {
+                content: serde_json::json!([
+                    {"type": "text", "text": format!("Before the anchor. {anchor}")},
+                    {"type": "text", "text": anchor},
+                ]),
+                ..msg("user", "")
+            },
+            msg("assistant", short_constraint),
+        ];
+        let draft = format!(
+            "Current work:\n  {verbatim}\nObservations to recheck:\n\
+             - This longer line was generated by the summary and has no exact source.\n  - {anchor}  \n\
+             Constraints:\nA rollout constraint.\n  {short_constraint}  "
+        );
+        let plan = plan_incremental_summary(&input, &draft, 4_000, Some(dir.path())).unwrap();
+        assert!(plan.commit());
+        let record = record(&plan);
+        let path = record["source"]["archive_file_path"].as_str().unwrap();
+        let archive_path =
+            crate::ai::tools::storage::file_store::session_asset_for_alias(path, dir.path())
+                .unwrap();
+        let archive = std::fs::read_to_string(archive_path).unwrap();
+        assert_eq!(
+            record["source"]["sha256"],
+            content_sha256_hex(archive.as_bytes())
+        );
+        for (index, (coverage, line, anchor)) in [
+            ("verbatim_fragment", 2, None),
+            ("anchor_fragment", 3, Some(anchor)),
+            ("anchor_fragment", 4, Some(short_constraint)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = &record["entries"][index];
+            assert_eq!(entry["coverage"], coverage);
+            assert_eq!(entry["status"], "derived_unverified");
+            let source_ref = &entry["source_ref"];
+            assert_eq!(source_ref["archive_file_path"], path);
+            assert_eq!(source_ref["line"], line);
+            assert_eq!(source_ref.get("anchor"), anchor.map(Value::from).as_ref());
+            let restored: Message =
+                serde_json::from_str(archive.lines().nth(line - 1).unwrap()).unwrap();
+            assert_eq!(restored, input[line - 1]);
+        }
+        let summary = plan.message();
+        let hint = " (fragment; read the source line before relying on it)";
+        let expected = format!(
+            "\n[1] ↳ source: read_file(\"{path}\", offset=2, limit=1)\n\
+             [2] ↳ source: read_file(\"{path}\", offset=3, limit=1){hint}\n\
+             [3] ↳ source: read_file(\"{path}\", offset=4, limit=1){hint}"
+        );
+        for prefix in [
+            vec![],
+            vec![msg("system", "policy")],
+            vec![msg("system", "policy"), msg("user", "previous question")],
+        ] {
+            let mut messages = prefix;
+            messages.extend([summary.clone(), msg("user", "continue")]);
+            let projected = crate::ai::request::normalize_messages_for_request_for_test(&messages);
+            assert!(projected.iter().any(|message| {
+                message.role == "assistant"
+                    && message
+                        .content
+                        .as_str()
+                        .unwrap_or_default()
+                        .ends_with(&expected)
+            }));
+        }
+    }
+
+    #[test]
+    fn incremental_memory_unlocated_entries_have_no_source_ref() {
+        let dir = TestDir::new();
+        let repeated = "Two messages contain this exact copied line.";
+        let short = "界".repeat(15);
+        let sixth = "字".repeat(32);
+        let longer_lines = (0..5)
+            .map(|index| format!("Invented longer line {index} was never in the archive."))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = [
+            msg("assistant", repeated),
+            msg("assistant", repeated),
+            msg("assistant", &short),
+            msg("assistant", &sixth),
+        ];
+        let draft = format!(
+            "Goals:\nA paraphrase.\n\
+             Decisions:\n{repeated}\n\
+             Current work:\nAn invented introduction.\n{repeated}\n\
+             Constraints:\nAn invented introduction.\n{short}\n\
+             Open questions:\n{longer_lines}\n{sixth}"
+        );
+        let plan = plan_incremental_summary(&input, &draft, 4_000, Some(dir.path())).unwrap();
+        let record = record(&plan);
+        let entries = record["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 5);
+        for entry in entries {
+            assert_eq!(entry["coverage"], "unlocated");
+            assert!(entry.get("source_ref").is_none());
+        }
+        let rendered =
+            render_incremental_summary_sources(plan.message().content.as_str().unwrap()).unwrap();
+        let unpinned =
+            "↳ source: not pinned (derived paraphrase; recover from session before acting)";
+        let (_, sources) = rendered.split_once("\nEntry sources in order\n").unwrap();
+        let expected: Vec<_> = (1..=entries.len())
+            .map(|index| format!("[{index}] {unpinned}"))
+            .collect();
+        assert_eq!(sources.lines().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn incremental_memory_conditional_entry_survives_exact_budget_without_verified_status() {
         let dir = TestDir::new();
         let claim = "- C follows through B only if A and B's other premises hold; A is unknown; scope: current configuration; source not retained. A alone is not sufficient for B; another route to C remains possible.";
         let draft = format!("Unverified assistant judgments:\n{claim}");
         let input = vec![msg("assistant", claim)];
         let full = plan_incremental_summary(&input, &draft, 4_000, Some(dir.path())).unwrap();
-        let exact_budget = value_to_string(&full.message().content).chars().count();
+        let body = full.message().content.as_str().unwrap();
+        let sources = render_incremental_summary_sources(body).unwrap();
+        let exact_budget = body.chars().count() + sources.chars().count();
+        assert_eq!(message_billable_chars(full.message()), exact_budget);
         let exact =
             plan_incremental_summary(&input, &draft, exact_budget, Some(dir.path())).unwrap();
         let json = record(&exact);
@@ -625,8 +919,16 @@ mod tests {
         let draft =
             format!("Main request:\n- Investigate\nUnverified assistant judgments:\n{claim}");
         let input = vec![msg("assistant", &claim)];
-        let full = plan_incremental_summary(&input, &draft, 10_000, Some(dir.path())).unwrap();
-        assert_eq!(record(&full)["entries"][1]["text"], claim);
+        let max_chars = 8_000;
+        assert!(claim.chars().count() * 2 > max_chars);
+        let full = plan_incremental_summary(&input, &draft, max_chars, Some(dir.path())).unwrap();
+        let full_record = record(&full);
+        let entries = full_record["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["text"], claim);
+        assert_eq!(entries[1]["coverage"], "verbatim_fragment");
+        assert_eq!(full_record["omitted_entries"], false);
+        assert!(message_billable_chars(full.message()) <= max_chars);
         let partial = plan_incremental_summary(&input, &draft, 2_000, Some(dir.path())).unwrap();
         let json = record(&partial);
         assert_eq!(json["entries"].as_array().unwrap().len(), 1);
@@ -663,7 +965,7 @@ mod tests {
             "partial_draft_recover_source_before_using_judgments"
         );
         assert!(!value_to_string(&plan.message().content).contains("A_SENTINEL"));
-        assert!(value_to_string(&plan.message().content).chars().count() <= 2_000);
+        assert!(message_billable_chars(plan.message()) <= 2_000);
         assert!(!plan.archive_path.exists(), "selection must remain pure");
         assert!(plan.commit());
         let restored: Vec<Message> = std::fs::read_to_string(&plan.archive_path)

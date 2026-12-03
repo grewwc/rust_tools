@@ -9,7 +9,7 @@
 
 use serde_json::Value;
 
-use crate::ai::history::compress::QUERY_MEMORY_INDEX_PREFIX;
+use crate::ai::history::compress::{QUERY_MEMORY_INDEX_PREFIX, render_incremental_summary_sources};
 use crate::ai::history::{
     Message, ROLE_SYSTEM, clear_runtime_message_metadata, is_code_inspection_memory_text,
     is_internal_note_role, is_summary_note_text, is_system_like_role,
@@ -1039,6 +1039,12 @@ fn normalize_with_decision_receipts(
             message.content = crate::ai::history::wrap_current_user_input(std::mem::take(&mut message.content));
         }
         clear_runtime_message_metadata(message);
+        if is_system_like_role(&message.role)
+            && let Value::String(text) = &mut message.content
+            && let Some(sources) = render_incremental_summary_sources(text)
+        {
+            text.push_str(&sources);
+        }
     }
     crate::ai::history::compress::dedupe_context_checkpoint_markers_for_projection(
         &mut request_messages,
