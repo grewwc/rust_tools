@@ -1,0 +1,53 @@
+{
+  "schema": "rsi_signals.v0",
+  "session": "rsi-replay-rsi-day-2d5922a0-20261203-111744-candidate-r1",
+  "assets_dir": "/home/wangwenchao.129/.history_file.sessions/rsi-replay-rsi-day-2d5922a0-20261203-111744-candidate-r1.assets",
+  "generated_at": "2026-12-03T03:29:33.612080041+00:00",
+  "sources": {
+    "stream_outcomes": {
+      "lines": 36,
+      "rotated": false
+    },
+    "mutation_log": {
+      "lines": 0,
+      "mutations": 0,
+      "checks": 0
+    },
+    "task_evidence": {
+      "present": false,
+      "rows": 0
+    }
+  },
+  "session_totals": {
+    "requests": 18,
+    "responses": 18,
+    "request_errors": 0,
+    "request_failures": 0,
+    "prompt_tokens": 844439,
+    "cached_prompt_tokens": 651648,
+    "completion_tokens": 21600,
+    "reasoning_tokens": 17077,
+    "tool_calls": 24,
+    "checks": {
+      "success": 0,
+      "failure": 0,
+      "running": 0,
+      "unknown": 0
+    },
+    "mutations": {
+      "write": 0,
+      "delete": 0
+    },
+    "tasks": {
+      "total": 0,
+      "integrated": 0
+    },
+    "unscoped_turn0_records": 36
+  },
+  "turns": [],
+  "tasks": [],
+  "warnings": [
+    "missing /home/wangwenchao.129/.history_file.sessions/rsi-replay-rsi-day-2d5922a0-20261203-111744-candidate-r1.assets/mutation_log.jsonl",
+    "missing /home/wangwenchao.129/.history_file.sessions/rsi-replay-rsi-day-2d5922a0-20261203-111744-candidate-r1.assets/context-checkpoints/task-evidence.sqlite"
+  ]
+}

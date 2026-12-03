@@ -1,0 +1,571 @@
+{
+  "schema": "rsi_ab.v1",
+  "generated_at": "2026-12-03T03:40:44.044867+00:00",
+  "inputs": [
+    {
+      "role": "base",
+      "dir": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261203-112941/baseline",
+      "report_generated_at": "2026-12-03T03:31:40.669805+00:00",
+      "fingerprint": {
+        "prompt_sha256": {
+          "rsi-day-2d5922a0": "03e27fa20f0c4b7aaa6c699e51909a49f99ab6e29e92e23a28d357fa30e1bd69"
+        },
+        "binary_sha256": "b6606efc24a9081b593d6899b367319173dea2379b3918bcc2fe5f190ea915bc",
+        "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+        "model": null,
+        "agent": null,
+        "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7"
+      }
+    },
+    {
+      "role": "candidate",
+      "dir": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261203-112941/candidate",
+      "report_generated_at": "2026-12-03T03:37:17.299846+00:00",
+      "fingerprint": {
+        "prompt_sha256": {
+          "rsi-day-2d5922a0": "03e27fa20f0c4b7aaa6c699e51909a49f99ab6e29e92e23a28d357fa30e1bd69"
+        },
+        "binary_sha256": "fdd0a1f9ecb585ec9463bbf667907e54afadbe188ef7161290bb0267f6a4f489",
+        "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+        "model": null,
+        "agent": null,
+        "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7"
+      }
+    }
+  ],
+  "identical_config": false,
+  "config_differences": [
+    "binary_sha256"
+  ],
+  "expected_diffs": [
+    "binary_sha256"
+  ],
+  "unexpected_diffs": [],
+  "comparable": true,
+  "noise": {
+    "source": "/data00/home/wangwenchao.129/rust_tools/measurement/noise/rsi_noise.json",
+    "allow_low_power": false,
+    "metrics": {
+      "requests": {
+        "spread_pct": 22.2,
+        "n": 3,
+        "low_power": false
+      },
+      "responses": {
+        "spread_pct": 22.2,
+        "n": 3,
+        "low_power": false
+      },
+      "request_errors": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "request_failures": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "prompt_tokens": {
+        "spread_pct": 50.2,
+        "n": 3,
+        "low_power": false
+      },
+      "cached_prompt_tokens": {
+        "spread_pct": 41.8,
+        "n": 3,
+        "low_power": false
+      },
+      "completion_tokens": {
+        "spread_pct": 48.2,
+        "n": 3,
+        "low_power": false
+      },
+      "reasoning_tokens": {
+        "spread_pct": 40.6,
+        "n": 3,
+        "low_power": false
+      },
+      "tool_calls": {
+        "spread_pct": 18.2,
+        "n": 3,
+        "low_power": false
+      },
+      "checks.success": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "checks.failure": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "checks.running": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "checks.unknown": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "mutations.write": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "mutations.delete": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "tasks.total": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "tasks.integrated": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "unscoped_turn0_records": {
+        "spread_pct": 22.2,
+        "n": 3,
+        "low_power": false
+      },
+      "crashed_runs": {
+        "spread_pct": null,
+        "n": 3,
+        "low_power": false
+      },
+      "wall_seconds": {
+        "spread_pct": 83.4,
+        "n": 3,
+        "low_power": false
+      }
+    }
+  },
+  "crashed_tasks": {
+    "base": {},
+    "candidate": {}
+  },
+  "tasks": [
+    {
+      "task_id": "rsi-day-2d5922a0",
+      "metrics": [
+        {
+          "metric": "requests",
+          "base": 20,
+          "cand": 24,
+          "delta": 4,
+          "delta_pct": 20.0,
+          "tolerance_abs": 5.328,
+          "tolerance_pct": 26.6,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "responses",
+          "base": 20,
+          "cand": 24,
+          "delta": 4,
+          "delta_pct": 20.0,
+          "tolerance_abs": 5.328,
+          "tolerance_pct": 26.6,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "request_errors",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": 0.0,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "request_failures",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": 0.0,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "prompt_tokens",
+          "base": 1112111,
+          "cand": 1080257,
+          "delta": -31854,
+          "delta_pct": -2.9,
+          "tolerance_abs": 558279.722,
+          "tolerance_pct": 50.2,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "cached_prompt_tokens",
+          "base": 767360,
+          "cand": 860544,
+          "delta": 93184,
+          "delta_pct": 12.1,
+          "tolerance_abs": 359707.392,
+          "tolerance_pct": 46.9,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "completion_tokens",
+          "base": 22335,
+          "cand": 16169,
+          "delta": -6166,
+          "delta_pct": -27.6,
+          "tolerance_abs": 10765.47,
+          "tolerance_pct": 48.2,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "reasoning_tokens",
+          "base": 16001,
+          "cand": 10867,
+          "delta": -5134,
+          "delta_pct": -32.1,
+          "tolerance_abs": 6496.406,
+          "tolerance_pct": 40.6,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "tool_calls",
+          "base": 36,
+          "cand": 30,
+          "delta": -6,
+          "delta_pct": -16.7,
+          "tolerance_abs": 6.552,
+          "tolerance_pct": 18.2,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "checks.success",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": null,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "checks.failure",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": 0.0,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "checks.running",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": null,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "checks.unknown",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": null,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "mutations.write",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": 0.0,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "mutations.delete",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": 0.0,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "tasks.total",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": null,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "tasks.integrated",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": null,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "unscoped_turn0_records",
+          "base": 40,
+          "cand": 48,
+          "delta": 8,
+          "delta_pct": 20.0,
+          "tolerance_abs": 10.656,
+          "tolerance_pct": 26.6,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "crashed_runs",
+          "base": 0,
+          "cand": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "tolerance_abs": 0.0,
+          "tolerance_pct": 0.0,
+          "signal": "within_noise"
+        },
+        {
+          "metric": "wall_seconds",
+          "base": 335.1,
+          "cand": 205.5,
+          "delta": -129.6,
+          "delta_pct": -38.7,
+          "tolerance_abs": 279.4734,
+          "tolerance_pct": 83.4,
+          "signal": "within_noise"
+        }
+      ]
+    }
+  ],
+  "overall": {
+    "tasks": 1,
+    "metrics": [
+      {
+        "metric": "requests",
+        "base": 20,
+        "cand": 24,
+        "delta": 4,
+        "delta_pct": 20.0,
+        "tolerance_abs": 5.328,
+        "tolerance_pct": 26.6,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "responses",
+        "base": 20,
+        "cand": 24,
+        "delta": 4,
+        "delta_pct": 20.0,
+        "tolerance_abs": 5.328,
+        "tolerance_pct": 26.6,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "request_errors",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": 0.0,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "request_failures",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": 0.0,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "prompt_tokens",
+        "base": 1112111,
+        "cand": 1080257,
+        "delta": -31854,
+        "delta_pct": -2.9,
+        "tolerance_abs": 558279.722,
+        "tolerance_pct": 50.2,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "cached_prompt_tokens",
+        "base": 767360,
+        "cand": 860544,
+        "delta": 93184,
+        "delta_pct": 12.1,
+        "tolerance_abs": 359707.392,
+        "tolerance_pct": 46.9,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "completion_tokens",
+        "base": 22335,
+        "cand": 16169,
+        "delta": -6166,
+        "delta_pct": -27.6,
+        "tolerance_abs": 10765.47,
+        "tolerance_pct": 48.2,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "reasoning_tokens",
+        "base": 16001,
+        "cand": 10867,
+        "delta": -5134,
+        "delta_pct": -32.1,
+        "tolerance_abs": 6496.406,
+        "tolerance_pct": 40.6,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "tool_calls",
+        "base": 36,
+        "cand": 30,
+        "delta": -6,
+        "delta_pct": -16.7,
+        "tolerance_abs": 6.552,
+        "tolerance_pct": 18.2,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "checks.success",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": null,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "checks.failure",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": 0.0,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "checks.running",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": null,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "checks.unknown",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": null,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "mutations.write",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": 0.0,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "mutations.delete",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": 0.0,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "tasks.total",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": null,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "tasks.integrated",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": null,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "unscoped_turn0_records",
+        "base": 40,
+        "cand": 48,
+        "delta": 8,
+        "delta_pct": 20.0,
+        "tolerance_abs": 10.656,
+        "tolerance_pct": 26.6,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "crashed_runs",
+        "base": 0,
+        "cand": 0,
+        "delta": 0,
+        "delta_pct": null,
+        "tolerance_abs": 0.0,
+        "tolerance_pct": 0.0,
+        "signal": "within_noise"
+      },
+      {
+        "metric": "wall_seconds",
+        "base": 335.1,
+        "cand": 205.5,
+        "delta": -129.6,
+        "delta_pct": -38.7,
+        "tolerance_abs": 279.4734,
+        "tolerance_pct": 83.4,
+        "signal": "within_noise"
+      }
+    ]
+  },
+  "verdict": "INCONCLUSIVE",
+  "reasons": [
+    "within noise: no cost or progress metric moved beyond its tolerance"
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "problems": [],
+  "warnings": [
+    "candidate commit 9e24a35d5827 is not based on HEAD; --apply-on-keep will be refused"
+  ],
+  "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7",
+  "status_outside_loop": [
+    " M scripts/rsi.sh",
+    " M scripts/rsi_loop.py"
+  ],
+  "dirty_build_inputs": [],
+  "rsi_replay_sha256": "accf263e5e6e727d28ce293cdd5f08c8e149199081146bb8ba1cc525873ee9b9",
+  "corpus": {
+    "dir": "measurement/corpus",
+    "tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1"
+  },
+  "noise": {
+    "path": "measurement/noise/rsi_noise.json",
+    "abs": "/data00/home/wangwenchao.129/rust_tools/measurement/noise/rsi_noise.json",
+    "sha256": "8c423694bbb88c35461bf240e8412e4f5f979c1d003d41ad5af834e3b9c9056b"
+  },
+  "baseline_binary": {
+    "path": "target/release/a",
+    "sha256": "b6606efc24a9081b593d6899b367319173dea2379b3918bcc2fe5f190ea915bc",
+    "mtime": "2026-12-02T22:29:27.284502",
+    "built_from": "unknown",
+    "built_from_basis": "mtime_predates_head",
+    "stale": true,
+    "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7",
+    "head_committed": "2026-12-03T10:57:02"
+  },
+  "candidate": {
+    "patch": null,
+    "commit": {
+      "rev": "HEAD~1",
+      "sha": "9e24a35d5827e10f7c9124a0caf0d66709ba68de"
+    },
+    "base": "9e24a35d5827e10f7c9124a0caf0d66709ba68de"
+  }
+}

@@ -14,6 +14,10 @@ checked out in the main tree.
 State machine (one iteration)
 -----------------------------
   PREFLIGHT   read-only; fails closed (see below)
+  BASELINE    the baseline binary must be attributable to HEAD: one that
+              predates HEAD is INVALID here (exit 2, aborted_in baseline)
+              unless --rebuild-baseline rebuilds it from the main tree or
+              --allow-stale-baseline accepts it (recorded as stale_baseline)
   CANDIDATE   isolated clone under measurement/loop/<stamp>/isolate,
               patch applied there, full candidate delta saved as
               candidate.diff (`git diff --cached --binary <main HEAD>`);
@@ -37,7 +41,7 @@ State machine (one iteration)
               main tree is dirty
 
 Exit codes of this driver mirror the decision: 0 KEEP, 1 REJECT, 2 INVALID or
-ABORT (preflight, build, guardrail) or usage, 3 INCONCLUSIVE. `--dry-run`
+ABORT (preflight, baseline, build, guardrail) or usage, 3 INCONCLUSIVE. `--dry-run`
 exits 0 when every preflight check passes and 2 otherwise; it writes nothing.
 
 Guardrails (enforced in code, each pinned by a --selftest check)
@@ -59,7 +63,14 @@ Guardrails (enforced in code, each pinned by a --selftest check)
   by the source delta (HEAD + candidate.diff sha + rsi_replay.py sha +
   corpus tasks sha, recorded as `source_identity`), never by binary bytes:
   an empty candidate.diff is INCONCLUSIVE before any build or replay, and
-  the binary shas are recorded but never compared.
+  the binary shas are recorded but never compared. A baseline binary that
+  predates HEAD is INVALID at the baseline stage: the A/B would not be HEAD
+  against HEAD+candidate. Only --allow-stale-baseline overrides it, and then
+  the record says so (stale_baseline plus both binary identities).
+- baseline rebuild: only with --rebuild-baseline and a stale binary; cargo
+  builds target/release/a in the main tree with the candidate's own build
+  argv. The gitignored target/ is the one place outside measurement/loop/
+  anything is written, by cargo itself; the driver writes only the log.
 - apply: off by default; refused unless the decision is KEEP and the main
   tree has no change at all outside measurement/loop/.
 
@@ -70,8 +81,7 @@ Preflight (read-only, fails closed)
   (staged or unstaged) under src/, crates/, Cargo.toml, build.rs, .cargo/ or
   rust-toolchain*. Untracked files and changes elsewhere are recorded, not
   refused. The baseline binary is the main tree's target/release/a; its
-  sha256 and mtime are recorded and a warning is printed when it predates
-  HEAD.
+  sha256, mtime and attribution to HEAD are recorded (see BASELINE).
 - The corpus exists and tasks.jsonl matches manifest.tasks_sha256.
 - The noise floor exists (`--noise-report`, default measurement/noise). When
   it is missing the exact command to create it is printed.
@@ -81,8 +91,11 @@ Preflight (read-only, fails closed)
 
 Honest limits
 -------------
-- The baseline binary is whatever target/release/a is; this driver cannot
-  prove it was built from HEAD, it only records its bytes and mtime.
+- The baseline binary is whatever target/release/a is and it embeds no
+  commit, so the driver cannot prove it was built from HEAD. It refuses a
+  binary whose mtime predates HEAD's commit time and attributes any other
+  binary to HEAD on that mtime evidence alone (built_from_basis in the
+  record); a binary built later from another source cannot be detected.
 - `rsi_replay.py --run` replays each prompt in its own clone of the main HEAD
   and runs the binary by absolute path, so the candidate is measured through
   its binary alone: files the agent reads from its cwd come from main HEAD.
@@ -475,6 +488,42 @@ def format_step(step):
 # Preflight
 # ---------------------------------------------------------------------------
 
+def baseline_provenance(binary, head, rebuilt=False):
+    """Identity of the baseline binary and what the driver can attribute it to.
+
+    The binary embeds no commit, so the only evidence is its mtime against the
+    committer time of HEAD. A binary that predates HEAD cannot have been built
+    from it: `built_from` is unknown and it is stale. Any other binary is
+    attributed to HEAD on that evidence alone (`built_from_basis`
+    "mtime_at_or_after_head"), which does not prove it. `rebuilt` marks a
+    binary this driver has just built from the main tree with
+    --rebuild-baseline.
+    """
+    mtime = os.path.getmtime(binary)
+    committed = int(git("log", "-1", "--format=%ct", head).strip() or 0)
+    if rebuilt:
+        basis, built_from, stale = "rebuilt", head, False
+    elif committed and mtime < committed:
+        basis, built_from, stale = "mtime_predates_head", "unknown", True
+    else:
+        basis, built_from, stale = "mtime_at_or_after_head", head, False
+    return {"path": BASELINE_BINARY, "sha256": sha256_file(binary),
+            "mtime": datetime.fromtimestamp(mtime).isoformat(),
+            "built_from": built_from, "built_from_basis": basis, "stale": stale,
+            "head": head, "head_committed": datetime.fromtimestamp(committed).isoformat() if committed else None}
+
+
+def stale_baseline_reason(pre):
+    """Why a stale baseline is INVALID, with both remedies and the opt-out."""
+    baseline = pre["baseline_binary"]
+    return (f"baseline binary {BASELINE_BINARY} (sha256 {baseline['sha256'][:12]}, mtime {baseline['mtime']}) predates "
+            f"HEAD {pre['head'][:12]} (committed {baseline['head_committed']}): it was built from an older source, so "
+            "the A/B would not be HEAD against HEAD+candidate and no measured delta could be attributed to the "
+            "candidate; stopped before the build and the replays, no A/B was run. Rebuild it with `make install-all`, "
+            "or rerun with `--rebuild-baseline` to rebuild it from HEAD here; to accept the stale baseline knowingly, "
+            "rerun with `--allow-stale-baseline` (the decision is then recorded with stale_baseline: true)")
+
+
 def preflight(args, stamp):
     """Read-only checks; returns a record with `problems` (empty when ok)."""
     record = {"problems": [], "warnings": []}
@@ -513,10 +562,8 @@ def preflight(args, stamp):
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
         record["problems"].append(f"baseline binary not found or not executable: {BASELINE_BINARY} (build it with `make install-all`)")
     else:
-        record["baseline_binary"] = {"path": BASELINE_BINARY, "sha256": sha256_file(binary),
-                                     "mtime": datetime.fromtimestamp(os.path.getmtime(binary)).isoformat()}
-        committed = int(git("log", "-1", "--format=%ct", record["head"]).strip() or 0)
-        if committed and os.path.getmtime(binary) < committed:
+        record["baseline_binary"] = baseline_provenance(binary, record["head"])
+        if record["baseline_binary"]["stale"] and args.allow_stale_baseline:
             record["warnings"].append(f"baseline binary predates HEAD ({record['head'][:12]}); rebuild it with "
                                       "`make install-all` or the A/B is not HEAD against HEAD+candidate")
 
@@ -572,6 +619,15 @@ def ab_cmd(base_dir, cand_dir, floor, out_dir, expect_diff=EXPECT_DIFF):
             "--expect-diff", expect_diff, "--out", out_dir]
 
 
+def cargo_build_argv(args):
+    """The release build of `a`, the same for the candidate (in the isolate)
+    and the --rebuild-baseline step (in the main tree), so both sides are
+    built with the same features."""
+    features = [f"rust_tools/{name}" for name in args.features.split(",") if name.strip()]
+    return ["cargo", "build", "--release", "-p", "rust_tools", "--bin", "a"] + (
+        ["--features", ",".join(features)] if features else [])
+
+
 def build_plan(args, pre):
     """Every command the iteration may run, in order, as
     {phase, kind, argv, cwd, note[, side, out]}."""
@@ -584,6 +640,10 @@ def build_plan(args, pre):
     def add(phase, kind, argv, cwd=None, note=None, **extra):
         steps.append({"phase": phase, "kind": kind, "argv": argv, "cwd": cwd, "note": note, **extra})
 
+    if pre.get("baseline_binary", {}).get("stale") and args.rebuild_baseline:
+        add("baseline", "rebuild-baseline", cargo_build_argv(args), REPO_ROOT,
+            f"stale baseline: rebuild {BASELINE_BINARY} from HEAD; stdout+stderr -> "
+            f"{rel(os.path.join(stamp_dir, 'baseline-build.log'))}")
     add("candidate", "clone", ["git", "clone", "--quiet", "--local", "--no-hardlinks", "--no-checkout", REPO_ROOT, isolate], REPO_ROOT)
     add("candidate", "checkout", ["git", "checkout", "--quiet", "--detach", base], isolate)
     add("candidate", "remote", ["git", "remote", "remove", "origin"], isolate)
@@ -598,9 +658,7 @@ def build_plan(args, pre):
     add("candidate", "add", ["git", "add", "-A"], isolate, "stage so new files enter the delta")
     add("candidate", "candidate-diff", ["git", "diff", "--cached", "--binary", pre["head"]], isolate,
         "saved as candidate.diff")
-    features = [f"rust_tools/{name}" for name in args.features.split(",") if name.strip()]
-    add("build", "build", ["cargo", "build", "--release", "-p", "rust_tools", "--bin", "a"]
-        + (["--features", ",".join(features)] if features else []),
+    add("build", "build", cargo_build_argv(args),
         isolate, f"stdout+stderr -> {rel(os.path.join(stamp_dir, 'build.log'))}")
     for side, a_cmd in (("baseline", BASELINE_BINARY), ("candidate", candidate_bin)):
         out_dir = os.path.join(stamp_dir, side)
@@ -713,7 +771,32 @@ def execute(args, pre, plan, record):
 
     record["ab"] = {"reports": [], "exit_codes": [], "verdicts": []}
     try:
+        # BASELINE: a stale binary cannot be attributed to HEAD, so the A/B
+        # would not be HEAD against HEAD+candidate. Rebuild it, accept it
+        # knowingly, or stop here; it is never measured against silently.
+        if pre.get("baseline_binary", {}).get("stale"):
+            record["stale_baseline"] = True
+            if args.rebuild_baseline:
+                step = next(step for step in plan if step["kind"] == "rebuild-baseline")
+                print(f"+ {format_step(step)}", file=sys.stderr, flush=True)
+                before = pre["baseline_binary"]
+                log = os.path.join(stamp_dir, "baseline-build.log")
+                code = run(step["argv"], cwd=step["cwd"], log_path=log).returncode
+                check_tree("baseline")
+                binary = os.path.join(REPO_ROOT, BASELINE_BINARY)
+                if code != 0 or not os.path.isfile(binary):
+                    raise Abort("baseline", f"cargo build exited {code} (see {rel(log)})", decision="INVALID")
+                pre["baseline_binary"] = baseline_provenance(binary, pre["head"], rebuilt=True)
+                record["baseline_rebuild"] = {"exit_code": code, "sha256_before": before["sha256"],
+                                              "sha256_after": pre["baseline_binary"]["sha256"],
+                                              "relinked": pre["baseline_binary"]["mtime"] != before["mtime"]}
+                record["stale_baseline"] = False
+            elif not args.allow_stale_baseline:
+                raise Abort("baseline", stale_baseline_reason(pre), decision="INVALID")
+
         for step in plan:
+            if step["phase"] == "baseline":
+                continue
             if step["phase"] != "candidate" and step["phase"] != "build":
                 break
             if step["kind"] == "candidate-diff":
@@ -817,9 +900,17 @@ def execute(args, pre, plan, record):
     return record["decision"]
 
 
+def binary_identity(path, sha256, built_from, basis, **extra):
+    """One side's binary: its path, its bytes and the commit it is attributed
+    to (`unknown` when none can be), never a lone boolean."""
+    return {"path": path, "sha256": sha256, "built_from": built_from, "built_from_basis": basis, **extra}
+
+
 def ledger_line(args, pre, record):
     """The one JSON line appended to the ledger (see the docstring for the fields)."""
     candidate = record.get("candidate") or pre["candidate"]
+    baseline = pre.get("baseline_binary") or {}
+    built = record.get("candidate_binary") or {}
     return {
         "schema": SCHEMA, "stamp": args.stamp,
         "candidate_patch_sha256": (candidate.get("patch") or {}).get("sha256"),
@@ -828,8 +919,19 @@ def ledger_line(args, pre, record):
         "head": pre["head"], "rsi_replay_sha256": pre["rsi_replay_sha256"],
         "source_identity": source_identity(pre["head"], candidate.get("diff_sha256"), pre["rsi_replay_sha256"],
                                            (pre.get("corpus") or {}).get("tasks_sha256")),
-        "baseline_binary_sha256": (pre.get("baseline_binary") or {}).get("sha256"),
-        "candidate_binary_sha256": (record.get("candidate_binary") or {}).get("sha256"),
+        "baseline_binary_sha256": baseline.get("sha256"),
+        "candidate_binary_sha256": built.get("sha256"),
+        "stale_baseline": bool(record.get("stale_baseline")),
+        "baseline_binary": binary_identity(baseline.get("path", BASELINE_BINARY), baseline.get("sha256"),
+                                           baseline.get("built_from", "unknown"),
+                                           baseline.get("built_from_basis", "missing"),
+                                           mtime=baseline.get("mtime"), head=pre["head"],
+                                           head_committed=baseline.get("head_committed")),
+        "candidate_binary": binary_identity(
+            built.get("path") or rel(os.path.join(LOOP_DIR, args.stamp, "isolate", "target", "release", "a")),
+            built.get("sha256"), pre["candidate"]["base"], "built" if built else "not_built",
+            candidate_diff_sha256=candidate.get("diff_sha256")),
+        "baseline_rebuild": record.get("baseline_rebuild"),
         "baseline_run_dirs": record.get("runs", {}).get("baseline", []),
         "candidate_run_dirs": record.get("runs", {}).get("candidate", []),
         "noise_report_path": (record.get("noise") or pre.get("noise") or {}).get("path"),
@@ -951,6 +1053,27 @@ class FakeRun:
                     handle.write("{}\n")
                 return subprocess.CompletedProcess(argv, self.noise_code, "", "")
         return subprocess.CompletedProcess(argv, 1, "", f"unexpected command {argv}")
+
+
+class FakeRunStale(FakeRun):
+    """FakeRun whose HEAD was committed long after the real baseline binary was
+    written, so target/release/a is stale. Its cargo never writes into the main
+    tree: the --rebuild-baseline step must leave REPO_ROOT's target/ as it is
+    (the base fake answers cargo by writing cwd/target/release/a)."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.rebuild_log = None
+
+    def __call__(self, argv, cwd=None, env=None, log_path=None, timeout=None):
+        if argv[0] == "git" and argv[1] == "log":
+            self.calls.append((list(argv), cwd))
+            return subprocess.CompletedProcess(argv, 0, "9999999999\n", "")
+        if argv[0] == "cargo" and cwd == REPO_ROOT:
+            self.calls.append((list(argv), cwd))
+            self.rebuild_log = log_path
+            return subprocess.CompletedProcess(argv, self.build_code, "", "")
+        return super().__call__(argv, cwd, env, log_path, timeout)
 
 
 def cmd_selftest():
@@ -1204,6 +1327,121 @@ def cmd_selftest():
         code, fake, ledger, _, _ = iterate(["--candidate-patch", os.path.join(scratch, "nope.patch")], fake, "nopatch")
         check("preflight: a missing patch aborts", code == 2 and "not found" in ledger[-1]["reasons"][0])
 
+        # ---- Stale baseline: INVALID unless rebuilt or explicitly accepted --
+        real_binary = os.path.join(REPO_ROOT, BASELINE_BINARY)
+        globals()["run"] = fake = FakeRunStale()
+        provenance = baseline_provenance(real_binary, fake.head)
+        check("stale baseline: a binary older than HEAD's commit time is stale and attributed to no commit",
+              provenance["stale"] is True and provenance["built_from"] == "unknown"
+              and provenance["built_from_basis"] == "mtime_predates_head"
+              and provenance["sha256"] == sha256_file(real_binary) and provenance["head_committed"])
+        globals()["run"] = fake = FakeRun()
+        provenance = baseline_provenance(real_binary, fake.head)
+        check("stale baseline: a binary written at or after HEAD's commit time is attributed to HEAD on mtime evidence alone",
+              provenance["stale"] is False and provenance["built_from"] == fake.head
+              and provenance["built_from_basis"] == "mtime_at_or_after_head")
+
+        fake = FakeRunStale()
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch], fake, "stale")
+        line = ledger[-1] if ledger else {}
+        stamp_dir = os.path.join(scratch, "stale")
+        check("stale baseline: INVALID (exit 2) at the baseline stage with no clone, build, replay or --ab, nothing applied",
+              code == 2 and line.get("decision") == "INVALID" and line.get("exit_code") == 2
+              and line.get("aborted_in") == "baseline" and line.get("applied") is False
+              and not [a for a, _ in fake.calls if a[0] == "cargo"]
+              and not [a for a, _ in fake.calls if a[:2] == ["git", "clone"]]
+              and not calls_with(fake, "--run") and not calls_with(fake, "--ab") and not main_applies(fake))
+        check("stale baseline: the stamp dir holds only the record, no build.log / baseline / candidate / ab / isolate",
+              os.path.isfile(os.path.join(stamp_dir, "decision.json"))
+              and not any(os.path.exists(os.path.join(stamp_dir, name))
+                          for name in ("build.log", "baseline-build.log", "baseline", "candidate", "ab", "isolate")))
+        check("stale baseline: the reason names both remedies and the opt-out",
+              line.get("reasons") and all(word in line["reasons"][0] for word in
+                                          ("predates HEAD", fake.head[:12], "make install-all", "--rebuild-baseline",
+                                           "--allow-stale-baseline"))
+              and "decision: INVALID (exit 2)" in err)
+        check("stale baseline: the record carries stale_baseline and both identities, never a lone boolean",
+              line.get("stale_baseline") is True and line.get("baseline_rebuild") is None
+              and line["baseline_binary"]["path"] == BASELINE_BINARY
+              and line["baseline_binary"]["sha256"] == sha256_file(real_binary)
+              and line["baseline_binary"]["built_from"] == "unknown"
+              and line["baseline_binary"]["built_from_basis"] == "mtime_predates_head"
+              and line["candidate_binary"]["sha256"] is None
+              and line["candidate_binary"]["built_from"] == fake.head
+              and line["candidate_binary"]["built_from_basis"] == "not_built"
+              and line["baseline_run_dirs"] == [] and line["candidate_run_dirs"] == [] and line["ab_report_paths"] == [])
+
+        fake = FakeRunStale(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--allow-stale-baseline"], fake, "staleok")
+        line = ledger[-1] if ledger else {}
+        check("--allow-stale-baseline: the warning is kept, the iteration proceeds and the record says stale_baseline: true",
+              code == 0 and line.get("decision") == "KEEP" and line.get("stale_baseline") is True
+              and "warning: baseline binary predates HEAD" in err
+              and len(calls_with(fake, "--run")) == 2 and len(calls_with(fake, "--ab")) == 1
+              and line["baseline_binary"]["built_from"] == "unknown"
+              and line["candidate_binary"]["sha256"] == hashlib.sha256(b"candidate-binary").hexdigest()
+              and line["candidate_binary"]["built_from"] == fake.head
+              and line["candidate_binary"]["candidate_diff_sha256"] == hashlib.sha256(FAKE_DIFF.encode()).hexdigest()
+              and line["baseline_rebuild"] is None)
+
+        fake = FakeRun(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch], fake, "fresh")
+        line = ledger[-1] if ledger else {}
+        check("fresh baseline: unchanged behaviour, stale_baseline false, the binary attributed to HEAD on mtime evidence",
+              code == 0 and line.get("decision") == "KEEP" and line.get("stale_baseline") is False
+              and "predates HEAD" not in err and line.get("baseline_rebuild") is None
+              and line["baseline_binary"]["built_from"] == fake.head
+              and line["baseline_binary"]["built_from_basis"] == "mtime_at_or_after_head"
+              and line["baseline_binary"]["sha256"] == line["baseline_binary_sha256"] == sha256_file(real_binary)
+              and line["candidate_binary"]["built_from_basis"] == "built"
+              and len(calls_with(fake, "--run")) == 2)
+
+        fake = FakeRunStale(ab_codes=[0])
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--rebuild-baseline"], fake, "stalebuild")
+        line = ledger[-1] if ledger else {}
+        order = [argv[1] if argv[0] == "git" else argv[0] for argv, _ in fake.calls]
+        cargo_calls = [(argv, cwd) for argv, cwd in fake.calls if argv[0] == "cargo"]
+        check("--rebuild-baseline: the stale binary is rebuilt in the main tree with the candidate's own cargo argv, first, then the iteration proceeds",
+              code == 0 and line.get("decision") == "KEEP" and line.get("stale_baseline") is False
+              and [cwd for _, cwd in cargo_calls] == [REPO_ROOT, os.path.join(scratch, "stalebuild", "isolate")]
+              and cargo_calls[0][0] == cargo_calls[1][0] and order.index("cargo") < order.index("clone")
+              and line["baseline_binary"]["built_from"] == fake.head
+              and line["baseline_binary"]["built_from_basis"] == "rebuilt"
+              and line["baseline_rebuild"] == {"exit_code": 0, "sha256_before": sha256_file(real_binary),
+                                               "sha256_after": sha256_file(real_binary), "relinked": False}
+              and fake.rebuild_log == os.path.join(scratch, "stalebuild", "baseline-build.log")
+              and len(calls_with(fake, "--run")) == 2)
+        fake = FakeRunStale(build_code=101)
+        code, fake, ledger, _, _ = iterate(["--candidate-patch", patch, "--rebuild-baseline"], fake, "stalebuildfail")
+        check("--rebuild-baseline: a failed rebuild is INVALID at the baseline stage and never reaches the candidate",
+              code == 2 and ledger[-1]["decision"] == "INVALID" and ledger[-1]["aborted_in"] == "baseline"
+              and ledger[-1]["stale_baseline"] is True and "baseline-build.log" in ledger[-1]["reasons"][0]
+              and not [a for a, _ in fake.calls if a[:2] == ["git", "clone"]] and not calls_with(fake, "--run"))
+
+        fake = FakeRunStale()
+        code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--dry-run"], fake, "staledry")
+        check("dry-run: a stale baseline would abort at the baseline stage (exit 2) and still writes nothing",
+              code == 2 and not os.path.exists(os.path.join(scratch, "staledry")) and not ledger
+              and "baseline: the iteration would abort here" in err and "--rebuild-baseline" in err
+              and not [a for a, _ in fake.calls if a[0] in ("cargo", "cp")])
+        fake = FakeRunStale()
+        code, fake, ledger, out, _ = iterate(["--candidate-patch", patch, "--dry-run", "--json", "--rebuild-baseline"], fake,
+                                             "staledry2")
+        document = json.loads(out)
+        check("dry-run: --rebuild-baseline plans the rebuild first and passes",
+              code == 0 and document["decision"] == "DRY-RUN" and document["stale_baseline"] is False
+              and document["plan"][0].startswith("[baseline] cargo build --release")
+              and not os.path.exists(os.path.join(scratch, "staledry2")))
+        fake = FakeRunStale()
+        code, fake, ledger, out, err = iterate(["--candidate-patch", patch, "--dry-run", "--json", "--allow-stale-baseline"],
+                                               fake, "staledry3")
+        document = json.loads(out)
+        check("dry-run: --allow-stale-baseline keeps the warning and reports stale_baseline: true",
+              code == 0 and document["decision"] == "DRY-RUN" and document["stale_baseline"] is True
+              and "warning: baseline binary predates HEAD" in err
+              and not any(step.startswith("[baseline]") for step in document["plan"])
+              and not os.path.exists(os.path.join(scratch, "staledry3")))
+
         # ---- Dry run -------------------------------------------------------
         fake = FakeRun()
         code, fake, ledger, _, err = iterate(["--candidate-patch", patch, "--dry-run"], fake, "dry")
@@ -1341,6 +1579,8 @@ def cmd_selftest():
 
         check("usage: --max-rounds 0 and conflicting modes exit 2",
               exit_code_of(["--max-rounds", "0"]) == 2 and exit_code_of(["--dry-run", "--iteration"]) == 2)
+        check("usage: --allow-stale-baseline and --rebuild-baseline are mutually exclusive (exit 2)",
+              exit_code_of(["--allow-stale-baseline", "--rebuild-baseline"]) == 2)
     finally:
         globals()["run"], globals()["LOOP_DIR"] = real_run, real_loop_dir
         shutil.rmtree(scratch, ignore_errors=True)
@@ -1379,6 +1619,11 @@ def main(argv=None):
                         help="cargo features of the candidate build, as rust_tools/<name> (default: %(default)s; empty for none)")
     parser.add_argument("--expect-diff", default=EXPECT_DIFF, metavar="KEY[,KEY]",
                         help="fingerprint keys rsi_replay.py --ab may see differ (default: %(default)s)")
+    baseline = parser.add_mutually_exclusive_group()
+    baseline.add_argument("--allow-stale-baseline", action="store_true",
+                          help="proceed against a baseline binary that predates HEAD (recorded as stale_baseline: true)")
+    baseline.add_argument("--rebuild-baseline", action="store_true",
+                          help="when the baseline binary predates HEAD, rebuild target/release/a from the main tree first (slow)")
     parser.add_argument("--stamp", default=datetime.now().strftime("%Y%m%d-%H%M%S"), help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
@@ -1416,6 +1661,15 @@ def main(argv=None):
                 record["reasons"] = pre["problems"]
                 print("preflight: the iteration would abort here (reasons below)", file=sys.stderr)
                 return finish(args, pre, record, True)
+            if pre.get("baseline_binary", {}).get("stale") and not args.rebuild_baseline:
+                record["stale_baseline"] = True
+                if not args.allow_stale_baseline:
+                    record["decision"] = "INVALID"
+                    record["exit_code"] = 2
+                    record["aborted_in"] = "baseline"
+                    record["reasons"] = [stale_baseline_reason(pre)]
+                    print("baseline: the iteration would abort here (reasons below)", file=sys.stderr)
+                    return finish(args, pre, record, True)
             record["decision"] = "DRY-RUN"
             record["exit_code"] = 0
             record["reasons"] = ["preflight ok; nothing was executed"]

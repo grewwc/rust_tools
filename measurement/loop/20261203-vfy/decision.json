@@ -1,0 +1,49 @@
+{
+  "schema": "rsi_loop.v1",
+  "stamp": "20261203-vfy",
+  "candidate_patch_sha256": null,
+  "candidate_commit": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+  "candidate_diff_sha256": null,
+  "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7",
+  "rsi_replay_sha256": "accf263e5e6e727d28ce293cdd5f08c8e149199081146bb8ba1cc525873ee9b9",
+  "source_identity": {
+    "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7",
+    "candidate_diff_sha256": null,
+    "rsi_replay_sha256": "accf263e5e6e727d28ce293cdd5f08c8e149199081146bb8ba1cc525873ee9b9",
+    "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+    "same_source": null
+  },
+  "baseline_binary_sha256": "b6606efc24a9081b593d6899b367319173dea2379b3918bcc2fe5f190ea915bc",
+  "candidate_binary_sha256": null,
+  "stale_baseline": true,
+  "baseline_binary": {
+    "path": "target/release/a",
+    "sha256": "b6606efc24a9081b593d6899b367319173dea2379b3918bcc2fe5f190ea915bc",
+    "built_from": "unknown",
+    "built_from_basis": "mtime_predates_head",
+    "mtime": "2026-12-02T22:29:27.284502",
+    "head": "d90ec415dfe5a480176c6cc207c9eb9c70c65ae7",
+    "head_committed": "2026-12-03T10:57:02"
+  },
+  "candidate_binary": {
+    "path": "measurement/loop/20261203-vfy/isolate/target/release/a",
+    "sha256": null,
+    "built_from": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+    "built_from_basis": "not_built",
+    "candidate_diff_sha256": null
+  },
+  "baseline_rebuild": null,
+  "baseline_run_dirs": [],
+  "candidate_run_dirs": [],
+  "noise_report_path": "measurement/noise/rsi_noise.json",
+  "noise_report_sha256": "8c423694bbb88c35461bf240e8412e4f5f979c1d003d41ad5af834e3b9c9056b",
+  "ab_report_paths": [],
+  "decision": "INVALID",
+  "exit_code": 2,
+  "aborted_in": "baseline",
+  "reasons": [
+    "baseline binary target/release/a (sha256 b6606efc24a9, mtime 2026-12-02T22:29:27.284502) predates HEAD d90ec415dfe5 (committed 2026-12-03T10:57:02): it was built from an older source, so the A/B would not be HEAD against HEAD+candidate and no measured delta could be attributed to the candidate; stopped before the build and the replays, no A/B was run. Rebuild it with `make install-all`, or rerun with `--rebuild-baseline` to rebuild it from HEAD here; to accept the stale baseline knowingly, rerun with `--allow-stale-baseline` (the decision is then recorded with stale_baseline: true)"
+  ],
+  "wall_seconds": 0.0,
+  "applied": false
+}
