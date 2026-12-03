@@ -4170,19 +4170,23 @@ test("Changes commit: two-step confirmation posts the exact scoped draft once an
   assert.equal(h.$("changes-commit-panel").hidden, true);
   assert.equal(message.value, "");
   assert.equal(postCalls().length, 1);
+  h.click("changes-mode-working");
+  await settle();
+  assert.equal(h.$("changes-commit-panel").hidden, true, "returning to Working tree keeps the editor closed");
 });
 
-test("Changes commit: a sync-capable client keeps Sync visible and enabled after a successful commit", async () => {
+test("Changes commit: a sync-capable client closes the editor and keeps Sync available after success", async () => {
   const item = stagedFile(), list = scopedManifest(mainScope, [item]);
-  const result = deferred();
+  const result = deferred(), reload = deferred();
   const h = await opened({ list, respond: ({ path }) => {
     if (path === commitSubmitPath) return result.promise;
     if (path === scopesPath()) return reply(catalog(mainScope));
     if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit], { branch: "main" }));
-    if (path === scopedListPath(mainScope)) return reply(scopedManifest(mainScope));
+    if (path === scopedListPath(mainScope)) return reload.promise;
   } }, syncEnabled);
   await settle();
   const sync = h.$("changes-sync"), historyCalls = () => h.calls.filter(({ path }) => path === commitsPath(mainScope));
+  const panel = h.$("changes-commit-panel"), toggle = h.$("changes-commit-toggle");
   assert.equal(sync.hidden, false);
   assert.equal(sync.disabled, false);
   const message = await openCommitPanel(h);
@@ -4190,15 +4194,24 @@ test("Changes commit: a sync-capable client keeps Sync visible and enabled after
   h.click("changes-commit-submit");
   h.click("changes-commit-submit");
   result.resolve(reply({ commit: { id: headCommit.id, short_id: "ab123cd", branch: "main" } }));
-  for (let round = 0; round < 3; round += 1) await settle();
+  await settle();
+  assert.equal(h.calls.at(-1).path, scopedListPath(mainScope));
+  assert.equal(panel.hidden, true, "the editor closes before the working tree reloads");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  assert.equal(h.document.activeElement, toggle);
+  assert.equal(message.value, "");
+  reload.resolve(reply(scopedManifest(mainScope)));
+  await settle();
+  assert.equal(panel.hidden, true, "the refreshed working tree keeps the editor closed");
   assert.equal(h.$("changes").hidden, false, "the modal stays open");
   assert.equal(sync.hidden, false, "Sync stays visible once the commit response resolves");
   assert.equal(sync.closest("[hidden]"), null, "no hidden ancestor can collapse Sync");
   assert.equal(sync.disabled, false, "the reloaded working tree re-enables Sync");
   assert.equal(h.$("changes-mode-working").getAttribute("aria-pressed"), "true");
   assert.equal(historyCalls().length, 0, "Committed does not open over the Sync control");
-  assert.equal(h.$("changes-commit-status").textContent, "Committed ab123cd");
-  assert.equal(h.$("changes-staged-summary").textContent, "0 files staged, +0 −0");
+  const notice = h.$("changes-commit-result");
+  assert.equal(notice.textContent, "Committed ab123cd");
+  assert.equal(notice.closest("[hidden]"), null);
   // Sync still yields to the Committed view and returns with the Working tree.
   h.click("changes-mode-committed");
   assert.equal(sync.hidden, true);
@@ -4209,6 +4222,34 @@ test("Changes commit: a sync-capable client keeps Sync visible and enabled after
   assert.equal(sync.hidden, false);
   await settle();
   assert.equal(sync.disabled, false);
+  assert.equal(panel.hidden, true);
+  await openCommitPanel(h);
+  assert.equal(message.value, "");
+  assert.equal(message.readOnly, false);
+  assert.equal(h.$("changes-staged-summary").textContent, "0 files staged, +0 −0");
+  h.click("changes-commit-submit");
+  assert.equal(h.calls.filter(({ path }) => path === commitSubmitPath).length, 1);
+});
+
+test("Changes commit: success received in Committed clears the editor for the Working tree", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]), result = deferred();
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === commitSubmitPath) return result.promise;
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [olderCommit]));
+    if (path === scopedListPath(mainScope)) return reply(scopedManifest(mainScope));
+  } }, syncEnabled);
+  const message = await openCommitPanel(h);
+  setCommitDraft(message, "Commit while viewing history");
+  h.click("changes-commit-submit");
+  h.click("changes-commit-submit");
+  await openCommitList(h);
+  result.resolve(reply({ commit: { id: headCommit.id, short_id: "ab123cd", branch: "main" } }));
+  await settle();
+  assert.equal(h.$("changes-mode-committed").getAttribute("aria-pressed"), "true");
+  h.click("changes-mode-working");
+  await settle();
+  assert.equal(h.$("changes-commit-panel").hidden, true, "a response received in Committed must close the editor");
+  assert.equal(message.value, "");
 });
 
 test("Changes commit: nothing_staged is inline, leaves the draft, and never resends the commit", async () => {

@@ -2275,6 +2275,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </nav>
 <div id="changes-list-scroll" class="changes-scroll">
 <p id="changes-sync-status" class="changes-notice" role="status" hidden></p>
+<p id="changes-commit-result" class="changes-notice" role="status" hidden></p>
 <p id="changes-list-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <p id="changes-directories-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <ul id="changes-directories" aria-label="Directories" hidden></ul>
@@ -4095,6 +4096,7 @@ function resetChangesCommitPanel(view) {
   cancelChangesCommitPreparation(view);
   view.commitPanel = null;
   $("changes-commit-message").value = "";
+  changesText("changes-commit-result", "");
   syncChangesCommitPanel(view);
 }
 function toggleChangesCommitPanel(view) {
@@ -4103,12 +4105,13 @@ function toggleChangesCommitPanel(view) {
   panel.open = !panel.open;
   if (!panel.open) cancelChangesCommitPreparation(view);
   syncChangesCommitPanel(view);
-  if (panel.open) $("changes-commit-message").focus();
-  else $("changes-commit-toggle").focus({ preventScroll: true });
+  if (panel.open) {
+    changesText("changes-commit-result", "");
+    $("changes-commit-message").focus();
+  } else $("changes-commit-toggle").focus({ preventScroll: true });
 }
 function currentChangesCommitPanel(view, panel, scope) {
-  return currentChangesView(view) && changesCommitPanelAvailable(view) &&
-    view.commitPanel === panel && changesCommitScopeId(view) === scope;
+  return currentChangesView(view) && view.commitPanel === panel && changesCommitScopeId(view) === scope;
 }
 function changesCommitErrorCode(error) {
   return error.code || (error.status ? "HTTP " + error.status : "request_failed");
@@ -4123,7 +4126,8 @@ async function generateChangesCommitMessage(view) {
   panel.error = false;
   panel.generation = controller;
   syncChangesCommitPanel(view);
-  const current = () => currentChangesCommitPanel(view, panel, scope) && panel.generation === controller;
+  const current = () => currentChangesCommitPanel(view, panel, scope) &&
+    changesCommitPanelAvailable(view) && panel.generation === controller;
   try {
     const path = changesSessionPath(view) + "/commit-message?scope=" + encodeURIComponent(scope);
     const data = await (await api(path, { signal: controller.signal, cache: "no-store" })).json();
@@ -4168,7 +4172,7 @@ async function submitChangesCommit(view) {
   syncChangesWriteControls(view);
   const current = () => currentChangesCommitPanel(view, panel, scope);
   let refresh = false;
-  let showCommitted = false;
+  let committedId = "";
   try {
     const { commit } = await (await api(changesSessionPath(view) + "/commit", {
       method: "POST", body: JSON.stringify({ scope, message }),
@@ -4177,10 +4181,7 @@ async function submitChangesCommit(view) {
     if (!isChangesOid(commit?.id) || typeof commit.short_id !== "string" || !commit.short_id || !commit.id.startsWith(commit.short_id)) {
       throw Object.assign(new Error("Invalid commit result."), { code: "invalid_response" });
     }
-    textarea.value = "";
-    panel.model = "";
-    panel.notice = "Committed " + commit.short_id;
-    showCommitted = true;
+    committedId = commit.short_id;
     refresh = true;
   } catch (error) {
     if (!current()) return;
@@ -4197,12 +4198,16 @@ async function submitChangesCommit(view) {
     }
   } finally {
     changesCommitRequest = null;
-    // Sync binds to the current working-tree revision, so a sync-capable client stays on
-    // the Working tree after a commit instead of hiding Sync behind the Committed view.
-    const showHistory = showCommitted && changesCommitsAvailable(view) && changesConnection?.sync !== true;
-    if (showHistory && current()) selectChangesMode(view, "committed");
-    else if (refresh && current()) void loadChanges(view, false);
-    else if (changesView) syncChangesWriteControls(changesView);
+    const samePanel = current();
+    if (samePanel && committedId) resetChangesCommitPanel(view);
+    const refreshWorking = samePanel && refresh && view.mode === "working";
+    // Sync needs the refreshed working-tree revision.
+    if (refreshWorking && committedId && changesCommitsAvailable(view) && !view.connection.sync) {
+      selectChangesMode(view, "committed");
+    } else if (refreshWorking) {
+      if (committedId) changesText("changes-commit-result", "Committed " + committedId);
+      void loadChanges(view, false);
+    } else if (changesView) syncChangesWriteControls(changesView);
   }
 }
 function changesSyncReady(view) {
@@ -4458,6 +4463,7 @@ function renderChangesMode(view) {
 function resetChangesMode(view, mode) {
   if (view.detail) backToChangesList(view);
   cancelChangesCommitPreparation(view);
+  changesText("changes-commit-result", "");
   clearChangesStageSelection(view);
   setChangesStageNotice("");
   view.file = view.lastFile = null;
