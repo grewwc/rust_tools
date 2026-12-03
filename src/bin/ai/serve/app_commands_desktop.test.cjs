@@ -111,7 +111,9 @@ function harness({ width = 701, catalog = commands, media = "known", respond, pl
     traceMark() {}, promptHistory: { capture() {}, record() {}, recordInput() {}, replay() {}, beforeInput() {} },
     refreshComposerControls() {},
     queueImageFiles(files) { effects.push(["images", files]); }, restoreDraft() {},
-    setTimeout(fn) { timers.push(fn); }, isTurnRunning: () => false,
+    setTimeout(fn) { timers.push(fn); return fn; },
+    clearTimeout(fn) { const index = timers.indexOf(fn); if (index >= 0) timers.splice(index, 1); },
+    isTurnRunning: () => false,
     send() { effects.push(["send"]); }, sendSideNote() { effects.push(["side-note"]); },
     pauseHistoryRetry() {}, abortEvents() {}, updateExecutionModel() {}, syncStopButton() {},
     resetQuestionNavigator() {}, restoreSkillPick() {}, restoreTeamPick() {},
@@ -575,6 +577,101 @@ function assertModelPrompt(h, value, caret, hidden) {
   assert.equal(h.effects.some(([kind]) => kind === "send" || kind === "side-note" || kind === "prepare-turn"), false);
   assert.equal(h.calls.some(([url]) => url.endsWith("/turn") || url.endsWith("/side-note")), false);
 }
+async function readyModelSend() {
+  const h = await ready({ catalog: modelCatalog }), classes = new Set();
+  h.elements.connstat = node();
+  h.elements.connstat.classList = {
+    add(...names) { names.forEach((name) => classes.add(name)); },
+    remove(...names) { names.forEach((name) => classes.delete(name)); },
+    contains(name) { return classes.has(name); },
+  };
+  h.prompt.style = { height: "80px" };
+  const setValue = h.context.setPromptValue;
+  h.context.setPromptValue = (value, force) => {
+    const changed = setValue(value, force);
+    if (changed) h.prompt.selectionStart = h.prompt.selectionEnd = value.length;
+    return changed;
+  };
+  Object.assign(h.context, {
+    canSend: () => true, pendingImages: [], validateSkillInput: () => true, sendBusy: false,
+    runCdCommand: async () => false, runGitCommand: async () => false,
+    prepareTurnSession: async () => { h.effects.push(["prepare-turn"]); return ""; },
+    clearDraft(sid) { h.effects.push(["clear-draft", sid]); },
+    holdLayout(kind, callback) { h.effects.push(["layout", kind]); callback(); },
+    noteTimer: null, console: { warn(text) { h.effects.push(["note", text]); } },
+  });
+  vm.runInContext(between("function note(", "async function sendSideNote("), h.context);
+  vm.runInContext(between("// BEGIN composer send", "// END composer send"), h.context);
+  return h;
+}
+for (const [input, field, previous, expected] of [
+  ["/model model-two", "omodel", "", "model-two"],
+  ["/models model-two", "omodel", "model-two", "model-two"],
+  ["\n/models MODEL-TWO\n \n", "omodel", "", "model-two"],
+  ["/model effort high", "oeffort", "", "high"],
+  ["/model effort reset", "oeffort", "high", ""],
+]) test("standalone model send clears and confirms " + JSON.stringify([input, previous]), async () => {
+  const h = await readyModelSend(), images = [{ filename: "image.png" }];
+  h.elements[field].value = previous;
+  h.context.pendingImages = images;
+  h.type(input); await h.context.send();
+  assertModelPrompt(h, "", 0, true);
+  assert.equal(h.elements[field].value, expected);
+  assert.equal(h.prompt.style.height, "auto");
+  assert.deepEqual(h.effects.filter(([kind]) => kind === "clear-draft"), [["clear-draft", "s-one"]]);
+  assert.equal(h.context.pendingImages, images, "the local setting keeps pending attachments");
+  assert.equal(configWrites(h).length, previous === expected ? 0 : 1);
+  assert.equal(h.elements.connstat.classList.contains("note"), true);
+  assert.equal(h.elements.connstat.getAttribute("role"), "status");
+  assert.equal(h.elements.connstat.textContent,
+    (field === "omodel" ? "Model" : "Reasoning effort") + " for the next message: " + (expected || "default"));
+  assert.equal(h.context.sendBusy, false);
+  h.flush(); assert.equal(h.elements.connstat.classList.contains("note"), false);
+  h.type("the next question"); await h.context.send();
+  assert.equal(h.effects.filter(([kind]) => kind === "prepare-turn").length, 1,
+    "the next message reaches the turn path without deleting a command");
+});
+for (const input of ["/model model-two", "/model effort high"]) test("standalone model send waits visibly for config: " + input, async () => {
+  const h = await readyModelSend(); h.elements.omodel.disabled = true;
+  h.type(input); await h.context.send();
+  assertModelPrompt(h, input, input.length, true);
+  assert.equal(h.elements.omodel.value, ""); assert.equal(h.elements.oeffort.value, "");
+  assert.equal(configWrites(h).length, 0);
+  assert.equal(h.effects.some(([kind]) => kind === "clear-draft"), false);
+  assert.equal(h.elements.connstat.classList.contains("note"), true);
+  assert.match(h.elements.connstat.textContent, /session config is still loading; try again/);
+  assert.equal(h.context.sendBusy, false);
+  h.elements.omodel.disabled = false; await h.context.send();
+  assertModelPrompt(h, "", 0, true);
+  assert.equal(configWrites(h).length, 1);
+  assert.doesNotMatch(h.elements.connstat.textContent, /still loading/);
+});
+test("standalone model send preserves a newer composer value", async () => {
+  const h = await readyModelSend(), choose = h.context.chooseModelOption;
+  h.context.chooseModelOption = (value) => { choose(value); h.type("newer draft"); };
+  h.type("/model model-two"); await h.context.send();
+  assertModelPrompt(h, "newer draft", 11, true);
+  assert.equal(h.elements.omodel.value, "model-two");
+  assert.equal(h.effects.some(([kind]) => kind === "clear-draft"), false);
+  assert.equal(h.prompt.style.height, "80px");
+});
+for (const [input, expected, field, value] of [
+  ["/model model-two question🚀 with spaces\n\n  第二行\n", "question🚀 with spaces\n\n  第二行\n", "omodel", "model-two"],
+  [":models MODEL-TWO question🚀", "question🚀", "omodel", "model-two"],
+  ["/model effort high explain🚀\n  第二行", "explain🚀\n  第二行", "oeffort", "high"],
+]) test("inline model send preserves the question: " + JSON.stringify(input), async () => {
+  const h = await readyModelSend(), run = h.context.runDesktopModelCommand;
+  h.context.runDesktopModelCommand = (text) => {
+    const handled = run(text); h.effects.push(["model-result", handled]); return handled;
+  };
+  h.type(input); await h.context.send();
+  assert.equal(h.elements[field].value, value);
+  assert.deepEqual(h.effects.filter(([kind]) => kind === "model-result"), [["model-result", expected]]);
+  assert.equal(h.effects.filter(([kind]) => kind === "prepare-turn").length, 1);
+  assert.equal(h.prompt.value, input, "turn preparation still owns clearing a question");
+  assert.equal(h.effects.some(([kind]) => kind === "clear-draft"), false);
+  assert.equal(h.elements.connstat.classList.contains("note"), false);
+});
 for (const word of ["mod", "mode", "model", "models"]) test("desktop /" + word + " prioritizes the local model command over description matches", async () => {
   const h = await ready({ catalog: modelCatalog }); h.type("/" + word);
   assert.match(values(h)[0], new RegExp("^/" + (word === "models" ? "models" : "model") + "(?: |$)"));
@@ -688,17 +785,11 @@ for (const width of [320, 700]) test(width + "px receives no local model command
   assert.equal(h.elements.modelpick.hidden, true); assert.equal(configWrites(h).length, 0);
 });
 test("desktop send dispatcher consumes model commands before preparing a chat turn", async () => {
-  const h = await ready({ catalog: modelCatalog });
-  Object.assign(h.context, {
-    canSend: () => true, pendingImages: [], validateSkillInput: () => true, sendBusy: false,
-    runCdCommand: async () => false, runGitCommand: async () => false,
-    prepareTurnSession: async () => { h.effects.push(["prepare-turn"]); return ""; },
-  });
-  vm.runInContext(between("// BEGIN composer send", "// END composer send"), h.context);
+  const h = await readyModelSend();
   h.type("/models model-two"); await h.context.send();
   assert.equal(h.elements.omodel.value, "model-two");
   assert.deepEqual(configWrites(h), [["/sessions/s-one/config", { model: "model-two", agent: "", reasoning_effort: "" }]]);
-  assertModelPrompt(h, "/models model-two", 17, true);
+  assertModelPrompt(h, "", 0, true);
   h.type("/model unavailable"); await h.context.send();
   assert.equal(h.elements.omodel.value, "model-two");
   assert.equal(h.elements.modelpick.hidden, false);

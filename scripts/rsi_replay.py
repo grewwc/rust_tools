@@ -164,10 +164,10 @@ A/B verdict (rsi_ab.v1), from --ab
 Metric classes: guard (request_errors, request_failures, checks.failure,
 mutations.write, mutations.delete, crashed_runs: any increase regresses at
 tolerance 0, whatever the noise report says, and even without one), cost
-(requests, prompt_tokens, cached_prompt_tokens, completion_tokens,
-reasoning_tokens, unscoped_turn0_records: lower is better), progress
-(checks.success, tasks.integrated: higher is better), descriptive (tool_calls,
-tasks.total, responses, wall_seconds and anything unlisted: reported, never
+(requests, prompt_tokens, cached_prompt_tokens, unscoped_turn0_records: lower
+is better), progress (checks.success, tasks.integrated: higher is better),
+descriptive (tool_calls, tasks.total, responses, wall_seconds,
+completion_tokens, reasoning_tokens and anything unlisted: reported, never
 drives the verdict). Tolerance is symmetric: `tolerance_abs` is
 `spread_pct / 100 * max(base, cand)` and the signal compares it with
 `delta = cand - base`, so swapping the two runs swaps the signs and nothing
@@ -264,13 +264,17 @@ METRIC_DIRECTIONS = {
 # fields of the replay report, not `session_totals` keys (see `signal_flat`);
 # a metric no class names is descriptive. Guards are judged at tolerance 0
 # whatever the noise report says; `wall_seconds` is reported but never drives.
+# `cost` is input-side overhead only: cutting it is quality-neutral, so it may
+# be an optimization target. Output volume (`completion_tokens`,
+# `reasoning_tokens`) is descriptive and reported only: a cheaper answer can be
+# a worse answer, and the harness has no answer-quality oracle.
 AB_CLASSES = {
     "guard": ("request_errors", "request_failures", "checks.failure", "mutations.delete",
               "mutations.write", "crashed_runs"),
-    "cost": ("requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens",
-             "reasoning_tokens", "unscoped_turn0_records"),
+    "cost": ("requests", "prompt_tokens", "cached_prompt_tokens", "unscoped_turn0_records"),
     "progress": ("checks.success", "tasks.integrated"),
-    "descriptive": ("tool_calls", "tasks.total", "responses", "wall_seconds"),
+    "descriptive": ("tool_calls", "tasks.total", "responses", "wall_seconds",
+                    "completion_tokens", "reasoning_tokens"),
 }
 AB_METRIC_CLASS = {metric: kind for kind, metrics in AB_CLASSES.items() for metric in metrics}
 # A noise floor measured over fewer inputs than this cannot drive a verdict
@@ -1829,15 +1833,26 @@ def cmd_selftest(args):
     check("ab: every class metric but wall_seconds and crashed_runs is a known metric, and the classes are disjoint",
           set(AB_METRIC_CLASS) - set(METRIC_DIRECTIONS) == {"wall_seconds", "crashed_runs"}
           and len(AB_METRIC_CLASS) == sum(len(metrics) for metrics in AB_CLASSES.values()))
+    # `reasoning_tokens` is descriptive: its row is still read against the
+    # tolerance, but its improvement never reaches the verdict.
     edge = ab(ab_report(ab_task(reasoning_tokens=14482)), ab_report(ab_task(reasoning_tokens=14417)),
               noise=ab_noise(("reasoning_tokens", 3, 0.4)))
     exact = ab(ab_report(ab_task(requests=1000)), ab_report(ab_task(requests=1050)),
                noise=ab_noise(("requests", 3, 5.0)))
     check("ab: the judgment is on absolute values; a delta equal to the tolerance is within noise",
           ab_row(edge, "reasoning_tokens", task=0)["tolerance_abs"] == 57.928
-          and ab_row(edge, "reasoning_tokens", task=0)["signal"] == "improved" and edge["verdict"] == "PASS"
+          and ab_row(edge, "reasoning_tokens", task=0)["signal"] == "improved" and edge["verdict"] == "INCONCLUSIVE"
           and ab_row(exact, "requests", task=0)["tolerance_abs"] == 52.5
           and ab_row(exact, "requests", task=0)["signal"] == "within_noise" and exact["verdict"] == "INCONCLUSIVE")
+    # Output volume is descriptive: a drop beyond tolerance is read as
+    # `improved` but never drives the verdict, so it cannot earn a PASS.
+    leaner = ab(ab_report(ab_task()), ab_report(ab_task(completion_tokens=1000, reasoning_tokens=500)),
+                noise=ab_noise(("completion_tokens", 3, 0.4), ("reasoning_tokens", 3, 0.4)))
+    check("ab: completion_tokens and reasoning_tokens are descriptive: cheaper output never drives the verdict",
+          AB_METRIC_CLASS["completion_tokens"] == "descriptive" and AB_METRIC_CLASS["reasoning_tokens"] == "descriptive"
+          and ab_row(leaner, "completion_tokens", task=0)["signal"] == "improved"
+          and ab_row(leaner, "reasoning_tokens", task=0)["signal"] == "improved"
+          and leaner["verdict"] == "INCONCLUSIVE" and ab_exit_code(leaner) == 3)
     zero = ab_noise(("prompt_tokens", 3, 0.0))
     check("ab: a zero tolerance is exceeded by any nonzero delta",
           ab(ab_report(ab_task()), ab_report(ab_task(prompt_tokens=9999)), noise=zero)["verdict"] == "PASS"
@@ -1939,7 +1954,8 @@ def cmd_selftest(args):
     clock_floored = ab(ab_report(ab_task(wall=260.6)), ab_report(ab_task(wall=155.4)), noise=("synthetic", noise_wall))
     check("noise: wall_seconds is emitted as a descriptive row and never drives an A/B verdict",
           ab_row(noise_wall, "wall_seconds")["values"] == [260.6, 155.4]
-          and noise_wall["descriptive"] == ["responses", "tasks.total", "tool_calls", "wall_seconds"]
+          and noise_wall["descriptive"] == ["completion_tokens", "reasoning_tokens", "responses",
+                                            "tasks.total", "tool_calls", "wall_seconds"]
           and AB_METRIC_CLASS["wall_seconds"] == "descriptive"
           and clock_floored["verdict"] == "INCONCLUSIVE"
           and not any("wall_seconds" in reason for reason in clock_floored["reasons"]))

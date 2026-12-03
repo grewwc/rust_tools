@@ -6,14 +6,31 @@ of the repository at commit `{{HEAD}}`. You cannot see the judge: it builds
 your change, replays the corpus tasks below with the new binary and with the
 current one, and compares the counters the sessions recorded.
 
+## The deliverable is a modified working tree, nothing else
+
+**Your reply text is ignored.** When your turn ends, the loop runs `git diff`
+in this clone and takes that as the candidate. It does not read your reply,
+and neither does the judge. A turn that writes no file is a discarded
+attempt: the loop records it as INVALID and nothing is built or measured.
+
+So the only accepted output of this turn is an edit you have applied to the
+files of this clone. A proposal that describes a change instead of making it
+scores nothing.
+
+Do not reply with a plan, a list of options, a recommendation, a sketch of a
+patch, or a closing "suggested next step" / "next iteration" section. They
+read like progress and are worth exactly zero. If you notice you are writing
+"option 1 / option 2 / option 3" or "a fresh iteration could ...", stop and
+make the edit instead.
+
 ## Objective
 
 Reduce a measured **cost** metric of the agent on these corpus tasks
 **without changing behaviour**: the same work must get done with fewer
-requests, tokens or reasoning, not by doing less of the task. Skipping tool
-calls, reading fewer files, dropping checks or answering more briefly to save
-cost is a behaviour change, not an improvement; the judge reports it as a
-regression or rejects the run.
+requests or fewer tokens, not by doing less of the task. Skipping tool calls,
+reading fewer files, dropping checks or answering more briefly to save cost is
+a behaviour change, not an improvement; the judge reports it as a regression
+or rejects the run.
 
 Tasks replayed (the first user turn of each, whitespace collapsed; {{TASK_COUNT}} total):
 
@@ -29,13 +46,30 @@ Metrics the judge compares, by class, with the run-to-run noise of this corpus w
 - `guard`: any increase is an automatic REGRESS, whatever the noise.
 - `descriptive`: reported only; it never decides.
 
-Patches earlier iterations already had measured, and the verdict each one got:
+Attempts earlier iterations already made, oldest first. Each entry shows
+what that proposer said last, which files it touched and how large a patch
+it produced, with the verdict it got:
 
 {{ATTEMPTS}}
 
-Do not propose a change that would reproduce one of those patches: the judge
-refuses a patch it has already measured, so repeating one wastes the attempt.
-Propose a different change, or decline.
+Repeating one of them wastes the attempt: the judge has already seen every
+patch listed here and refuses it as a duplicate, and an entry with a 0-byte
+diff is an idea an earlier proposer already worked through and did not turn
+into a change. Make a different change, or decline.
+
+## Budget
+
+- Touch at most 2 files (a new file counts). Prefer the smallest edit that
+  reduces input-side cost. The only metrics that can decide the verdict are
+  the `cost` class: `requests`, `prompt_tokens`, `cached_prompt_tokens` and
+  `unscoped_turn0_records`. `completion_tokens` and `reasoning_tokens` are
+  `descriptive`: they are reported and can never earn a PASS, so do not spend
+  the attempt on them.
+- You have at most {{TIMEOUT}} seconds of wall-clock time; a timeout discards
+  the proposal. A cold build of this workspace is slow (see AGENTS.md), so
+  prefer a change you can check narrowly over one that needs a full build.
+- Read what the change needs, then edit. An attempt that is still reading
+  when the time runs out has produced nothing.
 
 ## Rules
 
@@ -51,19 +85,17 @@ Propose a different change, or decline.
    or create branches.
 4. Do not change anything under `measurement/` or `scripts/rsi_*`: the corpus
    and the judge are not yours to edit.
-5. You have at most {{TIMEOUT}} seconds of wall-clock time; a timeout discards
-   the proposal. A cold build of this workspace is slow (see AGENTS.md), so
-   prefer a change you can check narrowly over one that needs a full build.
-6. The judge sees only the clone's `git diff`: a turn that ends in analysis
-   and no applied patch scores as nothing. Read whatever the change needs,
-   but end in one of exactly two ways: the smallest correct change applied
-   and checked, or an explicit statement that no safe change was found, with
-   the reason. A plan or a suggestion that was not applied is not a result.
 
-## Reply
+## How this turn ends
 
-Make the change, then reply with a short summary: which files you changed,
-which cost metric it should lower and why, and which command you ran to
-confirm it builds and the tests pass. If you find no safe change, change
-nothing and say so: an empty change is recorded as INVALID and nothing is
-built.
+In exactly one of two ways:
+
+1. **An edit is applied.** Before you finish, run `git status --short` in the
+   clone and confirm it lists your change. Then reply with at most a few
+   lines, for the log only: which files you changed, which cost metric it
+   should lower and why, and which command you ran to confirm it builds and
+   the tests pass. The reply is never parsed and never judged.
+2. **No safe small edit was found.** Write nothing and say so in one line,
+   for example `No safe small edit found: <reason>.` Do not dump a plan or a
+   list of candidates on the way out. An empty change is recorded as INVALID
+   and nothing is built; that is an acceptable outcome, a plan is not.

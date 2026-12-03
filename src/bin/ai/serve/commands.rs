@@ -2,10 +2,10 @@
 //!
 //! The web client and the terminal client accept different command sets: the
 //! terminal keeps `/history`, `/resume`, and `/bg` local, while the WebUI
-//! forwards server-owned commands and handles `/cd`, `/git`, and the transfer
-//! commands in the page itself. Keeping the catalog here gives the composer one
-//! source of truth for names, argument hints, and descriptions instead of
-//! embedding a second list in `app.html`.
+//! forwards server-owned commands and handles `/cd`, `/git`, `/plugin`, and the
+//! transfer commands in the page itself. Keeping the catalog here gives the
+//! composer one source of truth for names, argument hints, and descriptions
+//! instead of embedding a second list in `app.html`.
 
 use axum::{
     Json,
@@ -13,7 +13,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+
+use crate::ai::driver::commands::{plugin_arguments, plugin_command_output};
 
 /// One command offered by the WebUI composer completion menu.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -37,11 +39,31 @@ const PLUGIN_USAGE: &str =
     "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
 
 /// Installed plugin names for the WebUI `/plugin remove|enable|disable|info`
-/// completion. The turn child executes the command itself; this only feeds the
+/// completion. `POST /plugins` executes the command itself; this only feeds the
 /// composer, so an unreadable plugins directory yields an empty list.
 #[derive(Debug, Serialize)]
 pub(crate) struct ServePlugins {
     plugins: Vec<String>,
+}
+
+/// Cap for a `/plugin` command line. Sources are paths or URLs; unbounded
+/// input is not.
+const MAX_PLUGIN_COMMAND_CHARS: usize = 4096;
+
+/// Request body for `POST /plugins`: the full `/plugin` (or `/plugins`,
+/// either prefix) command line as typed.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PluginCommandRequest {
+    command: String,
+}
+
+/// Response for `POST /plugins`: the lines the terminal prints, split by sink.
+/// A failure reported by a subcommand arrives as `stderr` with status 200,
+/// mirroring `POST /sessions/{id}/cd`; only a malformed request is a 4xx.
+#[derive(Debug, Serialize)]
+pub(crate) struct PluginCommandResponse {
+    stdout: String,
+    stderr: String,
 }
 
 /// Commands the WebUI can run end-to-end, in menu order.
@@ -278,6 +300,48 @@ pub(crate) async fn list_plugins(
     (StatusCode::OK, Json(ServePlugins { plugins })).into_response()
 }
 
+/// `POST /plugins`: run a `/plugin` management command in the daemon.
+///
+/// The plugin store lives on the server host. Forwarded as a turn, the child
+/// would run the command against server state and exit with its output on a
+/// pipe the page never shows, so the daemon executes it here and returns the
+/// captured text. Install may clone a git repository, so the work stays off the
+/// async reactor.
+pub(crate) async fn post_plugin_command(
+    State(state): State<super::ServeState>,
+    headers: HeaderMap,
+    Json(req): Json<PluginCommandRequest>,
+) -> Response {
+    if let Err(e) = super::check_auth(&state, &headers) {
+        return e.into_response();
+    }
+    if req.command.len() > MAX_PLUGIN_COMMAND_CHARS {
+        return super::bad_request("oversized plugin command".to_string()).into_response();
+    }
+    // The same parser the REPL dispatcher uses, so both clients accept exactly
+    // the lines the terminal does (`/plugin`, `/plugins`, either prefix).
+    let Some(arguments) = plugin_arguments(&req.command).map(str::to_string) else {
+        return super::bad_request("not a /plugin command".to_string()).into_response();
+    };
+    match tokio::task::spawn_blocking(move || plugin_command_output(&arguments)).await {
+        Ok(output) => (
+            StatusCode::OK,
+            Json(PluginCommandResponse {
+                stdout: output.stdout,
+                stderr: output.stderr,
+            }),
+        )
+            .into_response(),
+        // A panic inside the blocking task must not surface as a bare 500 or
+        // an empty body the page would render as a blank reply.
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("plugin command failed: {err}")})),
+        )
+            .into_response(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +467,28 @@ mod tests {
         );
         let empty = serde_json::to_value(ServePlugins { plugins: Vec::new() }).unwrap();
         assert_eq!(empty, serde_json::json!({ "plugins": [] }));
+    }
+
+    #[test]
+    fn plugin_command_response_serializes_for_the_web_client() {
+        let value = serde_json::to_value(PluginCommandResponse {
+            stdout: "demo 1.0.0 [enabled]\n".to_string(),
+            stderr: String::new(),
+        })
+        .expect("plugin response serializes");
+        assert_eq!(
+            value,
+            serde_json::json!({ "stdout": "demo 1.0.0 [enabled]\n", "stderr": "" })
+        );
+    }
+
+    #[test]
+    fn plugin_command_request_parses_the_typed_line() {
+        let request: PluginCommandRequest =
+            serde_json::from_str(r#"{"command":"/plugins list"}"#).expect("request parses");
+        assert_eq!(request.command, "/plugins list");
+        // A missing or non-string command is a malformed body, never a default.
+        assert!(serde_json::from_str::<PluginCommandRequest>(r#"{"command":1}"#).is_err());
+        assert!(serde_json::from_str::<PluginCommandRequest>(r#"{}"#).is_err());
     }
 }

@@ -1,0 +1,15 @@
+rsi run: candidate = the agent's own proposal (--propose)
+rsi run: self-exclusion skipped: no session id (set RSI_SELF_SESSION=<uuid> or pass --exclude-self <uuid>)
+rsi run: tasks: rsi-day-049f9fb9 rsi-day-2d5922a0  corpus: measurement/corpus  noise floor: measurement/noise/rsi_noise.json
+rsi run: python3 scripts/rsi_loop.py --iteration --propose --allow-stale-baseline --json --task rsi-day-049f9fb9 --task rsi-day-2d5922a0 --stamp 20261203-195009
+warning: noise floor measurement/noise/rsi_noise.json has no row for 1 of the 2 selected task(s): rsi-day-049f9fb9; --ab judges them against the floor's overall spread, measured on other tasks (recorded as floor_uncovered)
+warning: baseline binary predates HEAD (d64ba57fa793); rebuild it with `make install-all` or the A/B is not HEAD against HEAD+candidate
+warning: main tree has 9 tracked change(s) under the build inputs; not refused with --propose: the agent writes the candidate inside the isolate, a git clone, so they cannot enter it (recorded as dirty_build_inputs_ignored). The baseline binary is still the main tree's target/release/a, attributed to HEAD by its mtime alone: one built from these edits makes the A/B something other than HEAD against the candidate
++ [candidate] git clone --quiet --local --no-hardlinks --no-checkout /data00/home/wangwenchao.129/rust_tools /data00/home/wangwenchao.129/rust_tools/measurement/loop/20261203-195009/isolate    # cwd=.
++ [candidate] git checkout --quiet --detach d64ba57fa793525a3a79843e4327d8ce90ab964f    # cwd=measurement/loop/20261203-195009/isolate
++ [candidate] git remote remove origin    # cwd=measurement/loop/20261203-195009/isolate
++ [candidate] cp /data00/home/wangwenchao.129/rust_tools/Cargo.lock /data00/home/wangwenchao.129/rust_tools/measurement/loop/20261203-195009/isolate/Cargo.lock    # pin dependency versions to the main tree's (gitignored) lockfile
+rsi run: decision ABORT (exit 2), aborted in: propose
+rsi run:   - main tree changed outside measurement/loop/ during the iteration; added=['M  scripts/rsi.sh', 'M  scripts/rsi_loop.py', 'M  src/bin/ai/driver/commands/mod.rs', 'M  src/bin/ai/driver/commands/plugin.rs', 'M  src/bin/ai/serve/app.html', 'M  src/bin/ai/serve/app_commands_desktop.test.cjs', 'A  src/bin/ai/serve/app_plugin.test.cjs', 'M  src/bin/ai/serve/chat.rs', 'M  src/bin/ai/serve/commands.rs', 'M  src/bin/ai/serve/mod.rs'] removed=['MM scripts/rsi.sh', 'MM scripts/rsi_loop.py', ' M src/bin/ai/driver/commands/mod.rs', ' M src/bin/ai/driver/commands/plugin.rs', 'MM src/bin/ai/serve/app.html', ' M src/bin/ai/serve/app_commands_desktop.test.cjs', ' M src/bin/ai/serve/chat.rs', ' M src/bin/ai/serve/commands.rs', ' M src/bin/ai/serve/mod.rs', ' M src/bin/ai/serve/tests.rs']
+rsi run: iteration measurement/loop/20261203-195009/ (decision.json; ledger measurement/loop/ledger.jsonl)
+rsi run: proposal: target/release/a (exit 0, 614.8s, attempts 1); candidate.diff sha256 not captured

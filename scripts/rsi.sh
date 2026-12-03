@@ -83,6 +83,10 @@
 #                               --model M, --agent A, --rsi-cmd CMD, --features
 #                               F1,F2, --expect-diff KEY[,KEY], --propose-timeout
 #                               S (default 7200), --proposer-cmd CMD,
+#                               --propose-model M, --propose-agent A (with
+#                               --propose: the model / agent the proposer
+#                               runs with; default empty, i.e. the proposer
+#                               inherits --model / --agent),
 #                               --exclude-self UUID.
 #                               Self-exclusion: the loop refuses a corpus task
 #                               that comes from the session `run` itself runs
@@ -100,6 +104,7 @@
 #                                 scripts/rsi.sh run --candidate-commit feat/x --apply-on-keep
 #                                 scripts/rsi.sh run --candidate-patch measurement/candidates/my.diff --json
 #                                 scripts/rsi.sh run --propose --apply-on-keep
+#                                 scripts/rsi.sh run --propose --propose-model M --propose-agent A
 #   scripts/rsi.sh loop <args...>
 #                               One autonomous RSI iteration
 #                               (scripts/rsi_loop.py): preflight, candidate
@@ -153,7 +158,7 @@ if [ "${1:-}" = "run" ]; then
     for arg in "$@"; do
         case "$arg" in
             --candidate-commit=*|--candidate-patch=*|--task=*|--corpus=*|--noise-report=*|--stamp=*|\
-            --propose-timeout=*|--proposer-cmd=*|--exclude-self=*)
+            --propose-timeout=*|--proposer-cmd=*|--propose-model=*|--propose-agent=*|--exclude-self=*)
                 argv+=("${arg%%=*}" "${arg#*=}") ;;
             *) argv+=("$arg") ;;
         esac
@@ -184,6 +189,16 @@ if [ "${1:-}" = "run" ]; then
             -h|--help)
                 sed -n '2,/^$/p' "$script_dir/$(basename "$0")" | sed 's/^# \{0,1\}//'
                 exit 0 ;;
+            --propose-model|--propose-agent)
+                # Forwarded as a pair, so a missing value is refused here; the
+                # loop reads them with --propose. Not given: nothing is passed
+                # and the proposer inherits --model / --agent (the default).
+                if [ "$#" -lt 2 ]; then
+                    echo "rsi run: $1 needs a value" >&2
+                    exit 2
+                fi
+                loop_args+=("$1" "$2")
+                shift 2 ;;
             --candidate-commit|--candidate-patch|--task|--corpus|--noise-report|--stamp|--exclude-self)
                 if [ "$#" -lt 2 ]; then
                     echo "rsi run: $1 needs a value" >&2
@@ -205,10 +220,19 @@ if [ "${1:-}" = "run" ]; then
     done
 
     # Build inputs: a tracked change there leaves target/release/a (the
-    # baseline) unattributable to HEAD, so the loop refuses the tree.
+    # baseline) unattributable to HEAD. The loop owns this decision: with an
+    # isolated candidate (--propose, --candidate-commit, --candidate-patch) it
+    # warns and records dirty_build_inputs_ignored instead of aborting, so this
+    # pre-check only refuses the worktree mode and otherwise defers to it.
+    isolated=0
+    for arg in "${loop_args[@]}"; do
+        case "$arg" in
+            --propose|--candidate-commit|--candidate-commit=*|--candidate-patch|--candidate-patch=*) isolated=1 ;;
+        esac
+    done
     dirty=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain -uall -- src crates Cargo.toml build.rs .cargo 'rust-toolchain*' \
             | grep -v '^??' || true)
-    if [ -n "$dirty" ]; then
+    if [ -n "$dirty" ] && [ "$isolated" -eq 0 ]; then
         echo "rsi run: tracked changes under the build inputs (src/, crates/, Cargo.toml, build.rs, .cargo/, rust-toolchain*):" >&2
         printf '  %s\n' "$dirty" >&2
         cat >&2 <<'EOF'
