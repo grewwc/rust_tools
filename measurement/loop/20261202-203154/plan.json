@@ -1,0 +1,172 @@
+{
+  "schema": "rsi_loop.v1",
+  "stamp": "20261202-203154",
+  "steps": [
+    {
+      "phase": "candidate",
+      "kind": "clone",
+      "argv": [
+        "git",
+        "clone",
+        "--quiet",
+        "--local",
+        "--no-hardlinks",
+        "--no-checkout",
+        "/data00/home/wangwenchao.129/rust_tools",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools",
+      "note": null
+    },
+    {
+      "phase": "candidate",
+      "kind": "checkout",
+      "argv": [
+        "git",
+        "checkout",
+        "--quiet",
+        "--detach",
+        "9e24a35d5827e10f7c9124a0caf0d66709ba68de"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate",
+      "note": null
+    },
+    {
+      "phase": "candidate",
+      "kind": "remote",
+      "argv": [
+        "git",
+        "remote",
+        "remove",
+        "origin"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate",
+      "note": null
+    },
+    {
+      "phase": "candidate",
+      "kind": "lockfile",
+      "argv": [
+        "cp",
+        "/data00/home/wangwenchao.129/rust_tools/Cargo.lock",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate/Cargo.lock"
+      ],
+      "cwd": null,
+      "note": "pin dependency versions to the main tree's (gitignored) lockfile"
+    },
+    {
+      "phase": "candidate",
+      "kind": "add",
+      "argv": [
+        "git",
+        "add",
+        "-A"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate",
+      "note": "stage so new files enter the delta"
+    },
+    {
+      "phase": "candidate",
+      "kind": "candidate-diff",
+      "argv": [
+        "git",
+        "diff",
+        "--cached",
+        "--binary",
+        "9e24a35d5827e10f7c9124a0caf0d66709ba68de"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate",
+      "note": "saved as candidate.diff"
+    },
+    {
+      "phase": "build",
+      "kind": "build",
+      "argv": [
+        "cargo",
+        "build",
+        "--release",
+        "-p",
+        "rust_tools",
+        "--bin",
+        "a",
+        "--features",
+        "rust_tools/serve"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate",
+      "note": "stdout+stderr -> measurement/loop/20261202-203154/build.log"
+    },
+    {
+      "phase": "measure",
+      "kind": "replay-run",
+      "argv": [
+        "/home/wangwenchao.129/.pyenv/versions/3.9.25/bin/python3",
+        "/data00/home/wangwenchao.129/rust_tools/scripts/rsi_replay.py",
+        "--run",
+        "--task",
+        "rsi-day-2d5922a0",
+        "--corpus",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/corpus",
+        "--timeout",
+        "600",
+        "--rsi-cmd",
+        "scripts/rsi.sh",
+        "--a-cmd",
+        "target/release/a",
+        "--out",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/baseline",
+        "--stamp",
+        "20261202-203154-baseline-r1"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools",
+      "note": "real agent turns",
+      "side": "baseline",
+      "out": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/baseline"
+    },
+    {
+      "phase": "measure",
+      "kind": "replay-run",
+      "argv": [
+        "/home/wangwenchao.129/.pyenv/versions/3.9.25/bin/python3",
+        "/data00/home/wangwenchao.129/rust_tools/scripts/rsi_replay.py",
+        "--run",
+        "--task",
+        "rsi-day-2d5922a0",
+        "--corpus",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/corpus",
+        "--timeout",
+        "600",
+        "--rsi-cmd",
+        "scripts/rsi.sh",
+        "--a-cmd",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate/target/release/a",
+        "--out",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/candidate",
+        "--stamp",
+        "20261202-203154-candidate-r1"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools",
+      "note": "real agent turns, isolated binary",
+      "side": "candidate",
+      "out": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/candidate"
+    },
+    {
+      "phase": "decide",
+      "kind": "ab",
+      "argv": [
+        "/home/wangwenchao.129/.pyenv/versions/3.9.25/bin/python3",
+        "/data00/home/wangwenchao.129/rust_tools/scripts/rsi_replay.py",
+        "--ab",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/baseline",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/candidate",
+        "--noise-report",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/noise/rsi_noise.json",
+        "--expect-diff",
+        "binary_sha256,head",
+        "--out",
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/ab"
+      ],
+      "cwd": "/data00/home/wangwenchao.129/rust_tools",
+      "note": "exit 0 KEEP, 1 REJECT, 2 INVALID, 3 INCONCLUSIVE"
+    }
+  ]
+}

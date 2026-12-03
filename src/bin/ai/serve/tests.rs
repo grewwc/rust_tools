@@ -5655,6 +5655,35 @@ async fn subagent_models_endpoint_serializes_the_backend_model_list() {
     );
 }
 
+#[tokio::test]
+async fn plugins_endpoint_serializes_installed_plugin_names() {
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    let resp = super::list_plugins(State(lifecycle_test_state()), HeaderMap::new())
+        .await
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    // The installed set depends on the host, so only the shape is fixed: the
+    // web client drops anything that is not a non-empty name.
+    let names = payload
+        .get("plugins")
+        .and_then(|value| value.as_array())
+        .unwrap_or_else(|| panic!("missing plugins array: {payload}"));
+    assert!(
+        names
+            .iter()
+            .all(|name| name.as_str().is_some_and(|name| !name.is_empty())),
+        "plugin names must be non-empty strings: {payload}"
+    );
+}
+
 fn turn_req(model: Option<&str>, agent: Option<&str>, reasoning_effort: Option<&str>) -> TurnReq {
     TurnReq {
         prompt: "hi".to_string(),

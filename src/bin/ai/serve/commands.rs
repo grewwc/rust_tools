@@ -28,6 +28,22 @@ pub(crate) struct ServeCommand {
     pub group: &'static str,
 }
 
+/// Usage of `/plugin` and its `/plugins` alias. The web client parses the first
+/// bracket group into subcommand literals and treats `[name]` as a metavar, so
+/// only the subcommands are offered; installed names come from `GET /plugins`.
+/// Keep the group aligned with `plugin_subcommands` in `prompt/completion.rs`
+/// plus the `uninstall` alias the handler accepts.
+const PLUGIN_USAGE: &str =
+    "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
+
+/// Installed plugin names for the WebUI `/plugin remove|enable|disable|info`
+/// completion. The turn child executes the command itself; this only feeds the
+/// composer, so an unreadable plugins directory yields an empty list.
+#[derive(Debug, Serialize)]
+pub(crate) struct ServePlugins {
+    plugins: Vec<String>,
+}
+
 /// Commands the WebUI can run end-to-end, in menu order.
 ///
 /// `/model`, `/effort`, and `/theme` are intentionally absent: the page owns
@@ -151,6 +167,18 @@ pub(crate) const SERVE_COMMANDS: &[ServeCommand] = &[
         group: "session",
     },
     ServeCommand {
+        name: "plugin",
+        usage: PLUGIN_USAGE,
+        description: "List, install, or manage plugins",
+        group: "session",
+    },
+    ServeCommand {
+        name: "plugins",
+        usage: PLUGIN_USAGE,
+        description: "List, install, or manage plugins",
+        group: "session",
+    },
+    ServeCommand {
         name: "cd",
         usage: "[dir]",
         description: "Show or change the session working directory",
@@ -229,6 +257,27 @@ pub(crate) async fn list_commands(
     (StatusCode::OK, Json(SERVE_COMMANDS)).into_response()
 }
 
+/// `GET /plugins`: installed plugin names for the WebUI composer.
+pub(crate) async fn list_plugins(
+    State(state): State<super::ServeState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(e) = super::check_auth(&state, &headers) {
+        return e.into_response();
+    }
+    // The manifest scan reads the plugins directory, so it stays off the
+    // async reactor like `/subagent-models`.
+    let plugins = tokio::task::spawn_blocking(|| {
+        crate::ai::plugins::installed_plugins()
+            .into_iter()
+            .map(|plugin| plugin.name)
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    (StatusCode::OK, Json(ServePlugins { plugins })).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +353,55 @@ mod tests {
         for key in ["name", "usage", "description", "group"] {
             assert!(first.get(key).is_some(), "missing catalog field: {key}");
         }
+    }
+
+    #[test]
+    fn command_catalog_offers_plugin_management_aliases() {
+        for name in ["plugin", "plugins"] {
+            let command = SERVE_COMMANDS
+                .iter()
+                .find(|command| command.name == name)
+                .unwrap_or_else(|| panic!("missing web composer command: {name}"));
+            assert_eq!(command.usage, PLUGIN_USAGE, "{name} shares one usage");
+            assert_eq!(command.group, "session", "{name} groups with /skills");
+        }
+        // The web client turns the first bracket group into subcommand
+        // literals; every word the handler accepts must appear there.
+        let group = PLUGIN_USAGE
+            .split_once(']')
+            .expect("usage opens with a bracket group")
+            .0
+            .trim_start_matches('[');
+        assert_eq!(
+            group.split('|').collect::<Vec<_>>(),
+            [
+                "list",
+                "install",
+                "remove",
+                "uninstall",
+                "enable",
+                "disable",
+                "info",
+                "commands",
+                "help",
+            ]
+        );
+        // The trailing metavar keeps the client from offering a literal after a
+        // typed subcommand; installed names come from `GET /plugins` instead.
+        assert!(PLUGIN_USAGE.ends_with(" [name]"), "{PLUGIN_USAGE}");
+    }
+
+    #[test]
+    fn plugin_names_serialize_for_the_web_client() {
+        let value = serde_json::to_value(ServePlugins {
+            plugins: vec!["alpha".to_string(), "beta-plugin".to_string()],
+        })
+        .expect("plugin names serialize");
+        assert_eq!(
+            value,
+            serde_json::json!({ "plugins": ["alpha", "beta-plugin"] })
+        );
+        let empty = serde_json::to_value(ServePlugins { plugins: Vec::new() }).unwrap();
+        assert_eq!(empty, serde_json::json!({ "plugins": [] }));
     }
 }

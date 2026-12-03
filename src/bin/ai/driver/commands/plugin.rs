@@ -7,8 +7,8 @@ use std::error::Error;
 use crate::ai::plugins;
 use crate::ai::types::App;
 
-/// Handles `/plugin ...`. Returns `false` when the input is not a plugin
-/// command, so the normal dispatcher can continue.
+/// Handles `/plugin ...` and its `/plugins` alias. Returns `false` when the
+/// input is not a plugin command, so the normal dispatcher can continue.
 pub fn try_handle_plugin_command(input: &str) -> Result<bool, Box<dyn Error>> {
     let Some(arguments) = plugin_arguments(input) else {
         return Ok(false);
@@ -87,6 +87,10 @@ pub fn try_handle_plugin_invocation(app: &mut App, input: &str) -> bool {
     true
 }
 
+/// Arguments after the command word, for `/plugin` and the `/plugins` alias
+/// (either prefix). `None` when the first word is anything else, so a
+/// look-alike such as `/pluginx` or a plugin command `/plugin-name:cmd` stays
+/// with the other handlers.
 fn plugin_arguments(input: &str) -> Option<&str> {
     let trimmed = input.trim();
     let rest = trimmed
@@ -96,7 +100,7 @@ fn plugin_arguments(input: &str) -> Option<&str> {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, ""),
     };
-    (word == "plugin").then_some(rest.trim())
+    matches!(word, "plugin" | "plugins").then_some(rest.trim())
 }
 
 fn print_list() {
@@ -165,4 +169,60 @@ fn print_help() {
     println!("  /plugin enable|disable <name>       toggle plugin loading");
     println!("  /plugin info <name>                 show plugin details");
     println!("  /plugin commands                    list plugin-provided commands");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_arguments_accepts_the_plugins_alias() {
+        for word in ["plugin", "plugins"] {
+            for prefix in ["/", ":"] {
+                let command = format!("{prefix}{word}");
+                assert_eq!(plugin_arguments(&command), Some(""), "{command}");
+                assert_eq!(
+                    plugin_arguments(&format!("{command} list")),
+                    Some("list"),
+                    "{command} list"
+                );
+                assert_eq!(
+                    plugin_arguments(&format!("{command}\tenable  demo \n")),
+                    Some("enable  demo"),
+                    "{command} keeps the argument bytes after the word"
+                );
+                assert_eq!(
+                    plugin_arguments(&format!("  {command}  info demo")),
+                    Some("info demo"),
+                    "leading and trailing whitespace is not part of the arguments"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_arguments_rejects_look_alike_words() {
+        for input in [
+            "/plug",
+            "/pluginx list",
+            "/plugins-extra",
+            "/plugin-name:cmd",
+            "plugin list",
+            ":plugins/",
+            "",
+            "/tmp/plugin",
+        ] {
+            assert_eq!(plugin_arguments(input), None, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn plugins_alias_reaches_the_handler_without_touching_plugin_state() {
+        // `help` and an unknown subcommand only print, so the test never
+        // installs, removes, or toggles anything on the host.
+        assert!(try_handle_plugin_command("/plugins help").unwrap());
+        assert!(try_handle_plugin_command(":plugins nope").unwrap());
+        assert!(!try_handle_plugin_command("/plug").unwrap());
+        assert!(!try_handle_plugin_command("/pluginx list").unwrap());
+    }
 }

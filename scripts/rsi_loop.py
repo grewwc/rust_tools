@@ -16,7 +16,10 @@ State machine (one iteration)
   PREFLIGHT   read-only; fails closed (see below)
   CANDIDATE   isolated clone under measurement/loop/<stamp>/isolate,
               patch applied there, full candidate delta saved as
-              candidate.diff (`git diff --cached --binary <main HEAD>`)
+              candidate.diff (`git diff --cached --binary <main HEAD>`);
+              an empty candidate.diff ends the iteration here as
+              INCONCLUSIVE (exit 3, aborted_in candidate): both sides are
+              the same source, so nothing is built, replayed or compared
   BUILD       `cargo build --release` inside the isolate; log in build.log
   MEASURE     two replays with identical corpus, timeout, model and agent:
               baseline (main tree binary) and candidate (isolated binary)
@@ -52,7 +55,11 @@ Guardrails (enforced in code, each pinned by a --selftest check)
   the iteration. HEAD is re-checked at the end.
 - decisions: derived from the `--ab` exit code alone; 2 and 3 (and any
   unknown code) are never KEEP. A replay run that exits non-zero makes the
-  iteration INVALID before `--ab` is consulted.
+  iteration INVALID before `--ab` is consulted. Source identity is judged
+  by the source delta (HEAD + candidate.diff sha + rsi_replay.py sha +
+  corpus tasks sha, recorded as `source_identity`), never by binary bytes:
+  an empty candidate.diff is INCONCLUSIVE before any build or replay, and
+  the binary shas are recorded but never compared.
 - apply: off by default; refused unless the decision is KEEP and the main
   tree has no change at all outside measurement/loop/.
 
@@ -88,9 +95,10 @@ Honest limits
   rounds would fold the treatment effect into the tolerance and could hide a
   real regression.
 - `--expect-diff` names the fingerprint keys the hardened `rsi_replay.py`
-  accepts (`binary_sha256,head` by default: the candidate has another binary
-  and may sit on another commit). This driver never reads the A/B report's
-  internals to decide; the exit code alone is the verdict.
+  accepts (`binary_sha256,head` by default: the candidate is built in
+  another target dir, so the same source yields other bytes, and it may sit
+  on another commit). This driver never reads the A/B report's internals to
+  decide; the exit code alone is the verdict.
 """
 
 from __future__ import annotations
@@ -134,6 +142,8 @@ SCHEMA = "rsi_loop.v1"
 BUILD_INPUT_PREFIXES = ("src/", "crates/", "Cargo.toml", "build.rs", ".cargo/", "rust-toolchain")
 DECISIONS = {0: "KEEP", 1: "REJECT", 2: "INVALID", 3: "INCONCLUSIVE"}
 EXIT_CODES = {"KEEP": 0, "REJECT": 1, "INVALID": 2, "INCONCLUSIVE": 3, "ABORT": 2}
+# sha256 of zero bytes: a candidate.diff of this digest carries no source delta.
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 # git subcommands this driver refuses everywhere, whatever the cwd.
 GIT_NEVER = {"commit", "push", "reset", "stash", "rebase", "merge", "revert", "restore", "switch",
@@ -372,6 +382,34 @@ def aggregate_verdicts(exit_codes):
     if all(decision == "KEEP" for decision in decisions):
         return "KEEP"
     return "INCONCLUSIVE"
+
+
+def empty_candidate_diff(diff_sha256):
+    """True when candidate.diff is zero bytes: the candidate carries no source
+    delta over HEAD, whatever bytes its binary has."""
+    return diff_sha256 == EMPTY_SHA256
+
+
+def empty_diff_reason(diff_sha256, head):
+    """Why an empty candidate.diff is INCONCLUSIVE and not a verdict."""
+    return (f"candidate.diff is empty (0 bytes, sha256 {diff_sha256}): the candidate carries no source delta "
+            f"over HEAD {head[:12]}, so both sides are the same source and any measured difference would be "
+            "run-to-run noise with no change to attribute; stopped before the build and the replays, no A/B was run")
+
+
+def source_identity(head, diff_sha256, replay_sha256, corpus_tasks_sha256):
+    """What decides whether the two sides are the same source: the delta the
+    candidate carries over HEAD, plus the harness and the corpus (hence the
+    prompts) that shape a replay.
+
+    Binary bytes are deliberately absent: the same source built in another
+    target dir yields other bytes, so they are recorded
+    (baseline_binary_sha256, candidate_binary_sha256) and never judged.
+    `same_source` is None until candidate.diff exists.
+    """
+    return {"head": head, "candidate_diff_sha256": diff_sha256, "rsi_replay_sha256": replay_sha256,
+            "corpus_tasks_sha256": corpus_tasks_sha256,
+            "same_source": None if diff_sha256 is None else empty_candidate_diff(diff_sha256)}
 
 
 def noise_floor_path(target):
@@ -680,11 +718,19 @@ def execute(args, pre, plan, record):
                 break
             if step["kind"] == "candidate-diff":
                 text = git(*step["argv"][1:], cwd=step["cwd"])
-                with open(guard_write(os.path.join(stamp_dir, "candidate.diff")), "w", encoding="utf-8") as handle:
+                diff_path = os.path.join(stamp_dir, "candidate.diff")
+                with open(guard_write(diff_path), "w", encoding="utf-8") as handle:
                     handle.write(text)
-                record["candidate"]["diff_sha256"] = sha256_file(os.path.join(stamp_dir, "candidate.diff"))
+                record["candidate"]["diff_sha256"] = sha256_file(diff_path)
                 record["candidate"]["diff_paths"] = diff_paths(text)
-                print(f"+ {format_step(step)}    # -> {rel(os.path.join(stamp_dir, 'candidate.diff'))}", file=sys.stderr, flush=True)
+                print(f"+ {format_step(step)}    # -> {rel(diff_path)}", file=sys.stderr, flush=True)
+                if empty_candidate_diff(record["candidate"]["diff_sha256"]):
+                    # No source delta: both sides are the same source, so any
+                    # measured difference would be run-to-run noise. Stop here,
+                    # before the build and the replays spend anything.
+                    check_tree("candidate")
+                    raise Abort("candidate", empty_diff_reason(record["candidate"]["diff_sha256"], pre["head"]),
+                                decision="INCONCLUSIVE")
                 continue
             code = run_step(step)
             if step["phase"] == "build":
@@ -780,6 +826,8 @@ def ledger_line(args, pre, record):
         "candidate_commit": (candidate.get("commit") or {}).get("sha"),
         "candidate_diff_sha256": candidate.get("diff_sha256"),
         "head": pre["head"], "rsi_replay_sha256": pre["rsi_replay_sha256"],
+        "source_identity": source_identity(pre["head"], candidate.get("diff_sha256"), pre["rsi_replay_sha256"],
+                                           (pre.get("corpus") or {}).get("tasks_sha256")),
         "baseline_binary_sha256": (pre.get("baseline_binary") or {}).get("sha256"),
         "candidate_binary_sha256": (record.get("candidate_binary") or {}).get("sha256"),
         "baseline_run_dirs": record.get("runs", {}).get("baseline", []),
@@ -821,13 +869,20 @@ def finish(args, pre, record, dry_run):
 # Selftest
 # ---------------------------------------------------------------------------
 
+# What the fake answers to `git diff --cached --binary <head>`: a non-empty
+# delta, so an iteration reaches the build and the replays unless a test
+# passes diff_text="" to pin the empty-diff path.
+FAKE_DIFF = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-a\n+b\n"
+
+
 class FakeRun:
     """Stand-in for `run`: records every call, answers git / cargo / cp /
     rsi_replay.py from canned results and creates the files the driver later
     reads (candidate binary, rsi_ab.json, rsi_noise.json). No model call, no
     build, no real git."""
 
-    def __init__(self, status=None, statuses=None, ab_codes=(0,), run_codes=None, build_code=0, noise_code=0):
+    def __init__(self, status=None, statuses=None, ab_codes=(0,), run_codes=None, build_code=0, noise_code=0,
+                 diff_text=FAKE_DIFF):
         self.calls = []
         self.statuses = [list(statuses[0])] if statuses else [list(status or [])]
         if statuses:
@@ -836,6 +891,7 @@ class FakeRun:
         self.run_codes = dict(run_codes or {})
         self.build_code = build_code
         self.noise_code = noise_code
+        self.diff_text = diff_text
         self.head = "h" * 40
 
     def status(self):
@@ -853,6 +909,8 @@ class FakeRun:
                 return subprocess.CompletedProcess(argv, 0, ("c" * 40 if "--verify" in argv else self.head) + "\n", "")
             if sub == "log":
                 return subprocess.CompletedProcess(argv, 0, "0\n", "")
+            if sub == "diff":
+                return subprocess.CompletedProcess(argv, 0, self.diff_text, "")
             if sub == "clone":
                 os.makedirs(argv[-1], exist_ok=True)
             return subprocess.CompletedProcess(argv, 0, "", "")
@@ -921,6 +979,15 @@ def cmd_selftest():
     check("aggregate: any REJECT wins over INCONCLUSIVE, any INVALID wins over REJECT",
           aggregate_verdicts([0, 1]) == "REJECT" and aggregate_verdicts([1, 3]) == "REJECT"
           and aggregate_verdicts([1, 2]) == "INVALID" and aggregate_verdicts([0, 2]) == "INVALID")
+    check("empty diff: only the sha256 of zero bytes is an empty candidate.diff",
+          empty_candidate_diff(EMPTY_SHA256) and not empty_candidate_diff("ab" * 32) and not empty_candidate_diff(None)
+          and hashlib.sha256(b"").hexdigest() == EMPTY_SHA256)
+    check("source identity: same_source follows the delta alone, None until the diff exists; no binary key",
+          source_identity("h", EMPTY_SHA256, "r", "p")["same_source"] is True
+          and source_identity("h", "ab" * 32, "r", "p")["same_source"] is False
+          and source_identity("h", None, "r", "p")["same_source"] is None
+          and set(source_identity("h", EMPTY_SHA256, "r", "p"))
+          == {"head", "candidate_diff_sha256", "rsi_replay_sha256", "corpus_tasks_sha256", "same_source"})
     check("expect-diff: the default names fingerprint keys (no dotted form the CLI refuses)",
           EXPECT_DIFF == "binary_sha256,head" and "." not in EXPECT_DIFF)
     check("diff paths: read from diff --git headers",
@@ -1223,6 +1290,46 @@ def cmd_selftest():
               code == 0 and ledger[-1]["candidate_commit"] == "c" * 40 and len(checkouts) == 1
               and "--detach" in checkouts[0][0] and checkouts[0][0][-1] == "c" * 40
               and checkouts[0][1] == os.path.join(scratch, "commit", "isolate"))
+
+        # ---- Empty candidate diff: no source delta to attribute -----------
+        fake = FakeRun(diff_text="", ab_codes=[1])
+        code, fake, ledger, _, err = iterate(["--candidate-commit", "HEAD"], fake, "emptydiff")
+        line = ledger[-1]
+        check("empty diff: an empty candidate.diff is INCONCLUSIVE (exit 3) with no build, replay or --ab, nothing applied",
+              code == 3 and line["decision"] == "INCONCLUSIVE" and line["exit_code"] == 3
+              and line["aborted_in"] == "candidate" and line["applied"] is False
+              and line["candidate_diff_sha256"] == EMPTY_SHA256
+              and not [a for a, _ in fake.calls if a[0] == "cargo"]
+              and not calls_with(fake, "--run") and not calls_with(fake, "--ab") and not main_applies(fake))
+        check("empty diff: the record still carries the floor, the binary shas and the run lists as before",
+              line["noise_report_path"] == floor and line["noise_report_sha256"] == sha256_file(floor)
+              and line["baseline_binary_sha256"] == sha256_file(os.path.join(REPO_ROOT, BASELINE_BINARY))
+              and line["candidate_binary_sha256"] is None and line["baseline_run_dirs"] == []
+              and line["candidate_run_dirs"] == [] and line["ab_report_paths"] == []
+              and line["candidate_commit"] == "c" * 40 and line["head"] == fake.head
+              and os.path.isfile(os.path.join(scratch, "emptydiff", "candidate.diff"))
+              and os.path.getsize(os.path.join(scratch, "emptydiff", "candidate.diff")) == 0)
+        check("empty diff: the reason says the diff is empty, both sides are the same source and any delta is noise",
+              line["reasons"] == [empty_diff_reason(EMPTY_SHA256, fake.head)]
+              and "candidate.diff is empty" in line["reasons"][0] and "same source" in line["reasons"][0]
+              and "noise" in line["reasons"][0] and "decision: INCONCLUSIVE (exit 3)" in err)
+        check("empty diff: source identity is recorded from the delta, the harness and the corpus, never binary bytes",
+              line.get("source_identity") == {"head": fake.head, "candidate_diff_sha256": EMPTY_SHA256,
+                                              "rsi_replay_sha256": sha256_file(REPLAY),
+                                              "corpus_tasks_sha256": sha256_file(os.path.join(corpus, "tasks.jsonl")),
+                                              "same_source": True})
+        fake = FakeRun(diff_text="", ab_codes=[0])
+        code, fake, ledger, _, _ = iterate(["--candidate-commit", "HEAD", "--apply-on-keep", "--raise-power"], fake,
+                                           "emptyfull")
+        check("empty diff: --apply-on-keep and --raise-power change nothing (still exit 3, no replay, no apply)",
+              code == 3 and ledger[-1]["decision"] == "INCONCLUSIVE" and ledger[-1]["applied"] is False
+              and not calls_with(fake, "--run") and not calls_with(fake, "--ab") and not main_applies(fake))
+        fake = FakeRun(ab_codes=[1])
+        code, fake, ledger, _, _ = iterate(["--candidate-commit", "HEAD"], fake, "nonempty")
+        check("empty diff: a non-empty candidate.diff still reaches --ab and its verdict is honoured",
+              code == 1 and ledger[-1]["decision"] == "REJECT" and ledger[-1]["aborted_in"] is None
+              and ledger[-1].get("source_identity", {}).get("same_source") is False
+              and len(calls_with(fake, "--run")) == 2 and len(calls_with(fake, "--ab")) == 1)
 
         # ---- Usage ---------------------------------------------------------
         def exit_code_of(argv):

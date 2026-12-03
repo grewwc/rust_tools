@@ -10951,6 +10951,11 @@ function desktopModelArguments(context, sources) {
 const DESKTOP_SKILL_SUBCOMMANDS = ["list", "current", "use", "pin", "unpin", "help"];
 const DESKTOP_SKILL_NAME_COMMANDS = ["use", "pin", "unpin", "select", "switch"];
 const DESKTOP_SKILL_CLOSED_COMMANDS = ["list", "ls", "current", "cur", "help", "h", "--help"];
+// Web `/plugin` subcommands come from the catalog usage (`PLUGIN_USAGE` in
+// `serve/commands.rs`). Only these operations take an installed plugin name,
+// which `GET /plugins` supplies; `list`, `install`, `commands`, and `help`
+// own the rest of their line.
+const DESKTOP_PLUGIN_NAME_COMMANDS = ["remove", "uninstall", "enable", "disable", "info"];
 // Name-valued arguments use prefix + fuzzy ranking (terminal parity) and skip
 // names already consumed on the line, case-insensitively.
 function desktopNameCandidates(context, values) {
@@ -11134,6 +11139,8 @@ function desktopRemoteCommandSource(context) {
     return sid ? "/sessions/" + encodeURIComponent(sid) + "/cd-candidates?frag=" + encodeURIComponent(context.query) : null;
   }
   const name = context.command?.name.toLowerCase();
+  if ((name === "plugin" || name === "plugins") && context.index === 1
+      && DESKTOP_PLUGIN_NAME_COMMANDS.includes(context.args[0]?.toLowerCase())) return "/plugins";
   return (name === "use" || name === "subagent") && /\bbackend\b/.test(context.command.usage)
     && context.index === 1 && context.args[0] === "traecli" ? "/subagent-models" : null;
 }
@@ -11148,7 +11155,7 @@ function desktopRemoteCommandCandidates(context, url) {
       const data = await (await api(url)).json();
       if (desktopCompletion.request !== request || desktopCompletion.epoch !== request.epoch
           || promptComposing || !desktopSnapshotCurrent(request)) return;
-      const list = context.kind === "directory" ? data.candidates : data.models;
+      const list = context.kind === "directory" ? data.candidates : url === "/plugins" ? data.plugins : data.models;
       const seen = new Set();
       request.candidates = (Array.isArray(list) ? list : []).filter((value) => {
         if (typeof value !== "string" || !value || /[\r\n]/.test(value) || seen.has(value)) return false;

@@ -1,0 +1,30 @@
+{
+  "problems": [],
+  "warnings": [],
+  "head": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+  "status_outside_loop": [],
+  "dirty_build_inputs": [],
+  "rsi_replay_sha256": "accf263e5e6e727d28ce293cdd5f08c8e149199081146bb8ba1cc525873ee9b9",
+  "corpus": {
+    "dir": "measurement/corpus",
+    "tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1"
+  },
+  "noise": {
+    "path": "measurement/noise/rsi_noise.json",
+    "abs": "/data00/home/wangwenchao.129/rust_tools/measurement/noise/rsi_noise.json",
+    "sha256": "8c423694bbb88c35461bf240e8412e4f5f979c1d003d41ad5af834e3b9c9056b"
+  },
+  "baseline_binary": {
+    "path": "target/release/a",
+    "sha256": "0c6a6034d034f0c42e4c4fc5de1fe287ba00932eb2ad560611a600fd14fea25c",
+    "mtime": "2026-12-02T20:31:51.863689"
+  },
+  "candidate": {
+    "patch": null,
+    "commit": {
+      "rev": "HEAD",
+      "sha": "9e24a35d5827e10f7c9124a0caf0d66709ba68de"
+    },
+    "base": "9e24a35d5827e10f7c9124a0caf0d66709ba68de"
+  }
+}

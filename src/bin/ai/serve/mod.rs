@@ -2443,6 +2443,7 @@ pub(in crate::ai) async fn run_serve(
         .route("/skills", get(list_skills))
         .route("/agents", get(list_agents))
         .route("/commands", get(list_commands))
+        .route("/plugins", get(list_plugins))
         .route("/sessions/{id}/cd", post(post_session_cd))
         .route(
             "/sessions/{id}/cd-candidates",

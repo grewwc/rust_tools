@@ -10,14 +10,14 @@
           "list",
           "enable"
         ],
-        "description": "list: show unloaded available tools plus group shortcuts; enable: activate tools or a whole group for subsequent calls."
+        "description": "The operation to run: 'list' or 'enable'."
       },
       "tools": {
         "type": "array",
         "items": {
           "type": "string"
         },
-        "description": "Tool names to enable, or group names (expanded to their members). Required for 'enable'."
+        "description": "Tool names to enable, or group names. Required for 'enable'."
       }
     },
     "required": [

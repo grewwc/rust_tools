@@ -1,0 +1,374 @@
+{
+  "schema": "rsi_replay.v0",
+  "generated_at": "2026-12-02T12:38:26.454551+00:00",
+  "corpus": {
+    "dir": "measurement/corpus",
+    "tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+    "manifest_sha256": "59bf34ccc59128d92d2b2fe845ef9dc0b1a7c6ea745fcf56be097a3123e87e1e",
+    "manifest_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1"
+  },
+  "binary": {
+    "a_cmd": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate/target/release/a",
+    "path": "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate/target/release/a",
+    "rel": "measurement/loop/20261202-203154/isolate/target/release/a",
+    "sha256": "75f717301f63cffe94021d04a48e32b74e1a226a544b44a06ce281095a37f3c1",
+    "mtime": "2026-12-02T12:33:51.437886+00:00"
+  },
+  "rsi_cmd": "scripts/rsi.sh",
+  "isolate": {
+    "kind": "git-clone-detached-head",
+    "head": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+    "branch": "feat/2026-11-30-prompt-optimization",
+    "cargo_target_dir": "inside the isolate"
+  },
+  "agent": {
+    "model": null,
+    "agent": null
+  },
+  "timeout_seconds": 600,
+  "baseline_turn": null,
+  "tasks": [
+    {
+      "task_id": "rsi-day-2d5922a0",
+      "tier": "day",
+      "verdict": "replay",
+      "session_id": "rsi-replay-rsi-day-2d5922a0-20261202-203154-candidate-r1",
+      "prompt_sha256": "03e27fa20f0c4b7aaa6c699e51909a49f99ab6e29e92e23a28d357fa30e1bd69",
+      "isolate": {
+        "kind": "git-clone-detached-head",
+        "head": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+        "clean_before": true,
+        "status_after": [],
+        "mutated": false,
+        "removed": true
+      },
+      "command": [
+        "/data00/home/wangwenchao.129/rust_tools/measurement/loop/20261202-203154/isolate/target/release/a",
+        "--session",
+        "rsi-replay-rsi-day-2d5922a0-20261202-203154-candidate-r1",
+        "<prompt sha256 03e27fa20f0c4b7a>"
+      ],
+      "exit_code": 0,
+      "wall_seconds": 531.4,
+      "timed_out": false,
+      "replay": {
+        "schema": "rsi_signals.v0",
+        "session_totals": {
+          "requests": 17,
+          "responses": 17,
+          "request_errors": 0,
+          "request_failures": 0,
+          "prompt_tokens": 1023677,
+          "cached_prompt_tokens": 794112,
+          "completion_tokens": 39639,
+          "reasoning_tokens": 30863,
+          "tool_calls": 27,
+          "checks": {
+            "success": 0,
+            "failure": 0,
+            "running": 0,
+            "unknown": 0
+          },
+          "mutations": {
+            "write": 0,
+            "delete": 0
+          },
+          "tasks": {
+            "total": 0,
+            "integrated": 0
+          },
+          "unscoped_turn0_records": 34
+        },
+        "turns": [],
+        "warnings": [
+          "missing /home/wangwenchao.129/.history_file.sessions/rsi-replay-rsi-day-2d5922a0-20261202-203154-candidate-r1.assets/mutation_log.jsonl",
+          "missing /home/wangwenchao.129/.history_file.sessions/rsi-replay-rsi-day-2d5922a0-20261202-203154-candidate-r1.assets/context-checkpoints/task-evidence.sqlite"
+        ],
+        "sources": {
+          "stream_outcomes": {
+            "lines": 34,
+            "rotated": false
+          },
+          "mutation_log": {
+            "lines": 0,
+            "mutations": 0,
+            "checks": 0
+          },
+          "task_evidence": {
+            "present": false,
+            "rows": 0
+          }
+        }
+      },
+      "provenance": {
+        "sqlite": ".history_file.sessions/rsi-replay-rsi-day-2d5922a0-20261202-203154-candidate-r1.sqlite",
+        "models": [
+          "deepseek-v4.1-flash-opencode"
+        ],
+        "meta": {
+          "turn_seq": "1",
+          "session_cwd": "/tmp/rsi-replay-rsi-day-2d5922a0-ji2q5q92/rsi-day-2d5922a0"
+        },
+        "roles": {
+          "assistant": 16,
+          "internal_note": 2,
+          "tool": 27,
+          "user": 1
+        },
+        "tool_names": {
+          "execute_command": 12,
+          "read_file": 15
+        },
+        "session_tool_used": false
+      },
+      "baseline": {
+        "frozen": {
+          "cached_prompt_tokens": 5778176,
+          "checks": {
+            "failure": 0,
+            "running": 6,
+            "success": 3,
+            "unknown": 3
+          },
+          "completion_tokens": 131598,
+          "mutations": {
+            "delete": 0,
+            "write": 0
+          },
+          "prompt_tokens": 8200571,
+          "reasoning_tokens": 96392,
+          "request_errors": 0,
+          "request_failures": 1,
+          "requests": 117,
+          "responses": 115,
+          "tasks": {
+            "integrated": 12,
+            "total": 13
+          },
+          "tool_calls": 124,
+          "unscoped_turn0_records": 2
+        },
+        "frozen_generated_at": "2026-12-02T07:43:40.333270879+00:00"
+      },
+      "deltas": [
+        {
+          "metric": "requests",
+          "baseline": 117,
+          "replay": 17,
+          "delta": -100,
+          "delta_pct": -85.5,
+          "direction": "lower",
+          "favors": "replay"
+        },
+        {
+          "metric": "responses",
+          "baseline": 115,
+          "replay": 17,
+          "delta": -98,
+          "delta_pct": -85.2,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "request_errors",
+          "baseline": 0,
+          "replay": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "direction": "lower",
+          "favors": "equal"
+        },
+        {
+          "metric": "request_failures",
+          "baseline": 1,
+          "replay": 0,
+          "delta": -1,
+          "delta_pct": -100.0,
+          "direction": "lower",
+          "favors": "replay"
+        },
+        {
+          "metric": "prompt_tokens",
+          "baseline": 8200571,
+          "replay": 1023677,
+          "delta": -7176894,
+          "delta_pct": -87.5,
+          "direction": "lower",
+          "favors": "replay"
+        },
+        {
+          "metric": "cached_prompt_tokens",
+          "baseline": 5778176,
+          "replay": 794112,
+          "delta": -4984064,
+          "delta_pct": -86.3,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "completion_tokens",
+          "baseline": 131598,
+          "replay": 39639,
+          "delta": -91959,
+          "delta_pct": -69.9,
+          "direction": "lower",
+          "favors": "replay"
+        },
+        {
+          "metric": "reasoning_tokens",
+          "baseline": 96392,
+          "replay": 30863,
+          "delta": -65529,
+          "delta_pct": -68.0,
+          "direction": "lower",
+          "favors": "replay"
+        },
+        {
+          "metric": "tool_calls",
+          "baseline": 124,
+          "replay": 27,
+          "delta": -97,
+          "delta_pct": -78.2,
+          "direction": "lower",
+          "favors": "replay"
+        },
+        {
+          "metric": "checks.success",
+          "baseline": 3,
+          "replay": 0,
+          "delta": -3,
+          "delta_pct": -100.0,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "checks.failure",
+          "baseline": 0,
+          "replay": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "direction": "lower",
+          "favors": "equal"
+        },
+        {
+          "metric": "checks.running",
+          "baseline": 6,
+          "replay": 0,
+          "delta": -6,
+          "delta_pct": -100.0,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "checks.unknown",
+          "baseline": 3,
+          "replay": 0,
+          "delta": -3,
+          "delta_pct": -100.0,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "mutations.write",
+          "baseline": 0,
+          "replay": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "direction": "lower",
+          "favors": "equal"
+        },
+        {
+          "metric": "mutations.delete",
+          "baseline": 0,
+          "replay": 0,
+          "delta": 0,
+          "delta_pct": null,
+          "direction": "lower",
+          "favors": "equal"
+        },
+        {
+          "metric": "tasks.total",
+          "baseline": 13,
+          "replay": 0,
+          "delta": -13,
+          "delta_pct": -100.0,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "tasks.integrated",
+          "baseline": 12,
+          "replay": 0,
+          "delta": -12,
+          "delta_pct": -100.0,
+          "direction": "neutral",
+          "favors": "n/a"
+        },
+        {
+          "metric": "unscoped_turn0_records",
+          "baseline": 2,
+          "replay": 34,
+          "delta": 32,
+          "delta_pct": 1600.0,
+          "direction": "neutral",
+          "favors": "n/a"
+        }
+      ],
+      "tally": {
+        "replay": 6,
+        "baseline": 0,
+        "equal": 4
+      }
+    }
+  ],
+  "main_repo": {
+    "status_before": [
+      "?? measurement/loop/20261202-203154/"
+    ],
+    "status_after": [
+      "?? measurement/loop/20261202-203154/"
+    ],
+    "status_unchanged": true,
+    "worktrees_before": [
+      "worktree /data00/home/wangwenchao.129/rust_tools",
+      "HEAD 9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+      "branch refs/heads/feat/2026-11-30-prompt-optimization",
+      "worktree /data00/home/wangwenchao.129/rust_tools/bin/.release-sources/agent-evidence-b68a1a14",
+      "HEAD b68a1a147e4760f4393da643e202dc9f4fd4b8a3",
+      "detached",
+      "worktree /tmp/audit-92ffd14",
+      "HEAD 92ffd14c48f4234c20d26ee5ba69d2353832cb26",
+      "detached",
+      "worktree /tmp/rt-head-baseline2",
+      "HEAD 467d991bb9b86a03810efb7d11a112cc3b20e426",
+      "detached",
+      "worktree /tmp/rt_head_0b7fe95f",
+      "HEAD 0b7fe95ff5bbaf15d6e46f95f47ec0845f880a63",
+      "detached"
+    ],
+    "worktrees_after": [
+      "worktree /data00/home/wangwenchao.129/rust_tools",
+      "HEAD 9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+      "branch refs/heads/feat/2026-11-30-prompt-optimization",
+      "worktree /data00/home/wangwenchao.129/rust_tools/bin/.release-sources/agent-evidence-b68a1a14",
+      "HEAD b68a1a147e4760f4393da643e202dc9f4fd4b8a3",
+      "detached",
+      "worktree /tmp/audit-92ffd14",
+      "HEAD 92ffd14c48f4234c20d26ee5ba69d2353832cb26",
+      "detached",
+      "worktree /tmp/rt-head-baseline2",
+      "HEAD 467d991bb9b86a03810efb7d11a112cc3b20e426",
+      "detached",
+      "worktree /tmp/rt_head_0b7fe95f",
+      "HEAD 0b7fe95ff5bbaf15d6e46f95f47ec0845f880a63",
+      "detached"
+    ],
+    "worktrees_unchanged": true
+  },
+  "summary": {
+    "tasks": 1,
+    "with_signals": 1,
+    "timed_out": 0,
+    "total_wall_seconds": 531.4
+  }
+}

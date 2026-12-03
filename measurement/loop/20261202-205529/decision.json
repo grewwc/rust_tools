@@ -1,0 +1,31 @@
+{
+  "schema": "rsi_loop.v1",
+  "stamp": "20261202-205529",
+  "candidate_patch_sha256": null,
+  "candidate_commit": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+  "candidate_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "head": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+  "rsi_replay_sha256": "accf263e5e6e727d28ce293cdd5f08c8e149199081146bb8ba1cc525873ee9b9",
+  "source_identity": {
+    "head": "9e24a35d5827e10f7c9124a0caf0d66709ba68de",
+    "candidate_diff_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "rsi_replay_sha256": "accf263e5e6e727d28ce293cdd5f08c8e149199081146bb8ba1cc525873ee9b9",
+    "corpus_tasks_sha256": "3520925595be39fc0937a067594b7a119f3876dca7277ffb8b20a275377679c1",
+    "same_source": true
+  },
+  "baseline_binary_sha256": "0c6a6034d034f0c42e4c4fc5de1fe287ba00932eb2ad560611a600fd14fea25c",
+  "candidate_binary_sha256": null,
+  "baseline_run_dirs": [],
+  "candidate_run_dirs": [],
+  "noise_report_path": "measurement/noise/rsi_noise.json",
+  "noise_report_sha256": "8c423694bbb88c35461bf240e8412e4f5f979c1d003d41ad5af834e3b9c9056b",
+  "ab_report_paths": [],
+  "decision": "INCONCLUSIVE",
+  "exit_code": 3,
+  "aborted_in": "candidate",
+  "reasons": [
+    "candidate.diff is empty (0 bytes, sha256 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855): the candidate carries no source delta over HEAD 9e24a35d5827, so both sides are the same source and any measured difference would be run-to-run noise with no change to attribute; stopped before the build and the replays, no A/B was run"
+  ],
+  "wall_seconds": 0.8,
+  "applied": false
+}

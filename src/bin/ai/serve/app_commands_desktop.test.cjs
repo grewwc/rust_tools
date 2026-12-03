@@ -55,7 +55,7 @@ function node(tag = "div") {
   });
   return element;
 }
-function harness({ width = 701, catalog = commands, media = "known", respond, skills = [
+function harness({ width = 701, catalog = commands, media = "known", respond, plugins = ["alpha", "beta-plugin"], skills = [
   { name: "review" }, { name: "release" }, { name: "中文🚀" }, { name: "wwc_skill_sync" },
 ] } = {}) {
   const prompt = node("textarea"), elements = { prompt, cmdmenu: node(), cmdoptions: node(), cmdempty: node() };
@@ -103,7 +103,7 @@ function harness({ width = 701, catalog = commands, media = "known", respond, sk
     api: async (url, opts) => {
       calls.push([url, opts]);
       const body = url === "/commands" ? catalog : respond ? await respond(url) :
-        url === "/skills" ? skills : url === "/subagent-models" ? { models: ["worker-one", "worker-two"] } : { candidates: ["src/", "scripts/"] };
+        url === "/skills" ? skills : url === "/plugins" ? { plugins } : url === "/subagent-models" ? { models: ["worker-one", "worker-two"] } : { candidates: ["src/", "scripts/"] };
       return { json: async () => body };
     },
     setPromptValue(value) { if (context.promptComposing) return false; effects.push(["value", value]); prompt.value = value; return true; },
@@ -358,6 +358,68 @@ test("parameter sources never add commands outside GET /commands", async () => {
   const h = await ready({ catalog: [commands[0]] }); h.type("/skills re");
   assert.equal(h.elements.cmdmenu.hidden, true); assert.equal(h.key("Tab").prevented, undefined);
   h.type("/cd s"); await settle(); assert.equal(h.calls.length, 1);
+});
+// Mirrors `PLUGIN_USAGE` in `serve/commands.rs`.
+const pluginUsage = "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
+const pluginCatalog = ["plugin", "plugins"].map((name) => ({ name, usage: pluginUsage, description: "List, install, or manage plugins" }));
+const pluginCalls = (h) => h.calls.filter(([url]) => url === "/plugins").length;
+test("desktop /plu offers the plugin aliases in catalog order", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plu");
+  assert.deepEqual(candidates(h), ["/plugin", "/plugins"]);
+  assert.equal(h.elements.cmdempty.hidden, true);
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin ");
+  h.type("/plugins"); h.key("Enter"); assert.equal(h.prompt.value, "/plugins ");
+  assert.equal(pluginCalls(h), 0, "a first-token match never fetches names");
+});
+test("desktop /plugin offers every subcommand literal from the usage", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plugin ");
+  assert.deepEqual(candidates(h), ["list", "install", "remove", "uninstall", "enable", "disable", "info", "commands", "help"]);
+  assert.equal(candidates(h).includes("name"), false, "the metavar is never offered");
+  h.type("/plugin un"); h.key("Tab"); assert.equal(h.prompt.value, "/plugin uninstall ");
+  h.type("/plugins en"); h.key("Enter"); assert.equal(h.prompt.value, "/plugins enable ");
+  h.type(":plugin hel"); h.key("Tab"); assert.equal(h.prompt.value, ":plugin help ");
+  assert.equal(pluginCalls(h), 0);
+});
+test("desktop /plugin closed subcommands offer nothing further", async () => {
+  const h = await ready({ catalog: pluginCatalog });
+  for (const line of ["/plugin list ", "/plugin install ", "/plugins commands ", "/plugin help "]) {
+    h.type(line); assert.deepEqual(candidates(h), [], line); assert.equal(h.elements.cmdempty.hidden, false, line);
+    assert.equal(h.key("Tab").prevented, undefined, line); assert.equal(h.prompt.value, line);
+  }
+  assert.equal(pluginCalls(h), 0);
+});
+test("desktop /plugin name operations fetch installed plugins once and cycle them", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plugin remove ");
+  assert.equal(h.elements.cmdmenu.hidden, false, "the menu opens before the names arrive");
+  await settle();
+  assert.equal(h.calls[1][0], "/plugins");
+  assert.deepEqual(candidates(h), ["alpha", "beta-plugin"]);
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin remove alpha ");
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin remove beta-plugin ");
+  assert.equal(pluginCalls(h), 1, "cycling reuses the fetched names");
+});
+test("desktop /plugin name operations fuzzy-match and stop after a typed name", async () => {
+  const h = await ready({ catalog: pluginCatalog });
+  h.type("/plugins enable be"); await settle();
+  assert.deepEqual(candidates(h), ["beta-plugin"]);
+  h.key("Enter"); assert.equal(h.prompt.value, "/plugins enable beta-plugin ");
+  h.type("/plugin info alpha "); await settle();
+  assert.deepEqual(candidates(h), [], "a second name position completes nothing");
+  assert.equal(pluginCalls(h), 1);
+});
+test("desktop /plugin names require the command in the server catalog", async () => {
+  const h = await ready({ catalog: [commands[0]] }); h.type("/plugin remove al"); await settle();
+  assert.equal(h.elements.cmdmenu.hidden, true); assert.equal(h.calls.length, 1);
+  assert.equal(h.key("Tab").prevented, undefined); assert.equal(h.prompt.value, "/plugin remove al");
+});
+test("desktop /plugin name completion tolerates a failed or malformed plugin list", async () => {
+  const failing = await ready({ catalog: pluginCatalog, respond: () => { throw new Error("offline"); } });
+  failing.type("/plugin disable "); await settle();
+  assert.equal(failing.elements.cmdmenu.hidden, false); assert.deepEqual(candidates(failing), []);
+  assert.equal(failing.key("Tab").prevented, undefined); assert.equal(failing.prompt.value, "/plugin disable ");
+  const malformed = await ready({ catalog: pluginCatalog, respond: () => ({ plugins: ["alpha", "", 42, "alpha", "a\nb"] }) });
+  malformed.type("/plugin disable "); await settle();
+  assert.deepEqual(candidates(malformed), ["alpha"]);
 });
 test("cd fetches session candidates once and cycles directory replacements", async () => {
   const h = await ready(); h.type("/cd s"); await settle();
