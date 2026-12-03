@@ -3514,9 +3514,58 @@ function loadHistoryReader(c) {
 }
 
 function loadStaleReload(c) {
-  loadHistoryReader(c);
+  if (typeof c.readHistorySnapshot !== "function") loadHistoryReader(c);
   vm.runInContext(script.slice(script.indexOf("async function reloadStale()"), script.indexOf("// A restart can end a turn")), c);
 }
+
+for (const paged of [false, true]) test(`stale poll keeps the original desktop prompt (${paged ? "older history loaded" : "202 rows"})`, async () => {
+  const messages = [{ role: "user", content: "Original question", message_id: 1 }];
+  for (let i = 1; i < (paged ? 820 : 202); i++) {
+    messages.push({ role: "tool", content: "step " + i, message_id: i + 1 });
+  }
+  const h = retainedHistoryHarness(messages, { phone: false }), c = h.c, responses = [];
+  Object.assign(c, {
+    staleSession: "s", staleBusy: false, STALE_FOLLOW_TRIES: 300,
+    pollConfirm: async () => true,
+    async api(url) {
+      const limit = Number(new URL(url, "https://server").searchParams.get("limit"));
+      const rows = messages.slice(-limit);
+      responses.push(rows.length);
+      return { headers: { get: () => String(messages.length) }, json: async () => rows };
+    },
+  });
+  vm.runInContext(script.slice(script.indexOf("function histKey("), script.indexOf("// The prompt list mirrors")), c);
+  vm.runInContext(script.slice(script.indexOf("async function loadOlderHistory()"), script.indexOf("// Minimal DOM harnesses mount the transcript")), c);
+  loadStaleReload(c);
+  await c.loadHistory();
+  if (paged) {
+    assert.equal(h.root.querySelector(".msg.user"), null, "the initial window excludes row 0");
+    await c.loadOlderHistory();
+  }
+  const prompt = h.root.querySelector(".msg.user");
+  assert.equal(prompt?.textContent, "Original question");
+  const keys = [...c.historyKeys];
+  assert.equal(keys.length, messages.length);
+
+  await c.reloadStale();
+  assert.equal(responses.at(-1), 201, "the first stale snapshot omits row 0");
+  assert.equal(h.root.querySelector(".msg.user"), prompt, "a shorter poll must keep the mounted prompt");
+  assert.deepEqual([...c.historyKeys], keys);
+
+  // The paged case also covers a burst that leaves no overlap in the probe.
+  if (paged) for (let i = 0; i < 201; i++) {
+    messages.push({ role: "tool", content: "new step " + i, message_id: messages.length + 1 });
+  }
+  messages.push({ role: "assistant", content: "Final answer", message_id: messages.length + 1 });
+  const before = responses.length;
+  await c.reloadStale();
+  assert.deepEqual(responses.slice(before), paged ? [201, 403] : [201]);
+  assert.equal(h.root.querySelector(".msg.user"), prompt);
+  assert.deepEqual([...c.historyKeys.slice(0, keys.length)], keys);
+  assert.equal(c.historyKeys.length, messages.length);
+  assert.equal(c.lastMsgCount, messages.length);
+  assert.equal(h.root.querySelector(".msg.asst.md")?.textContent, "Final answer");
+});
 
 for (const running of [true, null, false]) test(`assistant-ending stale history resolves only on an idle server poll (running=${running})`, async () => {
   const h = attachmentHarness(), c = h.c, elements = runningComposer(c);
@@ -3831,7 +3880,8 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
     },
     ...(!realHistory ? {
       async loadHistory(snapshot) {
-        histories.push(snapshot || await c.readHistorySnapshot("/sessions/s/history?limit=801"));
+        const limit = snapshot?.appendOnly && c.historySession === c.sessionId ? 201 : 801;
+        histories.push(Array.isArray(snapshot?.messages) ? snapshot : await c.readHistorySnapshot("/sessions/s/history?limit=" + limit));
         c.historySession = c.sessionId;
       },
       armHistoryFollow() {},
@@ -3883,6 +3933,101 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
     settle: () => new Promise(setImmediate),
   };
 }
+
+for (const mode of ["idle autosync", "paged idle autosync", "remote completion"]) {
+  test(`automatic history preserves the mounted prompt (${mode})`, async () => {
+    const h = weakNetworkHarness({ realHistory: true }), c = h.c;
+    const paged = mode === "paged idle autosync", completion = mode === "remote completion";
+    const messages = [{ role: "user", content: "Original question", message_id: 1 }];
+    const push = (role, content) => messages.push({ role, content, message_id: messages.length + 1 });
+    while (messages.length < (paged ? 820 : 800)) push("tool", "step " + messages.length);
+    let remote = "";
+    c.isPhoneLayout = () => false;
+    c.startStaleFollow = () => {}; // Isolate completion from the concurrent stale poll.
+    h.route("/sessions/s/confirm", () => h.reply({ running: false, remote }));
+    h.route("/sessions/s/history", ({ search }) => {
+      const limit = Number(new URLSearchParams(search).get("limit"));
+      assert.ok(limit > 0);
+      return { ...h.reply(messages.slice(-limit)), headers: { get: () => String(messages.length) } };
+    });
+    assert.equal(await c.pollConfirm(), false);
+    await c.loadHistory();
+    if (paged) {
+      assert.equal(h.root.querySelector(".msg.user"), null);
+      const start = script.indexOf("async function loadOlderHistory()");
+      vm.runInContext(script.slice(start, script.indexOf("// Minimal DOM harnesses mount the transcript", start)), c);
+      await c.loadOlderHistory();
+    }
+    const prompt = h.root.querySelector(".msg.user"), keys = [...c.historyKeys];
+    assert.equal(prompt?.textContent, "Original question");
+    assert.equal(keys.length, messages.length);
+    const before = h.reads("/sessions/s/history").length;
+
+    // With no observed running sample, only the idle foreground wake sees the turn.
+    // For observed completions, two small turns and a burst exercise both limits.
+    for (const [i, added] of (completion ? [2, 2, 650] : [2]).entries()) {
+      if (completion) {
+        remote = "42";
+        assert.equal(await c.pollConfirm(), true);
+      }
+      push("user", "Follow-up " + i);
+      for (let j = 0; j < added - 2; j++) push("tool", "new step " + j);
+      const answer = "Final answer " + i;
+      push("assistant", answer);
+      remote = "";
+      if (completion) assert.equal(await c.pollConfirm(), false);
+      else await c.resumeSync(false, false);
+      assert.ok(h.root.querySelector(".msg.user") === prompt, "the original prompt node survives");
+      assert.deepEqual([...c.historyKeys.slice(0, keys.length)], keys);
+      assert.equal(c.historyKeys.length, messages.length);
+      assert.equal(h.root.querySelectorAll(".msg.asst.md").at(-1)?.textContent, answer);
+    }
+    assert.deepEqual(h.reads("/sessions/s/history").slice(before).map(({ search }) => search),
+      (completion ? [201, 201, 201, 801] : [201]).map((limit) => "?limit=" + limit));
+  });
+}
+
+for (const size of [4, 800]) test(`idle autosync applies an authoritative external rewind (${size} mounted rows)`, async () => {
+  const h = weakNetworkHarness({ realHistory: true }), c = h.c;
+  const messages = Array.from({ length: size }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", content: "message " + i, message_id: i + 1,
+  }));
+  let hasTotal = true;
+  c.isPhoneLayout = () => false;
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  h.route("/sessions/s/history", ({ search }) => {
+    const limit = Number(new URLSearchParams(search).get("limit"));
+    return { ...h.reply(messages.slice(-limit)), headers: { get: () => hasTotal ? String(messages.length) : null } };
+  });
+  assert.equal(await c.pollConfirm(), false);
+  await c.loadHistory();
+  const keys = [...c.historyKeys], prompt = h.root.querySelector(".msg.user");
+  assert.equal(keys.length, size);
+  const before = h.reads("/sessions/s/history").length;
+
+  const remaining = size === 4 ? 2 : size - 1;
+  messages.length = remaining;
+  if (size === 4) {
+    hasTotal = false;
+    await c.resumeSync(false, false);
+    assert.deepEqual([...c.historyKeys], keys, "a shorter uncounted tail does not prove a rewind");
+    hasTotal = true;
+  }
+  await c.resumeSync(false, false);
+  assert.equal(c.canonicalHistoryTotal, remaining);
+  assert.deepEqual([...c.historyKeys], keys.slice(0, remaining));
+  assert.ok(h.root.querySelector(".msg.user") === prompt, "the surviving prompt node remains mounted");
+
+  if (size === 4) {
+    messages.length = 0;
+    await c.resumeSync(false, false);
+    assert.equal(c.canonicalHistoryTotal, 0, "a reported zero is authoritative, not a missing total");
+    assert.deepEqual([...c.historyKeys], []);
+    assert.equal(h.root.querySelector(".msg.user"), null);
+  }
+  assert.deepEqual(h.reads("/sessions/s/history").slice(before).map(({ search }) => search),
+    (size === 4 ? [201, 201, 201] : [201, 799]).map((limit) => "?limit=" + limit));
+});
 
 test("weak-network: slow confirm shares one sample across foreground ticks", async () => {
   const h = weakNetworkHarness(), delayed = h.defer();

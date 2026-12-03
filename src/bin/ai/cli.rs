@@ -171,6 +171,8 @@ const INTERNAL_COMMANDS: &[&str] = &[
     ":agent",
     "/personas",
     ":personas",
+    "/plugin",
+    ":plugin",
     "/sessions",
     ":sessions",
     "/ss",

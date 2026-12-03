@@ -259,13 +259,12 @@ fn summary_shrink_archive_failure_preserves_prefix_and_fresh_dialogue() {
 fn incremental_memory_normalization_preserves_full_record_and_derived_role() {
     // Deliberately exceed the independent request-note cap; source metadata at
     // the end must survive both prefix and mid-stream projection paths.
-    let body = format!(
-        "{INCREMENTAL_SUMMARY_PREFIX}\n{}",
-        serde_json::json!({
-            "entries": [{"status": "derived_unverified", "text": "x".repeat(24_000)}],
-            "source": {"archive_file_path": "summary-sources/example.jsonl", "sha256": "example"}
-        })
-    );
+    let legacy_record = serde_json::json!({
+        "schema": 1,
+        "entries": [{"kind": "context", "status": "derived_unverified", "text": "x".repeat(24_000)}],
+        "source": {"archive_file_path": "summary-sources/example.jsonl", "sha256": "example"}
+    });
+    let body = format!("{INCREMENTAL_SUMMARY_PREFIX}\n{legacy_record}");
     for role in [ROLE_INTERNAL_NOTE, "system"] {
         for mid_stream in [false, true] {
             for with_policy in [false, true] {
@@ -281,9 +280,20 @@ fn incremental_memory_normalization_preserves_full_record_and_derived_role() {
                 input.push(msg("user", "latest request"));
                 let normalized =
                     crate::ai::request::normalize_messages_for_request_for_test(&input);
-                assert!(normalized.iter().any(|message| {
-                    message.role == "assistant" && value_to_string(&message.content).contains(&body)
-                }));
+                let rendered = normalized
+                    .iter()
+                    .find_map(|message| {
+                        let text = message.content.as_str()?;
+                        (message.role == "assistant" && text.contains(&body)).then_some(text)
+                    })
+                    .unwrap();
+                let (_, rendered) = rendered.split_once(INCREMENTAL_SUMMARY_PREFIX).unwrap();
+                let (json, sources) = rendered.split_once("\nEntry sources in order\n").unwrap();
+                assert_eq!(serde_json::from_str::<Value>(json).unwrap(), legacy_record);
+                assert_eq!(
+                    sources,
+                    "[1] ↳ source: not pinned (derived paraphrase; recover from session before acting)"
+                );
                 assert!(!normalized.iter().any(|message| {
                     message.role == "system"
                         && value_to_string(&message.content).contains(INCREMENTAL_SUMMARY_PREFIX)

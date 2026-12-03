@@ -54,8 +54,9 @@
 #[cfg(not(unix))]
 use std::fs;
 use std::io::Read;
+use std::mem::size_of;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -79,6 +80,27 @@ use crate::ai::tools::storage::overflow_cache;
 // budgets: manual recovery must still reach large files and late/deep paths.
 #[path = "../driver/turn_runtime/context_memory_archive.rs"]
 mod archive_files;
+
+/// Cache key for one opened archive file: the descriptor-observed identity
+/// plus the identity of the session root it was opened through. Every cache in
+/// this module keys on this value, so a body or a scan result is only ever
+/// served for the exact file version it was produced from.
+fn file_version(
+    archive: &archive_files::ArchiveRoot,
+    identity: archive_files::FileIdentity,
+) -> overflow_cache::FileVersion {
+    let (root_dev, root_ino) = archive.root_identity();
+    overflow_cache::FileVersion {
+        len: identity.len,
+        mtime: identity.mtime,
+        dev: identity.dev,
+        ino: identity.ino,
+        ctime_sec: identity.ctime_sec,
+        ctime_nsec: identity.ctime_nsec,
+        root_dev,
+        root_ino,
+    }
+}
 
 fn read_archive_text(archive: &archive_files::ArchiveRoot, path: &Path) -> Option<Arc<str>> {
     read_archive_text_versioned(archive, path, true).map(|(content, _)| content)
@@ -128,17 +150,7 @@ fn read_archive_body(
     // then treat the file as unreadable instead of returning a mislabeled body.
     for _ in 0..3 {
         let (file, before) = archive.open_versioned(path)?;
-        let (root_dev, root_ino) = archive.root_identity();
-        let version = overflow_cache::FileVersion {
-            len: before.len,
-            mtime: before.mtime,
-            dev: before.dev,
-            ino: before.ino,
-            ctime_sec: before.ctime_sec,
-            ctime_nsec: before.ctime_nsec,
-            root_dev,
-            root_ino,
-        };
+        let version = file_version(archive, before);
         // Cursor snapshots read fresh bodies: rapid rewrites can share every
         // metadata field on filesystems whose timestamp updates are coalesced.
         if use_cache && let Some(cached) = overflow_cache::cached_text(path, version) {
@@ -198,6 +210,14 @@ thread_local! {
     static FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// Test-only: regex scan passes run on this thread, so a test can prove the
+// scan cache skipped them. Thread-local like `FULL_READS`; fixtures stay below
+// the parallel-scan threshold so every scan lands here.
+#[cfg(test)]
+thread_local! {
+    static REGEX_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 // Test-only seam: a hook fired once after pass A/B completes and before
 // excerpt rendering, so a test can modify archive files between the scan and
 // the render pass. Lives in the calling thread, where the whole search runs
@@ -228,6 +248,20 @@ const CURSOR_BODY_BYTES: usize = 1 + 32 + 32 + 8 + CURSOR_BITMAP_BYTES;
 const INVALID_CURSOR: &str = "Invalid search_overflow cursor; restart with cursor='start'.";
 const CURSOR_MISMATCH: &str = "search_overflow cursor parameters changed; repeat the original query, filters, context_lines, and max_results, or restart with cursor='start'.";
 const STALE_CURSOR: &str = "search_overflow cursor stale: archive changed or unavailable; restart without cursor or with cursor='start'.";
+const VIEW_FILES_CURSOR: &str = "view='files' lists every matching file in one call and does not page; omit cursor, or use the default view='excerpts' with cursor='start'.";
+/// Matching line numbers listed per file in the `view='files'` map. The count
+/// still reports every match, so a file with more hits than this shows its
+/// highest-ranked lines, printed in ascending file order.
+const MAX_MAP_LINES_PER_FILE: usize = 5;
+/// Longest query echoed by the file-map footer, in characters. The body
+/// already names the files; the echo only labels the map, so a pasted
+/// paragraph must not spend the footer reserve.
+const MAX_MAP_QUERY_CHARS: usize = 120;
+/// Byte twin of the char cap. Four-byte characters would turn the 120-character
+/// allowance into 480 bytes, which with the footer's fixed text (about 330
+/// bytes) overruns `FOOTER_RESERVE_CHARS`; at this cap the worst-case footer
+/// stays near 570 bytes.
+const MAX_MAP_QUERY_BYTES: usize = 240;
 /// Soft reservation ceiling for one file, preserving room for other candidates.
 /// Its budget-derived value and lifting behavior keep surplus hits selectable.
 const MAX_SNIPPETS_PER_FILE: usize = 12;
@@ -366,6 +400,26 @@ impl SearchKind {
     }
 }
 
+/// Output shape of a search. `Excerpts` renders verbatim lines; `Files`
+/// renders one line per matching file (path, count, ranked matching lines) so
+/// the caller can see every hit source in a single call before reading.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SearchView {
+    #[default]
+    Excerpts,
+    Files,
+}
+
+impl SearchView {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Excerpts => "excerpts",
+            Self::Files => "files",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 #[serde(default)]
 struct SearchOptions {
@@ -373,6 +427,7 @@ struct SearchOptions {
     #[serde(rename = "match")]
     match_mode: MatchMode,
     kind: SearchKind,
+    view: SearchView,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -587,6 +642,29 @@ fn query_fingerprint(params: &OverflowSearchParams<'_>) -> [u8; 32] {
     .into()
 }
 
+/// Identity of everything `compute_hits_for_source` reads from the query: the
+/// pattern sources (`query`, `is_regex`, `match_mode`), their casing
+/// (`case_sensitive`), and the line filters applied during the scan
+/// (`match_mode`, `kind`). Selection and rendering controls (`order`,
+/// `context_lines`, `max_results`, `scope`, `file_pattern`, `view`) cannot
+/// change a file's hit list, so they are deliberately absent: a search that
+/// only re-orders, re-pages, or re-filters reuses the cached scan. This is
+/// separate from `query_fingerprint`, which is the cursor token contract.
+fn scan_query_fingerprint(params: &OverflowSearchParams<'_>) -> [u8; 32] {
+    Sha256::digest(
+        serde_json::json!([
+            params.query,
+            params.is_regex,
+            params.case_sensitive,
+            params.options.match_mode.as_str(),
+            params.options.kind.as_str(),
+        ])
+        .to_string()
+        .as_bytes(),
+    )
+    .into()
+}
+
 fn cursor_position(params: &OverflowSearchParams<'_>) -> CursorPosition {
     match &params.cursor {
         Some(CursorInput::Resume(cursor)) => cursor.position.clone(),
@@ -612,7 +690,7 @@ fn parse_search_params<'a>(args: &'a Value) -> Result<OverflowSearchParams<'a>, 
     }
     let options: SearchOptions = serde_json::from_value(args.clone()).map_err(|error| {
         format!(
-            "Invalid search options: {error}. Use order='relevance'|'recent', match='any'|'all'|'phrase', kind='all'|'evidence'|'derived'."
+            "Invalid search options: {error}. Use order='relevance'|'recent', match='any'|'all'|'phrase', kind='all'|'evidence'|'derived', view='excerpts'|'files'."
         )
     })?;
     if options.match_mode == MatchMode::Phrase && args["is_regex"].as_bool().unwrap_or(false) {
@@ -623,6 +701,13 @@ fn parse_search_params<'a>(args: &'a Value) -> Result<OverflowSearchParams<'a>, 
     // parameter errors, instead of letting it exclude every file silently.
     if let Some(pattern) = file_pattern.map(str::trim).filter(|p| !p.is_empty()) {
         glob_to_regex(pattern)?;
+    }
+    let cursor = parse_cursor(args)?;
+    // The file map lists every matching file in one call, so there is nothing
+    // to page over; a cursor here would be silently ignored or misread as a
+    // partial listing.
+    if options.view == SearchView::Files && cursor.is_some() {
+        return Err(VIEW_FILES_CURSOR.into());
     }
     Ok(OverflowSearchParams {
         query,
@@ -641,7 +726,7 @@ fn parse_search_params<'a>(args: &'a Value) -> Result<OverflowSearchParams<'a>, 
             Some(raw) => SearchScope::parse(raw)?,
         },
         options,
-        cursor: parse_cursor(args)?,
+        cursor,
     })
 }
 
@@ -762,6 +847,9 @@ struct CompiledQuery {
     /// Lines covering all of these earn the full-coverage bonus.
     typed_term_count: usize,
     options: SearchOptions,
+    /// `scan_query_fingerprint` of the originating parameters: the part of the
+    /// query a cached scan result must have been computed under.
+    scan_fp: [u8; 32],
 }
 
 impl CompiledQuery {
@@ -769,6 +857,7 @@ impl CompiledQuery {
         let patterns = build_patterns(params)?;
         let mut query = Self::from_patterns(patterns, params.is_regex, params.case_sensitive)?;
         query.options = params.options;
+        query.scan_fp = scan_query_fingerprint(params);
         Ok(query)
     }
 
@@ -805,6 +894,9 @@ impl CompiledQuery {
             lowered_sources,
             typed_term_count,
             options: SearchOptions::default(),
+            // Placeholder: `compile` stamps the real fingerprint, and this
+            // constructor is only ever reached through it.
+            scan_fp: [0; 32],
         })
     }
 }
@@ -928,6 +1020,9 @@ fn glob_to_regex(glob: &str) -> Result<Regex, String> {
 // ─── Scanning & scoring ──────────────────────────────────────────────────────
 
 /// A matching line with metadata for corpus-wide scoring and excerpt rendering.
+/// `Clone` serves the scan cache: a hit list is shared between the returned
+/// scan and the cached copy, and `normalized` clones by reference count.
+#[derive(Clone)]
 struct RawHit {
     line_index: usize,
     /// Indices into `patterns` that matched this line, in increasing order.
@@ -1111,6 +1206,224 @@ struct PerFileScan {
     fingerprint: Option<(overflow_cache::FileVersion, [u8; 32])>,
 }
 
+// ─── Scan-result cache ───────────────────────────────────────────────────────
+
+/// Maximum number of cached per-file scan results.
+const MAX_SCAN_ENTRIES: usize = 16_384;
+/// Maximum total bytes of cached scan results.
+const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+/// Scan results larger than this are never cached (roughly 300 hits), so one
+/// pathological file cannot pin a large share of the byte budget.
+const MAX_SCAN_ENTRY_BYTES: usize = 64 * 1024;
+
+/// Cache key of one file's scan result: which file version, under which
+/// scan-affecting query. The version is the descriptor-observed identity
+/// (`file_version`), so a rewrite — including an mtime-preserving in-place
+/// one, which advances the change time — is a different key and never a hit.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ScanKey {
+    path: PathBuf,
+    version: overflow_cache::FileVersion,
+    scan_fp: [u8; 32],
+}
+
+/// One file's scan outcome: exactly what `compute_hits_for_source` returned
+/// for the body read at `ScanKey::version`. `content_hash` is set only when
+/// the producing read was hashed (cursor mode); a hashed lookup requires it.
+struct CachedScan {
+    hits: Vec<RawHit>,
+    df: Vec<bool>,
+    total_lines: usize,
+    content_hash: Option<[u8; 32]>,
+    /// Charge against the byte cap: the key path, this struct, the hit and
+    /// flag buffers, each hit's `matched` buffer, and the interned normalized
+    /// text counted once per shared string.
+    bytes: usize,
+}
+
+impl CachedScan {
+    fn new(
+        key_path: &Path,
+        hits: Vec<RawHit>,
+        df: Vec<bool>,
+        total_lines: usize,
+        content_hash: Option<[u8; 32]>,
+    ) -> Self {
+        // Normalized text is interned per file, so repeated lines share one
+        // allocation; count each shared string once, by its address.
+        let mut spans: Vec<(*const u8, usize)> = hits
+            .iter()
+            .map(|hit| {
+                (
+                    Arc::as_ptr(&hit.normalized).cast::<u8>(),
+                    hit.normalized.len(),
+                )
+            })
+            .collect();
+        spans.sort_unstable();
+        spans.dedup_by_key(|(address, _)| *address);
+        let bytes = key_path.as_os_str().as_encoded_bytes().len()
+            + size_of::<Self>()
+            + hits.capacity() * size_of::<RawHit>()
+            + hits
+                .iter()
+                .map(|hit| hit.matched.capacity() * size_of::<usize>())
+                .sum::<usize>()
+            + spans.iter().map(|(_, len)| len).sum::<usize>()
+            + df.capacity() * size_of::<bool>();
+        Self {
+            hits,
+            df,
+            total_lines,
+            content_hash,
+            bytes,
+        }
+    }
+}
+
+struct ScanEntry {
+    value: Arc<CachedScan>,
+    /// Last-use stamp from the cache clock; eviction drops the lowest stamps.
+    last_used: u64,
+}
+
+/// Process-global LRU of per-file scan results, bounded by entry count and
+/// total bytes. Lookups are O(1) under the lock (hash, stamp bump, `Arc`
+/// clone) and return an `Arc`, so callers clone the hit vector only after the
+/// guard is dropped. The guard must stay a statement temporary: as an `if let`
+/// scrutinee or a call receiver it lives through the clones it feeds.
+struct ScanCache {
+    entries: FxHashMap<ScanKey, ScanEntry>,
+    total_bytes: usize,
+    /// Recency stamp counter, advanced on every touch/insert.
+    clock: u64,
+    max_entries: usize,
+    max_total_bytes: usize,
+    max_entry_bytes: usize,
+}
+
+impl ScanCache {
+    fn new() -> Self {
+        Self::with_limits(MAX_SCAN_ENTRIES, MAX_SCAN_BYTES, MAX_SCAN_ENTRY_BYTES)
+    }
+
+    /// Limits are injectable so eviction and the per-entry cap are testable
+    /// without producing thousands of files.
+    fn with_limits(max_entries: usize, max_total_bytes: usize, max_entry_bytes: usize) -> Self {
+        Self {
+            entries: FxHashMap::default(),
+            total_bytes: 0,
+            clock: 0,
+            max_entries,
+            max_total_bytes,
+            max_entry_bytes,
+        }
+    }
+
+    /// Advances the recency clock, returning the stamp for this touch.
+    /// LRU eviction compares stamps numerically, so ordering can change after wraparound.
+    fn tick(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    /// Version-validated lookup for a plain (non-cursor) scan. The caller has
+    /// already opened the path through the session-bound reader and observed
+    /// `key.version` on that descriptor, so a hit is exactly as trustworthy as
+    /// the body cache's own version match.
+    fn lookup_stat(&mut self, key: &ScanKey) -> Option<Arc<CachedScan>> {
+        // Stamp first: the relative order of hits is what matters, and an
+        // unconsumed stamp on a miss path is harmless.
+        let stamp = self.tick();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = stamp;
+        Some(Arc::clone(&entry.value))
+    }
+
+    /// Content-validated lookup for a hashed (cursor) scan: a hit requires the
+    /// stored content hash to equal the hash of the body just read. Cursor
+    /// snapshots do not trust metadata alone, because rapid rewrites can share
+    /// every timestamp on filesystems that coalesce updates. A different
+    /// stored hash proves the entry describes other content than the body just
+    /// read at the same version, so it is dropped rather than left for a later
+    /// version-only lookup; an entry without a hash is merely unverified and
+    /// survives (the caller recomputes and replaces it).
+    fn lookup_hashed(&mut self, key: &ScanKey, hash: [u8; 32]) -> Option<Arc<CachedScan>> {
+        let stamp = self.tick();
+        match self.entries.get(key)?.value.content_hash {
+            Some(stored) if stored == hash => {}
+            Some(_) => {
+                let stale = self.entries.remove(key).expect("entry just observed");
+                self.total_bytes = self.total_bytes.saturating_sub(stale.value.bytes);
+                return None;
+            }
+            None => return None,
+        }
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = stamp;
+        Some(Arc::clone(&entry.value))
+    }
+
+    fn store(&mut self, key: ScanKey, value: CachedScan) {
+        if value.bytes > self.max_entry_bytes {
+            return;
+        }
+        self.remove(&key);
+        self.total_bytes += value.bytes;
+        let stamp = self.tick();
+        self.entries.insert(
+            key,
+            ScanEntry {
+                value: Arc::new(value),
+                last_used: stamp,
+            },
+        );
+        self.evict();
+    }
+
+    fn remove(&mut self, key: &ScanKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.value.bytes);
+        }
+    }
+
+    /// Drops least-recently-used entries until both caps hold, at least an
+    /// eighth of the entries at a time. One sorted pass replaces a per-entry
+    /// oldest-scan, which would be quadratic at the 16k-entry cap; the batch
+    /// keeps the next eviction that many inserts away.
+    fn evict(&mut self) {
+        if self.entries.len() <= self.max_entries && self.total_bytes <= self.max_total_bytes {
+            return;
+        }
+        let batch = (self.entries.len() / 8).max(1);
+        let mut order: Vec<(u64, ScanKey)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (entry.last_used, ScanKey::clone(key)))
+            .collect();
+        order.sort_unstable_by_key(|(stamp, _)| *stamp);
+        let mut dropped = 0usize;
+        for (_, key) in order {
+            if dropped >= batch
+                && self.entries.len() <= self.max_entries
+                && self.total_bytes <= self.max_total_bytes
+            {
+                break;
+            }
+            self.remove(&key);
+            dropped += 1;
+        }
+    }
+}
+
+static SCAN_CACHE: LazyLock<Mutex<ScanCache>> = LazyLock::new(|| Mutex::new(ScanCache::new()));
+
+fn lock_scan_cache() -> std::sync::MutexGuard<'static, ScanCache> {
+    SCAN_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Test view of `compute_hits_for_source` with preserved-evidence provenance.
 #[cfg(test)]
 fn compute_hits(content: &str, query: &CompiledQuery) -> (Vec<RawHit>, Vec<bool>, usize) {
@@ -1273,6 +1586,16 @@ fn compute_hits_for_source(
 /// With `hashed` (cursor mode) the read is fresh and yields the version and
 /// content hash the archive fingerprint needs, so the fingerprint costs no
 /// second full read of every candidate.
+///
+/// Both modes consult the scan-result cache. A plain scan looks the file up
+/// by version before reading, so an unchanged file skips the body read, the
+/// UTF-8 validation, and the regex pass. A hashed scan must still read and
+/// hash every candidate, and reuses only the regex pass, only when the fresh
+/// hash matches the cached entry's. `compute_hits_for_source` is a pure
+/// function of `(content, query, path)`, so a cached result for the same
+/// version and scan fingerprint is the same result the fresh pass would
+/// produce; the cache therefore trusts exactly what the body cache already
+/// trusts, and never stores an unreadable or non-UTF-8 file.
 fn scan_one_file(
     archive: &archive_files::ArchiveRoot,
     root_idx: usize,
@@ -1280,27 +1603,102 @@ fn scan_one_file(
     query: &CompiledQuery,
     hashed: bool,
 ) -> PerFileScan {
-    // Unreadable, unsafe, or non-UTF-8 files were not searched;
-    // exclude them from the corpus size used by IDF.
-    let Some(body) = read_archive_body(archive, file, !hashed, hashed) else {
-        return PerFileScan {
-            scan: None,
-            df_contrib: None,
-            unreadable: true,
-            fingerprint: None,
+    let unreadable = |fingerprint| PerFileScan {
+        scan: None,
+        df_contrib: None,
+        unreadable: true,
+        fingerprint,
+    };
+    // The safe open is the same symlink-refusing boundary the read would
+    // pass, so a swapped path is refused here and never reaches the lookup.
+    if !hashed {
+        let Some((_, before)) = archive.open_versioned(file) else {
+            return unreadable(None);
         };
+        let version = file_version(archive, before);
+        let key = ScanKey {
+            path: file.to_path_buf(),
+            version,
+            scan_fp: query.scan_fp,
+        };
+        // The guard must stay a statement temporary: as an `if let` scrutinee
+        // it would keep the global mutex locked through the clones below.
+        let cached = lock_scan_cache().lookup_stat(&key);
+        if let Some(cached) = cached {
+            return per_file_scan(
+                archive,
+                root_idx,
+                file,
+                version,
+                cached.hits.clone(),
+                cached.df.clone(),
+                cached.total_lines,
+                None,
+            );
+        }
+    }
+    let Some(body) = read_archive_body(archive, file, !hashed, hashed) else {
+        return unreadable(None);
     };
     let fingerprint = body.hash.map(|hash| (body.version, hash));
     let Some(content) = body.content else {
-        return PerFileScan {
-            scan: None,
-            df_contrib: None,
-            unreadable: true,
-            fingerprint,
-        };
+        return unreadable(fingerprint);
     };
-    let source = archive_source(file, archive.path());
-    let (hits, file_term_hits, total_lines) = compute_hits_for_source(&content, query, source);
+    let key = ScanKey {
+        path: file.to_path_buf(),
+        version: body.version,
+        scan_fp: query.scan_fp,
+    };
+    let cached = body
+        .hash
+        .and_then(|hash| lock_scan_cache().lookup_hashed(&key, hash));
+    let (hits, file_term_hits, total_lines) = match cached {
+        Some(cached) => (cached.hits.clone(), cached.df.clone(), cached.total_lines),
+        None => {
+            #[cfg(test)]
+            REGEX_SCANS.with(|count| count.set(count.get() + 1));
+            let source = archive_source(file, archive.path());
+            let (hits, file_term_hits, total_lines) =
+                compute_hits_for_source(&content, query, source);
+            // Build the entry before locking: a call receiver is evaluated
+            // before its arguments, so an inline `CachedScan::new` would clone
+            // and size the hit list under the lock.
+            let entry = CachedScan::new(
+                file,
+                hits.clone(),
+                file_term_hits.clone(),
+                total_lines,
+                body.hash,
+            );
+            lock_scan_cache().store(key, entry);
+            (hits, file_term_hits, total_lines)
+        }
+    };
+    per_file_scan(
+        archive,
+        root_idx,
+        file,
+        body.version,
+        hits,
+        file_term_hits,
+        total_lines,
+        fingerprint,
+    )
+}
+
+/// Assembles the scan outcome from one file's hit list. Shared by the fresh
+/// and the cached paths so both report a zero-hit file identically (no scan,
+/// no document-frequency contribution) and the aggregate stays byte-identical.
+fn per_file_scan(
+    archive: &archive_files::ArchiveRoot,
+    root_idx: usize,
+    file: &Path,
+    version: overflow_cache::FileVersion,
+    hits: Vec<RawHit>,
+    df: Vec<bool>,
+    total_lines: usize,
+    fingerprint: Option<(overflow_cache::FileVersion, [u8; 32])>,
+) -> PerFileScan {
     if hits.is_empty() {
         return PerFileScan {
             scan: None,
@@ -1312,13 +1710,13 @@ fn scan_one_file(
     PerFileScan {
         scan: Some(FileScan {
             root_idx,
-            source,
+            source: archive_source(file, archive.path()),
             display_path: file.to_string_lossy().to_string(),
-            version: body.version,
+            version,
             hits,
             total_lines,
         }),
-        df_contrib: Some(file_term_hits),
+        df_contrib: Some(df),
         unreadable: false,
         fingerprint,
     }
@@ -1634,7 +2032,6 @@ fn archive_fingerprint(
     corpus: &CandidateCorpus,
 ) -> Result<[u8; 32], String> {
     let mut hash = fingerprint_preamble(archive, corpus);
-    let (root_dev, root_ino) = archive.root_identity();
     let order = sorted_candidate_indices(corpus);
     hash.update((order.len() as u64).to_le_bytes());
     for index in order {
@@ -1663,16 +2060,7 @@ fn archive_fingerprint(
         }
         #[cfg(test)]
         FULL_READS.with(|count| count.set(count.get() + 1));
-        let version = overflow_cache::FileVersion {
-            len: before.len,
-            mtime: before.mtime,
-            dev: before.dev,
-            ino: before.ino,
-            ctime_sec: before.ctime_sec,
-            ctime_nsec: before.ctime_nsec,
-            root_dev,
-            root_ino,
-        };
+        let version = file_version(&archive, before);
         fingerprint_candidate(
             &mut hash,
             *root_idx,
@@ -1704,6 +2092,11 @@ fn run_overflow_search_inner(
 ) -> Result<String, String> {
     if params.options.match_mode == MatchMode::Phrase && params.is_regex {
         return Err("match='phrase' requires is_regex=false; use match='any' for a regex.".into());
+    }
+    // Direct callers build `OverflowSearchParams` without the parser, so the
+    // map/cursor exclusion is enforced here as well.
+    if params.options.view == SearchView::Files && params.cursor.is_some() {
+        return Err(VIEW_FILES_CURSOR.into());
     }
     let query_hash = query_fingerprint(params);
     if let Some(CursorInput::Resume(cursor)) = &params.cursor {
@@ -1919,10 +2312,35 @@ fn run_overflow_search_inner(
             MatchMode::Phrase => "no line contained the whole query as a literal substring",
             MatchMode::All => "the single regex pattern did not match",
         };
+        // Widening ladder for the controls that can only narrow a search. Each
+        // rung names the one change that widens this result, in the order the
+        // caller is most likely to have over-constrained it: a stricter match
+        // mode, a narrowed scope, then a file filter that excluded something.
+        // The `kind` rung is owned by the footer below and is not repeated.
+        let mut widen_note = String::new();
+        if !params.is_regex {
+            match params.options.match_mode {
+                MatchMode::Phrase => {
+                    widen_note.push_str(" Retry with match=any to find lines sharing these words.")
+                }
+                MatchMode::All => {
+                    widen_note.push_str(" Retry with match=any to find lines holding any term.")
+                }
+                MatchMode::Any => {}
+            }
+        }
+        if params.scope != SearchScope::All {
+            widen_note.push_str(" Retry with scope=all to search every archive root.");
+        }
+        if pattern_filter.is_some() && files_excluded_by_pattern > 0 {
+            widen_note.push_str(&format!(
+                " Retry without file_pattern to search the {files_excluded_by_pattern} excluded file(s)."
+            ));
+        }
         return Ok(complete_output(
             params,
             format!(
-                "No matches found in the session archive for query: '{}'. {files_seen} file(s) were searched and {match_note} (terms: {listed}{expansion_note}{pattern_note}{kind_note}{scope_note}).{case_note} This archive holds only content moved out of context; canonical session history is not searched here.\n{}",
+                "No matches found in the session archive for query: '{}'. {files_seen} file(s) were searched and {match_note} (terms: {listed}{expansion_note}{pattern_note}{kind_note}{scope_note}).{case_note}{widen_note} This archive holds only content moved out of context; canonical session history is not searched here.\n{}",
                 params.query,
                 search_footer(
                     &[],
@@ -2038,6 +2456,16 @@ fn run_overflow_search_inner(
     });
 
     collapse_duplicate_lines(&mut scored_files);
+    // The map needs only the ranked candidates, so it never re-reads a file.
+    // Cursor mode is rejected up front for this view, hence the plain return.
+    if params.options.view == SearchView::Files {
+        return Ok(render_file_map(
+            scored_files,
+            params,
+            files_seen,
+            disclosure,
+        ));
+    }
     let rendered = render_selection(
         scored_files,
         params,
@@ -2117,6 +2545,9 @@ fn narrowing_call(params: &OverflowSearchParams<'_>, key: &str, value: &str) -> 
     }
     if params.options.kind != SearchKind::All {
         args["kind"] = params.options.kind.as_str().into();
+    }
+    if params.options.view != SearchView::Excerpts {
+        args["view"] = params.options.view.as_str().into();
     }
     match params.scope {
         SearchScope::All => {}
@@ -2268,7 +2699,11 @@ fn search_footer_with_budget(
         ));
     }
     if hidden == 0 && !budget_exhausted {
-        footer.push_str(SURROUNDING_CONTEXT_HINT);
+        // With no matching line there is no listed path to open, so the
+        // read_file hint would point the caller at an empty list.
+        if total > 0 {
+            footer.push_str(SURROUNDING_CONTEXT_HINT);
+        }
         return footer;
     }
 
@@ -2279,9 +2714,20 @@ fn search_footer_with_budget(
             .then_with(|| a.scan.display_path.cmp(&b.scan.display_path))
     });
     top.truncate(5);
+    // Each label reads `path=count@line`: the best line is the file's first
+    // ranked hit as a 1-based offset, so the caller can open the strongest
+    // match without a second search. A file whose every line collapsed as a
+    // duplicate has no ranked hit and prints the count alone.
+    fn best_line(file: &ScoredFile) -> Option<usize> {
+        file.scored.first().map(|(line, _)| line + 1)
+    }
     let counts_bytes: usize = top
         .iter()
-        .map(|file| file.total_matches.to_string().len() + 4)
+        .map(|file| {
+            file.total_matches.to_string().len()
+                + best_line(file).map_or(0, |line| 1 + line.to_string().len())
+                + 4
+        })
         .sum();
     let minimum_top_bytes = "top files: \n".len() + counts_bytes + top.len() * '…'.len_utf8();
     // Keep the context recovery hint even when the detailed footer must compact.
@@ -2310,6 +2756,12 @@ fn search_footer_with_budget(
         ));
     };
     let path_like = params.query.contains('/') || params.query.contains('\\');
+    // The file map comes first: it is the one edit that never loses
+    // information (every matching file stays visible), so it must not be the
+    // suggestion that the two-line cap drops behind a narrowing hint.
+    if params.options.view != SearchView::Files {
+        suggest("view", "files");
+    }
     if total >= LARGE_RESULT_COUNT
         && !params.is_regex
         && params.options.match_mode == MatchMode::Any
@@ -2373,9 +2825,10 @@ fn search_footer_with_budget(
                     .unwrap_or_else(|_| Path::new(&file.scan.display_path))
                     .to_string_lossy();
                 format!(
-                    "{}={}",
+                    "{}={}{}",
                     footer_path(&path, label_budget),
-                    file.total_matches
+                    file.total_matches,
+                    best_line(file).map_or_else(String::new, |line| format!("@{line}"))
                 )
             })
             .collect();
@@ -2543,6 +2996,29 @@ fn json_escaped_len(s: &str) -> usize {
         .sum()
 }
 
+/// File order shared by excerpt rendering and the `view='files'` map, so both
+/// views rank sources identically: relevance orders by file score with
+/// recency breaking ties; recent order is strictly newest file first, with
+/// the path as the final tie-break so the order stays deterministic.
+fn sort_files_by_order(files: &mut [ScoredFile], order: SearchOrder) {
+    files.sort_by(|a, b| {
+        let recency = b
+            .scan
+            .version
+            .mtime
+            .cmp(&a.scan.version.mtime)
+            .then_with(|| a.scan.display_path.cmp(&b.scan.display_path));
+        match order {
+            SearchOrder::Relevance => b
+                .file_score
+                .partial_cmp(&a.file_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(recency),
+            SearchOrder::Recent => recency,
+        }
+    });
+}
+
 /// Selects files/lines with the active order, then renders verbatim excerpts.
 /// Relevance uses fair-share visibility; recent order drains newest files first.
 ///
@@ -2568,22 +3044,7 @@ fn render_with_context(
     context_lines: usize,
 ) -> Result<RenderedSearch, String> {
     let patterns = &query.patterns;
-    files.sort_by(|a, b| {
-        let recency = b
-            .scan
-            .version
-            .mtime
-            .cmp(&a.scan.version.mtime)
-            .then_with(|| a.scan.display_path.cmp(&b.scan.display_path));
-        match params.options.order {
-            SearchOrder::Relevance => b
-                .file_score
-                .partial_cmp(&a.file_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(recency),
-            SearchOrder::Recent => recency,
-        }
-    });
+    sort_files_by_order(files, params.options.order);
 
     struct Candidate {
         file_pos: usize,
@@ -3075,6 +3536,156 @@ fn render_selection(
     )?;
     bare.output.push_str(CONTEXT_DROP_NOTE);
     Ok(bare)
+}
+
+/// Truncation note of the `view='files'` map, naming how many matching files
+/// the budget left out and the two controls that shrink the listing.
+fn map_truncation_note(unlisted: usize) -> String {
+    format!(
+        "... {unlisted} more matching file(s) not listed; narrow with file_pattern or scope ...\n"
+    )
+}
+
+/// One `view='files'` entry: the absolute path, the raw match count, and the
+/// highest-ranked matching lines as 1-based `read_file` offsets.
+///
+/// Line numbers come from the ranked candidates, which exclude lines collapsed
+/// as duplicates of a higher-priority root, so a file can list fewer lines than
+/// its count says; the surplus is named rather than left to inference. The
+/// selected lines are printed in ascending file order, not rank order: a map
+/// is read to open the file, and rank order would also flip the listing
+/// between `order=relevance` and `order=recent`. When every line collapsed
+/// there is no ranked line to point at, and the entry says so instead of
+/// inventing an offset.
+fn file_map_entry(file: &ScoredFile) -> String {
+    let mut entry = format!("{}={}", file.scan.display_path, file.total_matches);
+    if file.scored.is_empty() {
+        entry.push_str(" (duplicate lines; identical text is listed under another file)");
+        return entry;
+    }
+    let mut lines: Vec<usize> = file
+        .scored
+        .iter()
+        .take(MAX_MAP_LINES_PER_FILE)
+        .map(|(line, _)| line + 1)
+        .collect();
+    lines.sort_unstable();
+    let lines: Vec<String> = lines.iter().map(usize::to_string).collect();
+    entry.push_str(" lines ");
+    entry.push_str(&lines.join(", "));
+    let unlisted = file.total_matches.saturating_sub(lines.len());
+    if unlisted > 0 {
+        entry.push_str(&format!(" (+{unlisted} more)"));
+    }
+    entry
+}
+
+/// Query text the file-map footer echoes: cut at a character boundary to at
+/// most `MAX_MAP_QUERY_CHARS` characters and `MAX_MAP_QUERY_BYTES` bytes, with
+/// whether anything was cut.
+fn map_query_echo(query: &str) -> (&str, bool) {
+    let mut end = 0;
+    let mut chars = 0;
+    for (i, ch) in query.char_indices() {
+        if chars == MAX_MAP_QUERY_CHARS || i + ch.len_utf8() > MAX_MAP_QUERY_BYTES {
+            break;
+        }
+        chars += 1;
+        end = i + ch.len_utf8();
+    }
+    (&query[..end], end < query.len())
+}
+
+/// Footer of the `view='files'` map. The excerpt footer's "showed N ... hidden"
+/// wording describes lines, not files, so the map carries its own accounting:
+/// the query and active controls, how many of the matching files were listed,
+/// the matching line total, the scan count, every disclosure sentence, and the
+/// `read_file` hint. The 1-based offset is stated because the map has no
+/// gutter to demonstrate it.
+fn file_map_footer(
+    params: &OverflowSearchParams<'_>,
+    listed: usize,
+    matching_files: usize,
+    total_lines: usize,
+    collapsed: usize,
+    files_seen: usize,
+    disclosure: SearchDisclosure,
+) -> String {
+    let (query, cut) = map_query_echo(params.query);
+    let elided = if cut { "…" } else { "" };
+    let mut footer = format!(
+        "[archive search] view=files query='{query}{elided}' order={} match={} kind={} scope={}; {listed}/{matching_files} matching file(s) listed, {total_lines} matching line(s); files scanned {files_seen}. ",
+        params.options.order.as_str(),
+        params.options.match_mode.as_str(),
+        params.options.kind.as_str(),
+        params.scope.as_str(),
+    );
+    if collapsed > 0 {
+        footer.push_str(&format!("{collapsed} duplicate line(s) collapsed. "));
+    }
+    footer.push_str("Line numbers are 1-based read_file offsets. ");
+    footer.push_str(&disclosure_notes(disclosure));
+    footer.push_str(SURROUNDING_CONTEXT_HINT);
+    footer
+}
+
+/// Renders the `view='files'` map: one line per matching file in the shared
+/// file order, then the map footer. No excerpts, gutter markers, or marker
+/// legend — the map answers "which files hold matches, and where", and the
+/// caller opens the listed paths with `read_file` for text. `max_results` and
+/// `context_lines` play no part: every matching file is a candidate.
+///
+/// The body is capped at `MAX_OUTPUT_CHARS - FOOTER_RESERVE_CHARS` less the
+/// disclosure sentences the footer must carry in full. When the next entry no
+/// longer fits, the listing stops at a whole entry and a note names how many
+/// matching files were left out; room for that note is reserved with every
+/// entry that is written, so it can never push the body past its budget.
+fn render_file_map(
+    mut files: Vec<ScoredFile>,
+    params: &OverflowSearchParams<'_>,
+    files_seen: usize,
+    disclosure: SearchDisclosure,
+) -> String {
+    sort_files_by_order(&mut files, params.options.order);
+    let matching_files = files.iter().filter(|file| file.total_matches > 0).count();
+    let total_lines: usize = files.iter().map(|file| file.total_matches).sum();
+    let collapsed: usize = files.iter().map(|file| file.duplicates_collapsed).sum();
+    let budget =
+        MAX_OUTPUT_CHARS.saturating_sub(FOOTER_RESERVE_CHARS + disclosure_notes(disclosure).len());
+    let mut out = String::new();
+    let mut listed = 0usize;
+    for file in files.iter().filter(|file| file.total_matches > 0) {
+        let entry = format!("{}\n", file_map_entry(file));
+        let unlisted_after = matching_files - listed - 1;
+        let note_reserve = if unlisted_after > 0 {
+            map_truncation_note(unlisted_after).len()
+        } else {
+            0
+        };
+        if out.len() + entry.len() + note_reserve > budget {
+            break;
+        }
+        out.push_str(&entry);
+        listed += 1;
+    }
+    let unlisted = matching_files - listed;
+    if unlisted > 0 {
+        out.push_str(&map_truncation_note(unlisted));
+    }
+    out.push_str(&file_map_footer(
+        params,
+        listed,
+        matching_files,
+        total_lines,
+        collapsed,
+        files_seen,
+        disclosure,
+    ));
+    debug_assert!(
+        out.len() <= MAX_OUTPUT_CHARS,
+        "the file map must fit the output limit"
+    );
+    out
 }
 
 inventory::submit!(ToolRegistration {
@@ -4002,6 +4613,25 @@ mod search_overflow_tests {
             footer.contains("f5.txt=56") && footer.contains("f1.txt=51"),
             "{footer}"
         );
+        // Each label carries the file's best line as a 1-based offset: the
+        // phrase hit sits on line 56 of f5.txt, after its 55 generic lines, and
+        // equal-score generic lines rank newest first, so f1.txt points at 51.
+        assert!(footer.contains("f5.txt=56@56"), "{footer}");
+        assert!(footer.contains("f1.txt=51@51"), "{footer}");
+        // The file map is the first suggestion: it never loses information,
+        // so it must not be the edit the two-line cap drops. The suggestion is
+        // a complete call that keeps the query and adds only the view.
+        assert!(
+            footer.contains(
+                "try search_overflow({\"query\":\"git refs/heads/topic\",\"view\":\"files\"})"
+            ),
+            "{footer}"
+        );
+        assert!(
+            footer.find("\"view\":\"files\"").unwrap()
+                < footer.find("\"match\":\"phrase\"").unwrap(),
+            "view=files must precede the match suggestion: {footer}"
+        );
         assert!(
             !footer.contains("f0.txt"),
             "only the top five files belong in the footer: {footer}"
@@ -4071,16 +4701,20 @@ mod search_overflow_tests {
             ("order", "oldest"),
             ("match", "approximate"),
             ("kind", "raw"),
+            ("view", "map"),
         ] {
             let mut args = serde_json::json!({"query": "x"});
             args[key] = value.into();
+            let error = parse_search_params(&args).err().unwrap();
+            assert!(error.contains("Invalid search options"), "{error}");
             assert!(
-                parse_search_params(&args)
-                    .err()
-                    .unwrap()
-                    .contains("Invalid search options")
+                error.contains("view='excerpts'|'files'"),
+                "the options error must name the valid views: {error}"
             );
         }
+        // An unknown view is an error, never a silent fall-back to excerpts.
+        let args = serde_json::json!({"query": "x", "view": "excerpt"});
+        assert!(parse_search_params(&args).is_err());
         let args = serde_json::json!({"query": "alpha.*beta", "match": "phrase", "is_regex": true});
         assert!(
             parse_search_params(&args)
@@ -4096,6 +4730,234 @@ mod search_overflow_tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    fn files_view_lists_paths_counts_and_lines_without_excerpts() {
+        // The map answers "which files hold matches, and where" in one call:
+        // absolute path, raw match count, and the ranked lines as 1-based
+        // offsets, with no excerpt text, gutter markers, or marker legend.
+        let dir = make_temp_dir();
+        seed_archive(&dir);
+        let canonical = |relative: &str| {
+            dir.join(relative)
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+        };
+        let args = serde_json::json!({"query": "foo", "view": "files"});
+        let out = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
+        // The tool output holds "foo" on lines 1-3 and the history file on
+        // line 4 ("## Assistant" headings occupy the lines before it).
+        assert!(
+            out.contains(&format!(
+                "{}=3 lines 1, 2, 3\n",
+                canonical("tool-overflow-compressed/20260804T140000Z-execute_command-deadbeef.txt")
+            )),
+            "{out}"
+        );
+        assert!(
+            out.contains(&format!("{}=1 lines 4\n", canonical("overflow-history.md"))),
+            "{out}"
+        );
+        // Every matching file is listed, including the single-line sources a
+        // fair-share excerpt selection would crowd out.
+        for relative in [
+            "folded-tool-groups/group.md",
+            "internal-note-overflow/note.md",
+            "user-overflow-preserved/user.md",
+            "image-overflow-preserved/image.md",
+        ] {
+            assert!(
+                out.contains(&format!("{}=1 lines 1\n", canonical(relative))),
+                "{relative}: {out}"
+            );
+        }
+        assert!(!out.contains("read_file-deadbeef.txt"), "{out}");
+        assert_eq!(rendered_marker_lines(&out), 0, "{out}");
+        assert!(!out.contains("### "), "{out}");
+        assert!(!out.contains(MARKER_LEGEND), "{out}");
+        assert!(!out.contains("foo line 1"), "no excerpt text: {out}");
+        let footer = &out[out.find("[archive search] view=files ").unwrap()..];
+        assert!(
+            footer.contains("6/6 matching file(s) listed, 8 matching line(s)"),
+            "{footer}"
+        );
+        assert!(footer.contains("files scanned 7"), "{footer}");
+        assert!(
+            footer.contains("order=relevance match=any kind=all scope=all"),
+            "{footer}"
+        );
+        assert!(
+            footer.contains("Line numbers are 1-based read_file offsets."),
+            "{footer}"
+        );
+        assert!(footer.contains(SURROUNDING_CONTEXT_HINT), "{footer}");
+        assert!(out.len() <= MAX_OUTPUT_CHARS, "{} bytes: {out}", out.len());
+        // `max_results` and `context_lines` play no part in the map.
+        let args = serde_json::json!({"query": "foo", "view": "files", "max_results": 1, "context_lines": 5});
+        let narrowed = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
+        assert_eq!(narrowed, out);
+        // Both views share one file order: relevance ranks the three-hit tool
+        // output first, while recent order follows modification time.
+        let tool_hit =
+            canonical("tool-overflow-compressed/20260804T140000Z-execute_command-deadbeef.txt");
+        let history_hit = canonical("overflow-history.md");
+        let listed_order = |out: &str| {
+            let tool = out.find(&tool_hit).unwrap();
+            let history = out.find(&history_hit).unwrap();
+            tool < history
+        };
+        assert!(listed_order(&out), "{out}");
+        set_mtime(Path::new(&tool_hit), 1_000);
+        set_mtime(Path::new(&history_hit), 2_000);
+        let args = serde_json::json!({"query": "foo", "view": "files", "order": "recent"});
+        let recent = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
+        assert!(!listed_order(&recent), "{recent}");
+        assert!(recent.contains("order=recent"), "{recent}");
+        // A listing that cannot fit stops at a whole entry and names how many
+        // matching files were left out, inside the output limit.
+        let wide = make_temp_dir();
+        let deep = wide.join("tool-overflow-compressed");
+        fs::create_dir_all(&deep).unwrap();
+        let total_files = 100usize;
+        for index in 0..total_files {
+            fs::write(
+                deep.join(format!("{}{index:03}.txt", "long_".repeat(40))),
+                "needle\n",
+            )
+            .unwrap();
+        }
+        let args = serde_json::json!({"query": "needle", "view": "files"});
+        let out = run_overflow_search(&wide, &parse_search_params(&args).unwrap()).unwrap();
+        let listed = out
+            .lines()
+            .filter(|line| line.ends_with("=1 lines 1"))
+            .count();
+        assert!(listed < total_files, "the map must be bounded: {out}");
+        let note = out
+            .find("... ")
+            .map(|start| &out[start..])
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap();
+        let unlisted: usize = note
+            .trim_start_matches("... ")
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(listed + unlisted, total_files, "{note}");
+        assert!(
+            note.ends_with(
+                "more matching file(s) not listed; narrow with file_pattern or scope ..."
+            ),
+            "{note}"
+        );
+        assert!(
+            out.contains(&format!("{listed}/{total_files} matching file(s) listed")),
+            "{out}"
+        );
+        assert!(out.len() <= MAX_OUTPUT_CHARS, "{} bytes", out.len());
+        fs::remove_dir_all(dir).ok();
+        fs::remove_dir_all(wide).ok();
+    }
+
+    #[test]
+    fn files_view_rejects_cursor() {
+        // The map lists every matching file in one call, so a cursor would be
+        // silently ignored or misread as a partial listing. It is rejected at
+        // parameter parsing, before any archive access, and again at the
+        // entry point for callers that build parameters directly.
+        let args = serde_json::json!({"query": "foo", "view": "files", "cursor": "start"});
+        let error = parse_search_params(&args).err().unwrap();
+        assert_eq!(error, VIEW_FILES_CURSOR);
+        let dir = make_temp_dir();
+        seed_archive(&dir);
+        let mut p = params("foo");
+        p.options.view = SearchView::Files;
+        p.cursor = Some(CursorInput::Start);
+        let error = run_overflow_search(&dir, &p).err().unwrap();
+        assert!(
+            error.contains("view='files' lists every matching file"),
+            "{error}"
+        );
+        // An empty cursor is the legacy "no cursor" spelling and stays allowed.
+        let args = serde_json::json!({"query": "foo", "view": "files", "cursor": ""});
+        assert!(parse_search_params(&args).unwrap().cursor.is_none());
+        // The default view still pages.
+        let args = serde_json::json!({"query": "foo", "cursor": "start"});
+        assert!(parse_search_params(&args).is_ok());
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn files_view_footer_fits_the_output_limit_with_a_four_byte_query() {
+        // The footer echoes the query under a character cap; four-byte
+        // characters would turn that into 480 bytes and, with the footer's
+        // fixed text, push a full body past MAX_OUTPUT_CHARS. The byte cap
+        // keeps the worst case inside the footer reserve.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let query = "😀".repeat(MAX_MAP_QUERY_CHARS);
+        for i in 0..400 {
+            fs::write(tools.join(format!("hit-{i:04}.txt")), format!("{query}\n")).unwrap();
+        }
+        let args = serde_json::json!({"query": query, "view": "files"});
+        let out = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
+        // The body reached its budget, so the footer follows a full listing.
+        assert!(out.contains("more matching file(s) not listed"), "{out}");
+        assert!(out.len() <= MAX_OUTPUT_CHARS, "{} bytes", out.len());
+        let prefix = "[archive search] view=files query='";
+        let footer = &out[out.find(prefix).unwrap()..];
+        // The footer must fit the reserve on its own: the body stops at a whole
+        // entry, so the end-to-end length alone can absorb a small overrun. This
+        // search is clean, so the footer carries no disclosure sentences.
+        assert!(
+            footer.len() <= FOOTER_RESERVE_CHARS,
+            "{} bytes: {footer}",
+            footer.len()
+        );
+        // The echo is cut on a character boundary and marked as elided.
+        let echoed = &footer[prefix.len()..];
+        let echoed = &echoed[..echoed.find("' order=").unwrap()];
+        assert!(echoed.ends_with('…'), "{echoed}");
+        assert!(
+            echoed.len() <= MAX_MAP_QUERY_BYTES + "…".len(),
+            "{}",
+            echoed.len()
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn map_query_echo_cuts_on_a_character_boundary_at_both_caps() {
+        // Within both caps: untouched.
+        let ascii = "a".repeat(MAX_MAP_QUERY_CHARS);
+        assert_eq!(map_query_echo(&ascii), (ascii.as_str(), false));
+        // One character over the char cap: cut at the cap, elided.
+        let long = format!("{ascii}b");
+        assert_eq!(map_query_echo(&long), (ascii.as_str(), true));
+        // Four-byte characters hit the byte cap first: 240 bytes = 60 emoji.
+        let emoji = "😀".repeat(MAX_MAP_QUERY_CHARS);
+        let (echo, cut) = map_query_echo(&emoji);
+        assert_eq!(echo.len(), MAX_MAP_QUERY_BYTES);
+        assert_eq!(echo.chars().count(), MAX_MAP_QUERY_BYTES / 4);
+        assert!(cut);
+        // A character straddling the byte cap is dropped whole, never split.
+        // Two-byte characters reach 238 bytes in 119 characters, so the byte
+        // cap, not the char cap, is what stops the following four-byte one.
+        let straddle = format!("{}😀", "é".repeat((MAX_MAP_QUERY_BYTES - 2) / 2));
+        let (echo, cut) = map_query_echo(&straddle);
+        assert_eq!(echo, &straddle[..MAX_MAP_QUERY_BYTES - 2]);
+        assert!(cut);
+        // Exactly at the byte cap with multi-byte characters: not elided.
+        let exact = "€".repeat(MAX_MAP_QUERY_BYTES / 3);
+        assert_eq!(map_query_echo(&exact), (exact.as_str(), false));
     }
 
     #[test]
@@ -5231,6 +6093,79 @@ mod search_overflow_tests {
         assert!(out.contains("case_sensitive=false"), "{out}");
         assert!(!out.contains("Matching ignored case"), "{out}");
         assert!(!out.contains("Nothing was scanned"), "{out}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn zero_hit_suggests_widening_match_scope_and_pattern() {
+        // A zero hit under a narrowing control is not evidence of absence: the
+        // answer names the one edit that widens this result, for each control
+        // that was actually narrowing, and stays silent otherwise.
+        let dir = make_temp_dir();
+        seed_archive(&dir);
+        let search =
+            |args: &Value| run_overflow_search(&dir, &parse_search_params(args).unwrap()).unwrap();
+        let phrase = search(&serde_json::json!({"query": "zzz_absent", "match": "phrase"}));
+        assert!(
+            phrase.contains("Retry with match=any to find lines sharing these words."),
+            "{phrase}"
+        );
+        assert!(!phrase.contains("holding any term"), "{phrase}");
+        let all = search(&serde_json::json!({"query": "zzz_absent", "match": "all"}));
+        assert!(
+            all.contains("Retry with match=any to find lines holding any term."),
+            "{all}"
+        );
+        assert!(!all.contains("sharing these words"), "{all}");
+        let scoped = search(&serde_json::json!({"query": "zzz_absent", "scope": "history"}));
+        assert!(
+            scoped.contains("Retry with scope=all to search every archive root."),
+            "{scoped}"
+        );
+        // The pattern rung needs a filter that excluded something yet left a
+        // file to scan: a pattern that excludes everything reports "Nothing
+        // was scanned" instead, from the earlier branch.
+        let patterned =
+            search(&serde_json::json!({"query": "zzz_absent", "file_pattern": "*.txt"}));
+        assert!(
+            patterned.contains("Retry without file_pattern to search the 5 excluded file(s)."),
+            "{patterned}"
+        );
+        // The rungs stack when several controls narrow at once. Under
+        // tool_outputs the pattern leaves only the read_file snapshot, so the
+        // other tool snapshot, the folded group and the internal note count as
+        // the three excluded files.
+        let stacked = search(&serde_json::json!({
+            "query": "zzz_absent",
+            "match": "all",
+            "scope": "tool_outputs",
+            "file_pattern": "*read_file*",
+        }));
+        assert!(
+            stacked.contains("Retry with match=any to find lines holding any term.")
+                && stacked.contains("Retry with scope=all to search every archive root.")
+                && stacked.contains("Retry without file_pattern to search the 3 excluded file(s)."),
+            "{stacked}"
+        );
+        // Nothing to widen: the default match mode, the full scope, and a
+        // pattern that excluded nothing produce no rung at all.
+        let plain = search(&serde_json::json!({"query": "zzz_absent"}));
+        assert!(!plain.contains("Retry with match="), "{plain}");
+        assert!(!plain.contains("Retry with scope="), "{plain}");
+        assert!(!plain.contains("Retry without file_pattern"), "{plain}");
+        let kept = search(&serde_json::json!({"query": "zzz_absent", "file_pattern": "**"}));
+        assert!(!kept.contains("Retry without file_pattern"), "{kept}");
+        // A regex has no phrase/all ladder to climb down from.
+        let regex = search(&serde_json::json!({"query": "zzz_absent", "is_regex": true}));
+        assert!(!regex.contains("Retry with match="), "{regex}");
+        // The `kind` rung belongs to the footer and is not repeated in the body.
+        let kind = search(&serde_json::json!({"query": "zzz_absent", "kind": "evidence"}));
+        assert_eq!(occurrences(&kind, "retry with kind=all"), 1, "{kind}");
+        assert_eq!(occurrences(&kind, "Retry with kind="), 0, "{kind}");
+        // With no matching line there is no listed path to open, so the
+        // read_file hint is withheld from the footer.
+        assert!(!plain.contains(SURROUNDING_CONTEXT_HINT), "{plain}");
+        assert!(!stacked.contains(SURROUNDING_CONTEXT_HINT), "{stacked}");
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -6408,5 +7343,447 @@ mod search_overflow_tests {
         // 3 candidates scanned + 1 hit re-read for rendering + 3 verified.
         assert_eq!(FULL_READS.with(std::cell::Cell::get), 7);
         fs::remove_dir_all(dir).ok();
+    }
+
+    // ─── Scan-result cache ───────────────────────────────────────────────────
+
+    /// Regex scan passes run on this thread since the last reset. Gated like
+    /// the counter: this module is compiled in non-test builds too, where
+    /// `#[test]` bodies are stripped but plain helpers are not.
+    #[cfg(test)]
+    fn regex_scans() -> usize {
+        REGEX_SCANS.with(std::cell::Cell::get)
+    }
+
+    #[cfg(test)]
+    fn reset_regex_scans() {
+        REGEX_SCANS.with(|count| count.set(0));
+    }
+
+    /// Entries the global scan cache holds for exactly this path, whatever
+    /// the version or query. Paths are unique per test, so parallel tests
+    /// cannot pollute the count.
+    fn scan_cache_entries_for(path: &Path) -> usize {
+        lock_scan_cache()
+            .entries
+            .keys()
+            .filter(|key| key.path == path)
+            .count()
+    }
+
+    fn scan_key(path: &str, stamp: u64, fp: u8) -> ScanKey {
+        ScanKey {
+            path: PathBuf::from(path),
+            version: overflow_cache::FileVersion {
+                len: 0,
+                mtime: std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(stamp),
+                dev: 0,
+                ino: 0,
+                ctime_sec: 0,
+                ctime_nsec: 0,
+                root_dev: 0,
+                root_ino: 0,
+            },
+            scan_fp: [fp; 32],
+        }
+    }
+
+    fn cached_scan(path: &Path, hit_count: usize, content_hash: Option<[u8; 32]>) -> CachedScan {
+        let hits = (0..hit_count)
+            .map(|line_index| RawHit {
+                line_index,
+                matched: vec![0],
+                first_match: 0,
+                local_score: 1.0,
+                normalized: Arc::from("needle line"),
+            })
+            .collect();
+        CachedScan::new(path, hits, vec![true], hit_count, content_hash)
+    }
+
+    #[test]
+    fn scan_cache_reuses_hits_for_unchanged_files_and_identical_query() {
+        let dir = make_temp_dir();
+        seed_archive(&dir);
+        reset_regex_scans();
+        let first = run_overflow_search(&dir, &params("foo")).unwrap();
+        // Every seeded candidate is scanned once: seven files under six roots.
+        assert_eq!(regex_scans(), 7, "a cold search scans every candidate");
+        let second = run_overflow_search(&dir, &params("foo")).unwrap();
+        assert_eq!(
+            regex_scans(),
+            7,
+            "an identical search over unchanged files must not run the regex pass"
+        );
+        assert_eq!(second, first, "a cached search must be byte-identical");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_cache_survives_order_context_and_max_results_changes() {
+        let dir = make_temp_dir();
+        let history = dir.join("overflow-history.md");
+        fs::write(&history, "alpha history line\n").unwrap();
+        set_mtime(&history, 3_000);
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let tool_file = tools.join("a.txt");
+        fs::write(&tool_file, "alpha tool line\n").unwrap();
+        set_mtime(&tool_file, 1_000);
+        reset_regex_scans();
+        let first = run_overflow_search(&dir, &params("alpha")).unwrap();
+        assert_eq!(regex_scans(), 2);
+        assert_eq!(matched_text(&first).len(), 2, "{first}");
+        // Order, context, and page size shape selection and rendering only;
+        // the per-file hit list is unchanged, so nothing is re-scanned.
+        let mut recent = params("alpha");
+        recent.options.order = SearchOrder::Recent;
+        recent.context_lines = 0;
+        recent.max_results = 1;
+        let second = run_overflow_search(&dir, &recent).unwrap();
+        assert_eq!(
+            regex_scans(),
+            2,
+            "order/context_lines/max_results must not invalidate a scan"
+        );
+        assert_ne!(second, first);
+        assert_eq!(
+            matched_text(&second),
+            vec!["alpha history line"],
+            "recent order with max_results=1 must show only the newest file's line: {second}"
+        );
+        assert_eq!(shown_count(&second), 1, "{second}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_cache_invalidates_on_rewrite() {
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let rewritten = tools.join("rewritten.txt");
+        let untouched = tools.join("untouched.txt");
+        fs::write(&rewritten, "needle old wording\n").unwrap();
+        fs::write(&untouched, "needle stable wording\n").unwrap();
+        reset_regex_scans();
+        let first = run_overflow_search(&dir, &params("needle")).unwrap();
+        assert_eq!(regex_scans(), 2);
+        assert!(first.contains("old wording"), "{first}");
+        // Same-length rewrite; the future mtime makes the new version visible
+        // even when the write lands in the same kernel clock tick as the scan.
+        fs::write(&rewritten, "needle new wording\n").unwrap();
+        fs::File::open(&rewritten)
+            .unwrap()
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
+        let second = run_overflow_search(&dir, &params("needle")).unwrap();
+        assert_eq!(regex_scans(), 3, "only the rewritten file is re-scanned");
+        assert!(second.contains("new wording"), "{second}");
+        assert!(!second.contains("old wording"), "{second}");
+        assert!(second.contains("stable wording"), "{second}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_cache_invalidates_on_same_length_mtime_preserving_rewrite() {
+        // Same inode, length, and mtime: only the change time moves, so a
+        // key of length+mtime alone would serve the stale hit list.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let rewritten = tools.join("rewritten.txt");
+        let untouched = tools.join("untouched.txt");
+        fs::write(&rewritten, "needle old wording\n").unwrap();
+        fs::write(&untouched, "needle stable wording\n").unwrap();
+        reset_regex_scans();
+        let first = run_overflow_search(&dir, &params("needle")).unwrap();
+        assert_eq!(regex_scans(), 2);
+        assert!(first.contains("old wording"), "{first}");
+        let orig_mtime = fs::metadata(&rewritten).unwrap().modified().unwrap();
+        let orig_ctime = ctime_of(&rewritten);
+        rewrite_in_place_with_mtime(&rewritten, "needle new wording\n", orig_mtime, orig_ctime);
+        let second = run_overflow_search(&dir, &params("needle")).unwrap();
+        assert_eq!(regex_scans(), 3, "only the rewritten file is re-scanned");
+        assert!(second.contains("new wording"), "{second}");
+        assert!(!second.contains("old wording"), "{second}");
+        assert!(second.contains("stable wording"), "{second}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_cache_never_serves_a_symlink_replaced_path() {
+        use std::os::unix::fs::symlink;
+        let dir = make_temp_dir();
+        let outside = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let path = tools.join("linked.txt");
+        fs::write(&path, "needle archived body\n").unwrap();
+        let first = run_overflow_search(&dir, &params("needle")).unwrap();
+        assert!(first.contains("archived body"), "{first}");
+        assert_eq!(
+            scan_cache_entries_for(&path),
+            1,
+            "the first search must cache the scan"
+        );
+        // The link target matches length and mtime, so no version field alone
+        // could tell the two apart. The session-bound reader refuses the link
+        // before any lookup, so the cached hits can never surface for it.
+        let orig_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::rename(&path, dir.join("saved.md")).unwrap();
+        fs::write(outside.join("external.md"), "needle external body\n").unwrap();
+        fs::File::open(outside.join("external.md"))
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(orig_mtime))
+            .unwrap();
+        symlink(outside.join("external.md"), &path).unwrap();
+        let second = run_overflow_search(&dir, &params("needle")).unwrap();
+        assert!(
+            !second.contains("archived body"),
+            "cached hits must not survive the symlink swap: {second}"
+        );
+        assert!(!second.contains("external body"), "{second}");
+        assert!(second.contains("No matches found"), "{second}");
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn cursor_pages_reuse_scan_hits_but_still_read_and_hash_every_candidate() {
+        // Cursor mode binds every candidate's content hash, so each page still
+        // reads and hashes the whole corpus; only the regex pass is reused.
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        fs::write(
+            dir.join("overflow-history.md"),
+            "alpha one\nalpha two\nalpha three\nalpha four\n",
+        )
+        .unwrap();
+        for name in ["zero-a.txt", "zero-b.txt"] {
+            fs::write(tools.join(name), "nothing here\n").unwrap();
+        }
+        let mut args = serde_json::json!({"query": "alpha", "context_lines": 0, "max_results": 2, "cursor": "start"});
+        FULL_READS.with(|count| count.set(0));
+        reset_regex_scans();
+        let first = cursor_page(&dir, &args);
+        assert_eq!(first["has_more"], true);
+        // 3 candidates scanned + 1 hit file re-read for rendering + 3 verified.
+        assert_eq!(FULL_READS.with(std::cell::Cell::get), 7);
+        assert_eq!(regex_scans(), 3, "the first page scans every candidate");
+        args["cursor"] = first["next_cursor"].as_str().unwrap().into();
+        FULL_READS.with(|count| count.set(0));
+        let second = cursor_page(&dir, &args);
+        assert_eq!(second["has_more"], false);
+        // The same read shape: the fresh hash is the cursor's evidence, so no
+        // candidate may be skipped on a later page.
+        assert_eq!(FULL_READS.with(std::cell::Cell::get), 7);
+        assert_eq!(
+            regex_scans(),
+            3,
+            "page two must reuse the cached hits and run no regex pass"
+        );
+        let mut combined: Vec<_> = [
+            first["output"].as_str().unwrap(),
+            second["output"].as_str().unwrap(),
+        ]
+        .into_iter()
+        .flat_map(matched_text)
+        .collect();
+        combined.sort_unstable();
+        assert_eq!(
+            combined,
+            vec!["alpha four", "alpha one", "alpha three", "alpha two"],
+            "both pages together still cover every match"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scan_cache_does_not_cache_non_utf8_files() {
+        let dir = make_temp_dir();
+        let tools = dir.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let path = tools.join("binary.txt");
+        // "needle " followed by a lone continuation byte: not valid UTF-8.
+        fs::write(&path, [b"needle ".as_slice(), &[0x80, b'\n']].concat()).unwrap();
+        for _ in 0..2 {
+            FULL_READS.with(|count| count.set(0));
+            let out = run_overflow_search(&dir, &params("needle")).unwrap();
+            assert!(out.contains("No matches found"), "{out}");
+            assert_eq!(
+                FULL_READS.with(std::cell::Cell::get),
+                1,
+                "a non-UTF-8 body is re-read on every search: no cache holds it"
+            );
+        }
+        assert_eq!(
+            scan_cache_entries_for(&path),
+            0,
+            "a non-UTF-8 body must never be cached"
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn caps_evict_oldest_batch() {
+        // Entry cap: 16 entries at a cap of 16. The 17th insert exceeds the
+        // cap and drops the oldest eighth (two entries) in one pass, so the
+        // next eviction stays that many inserts away.
+        let mut cache = ScanCache::with_limits(16, usize::MAX, usize::MAX);
+        let keys: Vec<ScanKey> = (0..16)
+            .map(|index| scan_key(&format!("/virtual/f{index}.txt"), index as u64, 0))
+            .collect();
+        for key in &keys {
+            cache.store(key.clone(), cached_scan(&key.path, 1, None));
+        }
+        assert_eq!(cache.entries.len(), 16);
+        cache.store(
+            scan_key("/virtual/f16.txt", 16, 0),
+            cached_scan(Path::new("/virtual/f16.txt"), 1, None),
+        );
+        assert_eq!(
+            cache.entries.len(),
+            15,
+            "one batch of 16/8 = 2 entries is dropped"
+        );
+        assert!(cache.lookup_stat(&keys[0]).is_none(), "oldest evicted");
+        assert!(
+            cache.lookup_stat(&keys[1]).is_none(),
+            "second-oldest evicted in the same batch"
+        );
+        assert!(
+            cache.lookup_stat(&keys[2]).is_some(),
+            "third-oldest retained"
+        );
+        // A touch moves an entry to the back of the recency order, so the next
+        // eviction skips it and takes the untouched neighbours instead.
+        assert!(cache.lookup_stat(&keys[3]).is_some());
+        cache.store(
+            scan_key("/virtual/f17.txt", 17, 0),
+            cached_scan(Path::new("/virtual/f17.txt"), 1, None),
+        );
+        assert_eq!(cache.entries.len(), 16, "back at the cap without evicting");
+        cache.store(
+            scan_key("/virtual/f18.txt", 18, 0),
+            cached_scan(Path::new("/virtual/f18.txt"), 1, None),
+        );
+        assert_eq!(cache.entries.len(), 15);
+        assert!(
+            cache.lookup_stat(&keys[2]).is_some(),
+            "touched entry survives"
+        );
+        assert!(
+            cache.lookup_stat(&keys[3]).is_some(),
+            "touched entry survives"
+        );
+        assert!(
+            cache.lookup_stat(&keys[4]).is_none(),
+            "oldest untouched evicted"
+        );
+        assert!(
+            cache.lookup_stat(&keys[5]).is_none(),
+            "second-oldest untouched evicted in the same batch"
+        );
+        assert!(cache.lookup_stat(&keys[6]).is_some(), "retained");
+
+        // Byte cap: four equal entries under a three-entry budget. The fourth
+        // insert drops exactly the oldest, and the total lands back under it.
+        let mut cache = ScanCache::with_limits(usize::MAX, usize::MAX, usize::MAX);
+        let byte_keys: Vec<ScanKey> = (0..4)
+            .map(|index| scan_key(&format!("/virtual/b{index}.txt"), index as u64, 0))
+            .collect();
+        for key in &byte_keys[..3] {
+            cache.store(key.clone(), cached_scan(&key.path, 1, None));
+        }
+        cache.max_total_bytes = cache.total_bytes;
+        let budget = cache.total_bytes;
+        cache.store(
+            byte_keys[3].clone(),
+            cached_scan(&byte_keys[3].path, 1, None),
+        );
+        assert!(cache.total_bytes <= budget, "byte cap must hold");
+        assert!(cache.lookup_stat(&byte_keys[0]).is_none(), "oldest evicted");
+        assert!(
+            cache.lookup_stat(&byte_keys[3]).is_some(),
+            "newest retained"
+        );
+    }
+
+    #[test]
+    fn per_entry_cap_skips_large_hit_lists() {
+        let path = Path::new("/virtual/hits.txt");
+        let small = cached_scan(path, 1, None);
+        // Cap the per-entry size exactly at a one-hit entry.
+        let cap = small.bytes;
+        let mut cache = ScanCache::with_limits(8, usize::MAX, cap);
+        cache.store(scan_key("/virtual/hits.txt", 0, 0), small);
+        assert_eq!(cache.total_bytes, cap);
+        assert!(
+            cache
+                .lookup_stat(&scan_key("/virtual/hits.txt", 0, 0))
+                .is_some()
+        );
+        let large = cached_scan(path, 2, None);
+        assert!(
+            large.bytes > cap,
+            "a second hit must grow the entry past the one-hit cap"
+        );
+        cache.store(scan_key("/virtual/hits.txt", 1, 0), large);
+        assert_eq!(cache.entries.len(), 1, "an oversized entry is never stored");
+        assert_eq!(
+            cache.total_bytes, cap,
+            "a refused entry leaves the byte accounting untouched"
+        );
+        assert!(
+            cache
+                .lookup_stat(&scan_key("/virtual/hits.txt", 1, 0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn hashed_lookup_requires_matching_hash() {
+        let key = scan_key("/virtual/hashed.txt", 0, 0);
+        let hash_a = [0x11; 32];
+        let hash_b = [0x22; 32];
+        let mut cache = ScanCache::with_limits(8, usize::MAX, usize::MAX);
+        // A plain (unhashed) entry serves the version-only lookup...
+        cache.store(key.clone(), cached_scan(&key.path, 1, None));
+        assert!(cache.lookup_stat(&key).is_some());
+        // ...but never a hashed one: the cursor contract needs a content
+        // match. It is not proven stale, so it survives for the plain lookup.
+        assert!(
+            cache.lookup_hashed(&key, hash_a).is_none(),
+            "an entry without a content hash cannot serve a hashed lookup"
+        );
+        assert!(
+            cache.lookup_stat(&key).is_some(),
+            "an unhashed entry is not proven stale by a hashed miss"
+        );
+        // A hashed entry serves the matching hash, and still the plain one.
+        cache.store(key.clone(), cached_scan(&key.path, 1, Some(hash_a)));
+        assert!(cache.lookup_hashed(&key, hash_a).is_some());
+        assert!(
+            cache.lookup_stat(&key).is_some(),
+            "a hashed entry still serves the version-only lookup"
+        );
+        // A different hash is a miss that drops the stale entry, so the same
+        // version cannot serve it later through the version-only lookup.
+        assert!(
+            cache.lookup_hashed(&key, hash_b).is_none(),
+            "a content hash mismatch must miss"
+        );
+        assert!(
+            cache.lookup_stat(&key).is_none(),
+            "a hash-mismatched entry is stale and must be dropped"
+        );
+        assert_eq!(cache.entries.len(), 0);
+        assert_eq!(cache.total_bytes, 0);
     }
 }

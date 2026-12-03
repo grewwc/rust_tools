@@ -126,6 +126,119 @@ custom"#,
 }
 
 #[test]
+fn load_all_skills_loads_plugin_skill_and_resolves_placeholders() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let home = std::env::temp_dir()
+        .join(format!("rust-tools-plugin-home-{}", uuid::Uuid::new_v4()))
+        .display()
+        .to_string();
+    let old_home = std::env::var("HOME").ok();
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+
+    let plugin_root = crate::ai::plugins::plugins_dir().join("demo");
+    let skill_root = plugin_root.join("skills/demo");
+    std::fs::create_dir_all(&skill_root).unwrap();
+    std::fs::write(
+        skill_root.join("SKILL.md"),
+        r#"---
+name: demo
+description: >-
+  Folded description
+  across two lines.
+---
+
+Run ${CLAUDE_SKILL_DIR}/scripts/am.mjs from ${CLAUDE_PLUGIN_ROOT}.
+"#,
+    )
+    .unwrap();
+
+    let skills = load_all_skills();
+    let demo = skills
+        .iter()
+        .find(|skill| skill.name == "demo")
+        .expect("plugin skill should be loaded");
+    assert_eq!(demo.description, "Folded description across two lines.");
+    let prompt = demo.build_system_prompt();
+    assert!(prompt.contains(&format!("{}/scripts/am.mjs", skill_root.display())));
+    assert!(!prompt.contains("${CLAUDE_SKILL_DIR}"));
+    assert!(!prompt.contains("${CLAUDE_PLUGIN_ROOT}"));
+    assert!(
+        demo.source_path
+            .as_deref()
+            .is_some_and(|source| source.starts_with("plugin:demo:"))
+    );
+
+    match old_home {
+        Some(value) => unsafe {
+            std::env::set_var("HOME", value);
+        },
+        None => unsafe {
+            std::env::remove_var("HOME");
+        },
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn load_all_skills_loads_skills_from_every_plugin_skills_dir() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let home = std::env::temp_dir()
+        .join(format!("rust-tools-plugin-home-{}", uuid::Uuid::new_v4()))
+        .display()
+        .to_string();
+    let old_home = std::env::var("HOME").ok();
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+
+    let plugin_root = crate::ai::plugins::plugins_dir().join("multi");
+    for (dir, name) in [("alpha", "multi-alpha"), ("beta", "multi-beta")] {
+        let skill_root = plugin_root.join(dir).join(name);
+        std::fs::create_dir_all(&skill_root).unwrap();
+        std::fs::write(
+            skill_root.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {name}\n---\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        plugin_root.join("plugin.json"),
+        r#"{"name":"multi","skills":["./alpha","./beta"]}"#,
+    )
+    .unwrap();
+
+    let skills = load_all_skills();
+    for name in ["multi-alpha", "multi-beta"] {
+        let skill = skills
+            .iter()
+            .find(|skill| skill.name == name)
+            .unwrap_or_else(|| panic!("plugin skill {name} should be loaded"));
+        assert!(
+            skill
+                .source_path
+                .as_deref()
+                .is_some_and(|source| source.starts_with("plugin:multi:"))
+        );
+    }
+
+    match old_home {
+        Some(value) => unsafe {
+            std::env::set_var("HOME", value);
+        },
+        None => unsafe {
+            std::env::remove_var("HOME");
+        },
+    }
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
 fn test_simple_format_parsing() {
     let content = r#"---
 name: test-skill

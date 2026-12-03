@@ -871,7 +871,8 @@ fn context_projection_fingerprint(
     // older projections discarded it as hidden model reasoning.
     // v41: image payload locators are typed references; rebuild old text
     // pointers rather than trying to distinguish them from user-authored text.
-    const PROJECTION_VERSION: u8 = 41;
+    // v42: incremental summary entries carry source coverage and read-back locators.
+    const PROJECTION_VERSION: u8 = 42;
     projection_cache_key(
         PROJECTION_VERSION,
         history_max_chars,
@@ -1633,7 +1634,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_cache_key_is_versioned_and_v41_never_reuses_older_snapshots() {
+    fn projection_cache_key_is_versioned_and_v42_never_reuses_older_snapshots() {
         let params = (
             8_000usize,
             2usize,
@@ -1659,13 +1660,13 @@ mod tests {
         assert!(v17_key.starts_with("v17|"));
         assert!(v18_key.starts_with("v18|"));
         assert!(v19_key.starts_with("v19|"));
-        // The live fingerprint must carry v41 to rebuild text image pointers.
+        // The live fingerprint must carry v42 to rebuild summaries with source locators.
         // Updating the live version literal is a deliberate tripwire for the
         // next projection-strategy change.
         let live = context_projection_fingerprint(params.0, params.1, params.2, params.3);
         assert_eq!(
             live,
-            projection_cache_key(41, params.0, params.1, params.2, params.3)
+            projection_cache_key(42, params.0, params.1, params.2, params.3)
         );
         assert_ne!(live, v17_key);
         assert_ne!(live, v18_key);
@@ -1706,6 +1707,10 @@ mod tests {
         assert_ne!(
             live,
             projection_cache_key(40, params.0, params.1, params.2, params.3)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(41, params.0, params.1, params.2, params.3)
         );
     }
 

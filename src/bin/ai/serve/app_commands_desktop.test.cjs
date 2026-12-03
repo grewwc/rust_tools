@@ -55,7 +55,7 @@ function node(tag = "div") {
   });
   return element;
 }
-function harness({ width = 701, catalog = commands, media = "known", respond, skills = [
+function harness({ width = 701, catalog = commands, media = "known", respond, plugins = ["alpha", "beta-plugin"], skills = [
   { name: "review" }, { name: "release" }, { name: "中文🚀" }, { name: "wwc_skill_sync" },
 ] } = {}) {
   const prompt = node("textarea"), elements = { prompt, cmdmenu: node(), cmdoptions: node(), cmdempty: node() };
@@ -103,7 +103,7 @@ function harness({ width = 701, catalog = commands, media = "known", respond, sk
     api: async (url, opts) => {
       calls.push([url, opts]);
       const body = url === "/commands" ? catalog : respond ? await respond(url) :
-        url === "/skills" ? skills : url === "/subagent-models" ? { models: ["worker-one", "worker-two"] } : { candidates: ["src/", "scripts/"] };
+        url === "/skills" ? skills : url === "/plugins" ? { plugins } : url === "/subagent-models" ? { models: ["worker-one", "worker-two"] } : { candidates: ["src/", "scripts/"] };
       return { json: async () => body };
     },
     setPromptValue(value) { if (context.promptComposing) return false; effects.push(["value", value]); prompt.value = value; return true; },
@@ -111,7 +111,9 @@ function harness({ width = 701, catalog = commands, media = "known", respond, sk
     traceMark() {}, promptHistory: { capture() {}, record() {}, recordInput() {}, replay() {}, beforeInput() {} },
     refreshComposerControls() {},
     queueImageFiles(files) { effects.push(["images", files]); }, restoreDraft() {},
-    setTimeout(fn) { timers.push(fn); }, isTurnRunning: () => false,
+    setTimeout(fn) { timers.push(fn); return fn; },
+    clearTimeout(fn) { const index = timers.indexOf(fn); if (index >= 0) timers.splice(index, 1); },
+    isTurnRunning: () => false,
     send() { effects.push(["send"]); }, sendSideNote() { effects.push(["side-note"]); },
     pauseHistoryRetry() {}, abortEvents() {}, updateExecutionModel() {}, syncStopButton() {},
     resetQuestionNavigator() {}, restoreSkillPick() {}, restoreTeamPick() {},
@@ -359,6 +361,68 @@ test("parameter sources never add commands outside GET /commands", async () => {
   assert.equal(h.elements.cmdmenu.hidden, true); assert.equal(h.key("Tab").prevented, undefined);
   h.type("/cd s"); await settle(); assert.equal(h.calls.length, 1);
 });
+// Mirrors `PLUGIN_USAGE` in `serve/commands.rs`.
+const pluginUsage = "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
+const pluginCatalog = ["plugin", "plugins"].map((name) => ({ name, usage: pluginUsage, description: "List, install, or manage plugins" }));
+const pluginCalls = (h) => h.calls.filter(([url]) => url === "/plugins").length;
+test("desktop /plu offers the plugin aliases in catalog order", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plu");
+  assert.deepEqual(candidates(h), ["/plugin", "/plugins"]);
+  assert.equal(h.elements.cmdempty.hidden, true);
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin ");
+  h.type("/plugins"); h.key("Enter"); assert.equal(h.prompt.value, "/plugins ");
+  assert.equal(pluginCalls(h), 0, "a first-token match never fetches names");
+});
+test("desktop /plugin offers every subcommand literal from the usage", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plugin ");
+  assert.deepEqual(candidates(h), ["list", "install", "remove", "uninstall", "enable", "disable", "info", "commands", "help"]);
+  assert.equal(candidates(h).includes("name"), false, "the metavar is never offered");
+  h.type("/plugin un"); h.key("Tab"); assert.equal(h.prompt.value, "/plugin uninstall ");
+  h.type("/plugins en"); h.key("Enter"); assert.equal(h.prompt.value, "/plugins enable ");
+  h.type(":plugin hel"); h.key("Tab"); assert.equal(h.prompt.value, ":plugin help ");
+  assert.equal(pluginCalls(h), 0);
+});
+test("desktop /plugin closed subcommands offer nothing further", async () => {
+  const h = await ready({ catalog: pluginCatalog });
+  for (const line of ["/plugin list ", "/plugin install ", "/plugins commands ", "/plugin help "]) {
+    h.type(line); assert.deepEqual(candidates(h), [], line); assert.equal(h.elements.cmdempty.hidden, false, line);
+    assert.equal(h.key("Tab").prevented, undefined, line); assert.equal(h.prompt.value, line);
+  }
+  assert.equal(pluginCalls(h), 0);
+});
+test("desktop /plugin name operations fetch installed plugins once and cycle them", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plugin remove ");
+  assert.equal(h.elements.cmdmenu.hidden, false, "the menu opens before the names arrive");
+  await settle();
+  assert.equal(h.calls[1][0], "/plugins");
+  assert.deepEqual(candidates(h), ["alpha", "beta-plugin"]);
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin remove alpha ");
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin remove beta-plugin ");
+  assert.equal(pluginCalls(h), 1, "cycling reuses the fetched names");
+});
+test("desktop /plugin name operations fuzzy-match and stop after a typed name", async () => {
+  const h = await ready({ catalog: pluginCatalog });
+  h.type("/plugins enable be"); await settle();
+  assert.deepEqual(candidates(h), ["beta-plugin"]);
+  h.key("Enter"); assert.equal(h.prompt.value, "/plugins enable beta-plugin ");
+  h.type("/plugin info alpha "); await settle();
+  assert.deepEqual(candidates(h), [], "a second name position completes nothing");
+  assert.equal(pluginCalls(h), 1);
+});
+test("desktop /plugin names require the command in the server catalog", async () => {
+  const h = await ready({ catalog: [commands[0]] }); h.type("/plugin remove al"); await settle();
+  assert.equal(h.elements.cmdmenu.hidden, true); assert.equal(h.calls.length, 1);
+  assert.equal(h.key("Tab").prevented, undefined); assert.equal(h.prompt.value, "/plugin remove al");
+});
+test("desktop /plugin name completion tolerates a failed or malformed plugin list", async () => {
+  const failing = await ready({ catalog: pluginCatalog, respond: () => { throw new Error("offline"); } });
+  failing.type("/plugin disable "); await settle();
+  assert.equal(failing.elements.cmdmenu.hidden, false); assert.deepEqual(candidates(failing), []);
+  assert.equal(failing.key("Tab").prevented, undefined); assert.equal(failing.prompt.value, "/plugin disable ");
+  const malformed = await ready({ catalog: pluginCatalog, respond: () => ({ plugins: ["alpha", "", 42, "alpha", "a\nb"] }) });
+  malformed.type("/plugin disable "); await settle();
+  assert.deepEqual(candidates(malformed), ["alpha"]);
+});
 test("cd fetches session candidates once and cycles directory replacements", async () => {
   const h = await ready(); h.type("/cd s"); await settle();
   assert.equal(h.calls[1][0], "/sessions/s-one/cd-candidates?frag=s");
@@ -513,6 +577,101 @@ function assertModelPrompt(h, value, caret, hidden) {
   assert.equal(h.effects.some(([kind]) => kind === "send" || kind === "side-note" || kind === "prepare-turn"), false);
   assert.equal(h.calls.some(([url]) => url.endsWith("/turn") || url.endsWith("/side-note")), false);
 }
+async function readyModelSend() {
+  const h = await ready({ catalog: modelCatalog }), classes = new Set();
+  h.elements.connstat = node();
+  h.elements.connstat.classList = {
+    add(...names) { names.forEach((name) => classes.add(name)); },
+    remove(...names) { names.forEach((name) => classes.delete(name)); },
+    contains(name) { return classes.has(name); },
+  };
+  h.prompt.style = { height: "80px" };
+  const setValue = h.context.setPromptValue;
+  h.context.setPromptValue = (value, force) => {
+    const changed = setValue(value, force);
+    if (changed) h.prompt.selectionStart = h.prompt.selectionEnd = value.length;
+    return changed;
+  };
+  Object.assign(h.context, {
+    canSend: () => true, pendingImages: [], validateSkillInput: () => true, sendBusy: false,
+    runCdCommand: async () => false, runGitCommand: async () => false,
+    prepareTurnSession: async () => { h.effects.push(["prepare-turn"]); return ""; },
+    clearDraft(sid) { h.effects.push(["clear-draft", sid]); },
+    holdLayout(kind, callback) { h.effects.push(["layout", kind]); callback(); },
+    noteTimer: null, console: { warn(text) { h.effects.push(["note", text]); } },
+  });
+  vm.runInContext(between("function note(", "async function sendSideNote("), h.context);
+  vm.runInContext(between("// BEGIN composer send", "// END composer send"), h.context);
+  return h;
+}
+for (const [input, field, previous, expected] of [
+  ["/model model-two", "omodel", "", "model-two"],
+  ["/models model-two", "omodel", "model-two", "model-two"],
+  ["\n/models MODEL-TWO\n \n", "omodel", "", "model-two"],
+  ["/model effort high", "oeffort", "", "high"],
+  ["/model effort reset", "oeffort", "high", ""],
+]) test("standalone model send clears and confirms " + JSON.stringify([input, previous]), async () => {
+  const h = await readyModelSend(), images = [{ filename: "image.png" }];
+  h.elements[field].value = previous;
+  h.context.pendingImages = images;
+  h.type(input); await h.context.send();
+  assertModelPrompt(h, "", 0, true);
+  assert.equal(h.elements[field].value, expected);
+  assert.equal(h.prompt.style.height, "auto");
+  assert.deepEqual(h.effects.filter(([kind]) => kind === "clear-draft"), [["clear-draft", "s-one"]]);
+  assert.equal(h.context.pendingImages, images, "the local setting keeps pending attachments");
+  assert.equal(configWrites(h).length, previous === expected ? 0 : 1);
+  assert.equal(h.elements.connstat.classList.contains("note"), true);
+  assert.equal(h.elements.connstat.getAttribute("role"), "status");
+  assert.equal(h.elements.connstat.textContent,
+    (field === "omodel" ? "Model" : "Reasoning effort") + " for the next message: " + (expected || "default"));
+  assert.equal(h.context.sendBusy, false);
+  h.flush(); assert.equal(h.elements.connstat.classList.contains("note"), false);
+  h.type("the next question"); await h.context.send();
+  assert.equal(h.effects.filter(([kind]) => kind === "prepare-turn").length, 1,
+    "the next message reaches the turn path without deleting a command");
+});
+for (const input of ["/model model-two", "/model effort high"]) test("standalone model send waits visibly for config: " + input, async () => {
+  const h = await readyModelSend(); h.elements.omodel.disabled = true;
+  h.type(input); await h.context.send();
+  assertModelPrompt(h, input, input.length, true);
+  assert.equal(h.elements.omodel.value, ""); assert.equal(h.elements.oeffort.value, "");
+  assert.equal(configWrites(h).length, 0);
+  assert.equal(h.effects.some(([kind]) => kind === "clear-draft"), false);
+  assert.equal(h.elements.connstat.classList.contains("note"), true);
+  assert.match(h.elements.connstat.textContent, /session config is still loading; try again/);
+  assert.equal(h.context.sendBusy, false);
+  h.elements.omodel.disabled = false; await h.context.send();
+  assertModelPrompt(h, "", 0, true);
+  assert.equal(configWrites(h).length, 1);
+  assert.doesNotMatch(h.elements.connstat.textContent, /still loading/);
+});
+test("standalone model send preserves a newer composer value", async () => {
+  const h = await readyModelSend(), choose = h.context.chooseModelOption;
+  h.context.chooseModelOption = (value) => { choose(value); h.type("newer draft"); };
+  h.type("/model model-two"); await h.context.send();
+  assertModelPrompt(h, "newer draft", 11, true);
+  assert.equal(h.elements.omodel.value, "model-two");
+  assert.equal(h.effects.some(([kind]) => kind === "clear-draft"), false);
+  assert.equal(h.prompt.style.height, "80px");
+});
+for (const [input, expected, field, value] of [
+  ["/model model-two question🚀 with spaces\n\n  第二行\n", "question🚀 with spaces\n\n  第二行\n", "omodel", "model-two"],
+  [":models MODEL-TWO question🚀", "question🚀", "omodel", "model-two"],
+  ["/model effort high explain🚀\n  第二行", "explain🚀\n  第二行", "oeffort", "high"],
+]) test("inline model send preserves the question: " + JSON.stringify(input), async () => {
+  const h = await readyModelSend(), run = h.context.runDesktopModelCommand;
+  h.context.runDesktopModelCommand = (text) => {
+    const handled = run(text); h.effects.push(["model-result", handled]); return handled;
+  };
+  h.type(input); await h.context.send();
+  assert.equal(h.elements[field].value, value);
+  assert.deepEqual(h.effects.filter(([kind]) => kind === "model-result"), [["model-result", expected]]);
+  assert.equal(h.effects.filter(([kind]) => kind === "prepare-turn").length, 1);
+  assert.equal(h.prompt.value, input, "turn preparation still owns clearing a question");
+  assert.equal(h.effects.some(([kind]) => kind === "clear-draft"), false);
+  assert.equal(h.elements.connstat.classList.contains("note"), false);
+});
 for (const word of ["mod", "mode", "model", "models"]) test("desktop /" + word + " prioritizes the local model command over description matches", async () => {
   const h = await ready({ catalog: modelCatalog }); h.type("/" + word);
   assert.match(values(h)[0], new RegExp("^/" + (word === "models" ? "models" : "model") + "(?: |$)"));
@@ -626,17 +785,11 @@ for (const width of [320, 700]) test(width + "px receives no local model command
   assert.equal(h.elements.modelpick.hidden, true); assert.equal(configWrites(h).length, 0);
 });
 test("desktop send dispatcher consumes model commands before preparing a chat turn", async () => {
-  const h = await ready({ catalog: modelCatalog });
-  Object.assign(h.context, {
-    canSend: () => true, pendingImages: [], validateSkillInput: () => true, sendBusy: false,
-    runCdCommand: async () => false, runGitCommand: async () => false,
-    prepareTurnSession: async () => { h.effects.push(["prepare-turn"]); return ""; },
-  });
-  vm.runInContext(between("// BEGIN composer send", "// END composer send"), h.context);
+  const h = await readyModelSend();
   h.type("/models model-two"); await h.context.send();
   assert.equal(h.elements.omodel.value, "model-two");
   assert.deepEqual(configWrites(h), [["/sessions/s-one/config", { model: "model-two", agent: "", reasoning_effort: "" }]]);
-  assertModelPrompt(h, "/models model-two", 17, true);
+  assertModelPrompt(h, "", 0, true);
   h.type("/model unavailable"); await h.context.send();
   assert.equal(h.elements.omodel.value, "model-two");
   assert.equal(h.elements.modelpick.hidden, false);

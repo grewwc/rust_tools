@@ -26,10 +26,10 @@ mod incremental;
 mod incremental_normalize_tests;
 pub(in crate::ai) mod summary_input;
 pub(in crate::ai) use incremental::SOURCE_DIR;
-pub(in crate::ai) use incremental::is_incremental_summary;
 use incremental::{
     INCREMENTAL_SUMMARY_PREFIX, plan_incremental_summary_without_app, summary_delta_messages,
 };
+pub(in crate::ai) use incremental::{is_incremental_summary, render_incremental_summary_sources};
 mod folded_prune;
 pub(crate) mod llm_prune;
 mod overflow_sink;
@@ -338,7 +338,15 @@ pub(in crate::ai) fn message_billable_chars(m: &Message) -> usize {
 /// Script mix of exactly the fields `message_billable_chars` bills; the prompt
 /// token estimate projects the same counts via [`BillableCounts::tokens`].
 pub(in crate::ai) fn message_billable_counts(m: &Message) -> BillableCounts {
-    let content = value_billable_counts(&m.content);
+    let mut content = value_billable_counts(&m.content);
+    if is_system_like_role(&m.role)
+        && let Some(sources) = m
+            .content
+            .as_str()
+            .and_then(render_incremental_summary_sources)
+    {
+        content += BillableCounts::text(&sources);
+    }
     let tool_calls = m
         .tool_calls
         .as_deref()

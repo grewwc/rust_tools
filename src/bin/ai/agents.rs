@@ -279,12 +279,14 @@ pub(super) struct ProjectInstructionDoc {
 pub(super) enum DiscoveryLevel {
     /// Built-in agents shipped with the binary
     Builtin = 0,
+    /// Agents contributed by an installed plugin
+    Plugin = 1,
     /// Global user-level agents (~/.config/rust_tools/agents/)
-    User = 1,
+    User = 2,
     /// Workspace-level agents (from config)
-    Workspace = 2,
+    Workspace = 3,
     /// Project-level agents (.agents/ or agents/ near cwd)
-    Project = 3,
+    Project = 4,
 }
 
 /// Builtin manifests parsed once per process with `source_path` set. The inputs
@@ -318,6 +320,27 @@ pub(super) fn load_all_agents() -> Vec<AgentManifest> {
     // Level 0: Built-in agents (lowest precedence)
     for agent in builtin_agent_manifests() {
         by_name.insert(agent.name.clone(), (DiscoveryLevel::Builtin, agent.clone()));
+    }
+
+    // Level 1: Plugin-contributed agents. They override builtins but remain
+    // below user, workspace, and project agents.
+    for plugin in super::plugins::enabled_plugins() {
+        for root in &plugin.agents_roots {
+            for agent in load_agents_from_dir_with_level(root, DiscoveryLevel::Plugin) {
+                let should_insert = match by_name.get_ref(&agent.name) {
+                    Some((level, _)) => DiscoveryLevel::Plugin > *level,
+                    None => true,
+                };
+                if should_insert {
+                    by_name.insert(agent.name.clone(), (DiscoveryLevel::Plugin, agent));
+                } else {
+                    eprintln!(
+                        "[agents] plugin `{}` agent `{}` is shadowed by a higher-precedence agent",
+                        plugin.name, agent.name
+                    );
+                }
+            }
+        }
     }
 
     // Level 1: User-level agents from config dir
@@ -960,149 +983,47 @@ fn looks_like_front_matter_agent(content: &str) -> bool {
 }
 
 fn parse_agent_front_matter(content: &str) -> Result<AgentManifest, String> {
-    let mut lines = content.lines();
-    let Some(first) = lines.next() else {
-        return Err("empty agent file".to_string());
-    };
-    if first.trim() != "---" {
-        return Err("missing front matter start".to_string());
-    }
-
-    let mut name: Option<String> = None;
-    let mut description: Option<String> = None;
-    let mut mode: Option<String> = None;
-    let mut model: Option<String> = None;
-    let mut temperature: Option<f64> = None;
-    let mut max_steps: Option<usize> = None;
-    let mut system_prompt: Option<String> = None;
-    let mut model_tier: Option<String> = None;
-    let mut disabled = false;
-    let mut hidden = false;
-    let mut auto_select = true;
-    let mut pure = false;
-    let mut color: Option<String> = None;
-    let mut tools: Vec<String> = Vec::new();
-    let mut tool_groups: Vec<String> = Vec::new();
-    let mut mcp_servers: Vec<String> = Vec::new();
-    let mut disable_mcp_tools = false;
-    let mut audit_checkpoints = false;
-
-    let mut body = String::new();
-    let mut in_front_matter = true;
-    let mut pending_list_key: Option<String> = None;
-
-    for line in lines {
-        if in_front_matter {
-            if line.trim() == "---" {
-                in_front_matter = false;
-                pending_list_key = None;
-                continue;
-            }
-
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            if let Some(key) = pending_list_key.as_deref()
-                && trimmed.starts_with('-')
-            {
-                let v = trimmed.trim_start_matches('-').trim();
-                let v = v.trim_matches('"').trim_matches('\'').to_string();
-                if v.is_empty() {
-                    continue;
-                }
-                match key {
-                    "tools" => tools.push(v),
-                    "tool_groups" => tool_groups.push(v),
-                    "mcp_servers" => mcp_servers.push(v),
-                    _ => {}
-                }
-                continue;
-            }
-
-            pending_list_key = None;
-
-            let Some((k, v)) = trimmed.split_once(':') else {
-                continue;
-            };
-            let key = k.trim();
-            let value = v.trim();
-
-            if value.is_empty() {
-                pending_list_key = Some(key.to_string());
-                continue;
-            }
-
-            let unquoted = value.trim_matches('"').trim_matches('\'');
-            match key {
-                "name" => name = Some(unquoted.to_string()),
-                "description" => description = Some(unquoted.to_string()),
-                "mode" => mode = Some(unquoted.to_string()),
-                "model" => model = Some(unquoted.to_string()),
-                "model_tier" => model_tier = Some(unquoted.to_string()),
-                "system_prompt" => system_prompt = Some(unquoted.to_string()),
-                "color" => color = Some(unquoted.to_string()),
-                "temperature" => {
-                    temperature = unquoted.parse::<f64>().ok();
-                }
-                "max_steps" => {
-                    max_steps = unquoted.parse::<usize>().ok();
-                }
-                "disabled" => {
-                    disabled = unquoted.eq_ignore_ascii_case("true");
-                }
-                "hidden" => {
-                    hidden = unquoted.eq_ignore_ascii_case("true");
-                }
-                "auto_select" => {
-                    auto_select = unquoted.eq_ignore_ascii_case("true");
-                }
-                "pure" => {
-                    pure = unquoted.eq_ignore_ascii_case("true");
-                }
-                "disable_mcp_tools" => {
-                    disable_mcp_tools = unquoted.eq_ignore_ascii_case("true");
-                }
-                "audit_checkpoints" => {
-                    audit_checkpoints = unquoted.eq_ignore_ascii_case("true");
-                }
-                "tools" => tools = parse_list_value(unquoted),
-                "tool_groups" => tool_groups = parse_list_value(unquoted),
-                "mcp_servers" => mcp_servers = parse_list_value(unquoted),
-                _ => {}
-            }
-        } else {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-
-    if in_front_matter {
-        return Err("missing front matter end".to_string());
-    }
-
-    let Some(name) = name else {
+    let front_matter = super::front_matter::parse(content)?;
+    let Some(name) = front_matter
+        .scalar("name")
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+    else {
         return Err("missing name".to_string());
     };
-
-    let Some(description) = description else {
+    let Some(description) = front_matter
+        .scalar("description")
+        .map(str::trim)
+        .filter(|description| !description.is_empty())
+        .map(str::to_string)
+    else {
         return Err("missing description".to_string());
     };
 
-    let agent_mode = match mode.as_deref() {
+    let agent_mode = match front_matter.scalar("mode") {
         Some("primary") => AgentMode::Primary,
         Some("subagent") => AgentMode::Subagent,
         Some("all") => AgentMode::All,
         None => AgentMode::All,
         Some(other) => return Err(format!("invalid mode: {}", other)),
     };
-    let agent_model_tier = match model_tier.as_deref() {
+    let agent_model_tier = match front_matter.scalar("model_tier") {
         Some("light") => Some(AgentModelTier::Light),
         Some("standard") => Some(AgentModelTier::Standard),
         Some("heavy") => Some(AgentModelTier::Heavy),
         None => None,
         Some(other) => return Err(format!("invalid model_tier: {}", other)),
+    };
+
+    let tools: Vec<String> = front_matter.list("tools");
+    let tool_groups: Vec<String> = front_matter.list("tool_groups");
+    let mcp_servers: Vec<String> = front_matter.list("mcp_servers");
+    let bool_field = |key: &str, default: bool| {
+        front_matter
+            .scalar(key)
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(default)
     };
 
     // Same rationale as the skill-side check in skills.rs: `get_tool_definitions_by_names`
@@ -1120,37 +1041,40 @@ fn parse_agent_front_matter(content: &str) -> Result<AgentManifest, String> {
         name,
         description,
         mode: agent_mode,
-        model: model.filter(|s| !s.trim().is_empty()),
-        temperature,
-        max_steps,
-        prompt: body.trim().to_string(),
-        system_prompt: system_prompt.filter(|s| !s.trim().is_empty()),
+        model: front_matter
+            .scalar("model")
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string),
+        temperature: front_matter
+            .scalar("temperature")
+            .and_then(|value| value.trim().parse::<f64>().ok()),
+        max_steps: front_matter
+            .scalar("max_steps")
+            .and_then(|value| value.trim().parse::<usize>().ok()),
+        prompt: front_matter.body.trim().to_string(),
+        system_prompt: front_matter
+            .scalar("system_prompt")
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .map(str::to_string),
         tools,
         tool_groups,
         mcp_servers,
-        disable_mcp_tools,
-        audit_checkpoints,
+        disable_mcp_tools: bool_field("disable_mcp_tools", false),
+        audit_checkpoints: bool_field("audit_checkpoints", false),
         model_tier: agent_model_tier,
-        disabled,
-        hidden,
-        auto_select,
-        pure,
-        color: color.filter(|s| !s.trim().is_empty()),
+        disabled: bool_field("disabled", false),
+        hidden: bool_field("hidden", false),
+        auto_select: bool_field("auto_select", true),
+        pure: bool_field("pure", false),
+        color: front_matter
+            .scalar("color")
+            .map(str::trim)
+            .filter(|color| !color.is_empty())
+            .map(str::to_string),
         source_path: None,
     })
-}
-
-fn parse_list_value(s: &str) -> Vec<String> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Vec::new();
-    }
-    let s = s.trim_start_matches('[').trim_end_matches(']');
-    s.split(',')
-        .map(|x| x.trim().trim_matches('"').trim_matches('\''))
-        .filter(|x| !x.is_empty())
-        .map(|x| x.to_string())
-        .collect()
 }
 
 fn parse_agent_front_matter_with_path(content: &str, path: &Path) -> Result<AgentManifest, String> {
@@ -1195,6 +1119,7 @@ fn load_agents_from_dir_with_level(dir: &Path, level: DiscoveryLevel) -> Vec<Age
     if !out.is_empty() {
         let level_name = match level {
             DiscoveryLevel::Builtin => "builtin",
+            DiscoveryLevel::Plugin => "plugin",
             DiscoveryLevel::User => "user",
             DiscoveryLevel::Workspace => "workspace",
             DiscoveryLevel::Project => "project",

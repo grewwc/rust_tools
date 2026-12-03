@@ -12,6 +12,7 @@ pub mod help;
 pub mod memo;
 pub mod model;
 pub mod persona;
+pub mod plugin;
 pub mod proc;
 pub mod session;
 pub mod share;
@@ -45,6 +46,8 @@ pub use goal::try_handle_goal_command;
 pub use help::try_handle_help_command;
 pub use model::try_handle_model_command;
 pub use persona::try_handle_persona_command;
+pub(crate) use plugin::plugin_arguments;
+pub use plugin::{plugin_command_output, try_handle_plugin_command, try_handle_plugin_invocation};
 pub use proc::try_handle_proc_command;
 pub use session::try_handle_clear_command;
 pub use session::try_handle_session_command;
@@ -125,6 +128,8 @@ pub fn is_local_command_start(token: &str) -> bool {
             | "models"
             | "persona"
             | "personas"
+            | "plugin"
+            | "plugins"
             | "proc"
             | "pwd"
             | "s"
@@ -147,9 +152,10 @@ pub fn is_local_command_start(token: &str) -> bool {
 }
 
 /// Commands classified as server-owned. Serve-chat intercepts `/use` and
-/// `/reset` through the config endpoint. Other forwarded words must pass
-/// `is_local_command_start`; `/memo` is recognized through its own parser.
-/// The turn child executes `/memo`
+/// `/reset` through the config endpoint, and `/plugin` (with its `/plugins`
+/// alias) through `POST /plugins`; the WebUI intercepts `/plugin` the same way.
+/// Other forwarded words must pass `is_local_command_start`; `/memo` is
+/// recognized through its own parser. The turn child executes `/memo`
 /// after pre-turn dispatch, `/audit` and `/distill-session` in the turn
 /// dispatcher, and `/mark`, `/unmark`, `/archive`, `/title`, and `/export-md` in the
 /// pre-turn local-command path. `/task`, `/discuss`, and `/goal` inject a
@@ -183,6 +189,8 @@ fn is_serve_forwarded_command_start(token: &str) -> bool {
             | "use"
             | "subagent"
             | "reset"
+            | "plugin"
+            | "plugins"
     )
 }
 
@@ -231,7 +239,7 @@ pub(crate) fn serve_command_title_seed(input: &str) -> Option<String> {
     let word = local_command_word(trimmed);
     match word {
         "distill-session" | "export-md" | "mark" | "unmark" | "archive" | "title" | "reset"
-        | "subagent" | "memo" => Some(String::new()),
+        | "subagent" | "memo" | "plugin" | "plugins" => Some(String::new()),
         "use" => {
             let tail = trimmed
                 .split_once('\n')
@@ -417,6 +425,9 @@ pub fn try_handle_local_command(
     if try_handle_help_command(input) {
         return Ok(true);
     }
+    if try_handle_plugin_command(input)? {
+        return Ok(true);
+    }
     if try_handle_clear_command(input) {
         return Ok(true);
     }
@@ -534,6 +545,9 @@ pub fn try_handle_interactive_command(
         return Ok(true);
     }
     if try_handle_skills_command(app, input, skill_manifests)? {
+        return Ok(true);
+    }
+    if try_handle_plugin_invocation(app, input) {
         return Ok(true);
     }
     // A slash-looking invocation no handler claimed is a usage error, not a
@@ -1013,6 +1027,47 @@ mod tests {
         assert_eq!(
             classify_serve_input("plain prompt"),
             ServeInputRoute::Prompt
+        );
+    }
+
+    #[test]
+    fn serve_input_routing_treats_plugin_management_as_a_server_command() {
+        use super::{
+            ServeInputRoute, classify_serve_input, is_local_command_start,
+            is_serve_local_command_start, serve_command_title_seed,
+        };
+        // `/plugin` used to fall into the Unsupported bucket, so serve-chat
+        // refused it and the WebUI forwarded a turn that printed nothing the
+        // page could show. Both spellings are server-owned now.
+        for input in [
+            "/plugin",
+            ":plugin",
+            "/plugins",
+            ":plugins",
+            "/plugin list",
+            "/plugins list",
+            ":plugin install https://example.com/repo.git",
+            "/plugin remove demo",
+            "/plugins enable demo",
+            "/plugin disable demo",
+            "/plugin info demo",
+            "/plugin commands",
+            "/plugin help",
+        ] {
+            assert!(is_local_command_start(input), "{input}");
+            assert!(!is_serve_local_command_start(input), "{input}");
+            assert_eq!(
+                classify_serve_input(input),
+                ServeInputRoute::ServerCommand,
+                "{input}"
+            );
+            // A forwarded plugin command never becomes a session title.
+            assert_eq!(serve_command_title_seed(input), Some(String::new()));
+        }
+        // Look-alikes keep their routes: an unknown command shape is rejected.
+        assert_eq!(
+            classify_serve_input("/pluginx list"),
+            ServeInputRoute::UnknownCommand
         );
     }
 

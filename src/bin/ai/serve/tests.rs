@@ -5655,6 +5655,241 @@ async fn subagent_models_endpoint_serializes_the_backend_model_list() {
     );
 }
 
+#[tokio::test]
+async fn plugins_endpoint_serializes_installed_plugin_names() {
+    use axum::{
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    let resp = super::list_plugins(State(lifecycle_test_state()), HeaderMap::new())
+        .await
+        .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("body");
+    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    // The installed set depends on the host, so only the shape is fixed: the
+    // web client drops anything that is not a non-empty name.
+    let names = payload
+        .get("plugins")
+        .and_then(|value| value.as_array())
+        .unwrap_or_else(|| panic!("missing plugins array: {payload}"));
+    assert!(
+        names
+            .iter()
+            .all(|name| name.as_str().is_some_and(|name| !name.is_empty())),
+        "plugin names must be non-empty strings: {payload}"
+    );
+}
+
+/// POST one `/plugin` line to the handler and return `(status, json)`.
+async fn run_plugin_command(command: &str) -> (StatusCode, serde_json::Value) {
+    let request =
+        serde_json::from_value(serde_json::json!({ "command": command })).expect("plugin request");
+    let response = super::post_plugin_command(
+        State(lifecycle_test_state()),
+        HeaderMap::new(),
+        Json(request),
+    )
+    .await;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("plugin body");
+    (status, serde_json::from_slice(&body).expect("plugin json"))
+}
+
+#[tokio::test]
+async fn plugin_command_endpoint_runs_read_only_subcommands() {
+    // `help`, `list`, usage prompts, and a rejected name never mutate the host
+    // plugin store, so the handler can run against the real config.
+    let (status, help) = run_plugin_command("/plugin help").await;
+    assert_eq!(status, StatusCode::OK);
+    let stdout = help["stdout"].as_str().expect("stdout is a string");
+    assert!(stdout.starts_with("Plugin commands:\n"), "{stdout}");
+    assert!(stdout.contains("  /plugin install <source> [name]"));
+    assert_eq!(help["stderr"], "");
+
+    // Both the alias and either prefix reach the same executor.
+    for command in ["/plugins help", ":plugin help", ":plugins help"] {
+        let (status, body) = run_plugin_command(command).await;
+        assert_eq!(status, StatusCode::OK, "{command}");
+        assert_eq!(body["stdout"], help["stdout"], "{command}");
+    }
+
+    let (status, list) = run_plugin_command("/plugins list").await;
+    assert_eq!(status, StatusCode::OK);
+    // The installed set depends on the host; only the shape is fixed.
+    assert!(list["stdout"].is_string());
+    assert_eq!(list["stderr"], "");
+
+    let (status, usage) = run_plugin_command("/plugin remove").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(usage["stdout"], "Usage: /plugin remove <name>\n");
+
+    // A subcommand failure is reported on stderr with the same 200 the `/cd`
+    // endpoint uses, so the client renders the message instead of a blank.
+    let (status, rejected) = run_plugin_command("/plugin remove ../escape").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rejected["stdout"], "");
+    assert!(
+        rejected["stderr"]
+            .as_str()
+            .is_some_and(|text| text.contains("invalid plugin name")),
+        "{rejected}"
+    );
+}
+
+#[tokio::test]
+async fn plugin_command_endpoint_rejects_malformed_requests() {
+    for command in ["plain prompt", "/plug list", "/pluginx list", ""] {
+        let (status, body) = run_plugin_command(command).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{command:?}");
+        assert_eq!(body["error"], "not a /plugin command", "{command:?}");
+    }
+    let oversized = format!("/plugin install {}", "a".repeat(8192));
+    let (status, body) = run_plugin_command(&oversized).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "oversized plugin command");
+}
+
+/// A guard that points `HOME` at a fresh temporary directory for the plugin
+/// store and restores the previous value on drop. Hold `ENV_LOCK` for its
+/// whole lifetime: `HOME` is process-global.
+struct IsolatedPluginHome {
+    home: PathBuf,
+    previous: Option<String>,
+}
+
+impl IsolatedPluginHome {
+    fn new() -> Self {
+        let home = std::env::temp_dir().join(format!(
+            "a-serve-plugin-home-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&home).expect("create isolated home");
+        let previous = std::env::var("HOME").ok();
+        // SAFETY: the caller holds `ENV_LOCK`, which serializes env mutation.
+        unsafe { std::env::set_var("HOME", &home) };
+        // The config cache may still hold the real `~/.configW`, whose
+        // `ai.plugins.dir` would override the default under the isolated home.
+        configw::refresh();
+        Self { home, previous }
+    }
+}
+
+impl Drop for IsolatedPluginHome {
+    fn drop(&mut self) {
+        // SAFETY: the caller still holds `ENV_LOCK`.
+        unsafe {
+            match &self.previous {
+                Some(previous) => std::env::set_var("HOME", previous),
+                None => std::env::remove_var("HOME"),
+            }
+        }
+        configw::refresh();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+#[tokio::test]
+async fn plugin_command_endpoint_roundtrips_an_isolated_plugin_store() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let isolated = IsolatedPluginHome::new();
+    let plugins_root = crate::ai::plugins::plugins_dir();
+    assert!(
+        plugins_root.starts_with(&isolated.home),
+        "plugin store must sit under the isolated home: {}",
+        plugins_root.display()
+    );
+
+    let (status, empty) = run_plugin_command("/plugin list").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        empty["stdout"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("No plugins installed.")),
+        "{empty}"
+    );
+
+    // A local directory source installs without the network.
+    let source = isolated.home.join("source/demo");
+    std::fs::create_dir_all(source.join("skills")).expect("create source");
+    std::fs::write(
+        source.join("plugin.json"),
+        r#"{"name":"demo","version":"1.2.3","description":"demo plugin"}"#,
+    )
+    .expect("write manifest");
+    std::fs::write(
+        source.join("skills/SKILL.md"),
+        "---\nname: demo-skill\ndescription: demo\n---\n",
+    )
+    .expect("write skill");
+
+    let (status, installed) =
+        run_plugin_command(&format!("/plugin install {}", source.display())).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert!(
+        installed["stdout"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Installed plugin `demo` at ")),
+        "{installed}"
+    );
+    assert_eq!(installed["stderr"], "");
+
+    let (status, listed) = run_plugin_command("/plugins list").await;
+    assert_eq!(status, StatusCode::OK);
+    let stdout = listed["stdout"].as_str().expect("list stdout");
+    assert!(stdout.contains("demo 1.2.3 [enabled]"), "{stdout}");
+    assert!(stdout.contains("  demo plugin"), "{stdout}");
+    assert!(stdout.contains("skills="), "{stdout}");
+
+    let (status, info) = run_plugin_command("/plugin info demo").await;
+    assert_eq!(status, StatusCode::OK);
+    let stdout = info["stdout"].as_str().expect("info stdout");
+    assert!(stdout.contains("name: demo\n"));
+    assert!(stdout.contains("version: 1.2.3\n"));
+    assert!(stdout.contains("enabled: true\n"));
+
+    let (status, disabled) = run_plugin_command("/plugin disable demo").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(disabled["stdout"], "Disabled plugin `demo`.\n");
+    let (_, listed) = run_plugin_command("/plugin list").await;
+    assert!(
+        listed["stdout"]
+            .as_str()
+            .is_some_and(|text| text.contains("demo 1.2.3 [disabled]")),
+        "{listed}"
+    );
+
+    let (status, enabled) = run_plugin_command("/plugins enable demo").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(enabled["stdout"], "Enabled plugin `demo`.\n");
+
+    // Installing twice fails on stderr without touching the first copy.
+    let (status, again) =
+        run_plugin_command(&format!("/plugin install {}", source.display())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(again["stdout"].as_str().is_some_and(str::is_empty));
+    assert!(
+        again["stderr"]
+            .as_str()
+            .is_some_and(|text| text.contains("already installed")),
+        "{again}"
+    );
+
+    let (status, removed) = run_plugin_command("/plugin remove demo").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(removed["stdout"], "Removed plugin `demo`.\n");
+    let (_, gone) = run_plugin_command("/plugin info demo").await;
+    assert_eq!(gone["stdout"], "Plugin `demo` is not installed.\n");
+}
+
 fn turn_req(model: Option<&str>, agent: Option<&str>, reasoning_effort: Option<&str>) -> TurnReq {
     TurnReq {
         prompt: "hi".to_string(),

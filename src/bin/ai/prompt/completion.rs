@@ -122,6 +122,8 @@ static COMMANDS_TRIE: LazyLock<Trie> = LazyLock::new(|| {
         ":agent",
         "/personas",
         ":personas",
+        "/plugin",
+        ":plugin",
         "/sessions",
         ":sessions",
         "/ss",
@@ -398,6 +400,8 @@ impl CommandCompleter {
             ":agent",
             "/personas",
             ":personas",
+            "/plugin",
+            ":plugin",
             "/sessions",
             ":sessions",
             "/ss",
@@ -889,6 +893,47 @@ impl CommandCompleter {
 
     fn persona_subcommands() -> &'static [&'static str] {
         &["list", "current", "create", "new", "use", "delete", "help"]
+    }
+
+    /// Subcommand literals of `/plugin` / `:plugin` (canonical names; the
+    /// parser also accepts `uninstall` for `remove`).
+    fn plugin_subcommands() -> &'static [&'static str] {
+        &[
+            "list", "install", "remove", "enable", "disable", "info", "commands", "help",
+        ]
+    }
+
+    /// Name candidates of installed plugins for `/plugin remove|enable|disable|info`.
+    /// Skills and agents arrive through driver-published caches; plugins have
+    /// none, so this scans the plugins directory on each Tab (the same fallback
+    /// the agent completion uses before its cache is filled). An unreadable or
+    /// empty directory yields no candidates instead of failing completion.
+    fn plugin_name_candidates(token: &str) -> Vec<CompletionCandidate> {
+        let mut matched: Vec<(u8, CompletionCandidate)> = crate::ai::plugins::installed_plugins()
+            .into_iter()
+            .map(|plugin| CompletionCandidate {
+                display: format!(
+                    "{} · {} · {}",
+                    plugin.name,
+                    plugin.version,
+                    if plugin.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    }
+                ),
+                replacement: plugin.name,
+            })
+            .filter_map(|candidate| {
+                Self::name_token_match_rank(token, &candidate.replacement)
+                    .map(|rank| (rank, candidate))
+            })
+            .collect();
+        matched.sort_by_key(|(rank, _)| *rank);
+        matched
+            .into_iter()
+            .map(|(_, candidate)| candidate)
+            .collect()
     }
 
     /// Subcommands of `/usage`.
@@ -1471,6 +1516,26 @@ impl CommandCompleter {
                         candidates
                     }
                     Some("use") if words.next().is_none() => Self::agent_name_candidates(token),
+                    _ => Vec::new(),
+                }
+            } else if matches!(first, "/plugin" | ":plugin") {
+                match words.next() {
+                    // `/plugin <TAB>`: subcommand literals.
+                    None => Self::plain_candidates(
+                        Self::plugin_subcommands()
+                            .iter()
+                            .filter(|sub| sub.starts_with(token))
+                            .map(|sub| (*sub).to_string()),
+                    ),
+                    // `/plugin remove|enable|disable|info <TAB>`: installed plugin names.
+                    Some(sub)
+                        if matches!(
+                            sub,
+                            "remove" | "uninstall" | "enable" | "disable" | "info"
+                        ) && words.next().is_none() =>
+                    {
+                        Self::plugin_name_candidates(token)
+                    }
                     _ => Vec::new(),
                 }
             } else if matches!(first, "/cd" | ":cd") {
@@ -3377,6 +3442,162 @@ mod tests {
     }
 
     #[test]
+    fn command_completion_expands_top_level_plugin_command() {
+        let completer = CommandCompleter;
+        let history = DefaultHistory::new();
+        for prefix in ["/plu", ":plu"] {
+            let (_, pairs) = completer
+                .complete(prefix, prefix.len(), &Context::new(&history))
+                .unwrap();
+            let expected = format!("{}plugin", &prefix[..1]);
+            assert!(
+                pairs.iter().any(|pair| pair.replacement == expected),
+                "{prefix} must complete to {expected}"
+            );
+            assert!(CommandCompleter::top_level_commands().contains(&expected.as_str()));
+        }
+        // The shared `/p` prefix keeps its existing commands and gains `/plugin`.
+        let (_, pairs) = completer
+            .complete("/p", 2, &Context::new(&history))
+            .unwrap();
+        let replacements: Vec<&str> = pairs.iter().map(|pair| pair.replacement.as_str()).collect();
+        for command in ["/personas", "/plugin", "/proc", "/pwd"] {
+            assert!(
+                replacements.contains(&command),
+                "{command} missing from {replacements:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_completion_lists_plugin_subcommands() {
+        let completer = CommandCompleter;
+        let history = DefaultHistory::new();
+        // `/plugin <TAB>` offers every canonical subcommand.
+        let line = "/plugin ";
+        let (start, pairs) = completer
+            .complete(line, line.len(), &Context::new(&history))
+            .unwrap();
+        assert_eq!(start, 8);
+        let replacements: Vec<&str> = pairs.iter().map(|pair| pair.replacement.as_str()).collect();
+        for sub in [
+            "list", "install", "remove", "enable", "disable", "info", "commands", "help",
+        ] {
+            assert!(
+                replacements.contains(&sub),
+                "{sub} missing from {replacements:?}"
+            );
+        }
+        // Prefix filtering on the second token, for both prefixes.
+        for (line, expected) in [
+            ("/plugin en", "enable"),
+            (":plugin dis", "disable"),
+            (":plugin rem", "remove"),
+        ] {
+            let (start, pairs) = completer
+                .complete(line, line.len(), &Context::new(&history))
+                .unwrap();
+            assert_eq!(start, 8);
+            assert!(
+                pairs.iter().any(|pair| pair.replacement == expected),
+                "{line} must offer {expected}"
+            );
+        }
+        // No-argument subcommands and `install` (a path or git URL) offer nothing further.
+        for line in [
+            "/plugin list ",
+            "/plugin commands ",
+            "/plugin help ",
+            "/plugin install ",
+        ] {
+            let (_, pairs) = completer
+                .complete(line, line.len(), &Context::new(&history))
+                .unwrap();
+            assert!(
+                pairs.is_empty(),
+                "{line} must offer nothing, got {:?}",
+                pairs
+                    .iter()
+                    .map(|pair| &pair.replacement)
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_completion_suggests_installed_plugin_names() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let home = std::env::temp_dir().join(format!(
+            "rust-tools-plugin-completion-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let old_home = std::env::var("HOME").ok();
+        unsafe {
+            std::env::set_var("HOME", &home);
+        }
+        let plugins_root = crate::ai::plugins::plugins_dir();
+        for (dir, name, version) in [("alpha-dir", "alpha", "1.0.0"), ("beta-dir", "beta", "")] {
+            let root = plugins_root.join(dir);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(
+                root.join("plugin.json"),
+                format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+            )
+            .unwrap();
+        }
+        std::fs::write(plugins_root.join("beta-dir/.disabled"), "disabled\n").unwrap();
+
+        // Every name-taking subcommand offers the installed plugins.
+        for line in [
+            "/plugin enable ",
+            "/plugin disable ",
+            "/plugin remove ",
+            "/plugin uninstall ",
+            "/plugin info ",
+            ":plugin enable ",
+        ] {
+            let (start, candidates) = CommandCompleter::complete_for_line(line, line.len());
+            assert_eq!(start, line.len());
+            let replacements: Vec<&str> = candidates
+                .iter()
+                .map(|candidate| candidate.replacement.as_str())
+                .collect();
+            assert!(replacements.contains(&"alpha"), "{line}: {replacements:?}");
+            assert!(replacements.contains(&"beta"), "{line}: {replacements:?}");
+        }
+
+        // Prefix filtering plus version/state display.
+        let (_, candidates) = CommandCompleter::complete_for_line("/plugin info al", 15);
+        let replacements: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.replacement.as_str())
+            .collect();
+        assert_eq!(replacements, vec!["alpha"]);
+        assert!(candidates[0].display.contains("1.0.0"));
+        assert!(candidates[0].display.contains("enabled"));
+        let (_, candidates) = CommandCompleter::complete_for_line("/plugin enable be", 17);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].replacement, "beta");
+        assert!(candidates[0].display.contains("disabled"));
+
+        // Subcommands that take no plugin name stay silent even with plugins installed.
+        let (_, candidates) = CommandCompleter::complete_for_line("/plugin list ", 13);
+        assert!(candidates.is_empty());
+
+        match old_home {
+            Some(value) => unsafe {
+                std::env::set_var("HOME", value);
+            },
+            None => unsafe {
+                std::env::remove_var("HOME");
+            },
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn history_command_completion_is_suggested() {
         let completer = CommandCompleter;
         let history = DefaultHistory::new();
@@ -3725,6 +3946,12 @@ mod tests {
 
     #[test]
     fn multiline_send_completes_per_line() {
+        // `/skills ` scans the HOME-dependent skill set on each call; serialize
+        // with sibling tests that swap HOME so the two reads below cannot
+        // straddle a swap and compare different skill sets.
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // A `/skills` line after `/task` offers the same skill names as a
         // standalone `/skills` line (previously it offered `status`).
         let (_, single) = CommandCompleter::complete_for_line("/skills ", 8);

@@ -453,7 +453,7 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 .rewind-action:hover { opacity:1; color:var(--acc); border-color:var(--acc-line-soft); }
 #sidenote { display:none; }
 .msg .prog { font-size:13px; color:var(--dim); }
-.msg.git-output .prog { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; color:var(--fg); }
+.msg.git-output .prog, .msg.plugin-output .prog { font-family:ui-monospace, SFMono-Regular, Menlo, monospace; color:var(--fg); }
 /* Plan cards share the tool disclosure; raw arguments and output stay nested. */
 .msg .plan-card { min-width:0; padding:8px 0 4px; color:var(--fg); font-size:13px; line-height:1.5; white-space:normal; }
 .msg .plan-header { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px 12px; min-width:0; }
@@ -2275,6 +2275,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </nav>
 <div id="changes-list-scroll" class="changes-scroll">
 <p id="changes-sync-status" class="changes-notice" role="status" hidden></p>
+<p id="changes-commit-result" class="changes-notice" role="status" hidden></p>
 <p id="changes-list-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <p id="changes-directories-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <ul id="changes-directories" aria-label="Directories" hidden></ul>
@@ -2864,6 +2865,7 @@ function ensureTranscriptOwner(sid = sessionId, base = executionBase(), root = $
   if (owner.sessionId !== sid || owner.base !== base) {
     historyLoadSeq++;
     resetTranscript(sid, base, root);
+    delete root._histSnapshot;
     historySession = "";
     historyKeys = [];
     canonicalHistoryTotal = 0;
@@ -3412,6 +3414,7 @@ function fallbackChangesScope(view, refreshScopes = false) {
   return selectChangesScope(view, null, notice, false, refreshScopes);
 }
 function renderChangesEmptyList(view) {
+  // Other worktrees stay unnamed here; the scope picker above lists them.
   const dirty = view.dir || view.scope?.current === false ? [] : view.scopes.filter((scope) => !scope.current && scope.changed === true);
   const current = view.scope?.current ? view.scope : view.scopes.find((scope) => scope.current);
   const label = current ? current.label : "this worktree";
@@ -3420,20 +3423,6 @@ function renderChangesEmptyList(view) {
     : dirty.length === 1
       ? `No uncommitted changes in ${label}. 1 other worktree has changes.`
       : "No uncommitted changes");
-  if (!dirty.length) return;
-  const choices = $("changes-scope-choices");
-  for (const scope of dirty) {
-    const item = document.createElement("li"), button = document.createElement("button");
-    button.className = "changes-control";
-    button.type = "button";
-    button.textContent = scope.label;
-    button.title = scope.path;
-    setChangesRefName(button, scope.label);
-    button.onclick = () => pickChangesScope(view, scope);
-    item.appendChild(button);
-    choices.appendChild(item);
-  }
-  choices.hidden = false;
 }
 async function loadChangesScopes(view) {
   // The catalog describes the session root, not the Git status of a browsed directory.
@@ -3965,11 +3954,10 @@ function moveChangesFileListFocus() {
   const active = document.activeElement;
   if ($("changes-directories").contains(active) || $("changes-files").contains(active) || $("changes-file-groups").contains(active)) {
     $("changes-refresh").focus({ preventScroll: true });
-  } else if ($("changes-scope-choices").contains(active)) focusChangesScopePicker();
+  }
 }
 function clearChangesFileList(view) {
-  const files = $("changes-files"), groups = $("changes-file-groups"), choices = $("changes-scope-choices");
-  if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
+  const files = $("changes-files"), groups = $("changes-file-groups");
   moveChangesFileListFocus();
   view.list = null;
   view.conflictCount = 0;
@@ -3977,8 +3965,7 @@ function clearChangesFileList(view) {
   view.rows.clear();
   for (const { rows } of view.stageGroups.values()) rows.clear();
   for (const list of [files, $("changes-conflicts-files"), $("changes-staged-files"), $("changes-unstaged-files")]) list.textContent = "";
-  groups.hidden = choices.hidden = true;
-  choices.textContent = "";
+  groups.hidden = true;
   renderChangesDirectories(view);
   syncChangesWriteControls(view);
 }
@@ -4039,12 +4026,8 @@ function renderChangesInventory(view, data, discoverScopes = false) {
   changesText("changes-count", String(data.files.length) + (data.truncated ? "+" : ""));
   changesText("changes-list-warning", data.truncated ? changesNote("File list truncated.", data.reason) : "");
   const empty = !data.files.length && !data.truncated;
-  const choices = $("changes-scope-choices");
-  if (choices.contains(changesCopyTarget)) closeChangesRefMenu();
   moveChangesFileListFocus();
   renderChangesDirectories(view);
-  choices.hidden = true;
-  choices.textContent = "";
   if (!plain && empty && !discoverScopes) renderChangesEmptyList(view);
   else setChangesStatus("list", data.files.length ? "" : !empty ? "No files could be listed."
     : plain ? (data.directories?.length ? "" : "No files in this directory.") : "No uncommitted changes");
@@ -4113,6 +4096,7 @@ function resetChangesCommitPanel(view) {
   cancelChangesCommitPreparation(view);
   view.commitPanel = null;
   $("changes-commit-message").value = "";
+  changesText("changes-commit-result", "");
   syncChangesCommitPanel(view);
 }
 function toggleChangesCommitPanel(view) {
@@ -4121,12 +4105,13 @@ function toggleChangesCommitPanel(view) {
   panel.open = !panel.open;
   if (!panel.open) cancelChangesCommitPreparation(view);
   syncChangesCommitPanel(view);
-  if (panel.open) $("changes-commit-message").focus();
-  else $("changes-commit-toggle").focus({ preventScroll: true });
+  if (panel.open) {
+    changesText("changes-commit-result", "");
+    $("changes-commit-message").focus();
+  } else $("changes-commit-toggle").focus({ preventScroll: true });
 }
 function currentChangesCommitPanel(view, panel, scope) {
-  return currentChangesView(view) && changesCommitPanelAvailable(view) &&
-    view.commitPanel === panel && changesCommitScopeId(view) === scope;
+  return currentChangesView(view) && view.commitPanel === panel && changesCommitScopeId(view) === scope;
 }
 function changesCommitErrorCode(error) {
   return error.code || (error.status ? "HTTP " + error.status : "request_failed");
@@ -4141,7 +4126,8 @@ async function generateChangesCommitMessage(view) {
   panel.error = false;
   panel.generation = controller;
   syncChangesCommitPanel(view);
-  const current = () => currentChangesCommitPanel(view, panel, scope) && panel.generation === controller;
+  const current = () => currentChangesCommitPanel(view, panel, scope) &&
+    changesCommitPanelAvailable(view) && panel.generation === controller;
   try {
     const path = changesSessionPath(view) + "/commit-message?scope=" + encodeURIComponent(scope);
     const data = await (await api(path, { signal: controller.signal, cache: "no-store" })).json();
@@ -4186,7 +4172,7 @@ async function submitChangesCommit(view) {
   syncChangesWriteControls(view);
   const current = () => currentChangesCommitPanel(view, panel, scope);
   let refresh = false;
-  let showCommitted = false;
+  let committedId = "";
   try {
     const { commit } = await (await api(changesSessionPath(view) + "/commit", {
       method: "POST", body: JSON.stringify({ scope, message }),
@@ -4195,10 +4181,7 @@ async function submitChangesCommit(view) {
     if (!isChangesOid(commit?.id) || typeof commit.short_id !== "string" || !commit.short_id || !commit.id.startsWith(commit.short_id)) {
       throw Object.assign(new Error("Invalid commit result."), { code: "invalid_response" });
     }
-    textarea.value = "";
-    panel.model = "";
-    panel.notice = "Committed " + commit.short_id;
-    showCommitted = true;
+    committedId = commit.short_id;
     refresh = true;
   } catch (error) {
     if (!current()) return;
@@ -4215,9 +4198,16 @@ async function submitChangesCommit(view) {
     }
   } finally {
     changesCommitRequest = null;
-    if (showCommitted && current() && changesCommitsAvailable(view)) selectChangesMode(view, "committed");
-    else if (refresh && current()) void loadChanges(view, false);
-    else if (changesView) syncChangesWriteControls(changesView);
+    const samePanel = current();
+    if (samePanel && committedId) resetChangesCommitPanel(view);
+    const refreshWorking = samePanel && refresh && view.mode === "working";
+    // Sync needs the refreshed working-tree revision.
+    if (refreshWorking && committedId && changesCommitsAvailable(view) && !view.connection.sync) {
+      selectChangesMode(view, "committed");
+    } else if (refreshWorking) {
+      if (committedId) changesText("changes-commit-result", "Committed " + committedId);
+      void loadChanges(view, false);
+    } else if (changesView) syncChangesWriteControls(changesView);
   }
 }
 function changesSyncReady(view) {
@@ -4473,6 +4463,7 @@ function renderChangesMode(view) {
 function resetChangesMode(view, mode) {
   if (view.detail) backToChangesList(view);
   cancelChangesCommitPreparation(view);
+  changesText("changes-commit-result", "");
   clearChangesStageSelection(view);
   setChangesStageNotice("");
   view.file = view.lastFile = null;
@@ -10967,6 +10958,11 @@ function desktopModelArguments(context, sources) {
 const DESKTOP_SKILL_SUBCOMMANDS = ["list", "current", "use", "pin", "unpin", "help"];
 const DESKTOP_SKILL_NAME_COMMANDS = ["use", "pin", "unpin", "select", "switch"];
 const DESKTOP_SKILL_CLOSED_COMMANDS = ["list", "ls", "current", "cur", "help", "h", "--help"];
+// Web `/plugin` subcommands come from the catalog usage (`PLUGIN_USAGE` in
+// `serve/commands.rs`). Only these operations take an installed plugin name,
+// which `GET /plugins` supplies; `list`, `install`, `commands`, and `help`
+// own the rest of their line.
+const DESKTOP_PLUGIN_NAME_COMMANDS = ["remove", "uninstall", "enable", "disable", "info"];
 // Name-valued arguments use prefix + fuzzy ranking (terminal parity) and skip
 // names already consumed on the line, case-insensitively.
 function desktopNameCandidates(context, values) {
@@ -11053,18 +11049,19 @@ function desktopModelCommandLine(text, caret) {
   const match = /^[^\S\n]*[/:](model|models)(?:\s+(.*))?$/i.exec(text.slice(start, end));
   return match ? { name: match[1].toLowerCase(), args: (match[2] || "").trim().split(/\s+/).filter(Boolean) } : null;
 }
-// A send treats its first non-blank line as the command and the text after that
-// line as the question, matching `/model <selector> [<question>]` in the
-// terminal. The question keeps the bytes the user typed; only the command line
-// is removed. A command-shaped line below the first one stays prose.
+// A send applies a leading `/model <selector> [<question>]` setting. A question
+// on the next line keeps all typed bytes, including indentation and blank lines.
+// A command-shaped line below prose stays prose.
 function desktopModelSendCommand(text) {
   const start = text.length - text.trimStart().length;
   if (start === text.length) return null;
   const newline = text.indexOf("\n", start);
   const lineEnd = newline < 0 ? text.length : newline;
-  const command = desktopModelCommandLine(text.slice(start, lineEnd), lineEnd - start);
+  const line = text.slice(start, lineEnd), command = desktopModelCommandLine(line, lineEnd - start);
   if (!command) return null;
-  const rest = newline < 0 ? "" : text.slice(newline + 1);
+  // A same-line question starts after the model selector or the effort level.
+  const question = [...line.matchAll(/\S+/g)][command.args[0]?.toLowerCase() === "effort" ? 3 : 2];
+  const rest = question ? text.slice(start + question.index) : newline < 0 ? "" : text.slice(newline + 1);
   // Blank lines below the command keep it a lone setting line, not a question.
   return { command, rest: rest.trim() ? rest : "" };
 }
@@ -11088,7 +11085,7 @@ function runDesktopModelCommand(text, options = {}) {
   if (!command) return false;
   const applied = desktopModelCommandApplies(command);
   if (applied && $("omodel").disabled) {
-    note("session config is still loading; try again when it reconnects");
+    note("session config is still loading; try again when it reconnects", { visible: !!sent });
     return true;
   }
   const selector = (command.args[0] || "").toLowerCase();
@@ -11118,7 +11115,19 @@ function runDesktopModelCommand(text, options = {}) {
   }
   // An applied setting returns the message that follows it; an unresolved
   // selector only opens the picker, so the text waits in the box for a choice.
-  return applied && sent && sent.rest ? sent.rest : true;
+  if (applied && sent) {
+    if (sent.rest) return sent.rest;
+    // Only explicit sends consume a setting; never clear a newer draft.
+    const prompt = $("prompt");
+    if (prompt.value === text) {
+      setPromptValue("", true);
+      prompt.style.height = "auto";
+      clearDraft(sessionId);
+    }
+    const effort = selector === "effort", value = $(effort ? "oeffort" : "omodel").value || "default";
+    note((effort ? "Reasoning effort" : "Model") + " for the next message: " + value, { visible: true });
+  }
+  return true;
 }
 function desktopCompletionOwner() { return { base: store.base, sid: typeof sessionId === "undefined" ? "" : sessionId }; }
 function desktopSnapshotCurrent(snapshot) {
@@ -11150,6 +11159,8 @@ function desktopRemoteCommandSource(context) {
     return sid ? "/sessions/" + encodeURIComponent(sid) + "/cd-candidates?frag=" + encodeURIComponent(context.query) : null;
   }
   const name = context.command?.name.toLowerCase();
+  if ((name === "plugin" || name === "plugins") && context.index === 1
+      && DESKTOP_PLUGIN_NAME_COMMANDS.includes(context.args[0]?.toLowerCase())) return "/plugins";
   return (name === "use" || name === "subagent") && /\bbackend\b/.test(context.command.usage)
     && context.index === 1 && context.args[0] === "traecli" ? "/subagent-models" : null;
 }
@@ -11164,7 +11175,7 @@ function desktopRemoteCommandCandidates(context, url) {
       const data = await (await api(url)).json();
       if (desktopCompletion.request !== request || desktopCompletion.epoch !== request.epoch
           || promptComposing || !desktopSnapshotCurrent(request)) return;
-      const list = context.kind === "directory" ? data.candidates : data.models;
+      const list = context.kind === "directory" ? data.candidates : url === "/plugins" ? data.plugins : data.models;
       const seen = new Set();
       request.candidates = (Array.isArray(list) ? list : []).filter((value) => {
         if (typeof value !== "string" || !value || /[\r\n]/.test(value) || seen.has(value)) return false;
@@ -13532,12 +13543,11 @@ async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHyd
   }
   return true;
 }
-// History is append-only, so "the transcript changed" is one fingerprint of its
-// newest row, and a newest row that is a non-empty assistant message is the
-// reply a lost live feed was waiting for.
-function histKey(msgs) {
+// History is append-only, so fingerprint the canonical count and newest row,
+// not the size of the window that fetched it.
+function histKey(msgs, total) {
   const tail = msgs[msgs.length - 1];
-  return msgs.length + "|" + (tail ? tail.role + "|" + (tail.tool_call_id || "") + "|" + JSON.stringify(tail.content) : "");
+  return (total || msgs.length) + "|" + (tail ? (tail.message_id ?? "") + "|" + tail.role + "|" + (tail.tool_call_id || "") + "|" + JSON.stringify(tail.content) : "");
 }
 function histEndsTurn(msgs) {
   const tail = msgs[msgs.length - 1];
@@ -13696,7 +13706,7 @@ if (typeof MutationObserver === "function" && $("msgs")) {
   }).observe($("msgs"), { childList: true, subtree: true });
 }
 
-function historyRowsOf(msgs, histTotal, showAll) {
+function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   const encryptedReplayPrefix = "\u001eaios:reasoning-encrypted-replay:v1\u001f";
   function reasoningText(value) {
     const persisted = typeof value === "string" ? value.trim() : "";
@@ -13716,7 +13726,7 @@ function historyRowsOf(msgs, histTotal, showAll) {
   // of tool rows, so 200 rows can cover only a handful of prompts. The phone stays
   // narrower because every row costs memory there.
   const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
-  const shown = showAll ? msgs : msgs.slice(-rowWindow);
+  const shown = showAll ? msgs : msgs.slice(-Math.max(rowWindow, keepRows));
   const calls = new Map();
   for (const m of msgs) for (const c of m.tool_calls || []) if (c && c.id) calls.set(c.id, c);
   const histBase = Math.max(0, (histTotal || msgs.length) - shown.length);
@@ -14040,6 +14050,8 @@ function dropBackgroundTurn(box, why) {
 }
 // BEGIN history retry
 const HISTORY_FETCH_TIMEOUT_MS = 5000;
+const HISTORY_POLL_TAIL_LIMIT = 201;
+const HISTORY_DESKTOP_TAIL_LIMIT = 801; // Also caps automatic gap recovery.
 async function readHistorySnapshot(path) {
   const controller = new AbortController();
   let timer;
@@ -14053,8 +14065,10 @@ async function readHistorySnapshot(path) {
     // Bound headers and both success/error bodies, even if abort is ignored.
     return await Promise.race([(async () => {
       const res = await api(path, { signal: controller.signal });
-      const histTotal = Number(res.headers.get("x-history-total")) || 0;
+      const total = Number(res.headers.get("x-history-total") || NaN);
       const messages = await res.json();
+      // A reported zero is authoritative; a missing or invalid total is not.
+      const histTotal = Number.isSafeInteger(total) && total >= messages.length ? total : null;
       return { messages, histTotal };
     })(), deadline]);
   } finally {
@@ -14084,13 +14098,14 @@ function pauseHistoryRetry(sid) {
   // The row remains owned by its failure, but cannot appear in another session.
   state?.failure?.row?.remove();
 }
-function recordHistoryFailure(sid, state, key, error) {
+function recordHistoryFailure(sid, state, key, error, appendOnly) {
   let failure = state.failure;
   if (!failure || failure.key !== key) {
     pauseHistoryRetry(sid);
     failure = { key, retries: 0, timer: null, row: null };
     state.failure = failure;
   }
+  failure.appendOnly = appendOnly;
   const text = "history failed: " + (error && error.message ? error.message : String(error));
   if (!failure.row) failure.row = addMsg("err", text, "asst err");
   else {
@@ -14110,14 +14125,14 @@ function scheduleHistoryRetry(sid, state) {
     void retryHistory();
   }, HISTORY_RETRY_DELAYS_MS[Math.min(failure.retries, HISTORY_RETRY_DELAYS_MS.length - 1)]);
 }
-async function retryHistory() {
+async function retryHistory(appendOnly) {
   const state = historyLoadStates.get(sessionId);
   const failure = state?.failure;
   if (!failure || failure.key !== state.key || state.loading
       || navigator.onLine === false || document.visibilityState !== "visible") return;
   stopHistoryRetry(state);
   failure.retries++;
-  await loadHistory();
+  await loadHistory((appendOnly ?? failure.appendOnly) ? { appendOnly: true } : undefined);
 }
 // END history retry
 async function loadHistory(prefetched, canCommit = () => true) {
@@ -14163,47 +14178,75 @@ async function loadHistory(prefetched, canCommit = () => true) {
     // index below, never the transcript.
     // Canonical message count backing the shown window: a tapped user bubble
     // maps to `histTotal - shown.length + bubble_index` for `POST /rewind`.
-    // Older servers omit the header, so fall back to the fetched length.
-    let histTotal = 0;
-    // The mounted window rides on the transcript element: a grown tail belongs
-    // to the session it was fetched for, and carrying it on the node keeps the
-    // history render free of extra module state.
+    // Older servers omit the header, so fall back to the fetched length for indices.
+    let histTotal = null;
+    // The transcript owns its fetched window, including any older pages.
     const pager = $("msgs");
-    if (Array.isArray(prefetched?.messages)) {
-      msgs = prefetched.messages;
-      histTotal = prefetched.histTotal;
-    } else {
-      try {
-        const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
-        const want = pager._histWinSession === forSession && (pager._histWin || 0) > rowWindow + 1
-          ? pager._histWin
-          : rowWindow + 1;
-        const snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history" + (prefetched?.showAll ? "" : "?limit=" + want));
-        histTotal = snapshot.histTotal;
-        msgs = snapshot.messages;
+    const mounted = prefetched?.appendOnly && historySession === forSession ? pager._histSnapshot : null;
+    const mountedTotal = canonicalHistoryTotal;
+    const path = "/sessions/" + forSession + "/history";
+    try {
+      if (Array.isArray(prefetched?.messages)) {
+        msgs = prefetched.messages;
+        histTotal = prefetched.histTotal;
+      } else {
+        const defaultLimit = typeof isPhoneLayout === "function" && isPhoneLayout()
+          ? HISTORY_POLL_TAIL_LIMIT : HISTORY_DESKTOP_TAIL_LIMIT;
+        const want = prefetched?.appendOnly && mounted?.length ? HISTORY_POLL_TAIL_LIMIT
+          : !prefetched?.appendOnly && pager._histWinSession === forSession
+            ? Math.max(defaultLimit, pager._histWin || 0)
+            : defaultLimit;
+        ({ messages: msgs, histTotal } = await readHistorySnapshot(path + (prefetched?.showAll ? "" : "?limit=" + want)));
       }
-      catch (e) {
-        if (!current()) return;
-        recordHistoryFailure(forSession, state, loadKey, e);
-        attachLiveBox();
-        return;
+      if (current() && mounted?.length && histTotal != null) {
+        const added = histTotal - mountedTotal;
+        let want = msgs.length;
+        if (added < 0) {
+          // Refill the previous window from canonical rows if the rewind probe is short.
+          want = Math.min(histTotal, mounted.length, HISTORY_DESKTOP_TAIL_LIMIT);
+        } else if (added >= msgs.length) {
+          // A disjoint tail needs room for writes during the next bounded read.
+          if (added >= HISTORY_DESKTOP_TAIL_LIMIT) return;
+          want = Math.min(HISTORY_DESKTOP_TAIL_LIMIT, added + HISTORY_POLL_TAIL_LIMIT);
+        }
+        if (want > msgs.length) {
+          ({ messages: msgs, histTotal } = await readHistorySnapshot(path + "?limit=" + want));
+        }
       }
+    } catch (e) {
+      if (!current()) return;
+      recordHistoryFailure(forSession, state, loadKey, e, prefetched?.appendOnly);
+      attachLiveBox();
+      return;
     }
     // Navigation can be superseded without another history load. Check its
     // owner before committing either pager metadata or transcript nodes.
     if (!current()) return;
-    // Both paths leave `msgs` as the tail this session has mounted, so scroll-up
-    // paging knows how much of the session is already on screen.
+    let keepRows = 0;
+    const rewound = histTotal != null && histTotal < mountedTotal;
+    if (mounted?.length && !rewound) {
+      const added = (histTotal ?? msgs.length) - mountedTotal;
+      const overlap = msgs[msgs.length - added - 1];
+      const tail = mounted[mounted.length - 1];
+      // Without a confirmed rewind, a shorter or disjoint tail cannot replace mounted rows.
+      if (added < 0 || !overlap || (tail.message_id != null && overlap.message_id !== tail.message_id)) return;
+      const prefix = mounted.length + added - msgs.length;
+      if (prefix > 0) msgs = mounted.slice(0, prefix).concat(msgs);
+      keepRows = lastMsgCount + added;
+    }
+    pager._histSnapshot = msgs;
     pager._histWin = msgs.length;
     pager._histWinSession = forSession;
     const root = $("msgs");
     try {
       const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
-      const expandedWindow = pager._histWinSession === forSession && (pager._histWin || 0) > rowWindow + 1;
-      const history = historyRowsOf(msgs, histTotal, !!(prefetched && prefetched.showAll) || expandedWindow);
+      const expandedWindow = pager._histWin > rowWindow + 1;
+      const history = keepRows
+        ? historyRowsOf(msgs, histTotal, false, keepRows)
+        : historyRowsOf(msgs, histTotal, !!prefetched?.showAll || expandedWindow);
       canonicalHistoryTotal = histTotal || msgs.length;
       lastMsgCount = history.shownCount;
-      staleKey = histKey(msgs);
+      staleKey = histKey(msgs, canonicalHistoryTotal);
       staleDone = histEndsTurn(msgs);
       lastHistoryEndsUnanswered = historyEndsUnanswered(msgs);
       renderSessionBar();
@@ -14718,11 +14761,11 @@ async function reloadStale() {
     const loadId = historyLoadSeq, state = historyLoadStates.get(forSession);
     if (state?.loading && state.loading === loadId) return;
     let snapshot;
-    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history?limit=201"); }
+    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history?limit=" + HISTORY_POLL_TAIL_LIMIT); }
     catch (_) { return; } // retry on the next tick, or a pending lifecycle wake
     // The fetch can outlive the follow it belongs to: re-check before rendering.
     if (!current() || loadId !== historyLoadSeq) return;
-    if (histKey(snapshot.messages) !== staleKey || state?.failure) {
+    if (histKey(snapshot.messages, snapshot.histTotal) !== staleKey || state?.failure) {
       await loadHistory({ ...snapshot, sessionId: forSession, appendOnly: true }, current);
     }
     if (!current()) return;
@@ -14838,8 +14881,12 @@ async function resumeSync(refresh = false, refreshInfo = true) {
       // An idle sample before headers may predate acceptance.
       live.recover("server reports the turn ended");
     }
-    if (failedHistory && !following) await retryHistory();
-    else if (refresh || (sid && running === false && !live && !hadEvents && !eventActive && !following)) await loadHistory();
+    if (failedHistory && !following) await retryHistory(!refresh);
+    else if (refresh) await loadHistory();
+    else if (sid && running === false && !live && !hadEvents && !eventActive && !following) {
+      // Another process can complete a whole turn between status samples.
+      await loadHistory({ appendOnly: true }, current);
+    }
     if (current() && running === false) checkInterruptedTurn();
   } finally {
     if (refreshIndex && current()) void refreshSessionIndex();
@@ -15682,7 +15729,7 @@ async function pollConfirm() {
     const lostReplay = (eventActive && eventSession === sid) || eventFailures > 0;
     if (lostReplay) abortEvents();
     if (lostReplay || wasRemote) {
-      await loadHistory();
+      await loadHistory(wasRemote ? { appendOnly: true } : undefined);
       if (sid !== sessionId || base !== executionBase() || epoch !== runEpoch || seq !== confirmPollSeq) return null;
       if (wasRemote) void loadSessions();
     }
@@ -15813,15 +15860,19 @@ function syncStopButton() {
   if (box && typeof box.setAttribute === "function") { box.setAttribute("aria-busy", detached ? "true" : "false"); }
 }
 // Transient note through the existing #connstat line; no new toast element.
-// Showing, changing, or hiding this line changes the space above the
-// composer, so all three go through holdLayout and an active IME composition
-// is never moved. The newest note replaces an older pending one.
-function note(msg) {
-  // Status chatter goes to the console only: an inline banner would either
-  // push the transcript or reserve space for it, and the transcript must not
-  // move while it is being read.
-  noteTimer = null;
+// Routine status chatter stays in the console. Explicit commands can use the
+// existing #connstat line; holdLayout keeps its feedback from moving an IME.
+function note(msg, { visible = false } = {}) {
   console.warn("status: " + msg);
+  if (!visible) return;
+  holdLayout("note", () => {
+    if (noteTimer !== null) clearTimeout(noteTimer);
+    const el = $("connstat");
+    el.textContent = msg;
+    el.setAttribute("role", "status");
+    el.classList.add("show", "note");
+    noteTimer = setTimeout(() => { noteTimer = null; hideNote(); }, 5000);
+  });
 }
 function hideNote() {
   if (promptComposing) {
@@ -16180,6 +16231,53 @@ async function runGitCommand(text) {
 }
 // END composer git command
 
+// BEGIN composer plugin command
+// `/plugin` manages the daemon's plugin store. Sent as a turn it would run in
+// the turn child, which prints the result and exits without an assistant
+// message, so the page would show an empty reply. The page answers the command
+// through the plugin endpoint instead. The store is global: no session is
+// needed and none is created.
+const PLUGIN_LINE_RE = /^[:/](?:plugin|plugins)(?:\s|$)/;
+function pluginCommandLine(text) {
+  const t = text.trim();
+  return t && !/[\r\n]/.test(text) && PLUGIN_LINE_RE.test(t) ? t : "";
+}
+function renderPluginOutput(command, stdout, stderr) {
+  const out = (stdout || "").trim(), err = (stderr || "").trim();
+  if (out) {
+    // The command names the card: a listing's last line is only its tail.
+    const fold = addFold("plugin (1) · " + shortLine(command, 80), out);
+    fold.box.classList.add("tool-activity", "plugin-output");
+    // The listing is the reply, so it shows without a click.
+    const details = fold.box.querySelector("details");
+    if (details) details.open = true;
+  }
+  if (err) addMsg("err", err, "asst err");
+  scrollToLatest(false);
+}
+async function runPluginCommand(text) {
+  const command = pluginCommandLine(text);
+  if (!command || pendingImages.length) return false;
+  setPromptValue("", true);
+  $("prompt").style.height = "auto";
+  clearDraft(sessionId);
+  addMsg("user", command, "user rewindable");
+  try {
+    const res = await api("/plugins", { method: "POST", body: JSON.stringify({ command }) });
+    if (!res.ok) {
+      let detail = res.statusText;
+      try { detail = (await res.json()).error || detail; } catch (_) {}
+      throw new Error(res.status + " " + detail);
+    }
+    const data = await res.json();
+    renderPluginOutput(command, data.stdout, data.stderr);
+  } catch (e) {
+    addMsg("err", "plugin failed: " + e.message, "asst err");
+  }
+  return true;
+}
+// END composer plugin command
+
 // BEGIN composer export/import commands
 // `/export` downloads the current session archive, `/export-md` downloads the
 // last model conclusion, and `/import` uploads one archive into a new session.
@@ -16351,6 +16449,10 @@ const COMPOSER_COMMANDS = [
     withoutTurn: (text) => !!cdCommandLine(text) && !pendingImages.length },
   { name: "git", resolveHandler: () => runGitCommand, withOwner: true, consumeInput: true, keepAttachments: true,
     withoutTurn: (text) => !!gitCommandLine(text) },
+  { name: "plugin", aliases: ["plugins"],
+    resolveHandler: () => typeof runPluginCommand === "function" ? runPluginCommand : undefined,
+    withOwner: true, consumeInput: true, keepAttachments: true,
+    withoutTurn: (text) => !!pluginCommandLine(text) && !pendingImages.length },
   { name: "transfer", aliases: ["export-md", "export-current", "export-cur", "export", "import"],
     resolveHandler: () => typeof runTransferCommand === "function" ? runTransferCommand : undefined,
     withOwner: false, consumeInput: true, keepAttachments: true, withoutTurn: (text) => !!transferCommandLine(text) },
@@ -16360,7 +16462,10 @@ function* dispatchComposerCommands() {
   // promise without another async wrapper on the current command policies.
   for (const command of COMPOSER_COMMANDS) {
     const handler = command.resolveHandler();
-    const invoke = typeof handler === "function" && (!command.consumeInput || !command.keepAttachments)
+    // An absent bridge (a build or fixture without it) is skipped, whatever
+    // its ownership; `send()` used to check this for the non-owner ones only.
+    if (typeof handler !== "function") continue;
+    const invoke = (!command.consumeInput || !command.keepAttachments)
       ? (...args) => handler(...args).then((handled) => {
         if (!handled) return false;
         if (!command.keepAttachments) pendingImages = [];

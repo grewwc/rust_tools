@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::path::PathBuf;
 
 use crate::ai::mcp::{McpClient, connection::McpServerConnection};
 use crate::ai::types::{App, McpPrompt, McpResource, McpServerConfig, McpTool};
@@ -81,13 +82,17 @@ pub async fn init_mcp(app: &mut App, mcp_client: &mut McpClient) -> McpInitRepor
     let mcp_path = crate::commonw::utils::expanduser(&mcp_path);
     let mcp_path = mcp_path.as_ref();
 
-    let prepared = prepare_mcp_initialization_from_path(mcp_path.to_string()).await;
+    let prepared = prepare_mcp_initialization_from_path_with_plugins(
+        mcp_path.to_string(),
+        crate::ai::plugins::plugin_mcp_files(),
+    )
+    .await;
     apply_prepared_mcp_init(app, mcp_client, prepared)
 }
 
 pub async fn prepare_mcp_initialization_from_path(config_path: String) -> PreparedMcpInit {
     let fallback_config_path = config_path.clone();
-    prepare_mcp_initialization_from_path_inner(config_path, false, None)
+    prepare_mcp_initialization_from_path_inner(config_path, false, None, Vec::new())
         .await
         .unwrap_or_else(|| empty_prepared_mcp_init(new_mcp_init_report(fallback_config_path)))
 }
@@ -96,33 +101,72 @@ pub async fn prepare_mcp_initialization_from_path_interruptible(
     config_path: String,
     local_interrupt_futex: Option<aios_kernel::primitives::FutexAddr>,
 ) -> Option<PreparedMcpInit> {
-    prepare_mcp_initialization_from_path_inner(config_path, true, local_interrupt_futex).await
+    prepare_mcp_initialization_from_path_inner(
+        config_path,
+        true,
+        local_interrupt_futex,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn prepare_mcp_initialization_from_path_with_plugins(
+    config_path: String,
+    plugin_files: Vec<(String, PathBuf)>,
+) -> PreparedMcpInit {
+    let fallback_config_path = config_path.clone();
+    prepare_mcp_initialization_from_path_inner(config_path, false, None, plugin_files)
+        .await
+        .unwrap_or_else(|| empty_prepared_mcp_init(new_mcp_init_report(fallback_config_path)))
 }
 
 async fn prepare_mcp_initialization_from_path_inner(
     config_path: String,
     interruptible: bool,
     local_interrupt_futex: Option<aios_kernel::primitives::FutexAddr>,
+    plugin_files: Vec<(String, PathBuf)>,
 ) -> Option<PreparedMcpInit> {
     let report = new_mcp_init_report(config_path.clone());
 
-    if let Err(err) = fs::metadata(&config_path) {
-        if err.kind() != io::ErrorKind::NotFound {
-            eprintln!(
-                "[mcp] failed to access config file {}: {}",
-                config_path, err
-            );
-        }
-        return Some(empty_prepared_mcp_init(report));
-    }
-
-    let servers = match super::super::mcp::load_mcp_config_from_file(&config_path) {
-        Ok(s) => s,
+    let mut servers = match fs::metadata(&config_path) {
+        Ok(_) => match super::super::mcp::load_mcp_config_from_file(&config_path) {
+            Ok(servers) => servers,
+            Err(err) => {
+                eprintln!("[mcp] failed to load config from {}: {}", config_path, err);
+                Default::default()
+            }
+        },
         Err(err) => {
-            eprintln!("[mcp] failed to load config from {}: {}", config_path, err);
-            return Some(empty_prepared_mcp_init(report));
+            if err.kind() != io::ErrorKind::NotFound {
+                eprintln!(
+                    "[mcp] failed to access config file {}: {}",
+                    config_path, err
+                );
+            }
+            Default::default()
         }
     };
+
+    for (plugin, path) in plugin_files {
+        let path = path.display().to_string();
+        match super::super::mcp::load_mcp_config_from_file(&path) {
+            Ok(plugin_servers) => {
+                for (name, config) in plugin_servers {
+                    let key = format!("{plugin}__{name}");
+                    if servers.get_ref(&key).is_some() {
+                        eprintln!(
+                            "[mcp] plugin `{plugin}` server `{name}` collides with an existing server; skipping"
+                        );
+                    } else {
+                        servers.insert(key, config);
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("[mcp] failed to load plugin `{plugin}` config {path}: {err}");
+            }
+        }
+    }
 
     let loaded_servers = servers;
 

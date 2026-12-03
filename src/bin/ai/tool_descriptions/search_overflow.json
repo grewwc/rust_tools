@@ -1,7 +1,7 @@
 {
   "name": "search_overflow",
-  "description": "Search archived session content; return verbatim excerpts with paths and line numbers. For a recent original result, use order:'recent', kind:'evidence', match:'phrase' and text from that result. Use cursor:'start' for JSON pages, then pass next_cursor with the same query, filters and max_results.",
-  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicate lines collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep a one-line footer. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Zero kind hits: retry kind:'all'. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated ordering can differ from a larger call. A miss means not found under these filters, not proof it never existed.",
+  "description": "Search archived session content; return verbatim excerpts with paths and line numbers. For a recent original result, use order:'recent', kind:'evidence', match:'phrase' and text from that result. Set view:'files' for a path/count/line map without excerpts.",
+  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicate lines collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep a one-line footer. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Line numbers are 1-based read_file offsets. view='files' lists paths/counts/lines without excerpts. Zero kind hits: retry kind:'all'. Zero hits with match=phrase or match=all: retry match=any. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated ordering can differ from a larger call. A miss means not found under these filters, not proof it never existed.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -64,6 +64,12 @@
         "type": "string",
         "maxLength": 256,
         "description": "Use 'start' to request JSON pages: output holds the legacy excerpts, has_more reports remaining matches or text truncation, and next_cursor is present only when continuation can advance. Pass the opaque next_cursor unchanged. It binds normalized query, order, match, kind, scope, file_pattern, context_lines, is_regex, case_sensitive and max_results, plus every filtered candidate file version and content, including zero-hit files. Changed parameters or archives error without a partial page. Omitted or empty cursor keeps the existing plain-text result. Each page remains bounded by max_results and the excerpt output limit."
+      },
+      "view": {
+        "type": "string",
+        "enum": ["excerpts", "files"],
+        "default": "excerpts",
+        "description": "Default excerpts: verbatim lines with markers. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five ranked 1-based read_file offsets in ascending order), with no excerpts or markers; every matching file is listed in one call, so max_results and context_lines are ignored and cursor is rejected with an error."
       }
     },
     "required": [
