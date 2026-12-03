@@ -147,21 +147,3 @@ install-all:
 	sh ./move_executable.sh --force $(INSTALL_BINS)
 	sh ./move_executable.sh --force re
 	@$(MAKE) install-completions
-
-# One-click RSI signals snapshot: builds rsi_signals incrementally and runs it
-# on the most recently modified session. This target takes no arguments; pass
-# them to the script directly (scripts/rsi.sh <args>).
-.PHONY: rsi
-rsi:
-	@./scripts/rsi.sh
-
-# One autonomous RSI iteration (scripts/rsi_loop.py): preflight, candidate
-# isolate, build, two replays, --ab verdict, ledger. With no arguments it runs
-# the offline selftest; a real iteration spends model turns and a full build,
-# so it is opted into explicitly, e.g.
-#   make rsi-loop RSI_LOOP_ARGS="--dry-run --candidate-patch <p>"
-#   make rsi-loop RSI_LOOP_ARGS="--candidate-patch <p> --raise-power"
-RSI_LOOP_ARGS ?= --selftest
-.PHONY: rsi-loop
-rsi-loop:
-	@./scripts/rsi.sh loop $(RSI_LOOP_ARGS)

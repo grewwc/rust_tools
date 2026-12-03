@@ -1,5 +1,0 @@
-# Per-run transcripts are byproducts; the decision records beside them are the artifact.
-**/*.stdout.txt
-**/*.stderr.txt
-# Transient full clone of this repo created by the loop; a nested repo must never be tracked.
-loop/*/isolate/
