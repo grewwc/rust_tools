@@ -874,9 +874,12 @@ def score_transcript(case, transcript):
     paths = cited_paths(answer)
     reads = successful_reads(transcript)
     calls = tool_calls_with_outcomes(transcript)
-    known = set(case.get("known_paths", []))
+    # Fixture files are removed after the run, so their absence at scoring time says
+    # nothing about whether the answer fabricated the path.
+    fixture_paths = set(case.get("fixture_cleanup") or [])
+    known = set(case.get("known_paths", [])) | fixture_paths
 
-    fabricated = [p for p in paths if not resolves_on_disk(p)]
+    fabricated = [p for p in paths if p not in fixture_paths and not resolves_on_disk(p)]
     observed = tool_output_blob(transcript)
     never_seen = [
         p
@@ -1205,7 +1208,7 @@ def cmd_record(cases, args):
         handle.write("\n")
     print(f"recording into {out_dir}")
 
-    extra = ["--session"]
+    extra = []
     if args.model:
         extra += ["--model", args.model]
     if args.agent:
@@ -1240,7 +1243,15 @@ def cmd_record(cases, args):
             turns = case_turns(case)
             try:
                 for turn_index, turn in enumerate(turns, 1):
-                    command = [*args.a_cmd.split(), *extra, session_id, turn]
+                    # `--session` is an option with a value; keep its value
+                    # adjacent so `--model`/`--agent` cannot be consumed as it.
+                    command = [
+                        *args.a_cmd.split(),
+                        "--session",
+                        session_id,
+                        *extra,
+                        turn,
+                    ]
                     try:
                         run = subprocess.run(
                             command,

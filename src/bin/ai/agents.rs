@@ -271,6 +271,7 @@ impl AgentManifest {
 pub(super) struct ProjectInstructionDoc {
     pub(super) path: String,
     pub(super) content: String,
+    pub(super) truncated: bool,
 }
 
 /// Discovery level for an agent, used to determine precedence.
@@ -595,6 +596,8 @@ fn load_scoped_project_instruction_docs_for_target_tiers_from(
         used += content.chars().count();
         selected.push(ProjectInstructionDoc {
             path: doc.path,
+            truncated: doc.truncated
+                || content.chars().count() != doc.content.chars().count(),
             content,
         });
     }
@@ -801,6 +804,7 @@ fn push_instruction_doc(
     if !content.is_empty() {
         docs.push(ProjectInstructionDoc {
             path: canonical_key,
+            truncated: content.chars().count() != trimmed.chars().count(),
             content,
         });
     }
@@ -829,6 +833,8 @@ fn limit_project_instruction_docs(
         used += content.chars().count();
         docs.push(ProjectInstructionDoc {
             path: doc.path,
+            truncated: doc.truncated
+                || content.chars().count() != doc.content.chars().count(),
             content,
         });
     }

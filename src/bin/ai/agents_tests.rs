@@ -934,14 +934,17 @@ fn project_instruction_docs_budget_truncates_and_omits_in_order() {
         ProjectInstructionDoc {
             path: "/tmp/budget_a.md".into(),
             content: "a".repeat(300),
+            truncated: false,
         },
         ProjectInstructionDoc {
             path: "/tmp/budget_b.md".into(),
             content: "b".repeat(500),
+            truncated: false,
         },
         ProjectInstructionDoc {
             path: "/tmp/budget_c.md".into(),
             content: "c".repeat(200),
+            truncated: false,
         },
     ];
 
@@ -949,21 +952,36 @@ fn project_instruction_docs_budget_truncates_and_omits_in_order() {
     let limited = limit_project_instruction_docs(docs, 600);
     assert_eq!(limited.len(), 2);
     assert_eq!(limited[0].content, "a".repeat(300));
+    assert!(!limited[0].truncated);
     assert_eq!(limited[1].content.chars().count(), 301);
     assert!(limited[1].content.ends_with('…'));
+    assert!(limited[1].truncated);
 
     // Budget exhausted before the second doc: only the first survives.
     let docs = vec![
         ProjectInstructionDoc {
             path: "/tmp/budget_a.md".into(),
             content: "a".repeat(300),
+            truncated: false,
         },
         ProjectInstructionDoc {
             path: "/tmp/budget_b.md".into(),
             content: "b".repeat(50),
+            truncated: false,
         },
     ];
     let limited = limit_project_instruction_docs(docs, 100);
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].content.chars().count(), 101);
+    assert!(limited[0].truncated);
+
+    // An already-truncated document stays marked after the total budget pass.
+    let docs = vec![ProjectInstructionDoc {
+        path: "/tmp/budget_truncated.md".into(),
+        content: "a…".into(),
+        truncated: true,
+    }];
+    let limited = limit_project_instruction_docs(docs, 100);
+    assert_eq!(limited.len(), 1);
+    assert!(limited[0].truncated);
 }

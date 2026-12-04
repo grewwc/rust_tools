@@ -1,6 +1,6 @@
 use crate::ai::{
     agents::{
-        AgentManifest, load_project_instruction_docs,
+        AgentManifest, ProjectInstructionDoc, load_project_instruction_docs,
         load_scoped_project_instruction_docs_for_target_priority,
         load_scoped_project_instruction_docs_for_targets,
     },
@@ -1176,10 +1176,23 @@ fn build_project_instruction_prompt() -> Option<String> {
         out.push_str(&format!(
             "\n<instructions path=\"{}\">\n{}\n</instructions>\n",
             escape_xml_attr(&doc.path),
-            doc.content.trim()
+            project_instruction_body(&doc)
         ));
     }
     Some(out)
+}
+
+/// Marks a truncated instruction document in the prompt so the model does not
+/// silently follow a partial copy. The path remains available for a full read.
+fn project_instruction_body(doc: &ProjectInstructionDoc) -> String {
+    let content = doc.content.trim();
+    if doc.truncated {
+        format!(
+            "{content}\n\n[This project instruction document was truncated; read the source file before applying rules not shown here.]"
+        )
+    } else {
+        content.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -1213,7 +1226,7 @@ fn build_scoped_project_instruction_prompt_with_priority(
         out.push_str(&format!(
             "\n<instructions path=\"{}\">\n{}\n</instructions>\n",
             escape_xml_attr(&doc.path),
-            doc.content.trim()
+            project_instruction_body(&doc)
         ));
         if let Some(dir) = Path::new(&doc.path).parent().map(Path::to_path_buf)
             && !dirs.contains(&dir)
@@ -1418,7 +1431,7 @@ fn build_agent_team_mode_notice(
                     .is_some_and(|name| name.eq_ignore_ascii_case("agent-team"))
         })
         .then(|| {
-            "Agent-team mode is not active in this session. Earlier agent-team instructions are historical only: do not apply their delegation requirement or spawn subagents merely because of that history. Follow the current request and the current tool policy.".to_string()
+            "Agent-team mode is not active in this session. Earlier agent-team instructions are historical only: do not apply their delegation guidance or spawn subagents merely because of that history. Follow the current request and the current tool policy.".to_string()
         })
 }
 
@@ -2687,6 +2700,44 @@ mod agent_team_optimization_tests {
             "../builtin_skills/agent-team.skill"
         ))
         .expect("valid authored agent-team skill")
+    }
+
+    #[test]
+    fn agent_team_skill_contract_regression() {
+        let raw = include_str!("../builtin_skills/agent-team.skill");
+        let manifest = team_skill();
+        assert_eq!(manifest.name, "agent-team");
+        assert!(
+            manifest.delegation.is_none(),
+            "agent-team must not force delegation; the benefit test decides"
+        );
+        assert!(!manifest.model_invocable);
+        for forbidden in [
+            "delegation: required",
+            "Maximize delegation",
+            "Non-negotiable first action",
+            "Delegation skip",
+        ] {
+            assert!(
+                !raw.contains(forbidden),
+                "forced-delegation guidance returned: {forbidden}"
+            );
+        }
+        for required in [
+            "Apply one benefit test",
+            "needs no `task_spawn`, no skip line, and no",
+            "still requires a plan and repeated",
+            "require an independent verifier",
+            "The verifier must not be the producer",
+            "Once the benefit test favors delegation",
+            "not additional obligations",
+            "small, low-risk edit",
+            "Do not overcorrect into",
+            "Match verification to the deliverable",
+            "Prefer a few broad, disjoint branches",
+        ] {
+            assert!(raw.contains(required), "missing guardrail: {required}");
+        }
     }
 
     fn all_tools() -> Box<SkipSet<String>> {

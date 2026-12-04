@@ -9173,8 +9173,11 @@ function executionGroupsFor(parent, stored = false) {
       return false;
     };
     const grouped = (node) => node.parentNode?.classList?.contains("execution-items") === true;
+    // Every settled record joins the run once newer progress arrives. The
+    // latest item stays outside, including a failed or interrupted one, so its
+    // state is not hidden as a completed success.
     const eligible = (node) => node._executionState === "completed"
-      && node._executionException !== "true" && node._executionRunning !== "true"
+      && node._executionRunning !== "true"
       && !node.classList.contains("pending")
       && node !== latest
       && (grouped(node) || !expanded(node))

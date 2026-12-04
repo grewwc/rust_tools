@@ -7,9 +7,9 @@ use super::{
     filter_mcp_tools_by_allowed_servers, has_tool, manifest_tool_definitions,
     merge_with_runtime_enabled_tools, push_project_context, resolve_max_iterations,
     select_mcp_tools, session_context_prompt, session_id_referenced, session_issue_likely,
-    set_native_tools, skill_authoring_referenced, tool_uses_mcp_server,
+    set_native_tools, skill_authoring_referenced, tool_uses_mcp_server, project_instruction_body,
 };
-use crate::ai::agents::{AgentManifest, AgentMode};
+use crate::ai::agents::{AgentManifest, AgentMode, ProjectInstructionDoc};
 use crate::ai::driver::runtime_ctx::{
     RESUME_SKILL_NAMES, SUBAGENT_CWD, SUBAGENT_DEPTH, TURN_IDENTITY,
 };
@@ -3199,6 +3199,25 @@ fn project_instruction_prompt_includes_repo_docs_from_cwd_scope() {
     assert!(prompt.contains("Web app uses pnpm."));
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn truncated_project_instruction_body_is_marked() {
+    let truncated = ProjectInstructionDoc {
+        path: "/repo/AGENTS.md".into(),
+        content: "visible rules…".into(),
+        truncated: true,
+    };
+    let body = project_instruction_body(&truncated);
+    assert!(body.contains("visible rules…"));
+    assert!(body.contains("This project instruction document was truncated"));
+
+    let complete = ProjectInstructionDoc {
+        path: "/repo/AGENTS.md".into(),
+        content: "complete rules".into(),
+        truncated: false,
+    };
+    assert_eq!(project_instruction_body(&complete), "complete rules");
 }
 
 #[test]

@@ -1157,6 +1157,28 @@ for (const phone of [false, true]) test(`execution merge regression: final delta
   assert.equal(original.parentNode, group.querySelector(".execution-items"));
 });
 
+for (const replay of [false, true]) test("execution merge regression: failed tool cards join completed execution (replay=" + replay + ")", () => {
+  const h = replay ? replayHarness({ realThinking: true }) : streamHarness({ realThinking: true });
+  const root = replay ? h.view.box : h.box;
+  h.emit("tool", { id: "first-tool", name: "read_file", phase: "finished", ok: true, output: "one" });
+  const first = executionRecords(root).find((card) => card.summary.textContent.includes("read_file"));
+  assert.equal(first.parentNode, root, "the latest record stays outside before newer work arrives");
+  h.emit("tool", { id: "failed-tool", name: "command_session", phase: "finished", ok: false, output: "Error: not running" });
+  const failed = executionRecords(root).find((card) => card.summary.textContent.includes("command_session"));
+  assert.equal(failed.dataset.executionException, "true");
+  assert.equal(failed.parentNode, root, "the latest record stays outside before newer work arrives");
+  const groupBefore = root.querySelectorAll(".execution-group")[0];
+  assert.ok(groupBefore, "the first completed record starts a group");
+  assert.deepEqual(groupBefore.querySelector(".execution-items").children, [first]);
+  h.emit("tool", { id: "next-tool", name: "read_file", phase: "finished", ok: true, output: "Output" });
+  const group = root.querySelectorAll(".execution-group")[0];
+  assert.ok(group, "a failed record no longer splits the completed run");
+  assert.equal(group, groupBefore, "the failed record merges into the existing group");
+  assert.equal(failed.parentNode, group.querySelector(".execution-items"));
+  assert.deepEqual(group.querySelector(".execution-items").children, [first, failed]);
+  assert.equal(group.querySelector("summary").textContent, "Completed execution · 2");
+});
+
 for (const replay of [false, true]) test("execution merge regression: final answer settles an earlier busy task_wait card (replay=" + replay + ")", () => {
   const h = replay ? replayHarness({ realThinking: true }) : streamHarness({ realThinking: true });
   const box = replay ? h.view.box : h.box;
@@ -3296,7 +3318,7 @@ for (const phone of [false, true]) {
     assert.equal(c.eventStreamEnded, true);
     assert.equal(c.eventStreamFailed, true);
     assert.equal(h.bodies().find((text) => text.startsWith("raw backend")), "raw backend says completed, but active is true\n");
-    assert.equal(h.box.children.find((node) => node.summary?.textContent.includes("task_spawn")).body.textContent, "raw spawn\n");
+    assert.equal(executionRecords(h.box).find((node) => node.summary?.textContent.includes("task_spawn")).body.textContent, "raw spawn\n");
   });
 
   test(`confirmed replay error overrides active canonical task state after history refresh (phone=${phone})`, async () => {

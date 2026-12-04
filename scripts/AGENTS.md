@@ -40,6 +40,10 @@ header (`scripts/prompt_eval.py`). Bait set:
 
 ### Prompt A/B
 
+The fixed baseline identity, run protocol, quality gate, and artifact format
+live in [prompt_eval_baseline.md](prompt_eval_baseline.md). A run that does not
+satisfy that standard is a smoke run, not a baseline.
+
 `--record --variant NAME` labels a run (default `current`); the label is
 provenance, not causal isolation, so record each side in its own worktree at
 the commit that carries its prompts.

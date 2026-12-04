@@ -1472,7 +1472,10 @@ for (const width of [390, 1280]) {
     assert.equal(moves, 0, "unchanged progress does not detach or remount completed records");
     assert.equal(root.scrollTop, 75, "unchanged progress does not move the reading position");
     activity.finish("interrupted");
-    assert.equal(activeTool.parentNode, box, "an interrupted tool stays visible rather than becoming hidden success");
+    assert.equal(activeTool.parentNode, outerBox.querySelector(".execution-items"), "an interrupted tool joins the completed run once newer progress exists");
+    assert.equal(second.box.parentNode, box, "the latest interrupted reasoning stays visible rather than becoming hidden success");
+    activity.tool({ id: "after-interrupt", name: "read_file", phase: "started" });
+    assert.equal(activeTool.parentNode, outerBox.querySelector(".execution-items"), "newer work advances an interrupted tool into the completed run");
   });
 
   test(`stored task_wait rows merge into one completed group at ${width}px`, async () => {

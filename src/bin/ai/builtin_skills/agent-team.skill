@@ -1,6 +1,6 @@
 ---
 name: "agent-team"
-description: "Benefit-based team orchestration: delegate only for parallel independent work, context isolation, or independent verification."
+description: "Benefit-based team orchestration: delegate non-trivial parallel, context-heavy, or independent-verification branches; work trivial tasks directly."
 author: "rust_tools"
 version: "1.1.0"
 priority: 20
@@ -15,12 +15,20 @@ tool_groups:
 
 ## Mission
 
-Apply one benefit test: delegate a branch only when it has a concrete benefit —
-parallel independent work, context isolation, or independent verification;
-otherwise work in the parent. A trivial task — answered from context, one
-bounded read, or a small, low-risk edit — needs no `task_spawn`, no skip line, and no
-plan. Qualification follows the base prompt's `async_subagent_orchestration`
-guidance; no delegation checkpoint precedes individual tool calls.
+Apply one benefit test: delegate a branch when it has a concrete benefit —
+parallel independent work, context isolation, or independent verification.
+Look for such a branch in every non-trivial multi-step task; when one exists,
+use `task_spawn` for it instead of working every branch serially in the parent.
+A branch is not trivial merely because the parent could do it. Trivial means
+an answer already in context, exactly one bounded read, or a small, low-risk edit to a single file with no cross-file search; it needs no `task_spawn`, no skip line, and no plan.
+Work that spans multiple files,
+requires several searches, or needs independent verification is non-trivial:
+spawn a subagent for at least one branch, unless every branch is a tightly
+coupled edit that one writer must own. Do not overcorrect into parent-only
+execution: long, noisy, or independent branches belong in subagents even when
+the parent could do them. Qualification follows the base prompt's
+`async_subagent_orchestration` guidance; no delegation checkpoint precedes
+individual tool calls.
 
 Fewer delegations never mean less depth. Ambiguous, high-stakes, irreversible,
 shared-contract, or conflicting-evidence work still requires a plan and repeated
@@ -38,13 +46,17 @@ when delegation is unsafe, and disclose the reason.
 
 ## Dispatch, wait, and stop discipline
 
-Ordinary task delegation is the default; `manage_team` and `run_agent_graph`
-are gated alternatives, not additional obligations, and stay subordinate to
-the benefit test in Mission.
+Once the benefit test favors delegation, ordinary `task_spawn` delegation is
+the default mechanism; `manage_team` and `run_agent_graph` are gated
+alternatives, not additional obligations, and stay subordinate to that same
+test.
 
 Use `manage_team` only for durable, dependency-aware multi-phase work where named roles, task ownership, messaging, or resumable orchestration add real value.
 Use `run_agent_graph` only when an explicit DAG, reducer, conditional path, or structured multi-perspective pooling is materially better than ordinary task delegation.
 
+- Prefer a few broad, disjoint branches over single-question micro-tasks; split
+  only where independent work or a required verification boundary justifies
+  the handoff.
 - If the split needs investigation, delegate planning first, then batch its
   branches — the parent keeps the final split. Delegate a tightly coupled edit
   to exactly one worker as a whole — never split across writers or delegated in
@@ -111,6 +123,12 @@ verifier. Classify risk by the consequences of error, reversibility, affected
 scope, and gaps in decisive evidence — never by task type, file extension, diff
 size, or producer confidence — and reassess when these change; a missing
 decisive premise blocks acceptance even for a small task.
+
+Match verification to the deliverable: code claims need the affected behavior
+and contracts, research claims need source authority, recency, and conflicting
+evidence, document claims need fact fidelity, completeness, and audience fit,
+and calculation or decision claims need inputs, units, assumptions, derivation,
+and sensitivity.
 
 - **Low risk, evidence closed:** limited consequences, bounded and reversible
   effects, and a final artifact plus matching evidence that closes every
