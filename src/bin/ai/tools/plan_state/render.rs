@@ -374,14 +374,15 @@ fn render_status_suffix(status: StepStatus, note: Option<&str>) -> String {
 
 /// Delegation/parallel orchestration hint copy (operation suggestions visible to the model),
 /// separate from structural plan rendering. Delegated steps get spawning and collection
-/// advice; without delegation, it suggests proceeding but considering delegation.
+/// advice; without delegation, it says to proceed and defers the step-level delegation
+/// decision to the async_subagent_orchestration guidance.
 fn delegation_guidance(
     delegated: usize,
     parallel_delegated: usize,
     serial_delegated: usize,
 ) -> String {
     if delegated == 0 {
-        return " Proceed to execute, but reconsider: any substantive step with real intermediate reads or commands is usually better delegated to a subagent (cleaner, focused context); keep only trivial single-tool steps and final review in the parent."
+        return " Proceed to execute. Delegate a step only when its latency or context-isolation benefit outweighs handoff overhead, as the async_subagent_orchestration guidance defines."
             .to_string();
     }
     let mut s = String::new();

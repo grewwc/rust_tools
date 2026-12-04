@@ -1707,7 +1707,7 @@ fn build_system_prompt(
     {
         let mut lines = Vec::new();
         if has_tool(available_tools, "plan") {
-            lines.push("Simple tasks: act directly (unless an active skill requires delegation). Complex ones: call `plan` first — before the first tool call, so the plan is the roadmap for the whole task.".to_string());
+            lines.push("Simple tasks: act directly (unless an active skill requires delegation). Complex ones: call `plan` before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work.".to_string());
             // Keep the decision to plan resident; maintenance details belong to
             // the tool description and first-use guidance after a plan exists.
             if has_tool(available_tools, "task_spawn") {
@@ -2662,7 +2662,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 7_878_900_745_565_994_424;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 5_124_398_759_997_876_241;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

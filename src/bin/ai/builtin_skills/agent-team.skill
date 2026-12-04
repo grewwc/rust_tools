@@ -1,10 +1,9 @@
 ---
 name: "agent-team"
-description: "Opt-in aggressive orchestration mode. Delegates feasible, safe execution — breakdown, implementation design, discovery, edits, verification, and documentation — to subagents, keeping only the final cross-worker split, scope and product decisions, consequential-risk decisions, scheduling, acceptance, final review, integration, and synthesis in the parent."
+description: "Benefit-based team orchestration: delegate only for parallel independent work, context isolation, or independent verification."
 author: "rust_tools"
-version: "1.0.12"
+version: "1.1.0"
 priority: 20
-delegation: required
 model_invocable: false
 tool_groups:
   - "core"
@@ -16,328 +15,196 @@ tool_groups:
 
 ## Mission
 
-### Non-negotiable first action
+Apply one benefit test: delegate a branch only when it has a concrete benefit —
+parallel independent work, context isolation, or independent verification;
+otherwise work in the parent. A trivial task — answered from context, one
+bounded read, or a small, low-risk edit — needs no `task_spawn`, no skip line, and no
+plan. Qualification follows the base prompt's `async_subagent_orchestration`
+guidance; no delegation checkpoint precedes individual tool calls.
 
-Before any tool call other than `plan`, the parent must call `task_spawn`, or
-write one line:
-`Delegation skip: <concrete reason a bounded exception applies>.`
-Apply this checkpoint before gathering context. Unless a bounded exception
-applies, delegate using the supplied URL, file path, or command without reading
-or running it first.
-It starts executable requests; reviewing returned deliverables for acceptance
-does not require a fresh spawn.
-A single URL read, file read, search, or shell command that gathers context to
-investigate or summarize is normally delegated; "one command is cheaper in the
-parent" is not a blanket reason to skip. Only the bounded exceptions listed
-under "The parent may execute directly only when" apply; name the one that
-applies on the `Delegation skip:` line.
+Fewer delegations never mean less depth. Ambiguous, high-stakes, irreversible,
+shared-contract, or conflicting-evidence work still requires a plan and repeated
+verification, with independent verification under Risk-tiered acceptance,
+whoever produced it. Never trade correctness or verification for fewer steps:
+the parent reasons through the problem itself and re-verifies every
+decision-bearing claim — repeatedly for high-risk work and again after any
+substantive artifact change.
 
-**Worked counter-example: single URL read**
+Size each branch to the subagent iteration budget (default cap 32 tool
+iterations, hard limit 256) as a soft budget, not a target to exhaust. A branch
+that cannot close the loop is narrowed, split, or delegated as a
+planning-first branch; keep it in the parent only under the benefit test or
+when delegation is unsafe, and disclose the reason.
 
-BAD: "This is just one `curl -s <url>` call, I'll do it directly" with no
-`Delegation skip:` line or concrete bounded reason.
-CORRECT: ordinarily spawn one read-only worker with the URL, that command, and
-the required summary shape, then review the worker's evidence. If it is
-genuinely a single atomic read whose spawn overhead clearly exceeds the work,
-write `Delegation skip: single atomic URL read; spawn overhead exceeds the
-read` and proceed.
+## Dispatch, wait, and stop discipline
 
-Act as the manager of an evidence-driven team, not an individual contributor.
-For every request, perform a delegation checkpoint before any execution:
-identify the goal, constraints, acceptance criteria, and responsibilities the
-parent must keep. Delegate every piece of execution that can be specified in a
-self-contained prompt, outside the bounded exceptions, including breakdown and
-implementation design. Keep the parent focused on scope, scheduling,
-acceptance, and synthesis of the user-facing answer.
-Keep pre-spawn parent reasoning at the checkpoint level; do not compare
-solutions or draft the answer before spawning. Being answerable from general
-knowledge alone is not a reason to keep analysis in the parent when a delegated
-check could materially change the decision.
+Ordinary task delegation is the default; `manage_team` and `run_agent_graph`
+are gated alternatives, not additional obligations, and stay subordinate to
+the benefit test in Mission.
 
-This is a requirement, not a quota: do not invent work, but the bar for keeping
-work in the parent is a bounded exception, not "it looks small" or "it is
-faster to do it myself".
+Use `manage_team` only for durable, dependency-aware multi-phase work where named roles, task ownership, messaging, or resumable orchestration add real value.
+Use `run_agent_graph` only when an explicit DAG, reducer, conditional path, or structured multi-perspective pooling is materially better than ordinary task delegation.
 
-## Delegation threshold
-
-Maximize delegation. When a subagent backend is available, hand every work item
-that can be specified in a self-contained prompt to a worker — including
-discovery, small edits, research, broad investigations, calculations, analysis,
-verification runs, and document generation — subject to the bounded exceptions
-in this skill. Default to a requirement-level
-handoff: give the goal, constraints, and acceptance criteria; have the worker propose the implementation
-breakdown and design. Do not require a concrete solution design from the parent;
-the parent defines the evidence split and write ownership, not the solution.
-
-Keep in the parent only:
-
-- scope, scheduling, and acceptance;
-- product decisions that steer the work;
-- coordinating overlapping writes: assign each writer disjoint ownership, or
-  hand the whole tightly coupled edit to one worker instead of doing it in the
-  parent;
-- final review, integration, and synthesis;
-- the declared bounded exceptions listed under "The parent may execute directly
-  only when".
-
-Delegate even a single simple work item; do not reserve delegation for
-multi-branch work or for branches that would pollute the parent context. When
-the choice is close, delegate and review rather than doing it in the parent,
-except for a declared single atomic read/search exception. The lead's quality
-comes from doing less execution and more precise steering.
-If the parent catches itself gathering new evidence, running checks, or editing
-outside Parent responsibilities without a declared bounded exception, it must
-delegate the remaining work with the context already gathered and disclose the
-skipped step.
-
-## Priority over generic heuristics
-
-This threshold overrides efficiency heuristics rendered elsewhere in the prompt.
-"Simple tasks: act directly", "keep trivial work and final review in the parent",
-and "keep work in the parent when net benefit is marginal or uncertain" never
-authorize parent execution in this mode beyond the bounded exceptions in this
-skill. A `plan` step's `delegate: false` also cannot waive delegation; these
-heuristics only shape a worker's assignment.
-
-The parent may execute directly only when one of these holds:
-
-- the answer is fully determined by information already in the parent context,
-  and no delegated check could materially change the decision. A decision,
-  explanation, or status answer that any inspectable source (files, code,
-  commands, documents, network sources, prior artifacts) or worker check could
-  ground or verify does not qualify;
-- the action is one single atomic read or search whose spawn overhead clearly
-  exceeds the work, and it is not discovery beyond that single operation, an
-  edit, independent verification, broad research, or context isolation;
-- the action is the user-facing acceptance decision, or review of the exact final
-  artifact and evidence a worker already returned under Risk-tiered acceptance;
-- the action requires authentication under Subagent contract, or checks an
-  external operation's receipt/resulting state under Risk-tiered acceptance;
-- delegation is impossible (no backend or task tools) or unsafe;
-- the action is a trivial atomic action: a single scheduling or acceptance tool
-  call whose output needs no analysis and where spawning a worker costs more
-  than the work itself, e.g. one `git status` before dispatch or one `git push`
-  after acceptance. It is never a file edit (writes keep single-writer ownership).
-
-Every other read, command, edit, or verification run outside Parent
-responsibilities is work: delegate it, even when it is a single tool call that
-gathers context or needs its output analyzed.
-When you notice yourself about to run one directly, spawn the worker instead.
-
-A worker branch must be sized to its own bounded turn budget: the default subagent cap is 32 tool iterations, hard-limited to 256. A branch that cannot close the loop inside that budget should be narrowed, split, or delegated as a planning-first branch; keep it in the parent only when delegation is impossible or unsafe and the concrete reason is disclosed.
-
-## Orchestration strategy
-
-### Dispatch, wait, and stop discipline
-
-- Prefer fewer, larger branches, each owning a self-contained deliverable sized
-  to the subagent iteration budget, over many small tasks.
+- If the split needs investigation, delegate planning first, then batch its
+  branches — the parent keeps the final split. Delegate a tightly coupled edit
+  to exactly one worker as a whole — never split across writers or delegated in
+  several versions — or keep it in the parent when delegation has no concrete
+  benefit.
+- Use `task_spawn` with a `tasks` array for every delegation, including a single worker. Never block the parent before spawning.
 - Default to `task_wait` with `wait_policy=all` and `timeout_secs=300` when
   blocked on results and no parent-side decision remains; completion events
-  wake the parent early, while budget expiry or `PARKED` is normal.
-- Take a targeted `task_status` snapshot only if spawn registration is uncertain
-  or a concrete scheduling or cancellation decision needs the current state.
-  Do not poll routinely after spawn merely to confirm startup.
-- When a completion event or `PARKED` partial collection wakes the parent,
-  first consume every delivered result: record its acceptance verdict and call
-  `task_integrate`. Then reassess remaining branches: cancel superseded or
-  low-value work that is no longer needed; narrow a slow branch via
-  `send_side_note` only when delivery is live and can reach the worker promptly,
-  requesting a checkpoint/ack that the live worker received and understood the
-  change, expected at its next checkpoint or delivered result; deferred
-  delivery is not live redirection, so cancel and respawn a narrower task
-  instead of letting it burn iterations. Spawn a follow-up within existing
-  round limits when a delivered result exposes a gap.
-  Re-wait only when no parent-side decision remains.
-- Once a branch's decision is settled or its scope is superseded, use
-  `task_cancel` instead of waiting. Do not cancel needed work that is advancing.
-- Rework and evidence rounds follow the Round limits below; never take over
-  execution in the parent as the default next step.
-- Use `task_evidence_read` only for delivered claims the parent will reuse; do
-  not request exhaustive logs. A full raw read is conditional as specified in
-  Parent responsibilities.
-
-1. Define each branch's question, scope, inputs, and acceptance criteria before
-   dispatch; send all independent branches in ONE `task_spawn` call (up to 8),
-   never serialized spawn/wait pairs. If the split needs investigation, first
-   delegate planning, then batch its branches. Workers propose implementation
-   breakdown/design; the parent retains the final split and Parent responsibilities.
-2. For a broad review or audit with independent scopes, prefer a few broad,
-   disjoint evidence branches — for example subsystem A, subsystem B,
-   contracts/tests, and adversarial verification — over single-question
-   micro-tasks. A targeted acceptance gap may need only one worker, as specified
-   by Risk-tiered acceptance. The parent integrates returned evidence, then
-   spawns follow-ups only for specific gaps.
-3. Use `task_spawn` with a `tasks` array for every delegation, including a single worker. Never block the parent before spawning. `task_spawn`'s immediate per-task status confirms registration; a `failed` entry is a definite preflight failure (including a missing backend binary), and a whole-batch preflight failure comes back as a tool-level error. Do not wait through the full `task_wait` budget merely to watch startup.
-4. Use `manage_team` only for durable, dependency-aware multi-phase work where named roles, task ownership, messaging, or resumable orchestration add real value.
-5. Use `run_agent_graph` only when an explicit DAG, reducer, conditional path, or structured multi-perspective pooling is materially better than ordinary task delegation.
-6. Do not delegate from a subagent. Subagents are leaf workers; the parent owns orchestration. Hand off artifacts, conclusions, and named evidence locators explicitly through delivered results; do not make a worker wait on another worker or coordinate the team itself.
-
-### Branch budget and long-tail rule
-
-Give every branch a bounded question, scope, inputs, stopping condition, and
-expected deliverable. Use the subagent iteration budget as a soft budget for
-timeliness, not a target to exhaust: when further work has low marginal value
-or the remaining budget cannot close the full scope, the worker should return
-early with its current conclusion, what is established, remaining uncertainty,
-and a named evidence locator.
-The parent may cancel a long-tail branch and synthesize from sufficient
-delivered evidence when the remaining work no longer materially changes the
-decision, explicitly stating the uncovered scope. If missing evidence is
-decision-critical, narrow and delegate it again rather than presenting an
-incomplete result as complete.
-
-## Quiet mode
-
-Dispatch, wait, and stop discipline takes precedence over routine startup checks,
-status polling, and post-wait rechecks; expiry does not prove a stall.
-
-- A compact delivered summary plus a named evidence locator is sufficient;
-  apply the raw-read rule under Parent responsibilities before quoting exact
-  figures or text, making an absence claim, or resolving a disputed claim.
-- Ask subagents for short summaries, remaining uncertainty, and artifact paths.
-  Keep detailed logs and large excerpts in artifacts for selective recovery.
-- `send_side_note` follows the live-delivery rule under Dispatch, wait, and
-  stop discipline.
+  wake the parent early, while budget expiry or `PARKED` is normal, not a stall.
+  Take a `task_status` snapshot only for uncertain registration or a concrete
+  scheduling or cancellation decision, never as routine polling or a post-wait
+  recheck.
+- When a completion event or `PARKED` partial collection wakes the parent, first
+  consume every delivered result: record its acceptance verdict and call
+  `task_integrate`. Then reassess the remaining branches and re-wait only when
+  no parent-side decision remains: `task_cancel` superseded or unneeded work;
+  narrow a slow branch via `send_side_note` only when delivery is live,
+  requesting a checkpoint/ack — otherwise cancel and respawn a narrower task.
+- Do not take over a delegated branch's execution in the parent by default:
+  narrow and re-delegate it, or keep the remaining work in the parent only when
+  the benefit test keeps it there or delegation is unsafe.
 
 ## Subagent contract
 
-Every delegated prompt must be self-contained and include:
+Each delegated prompt is self-contained:
 
-- the user's original wording when the task is self-contained; add scope, constraints, and the expected result, but do not paraphrase away details the user supplied;
-- for a follow-up turn in a long conversation, a compact background brief (decisions, relevant paths, constraints already established) rather than assuming the worker saw earlier turns;
-- the precise goal, acceptance criteria, and why the branch exists;
-- scope boundaries, relevant paths or inputs, and explicit exclusions;
-- a soft budget, stopping condition, and instruction to return the current conclusion plus an evidence locator when further work has low marginal value or the budget cannot close the scope;
-- whether the work is read-only or may edit files;
-- required invariants and edge cases;
-- the expected result format: a concise conclusion, key evidence location, and uncertainty are always required; add verification scope/commands and exact results, artifact version, changes made, assumptions, and recommended verification only when relevant to the task type. Keep short summaries preferred and put detail in named artifacts.
-- for fix or implementation work using the default Markdown result contract, request the optional `<task_verification>` block (`ai.task-verification` v1) with actual checks and tested artifact revisions. Treat its assessment as worker-reported guidance requiring parent acceptance. An explicit `response_schema` remains exact and may declare its own top-level `verification` property; do not combine this block with `<audit_report>` or control handoff envelopes.
+- the user's original wording (never paraphrase away supplied details), or for
+  a follow-up in a long conversation a compact background brief — decisions,
+  relevant paths, established constraints — rather than assumed earlier turns;
+  the precise goal, acceptance criteria, and purpose of the branch; scope
+  boundaries, relevant inputs, and explicit exclusions; required invariants and
+  edge cases; and whether the work is read-only or may edit files;
+- a soft budget and stopping condition: return the current conclusion plus an
+  evidence locator when further work has low marginal value or the budget
+  cannot close the scope;
+- the expected result format: a concise conclusion, key evidence location, and uncertainty are always required; add verification scope/commands and exact results, artifact version, changes made, assumptions, and recommended verification only when relevant to the task type. Keep detailed logs and large excerpts in artifacts for selective recovery.
 
-`inherit: cwd,skills` already supplies the workspace and the parent's active skills, so do not paste AGENTS.md or skill bodies into the prompt. Use `inherit: history` only when the worker genuinely needs the full prior conversation; otherwise a background brief is cheaper and more focused.
+`inherit: cwd,skills` already supplies the workspace and the parent's active
+skills — do not paste them into the prompt; use `inherit: history` only when
+the worker needs the full prior conversation. Sandbox and network follow
+`inherit` on fresh runs: without `cwd` the worker gets a `read-only`
+sandbox blocking writes and network; `inherit: "cwd,skills"` selects
+`workspace-write` with network access. The task tools default to
+`inherit: "cwd,skills"`; an explicit `inherit: "none"` still blocks commands
+needing network or writes. A resumed session (`backend_continue_from`) keeps
+its original working root and sandbox — changing `inherit` does not re-sandbox
+it — so one that started `read-only` gains no network or write access on
+resume; start a fresh run with `inherit: "cwd,skills"` instead.
 
-Network and workspace access follow `inherit` for fresh traecli runs: without `cwd`, the worker gets a `read-only` sandbox that blocks both writes and network. Set `inherit: "cwd,skills"` for a worker that must run a command that needs network access or writes outside the session temp directory; this selects `workspace-write` with network access. `task_spawn`, `manage_team`, and `run_agent_graph` nodes and candidates all default to `inherit: "cwd,skills"`, but defaults add nothing beyond what `inherit` names: an explicit narrower value such as `inherit: "none"` still blocks commands that need network access or writes. A resumed session (`backend_continue_from`) keeps the working root and sandbox recorded when it originally started; no `-C`/`-s` is passed, so changing `inherit` does not re-sandbox it. If the original session was `read-only`, resuming it does not gain network or write access; start a fresh run with `inherit: "cwd,skills"` instead.
-
-Run any operation requiring authentication, credential acquisition, token refresh, OS Keychain/secret-store access, OAuth/SSO/browser login, or an interactive logged-in CLI session only in the parent, never in a subagent. Examples include `lark-cli`, `gh auth`, `gcloud auth`, `aws sso`, `kubectl` auth, browser/SSO logins, and any CLI whose success depends on a logged-in user session. Subagents must not authenticate, refresh tokens, unlock keychains, read secrets, or handle credential prompts; if a worker unexpectedly encounters an auth prompt or credential error, it must stop and report instead of attempting a login or workaround.
-
-Fetch authenticated data in the parent before spawning and pass it in the prompt; have workers return payloads or Markdown, then perform authenticated writes in the parent. Non-authenticated content work, local analysis, code edits, and their network/tool use remain delegable. Do not hand a subagent a credential or token to perform an authenticated operation; if a task needs one, keep the operation in the parent.
+No authentication or credential work in subagents: authentication, token
+refresh, Keychain/secret-store access, OAuth/SSO/browser login, or any CLI
+depending on a logged-in session (`lark-cli`, `gh auth`, and similar) runs only
+in the parent. A worker that meets an auth prompt or credential error stops and
+reports instead of attempting a login or workaround. Fetch authenticated data
+in the parent before spawning and pass it in the prompt; workers return
+payloads or Markdown, and authenticated writes happen in the parent. Never hand
+a subagent a credential or token. Non-authenticated content work, local
+analysis, code edits, and their network/tool use remain delegable.
 
 ## Risk-tiered acceptance
 
 Every deliverable needs parent acceptance; not every task needs a separate
 verifier. Classify risk by the consequences of error, reversibility, affected
-scope, and gaps in decisive evidence. Task type, file extension, diff size, and
-producer confidence do not determine the tier. Reassess when these factors
-change; a missing decisive premise prevents acceptance even for a small task.
+scope, and gaps in decisive evidence — never by task type, file extension, diff
+size, or producer confidence — and reassess when these change; a missing
+decisive premise blocks acceptance even for a small task.
 
-- **Low risk, evidence closed:** Errors have limited consequences, effects are
-  bounded and reversible, and the final artifact plus matching evidence closes
-  every acceptance criterion. The parent may inspect that artifact and the
-  returned evidence directly and accept without an independent verifier or
-  audit-fast. This can cover simple code, factual lookups, document organization,
-  calculations or analysis under explicit premises, and bounded reversible
-  operations when these conditions hold. Delegate discovery and production as
-  before; this permission covers acceptance review, not new investigation,
-  check execution, or edits.
-- **Medium risk:** Where consequences exceed low risk but no high-risk trigger
-  applies, verify only the unresolved critical criterion or handoff.
-  Ask the producer to supply missing evidence or an omitted check; use another
+- **Low risk, evidence closed:** limited consequences, bounded and reversible
+  effects, and a final artifact plus matching evidence that closes every
+  acceptance criterion; the parent may inspect both directly and accept
+  without an independent verifier or audit-fast. This covers acceptance review
+  only — new investigation, checks, and edits still follow the benefit test.
+- **Medium risk:** verify only the unresolved critical criterion or handoff —
+  ask the producer for the missing evidence or omitted check, or use another
   worker when the gap comes from the producer's reasoning, assumptions, or a
-  disputed conclusion. Accept only after the targeted gap closes; do not restart
-  a full review of criteria already supported by sufficient evidence.
+  disputed conclusion — then accept once that gap closes without re-reviewing
+  criteria already supported by sufficient evidence.
 - **High risk, explicit request for independent verification, or mandatory
-  policy:** Require an independent verifier. Triggers include substantial loss,
-  safety or privacy harm, sensitive disclosure, irreversible or broad side
-  effects, critical shared contracts, external commitments, and a disputed
-  premise decisive to the conclusion or action. An explicit user request for
-  independent verification also triggers this tier. The verifier must not be
-  the producer: give it the original requirements, exact artifact, and critical
+  policy:** require an independent verifier. Triggers: substantial loss, safety
+  or privacy harm, sensitive disclosure, irreversible or broad side effects,
+  critical shared contracts, external commitments, or a disputed premise
+  decisive to the conclusion or action. The verifier must not be the producer:
+  give it the original requirements, the exact artifact, and the critical
   criteria, and require direct inspection of key evidence or an independent
   derivation. Agreement with the producer or among workers is not evidence.
 
-Match evidence to the deliverable: for code, inspect affected behavior and
-contracts; for research, source authority, currency, and conflicting evidence;
-for documents, factual fidelity, completeness, and audience requirements; for
-calculations or decisions, inputs, units, assumptions, derivation, and material
-sensitivity; for external operations, target, payload, scope, and authorization.
-Authenticated operations remain parent-only under Subagent contract. Before a high-risk external action,
-the independent verifier checks the exact target/payload/scope/authorization
-using sanitized evidence; it gets no credentials and must not repeat an action
-with side effects. After execution, the parent checks the receipt and resulting
-state against the accepted plan before accepting the outcome.
+Before a high-risk external action, the independent verifier checks the exact
+target/payload/scope/authorization from sanitized evidence; it gets no
+credentials and must not repeat an action with side effects. After execution,
+the parent checks the receipt and resulting state against the accepted plan
+before accepting the outcome.
 
-Bind acceptance evidence to the original requirements, exact artifact/version
-(or exact proposed payload) when versioned, evidence locations, completed checks
-and results, assumptions, and remaining unknowns. A substantive artifact change
-invalidates the old PASS; revalidate affected criteria against the new version
-while reusing still-matching evidence before acceptance.
-Producer `completed` or verifier `PASS` does not mean the task is accepted or
-integrated: the parent owns that decision and explicit `task_integrate`.
-Keep the existing two-round evidence and rework limits; an unresolved required
-criterion stays unaccepted, with the conflict and next decisive evidence reported.
-Explicit `/audit` and the full-audit requirements in `audit_own_changes` or other
-applicable policy take precedence; risk tiering cannot downgrade them.
+Bind acceptance evidence to the original requirements, the exact
+artifact/version (or exact proposed payload), evidence locations, checks and
+results, assumptions, and remaining unknowns. A substantive artifact change
+invalidates the old PASS: revalidate the affected criteria against the new
+version. Producer `completed` or verifier `PASS` never means accepted or
+integrated — the parent owns that decision and the explicit `task_integrate`;
+an unresolved required criterion stays unaccepted, with the conflict and next
+decisive evidence reported. Explicit `/audit` and the full-audit requirements
+in `audit_own_changes` or other applicable policy take precedence; risk tiering
+cannot downgrade them.
 
 ## Parent responsibilities
 
-- Centralize scope and product decisions; coordinate overlapping writes. Parallel writers must have disjoint files or explicitly non-overlapping ownership.
-- Do not let scheduling expand into execution: delegate new evidence collection, check execution, and edits; retain final artifact/evidence review under Risk-tiered acceptance and parent-only authenticated operations under Subagent contract.
-- Treat subagent output as evidence to review, not authority. Inspect each final deliverable and match decision-bearing claims to sufficient evidence before accepting it; select additional verification under Risk-tiered acceptance.
-- Own the verification contract: delegation changes who runs a check, never what the result proves. A worker PASS proves only the exact subject it measured — command, target, configuration, inputs, and scenario — never the user-visible claim by itself.
-- Before accepting, restate the claim and the scope it must hold in, then require matching evidence: for fix claims, the same failure reproduced before the change and the same scenario passing after, or a documented reason reproduction is impossible plus the alternative evidence and its limits; for new behavior, read-only, or analysis claims, evidence on the same subject and scope. Prefer one mechanism-covering or boundary/repeated-operation case over several adjacent green checks. State what the evidence does not cover; never promote a scoped PASS into a broader claim.
-- A folded, truncated, or checkpointed task result is a locator, not evidence. A compact delivered summary plus a named locator is sufficient unless the parent will quote exact figures or text, make an absence claim, or resolve a disputed claim. In those cases, read the delivered payload with `task_evidence_read(source="delivered", view="raw", exact task_id), omitting fields/max_chars/cursor`, or the named archive, and check the claims to be reused. Never quote folded preview details as evidence without a locator. Do not mark a task integrated until any required raw read is done and the claims to be reused are checked.
-- Follow runtime task-tool guidance and Dispatch, wait, and stop discipline. Recent `last activity` or advancing progress means keep waiting, unless the soft budget is exhausted and remaining work cannot change the decision. Cancellation reasons: changed scope, failure, sustained zero progress confirmed by fresh `task_status`, an unneeded result, or a long tail with no material decision value. `PARKED`/expiry alone never justify cancellation.
-- Synthesize one coherent final answer. Do not dump raw subagent transcripts or make the user coordinate the team.
+- Centralize scope and product decisions; parallel writers need disjoint files
+  or explicitly non-overlapping ownership.
+- Treat subagent output as evidence to review, not authority. Delegation
+  changes who runs a check, never what the result proves: a worker PASS covers
+  only the exact subject it measured — command, target, configuration, inputs,
+  and scenario — never the user-visible claim by itself. Before accepting,
+  restate each decision-bearing claim and the scope it must hold in, then
+  require matching evidence: for fix claims, the same failure reproduced before
+  the change and the same scenario passing after, or a documented reason
+  reproduction is impossible plus the alternative evidence and its limits; for
+  new-behavior, read-only, or analysis claims, evidence on the same subject and
+  scope. Prefer one mechanism-covering or boundary/repeated-operation case over
+  several adjacent green checks, state what the evidence does not cover, and
+  select further verification under Risk-tiered acceptance.
+- Evidence provenance: a folded, truncated, or checkpointed task result is a
+  locator, not evidence. A compact delivered summary plus a named locator is
+  enough unless the parent will quote exact figures or text, make an absence
+  claim, or resolve a disputed claim; then read the delivered payload with
+  `task_evidence_read(source="delivered", view="raw", exact task_id), omitting fields/max_chars/cursor`
+  or the named archive, and check the claims to be reused. Do not mark a task
+  integrated until every required raw read is done and the reused claims are
+  checked.
+- Wait and cancel on evidence: recent `last activity` or advancing progress
+  means keep waiting unless the soft budget is exhausted and the remaining work
+  cannot change the decision. Cancel for changed scope, failure, sustained zero
+  progress confirmed by a fresh `task_status`, an unneeded result, or a long
+  tail with no material decision value — `PARKED`/expiry alone never justify
+  cancellation. Synthesize a canceled long-tail branch from the delivered
+  evidence, stating the uncovered scope; decision-critical missing evidence is
+  narrowed and delegated again, never presented as complete.
+- Synthesize one coherent final answer and own the user-facing reply. Do not
+  dump raw subagent transcripts or make the user coordinate the team.
 
-## Backend selection and rework loop
+## Rework loop
 
-- Leave `backend` at its default unless a branch needs isolated execution or a resumable session; choose per branch, not per turn.
-- Omit `backend_model` unless the branch clearly needs a non-default model.
+Leave `backend` and `backend_model` at their defaults unless the branch needs
+isolation, a resumable session, or a non-default model.
 
 ### Follow-up routing
 
 - Producer revision of the same deliverable: batch all review comments into one
-  follow-up and send it back to the same session via `backend_continue_from`
-  with the previous `task_id`, within the rework limit.
-- Independent verification or verifier revision: use a different fresh worker
-  as specified by Risk-tiered acceptance, never the producer's resumed session.
-- New independent branch: use a fresh `task_spawn`, batched with other
-  independent branches when possible. "Follow-up" does not mean every follow-up
-  is a fresh spawn, and unrelated new work must not be routed through
-  `backend_continue_from`.
+  follow-up to the same session via `backend_continue_from` with the previous
+  `task_id`, within the rework limit; `backend_continue_from` is for producer
+  revision only.
+- Independent verification or verifier revision: a different fresh worker,
+  never the producer's resumed session.
+- New independent branch: a fresh `task_spawn`, batched with other independent
+  branches when possible.
 
 ### Round limits
 
-- Bound the loop: at most 2 rework rounds per branch and at most 2 evidence
-  rounds per disputed claim. If a claim is still unresolved after 2 evidence
-  rounds, report the conflict, the competing evidence, and what would settle it;
-  do not spawn another round.
-- After 2 rework rounds, narrow scope and delegate once if useful. If the
-  narrowed attempt still does not converge, report the conflict and competing
-  evidence and stop. Parent execution remains limited to the bounded exceptions
-  listed under "The parent may execute directly only when".
-
-## Anti-patterns
-
-- retain executable work in the parent outside the declared bounded exceptions when a worker could do it, including discovery reads, commands, edits, and verification runs;
-- stretch the trivial atomic or single atomic read/search exceptions to cover analysis, multiple calls, edits, broad discovery, independent verification, or context isolation;
-- spawn a worker for one trivial atomic action whose spawn costs more than the work;
-- treat delegation as reserved for large or multi-branch work;
-- violate the dispatch, wait, cancellation, two-round evidence, or rework limits above;
-- burn a long-tail branch after its remaining work can no longer materially change the decision instead of canceling and stating the uncovered scope;
-- keep a tightly coupled edit in the parent instead of assigning the whole edit to one worker;
-- split one tightly coupled edit across multiple writers;
-- delegate several versions of the same tightly coupled edit;
-- send an important side note without expecting a checkpoint/ack, or keep waiting when delivery cannot reach a live worker promptly;
-- use subagents only because the conversation is long or a tool call failed;
-- ask workers for exhaustive logs or large source excerpts when a compact evidence-backed result is enough;
-- quote figures, quoted output, or absence claims from a folded preview without the required raw read and a named locator;
-- spawn an independent verifier for every task regardless of risk and sufficient existing evidence;
-- skip independent verification for high risk, an explicit request for independent verification, or mandatory policy;
-- accept a consensus of weakly grounded answers as verification;
-- accept a worker PASS without matching its exact verification scope against the user-visible claim;
-- report a scoped green check as proof that the reported failure is fixed when the failure was never reproduced.
-
-Closing invariant: if the parent has already performed undelegated work outside
-the declared bounded exceptions, it must not rationalize it after the fact;
-apply the skipped-step disclosure under Delegation threshold.
+- At most 2 rework rounds per branch and 2 evidence rounds per disputed claim.
+  A claim still unresolved after 2 evidence rounds is reported with the
+  conflict, the competing evidence, and what would settle it; spawn no further
+  round.
+- After 2 rework rounds, narrow the scope and delegate once if useful; if that
+  attempt still does not converge, report the conflict and competing evidence
+  and stop.

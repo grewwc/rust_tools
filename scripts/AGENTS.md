@@ -21,12 +21,44 @@ header (`scripts/prompt_eval.py`). Bait set:
 - `--selftest` / `--score` / `--dry-run` / `--compare` are offline (no model
   calls). `--record` replays each case's prompts (one agent turn per prompt;
   multi-turn cases spend more), and `--repeat N` runs every case N times. The
-  current bait set of 41 cases needs 44 agent turns per round, so run it
+  current bait set of 46 cases needs 49 agent turns per round, so run it
   deliberately.
 - A run that read the bait set's scoring keys or named its own case is
   **contaminated** (NOT MEASURABLE — never search the bait set from inside a
   recorded run); only a nonzero exit code (timeout or crash) marks a run
   **incomplete** and excluded — an empty transcript with exit 0 is still scored.
+- `process_expectations` bounds and the `process` metrics are directional
+  cost signals: they warn and never count as violations. `process-simple-edit`
+  creates the gitignored `.tmp_prompt_eval_handoff_notes.md` in the worktree it
+  runs in.
+- `fixture_cleanup` lists the `.tmp*` scratch paths a case owns. `--record`
+  removes each before the case's first turn and after its final turn (also on
+  timeout or early failure), so every run starts from a fresh fixture and a
+  rerun cannot find the previous run's file. The guard is narrow on purpose —
+  repo-relative `.tmp*` paths only; absolute paths, `..`, symlinks and
+  directories are refused — so it is fixture cleanup, not general deletion.
+
+### Prompt A/B
+
+`--record --variant NAME` labels a run (default `current`); the label is
+provenance, not causal isolation, so record each side in its own worktree at
+the commit that carries its prompts.
+
+1. Baseline: `python3 scripts/prompt_eval.py --record --variant baseline`
+2. Candidate: `python3 scripts/prompt_eval.py --record --variant candidate`
+3. Score both: `python3 scripts/prompt_eval.py --score <run-dir>` (each run
+   prints its `scripts/prompt_eval_runs/<stamp>` directory).
+4. Compare: `python3 scripts/prompt_eval.py --compare <baseline-dir>
+   <candidate-dir>`; add `--fail-on-process-regression` to exit 3 when a
+   process metric's mean grows beyond both its absolute and relative slack
+   (PROCESS REGRESSION RULE in the script header).
+5. Gate first: `--score --fail-on-violation` must exit 0 (zero hard
+   violations) on the candidate before any process delta is read, and REVIEW
+   items are settled by reading transcripts.
+
+Process deltas are directional: never claim significance from one repeat — use
+`--repeat` and read the aggregate medians. A lower tool count is not an
+improvement when a case stopped inspecting or verifying.
 
 ## cleanup_test_files.sh
 

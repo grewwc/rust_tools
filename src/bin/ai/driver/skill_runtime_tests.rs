@@ -1605,7 +1605,7 @@ fn system_prompt_routes_single_delegation_to_task_spawn() {
     assert!(prompt.contains("Use `task_spawn` for every delegation"));
     assert!(!prompt.contains("synchronous `task`"));
     assert!(prompt.contains(
-        "Simple tasks: act directly (unless an active skill requires delegation). Complex ones: call `plan` first — before the first tool call"
+        "Simple tasks: act directly (unless an active skill requires delegation). Complex ones: call `plan` before the first mutating step, after any orientation reads needed to shape the steps"
     ));
     assert!(prompt.contains("decide delegation per the async_subagent_orchestration guidance"));
 }
@@ -2156,7 +2156,9 @@ fn system_prompt_links_task_convergence_criteria_to_plan_when_available() {
             .unwrap()
             .contains("Treat the plan as a living roadmap")
     );
-    assert!(prompt.contains("before the first tool call, so the plan is the roadmap"));
+    assert!(prompt.contains(
+        "before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work"
+    ));
 
     // When plan is unavailable (e.g. culled by a skill whitelist): the bridging line is absent, but the task_convergence body remains.
     let empty = build_system_prompt(
@@ -2220,7 +2222,7 @@ fn system_prompt_keeps_operational_details_at_their_tool_trigger() {
                 );
             }
             if names.contains(&"plan") {
-                assert!(prompt.contains("before the first tool call, so the plan is the roadmap"));
+                assert!(prompt.contains("before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work"));
             }
             if names.contains(&"write_file") {
                 assert!(
