@@ -186,8 +186,8 @@ mod tests {
 
     #[test]
     fn test_plan_no_delegate_no_parallel_advises_proceed_to_execute() {
-        // Zero delegated steps: guidance says to proceed and defers the step-level
-        // delegation decision to the async_subagent_orchestration guidance.
+        // Zero delegated steps: guidance falls back to "Proceed to execute." but nudges
+        // the model to reconsider delegating substantive steps.
         let args = serde_json::json!({
             "summary": "Sequential read then patch",
             "steps": [
@@ -205,10 +205,7 @@ mod tests {
         });
         let result = execute_plan(&args).unwrap();
         assert!(result.contains("Proceed to execute"));
-        assert!(result.contains(
-            "Delegate a step only when its latency or context-isolation benefit outweighs handoff overhead"
-        ));
-        assert!(!result.contains("reconsider"));
+        assert!(result.contains("reconsider"));
         assert!(!result.contains("task_spawn"));
         assert!(!result.contains("[delegate]"));
     }

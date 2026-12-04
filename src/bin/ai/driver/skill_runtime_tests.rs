@@ -2156,9 +2156,7 @@ fn system_prompt_links_task_convergence_criteria_to_plan_when_available() {
             .unwrap()
             .contains("Treat the plan as a living roadmap")
     );
-    assert!(prompt.contains(
-        "before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work"
-    ));
+    assert!(prompt.contains("before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work"));
 
     // When plan is unavailable (e.g. culled by a skill whitelist): the bridging line is absent, but the task_convergence body remains.
     let empty = build_system_prompt(
