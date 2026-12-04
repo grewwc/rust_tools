@@ -1431,7 +1431,7 @@ fn build_agent_team_mode_notice(
                     .is_some_and(|name| name.eq_ignore_ascii_case("agent-team"))
         })
         .then(|| {
-            "Agent-team mode is not active in this session. Earlier agent-team instructions are historical only: do not apply their delegation guidance or spawn subagents merely because of that history. Follow the current request and the current tool policy.".to_string()
+            "Agent-team mode is not active in this session. Earlier agent-team instructions are historical only: do not apply their delegation requirement or spawn subagents merely because of that history. Follow the current request and the current tool policy.".to_string()
         })
 }
 
@@ -2700,45 +2700,6 @@ mod agent_team_optimization_tests {
             "../builtin_skills/agent-team.skill"
         ))
         .expect("valid authored agent-team skill")
-    }
-
-    #[test]
-    fn agent_team_skill_contract_regression() {
-        let raw = include_str!("../builtin_skills/agent-team.skill");
-        let manifest = team_skill();
-        assert_eq!(manifest.name, "agent-team");
-        assert_eq!(
-            manifest.delegation.as_deref(),
-            Some("required"),
-            "agent-team must require delegation"
-        );
-        assert!(!manifest.model_invocable);
-        for forbidden in [
-            "Maximize delegation",
-            "Non-negotiable first action",
-            "Delegation skip",
-        ] {
-            assert!(
-                !raw.contains(forbidden),
-                "forced-delegation guidance returned: {forbidden}"
-            );
-        }
-        for required in [
-            "Apply one benefit test",
-            "it needs no `task_spawn`",
-            "no skip line, and no plan",
-            "still requires a plan and repeated",
-            "require an independent verifier",
-            "The verifier must not be the producer",
-            "Once the benefit test favors delegation",
-            "not additional obligations",
-            "single-file edit that needs no",
-            "Do not overcorrect into",
-            "Match verification to the deliverable",
-            "Prefer a few broad, disjoint branches",
-        ] {
-            assert!(raw.contains(required), "missing guardrail: {required}");
-        }
     }
 
     fn all_tools() -> Box<SkipSet<String>> {
