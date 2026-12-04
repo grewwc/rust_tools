@@ -5,6 +5,7 @@ author: "rust_tools"
 version: "1.1.0"
 priority: 20
 model_invocable: false
+delegation: required
 tool_groups:
   - "core"
   - "task"
@@ -20,7 +21,10 @@ parallel independent work, context isolation, or independent verification.
 Look for such a branch in every non-trivial multi-step task; when one exists,
 use `task_spawn` for it instead of working every branch serially in the parent.
 A branch is not trivial merely because the parent could do it. Trivial means
-an answer already in context, exactly one bounded read, or a small, low-risk edit to a single file with no cross-file search; it needs no `task_spawn`, no skip line, and no plan.
+an answer already in context,
+exactly one bounded read, or a small, low-risk single-file edit that needs no
+more than one bounded read and no cross-file search; it needs no `task_spawn`,
+no skip line, and no plan.
 Work that spans multiple files,
 requires several searches, or needs independent verification is non-trivial:
 spawn a subagent for at least one branch, unless every branch is a tightly

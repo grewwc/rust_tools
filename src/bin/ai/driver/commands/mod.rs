@@ -46,8 +46,11 @@ pub use goal::try_handle_goal_command;
 pub use help::try_handle_help_command;
 pub use model::try_handle_model_command;
 pub use persona::try_handle_persona_command;
+#[cfg(feature = "serve")]
 pub(crate) use plugin::plugin_arguments;
-pub use plugin::{plugin_command_output, try_handle_plugin_command, try_handle_plugin_invocation};
+#[cfg(feature = "serve")]
+pub use plugin::plugin_command_output;
+pub use plugin::{try_handle_plugin_command, try_handle_plugin_invocation};
 pub use proc::try_handle_proc_command;
 pub use session::try_handle_clear_command;
 pub use session::try_handle_session_command;

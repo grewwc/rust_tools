@@ -2707,13 +2707,13 @@ mod agent_team_optimization_tests {
         let raw = include_str!("../builtin_skills/agent-team.skill");
         let manifest = team_skill();
         assert_eq!(manifest.name, "agent-team");
-        assert!(
-            manifest.delegation.is_none(),
-            "agent-team must not force delegation; the benefit test decides"
+        assert_eq!(
+            manifest.delegation.as_deref(),
+            Some("required"),
+            "agent-team must require delegation"
         );
         assert!(!manifest.model_invocable);
         for forbidden in [
-            "delegation: required",
             "Maximize delegation",
             "Non-negotiable first action",
             "Delegation skip",
@@ -2725,13 +2725,14 @@ mod agent_team_optimization_tests {
         }
         for required in [
             "Apply one benefit test",
-            "needs no `task_spawn`, no skip line, and no",
+            "it needs no `task_spawn`",
+            "no skip line, and no plan",
             "still requires a plan and repeated",
             "require an independent verifier",
             "The verifier must not be the producer",
             "Once the benefit test favors delegation",
             "not additional obligations",
-            "small, low-risk edit",
+            "single-file edit that needs no",
             "Do not overcorrect into",
             "Match verification to the deliverable",
             "Prefer a few broad, disjoint branches",
