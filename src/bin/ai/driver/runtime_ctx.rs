@@ -377,6 +377,18 @@ pub(crate) struct DecisionLogTarget {
     pub(crate) session_history_file: PathBuf,
 }
 
+/// Scheduler control state carried separately from the rendered notice.
+#[derive(Default)]
+pub(super) struct SchedulerWake {
+    pub(super) original_question: String,
+    pub(super) event_wake: bool,
+    pub(super) results_delivered: bool,
+    pub(super) quiet_wait: bool,
+    pub(super) interrupted: std::cell::Cell<bool>,
+    /// Mail already queued when a background task runs for the first time.
+    pub(super) initial_notice: Option<String>,
+}
+
 tokio::task_local! {
     pub(crate) static DRIVER_CTX: Arc<DriverContext>;
     /// Memory file bound to the current persona. The foreground turn / one-shot note flows scope it
@@ -431,12 +443,10 @@ tokio::task_local! {
     /// process-wide target; neither may reroute a running turn's diagnostics.
     pub(crate) static DECISION_LOG_TARGET: DecisionLogTarget;
     pub(crate) static AUTO_MODEL_FALLBACK: AutoModelFallbackSpec;
-    /// When set, marks the current turn as resumed execution after a foreground process wakeup
-    /// (rather than direct user input). `prepare_turn` uses this to mark the persisted question message
-    /// as `internal_note` instead of `user`, so the wakeup prompt is not counted in
-    /// `/history user`, history compression's user-turn counts, or misread by the model as
-    /// the user asking again.
+    /// Scheduler wakeup of a foreground or background process. The turn entry
+    /// uses this to give the notice a synthetic origin before message assembly.
     pub(crate) static IS_RESUME_TURN: bool;
+    pub(super) static SCHEDULER_WAKE: SchedulerWake;
     /// Exact skill set active when the foreground process suspended. Resume
     /// turns restore it instead of rebuilding with only the default core tools.
     pub(crate) static RESUME_SKILL_NAMES: Vec<String>;
@@ -459,9 +469,15 @@ pub(crate) fn decision_log_target() -> Option<DecisionLogTarget> {
     DECISION_LOG_TARGET.try_with(|target| target.clone()).ok()
 }
 
-/// Whether the current turn is resumed execution after a foreground process wakeup.
+/// Whether the current turn is resumed execution after a scheduler wakeup.
 pub(crate) fn is_resume_turn() -> bool {
     IS_RESUME_TURN.try_with(|v| *v).unwrap_or(false)
+}
+
+pub(super) fn scheduler_original_question() -> String {
+    SCHEDULER_WAKE
+        .try_with(|wake| wake.original_question.clone())
+        .unwrap_or_default()
 }
 
 pub(crate) fn resume_skill_names() -> Vec<String> {

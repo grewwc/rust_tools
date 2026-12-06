@@ -364,7 +364,10 @@ fn folded_prune_automatically_archives_without_marks_and_is_idempotent() {
     let stub = fold_note(&request);
     let stub_text = stub.content.as_str().unwrap();
     let exact_archive = archive_path(stub);
-    assert_eq!(std::fs::read(&exact_archive).unwrap(), original_text.as_bytes());
+    assert_eq!(
+        std::fs::read(&exact_archive).unwrap(),
+        original_text.as_bytes()
+    );
     assert_ne!(exact_archive, source_archive);
     assert!(source_archive.is_file());
     assert!(stub_text.contains(&format!(
@@ -393,14 +396,20 @@ fn folded_prune_automatically_archives_without_marks_and_is_idempotent() {
     assert_eq!(repeat.pressure_count, 0);
     assert_eq!(repeat.freed_chars, 0);
     assert_eq!(request, completed_request);
-    assert_eq!(std::fs::read(&exact_archive).unwrap(), original_text.as_bytes());
+    assert_eq!(
+        std::fs::read(&exact_archive).unwrap(),
+        original_text.as_bytes()
+    );
 
     let mut rebuilt = projection_before;
     let rebuilt_report = llm_prune::prepare_request_projection(&mut rebuilt, Some(dir.path()));
     assert_eq!(rebuilt_report.pruned_count, 1);
     assert_eq!(rebuilt, completed_request);
     assert_eq!(archive_path(fold_note(&rebuilt)), exact_archive);
-    assert_eq!(std::fs::read(exact_archive).unwrap(), original_text.as_bytes());
+    assert_eq!(
+        std::fs::read(exact_archive).unwrap(),
+        original_text.as_bytes()
+    );
 }
 
 #[test]
@@ -779,6 +788,80 @@ fn folded_prune_newer_folds_age_raw_results_out_of_the_recent_window() {
 }
 
 #[test]
+fn archive_reclamation_provenance_folded_offload_summary() {
+    use super::super::incremental::plan_incremental_summary;
+    use crate::ai::history::session_snapshot::{BEGIN, END, FORMAT, SOURCE_PREFIX};
+
+    let dir = TestDir::new();
+    let mut canonical = raw_group("session-evidence", &["session_read", "read_file"]);
+    canonical[0].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = json!({"session_id": "session-B"}).to_string();
+    canonical[1].content = format!(
+        "{BEGIN}\nsource_tool: session_read\nsource_session_id: session-B\n{FORMAT}\n\
+         record: {{\"canonical_index\":4,\"role\":\"user\",\"body\":\"B-only statement\"}}\n{END}"
+    )
+    .into();
+    let note = fold_group(&canonical, dir.path());
+    let original = note.content.as_str().unwrap().to_owned();
+    let locator = original
+        .lines()
+        .find(|line| line.starts_with(SOURCE_PREFIX))
+        .unwrap();
+    let mut request = old_fold_projection(note);
+    let report = llm_prune::reclaim_under_pressure_authorized(
+        &mut request,
+        Some(dir.path()),
+        &PruneAuthorization::default(),
+    );
+    assert_eq!(report.pressure_count, 1);
+    let stub = fold_note(&request);
+    assert!(provenance(stub).unwrap().is_offloaded());
+    assert_eq!(
+        std::fs::read_to_string(archive_path(stub)).unwrap(),
+        original
+    );
+    let summary = plan_incremental_summary(
+        std::slice::from_ref(stub),
+        "Goals:\n- Inspect evidence",
+        4_000,
+        Some(dir.path()),
+    )
+    .unwrap();
+    assert!(summary.commit());
+    let summary_text = summary.message().content.as_str().unwrap();
+    let (_, json) = summary_text.split_once('\n').unwrap();
+    let record: Value = serde_json::from_str(json).unwrap();
+    let entries = record["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| { entry["coverage"] == "projection_locator" && entry["text"] == locator })
+    );
+    assert!(!summary_text.contains("B-only statement"));
+    let normalized = normalize_messages_for_request_for_test(&[
+        summary.message().clone(),
+        message("user", "Continue in A"),
+    ]);
+    assert!(normalized.iter().any(|message| {
+        message.role == "assistant"
+            && message
+                .content
+                .as_str()
+                .unwrap_or_default()
+                .contains("session-B")
+    }));
+    assert!(normalized.iter().all(|message| {
+        message.role == "assistant"
+            || !message
+                .content
+                .as_str()
+                .unwrap_or_default()
+                .contains("session-B")
+    }));
+}
+
+#[test]
 fn folded_prune_missing_or_failed_archive_keeps_exact_note_and_metadata() {
     let dir = TestDir::new();
     let raw = raw_group("archive-failure", &["read_file", "execute_command"]);
@@ -848,10 +931,12 @@ fn folded_prune_indistinguishable_fold_identity_fails_closed_for_every_note() {
     assert_eq!(report.pruned_count, 0);
     assert_eq!(report.freed_chars, 0);
     assert_eq!(ambiguous, before);
-    assert!(ambiguous
-        .iter()
-        .filter_map(provenance)
-        .all(|meta| !meta.is_offloaded()));
+    assert!(
+        ambiguous
+            .iter()
+            .filter_map(provenance)
+            .all(|meta| !meta.is_offloaded())
+    );
     assert!(!dir.path().join("pruned-folds").exists());
 
     // Control: a single note with this identity stays an ordinary candidate.
@@ -1003,7 +1088,10 @@ fn folded_prune_partially_answered_anchor_keeps_its_recent_window_slot() {
     messages.extend(partial);
 
     let recent = recent_group_indices(&messages);
-    assert!(recent.contains(&anchor), "an answered anchor keeps its slot");
+    assert!(
+        recent.contains(&anchor),
+        "an answered anchor keeps its slot"
+    );
     let expected = std::iter::once(anchor)
         .chain(
             anchors

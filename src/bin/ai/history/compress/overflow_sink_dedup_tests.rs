@@ -36,8 +36,7 @@ fn flush_rearchives_when_archive_body_missing_but_index_stale() {
     // Simulate external cleanup: drop the archive body but keep the index.
     std::fs::remove_file(&body_path).unwrap();
 
-    // Same instance replays its buffer: the stale hit must heal (clear set,
-    // delete sidecar) and re-append instead of reporting a false success.
+    // Replaying the same buffer must restore the missing body on a stale hit.
     assert!(sink.flush(), "stale-index flush must re-archive");
     let healed = std::fs::read_to_string(&body_path).unwrap();
     assert_eq!(healed, original_body, "re-archive must be byte-identical");
@@ -49,7 +48,7 @@ fn flush_rearchives_when_archive_body_missing_but_index_stale() {
         "sidecar must be rebuilt with at least one digest"
     );
 
-    // A fresh sink trusts the rebuilt index: identical payload must dedupe.
+    // A fresh sink verifies the indexed payload and skips the duplicate.
     let mut sink2 = OverflowSink::new(&dir);
     sink2.push_messages(&[user_message(PAYLOAD_MARK)]);
     assert!(sink2.flush(), "dedup path must still report success");
@@ -92,4 +91,39 @@ fn flush_rearchives_when_archive_truncated_to_empty_but_index_stale() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn flush_recovers_dedup_after_malformed_index_tail() {
+    let dir = overflow_test_dir("malformed-index");
+    let mut initial = OverflowSink::new(&dir);
+    initial.push_messages(&[user_message(PAYLOAD_MARK)]);
+    assert!(initial.flush());
+    let body = initial.file_path();
+    let initial_bytes = std::fs::read(body).unwrap();
+    let index_path = PathBuf::from(format!("{}.fingerprints", body.display()));
+    let mut damaged_index = std::fs::read(&index_path).unwrap();
+    damaged_index.extend_from_slice(b"\xffunterminated");
+    std::fs::write(&index_path, &damaged_index).unwrap();
+
+    let mut repeated = OverflowSink::new(&dir);
+    repeated.push_messages(&[user_message(PAYLOAD_MARK)]);
+    assert!(repeated.flush());
+    assert_eq!(std::fs::read(body).unwrap(), initial_bytes);
+
+    let followup = user_message("A new batch after a damaged index tail.");
+    let mut fresh = OverflowSink::new(&dir);
+    fresh.push_messages(std::slice::from_ref(&followup));
+    assert!(fresh.flush());
+    let updated_index = std::fs::read(&index_path).unwrap();
+    assert!(updated_index.starts_with(&damaged_index));
+    assert_eq!(updated_index[damaged_index.len()], b'\n');
+    let updated_body = std::fs::read(body).unwrap();
+    assert!(updated_body.starts_with(&initial_bytes));
+
+    let mut replay = OverflowSink::new(&dir);
+    replay.push_messages(&[followup]);
+    assert!(replay.flush());
+    assert_eq!(std::fs::read(body).unwrap(), updated_body);
+    let _ = std::fs::remove_dir_all(dir);
 }

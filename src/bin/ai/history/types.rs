@@ -58,6 +58,10 @@ pub(in crate::ai) struct SkillActivationEvent {
 /// recognizing by content would forge turn boundaries.
 pub(super) const RUNTIME_SYNTHETIC_USER_ORIGIN: &str = "runtime-origin:synthetic-user:v1";
 
+/// Scheduler context keeps the internal-note storage role used by wait deduplication.
+/// Any suffix records the per-turn request reminder separately from the notice body.
+const SCHEDULER_NOTICE_ORIGIN: &str = "runtime-origin:scheduler-notice:v1:";
+
 /// Runtime-derived assistant context is request scaffolding, not a model answer.
 /// The marker is cleared before provider serialization.
 const RUNTIME_DERIVED_ASSISTANT_ORIGIN: &str = "runtime-origin:derived-assistant:v1";
@@ -104,10 +108,12 @@ pub(in crate::ai) fn prepend_request_reminder(content: Value, reminder: &str) ->
     }
 }
 
-/// Records the reminder the request showed with this real user message.
+/// Records a request reminder alongside the canonical input or scheduler notice.
 pub(in crate::ai) fn attach_request_reminder(message: &mut Message, reminder: &str) {
     if message.role == "user" && message.reasoning_content.is_none() {
         message.reasoning_content = Some(format!("{REQUEST_REMINDER_ORIGIN}{reminder}"));
+    } else if message.scheduler_notice_reminder() == Some("") {
+        message.reasoning_content = Some(format!("{SCHEDULER_NOTICE_ORIGIN}{reminder}"));
     }
 }
 
@@ -137,6 +143,7 @@ pub(in crate::ai) fn is_retired_change_set_metadata(message: &Message) -> bool {
 pub(in crate::ai) fn has_runtime_message_metadata(message: &Message) -> bool {
     is_runtime_synthetic_user_message(message)
         || is_runtime_derived_assistant_message(message)
+        || message.scheduler_notice_reminder().is_some()
         || is_retired_change_set_metadata(message)
         || request_error_detail(message).is_some()
         || crate::ai::tools::task_tools::TaskReport::is_message_metadata(message)
@@ -261,6 +268,16 @@ fn escape_current_user_input_tags(text: &str) -> String {
         .replace(CURRENT_USER_INPUT_OPEN, "&lt;current_user_input&gt;")
 }
 
+fn escape_current_user_input_text_parts(parts: &mut [Value]) {
+    for part in parts {
+        if part.get("type").and_then(Value::as_str) == Some("text")
+            && let Some(Value::String(text)) = part.get_mut("text")
+        {
+            *text = escape_current_user_input_tags(text);
+        }
+    }
+}
+
 /// Wraps the current real user message content in the envelope. Text is kept
 /// verbatim except for the tag escaping above; images and every other part stay
 /// in place inside the envelope, unreordered.
@@ -280,17 +297,8 @@ pub(in crate::ai) fn wrap_current_user_input(content: Value) -> Value {
             escape_current_user_input_tags(&text)
         )),
         Value::Array(mut parts) => {
-            for part in &mut parts {
-                let is_text = part.get("type").and_then(Value::as_str) == Some("text");
-                if !is_text {
-                    continue;
-                }
-                if let Some(Value::String(text)) = part.get_mut("text") {
-                    *text = escape_current_user_input_tags(text);
-                }
-            }
-            let text_part =
-                |text: &str| serde_json::json!({ "type": "text", "text": text });
+            escape_current_user_input_text_parts(&mut parts);
+            let text_part = |text: &str| serde_json::json!({ "type": "text", "text": text });
             parts.insert(0, text_part(CURRENT_USER_INPUT_OPEN));
             parts.push(text_part(CURRENT_USER_INPUT_CLOSE));
             Value::Array(parts)
@@ -330,6 +338,61 @@ impl Message {
             reasoning_content: None,
         }
     }
+
+    pub(in crate::ai) fn scheduler_notice(content: Value) -> Self {
+        Self {
+            role: ROLE_INTERNAL_NOTE.to_owned(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: Some(SCHEDULER_NOTICE_ORIGIN.to_owned()),
+        }
+    }
+
+    fn scheduler_notice_reminder(&self) -> Option<&str> {
+        if self.role != ROLE_INTERNAL_NOTE {
+            return None;
+        }
+        self.reasoning_content
+            .as_deref()?
+            .strip_prefix(SCHEDULER_NOTICE_ORIGIN)
+    }
+
+    /// Recognizes current and legacy scheduler notices and returns the trusted
+    /// reminder from metadata. The entire notice body is evidence for replay.
+    pub(in crate::ai) fn scheduler_notice_reminder_for_request(&self) -> Option<&str> {
+        self.scheduler_notice_reminder().or_else(|| {
+            (self.role == ROLE_INTERNAL_NOTE
+                && self.reasoning_content.is_none()
+                && self
+                    .content
+                    .as_str()
+                    .is_some_and(is_legacy_scheduler_notice))
+            .then_some("")
+        })
+    }
+}
+
+/// Old scheduler records carried only the internal-note role. Recognize their
+/// emitted formats for replay, after the caller has checked role and metadata.
+fn is_legacy_scheduler_notice(text: &str) -> bool {
+    if crate::ai::tools::task_tools::is_agent_team_wait_deadline_message(text) {
+        return true;
+    }
+    let Some((pid, body)) = text
+        .strip_prefix("[Process ")
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    if pid.parse::<u64>().is_err() {
+        return false;
+    }
+    (body.starts_with("Resumed] Goal: ") && body.ends_with("\nContinue execution."))
+        || (body.starts_with("Woke Up] Original goal: ")
+            && body.contains("\nNew mailbox messages:\n")
+            && body.contains("\n\nWake-up handling rules:\n")
+            && body.contains("\n\nResume execution based on the goal and these messages."))
 }
 
 /// Display metadata read from the same canonical SQLite row as the message.

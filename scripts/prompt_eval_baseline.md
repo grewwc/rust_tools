@@ -23,7 +23,7 @@ all other fields must match.
 | `reasoning_effort` | Explicit value; `medium` for the standard baseline. |
 | `agent` | Explicit name, or the literal `default` when the agent is omitted. Never empty. |
 | `config_sha256` | Hash of the effective config file. It injects session-default skills and can change routing. |
-| `case_set_sha256`, `case_count`, `turn_count` | Hash of the canonical selected cases. Full set: 46 cases, 49 turns. |
+| `case_set_sha256`, `case_count`, `turn_count` | Hash of the canonical selected cases. The full set has 48 cases and 53 agent turns (43 single-turn cases and 5 two-turn cases). |
 | `harness_sha256`, `scores_schema_version` | Hash of `scripts/prompt_eval.py` and the scores schema version. Scorer changes can flip verdicts, so freeze both. |
 | `timeout_seconds` | 900. |
 | `repeat` | 3. |
@@ -58,9 +58,9 @@ sha256sum scripts/prompt_eval.py
 sha256sum <effective-config-file>
 ( cd /tmp/pe-<side> && git rev-parse HEAD && git status --porcelain )
 
-# 4. Score and compare with one scorer checkout.
-python3 scripts/prompt_eval.py --score /tmp/pe-runs/<side>/<stamp> --fail-on-violation
-python3 scripts/prompt_eval.py --compare <baseline-stamp> <candidate-stamp> \
+# 4. Score and compare with one scorer checkout using the record command's printed directories.
+python3 scripts/prompt_eval.py --score <run-dir> --fail-on-violation
+python3 scripts/prompt_eval.py --compare <baseline-dir> <candidate-dir> \
   --fail-on-process-regression
 ```
 

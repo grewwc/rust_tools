@@ -12,6 +12,7 @@ use super::{
     KEEP_RECENT_TOOL_CALL_REASONING, KEEP_RECENT_TOOL_GROUPS, is_persisted_reasoning_replay,
     normalize_whitespace, tool_message_indices, value_to_string,
 };
+use crate::ai::history::session_snapshot::{SessionSnapshot, SessionSnapshotCalls};
 
 pub(super) fn dedup_adjacent(messages: &mut Vec<Message>) {
     if messages.is_empty() {
@@ -208,6 +209,7 @@ pub(super) fn dedup_repeated_tool_results(
     // identical bodies from different calls reuse the newest occurrence.
     // Different content versions keep separate entries.
     let mut seen_content: FxHashMap<(String, u64), DedupToolOccurrence> = FxHashMap::default();
+    let session_calls = SessionSnapshotCalls::new(messages);
     // Scan from newest to oldest so the newest call keeps full text and only older
     // duplicates get folded. Especially critical for retry-after-failure: a
     // successful retry must not be squashed into a stub after an old failure took
@@ -223,6 +225,15 @@ pub(super) fn dedup_repeated_tool_results(
             continue;
         }
         let occurrence = dedup_tool_occurrence(messages, idx, &id_to_signature, &id_to_args_raw);
+        if let Some(text) = messages[idx].content.as_str()
+            && (session_calls.get(&messages[idx]).is_some_and(|call| {
+                super::tool_overflow::session_snapshot_source_line(call, text).is_some()
+            }) || (occurrence.is_none() && SessionSnapshot::looks_like_result(text)))
+        {
+            // Even an orphan keeps its bytes for archival. Only a bound result
+            // can supply provenance to a fold or summary.
+            continue;
+        }
         let occurrence = match occurrence {
             Some(occurrence) => occurrence,
             None => {
@@ -775,4 +786,22 @@ fn render_deduped_read_file_output_lines(lines: &[(usize, String)], removed: usi
     }
     output.pop();
     output
+}
+
+#[test]
+fn session_snapshot_trust_keeps_an_old_orphan_intact_for_archival() {
+    let snapshot = concat!(
+        "=== BEGIN SESSION TOOL SNAPSHOT ===\n",
+        "source_tool: session_read\nsource_session_id: session-B\n",
+        "format: quoted_json_records_v1\n",
+        "record: {\"canonical_index\":1,\"role\":\"user\",\"body\":\"fixture\"}\n",
+        "=== END SESSION TOOL SNAPSHOT ==="
+    );
+    let mut messages: Vec<Message> = serde_json::from_value(serde_json::json!([
+        {"role": "user", "content": "Fixture"},
+        {"role": "tool", "tool_call_id": "orphan-session-read", "content": snapshot},
+    ]))
+    .unwrap();
+    dedup_repeated_tool_results(&mut messages, &Default::default());
+    assert_eq!(messages[1].content, snapshot);
 }

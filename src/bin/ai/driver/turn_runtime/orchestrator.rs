@@ -1341,7 +1341,13 @@ pub(in crate::ai::driver) async fn run_turn(
         &app.session_id,
         &reply_selectors,
     )?;
-    let allow_commands = crate::ai::driver::commands::command_routing_allowed(&reply_selectors)
+    let resume_turn = crate::ai::driver::runtime_ctx::is_resume_turn();
+    if resume_turn {
+        // Resume replays the original input and its assets from history.
+        app.attached_image_files.clear();
+    }
+    let allow_commands = !resume_turn
+        && crate::ai::driver::commands::command_routing_allowed(&reply_selectors)
         && crate::ai::driver::runtime_ctx::current_subagent_depth() == 0;
     if !reply_selectors.is_empty() {
         // Reference validation precedes auxiliary model calls as well.
@@ -1394,7 +1400,11 @@ pub(in crate::ai::driver) async fn run_turn(
         String::new()
     };
     let result = crate::ai::driver::commands::audit::AUDIT_SCOPE_CONTEXT.scope(audit_scope, async {
-        let mut question_origin = TurnQuestionOrigin::User;
+        let mut question_origin = if resume_turn {
+            TurnQuestionOrigin::SchedulerResume
+        } else {
+            TurnQuestionOrigin::User
+        };
         // Default audits retain the single foreground runner; only --deep enters planning.
         let (self_generated_audit, pending_audit) =
             if allow_commands {
@@ -1452,6 +1462,8 @@ pub(in crate::ai::driver) async fn run_turn(
         if parked_foreground_wait_guard
             .is_some_and(crate::ai::driver::signal::ParkedForegroundWaitGuard::finish)
         {
+            let _ = crate::ai::driver::runtime_ctx::SCHEDULER_WAKE
+                .try_with(|wake| wake.interrupted.set(true));
             question.push_str("\n\n");
             question.push_str(
                 crate::ai::driver::agent_routing::PARKED_FOREGROUND_INTERRUPT_MESSAGE,
@@ -2776,6 +2788,14 @@ async fn run_turn_body_round(
     {
         Ok(prep) => prep,
         Err(err) => return Err(err),
+    };
+
+    // The notice body is now in messages. Retries, tool routing, and runtime
+    // task anchors consume the original question for a resumed turn.
+    let question = if matches!(question_origin, TurnQuestionOrigin::SchedulerResume) {
+        crate::ai::driver::runtime_ctx::scheduler_original_question()
+    } else {
+        question
     };
 
     // Bare commands receive the same frozen scope as explicit and deep audits.

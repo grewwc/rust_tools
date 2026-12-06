@@ -113,9 +113,7 @@ pub(super) fn build_background_process_question(
 /// Build the shared foreground/background wake-up prompt. Tool-specific
 /// handling rules are added after the resumed turn's schema is resolved.
 pub(super) fn format_wakeup_prompt(pid: u64, goal: &str, messages: &[String]) -> String {
-    if messages.len() == 1
-        && crate::ai::tools::task_tools::is_agent_team_wait_deadline_message(&messages[0])
-    {
+    if is_quiet_wait_wakeup(messages) {
         messages[0].clone()
     } else {
         format!(
@@ -127,13 +125,23 @@ pub(super) fn format_wakeup_prompt(pid: u64, goal: &str, messages: &[String]) ->
     }
 }
 
+pub(super) fn is_quiet_wait_wakeup(messages: &[String]) -> bool {
+    // The kernel prefixes peer mail with sender identity, so only a directly
+    // enqueued deadline notice can match at the start of the mailbox entry.
+    matches!(messages, [message] if crate::ai::tools::task_tools::is_agent_team_wait_deadline_message(message))
+}
+
+pub(super) fn has_event_wakeup(messages: &[String]) -> bool {
+    messages
+        .iter()
+        .any(|message| message.starts_with("[EVENT_WAKE]"))
+}
+
 /// Render task wake-up instructions from the schema actually sent to the model.
 pub(super) fn wakeup_task_guidance(
-    question: &str,
-    merge_ready_results: bool,
+    results_delivered: bool,
     has_tool: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    let results_delivered = merge_ready_results && question.contains("[TASK_RESULTS_READY]");
     let mut lines = Vec::new();
     if has_tool("task_wait") {
         lines.push(if results_delivered {
@@ -264,17 +272,15 @@ mod tests {
                     .enumerate()
                     .any(|(index, tool)| *tool == name && mask & (1 << index) != 0)
             };
-            for merge_ready_results in [false, true] {
-                for question in ["[EVENT_WAKE]", "[EVENT_WAKE]\n[TASK_RESULTS_READY]"] {
-                    let guidance = wakeup_task_guidance(question, merge_ready_results, has_tool);
-                    assert_eq!(guidance.is_none(), mask == 0);
-                    let guidance = guidance.unwrap_or_default();
-                    for tool in tool_names {
-                        assert_eq!(guidance.contains(&format!("`{tool}`")), has_tool(tool));
-                    }
-                    assert!(!guidance.contains("`task_spawn`"));
-                    assert!(!guidance.contains("`task_cancel`"));
+            for results_delivered in [false, true] {
+                let guidance = wakeup_task_guidance(results_delivered, has_tool);
+                assert_eq!(guidance.is_none(), mask == 0);
+                let guidance = guidance.unwrap_or_default();
+                for tool in tool_names {
+                    assert_eq!(guidance.contains(&format!("`{tool}`")), has_tool(tool));
                 }
+                assert!(!guidance.contains("`task_spawn`"));
+                assert!(!guidance.contains("`task_cancel`"));
             }
         }
     }
@@ -287,28 +293,13 @@ mod tests {
             "- After a task result is delivered, call `task_integrate` with the task_id, disposition, and parent conclusion; delivery alone does not close the evidence lifecycle.\n",
             "- Cancellation alone does not collect a terminal result."
         );
-        for (question, enabled) in [
-            ("[EVENT_WAKE]", false),
-            (
-                "[EVENT_WAKE]\n[TASK_RESULTS_READY]\nalready collected",
-                false,
-            ),
-            ("[EVENT_WAKE]", true),
-            ("[Task result collection warning]", true),
-        ] {
-            let unchanged = wakeup_task_guidance(question, enabled, |_| true).unwrap();
-            assert_eq!(unchanged.as_bytes(), original.as_bytes());
-        }
+        let unchanged = wakeup_task_guidance(false, |_| true).unwrap();
+        assert_eq!(unchanged.as_bytes(), original.as_bytes());
     }
 
     #[test]
     fn merge_ready_results_wakeup_guidance_integrates_delivery_before_waiting() {
-        let guidance = wakeup_task_guidance(
-            "[EVENT_WAKE]\n[TASK_RESULTS_READY]\nAlready collected task_ids: [ready]",
-            true,
-            |_| true,
-        )
-        .unwrap();
+        let guidance = wakeup_task_guidance(true, |_| true).unwrap();
         assert!(guidance.starts_with(
             "- Task results in this wake-up have already been delivered. First integrate the delivered tasks.\n"
         ));

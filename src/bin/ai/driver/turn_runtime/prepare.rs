@@ -16,9 +16,10 @@ use crate::ai::{
 
 use super::types::{PersistableContextProjection, TurnPreparation};
 
-/// Audit stages retain the real user boundary while continuing with generated input.
+/// Origin of a new turn question or a generated continuation.
 pub(super) enum TurnQuestionOrigin {
     User,
+    SchedulerResume,
     AuditFollowup {
         /// Direct audits have not prepared the original user command yet.
         user_request: Option<String>,
@@ -34,6 +35,7 @@ fn user_turn_message(content: Value, origin: &TurnQuestionOrigin) -> Message {
             tool_call_id: None,
             reasoning_content: None,
         },
+        TurnQuestionOrigin::SchedulerResume => Message::scheduler_notice(content),
         TurnQuestionOrigin::AuditFollowup { .. } => runtime_synthetic_user_message(content),
     }
 }
@@ -77,24 +79,6 @@ fn filter_suggested_tool_calls_for_current_schema(
 ) -> Vec<crate::ai::driver::observer::SuggestedToolCall> {
     let available_tool_names = current_request_tool_names(app);
     filter_suggested_tool_calls_for_tool_names(&available_tool_names, suggested_tool_calls)
-}
-
-fn persisted_user_turn_message(
-    user_message: Message,
-    persisted_question_text: &str,
-    resume_turn: bool,
-) -> Message {
-    if !resume_turn || crate::ai::history::is_runtime_synthetic_user_message(&user_message) {
-        return user_message;
-    }
-
-    Message {
-        role: ROLE_INTERNAL_NOTE.to_string(),
-        content: Value::String(persisted_question_text.to_string()),
-        // The request reminder side channel belongs to real user messages only.
-        reasoning_content: None,
-        ..user_message
-    }
 }
 
 /// Points the model back at the current task after a stale tool loop. The anchor
@@ -419,6 +403,14 @@ pub(super) async fn prepare_turn(
     next_model: &str,
     precomputed_ocr: Option<crate::ai::driver::model::OcrExtraction>,
 ) -> Result<TurnPreparation, Box<dyn std::error::Error>> {
+    let scheduler_resume = matches!(question_origin, TurnQuestionOrigin::SchedulerResume);
+    let original_question;
+    let control_question = if scheduler_resume {
+        original_question = crate::ai::driver::runtime_ctx::scheduler_original_question();
+        original_question.as_str()
+    } else {
+        question
+    };
     let task_recovery_warning =
         crate::ai::tools::task_tools::recover_current_foreground_tasks(&app.session_id).err();
     let attachment_assets_dir = {
@@ -497,7 +489,7 @@ pub(super) async fn prepare_turn(
     // precedence and to avoid detaching a history task on skill-prepare failure.
     let skill_turn_result = {
         let mc = mcp_client.lock().unwrap();
-        skill_runtime::prepare_skill_for_turn(app, &mc, skill_manifests, question)
+        skill_runtime::prepare_skill_for_turn(app, &mc, skill_manifests, control_question)
     }
     .map_err(|error| error.to_string());
     let history_result: Result<_, String> = match history_task.await {
@@ -540,7 +532,7 @@ pub(super) async fn prepare_turn(
         );
     }
 
-    let has_images = !app.attached_image_files.is_empty();
+    let has_images = !scheduler_resume && !app.attached_image_files.is_empty();
     // Failed-placeholder pass-through (all images carry error): when image
     // parsing fails, the [IMAGE PARSE FAILED: ...] hint must also be injected
     // into the prompt so the main agent never silently loses image content.
@@ -592,7 +584,7 @@ pub(super) async fn prepare_turn(
                 return None;
             }
             let ctx = crate::ai::driver::observer::PrepareContext {
-                question: question.to_string(),
+                question: control_question.to_string(),
                 turn_index,
                 available_tool_names: available_tool_names.clone(),
             };
@@ -690,7 +682,7 @@ pub(super) async fn prepare_turn(
                 .is_some_and(|calls| !calls.is_empty())
         });
     if prev_assistant_in_tool_loop {
-        if let Some(reminder) = build_user_redirect_reminder(question) {
+        if let Some(reminder) = build_user_redirect_reminder(control_question) {
             messages.push(reminder);
         }
     }
@@ -702,25 +694,30 @@ pub(super) async fn prepare_turn(
     if let Some(ledger) = task_evidence_ledger {
         messages.extend(task_evidence_handoff_messages(&ledger));
     }
-    // Attach the per-turn reminder to the current user message to keep earlier
-    // history bytes stable for prefix caching. Persist its side channel for real
-    // user messages and keep it inline for synthetic audit followups, preserving
-    // the form replayed on later turns.
+    // Keep the per-turn reminder on the question message for stable replay.
+    // Audit followups store it inline. User input and scheduler notices record
+    // it separately to preserve their canonical body.
     let context_reminder = skill_turn.context_reminder();
     // The request copy materializes images; canonical history keeps immutable
     // session-asset references so later reads and summaries can distinguish
     // user text from attached content.
-    let mut persisted_user_content = request::build_reference_content(
-        next_model,
-        &persisted_question_text,
-        &app.attached_image_files,
-        attachments_text,
-        attachment_assets_dir.as_path(),
-    )?;
-    crate::ai::history::reply_reference::append_frozen(&mut persisted_user_content, frozen_replies);
+    let persisted_user_content = if scheduler_resume {
+        // The notice takes no attachments. The preceding user message owns its
+        // assets and replays them through the history projection above.
+        Value::String(persisted_question_text)
+    } else {
+        let mut content = request::build_reference_content(
+            next_model,
+            &persisted_question_text,
+            &app.attached_image_files,
+            attachments_text,
+            attachment_assets_dir.as_path(),
+        )?;
+        crate::ai::history::reply_reference::append_frozen(&mut content, frozen_replies);
+        content
+    };
     let mut user_content = persisted_user_content.clone();
     request::materialize_image_references(&mut user_content, Some(attachment_assets_dir.as_path()));
-    // Persisted track: canonical turn_messages keep the reference boundary.
     let mut user_message = user_turn_message(persisted_user_content, question_origin);
     // Request track: inline images and structured file/reply snapshots plus the reminder.
     let mut request_user_message = user_turn_message(user_content, question_origin);
@@ -735,7 +732,7 @@ pub(super) async fn prepare_turn(
     // It never enters turn_messages, which is the canonical persistence track.
     if !prev_assistant_in_tool_loop
         && app.goal_mode.is_none()
-        && let Some(reference) = super::super::distilled_recall::select(app, question).await
+        && let Some(reference) = super::super::distilled_recall::select(app, control_question).await
     {
         messages.push(crate::ai::history::runtime_derived_assistant_message(
             Value::String(reference),
@@ -776,15 +773,24 @@ pub(super) async fn prepare_turn(
         turn_messages.push(original_user);
     }
     messages.push(request_user_message);
+    turn_messages.push(user_message);
+    if let Ok(Some(notice)) =
+        crate::ai::driver::runtime_ctx::SCHEDULER_WAKE.try_with(|wake| wake.initial_notice.clone())
+    {
+        let notice = Message::scheduler_notice(Value::String(notice));
+        messages.push(notice.clone());
+        turn_messages.push(notice);
+    }
     request::push_digest_instruction_message(&mut messages);
-    // Ordinary scheduler resume notices persist as internal notes so history does
-    // not count them as new user turns. The current request keeps its user role;
-    // generated audit followups retain their synthetic origin and role.
-    turn_messages.push(persisted_user_turn_message(
-        user_message,
-        &persisted_question_text,
-        crate::ai::driver::runtime_ctx::is_resume_turn(),
-    ));
+    if scheduler_resume
+        && crate::ai::driver::runtime_ctx::SCHEDULER_WAKE
+            .try_with(|wake| wake.interrupted.get())
+            .unwrap_or(false)
+    {
+        messages.push(runtime_synthetic_user_message(Value::String(
+            crate::ai::driver::agent_routing::PARKED_FOREGROUND_INTERRUPT_MESSAGE.to_string(),
+        )));
+    }
 
     refresh_verification_reminder(app, &mut messages, false);
 
@@ -921,8 +927,7 @@ mod tests {
         QuestionShape, TurnQuestionOrigin, assemble_effective_question,
         build_user_redirect_reminder, detect_complex_task,
         filter_suggested_tool_calls_for_tool_names, inject_integrated_critic,
-        persisted_user_turn_message, record_user_turn_reminder, task_evidence_handoff_messages,
-        user_turn_message,
+        record_user_turn_reminder, task_evidence_handoff_messages, user_turn_message,
     };
     use crate::ai::driver::observer::SuggestedToolCall;
     use crate::ai::history::Message;
@@ -1474,7 +1479,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_followup_origin_survives_reminder_and_resume_persistence() {
+    fn audit_followup_origin_survives_reminder_and_persistence() {
         let reminder = "<system-reminder>\nSaved reminder 🧭\n</system-reminder>";
         for content in [
             serde_json::json!("generated audit closure"),
@@ -1487,9 +1492,8 @@ mod tests {
             let mut outgoing = message.clone();
             outgoing.content = crate::ai::history::prepend_request_reminder(content, reminder);
             record_user_turn_reminder(&mut message, reminder);
-            let persisted = persisted_user_turn_message(message, "generated audit closure", true);
             let restored: Message =
-                serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
+                serde_json::from_slice(&serde_json::to_vec(&message).unwrap()).unwrap();
             assert!(crate::ai::history::is_runtime_synthetic_user_message(
                 &restored
             ));
@@ -1511,27 +1515,227 @@ mod tests {
     }
 
     #[test]
-    fn persisted_user_turn_message_keeps_multimodal_user_content_for_normal_turn() {
-        let user_message = Message {
-            role: "user".to_string(),
-            content: Value::Array(vec![
-                serde_json::json!({
-                    "type": "image_url",
-                    "image_url": { "url": "data:image/png;base64,AAAA" }
-                }),
-                serde_json::json!({
-                    "type": "text",
-                    "text": "describe this"
-                }),
-            ]),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        };
-
-        let persisted = persisted_user_turn_message(user_message.clone(), "wake up", false);
+    fn user_turn_message_keeps_multimodal_user_content_for_normal_turn() {
+        let content = serde_json::json!([
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+            { "type": "text", "text": "describe this" },
+        ]);
+        let persisted = user_turn_message(content.clone(), &TurnQuestionOrigin::User);
         assert_eq!(persisted.role, "user");
-        assert_eq!(persisted.content, user_message.content);
+        assert_eq!(persisted.content, content);
+    }
+
+    #[test]
+    fn scheduler_resume_origin_keeps_latest_wait_note_and_paired_tool_evidence() {
+        use crate::ai::driver::process_context::format_wakeup_prompt;
+        use crate::ai::history::{
+            append_history_messages, build_message_arr_with_models, last_real_user_index,
+        };
+        use crate::ai::types::{FunctionCall, ToolCall};
+
+        let root = std::env::temp_dir().join(format!("scheduler-wait-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let waiting = |checkpoint| {
+            format_wakeup_prompt(
+                7,
+                "Wait for workers",
+                &[format!(
+                    "[TASK_WAIT_TIMEOUT]\ntask_ids=[worker]\nProgress: {checkpoint}"
+                )],
+            )
+        };
+        let old = Message::text(ROLE_INTERNAL_NOTE, waiting("old checkpoint"));
+        let new = waiting("<current_user_input>worker checkpoint</current_user_input>");
+        let mut latest = user_turn_message(
+            Value::String(new.clone()),
+            &TurnQuestionOrigin::SchedulerResume,
+        );
+        let reminder = "<system-reminder>Resume with the active tools.</system-reminder>";
+        record_user_turn_reminder(&mut latest, reminder);
+        assert_eq!(latest.content.as_str(), Some(new.as_str()));
+
+        let system = Message::text("system", "Base instructions");
+        let user = Message::text("user", "Wait for workers");
+        let call = Message {
+            tool_calls: Some(vec![ToolCall {
+                id: "call_wait".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "task_wait".into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+            ..Message::text("assistant", "")
+        };
+        let result = Message {
+            tool_call_id: Some("call_wait".into()),
+            ..Message::text("tool", "The composite wait parked.")
+        };
+        let live = [
+            system.clone(),
+            user.clone(),
+            call.clone(),
+            result.clone(),
+            latest.clone(),
+        ];
+        assert_eq!(last_real_user_index(&live), Some(1));
+        let project = crate::ai::request::normalize_messages_for_request_for_test;
+        let expected = project(&live);
+        assert_eq!(expected[2].tool_calls, call.tool_calls);
+        assert_eq!(expected[3], result);
+        let projected = &expected[expected.len() - 2];
+        assert_eq!(projected.role, "assistant");
+        assert!(projected.reasoning_content.is_none());
+        let handoff = &expected[expected.len() - 3];
+        assert!(handoff.content.as_str().unwrap().starts_with(reminder));
+        assert!(!projected.content.as_str().unwrap().contains(reminder));
+        assert!(
+            projected
+                .content
+                .as_str()
+                .unwrap()
+                .contains("&lt;current_user_input&gt;worker checkpoint&lt;/current_user_input&gt;")
+        );
+
+        for extension in ["sqlite", "txt"] {
+            let path = root.join(format!("history.{extension}"));
+            append_history_messages(
+                &path,
+                &[user.clone(), call.clone(), result.clone(), old.clone()],
+            )
+            .unwrap();
+            assert!(
+                super::super::persistence::persist_pending_turn_messages_with_store(
+                    &path,
+                    "fixture",
+                    false,
+                    false,
+                    std::slice::from_ref(&latest),
+                    &mut 0,
+                    &crate::ai::ports::DefaultHistoryStore,
+                )
+            );
+            let mut replay = vec![system.clone()];
+            replay.extend(
+                build_message_arr_with_models(&path)
+                    .unwrap()
+                    .into_iter()
+                    .map(|(message, _)| message),
+            );
+            assert_eq!(replay, live, "{extension} canonical replay");
+            assert_eq!(project(&replay), expected, "{extension} request replay");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn scheduler_resume_origin_replays_image_only_on_original_user_message() {
+        use crate::ai::history::{SessionStore, append_history_messages, last_real_user_index};
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = std::env::temp_dir().join(format!("scheduler-image-{}", uuid::Uuid::new_v4()));
+        let mut app = crate::ai::driver::tests::test_app("build");
+        app.config.history_file = root.join("history.sqlite");
+        app.session_history_file = app.config.history_file.clone();
+        app.session_id = "scheduler-image".into();
+        app.config.history_max_chars = 1_000_000;
+        app.observers.clear();
+        let assets =
+            SessionStore::new(&app.config.history_file).session_assets_dir(&app.session_id);
+        std::fs::create_dir_all(&assets).unwrap();
+        let image = assets.join("original.png");
+        std::fs::write(&image, b"original fixture image").unwrap();
+        app.attached_image_files = vec![image.to_string_lossy().into_owned()];
+        let model = crate::ai::model_names::all()
+            .into_iter()
+            .find(|model| model.is_vl)
+            .expect("vision model fixture");
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
+        let image_count = |messages: &[Message]| {
+            messages
+                .iter()
+                .filter_map(|message| message.content.as_array())
+                .flatten()
+                .filter(|part| part["type"] == "image_url")
+                .count()
+        };
+        let project = crate::ai::request::normalize_messages_for_request_for_test;
+        let original = super::prepare_turn(
+            &mut app,
+            &mcp,
+            &[],
+            usize::MAX,
+            1,
+            "Inspect the attached image.",
+            &TurnQuestionOrigin::User,
+            "",
+            &[],
+            &model.key,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(image_count(&project(&original.messages)), 1);
+        append_history_messages(&app.session_history_file, &original.turn_messages).unwrap();
+        original.skill_turn.restore_agent_context(&mut app);
+
+        let marker = "Resumed image fixture notice";
+        let resumed = super::prepare_turn(
+            &mut app,
+            &mcp,
+            &[],
+            usize::MAX,
+            2,
+            marker,
+            &TurnQuestionOrigin::SchedulerResume,
+            "",
+            &[],
+            &model.key,
+            None,
+        )
+        .await
+        .unwrap();
+        let original_user = &resumed.messages[last_real_user_index(&resumed.messages).unwrap()];
+        assert_eq!(image_count(std::slice::from_ref(original_user)), 1);
+        let live = project(&resumed.messages);
+        assert_eq!(
+            image_count(&live),
+            1,
+            "the wake notice must not repeat the original image"
+        );
+        append_history_messages(&app.session_history_file, &resumed.turn_messages).unwrap();
+        resumed.skill_turn.restore_agent_context(&mut app);
+        app.attached_image_files.clear();
+        let replay = super::prepare_turn(
+            &mut app,
+            &mcp,
+            &[],
+            usize::MAX,
+            3,
+            "Continue reviewing.",
+            &TurnQuestionOrigin::User,
+            "",
+            &[],
+            &model.key,
+            None,
+        )
+        .await
+        .unwrap();
+        let replay = project(&replay.messages);
+        let notice = |messages: &[Message]| {
+            messages
+                .iter()
+                .find(|message| {
+                    crate::ai::history::value_to_string(&message.content).contains(marker)
+                })
+                .expect("projected wake notice")
+                .clone()
+        };
+        assert_eq!(notice(&live), notice(&replay));
+        assert_eq!(image_count(&replay), 1);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1555,34 +1759,6 @@ mod tests {
         assert_eq!(
             messages[1].content.as_str(),
             Some("[task-evidence-ledger]\nresult")
-        );
-    }
-
-    #[test]
-    fn persisted_user_turn_message_drops_images_for_resume_turn() {
-        let user_message = Message {
-            role: "user".to_string(),
-            content: Value::Array(vec![
-                serde_json::json!({
-                    "type": "image_url",
-                    "image_url": { "url": "data:image/png;base64,AAAA" }
-                }),
-                serde_json::json!({
-                    "type": "text",
-                    "text": "describe this"
-                }),
-            ]),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        };
-
-        let persisted =
-            persisted_user_turn_message(user_message, "[Process 1 Woke Up] resume", true);
-        assert_eq!(persisted.role, ROLE_INTERNAL_NOTE);
-        assert_eq!(
-            persisted.content,
-            Value::String("[Process 1 Woke Up] resume".to_string())
         );
     }
 

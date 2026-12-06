@@ -30,12 +30,15 @@ use std::path::Path;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
+use crate::ai::history::session_snapshot::{SessionSnapshotCall, SessionSnapshotCalls};
 use crate::ai::history::types::Message;
 
 use super::PruneAuthorization;
 use super::tool_overflow::{
+    build_preserved_tool_overflow_stub, build_session_snapshot_pointer,
     build_tool_call_arguments_index, build_tool_call_name_index, build_tool_overflow_recall_lines,
-    is_preserved_tool_overflow_stub, preserve_pruned_tool_result_stable, tool_result_can_fold,
+    is_preserved_tool_overflow_stub, tool_result_can_fold,
+    write_preserved_tool_overflow_file_stable,
 };
 
 /// How many cumulative marks are needed before a message is offloaded/pruned.
@@ -764,6 +767,7 @@ pub(crate) fn apply_pruning_authorized(
     // size cutoff. Recheck raw authorization without importing fold consent.
     let protected_ids = protected_tool_call_ids(messages, authorization);
 
+    let session_calls = SessionSnapshotCalls::new(messages);
     for msg in messages.iter_mut() {
         if !is_prunable_message(msg) {
             continue;
@@ -801,12 +805,14 @@ pub(crate) fn apply_pruning_authorized(
             .get(&tool_call_id)
             .map(String::as_str)
             .unwrap_or("tool");
+        let session_call = session_calls.get(msg);
         let Some(freed) = offload_raw_result(
             msg,
             overflow_dir,
             tool_name,
             id_to_tool_args.get(&tool_call_id).map(String::as_str),
             authorization,
+            session_call,
         ) else {
             continue;
         };
@@ -846,6 +852,7 @@ fn offload_raw_result(
     tool_name: &str,
     arguments: Option<&str>,
     authorization: &PruneAuthorization,
+    session_call: Option<&SessionSnapshotCall>,
 ) -> Option<usize> {
     if !is_prunable_message(message) {
         return None;
@@ -858,11 +865,15 @@ fn offload_raw_result(
     {
         return None;
     }
-    let recall_lines = arguments
-        .map(|args| build_tool_overflow_recall_lines(tool_name, args))
-        .unwrap_or_default();
-    let stub =
-        preserve_pruned_tool_result_stable(overflow_dir, id, tool_name, content, &recall_lines)?;
+    let path = write_preserved_tool_overflow_file_stable(overflow_dir?, id, tool_name, content)?;
+    let stub = if let Some(snapshot) = session_call.and_then(|call| call.snapshot(content)) {
+        build_session_snapshot_pointer(&path, &snapshot)
+    } else {
+        let recall_lines = arguments
+            .map(|args| build_tool_overflow_recall_lines(tool_name, args))
+            .unwrap_or_default();
+        build_preserved_tool_overflow_stub(&path, tool_name, content, &recall_lines)
+    };
     let original_chars = content.chars().count();
     let stub_chars = stub.chars().count();
     if stub_chars >= original_chars {
@@ -929,6 +940,7 @@ pub(crate) fn reclaim_under_pressure_authorized(
     });
     let names = build_tool_call_name_index(messages);
     let arguments = build_tool_call_arguments_index(messages);
+    let session_calls = SessionSnapshotCalls::new(messages);
     let mut report = PruneReport::default();
     let mut reclaimed_chars = 0usize;
     for (index, id, chars, folded) in candidates {
@@ -950,12 +962,14 @@ pub(crate) fn reclaim_under_pressure_authorized(
             )
         } else {
             let tool = names.get(&id).map(String::as_str).unwrap_or("tool");
+            let session_call = session_calls.get(&messages[index]);
             let freed = offload_raw_result(
                 &mut messages[index],
                 Some(dir),
                 tool,
                 arguments.get(&id).map(String::as_str),
                 authorization,
+                session_call,
             );
             (tool.to_string(), freed)
         };

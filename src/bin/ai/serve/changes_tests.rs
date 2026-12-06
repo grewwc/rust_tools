@@ -1289,6 +1289,25 @@ async fn changes_route_uses_the_cwd_reported_by_commands() {
 }
 
 #[tokio::test]
+async fn changes_route_session_exists_distinguishes_missing_from_metadata_errors() {
+    let fixture = Fixture::without_repository();
+    let store = SessionStore::new(&fixture.state.history_file);
+    store.ensure_root_dir().unwrap();
+    let uri = "/sessions/absent/changes";
+
+    let (status, body, _) = fixture.get(uri, true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "session_not_found");
+
+    fs::remove_dir(store.sessions_root()).unwrap();
+    fs::write(store.sessions_root(), b"").unwrap();
+
+    let (status, body, _) = fixture.get(uri, true).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["code"], "session_metadata_unavailable");
+}
+
+#[tokio::test]
 async fn changes_route_auth_and_revision_isolation() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "first\n");
@@ -1305,10 +1324,9 @@ async fn changes_route_auth_and_revision_isolation() {
     ] {
         assert_eq!(fixture.get(path, false).await.0, StatusCode::UNAUTHORIZED);
     }
-    assert_eq!(
-        fixture.get("/sessions/absent/changes", true).await.0,
-        StatusCode::NOT_FOUND
-    );
+    let (status, missing_session, _) = fixture.get("/sessions/absent/changes", true).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_session["code"], "session_not_found");
     assert_eq!(
         fixture.get("/sessions/absent/changes/no-id", true).await.0,
         StatusCode::NOT_FOUND

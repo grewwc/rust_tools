@@ -57,6 +57,7 @@ struct SummaryRequestCoverage {
 pub(super) struct IncrementalSummaryPlan {
     message: Message,
     archive: PlannedArchiveWrite,
+    #[cfg(test)]
     archive_path: PathBuf,
 }
 
@@ -65,12 +66,8 @@ impl IncrementalSummaryPlan {
         &self.message
     }
 
-    /// The shared writer has a size-only reuse fast path. Confirm exact bytes
-    /// here: unreadable or corrupt sources must not authorize replacement.
     pub(super) fn commit(&self) -> bool {
         self.archive.commit()
-            && std::fs::read_to_string(&self.archive_path)
-                .is_ok_and(|actual| actual == self.archive.content())
     }
 }
 
@@ -362,7 +359,7 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
     retained_user_outside_source: bool,
 ) -> Option<IncrementalSummaryPlan> {
     let root = overflow_dir?;
-    if messages.is_empty() || entries.is_empty() || max_chars == 0 {
+    if messages.is_empty() || max_chars == 0 {
         return None;
     }
     let mut archive_bytes = Vec::new();
@@ -404,6 +401,26 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
             latest_user_input(messages, &source)
         }
     };
+    let mut entries = bind_entry_sources(entries, messages, &archive_file_path);
+    // Source-only entries come from serialized runtime metadata, independent
+    // of the summarizer's wording or its choice to mention the tool result.
+    let session_calls = crate::ai::history::session_snapshot::SessionSnapshotCalls::new(messages);
+    for (index, message) in messages.iter().enumerate() {
+        for source_line in
+            super::summary_input::session_snapshot_source_lines(message, &session_calls)
+        {
+            entries.push(serde_json::json!({
+                "kind": "context",
+                "status": "derived_unverified",
+                "text": source_line,
+                "coverage": "projection_locator",
+                "source_ref": {"archive_file_path": archive_file_path, "line": index + 1},
+            }));
+        }
+    }
+    if entries.is_empty() {
+        return None;
+    }
     let render = |selected: &[Value]| {
         let omitted_entries = selected.len() < entries.len();
         // Section boundaries do not establish semantic independence. An omitted
@@ -458,7 +475,6 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
     if !fits(&[])? {
         return None;
     }
-    let entries = bind_entry_sources(entries, messages, &archive_file_path);
     let mut selected = Vec::new();
     // Keep the opening complete entry before filling the remaining window from
     // recent segments. A long rebuild must not preferentially evict its start,
@@ -492,8 +508,9 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
             tool_call_id: None,
             reasoning_content: None,
         },
-        archive: PlannedArchiveWrite::new(archive_path.clone(), archive_bytes),
-        archive_path,
+        #[cfg(test)]
+        archive_path: archive_path.clone(),
+        archive: PlannedArchiveWrite::new(archive_path, archive_bytes),
     })
 }
 
@@ -907,6 +924,77 @@ mod tests {
         assert!(
             plan_incremental_summary(&input, &draft, exact_budget - 1, Some(dir.path())).is_none()
         );
+    }
+
+    #[test]
+    fn archive_reclamation_provenance_omitted_runtime_locator() {
+        use crate::ai::history::session_snapshot;
+
+        let dir = TestDir::new();
+        let draft = "Unverified assistant judgments:\n- Recover prerequisite evidence.";
+        let mut input: Vec<Message> = serde_json::from_value(serde_json::json!([
+            {"role": "assistant", "content": null, "tool_calls": [{
+                "id": "read-b", "type": "function",
+                "function": {"name": "session_read", "arguments": "{\"session_id\":\"session-B\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "read-b", "content": format!(
+                "{}\nsource_tool: session_read\nsource_session_id: session-B\n{}\n\
+                 record: {{\"canonical_index\":1,\"role\":\"user\",\"body\":\"B evidence\"}}\n{}",
+                session_snapshot::BEGIN, session_snapshot::FORMAT, session_snapshot::END
+            )}
+        ]))
+        .unwrap();
+        let entries = memory_entries(draft);
+        let partial_guard = "partial_draft_recover_source_before_using_judgments";
+        let coverage = SummaryRequestCoverage {
+            max_request_chars: 4_000,
+            source_messages: input.len(),
+        };
+        for request_coverage in [None, Some(coverage)] {
+            let plan = |input: &[Message], budget| {
+                plan_incremental_summary_entries(
+                    input,
+                    &entries,
+                    budget,
+                    Some(dir.path()),
+                    request_coverage,
+                    &[],
+                )
+                .unwrap()
+            };
+            let full = record(&plan(&input, 4_000));
+            assert_eq!(full["entries"].as_array().unwrap().len(), 2);
+            assert_eq!(full["omitted_entries"], false);
+            assert_eq!(
+                full["reuse_guard"],
+                if request_coverage.is_some() {
+                    partial_guard
+                } else {
+                    "check_prerequisites_before_using_judgments"
+                }
+            );
+
+            input[0].tool_calls.as_mut().unwrap()[0].function.name = "read_file".into();
+            let draft_only = plan(&input, 4_000);
+            input[0].tool_calls.as_mut().unwrap()[0].function.name = "session_read".into();
+            let complete_guard = record(&draft_only)["reuse_guard"].as_str().unwrap().len();
+            let exact_budget = message_billable_chars(draft_only.message()) + partial_guard.len()
+                - complete_guard
+                - ("false".len() - "true".len());
+            let partial = plan(&input, exact_budget);
+            let partial_record = record(&partial);
+            assert_eq!(partial_record["entries"].as_array().unwrap().len(), 1);
+            assert_eq!(partial_record["omitted_entries"], true);
+            assert_eq!(partial_record["reuse_guard"], partial_guard);
+            assert_eq!(message_billable_chars(partial.message()), exact_budget);
+            assert!(partial.commit());
+            let restored: Vec<Message> = std::fs::read_to_string(&partial.archive_path)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(restored, input);
+        }
     }
 
     #[test]

@@ -68,7 +68,7 @@ use tool_overflow::{
 };
 pub(in crate::ai) use tool_overflow::{
     cap_oversized_tool_results_for_context, is_preserved_user_or_image_stub,
-    render_preserved_image_payload_pointer,
+    matches_raw_tool_result_archive, render_preserved_image_payload_pointer,
 };
 
 pub(in crate::ai) fn has_valid_folded_tool_provenance(message: &Message) -> bool {
@@ -166,7 +166,7 @@ pub(in crate::ai) fn dedupe_context_checkpoint_markers_for_projection(
     before.saturating_sub(messages.len())
 }
 
-const OVERFLOW_HISTORY_FILENAME: &str = "overflow-history.md";
+pub(in crate::ai) const OVERFLOW_HISTORY_FILENAME: &str = "overflow-history.md";
 
 pub(in crate::ai) const PERSISTED_REASONING_REPLAY_PREFIX: &str =
     "\u{1e}aios:reasoning-content-replay:v1\u{1f}";

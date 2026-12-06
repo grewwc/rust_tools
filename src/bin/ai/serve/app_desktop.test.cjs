@@ -267,6 +267,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
     loadInfo: async () => {},
   });
   loadReplyReferenceHelpers(context, script);
+  if (script.includes("// BEGIN session lifecycle")) vm.runInContext(marked("session lifecycle"), context);
   vm.runInContext(marked("execution model"), context);
   vm.runInContext(between("function headers(", "const esc ="), context);
   vm.runInContext(between("// Slash-command completion.", "async function loadInfo()"), context);

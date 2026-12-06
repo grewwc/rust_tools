@@ -9,6 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::ai::history::session_snapshot::{
+    SOURCE_PREFIX, SessionSnapshot, SessionSnapshotCall, SessionSnapshotCalls,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 
@@ -292,6 +295,7 @@ pub(super) fn prepare_tool_messages_structured(
 ) {
     let id_to_tool_name = build_tool_call_name_index(messages);
     let id_to_tool_args = build_tool_call_arguments_index(messages);
+    let session_calls = SessionSnapshotCalls::new(messages);
     let indices = tool_message_indices(messages);
     let protected_indices = recent_tool_group_message_indices(messages, keep_recent_groups);
     // Older byte-identical copies are left for the dedup back-reference pass:
@@ -334,7 +338,12 @@ pub(super) fn prepare_tool_messages_structured(
         // Otherwise every compaction round would write a new `stub -> stub`
         // file, leaking disk space and forcing the model to follow layers of
         // pointers to reach the original evidence.
-        if is_preserved_tool_overflow_stub(&text) {
+        if is_preserved_tool_overflow_stub(&text)
+            || session_calls
+                .get(message)
+                .and_then(|call| call.snapshot(&text))
+                .is_some()
+        {
             continue;
         }
 
@@ -476,6 +485,7 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
     // Built only when at least one result actually spills.
     let id_to_tool_name = build_tool_call_name_index(messages);
     let id_to_tool_args = build_tool_call_arguments_index(messages);
+    let session_calls = SessionSnapshotCalls::new(messages);
     let mut capped = 0;
     for idx in tool_message_indices(messages) {
         if keep_recent_groups > 0 && protected.contains(&idx) {
@@ -516,12 +526,19 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
                     preserved_tool_overflow_path_in_arguments(tool_name, args, dir, cwd, &text)
                 })
         });
-        let replacement = existing_asset_path
-            .or_else(|| {
-                overflow_dir.and_then(|dir| {
-                    write_preserved_tool_overflow_file(dir, tool_call_id, tool_name, &text)
-                })
+        let archived = existing_asset_path.or_else(|| {
+            overflow_dir.and_then(|dir| {
+                write_preserved_tool_overflow_file(dir, tool_call_id, tool_name, &text)
             })
+        });
+        let snapshot = session_calls
+            .get(&messages[idx])
+            .and_then(|call| call.snapshot(&text));
+        let replacement = if let Some(snapshot) = snapshot {
+            let Some(path) = archived else { continue };
+            build_session_snapshot_pointer(&path, &snapshot)
+        } else {
+            archived
             .map(|path| {
                 build_preserved_tool_overflow_stub(&path, tool_name, &text, &recall_lines)
             })
@@ -543,7 +560,8 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
                 stub.push('\n');
                 stub.push_str(&build_overflow_content_preview(&text));
                 stub
-            });
+            })
+        };
         messages[idx].content = Value::String(replacement);
         capped += 1;
     }
@@ -1092,12 +1110,14 @@ pub(super) fn plan_noncompressible_tool_result_for_fold(
         return None;
     }
     let overflow_dir = overflow_dir?;
-    let safe_tool = sanitize_overflow_name_component(tool_name);
-    let identity = format!("{tool_call_id}\0{content}");
-    let digest = content_sha256_hex(identity.as_bytes());
     let path = overflow_dir
         .join(PRESERVED_TOOL_OVERFLOW_DIR)
-        .join(format!("folded-{safe_tool}-{}.txt", &digest[..24]));
+        .join(tool_result_archive_filename(
+            "folded",
+            tool_call_id,
+            tool_name,
+            content,
+        ));
     let stub = build_preserved_tool_overflow_stub(&path, tool_name, content, recall_lines);
     Some((
         stub,
@@ -1105,44 +1125,7 @@ pub(super) fn plan_noncompressible_tool_result_for_fold(
     ))
 }
 
-/// Immediate stable archive used by lossless reclamation; independent of fold's
-/// two-phase planning. The file name is deterministically derived from
-/// `(tool_call_id, content)` (not a random uuid + timestamp), matching the
-/// content addressing of the `spilled-` / `folded-` archive naming strategies.
-///
-/// Reclamation in `llm_prune.rs` operates on the temporary
-/// `messages` projection rebuilt before each model request, so the same
-/// canonical tool message gets pruned again whenever a later turn rebuilds the
-/// projection. Random file names would mint a fresh copy every turn and change
-/// the stub text each time, which breaks the prompt cache from that point on
-/// and grows disk copies monotonically. With a deterministic name, archiving is
-/// idempotent: a matching-size file is reused and the stub text stays stable across
-/// turns. Hashing the content into the name keeps that idempotence honest when
-/// the same call id is replayed with different content — the write then targets
-/// a distinct file instead of blindly reusing stale bytes.
-pub(super) fn preserve_pruned_tool_result_stable(
-    overflow_dir: Option<&Path>,
-    tool_call_id: &str,
-    tool_name: &str,
-    content: &str,
-    recall_lines: &[String],
-) -> Option<String> {
-    if is_preserved_tool_overflow_stub(content) {
-        return Some(content.to_string());
-    }
-    let path = overflow_dir.and_then(|dir| {
-        write_preserved_tool_overflow_file_stable(dir, tool_call_id, tool_name, content)
-    })?;
-    Some(build_preserved_tool_overflow_stub(
-        &path,
-        tool_name,
-        content,
-        recall_lines,
-    ))
-}
-
-/// Deterministic archive write for the pruned path; the naming rationale is
-/// documented on [`preserve_pruned_tool_result_stable`].
+/// A stable archive name keeps the same recall pointer across request rebuilds.
 pub(super) fn write_preserved_tool_overflow_file_stable(
     overflow_dir: &Path,
     tool_call_id: &str,
@@ -1151,27 +1134,48 @@ pub(super) fn write_preserved_tool_overflow_file_stable(
 ) -> Option<PathBuf> {
     let dir = overflow_dir.join(PRESERVED_TOOL_OVERFLOW_DIR);
     std::fs::create_dir_all(&dir).ok()?;
-    let safe_tool = sanitize_overflow_name_component(tool_name);
-    let safe_id = sanitize_overflow_name_component(tool_call_id);
-    let identity = format!("{tool_call_id}\0{content}");
-    let digest = content_sha256_hex(identity.as_bytes());
-    let file_name = format!("pruned-{safe_tool}-{safe_id}-{}.txt", &digest[..12]);
-    let path = dir.join(file_name);
-    // Idempotent for identical content: the same (id, content) maps to the same
-    // path. Matching-size files are reused, keeping the stub text and prompt
-    // cache prefix stable across turns; truncated files are rebuilt atomically.
-    // Use atomic temp+fsync+rename via `PlannedArchiveWrite::commit` instead of
-    // bare `fs::write`. A bare write truncates the target in-place; a crash
-    // mid-write leaves a truncated file that forever satisfies `exists()` and is
-    // never rebuilt while the stub claims "full result at file_path". The atomic
-    // path only publishes the target after a fully synced temp file. Truncated
-    // legacy detection is handled inside `PlannedArchiveWrite::commit` (size
-    // mismatch => remove + rebuild/overwrite).
+    let path = dir.join(tool_result_archive_filename(
+        "pruned",
+        tool_call_id,
+        tool_name,
+        content,
+    ));
+    // The writer verifies existing bytes before this path can back a recall stub.
     if PlannedArchiveWrite::new(path.clone(), content.to_string()).commit() {
         Some(path)
     } else {
         None
     }
+}
+
+fn tool_result_archive_filename(prefix: &str, id: &str, tool: &str, content: &str) -> String {
+    let tool = sanitize_overflow_name_component(tool);
+    let digest = content_sha256_hex(format!("{id}\0{content}").as_bytes());
+    if prefix == "pruned" {
+        let id = sanitize_overflow_name_component(id);
+        format!("{prefix}-{tool}-{id}-{}.txt", &digest[..12])
+    } else {
+        format!("{prefix}-{tool}-{}.txt", &digest[..24])
+    }
+}
+
+/// Raw result files have no embedded tool-call ID. Require the writer's
+/// call-bound name in addition to the caller's exact canonical payload check.
+pub(in crate::ai) fn matches_raw_tool_result_archive(
+    relative: &Path,
+    id: &str,
+    tool: &str,
+    content: &str,
+) -> bool {
+    let Some(name) = relative.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some((prefix, _)) = name.split_once('-') else {
+        return false;
+    };
+    relative.parent() == Some(Path::new(PRESERVED_TOOL_OVERFLOW_DIR))
+        && matches!(prefix, "pruned" | "spilled" | "folded")
+        && name == tool_result_archive_filename(prefix, id, tool, content)
 }
 
 /// Normalizes a tool name / id into a safe file-name fragment containing only
@@ -1191,7 +1195,7 @@ fn sanitize_overflow_name_component(raw: &str) -> String {
 /// The immediate (non-speculative) spill path. The file name is derived
 /// deterministically from `(tool_call_id, content)`, so rebuilding a projection
 /// reuses the same archive and stable stub for the same canonical result.
-/// Matching-size files are reused; truncated files are rebuilt atomically.
+/// Existing archives are reused only if their bytes match exactly.
 /// This matches the `folded-` and `pruned-` naming schemes. Folding must instead
 /// plan writes through `PlannedArchiveWrite`, committing them together only
 /// once a candidate is adopted.
@@ -1203,16 +1207,12 @@ fn write_preserved_tool_overflow_file(
 ) -> Option<PathBuf> {
     let dir = overflow_dir.join(PRESERVED_TOOL_OVERFLOW_DIR);
     std::fs::create_dir_all(&dir).ok()?;
-    let safe_tool = sanitize_overflow_name_component(tool_name);
-    let identity = format!("{}\0{content}", tool_call_id.unwrap_or(""));
-    let digest = content_sha256_hex(identity.as_bytes());
-    let path = dir.join(format!("spilled-{safe_tool}-{}.txt", &digest[..24]));
-    // The same invocation id and content map to the same file; matching-size
-    // files are reused to keep the prompt cache stable.
-    // Atomicity rationale is documented on `write_preserved_tool_overflow_file_stable`:
-    // bare `fs::write` can leave a truncated content-addressed file that forever
-    // satisfies `exists()` and is never rebuilt. Deduplication + truncated
-    // recovery is handled inside `PlannedArchiveWrite::commit`.
+    let path = dir.join(tool_result_archive_filename(
+        "spilled",
+        tool_call_id.unwrap_or(""),
+        tool_name,
+        content,
+    ));
     if PlannedArchiveWrite::new(path.clone(), content.to_string()).commit() {
         Some(path)
     } else {
@@ -1294,6 +1294,48 @@ pub(super) fn build_preserved_tool_overflow_stub_with_archive(
         out.push_str("\nOutput folded out of inline context for budget reasons; no archive file was written. Recover full historical output from canonical history or the retained task recovery instructions where available.");
     }
     out
+}
+
+pub(super) fn build_session_snapshot_pointer(
+    path: &Path,
+    snapshot: &SessionSnapshot<'_>,
+) -> String {
+    let header = preserved_tool_overflow_stub_header(
+        Some(&stub_archive_display_path(path)),
+        snapshot.tool(),
+        false,
+    );
+    format!(
+        "{header}\n[COMPRESSED: pointer]\n- archive_scope: quoted_session_tool_snapshot\n{}",
+        snapshot.source_line()
+    )
+}
+
+fn session_snapshot_pointer_source(text: &str) -> Option<&str> {
+    if !has_preserved_tool_overflow_stub_header(text) {
+        return None;
+    }
+    let mut rest = text.lines().skip(3);
+    if rest.next()? != "[COMPRESSED: pointer]"
+        || rest.next()? != "- archive_scope: quoted_session_tool_snapshot"
+    {
+        return None;
+    }
+    let source = rest.next()?.strip_prefix(SOURCE_PREFIX)?;
+    rest.next().is_none().then_some(source)
+}
+
+pub(super) fn session_snapshot_source_line(
+    call: &SessionSnapshotCall,
+    text: &str,
+) -> Option<String> {
+    if let Some(snapshot) = call.snapshot(text) {
+        return Some(snapshot.source_line());
+    }
+    let source = session_snapshot_pointer_source(text)?;
+    let origin = serde_json::from_str(source).ok()?;
+    call.matches_origin(&origin)
+        .then(|| format!("{SOURCE_PREFIX}{source}"))
 }
 
 fn preserved_tool_overflow_hint(
@@ -1527,7 +1569,10 @@ fn read_file_range_summary(args: &Value) -> Option<(&'static str, String)> {
     match (offset, limit) {
         (Some(offset), Some(limit)) if limit > 0 => Some((
             "lines",
-            format!("{offset}..{}", offset.saturating_add(limit.saturating_sub(1))),
+            format!(
+                "{offset}..{}",
+                offset.saturating_add(limit.saturating_sub(1))
+            ),
         )),
         (Some(offset), _) => Some(("offset", offset.to_string())),
         _ => None,
@@ -1643,7 +1688,10 @@ pub(super) fn collapse_overflow_stub_to_anchor(text: &str) -> Option<String> {
     }
     // Already in anchor shape (no preview section): idempotent; returning None
     // means no rewrite is needed.
-    if !text.contains("Preview (") {
+    if !text
+        .lines()
+        .any(|line| line.starts_with("Preview (") && line.ends_with("):"))
+    {
         return None;
     }
     // Parse tool_name in both the old and new formats.
@@ -1693,12 +1741,30 @@ pub(super) fn collapse_overflow_stub_to_anchor(text: &str) -> Option<String> {
     Some(out)
 }
 
+#[test]
+fn session_snapshot_trust_pointer_path_cannot_masquerade_as_preview() {
+    let pointer = format!(
+        "{}\n[COMPRESSED: pointer]\n- archive_scope: quoted_session_tool_snapshot\n\
+         - session_snapshot_source: {{\"source_session_id\":\"session-B\",\"source_tool\":\"session_search\"}}",
+        preserved_tool_overflow_stub_header(
+            Some("/fixtures/Preview (asset name)/overflow.txt"),
+            "session_search",
+            false,
+        )
+    );
+    assert!(is_preserved_tool_overflow_stub(&pointer));
+    assert!(
+        collapse_overflow_stub_to_anchor(&pointer).is_none(),
+        "{pointer}"
+    );
+}
+
 /// Minimize a preserved stub without losing its recovery locator. Keep the
 /// protocol marker, tool name, `file_path` or canonical-history recovery line,
 /// task reviews, and fingerprint; generic head+tail truncation must never cut
 /// the only recovery pointer.
 pub(super) fn minimize_overflow_stub_to_pointer(text: &str) -> Option<String> {
-    if !is_preserved_tool_overflow_stub(text) {
+    if !is_preserved_tool_overflow_stub(text) || session_snapshot_pointer_source(text).is_some() {
         return None;
     }
     let tool_name = text
@@ -2330,15 +2396,10 @@ fn write_preserved_message_overflow_file(
     let serialized = serde_json::to_string_pretty(&Value::Object(payload)).ok()?;
     // Content-addressed name: re-spilling identical content reuses one file
     // instead of orphaning a timestamp+uuid file per round. 24 hex chars
-    // (96 bits) match the folded/spilled tool-overflow precedent; `commit`
-    // additionally only reuses same-size files, and temp files stay unique per
-    // attempt so concurrent identical spills cannot corrupt each other.
+    // (96 bits) match the folded/spilled tool-overflow precedent. The writer
+    // verifies exact bytes when an archive already occupies the path.
     let digest = content_sha256_hex(serialized.as_bytes());
     let path = dir.join(format!("{kind}-{}.json", &digest[..24]));
-    // Use atomic temp+fsync+rename via `PlannedArchiveWrite::commit` instead of
-    // bare `fs::write`: a crash mid-write must not leave a truncated asset
-    // that the stub permanently points at. The atomic path only publishes the
-    // target after a fully synced temp file.
     if PlannedArchiveWrite::new(path.clone(), serialized).commit() {
         Some(path)
     } else {
@@ -3077,6 +3138,7 @@ pub(super) fn build_persisted_summary_text(messages: &[Message], max_chars: usiz
     let mut pre_summary_lines: Vec<String> = Vec::new();
     let mut turns: Vec<TurnSummary> = Vec::new();
     let mut current = TurnSummary::default();
+    let session_calls = SessionSnapshotCalls::new(messages);
 
     for message in messages {
         let text = normalize_whitespace(&value_to_string(&message.content));
@@ -3135,6 +3197,15 @@ pub(super) fn build_persisted_summary_text(messages: &[Message], max_chars: usiz
                 }
             }
             "tool" => {
+                if let Some(call) = session_calls.get(message)
+                    && message
+                        .content
+                        .as_str()
+                        .and_then(|text| session_snapshot_source_line(call, text))
+                        .is_some()
+                {
+                    continue;
+                }
                 let h = tool_highlight(&text);
                 if !h.is_empty() {
                     push_unique_limited(&mut current.tool_highlights, h.clone(), 3);

@@ -259,6 +259,11 @@ fn builtin_build_agent_prompt_preserves_end_to_end_behavior_tracing() {
         .expect("build agent should be registered");
     let agent = parse_agent_front_matter(content).unwrap();
 
+    assert!(
+        agent
+            .prompt
+            .contains("agreement is earned by evidence, not insistence")
+    );
     assert!(agent.prompt.contains("Trace behavior before editing"));
     assert!(
         agent

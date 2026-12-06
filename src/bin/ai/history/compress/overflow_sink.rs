@@ -1,5 +1,7 @@
 //! Overflow archives and transactional plans for capped inline note windows.
 
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -24,52 +26,23 @@ impl PlannedArchiveWrite {
         Self { path, content }
     }
 
+    #[cfg(test)]
     pub(super) fn content(&self) -> &str {
         &self.content
     }
 
-    /// Commit a planned archive via a temporary file and rename. Existing targets
-    /// use a length check; metadata failures leave them in place. Concurrent
-    /// writers share the deterministic final path.
+    /// Publish the synced bytes or reuse an existing exact copy. Leave a
+    /// conflicting target untouched, including when another writer publishes first.
     pub(super) fn commit(&self) -> bool {
-        if self.path.is_file() {
-            // Content-addressed reuse checks length, not content integrity.
-            // Legacy bare `fs::write` could leave a truncated file that still
-            // satisfies `exists()` / `is_file()` but is shorter than the expected
-            // content (crash mid-write). That stale partial file must not be
-            // treated as valid, otherwise the stub permanently points at half
-            // content and is never rebuilt (size / content-address check is
-            // skipped). Size check is cheap and catches truncation (partial
-            // write => smaller); same-size corruption is out of scope for this
-            // fast-path and would require a full read/hash.
-            match std::fs::metadata(&self.path) {
-                Ok(meta) if meta.len() == self.content.as_bytes().len() as u64 => {
-                    return true;
-                }
-                Ok(_) => {
-                    // Size mismatch => likely truncated legacy file. Remove so the
-                    // atomic temp+rename below can rebuild. If remove fails
-                    // (e.g. permission), fall through to attempt atomic overwrite
-                    // via `rename` which on Unix replaces the target atomically.
-                    let _ = std::fs::remove_file(&self.path);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    // TOCTOU: file was deleted between is_file() and metadata().
-                    // Fall through to recreate it atomically below.
-                }
-                Err(_) => {
-                    // Can't stat existing file (permission, etc.); assume it is
-                    // usable rather than risking data loss by overwriting.
-                    // Conservative fallback matches previous `return true` behavior.
-                    return true;
-                }
-            }
-            // Recreate missing or size-mismatched targets through the atomic write path.
+        match self.matches_existing_archive() {
+            Ok(matches) => return matches,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return false,
         }
         let Some(parent) = self.path.parent() else {
             return false;
         };
-        if std::fs::create_dir_all(parent).is_err() {
+        if fs::create_dir_all(parent).is_err() {
             return false;
         }
         let Some(file_name) = self.path.file_name().and_then(|name| name.to_str()) else {
@@ -79,23 +52,57 @@ impl PlannedArchiveWrite {
             ".{file_name}.{}.tmp",
             uuid::Uuid::new_v4().simple()
         ));
-        let result = (|| -> std::io::Result<()> {
-            use std::io::Write;
-
-            let mut file = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&temporary)?;
-            file.write_all(self.content.as_bytes())?;
-            file.sync_data()?;
-            std::fs::rename(&temporary, &self.path)
-        })();
-        if result.is_ok() || self.path.is_file() {
-            let _ = std::fs::remove_file(&temporary);
-            return true;
+        let Ok(mut file) = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)
+        else {
+            return false;
+        };
+        let result = file
+            .write_all(self.content.as_bytes())
+            .and_then(|()| file.sync_data());
+        drop(file);
+        // Linking in the same directory publishes a complete file atomically
+        // and fails if a different writer has already claimed the target.
+        let result = result.and_then(|()| fs::hard_link(&temporary, &self.path));
+        let _ = fs::remove_file(&temporary);
+        match result {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                self.matches_existing_archive().unwrap_or(false)
+            }
+            Err(_) => false,
         }
-        let _ = std::fs::remove_file(temporary);
-        false
+    }
+
+    fn matches_existing_archive(&self) -> io::Result<bool> {
+        let expected = self.content.as_bytes();
+        let metadata = fs::symlink_metadata(&self.path)?;
+        if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+            return Ok(false);
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Guard against the target being replaced between stat and open.
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = options.open(&self.path)?;
+        if !file.metadata()?.is_file() {
+            return Ok(false);
+        }
+        let mut buffer = [0; 8 * 1024];
+        for chunk in expected.chunks(buffer.len()) {
+            let actual = &mut buffer[..chunk.len()];
+            file.read_exact(actual)?;
+            if &*actual != chunk {
+                return Ok(false);
+            }
+        }
+        Ok(file.read(&mut buffer[..1])? == 0)
     }
 }
 
@@ -106,6 +113,8 @@ pub(super) fn content_sha256_hex(content: &[u8]) -> String {
         .collect()
 }
 
+const BATCH_SEPARATOR: &str = "\n---\n\n";
+
 pub(super) struct OverflowSink {
     path: PathBuf,
     buffer: String,
@@ -113,10 +122,7 @@ pub(super) struct OverflowSink {
     /// `start_batch`; everything from here on is the stable batch payload used
     /// for sha256 fingerprint dedup in `flush`.
     payload_offset: usize,
-    /// Hex SHA-256 fingerprints of archived payloads, mirrored in a sidecar index.
-    /// Each sink loads the index once rather than scanning the full archive body.
-    /// Entries are recorded after the payload append, so a crash between the two
-    /// costs a duplicate append rather than dropping evidence.
+    /// The sidecar fingerprints select candidates for exact on-disk validation.
     seen_payloads: rustc_hash::FxHashSet<String>,
     seen_payloads_loaded: bool,
 }
@@ -147,11 +153,10 @@ impl OverflowSink {
             // read the file in blocks.
             if !self.path.exists() {
                 self.buffer.push_str(
-                    "# Overflow History Archive\n\nThe content below was moved out of the context window; use the read_file tool to read this file back when earlier context is needed.\n\n---\n\n",
+                    "# Overflow History Archive\n\nThe content below was moved out of the context window; use the read_file tool to read this file back when earlier context is needed.\n",
                 );
-            } else {
-                self.buffer.push_str("\n---\n\n");
             }
+            self.buffer.push_str(BATCH_SEPARATOR);
             self.payload_offset = self.buffer.len();
         }
         if !title.trim().is_empty() {
@@ -233,92 +238,140 @@ impl OverflowSink {
         if self.buffer.is_empty() {
             return false;
         }
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        // Append mode keeps every historical batch forever. Repeated reactive
-        // rescues rebuild the same projection from unchanged canonical history,
-        // so they can re-archive byte-identical truncated-field payloads each
-        // round and grow this file once per round. Dedup consults the
-        // persistent fingerprint index instead of scanning the archive body:
-        // a hit skips the write yet still reports success — callers only rely
-        // on the archived bytes being readable back from file_path(). Index
-        // load failures merely re-enable plain appends, the pre-dedup
-        // behavior.
         let payload_start = self.payload_offset.min(self.buffer.len());
-        let payload = &self.buffer[payload_start..];
+        let payload = &self.buffer.as_bytes()[payload_start..];
         if payload.is_empty() {
             // Only the reusable header/separator is pending.
             return true;
         }
-        if !self.seen_payloads_loaded {
-            self.seen_payloads_loaded = true;
-            let fingerprints = std::fs::read_to_string(self.fingerprint_index_path())
-                .map(|text| {
-                    text.lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(str::to_string)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            self.seen_payloads.extend(fingerprints);
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
         }
-        let digest = content_sha256_hex(payload.as_bytes());
-        if self.seen_payloads.contains(&digest) {
-            // Trust an index hit only if the archive still has nonzero length.
-            // An in-place truncate leaves the file present but empty.
-            let archive_readable = std::fs::metadata(&self.path)
-                .map(|meta| meta.len() > 0)
-                .unwrap_or(false);
-            if archive_readable {
-                return true;
-            }
-            // The archive body vanished or was emptied while the index survived
-            // (external cleanup, move, or truncate of overflow-history.md).
-            // Trusting a stale entry here would report success while skipping
-            // payloads readers can no longer find, so reset the in-memory set
-            // and drop the sidecar; both repopulate from fresh appends below.
-            self.seen_payloads.clear();
-            let _ = std::fs::remove_file(self.fingerprint_index_path());
-        }
-        use std::io::Write;
-        // Append mode: a later compress pass must never wipe what earlier
-        // passes archived. File::create would truncate the file, leaving only
-        // the final pass's batches and degrading long-term memory into
-        // short-term memory across multi-pass sessions.
-        let appended = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| {
-                f.write_all(self.buffer.as_bytes())?;
-                f.sync_data()
-            })
-            .is_ok();
-        if !appended {
+        let Ok(mut archive) = open_append_archive(&self.path) else {
+            return false;
+        };
+        // Hold the same archive lock across validation, append and indexing so
+        // another sink cannot interleave batches or race the deduplication.
+        if archive.lock().is_err() {
             return false;
         }
-        // Record the fingerprint only after the bytes above are durably in the
-        // archive; an index-first ordering could make a crash silently drop
-        // the next identical payload while readers still expect its archived
-        // copy. Best effort: losing an index entry just costs one duplicate
-        // append later.
-        self.seen_payloads.insert(digest.clone());
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.fingerprint_index_path())
-            .and_then(|mut f| {
-                writeln!(f, "{digest}")?;
-                f.sync_data()
-            });
+        if !self.seen_payloads_loaded {
+            self.seen_payloads_loaded = true;
+            let index = fs::read(self.fingerprint_index_path()).unwrap_or_default();
+            self.seen_payloads.extend(
+                index
+                    .split(|byte| *byte == b'\n')
+                    .filter_map(|line| std::str::from_utf8(line).ok())
+                    .map(str::trim)
+                    .filter(|line| {
+                        line.len() == 64 && line.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    })
+                    .map(str::to_owned),
+            );
+        }
+        let digest = content_sha256_hex(payload);
+        if self.seen_payloads.contains(&digest) {
+            match contains_archived_batch(&mut archive, payload) {
+                Ok(true) => return true,
+                // The body may have been lost while the index survived. Append
+                // the complete batch, retaining every byte already on disk.
+                Ok(false) => {}
+                Err(_) => return false,
+            }
+        }
+        if archive
+            .write_all(self.buffer.as_bytes())
+            .and_then(|()| archive.sync_data())
+            .is_err()
+        {
+            return false;
+        }
+        // An index failure only loses a deduplication hint.
+        if self.seen_payloads.insert(digest.clone()) {
+            let _ = append_fingerprint(&self.fingerprint_index_path(), &digest);
+        }
         true
     }
 
     pub(super) fn file_path(&self) -> &Path {
         &self.path
     }
+}
+
+fn open_append_archive(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true).read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("archive target must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn append_fingerprint(path: &Path, digest: &str) -> io::Result<()> {
+    let mut index = open_append_archive(path)?;
+    let mut last = [b'\n'];
+    if index.metadata()?.len() != 0 {
+        index.seek(SeekFrom::End(-1))?;
+        index.read_exact(&mut last)?;
+    }
+    // A torn or malformed final line must not absorb a valid new hint.
+    let prefix = if last[0] == b'\n' { "" } else { "\n" };
+    index.write_all(format!("{prefix}{digest}\n").as_bytes())?;
+    index.sync_data()
+}
+
+/// Scan only after an index hit. Seek from a batch separator to compare the
+/// complete payload without allocating a copy of the growing archive.
+fn contains_archived_batch(archive: &mut File, payload: &[u8]) -> io::Result<bool> {
+    let separator = BATCH_SEPARATOR.as_bytes();
+    let archive_len = archive.metadata()?.len();
+    archive.seek(SeekFrom::Start(0))?;
+    let mut scanned = 0;
+    let mut retained = 0;
+    let mut scan = [0; 8 * 1024];
+    let mut compare = [0; 8 * 1024];
+    while scanned < archive_len {
+        let limit = (archive_len - scanned).min((scan.len() - retained) as u64) as usize;
+        let read = archive.read(&mut scan[retained..retained + limit])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let start = scanned - retained as u64;
+        scanned += read as u64;
+        let end = retained + read;
+        for (i, window) in scan[..end].windows(separator.len()).enumerate() {
+            if window != separator {
+                continue;
+            }
+            let offset = start + (i + separator.len()) as u64;
+            if archive_len - offset < payload.len() as u64 {
+                return Ok(false);
+            }
+            archive.seek(SeekFrom::Start(offset))?;
+            let mut matches = true;
+            for expected in payload.chunks(compare.len()) {
+                let actual = &mut compare[..expected.len()];
+                archive.read_exact(actual)?;
+                if &*actual != expected {
+                    matches = false;
+                    break;
+                }
+            }
+            if matches {
+                return Ok(true);
+            }
+            archive.seek(SeekFrom::Start(scanned))?;
+        }
+        retained = end.min(separator.len() - 1);
+        scan.copy_within(end - retained..end, 0);
+    }
+    Ok(false)
 }
 
 pub(in crate::ai) fn archive_messages_to_overflow(

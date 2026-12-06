@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { webcrypto } = require("node:crypto");
 const html = fs.readFileSync(process.env.ASERVE_TEST_APP_HTML || path.join(__dirname, "app.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 new vm.Script(script);
@@ -107,12 +108,16 @@ function dom() {
       set innerHTML(_html) { assert.fail("Changes must render dynamic content as text"); },
     };
     if (tagName === "input" || tagName === "textarea") element.value = "";
-    element.classList = { toggle(name, force) {
-      const classes = new Set(element.className.split(/\s+/).filter(Boolean));
-      if (force) classes.add(name);
-      else classes.delete(name);
-      element.className = [...classes].join(" ");
-    } };
+    element.classList = {
+      toggle(name, force) {
+        const classes = new Set(element.className.split(/\s+/).filter(Boolean));
+        if (force) classes.add(name);
+        else classes.delete(name);
+        element.className = [...classes].join(" ");
+      },
+      add(name) { this.toggle(name, true); },
+      remove(name) { this.toggle(name, false); },
+    };
     return element;
   }
   const document = node("#document");
@@ -142,7 +147,7 @@ function dom() {
   mount(between('<div id="sessbar"', '<div id="conn">', html));
   mount(`<div id="composer">${between('<textarea id="prompt"', '<button id="sidenote"', html)}</div>`);
   mount(between('<div id="changes"', '<script>', html));
-  for (const id of ["msgs", "info"]) elements.set(id, node("div"));
+  for (const id of ["msgs", "info", "save", "base", "token", "conn", "connstat", "sessfilter", "sessiongrouperror"]) elements.set(id, node("div"));
   return { document, node, $: (id) => elements.get(id) ?? null };
 }
 
@@ -182,9 +187,9 @@ function deferred() {
 }
 async function settle() { await new Promise((resolve) => setImmediate(resolve)); }
 function harness({ phone = false, finePointer = !phone, visualViewport, storage = new Map(),
-  sid = defaultId, list = manifest(), respond, clipboard, execCopy, confirm = () => assert.fail("unexpected confirmation") } = {}) {
+  sid = defaultId, storedConnection = false, list = manifest(), respond, clipboard, execCopy, confirm = () => assert.fail("unexpected confirmation") } = {}) {
   const { document, node, $ } = dom();
-  const window = node("#window"), entries = [{ base: true }], travel = [], calls = [], copied = [];
+  const window = node("#window"), entries = [{ base: true }], travel = [], calls = [], copied = [], notes = [];
   Object.assign(window, { innerWidth: phone ? 390 : 1440, innerHeight: 1000, confirm });
   // The DOM fixture does not resolve CSS, so reflect inline resizing in measured panel bounds.
   const panel = $("changes-panel");
@@ -213,17 +218,19 @@ function harness({ phone = false, finePointer = !phone, visualViewport, storage 
   const resizeMedia = node("#resize-media");
   Object.defineProperty(resizeMedia, "matches", { get: () => finePointer && window.innerWidth >= 701 });
   window.matchMedia = (query) => {
-    if (query === "(max-width: 700px)") return { matches: window.innerWidth <= 700 };
+    if (/^\(max-width:\s*700px\)$/.test(query)) return { matches: window.innerWidth <= 700 };
     assert.equal(query, "(min-width:701px) and (pointer:fine)");
     return resizeMedia;
   };
   const noop = () => {};
   const context = vm.createContext({
-    $, document, window, history, navigator, AbortController, sessionId: sid, store: { base, token },
+    $, document, window, history, navigator, AbortController, crypto: webcrypto, URL, location: { origin: base },
+    sessionId: sid, pendingNew: null, pendingCwd: "", store: { base, token },
     setTimeout(fn, delay) { const id = Symbol(); timers.set(id, { fn, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
     fetch(url, { method = "GET", headers, signal, cache, body }) {
-      const request = { url, path: url.slice(context.store.base.length), method, headers, signal, cache, body };
+      const activeBase = storedConnection ? vm.runInContext("store.base", context) : context.store.base;
+      const request = { url, path: url.slice(activeBase.length), method, headers, signal, cache, body };
       calls.push(request);
       const fallback = request.path === "/info" ? info : request.path.endsWith("/changes/scopes") ? catalog() : list;
       return Promise.resolve(respond?.(request) ?? reply(fallback));
@@ -231,6 +238,7 @@ function harness({ phone = false, finePointer = !phone, visualViewport, storage 
     fillSelect: noop, syncModelTrigger: noop, syncPickTrigger: noop, syncOvrSummary: noop, updateAnswerReference: noop,
     pauseHistoryRetry: noop, abortEvents: noop, updateExecutionModel: noop, ensureTranscriptOwner: noop,
     syncStopButton: noop, restoreDraft: noop, resetQuestionNavigator: noop, restoreSkillPick: noop, restoreTeamPick: noop,
+    note(message, { visible } = {}) { notes.push({ message, visible }); },
     localStorage: {
       getItem: (key) => storage.get(key) ?? null,
       setItem: (key, value) => storage.set(key, String(value)),
@@ -239,6 +247,10 @@ function harness({ phone = false, finePointer = !phone, visualViewport, storage 
     booted: false, infoRetryTimer: null,
   });
   for (const region of [
+    ...(storedConnection ? [between("function normalizeServeBase(", "let lastItems =")] :
+      [script.includes("const changesMissingSessions")
+        ? between("const changesMissingSessions", "const DRAFT_PREFIX")
+        : between("// BEGIN session lifecycle", "// END session lifecycle")]),
     between("function headers(json)", "const esc ="),
     between("function copyCodeText(", "let replyReferenceVersion"),
     between("function skillCharBoundary(chars, i)", "function rankSkillMatches("),
@@ -256,7 +268,8 @@ function harness({ phone = false, finePointer = !phone, visualViewport, storage 
     }
   }
   return {
-    $, context, calls, copied, timers, document, window, history, flushHistory,
+    $, context, calls, copied, notes, timers, document, window, history, flushHistory,
+    evaluate: (code) => vm.runInContext(code, context),
     rows: () => $("changes-files").children.map((item) => item.children[0]),
     commitRows: () => $("changes-commits").children,
     scopeOptions: () => $("changes-scope-options").children,
@@ -1108,6 +1121,19 @@ test("the selected-session button requires the exact /info capability and stops 
   h.flushHistory();
 });
 
+test("a lazy session hides Changes until its first turn persists history", async () => {
+  const h = harness();
+  await h.info();
+  assert.equal(h.$("changesbtn").hidden, false);
+  h.context.pendingNew = defaultId;
+  h.context.syncChangesSession();
+  assert.equal(h.$("changesbtn").hidden, true);
+  h.context.pendingNew = null;
+  h.context.syncChangesSession();
+  assert.equal(h.$("changesbtn").hidden, false);
+  h.flushHistory();
+});
+
 for (const [modifier, key, flags] of [
   ["Ctrl", "i", { ctrlKey: true }],
   ["Cmd", "I", { metaKey: true }],
@@ -1465,6 +1491,612 @@ test("unavailable list errors stay inline and Retry can reveal the empty state",
   assert.equal(h.$("changes-list-status").textContent, "No uncommitted changes");
   assert.equal(h.$("changes-list-retry").hidden, true);
   assert.equal(h.document.activeElement, h.$("changes-refresh"));
+});
+
+for (const [label, error] of [
+  ["the current server message", "session not found"],
+  ["different server wording", "No session history exists for this ID."],
+]) {
+  test(`a session_not_found 404 closes Changes and hides the control with ${label}`, async () => {
+    const h = await opened({
+      respond: ({ path }) => path === listPath() ? reply({ error, code: "session_not_found" }, 404) : undefined,
+    });
+    await settle();
+    assert.equal(h.$("changes").hidden, true);
+    assert.equal(h.$("changesbtn").hidden, true);
+    assert.deepEqual(h.notes, [{
+      message: "This session has no history yet. Send your first message, then open Changes.",
+      visible: true,
+    }]);
+  });
+}
+
+async function openChangesForMissingSession() {
+  let sessionExists = false;
+  const session = { id: defaultId, summary: "Recovered session" };
+  const h = await opened({ respond: ({ path }) => {
+    if (path === listPath() && !sessionExists) return reply({ error: "session not found", code: "session_not_found" }, 404);
+    if (!path.startsWith("/sessions?")) return;
+    const query = new URLSearchParams(path.slice("/sessions?".length)).get("query") || "";
+    const items = sessionExists && session.summary.includes(query) ? [session] : [];
+    const count = String(items.length);
+    return {
+      ...reply(items),
+      headers: new Map([["x-sessions-total", count], ["x-sessions-page-size", count]]),
+    };
+  } });
+  await settle();
+  assert.equal(h.context.pendingNew, null);
+  assert.equal(h.$("changes").hidden, true);
+  assert.equal(h.$("changesbtn").hidden, true);
+
+  wireSessionPages(h);
+  return { ...h, restoreSession() { sessionExists = true; } };
+}
+
+const sessionRow = { id: defaultId, summary: "Recovered session", cwd: "/materialized" };
+const sessionPage = (rows, total = rows.length) => ({
+  ...reply(rows),
+  headers: new Map([["x-sessions-total", String(total)], ["x-sessions-page-size", String(rows.length)]]),
+});
+const sessionMissing = () => reply({ error: "session not found", code: "session_not_found" }, 404);
+
+function wireSessionPages(h, { realSessionBar = false } = {}) {
+  Object.assign(h.context, {
+    sessFilter: "", sessArchivedOnly: false, lastItems: [], sessionActivityItemsBase: null,
+    sessionMarkedFilter: () => false, sessionArchiveFilter: () => "exclude",
+    sessionViewMode: "group",
+    snapshotSessionActivityRevisions: () => new Map(),
+    mergeSessionActivities() {}, renderSessionList() {}, pollSessionActivity() {},
+  });
+  if (realSessionBar) {
+    Object.assign(h.context, {
+      PAGE_ID: "test", lastMsgCount: null, sessionGroupDialogSeq: 0,
+      syncSessionCreationControls() {}, closeSessionGroupDialog() {},
+      setSessionViewMode: (mode) => { h.context.sessionViewMode = mode; },
+      paintSessionGroupActivity() {}, pollSwitchRunningState() {}, stopStaleFollow() {},
+      hideConfirm() {}, loadHistory: async () => {}, loadSessionConfig() {},
+    });
+    for (const region of [
+      between("function sessionTitle(", "\n}", script) + "\n}",
+      between("function sessionMatchesArchive(", "function setSessionArchiveFilter("),
+      between("// Global rows and temporary group pages", "let sessionCreationPending"),
+      between("function orderedSessionGroups(", "function currentSessionGroupId("),
+      between("function sessionGroupTemporaryKey(", "function sessionCreationGroupId("),
+      between("function renderSessionBar(", "async function toggleSessionArchive("),
+      between("async function openHiddenActiveSession(", "function openSelectedSessionRename("),
+      between("function selectSessionListItem(", "// Swap one drawer row title"),
+      between("function resetSessionSearch(", "function setSessionSearch("),
+    ]) vm.runInContext(region, h.context);
+  } else {
+    Object.assign(h.context, {
+      sessionListItem: () => null, sessionGroupPageKey: (id) => id, sessionGroupPages: new Map(),
+      sessionGroupPageEpoch: 0, sessionGroupPageRevealed: () => true, renderSessionBar() {}, orderedSessionGroups: () => [],
+    });
+  }
+  for (const region of [
+    between("async function fetchSessionGroupPage(", "function appendSessionGroupPageControl("),
+    between("let sessionsLoadSeq = 0;", "function syncSessionSearchVisibility("),
+    between("function sessionPageItems(", "// History is append-only"),
+  ]) vm.runInContext(region, h.context);
+}
+
+const cacheSid = "cached-session";
+const workGroup = { id: "work", name: "Work", order: 0, hidden: false };
+const cachedRow = (cwd, fields = {}) => ({
+  id: cacheSid, summary: "Cached session", size_bytes: 1024, cwd, group_id: "work", marked: false, ...fields,
+});
+function wireSessionCache(h, group = workGroup) {
+  wireSessionPages(h, { realSessionBar: true });
+  h.context.executionBase = () => h.evaluate("store.base");
+  h.context.groupFixture = group;
+  h.evaluate("sessionGroups = [groupFixture]; if (typeof sessionGroupsConnection === 'undefined') sessionGroupsBase = store.base; else sessionGroupsConnection = currentSessionConnection();");
+}
+function assertSessionCwd(h, cwd) {
+  assert.equal(h.$("sesscwd").textContent, cwd ? "📁 " + cwd : "");
+  assert.equal(h.$("sesscwd").hidden, !cwd);
+}
+
+test("Session cache: a token switch clears old cwd and keeps a new lazy cwd until confirmation", async () => {
+  const storage = new Map([["serve.session", cacheSid], ["serve.token", token]]);
+  const refresh = deferred();
+  const h = harness({ storage, storedConnection: true, respond: ({ path, headers, method }) => {
+    if (path === "/sessions" && method === "POST") return reply({ id: cacheSid, cwd: "/new-lazy", group_id: "work" });
+    if (path.startsWith("/sessions?")) return headers.Authorization === "Bearer " + token
+      ? sessionPage([cachedRow("/old-cwd")]) : refresh.promise;
+  } });
+  wireSessionCache(h);
+  wireConnectionSave(h);
+  wireGroupCreation(h);
+  h.context.commitExecutionView = () => {};
+  h.context.clearDraft = () => {};
+  await h.info();
+  await h.context.loadSessions({ preserveSelection: true });
+  assertSessionCwd(h, "/old-cwd");
+  h.$("base").value = base;
+  h.$("token").value = "replacement-token";
+  await h.$("save").onclick();
+  assertSessionCwd(h, "");
+  assert.equal(h.context.sessionListItem(cacheSid), null);
+  const creation = h.context.createSessionInGroup("work");
+  await settle();
+  assert.equal(h.evaluate("pendingNew"), cacheSid);
+  assert.equal(h.$("changesbtn").hidden, true);
+  assertSessionCwd(h, "/new-lazy");
+  refresh.resolve(sessionPage([]));
+  await creation;
+  assert.equal(h.evaluate("pendingNew"), cacheSid);
+  assert.equal(h.$("changesbtn").hidden, true);
+  assertSessionCwd(h, "/new-lazy");
+});
+
+test("Session cache: a late mark response cannot update a same-id row from the new token", async () => {
+  const storage = new Map([["serve.session", cacheSid], ["serve.token", token]]);
+  const mark = deferred();
+  const h = harness({ storage, storedConnection: true, respond: ({ path, headers }) => {
+    if (path.endsWith("/mark")) return mark.promise;
+    if (path.startsWith("/sessions?")) return sessionPage([cachedRow(headers.Authorization === "Bearer " + token ? "/old" : "/new")]);
+  } });
+  wireSessionCache(h);
+  wireConnectionSave(h);
+  await h.info();
+  await h.context.loadSessions({ preserveSelection: true });
+  const pending = h.context.toggleSessionMark(h.context.sessionListItem(cacheSid));
+  h.$("base").value = base;
+  h.$("token").value = "replacement-token";
+  await h.$("save").onclick();
+  await h.context.loadSessions({ preserveSelection: true });
+  mark.resolve(reply({ marked: true }));
+  await pending;
+  assert.equal(h.context.sessionListItem(cacheSid).marked, false);
+  assert.equal(h.$("sesstitle").textContent, "Cached session");
+  assertSessionCwd(h, "/new");
+});
+
+test("Session cache: main list confirmation replaces a stale group cwd for a created session", async () => {
+  const groupRefresh = deferred();
+  let groupRequests = 0;
+  const h = harness({ sid: cacheSid, respond: ({ path, method }) => {
+    if (path === "/sessions" && method === "POST") return reply({ id: cacheSid, cwd: "/created", group_id: "work" });
+    if (path.includes("group=work")) return groupRequests++ ? groupRefresh.promise : sessionPage([cachedRow("/old-group")]);
+    if (path.startsWith("/sessions?")) return sessionPage([cachedRow("/confirmed-main")]);
+  } });
+  wireSessionCache(h);
+  wireGroupCreation(h);
+  h.context.commitExecutionView = () => {};
+  h.context.clearDraft = () => {};
+  await h.info();
+  await h.context.loadSessionGroupPage("work");
+  h.context.renderSessionBar();
+  assertSessionCwd(h, "/old-group");
+  const creation = h.context.createSessionInGroup("work");
+  await settle();
+  assert.equal(groupRequests, 2, "the main list has finished, and the group refresh is pending");
+  assert.equal(h.evaluate("pendingNew"), null);
+  assert.equal(h.$("changesbtn").hidden, false);
+  assert.equal(h.context.sessionListItem(cacheSid).cwd, "/confirmed-main");
+  assertSessionCwd(h, "/confirmed-main");
+  groupRefresh.resolve(sessionPage([cachedRow("/fresh-group")]));
+  await creation;
+  assertSessionCwd(h, "/fresh-group");
+});
+
+test("Session cache: a group request cannot roll back a newer main cwd and a fresh group page repaints it", async () => {
+  const oldGroup = deferred();
+  let group = oldGroup.promise;
+  const h = harness({ sid: cacheSid, respond: ({ path }) => {
+    if (path.startsWith("/sessions?")) return path.includes("group=") ? group : sessionPage([cachedRow("/main")]);
+  } });
+  wireSessionCache(h);
+  const old = h.context.loadSessionGroupPage("work");
+  await h.context.loadSessions({ preserveSelection: true });
+  oldGroup.resolve(sessionPage([cachedRow("/stale-group")]));
+  await old;
+  assert.equal(h.context.sessionListItem(cacheSid).cwd, "/main");
+  assertSessionCwd(h, "/main");
+  group = sessionPage([cachedRow("/fresh-group")]);
+  await h.context.loadSessionGroupPage("work");
+  assert.equal(h.context.sessionListItem(cacheSid).cwd, "/fresh-group");
+  assertSessionCwd(h, "/fresh-group");
+});
+
+test("Session cache: opening a hidden active session uses the fresh row and clears the missing confirmation", async () => {
+  const h = harness({ sid: cacheSid, respond: ({ path }) => {
+    if (path === listPath(cacheSid)) return sessionMissing();
+    if (path.startsWith("/sessions?")) return sessionPage([cachedRow(path.includes("group=") ? "/hidden-current" : "/old-main")]);
+  } });
+  const group = { ...workGroup, hidden: true };
+  wireSessionCache(h, group);
+  await h.info();
+  await h.context.loadSessions({ preserveSelection: true });
+  assertSessionCwd(h, "/old-main");
+  h.click("changesbtn");
+  await settle();
+  assert.equal(h.$("changesbtn").hidden, true);
+  await h.context.openHiddenActiveSession(group, { id: cacheSid });
+  assert.equal(h.calls.at(-1).path.includes("include=" + cacheSid), true);
+  assert.equal(h.$("changesbtn").hidden, false);
+  assert.equal(h.context.sessionListItem(cacheSid).cwd, "/hidden-current");
+  assertSessionCwd(h, "/hidden-current");
+});
+
+for (const mainRequestedFirst of [true, false]) {
+  test(mainRequestedFirst
+    ? "Session selection: an older main omission keeps a lazy session confirmed by a group page"
+    : "Session selection: a newer main omission still selects the first listed session", async () => {
+    const omission = deferred();
+    const unrelated = cachedRow("/unrelated", { id: "unrelated", group_id: null });
+    const h = harness({ sid: "", respond: ({ path, method }) => {
+      if (path === "/sessions" && method === "POST") return reply({ id: cacheSid, cwd: "/lazy" });
+      if (path.startsWith("/sessions?")) {
+        return path.includes("group=work") ? sessionPage([cachedRow("/confirmed")]) : omission.promise;
+      }
+    } });
+    wireSessionCache(h);
+    wireComposerCreation(h);
+    Object.assign(h.context, { composerInUse: () => false, persistDraft() {}, pollConfirm() {} });
+    await h.info();
+    assert.equal(await h.context.prepareTurnSession("", base), cacheSid);
+    assert.equal(h.evaluate("pendingNew"), cacheSid);
+    assert.equal(h.$("changesbtn").hidden, true);
+
+    const earlyMain = mainRequestedFirst ? h.context.loadSessions() : null;
+    await h.context.loadSessionGroupPage("work");
+    assert.equal(h.evaluate("pendingNew"), null);
+    assert.equal(h.$("changesbtn").hidden, false);
+    assertSessionCwd(h, "/confirmed");
+
+    const main = earlyMain || h.context.loadSessions();
+    const sources = h.calls.filter(({ path }) => path.startsWith("/sessions?"))
+      .map(({ path }) => path.includes("group=work") ? "group" : "main");
+    assert.deepEqual(sources, mainRequestedFirst ? ["main", "group"] : ["group", "main"]);
+    omission.resolve(sessionPage([unrelated]));
+    assert.equal(await main, true);
+    assert.equal(h.context.lastItems[0], unrelated);
+    assert.equal(h.evaluate("sessionId"), mainRequestedFirst ? cacheSid : unrelated.id);
+    assertSessionCwd(h, mainRequestedFirst ? "/confirmed" : "/unrelated");
+  });
+}
+
+for (const scenario of ["older main", "newer main", "expired view", "previous connection"]) {
+  test("Changes confirmation: " + scenario, async () => {
+    const changes = deferred(), omission = deferred();
+    const row = cachedRow("/retained");
+    const unrelated = cachedRow("/unrelated", { id: "unrelated", group_id: null });
+    let omit = false;
+    const h = harness({ sid: cacheSid, respond: ({ path }) => {
+      if (path === listPath(cacheSid)) return changes.promise;
+      if (path.startsWith("/sessions?")) return omit ? omission.promise : sessionPage([row]);
+    } });
+    wireSessionCache(h);
+    Object.assign(h.context, { composerInUse: () => false, persistDraft() {}, pollConfirm() {} });
+    await h.info();
+    await h.context.loadSessions();
+    assertSessionCwd(h, "/retained");
+
+    const mainFirst = scenario === "older main" || scenario === "expired view";
+    const newConnection = scenario === "previous connection";
+    if (newConnection) {
+      // Give the old connection a higher request number than the new one.
+      await h.context.loadSessions();
+      await h.context.loadSessions();
+    }
+    omit = !newConnection;
+    let main = mainFirst ? h.context.loadSessions() : null;
+    h.click("changesbtn");
+    const read = h.calls.at(-1);
+    assert.equal(read.path, listPath(cacheSid));
+    if (scenario === "expired view") h.click("changes-close");
+    if (newConnection) {
+      h.context.store.token = "replacement-token";
+      h.window.dispatch("storage", { key: "serve.token" });
+      await h.info();
+      await h.context.loadSessions();
+      omit = true;
+    }
+    main ??= h.context.loadSessions();
+    assert.equal(read.signal.aborted, scenario === "expired view" || newConnection);
+
+    changes.resolve(reply(manifest([file("confirmed-file", "confirmed.txt")])));
+    await settle();
+    if (!read.signal.aborted) assert.equal(h.rows()[0].title, "confirmed.txt");
+    else assert.equal(h.rows().length, 0);
+    omission.resolve(sessionPage([unrelated]));
+    assert.equal(await main, true);
+    assert.equal(h.context.lastItems[0], unrelated);
+    assert.deepEqual({
+      id: h.evaluate("sessionId"), cwd: h.$("sesscwd").textContent, panelHidden: h.$("changes").hidden,
+    }, scenario === "older main"
+      ? { id: cacheSid, cwd: "📁 /retained", panelHidden: false }
+      : { id: unrelated.id, cwd: "📁 /unrelated", panelHidden: true });
+  });
+}
+
+function wireComposerCreation(h) {
+  Object.assign(h.context, {
+    pendingImages: [], MAX_LIVE_TURNS: 4, isTurnRunning: () => false, executionState: () => ({ liveCount: 0 }),
+    commitExecutionView() {}, carrySkillPick() {}, carryTeamPick() {}, persistPicks() {}, ensureTeamConfig: async () => true,
+    addMsg() {}, addFold: () => ({ box: { classList: { add() {} } } }), scrollToLatest() {}, shortLine: (line) => line,
+    setPromptValue() {}, clearDraft() {},
+  });
+  for (const name of ["composer cd command", "composer git command", "turn session preparation"]) {
+    vm.runInContext(between("// BEGIN " + name, "// END " + name), h.context);
+  }
+}
+
+function wireConnectionSave(h) {
+  Object.assign(h.context, {
+    executionBase: () => h.evaluate("store.base"),
+    closeSessionGroupDialog() {}, boot: () => h.info(),
+  });
+  vm.runInContext(between("function showStored()", "// Keep only event metadata"), h.context);
+  vm.runInContext(between('  $("save").onclick =', '  $("newbtn").onclick ='), h.context);
+}
+
+function wireGroupCreation(h) {
+  Object.assign(h.context, {
+    sessionCreationPending: null, sessionGroups: [], sessionGroupCollapsed: {}, SESSION_GROUP_COLLAPSED_KEY: "test.groupCollapsed",
+    sessionGroupCollapseKey: (id) => id, syncSessionCreationControls() {}, resetTranscript() {}, persistDraft() {},
+    syncSessionSearchVisibility() {}, loadSessionConfig() {}, loadSessionGroups: async () => {},
+    addMsg(role, message) {
+      if (role === "err") assert.fail(message);
+      return { dataset: {} };
+    },
+  });
+  h.context.resetSessionSearch ||= () => {};
+  vm.runInContext(between("async function createSessionInGroup(", "function sessionListProjection("), h.context);
+}
+
+for (const filtered of [false, true]) {
+  test("Changes lifecycle: a created lazy session materializes during " + (filtered ? "search" : "a selection-preserving refresh"), async () => {
+    let items = [];
+    const h = harness({ sid: "", respond: ({ path, method }) => {
+      if (path === "/sessions" && method === "POST") return reply({ id: defaultId, cwd: "/created" });
+      if (path.startsWith("/sessions?")) return sessionPage(items);
+    } });
+    wireSessionPages(h);
+    wireComposerCreation(h);
+    await h.info();
+    assert.equal(await h.context.prepareTurnSession("", base), defaultId);
+    assert.equal(h.evaluate("pendingNew"), defaultId);
+    assert.equal(h.$("changesbtn").hidden, true);
+    if (filtered) h.context.sessFilter = "Recovered";
+    const options = { preserveSelection: !filtered };
+    await h.context.loadSessions(options);
+    assert.equal(h.evaluate("pendingNew"), defaultId, "an empty page provides no evidence");
+    items = [sessionRow];
+    await h.context.loadSessions(options);
+    assert.equal(h.evaluate("sessionId"), defaultId);
+    assert.equal(h.evaluate("pendingNew"), null);
+    assert.equal(h.evaluate("pendingCwd"), "");
+    assert.equal(h.$("changesbtn").hidden, false);
+  });
+}
+
+for (const entry of ["main", "older", "group"]) {
+  test("Changes lifecycle: a stale " + entry + " page cannot undo a newer missing response", async () => {
+    const oldPage = deferred();
+    let nextPage = oldPage.promise;
+    const h = harness({ respond: ({ path }) => {
+      if (path === listPath()) return sessionMissing();
+      if (path.startsWith("/sessions?")) return nextPage;
+    } });
+    wireSessionPages(h);
+    await h.info();
+    const load = () => {
+      if (entry === "main") return h.context.loadSessions({ preserveSelection: true });
+      if (entry === "group") return h.context.loadSessionGroupPage("test-group");
+      h.evaluate("sessionsHasMore = true; sessionsPageOffset = 12");
+      return h.context.loadOlderSessions();
+    };
+    const old = load();
+    await settle();
+    assert.ok(h.calls.at(-1).path.startsWith("/sessions?"));
+    h.click("changesbtn");
+    await settle();
+    assert.equal(h.$("changesbtn").hidden, true);
+    oldPage.resolve(sessionPage([sessionRow], 40));
+    await old;
+    assert.equal(h.$("changesbtn").hidden, true, "the old page was requested before the 404");
+    nextPage = sessionPage([sessionRow], 40);
+    await load();
+    assert.equal(h.$("changesbtn").hidden, false, "a new page can confirm the session");
+  });
+}
+
+for (const endpoint of ["scopes", "scopes in a plain directory", "commit-message"]) {
+  test("Changes lifecycle: " + endpoint + " closes the panel only for a coded missing session", async () => {
+    let result;
+    const scopes = endpoint !== "commit-message";
+    const list = endpoint === "scopes in a plain directory" ? manifest([], { source: "plain", git_available: false })
+      : scopedManifest(mainScope, [file("staged", "staged.txt", { staged_status: "modified" })]);
+    const h = await opened({ list, respond: ({ path }) => {
+      if (path === scopesPath()) return scopes && result ? result() : reply(catalog(mainScope));
+      if (path.includes("/commit-message?") && result) return result();
+    } }, { features: { changes: true, changes_commit: true } });
+    await settle();
+    if (!scopes) h.click("changes-commit-toggle");
+    const invoke = () => h.click(scopes ? "changes-refresh" : "changes-commit-generate");
+    for (const failure of [
+      () => reply({ error: "session not found" }, 404),
+      () => reply({ message: "Could not read", code: "session_config_unavailable" }, 503),
+      () => Promise.reject(new Error("read failed")),
+    ]) {
+      result = failure;
+      invoke();
+      await settle();
+      assert.equal(h.$("changes").hidden, false);
+      assert.equal(h.$("changesbtn").hidden, false);
+      if (scopes) assert.equal(h.$("changes-scopes-retry").hidden, false);
+      else assert.equal(h.$("changes-commit-generate").disabled, false);
+    }
+    result = scopes ? sessionMissing
+      : () => reply({ message: "session not found", error: "session not found", code: "session_not_found" }, 404);
+    invoke();
+    await settle();
+    assert.equal(h.$("changes").hidden, true);
+    assert.equal(h.$("changesbtn").hidden, true);
+    assert.equal(h.notes.length, 1);
+  });
+}
+
+for (const [name, command] of [
+  ["cd", (h) => h.context.runCdCommand("/cd")],
+  ["git", (h) => h.context.runGitCommand("/git status")],
+  ["turn", (h) => h.context.prepareTurnSession("", base)],
+]) {
+  test("Changes lifecycle: reload preserves the " + name + " creation cwd only on its connection", async () => {
+    const storage = new Map([["serve.token", token]]);
+    const h = harness({ storedConnection: true, storage, respond: ({ path }) => {
+      if (path === "/sessions") return reply({ id: "created", cwd: "/created" });
+      return reply({});
+    } });
+    wireComposerCreation(h);
+    await command(h);
+    assert.equal(h.evaluate("pendingCwd"), "/created");
+    const reloaded = harness({ storedConnection: true, storage });
+    await reloaded.info();
+    assert.equal(reloaded.evaluate("pendingNew"), "created");
+    assert.equal(reloaded.evaluate("pendingCwd"), "/created");
+    assert.equal(reloaded.$("changesbtn").hidden, true);
+    storage.set("serve.token", "different-token");
+    const other = harness({ storedConnection: true, storage });
+    await other.info();
+    assert.equal(other.evaluate("sessionId"), "created");
+    assert.equal(other.evaluate("pendingNew"), null);
+    assert.equal(other.evaluate("pendingCwd"), "");
+    assert.equal(other.$("changesbtn").hidden, false);
+    assert.ok([...storage].every(([key, value]) => key === "serve.token" || !value.includes(token)));
+  });
+}
+
+for (const changed of ["base", "token"]) {
+  test("Changes lifecycle: switching " + changed + " rejects late list and Changes bodies for the same id", async () => {
+    const oldPage = deferred(), oldChanges = deferred();
+    let page = oldPage.promise, changes = oldChanges.promise;
+    const h = harness({ respond: ({ path }) => {
+      if (path === listPath()) return changes;
+      if (path.startsWith("/sessions?")) return page;
+    } });
+    wireSessionPages(h);
+    await h.info();
+    const old = h.context.loadSessions({ preserveSelection: true });
+    h.click("changesbtn");
+    const oldRequest = h.calls.at(-1);
+    h.context.store[changed] += "-new";
+    h.window.dispatch("storage", { key: "serve." + changed });
+    assert.equal(oldRequest.signal.aborted, true);
+    h.flushHistory();
+    await h.info();
+    assert.equal(h.$("changesbtn").hidden, false);
+    changes = sessionMissing();
+    h.click("changesbtn");
+    await settle();
+    assert.equal(h.$("changesbtn").hidden, true);
+    oldPage.resolve(sessionPage([sessionRow]));
+    oldChanges.resolve(sessionMissing());
+    await old;
+    assert.equal(h.$("changesbtn").hidden, true);
+    assert.equal(h.notes.length, 1);
+    h.flushHistory();
+    page = sessionPage([sessionRow]);
+    await h.context.loadSessions({ preserveSelection: true });
+    assert.equal(h.$("changesbtn").hidden, false);
+    changes = sessionMissing();
+    h.click("changesbtn");
+    await settle();
+    assert.equal(h.$("changesbtn").hidden, true);
+    h.context.store[changed] += "-again";
+    h.window.dispatch("storage", { key: "serve." + changed });
+    await h.info();
+    assert.equal(h.$("changesbtn").hidden, false, "the prior connection's missing id must not stick");
+  });
+
+  test("Changes lifecycle: Save invalidates a late group creation when the " + changed + " changes", async () => {
+    const first = deferred(), second = deferred(), storage = new Map([["serve.token", token]]);
+    let creation = first.promise;
+    const h = harness({ storedConnection: true, storage, respond: ({ path, method }) => {
+      if (path === "/sessions" && method === "POST") return creation;
+      if (path.startsWith("/sessions?")) return sessionPage([]);
+    } });
+    Object.assign(h.context, { commitExecutionView() {}, clearDraft() {} });
+    wireSessionPages(h);
+    wireConnectionSave(h);
+    wireGroupCreation(h);
+    await h.info();
+    const old = h.context.createSessionInGroup("work");
+    await settle();
+    h.$("base").value = changed === "base" ? "https://other.example.invalid" : base;
+    h.$("token").value = changed === "token" ? "new-token" : token;
+    await h.$("save").onclick();
+    const infoRequest = h.calls.at(-1);
+    assert.equal(infoRequest.url, h.$("base").value + "/info");
+    assert.equal(infoRequest.headers.Authorization, "Bearer " + h.$("token").value);
+    assert.equal(h.$("connstat").textContent, "stored token: " + h.$("token").value.length + " chars");
+    creation = second.promise;
+    const replacement = h.context.createSessionInGroup("work");
+    await settle();
+    assert.equal(h.calls.filter(({ method }) => method === "POST").length, 2);
+    first.resolve(reply({ id: "shared-id", cwd: "/previous", group_id: "work" }));
+    await old;
+    assert.equal(h.evaluate("pendingNew"), null);
+    second.resolve(reply({ id: "shared-id", cwd: "/replacement", group_id: "work" }));
+    await replacement;
+    assert.equal(h.evaluate("sessionId"), "shared-id");
+    assert.equal(h.evaluate("pendingCwd"), "/replacement");
+    assert.equal(h.$("changesbtn").hidden, true);
+    assert.equal(h.evaluate("selectedSessionMetadata.group_id"), "work");
+    const reloaded = harness({ storedConnection: true, storage });
+    await reloaded.info();
+    assert.equal(reloaded.evaluate("pendingNew"), "shared-id");
+    assert.equal(reloaded.evaluate("pendingCwd"), "/replacement");
+    assert.equal(reloaded.$("changesbtn").hidden, true);
+  });
+}
+
+test("Changes reappears when a missing session returns to the list", async () => {
+  const h = await openChangesForMissingSession();
+  h.restoreSession();
+  assert.equal(await h.context.loadSessions(), true);
+  assert.equal(h.context.changesAvailable(), true);
+  assert.equal(h.$("changesbtn").hidden, false, "the session list refresh should show the Changes button");
+});
+
+test("Changes reappears after a selection-preserving refresh lists the session", async () => {
+  const h = await openChangesForMissingSession();
+  const options = { preserveSelection: true };
+  assert.equal(await h.context.loadSessions(options), true);
+  assert.equal(h.$("changesbtn").hidden, true, "the session is still missing");
+
+  h.restoreSession();
+  assert.equal(await h.context.loadSessions(options), true);
+  assert.equal(h.context.sessionId, defaultId);
+  assert.equal(h.$("changesbtn").hidden, false, "the selection-preserving refresh should show the Changes button");
+});
+
+test("Changes reappears after a filtered refresh lists the session", async () => {
+  const h = await openChangesForMissingSession();
+  h.restoreSession();
+  h.context.sessFilter = "unrelated";
+  assert.equal(await h.context.loadSessions(), true);
+  assert.equal(h.$("changesbtn").hidden, true, "the filtered list did not confirm this session");
+
+  h.context.sessFilter = "Recovered";
+  assert.equal(await h.context.loadSessions(), true);
+  assert.equal(h.context.sessionId, defaultId);
+  assert.equal(h.$("changesbtn").hidden, false, "the filtered refresh should show the Changes button");
+});
+
+test("an uncoded 404 with the old session message stays inline", async () => {
+  const h = await opened({
+    respond: ({ path }) => path === listPath() ? reply({ error: "session not found" }, 404) : undefined,
+  });
+  await settle();
+  assert.equal(h.$("changes").hidden, false);
+  assert.equal(h.$("changesbtn").hidden, false);
+  assert.match(h.$("changes-list-status").textContent, /Changes are unavailable for this session.*session not found/);
+  assert.equal(h.$("changes-list-retry").hidden, false);
+  assert.deepEqual(h.notes, []);
 });
 
 test("409 detail retry fetches a fresh revision rather than resending a stale file request", async () => {

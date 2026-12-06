@@ -9,6 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::ai::history::session_snapshot::SOURCE_PREFIX;
 use crate::ai::history::types::{FOLDED_TOOL_ORIGIN, Message, ROLE_INTERNAL_NOTE};
 use crate::ai::tools::registry::common::{
     ToolPrunePolicy, is_registered_tool_name, tool_history_policy,
@@ -446,12 +447,18 @@ pub(super) fn offload(note: &mut Message, mut meta: FoldProvenance, dir: &Path) 
         .lines()
         .find(|line| line.starts_with("assistant_checkpoint:"))?;
     let mut stub = format!(
-        "compressed_tool_round: {} tool calls (explicitly offloaded; recoverable)\n{COMPRESSED_TOOL_EVIDENCE_MARKER}\nprune_id: {}\n- archive_file_path: {}\n- archive_scope: exact_folded_note_before_explicit_prune\n- source_projection_archive: {}\n{checkpoint}\n",
+        "compressed_tool_round: {} tool calls (explicitly offloaded; recoverable)\n{COMPRESSED_TOOL_EVIDENCE_MARKER}\nprune_id: {}\n- archive_file_path: {}\n- archive_scope: exact_folded_note_before_explicit_prune\n- source_projection_archive: {}\n",
         meta.sources.len(),
         meta.id(),
         path.display(),
         meta.archive_file_path,
     );
+    for source_line in session_snapshot_source_lines(content) {
+        stub.push_str(source_line);
+        stub.push('\n');
+    }
+    stub.push_str(checkpoint);
+    stub.push('\n');
     for source in &meta.sources {
         stub.push_str(&format!("- {} · {}\n", source.id, source.name));
     }
@@ -466,6 +473,13 @@ pub(super) fn offload(note: &mut Message, mut meta: FoldProvenance, dir: &Path) 
     note.content = Value::String(stub);
     note.reasoning_content = Some(encoded);
     Some(freed)
+}
+
+pub(super) fn session_snapshot_source_lines(content: &str) -> impl Iterator<Item = &str> {
+    content
+        .lines()
+        .take_while(|line| !line.starts_with("assistant_checkpoint:"))
+        .filter(|line| line.starts_with(SOURCE_PREFIX))
 }
 
 #[cfg(test)]

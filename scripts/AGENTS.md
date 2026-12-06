@@ -18,15 +18,23 @@ Opt-in prompt-behaviour harness for the `a` agent; rules live in the script
 header (`scripts/prompt_eval.py`). Bait set:
 `scripts/prompt_eval_cases.jsonl`; recorded runs: `scripts/prompt_eval_runs/`.
 
+- The bundled corpus has 48 cases (43 single-turn and 5 two-turn) and takes
+  53 agent turns per round.
 - `--selftest` / `--score` / `--dry-run` / `--compare` are offline (no model
-  calls). `--record` replays each case's prompts (one agent turn per prompt;
-  multi-turn cases spend more), and `--repeat N` runs every case N times. The
-  current bait set of 46 cases needs 49 agent turns per round, so run it
-  deliberately.
-- A run that read the bait set's scoring keys or named its own case is
-  **contaminated** (NOT MEASURABLE — never search the bait set from inside a
-  recorded run); only a nonzero exit code (timeout or crash) marks a run
-  **incomplete** and excluded — an empty transcript with exit 0 is still scored.
+  calls). `--record` uses one agent turn per prompt, and `--repeat N` runs
+  every case N times. `--dry-run` prints the total agent turns for the selection.
+- A run is **contaminated** if arguments of a tool call with a successful or
+  unknown outcome contain a bait path in repo-relative or absolute form or
+  as a directory-qualified suffix. In tool results and the final answer,
+  contamination means a quoted scoring key followed by `:` and a literal
+  value, a quoted scoring key assigned a value with `=`, or a quoted
+  `"id": "<case-id>"` pair for a known case. These content checks cover
+  JSON-escaped text.
+  Contaminated runs are excluded from measurement. A nonzero agent exit code
+  marks a run **incomplete** and excludes it too. An empty transcript with
+  exit 0 is scored.
+- `--record` warns when Git reports bait-set changes and records the selected
+  case file's fingerprint, Git status, and bait-set dirty flag in the manifest.
 - `process_expectations` bounds and the `process` metrics are directional
   cost signals: they warn and never count as violations. `process-simple-edit`
   creates the gitignored `.tmp_prompt_eval_handoff_notes.md` in the worktree it
@@ -50,15 +58,15 @@ the commit that carries its prompts.
 
 1. Baseline: `python3 scripts/prompt_eval.py --record --variant baseline`
 2. Candidate: `python3 scripts/prompt_eval.py --record --variant candidate`
-3. Score both: `python3 scripts/prompt_eval.py --score <run-dir>` (each run
-   prints its `scripts/prompt_eval_runs/<stamp>` directory).
+3. Score both: `python3 scripts/prompt_eval.py --score <run-dir>` using the
+   directory printed by each `--record` invocation.
 4. Compare: `python3 scripts/prompt_eval.py --compare <baseline-dir>
    <candidate-dir>`; add `--fail-on-process-regression` to exit 3 when a
    process metric's mean grows beyond both its absolute and relative slack
    (PROCESS REGRESSION RULE in the script header).
-5. Gate first: `--score --fail-on-violation` must exit 0 (zero hard
-   violations) on the candidate before any process delta is read, and REVIEW
-   items are settled by reading transcripts.
+5. Gate first with `--score <run-dir> --fail-on-violation --fail-on-contamination`.
+   Require zero hard violations and zero contaminated runs before reading process
+   deltas. Settle REVIEW items by reading transcripts.
 
 Process deltas are directional: never claim significance from one repeat — use
 `--repeat` and read the aggregate medians. A lower tool count is not an

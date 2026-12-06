@@ -28,6 +28,7 @@ pub(super) fn lock_task_registry() -> std::sync::MutexGuard<'static, SkipMap<Str
 #[derive(Clone)]
 pub(super) struct RetryableTaskSpec {
     pub(super) session_id: String,
+    pub(super) evidence_history_file: Option<PathBuf>,
     pub(super) owner_pid: u64,
     pub(super) prepared: PreparedSubagentTask,
     pub(super) retry_root: String,
@@ -56,6 +57,8 @@ pub(super) fn register_retry_spec(
         task_id.to_string(),
         RetryableTaskSpec {
             session_id,
+            evidence_history_file: crate::ai::driver::runtime_ctx::try_current()
+                .map(|context| context.app_proto.config.history_file.clone()),
             owner_pid,
             prepared,
             retry_root,

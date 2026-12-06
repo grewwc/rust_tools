@@ -1,6 +1,6 @@
 {
   "name": "session_search",
-  "description": "Find snippets in one session (read-only). Search canonical messages newest first. If slots remain under `max_results`, scan text assets such as overflow archives with limited traversal depth, skipping files whose metadata reports a size above the limit. Matches in model reasoning are labeled 'reasoning' only if the message body does not match. Results are quoted with `| ` prefixes and `<` escaped as `\\u003C`.",
+  "description": "Find quoted snippets in one session (read-only). Search canonical messages newest first. If slots remain under `max_results`, scan size- and depth-bounded text assets such as overflow archives. Each quoted JSON record names its session and canonical index and role, or its asset path. A reasoning match is reported when the message body does not match.",
   "parameters": {
     "type": "object",
     "properties": {

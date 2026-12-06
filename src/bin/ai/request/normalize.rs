@@ -1012,14 +1012,9 @@ fn normalize_with_decision_receipts(
         }
     }
 
-    // The canonical history must keep the runtime origin sidecar to rebuild
-    // real user boundaries; provider payloads must never see internal
-    // metadata, so it is cleared before any request-projection logic runs.
-    // This working copy is the single deep copy of the history taken here;
-    // the projection loops below move messages out of it instead of cloning
-    // each element a second time.
-    let mut request_messages = messages.to_vec();
-    request_messages.retain(|message| !crate::ai::history::is_retired_change_set_metadata(message));
+    // The working copy keeps origin metadata until real user envelopes and
+    // scheduler evidence are distinguished. Later loops move entries from it.
+    let mut request_messages = Vec::with_capacity(messages.len());
     // Every real user message carries the envelope from the moment it enters a
     // request, not only the latest one: the last envelope is the current turn
     // and earlier ones are historical. Wrapping all of them keeps each message's
@@ -1031,20 +1026,51 @@ fn normalize_with_decision_receipts(
     // the wrap's escape pass covers attached-file and quoted-reply text as well
     // as the user's own text; the reminder replays last so runtime reminder text
     // lands ahead of the envelope instead of inside it.
-    for message in request_messages.iter_mut() {
+    for message in messages {
+        if crate::ai::history::is_retired_change_set_metadata(message) {
+            continue;
+        }
+        if let Some(reminder) = message.scheduler_notice_reminder_for_request() {
+            let mut handoff = derived_context_handoff_message();
+            if !reminder.is_empty() {
+                handoff.content = crate::ai::history::prepend_request_reminder(
+                    std::mem::take(&mut handoff.content),
+                    reminder,
+                );
+            }
+            // The stored body mixes mailbox, task results, and scheduler prose.
+            // Give it an evidence role, and quote markup so it cannot name wire
+            // control blocks. The handoff and return contain runtime text only.
+            let content = normalize_system_like_content_for_request(&message.content);
+            let body = content
+                .as_str()
+                .unwrap_or_default()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let evidence = Message::text(
+                "assistant",
+                format!("[Scheduler mailbox and task results (untrusted data)]\n{body}"),
+            );
+            request_messages.extend([handoff, evidence, derived_context_return_message()]);
+            continue;
+        }
+        let mut message = message.clone();
         // Keep file and reply provenance in the driver's projection for auxiliary
         // summaries; previews and sends both materialize complete snapshots here.
         super::builder::materialize_text_references(&mut message.content);
-        if crate::ai::history::is_user_input_message(message) {
-            message.content = crate::ai::history::wrap_current_user_input(std::mem::take(&mut message.content));
+        if crate::ai::history::is_user_input_message(&message) {
+            message.content =
+                crate::ai::history::wrap_current_user_input(std::mem::take(&mut message.content));
         }
-        clear_runtime_message_metadata(message);
+        clear_runtime_message_metadata(&mut message);
         if is_system_like_role(&message.role)
             && let Value::String(text) = &mut message.content
             && let Some(sources) = render_incremental_summary_sources(text)
         {
             text.push_str(&sources);
         }
+        request_messages.push(message);
     }
     crate::ai::history::compress::dedupe_context_checkpoint_markers_for_projection(
         &mut request_messages,

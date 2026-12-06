@@ -2007,18 +2007,43 @@ fn build_skill_turn_guard(
     };
     let mut builder =
         prompt_builder_for_turn(active_agent.as_ref(), skills, &available_tools, &ctx);
-    let quiet_task_wait_resume = crate::ai::tools::task_tools::is_agent_team_mode()
-        && crate::ai::tools::task_tools::is_agent_team_wait_deadline_message(question);
-    if !pure_mode
-        && super::runtime_ctx::is_resume_turn()
-        && !quiet_task_wait_resume
-        && let Some(guidance) = super::process_context::wakeup_task_guidance(
-            question,
-            app.config.agent_team_optimizations().merge_ready_results(),
-            |name| has_tool(&available_tools, name),
-        )
+    let (event_wake, quiet_wait, results_delivered, interrupted) =
+        super::runtime_ctx::SCHEDULER_WAKE
+            .try_with(|wake| {
+                (
+                    wake.event_wake,
+                    wake.quiet_wait,
+                    wake.results_delivered,
+                    wake.interrupted.get(),
+                )
+            })
+            .unwrap_or_default();
+    let quiet_task_wait_resume = quiet_wait && crate::ai::tools::task_tools::is_agent_team_mode();
+    if !pure_mode && super::runtime_ctx::is_resume_turn() && !quiet_task_wait_resume && !interrupted
     {
-        builder.push_labeled(ContextKind::Behavior, "scheduler_wakeup", guidance);
+        if let Some(guidance) =
+            super::process_context::wakeup_task_guidance(results_delivered, |name| {
+                has_tool(&available_tools, name)
+            })
+        {
+            builder.push_labeled(ContextKind::Behavior, "scheduler_wakeup", guidance);
+        }
+        if event_wake {
+            let tool_collection = ["tool_status", "tool_wait"]
+                .into_iter()
+                .filter(|name| has_tool(&available_tools, name))
+                .map(|name| format!("`{name}`"))
+                .collect::<Vec<_>>();
+            if !tool_collection.is_empty() {
+                builder.push(
+                    ContextKind::Behavior,
+                    format!(
+                        "If the scheduler events came from async tool work, use {} to collect results.",
+                        tool_collection.join(" or "),
+                    ),
+                );
+            }
+        }
     }
     // Everything appended below steers a full agent: tool catalogs, project and
     // session context, skill history, persona, and scoped instructions. Pure mode

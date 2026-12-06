@@ -412,6 +412,60 @@ fn repeated_rescue_does_not_duplicate_overflow_batches() {
 }
 
 #[test]
+fn rescue_rearchives_stale_append_index_after_equal_length_replacement() {
+    assert_rescue_rearchives_after_append_damage(|archive, original| {
+        let replaced = archive.replace(original, &"Z".repeat(original.len()));
+        assert_eq!(archive.len(), replaced.len());
+        assert_ne!(archive, replaced);
+        replaced
+    });
+}
+
+#[test]
+fn rescue_rearchives_stale_append_index_after_nonempty_truncation() {
+    assert_rescue_rearchives_after_append_damage(|archive, _| archive[..128].to_owned());
+}
+
+fn assert_rescue_rearchives_after_append_damage(damage: impl FnOnce(&str, &str) -> String) {
+    let dir = overflow_dir("stale-append-body");
+    let original = "A".repeat(20_000);
+    let canonical = vec![
+        msg("user", Value::String(original.clone())),
+        msg("assistant", Value::String("ok".to_string())),
+    ];
+    let rescue = || {
+        let mut projection = canonical.clone();
+        assert!(truncate_last_real_user_message_to_fit(
+            &mut projection,
+            5_000,
+            Some(&dir),
+        ));
+        archived_pointer(projection[0].content.as_str().unwrap())
+    };
+    let path = rescue();
+    let initial = std::fs::read_to_string(&path).unwrap();
+    let (_, payload) = initial.split_once("\n---\n\n").unwrap();
+    assert!(payload.contains(&original));
+    let index_path = format!("{path}.fingerprints");
+    let old_index = std::fs::read(&index_path).unwrap();
+    let damaged = damage(&initial, &original);
+    assert!(!damaged.is_empty() && !damaged.contains(&original));
+    std::fs::write(&path, &damaged).unwrap();
+    assert_eq!(std::fs::read(&index_path).unwrap(), old_index);
+
+    assert_eq!(rescue(), path);
+    let repaired = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        repaired.starts_with(&damaged) && repaired[damaged.len()..].ends_with(payload),
+        "the returned archive pointer must read back the full original batch and preserve prior bytes"
+    );
+    assert_eq!(rescue(), path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
+    assert_eq!(canonical[0].content.as_str(), Some(original.as_str()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn distinct_truncated_payloads_still_append() {
     // Dedup only skips verbatim repeats; genuinely new field content must
     // keep landing in the shared archive.

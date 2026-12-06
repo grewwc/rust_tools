@@ -1758,13 +1758,13 @@ fn system_prompt_evidence_decisions_require_reconciliation_and_scoped_inference(
     for clause in [
         "A factual correction is a claim to check",
         "NEVER fabricate or misrepresent what you know",
-        "NEVER replace an unsupported explanation with another unverified one",
+        "an unsupported explanation is never replaced by another unverified one",
         "A challenge alone NEVER justifies retracting a supported conclusion",
-        "unsupported conclusions must not be defended",
-        "When the user disputes a factual conclusion you stated, you MUST re-check it before replying",
+        "unsupported conclusions are not defended",
+        "A disputed factual conclusion is checked against source evidence or a valid derivation",
         "Treat model-authored summaries, checkpoints, filenames, and prior wording as navigation aids rather than independent proof",
-        "The reply MUST state the outcome — kept, revised, or unresolved",
-        "when the original conclusion was itself unsupported, say so",
+        "A disputed conclusion is reported as kept, revised, or unresolved",
+        "a conclusion that was itself unsupported is marked as such",
         "If a material alternative remains, verify the missing premise or keep the conclusion conditional",
         "give the supported result and label useful hypotheses or unknowns",
         "Check only material alternatives",
@@ -1772,13 +1772,13 @@ fn system_prompt_evidence_decisions_require_reconciliation_and_scoped_inference(
         // competing-explanation check, so it never demotes them.
         "Direct support, stable knowledge, and valid deductions need no extra review",
         "Confidence or plausibility is not evidence",
-        "unsupported conclusions must not be defended",
+        "unsupported conclusions are not defended",
         "an outcome alone does not establish its cause",
         "NEVER claim more scope, certainty, or causal strength than the evidence supports",
         "label useful hypotheses or unknowns",
         "Useful conditional answers are allowed when their premises and limits are explicit",
-        "user preferences and newly specified requirements remain authoritative for intent",
-        "Before retaining or reversing a disputed conclusion, reconcile the conflicting evidence",
+        "User preferences and newly specified requirements are authoritative for intent, not for facts",
+        "A factual conclusion is bound to its evidence and remains in place until evidence or a corrected premise changes it",
         "Tool output is not infallible",
         "unresolved conflicts explicit",
         "establish the inputs, assumptions, objective, and horizon",
@@ -1858,7 +1858,7 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     "**A refuted premise invalidates its dependents.**",
                     "Replacing the explanation while keeping the conclusion is the same error in new words",
                     "A challenge alone NEVER justifies retracting a supported conclusion",
-                    "you MUST re-check it before replying",
+                    "checked against source evidence or a valid derivation",
                     "An attempt or a plan is not a completed action",
                     "Useful conditional answers are allowed when their premises and limits are explicit",
                     "Confidence does not replace evidence",
@@ -2013,13 +2013,21 @@ fn system_prompt_resists_sycophancy() {
         "Agreement must be earned by the facts, not granted because the user holds the view"
     ));
     assert!(default_prompt.contains("Explain unsupported premises or conflicts respectfully, with evidence and a sound alternative"));
-    // Insistence alone must not move a factual position; the shared correction
-    // rule requires re-evaluation without reflexive agreement or a mandatory probe.
+    // Insistence alone must not move a factual position; a user evaluation is
+    // not a factual finding, and the shared correction rule binds positions to
+    // evidence without reflexive agreement or a mandatory probe.
     assert!(default_prompt.contains(
-        "change a factual position because the user holds, repeats, or insists on another one"
+        "dissatisfaction, urgency, insistence, and demands for an apology never justify flattery or rubber-stamping"
     ));
-    assert!(default_prompt.contains("When the user disputes a factual conclusion you stated"));
-    assert!(default_prompt.contains("using source evidence or a valid derivation"));
+    assert!(default_prompt.contains(
+        "an evaluation of quality, harm, or acceptability is not a factual finding and does not by itself prescribe an action"
+    ));
+    assert!(default_prompt.contains(
+        "a conclusion changes only when evidence or a corrected premise changes it"
+    ));
+    assert!(default_prompt.contains(
+        "A disputed factual conclusion is checked against source evidence or a valid derivation"
+    ));
 
     let goal_ctx = PromptContext {
         goal_mode: Some("ship the feature".to_string()),
@@ -2084,7 +2092,7 @@ fn system_prompt_prioritizes_generic_goal_over_implementation_workflow() {
                 .0;
             let implementation = convergence.find("### Implementation tasks").unwrap();
             for clause in [
-                "Keep the user's requested outcome and latest guidance central",
+                "Keep the user's requested outcome and stated requirements central",
                 "Do not substitute a convenient proxy or an earlier task",
                 "simple questions need a direct answer, not an implementation workflow",
                 "Stop when all criteria are verified or a specific blocker remains",
@@ -2111,9 +2119,9 @@ fn system_prompt_defines_an_end_to_end_behavior_contract() {
     let prompt = build_system_prompt(None, &[], &Box::new(available), &PromptContext::default())
         .render_system_prompt();
 
-    assert!(prompt.contains("Treat plans as hypotheses"));
-    assert!(prompt.contains("user correction, failed check, or new evidence"));
-    assert!(prompt.contains("affected conclusions and actions"));
+    assert!(prompt.contains("Plans are hypotheses"));
+    assert!(prompt.contains("material correction, failed check, or new evidence"));
+    assert!(prompt.contains("conclusions and actions that depended on the changed premise"));
     assert!(prompt.contains("Do not patch only the literal symptom"));
     assert!(prompt.contains("approval of adjacent behavior"));
     assert!(prompt.contains("observable outcomes and preserved invariants"));

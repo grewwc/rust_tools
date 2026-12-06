@@ -42,6 +42,9 @@ test("owner regression: adoptComposerSession lands the new session without repla
     carrySkillPick: (from, to) => calls.push(["skills", from, to]),
     carryTeamPick: (from, to, base) => calls.push(["team", from, to, base]),
   });
+  if (stream.script.includes("// BEGIN session lifecycle")) {
+    vm.runInContext(pageSlice("// BEGIN session lifecycle", "// END session lifecycle"), context);
+  }
   vm.runInContext(stream.script.slice(start, end), context);
   assert.equal(context.adoptComposerSession("created", "", "https://serve.test"), true);
   assert.equal(context.sessionId, "created");

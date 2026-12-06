@@ -186,6 +186,7 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
       throw new Error("unexpected request: " + pathname);
     },
   });
+  if (script.includes("// BEGIN session lifecycle")) vm.runInContext(marked("session lifecycle"), context);
   vm.runInContext(marked("execution model"), context);
   vm.runInContext(existingFunction("async function api(", "const esc ="), context);
   vm.runInContext(existingFunction("// Slash-command completion.", "async function loadInfo()"), context);

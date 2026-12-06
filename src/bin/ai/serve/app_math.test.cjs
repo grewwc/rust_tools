@@ -1040,6 +1040,7 @@ test("targeted session delete preserves the open session", async () => {
   const context = vm.createContext({
     lastItems: [{ id: "hi-session", title: "hi" }, { id: "open-session", title: "open" }],
     sessionId: "open-session", pendingNew: null, lastMsgCount: 5, turnRunning: true,
+    store: { base: "https://serve.test" },
     sessionTitle: (s) => s.title,
     api: async (path, options) => { calls.push([path, options]); },
     loadSessions: async () => { sessionsLoaded += 1; },
@@ -1050,6 +1051,7 @@ test("targeted session delete preserves the open session", async () => {
     localStorage: { removeItem: (key) => calls.push(["remove", key]) },
     addMsg: () => {},
   });
+  vm.runInContext(script.slice(script.indexOf("// BEGIN session lifecycle"), script.indexOf("// END session lifecycle")), context);
   vm.runInContext(script.slice(start, end), context);
   await vm.runInContext('deleteSession("hi-session", true)', context);
   assert.equal(calls[0][0], "/sessions/hi-session");

@@ -262,9 +262,14 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Check for a regular session database, preserving unexpected metadata errors.
     pub(in crate::ai) fn session_exists(&self, session_id: &str) -> io::Result<bool> {
         Self::validate_session_id(session_id)?;
-        Ok(self.session_history_file(session_id).is_file())
+        match fs::metadata(self.session_history_file(session_id)) {
+            Ok(metadata) => Ok(metadata.is_file()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     pub(in crate::ai) fn session_history_file(&self, session_id: &str) -> PathBuf {
@@ -2469,6 +2474,30 @@ mod tests {
             std::process::id(),
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn session_exists_distinguishes_missing_from_metadata_errors() {
+        let store = SessionStore::new(&temp_history_file());
+        store.ensure_root_dir().unwrap();
+        fs::write(store.session_history_file("file"), b"").unwrap();
+        fs::create_dir(store.session_history_file("directory")).unwrap();
+        let missing = store.session_exists("missing");
+        let file = store.session_exists("file");
+        let directory = store.session_exists("directory");
+
+        fs::remove_dir_all(store.sessions_root()).unwrap();
+        fs::write(store.sessions_root(), b"").unwrap();
+        let metadata_error = store.session_exists("missing");
+        fs::remove_file(store.sessions_root()).unwrap();
+
+        assert!(!missing.unwrap());
+        assert!(file.unwrap());
+        assert!(!directory.unwrap());
+        assert_eq!(
+            metadata_error.unwrap_err().kind(),
+            std::io::ErrorKind::NotADirectory
+        );
     }
 
     fn checkpoint_marker(path: &std::path::Path) -> Message {

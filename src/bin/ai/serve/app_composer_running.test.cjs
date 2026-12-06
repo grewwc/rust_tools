@@ -264,7 +264,7 @@ function hiddenGroupAgreementHarness(snapshot) {
   }
   c.hiddenGroupSnapshot = snapshot;
   vm.runInContext(`
-    sessionGroupsBase = store.base;
+    sessionGroupsConnection = currentSessionConnection();
     sessionGroups = [{ id: "hidden", name: "Hidden work", order: 0, hidden: true }];
     lastItems = lastItems.map(item => ({ ...item, group_id: item.id === sessionId ? "hidden" : null }));
     sessionGroupTemporaryOpen.set(sessionGroupTemporaryKey("hidden"), false);

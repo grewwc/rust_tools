@@ -1,5 +1,6 @@
 use super::*;
 use crate::ai::driver::turn_runtime::is_evidence_gated_audit_agent;
+use std::collections::VecDeque;
 
 pub(super) fn next_task_id() -> String {
     format!("task_{}", Uuid::new_v4().simple())
@@ -576,7 +577,7 @@ pub(crate) struct SpawnedSubagentTask {
 pub(crate) fn spawn_subagent_kernel_task(
     prepared: &PreparedSubagentTask,
 ) -> Result<SpawnedSubagentTask, String> {
-    spawn_subagent_kernel_task_attempt(prepared, None)
+    spawn_subagent_kernel_task_attempt(prepared, None, VecDeque::new())
 }
 
 /// IPC objects created before `os.spawn` succeeds. Goal encoding or spawn can fail, and no
@@ -607,6 +608,7 @@ impl Drop for PendingTaskIpc {
 pub(super) fn spawn_subagent_kernel_task_attempt(
     prepared: &PreparedSubagentTask,
     retry_of: Option<&str>,
+    mailbox: VecDeque<String>,
 ) -> Result<SpawnedSubagentTask, String> {
     let parent_depth = crate::ai::driver::runtime_ctx::current_subagent_depth();
     let parent_agent_team_mode = is_agent_team_mode();
@@ -691,6 +693,13 @@ pub(super) fn spawn_subagent_kernel_task_attempt(
             None,
             None,
         )?;
+        if !mailbox.is_empty() {
+            // The entries were already admitted as mail. Restore their original
+            // sender labels and order before the scheduler can run this process.
+            os.get_process_mut(pid)
+                .expect("a successful spawn creates a process")
+                .mailbox = mailbox;
+        }
         Ok((parent_pid, pid, result_channel.raw(), completion_futex))
     })?;
     if let Some(ipc) = pending_ipc.as_mut() {

@@ -69,7 +69,15 @@ pub(super) fn execute_task_retry(args: &Value) -> Result<String, String> {
             "task_retry: task_id '{task_id}' has been collected but its backend run is still stopping; wait for it to end before retrying"
         ));
     }
-    let spawned = spawn_subagent_kernel_task_attempt(&record.prepared, Some(&record.retry_root))?;
+    let mailbox = if let Some(history_file) = &record.evidence_history_file
+        && record.prepared.backend.resolve().execution_mode() == ExecutionMode::External
+    {
+        scheduler_mailbox::read_collected(history_file, &record.session_id, task_id)?
+    } else {
+        std::collections::VecDeque::new()
+    };
+    let spawned =
+        spawn_subagent_kernel_task_attempt(&record.prepared, Some(&record.retry_root), mailbox)?;
     Ok(format!(
         "Task retried: retry_of={}, new_task_id={}, pid={}, agent={}, model={}, inherit={}\nThis is a distinct attempt. Collect and integrate both task ids separately.",
         record.retry_root,

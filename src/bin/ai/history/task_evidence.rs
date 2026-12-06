@@ -156,11 +156,27 @@ fn has_report_column(connection: &Connection) -> io::Result<bool> {
     ).map_err(|error| sqlite_error("inspect structured task report column", error))
 }
 
-fn report_json(report: Option<&TaskReportTask>) -> io::Result<Option<String>> {
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredTaskEvidenceReport {
+    #[serde(flatten)]
+    report: TaskReport,
+    /// Offset into the payload saved in the same row. A collector can rebuild
+    /// this suffix if the checkpoint refresh fails after the ledger commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scheduler_mailbox_start: Option<usize>,
+}
+
+fn report_json(
+    report: Option<&TaskReportTask>,
+    scheduler_mailbox_start: Option<usize>,
+) -> io::Result<Option<String>> {
     report
         .map(|task| {
-            serde_json::to_string(&TaskReport::for_task(task.clone()))
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+            serde_json::to_string(&StoredTaskEvidenceReport {
+                report: TaskReport::for_task(task.clone()),
+                scheduler_mailbox_start,
+            })
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
         })
         .transpose()
 }
@@ -222,7 +238,17 @@ pub(in crate::ai) fn record_delivered_task_evidence_with_report(
     evidence: DeliveredTaskEvidence<'_>,
     report: Option<&TaskReportTask>,
 ) -> io::Result<()> {
-    let report = report_json(report)?;
+    record_task_collection(history_file, session_id, evidence, report, None)
+}
+
+pub(in crate::ai) fn record_task_collection(
+    history_file: &Path,
+    session_id: &str,
+    evidence: DeliveredTaskEvidence<'_>,
+    report: Option<&TaskReportTask>,
+    scheduler_mailbox_start: Option<usize>,
+) -> io::Result<()> {
+    let report = report_json(report, scheduler_mailbox_start)?;
     with_store_lock(history_file, session_id, || {
         let connection = open_store(history_file, session_id)?;
         let summary = task_result_summary(evidence.payload);
@@ -275,7 +301,7 @@ pub(in crate::ai) fn record_published_task_evidence_with_report(
     evidence: DeliveredTaskEvidence<'_>,
     report: Option<&TaskReportTask>,
 ) -> io::Result<bool> {
-    let report = report_json(report)?;
+    let report = report_json(report, None)?;
     with_store_lock(history_file, session_id, || {
         let connection = open_store(history_file, session_id)?;
         let updated = connection
@@ -312,9 +338,11 @@ fn decode_task_evidence_report(
     json: &str,
     task_id: &str,
     status: &str,
-) -> Result<TaskReportTask, String> {
-    let mut report: TaskReport =
-        serde_json::from_str(json).map_err(|error| format!("invalid report JSON: {error}"))?;
+) -> Result<(TaskReportTask, Option<usize>), String> {
+    let StoredTaskEvidenceReport {
+        mut report,
+        scheduler_mailbox_start,
+    } = serde_json::from_str(json).map_err(|error| format!("invalid report JSON: {error}"))?;
     if !report.supported() || report.tasks.len() != 1 {
         return Err("unsupported structured task evidence".to_string());
     }
@@ -322,7 +350,7 @@ fn decode_task_evidence_report(
     if task.task_id.as_deref() != Some(task_id) || task.status != status {
         return Err("structured task evidence identity/status mismatch".to_string());
     }
-    Ok(task)
+    Ok((task, scheduler_mailbox_start))
 }
 
 /// Old ledgers have no report column. New terminal metadata is read without interpreting prose.
@@ -336,6 +364,15 @@ pub(in crate::ai) fn read_task_evidence_report(
     session_id: &str,
     task_id: &str,
 ) -> io::Result<Option<TaskReportTask>> {
+    read_task_collection_report(history_file, session_id, task_id)
+        .map(|stored| stored.map(|(report, _)| report))
+}
+
+pub(in crate::ai) fn read_task_collection_report(
+    history_file: &Path,
+    session_id: &str,
+    task_id: &str,
+) -> io::Result<Option<(TaskReportTask, Option<usize>)>> {
     let Some(connection) = open_read_store(history_file, session_id)? else {
         return Ok(None);
     };

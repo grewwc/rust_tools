@@ -491,6 +491,11 @@ pub(crate) mod external_backend_test_support {
         pub(crate) fn captured_prompt(&self) -> String {
             std::fs::read_to_string(format!("{}.prompt", self.script.display())).unwrap()
         }
+
+        pub(crate) fn set_launchable(&self, launchable: bool) {
+            let mode = if launchable { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&self.script, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
     }
 
     impl Drop for PromptCaptureBackend {

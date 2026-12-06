@@ -513,9 +513,7 @@ async fn changes(
     let job = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let store = SessionStore::new(&state.history_file);
-        if !store.session_exists(&id)? {
-            return Err(Failure::Session);
-        }
+        require_session(&store, &id)?;
         let git = Git { deadline };
         match request {
             ChangesRequest::Read(request) => request.respond(git, &state, &store, &id),
@@ -600,6 +598,7 @@ impl Unavailable {
 enum Failure {
     InvalidSessionId,
     Session,
+    SessionMetadata,
     File,
     Cwd,
     UnknownScope,
@@ -650,6 +649,14 @@ enum Failure {
 
 type Result<T> = std::result::Result<T, Failure>;
 
+fn require_session(store: &SessionStore, id: &str) -> Result<()> {
+    match store.session_exists(id) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Session),
+        Err(_) => Err(Failure::SessionMetadata),
+    }
+}
+
 impl From<io::Error> for Failure {
     fn from(_: io::Error) -> Self {
         Self::Git
@@ -667,11 +674,20 @@ impl Failure {
                 "invalid_session_id",
                 "invalid session id",
             ),
-            Self::Session => (
-                StatusCode::NOT_FOUND,
-                "session_not_found",
-                "session not found",
-            ),
+            Self::Session => {
+                return coded(
+                    StatusCode::NOT_FOUND,
+                    "session_not_found",
+                    "session not found",
+                );
+            }
+            Self::SessionMetadata => {
+                return coded(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "session_metadata_unavailable",
+                    "session metadata could not be read",
+                );
+            }
             Self::File => (
                 StatusCode::NOT_FOUND,
                 "change_not_found",
@@ -1132,9 +1148,7 @@ impl Scope {
     }
 
     fn verify(&self, state: &ServeState, store: &SessionStore, id: &str) -> Result<()> {
-        if !store.session_exists(id)? {
-            return Err(Failure::Session);
-        }
+        require_session(store, id)?;
         let (resolved_cwd, cwd) = Self::cwd(state, id, self.cwd_policy)?;
         if cwd != self.session_root || resolved_cwd.as_os_str() != self.resolved_cwd.as_os_str() {
             return Err(Failure::Stale);

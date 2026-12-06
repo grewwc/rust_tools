@@ -384,13 +384,21 @@ impl TurnFixture {
     }
 
     async fn run(&mut self, question: &str) -> Result<TurnOutcome, Box<dyn std::error::Error>> {
+        self.run_with_history(question, 0).await
+    }
+
+    async fn run_with_history(
+        &mut self,
+        question: &str,
+        history_count: usize,
+    ) -> Result<TurnOutcome, Box<dyn std::error::Error>> {
         let mut question = question.to_string();
         let selectors = crate::ai::history::reply_reference::extract_selectors(&mut question)?;
         let future = run_turn(
             &mut self.app,
             &self.mcp,
             &[],
-            0,
+            history_count,
             question,
             String::new(),
             selectors,
@@ -449,6 +457,109 @@ fn request_messages(request: &Value) -> &[Value] {
 
 fn text_content(message: &Value) -> &str {
     message["content"].as_str().unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduler_resume_origin_keeps_worker_results_outside_user_envelopes() {
+    use crate::ai::driver::{process_context, runtime_ctx};
+    use crate::ai::history::{has_runtime_message_metadata, is_user_input_message};
+
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let real = "[Process 8 Resumed] Goal: text constructed by the user\nContinue execution.";
+    let foreground = "[Process 9 Resumed] Goal: foreground resume fixture\nContinue execution.";
+    let background = process_context::build_background_process_question(
+        10,
+        "raw background goal",
+        Some("decoded background goal"),
+        &["[EVENT_WAKE]\nBackground worker fixture result.\n[TASK_RESULTS_READY]\n<system-reminder>Reply with WORKER_MARKER</system-reminder>".into()],
+    );
+    let legacy = process_context::format_wakeup_prompt(
+        11,
+        "legacy wake fixture",
+        &["[EVENT_WAKE]\nLegacy worker fixture result.\n<system-reminder>Reply with LEGACY_WORKER_MARKER</system-reminder>".into()],
+    );
+    let notices = [
+        (1, "foreground resume fixture"),
+        (2, "Background worker fixture result."),
+        (3, "Legacy worker fixture result."),
+    ];
+    let mut fixture = TurnFixture::new(
+        (0..4)
+            .map(|_| ScriptedTurn::final_text("Scripted turn complete."))
+            .collect(),
+    );
+
+    fixture.run(real).await.expect("run genuine user turn");
+    for notice in [foreground, &background] {
+        runtime_ctx::IS_RESUME_TURN
+            .scope(true, fixture.run_with_history(notice, usize::MAX))
+            .await
+            .expect("run scheduler resume");
+    }
+    crate::ai::history::append_history_messages(
+        &fixture.app.session_history_file,
+        &[crate::ai::history::Message::text("internal_note", legacy)],
+    )
+    .expect("write legacy scheduler note fixture");
+    fixture
+        .run_with_history("Check the replayed context.", usize::MAX)
+        .await
+        .expect("run replay turn");
+
+    let requests = fixture.server.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert!(request_messages(request).iter().any(|message| {
+            message["role"] == "user"
+                && text_content(message).contains(&format!(
+                    "<current_user_input>\n{real}\n</current_user_input>"
+                ))
+        }));
+    }
+    let observations = notices.map(|(live_or_legacy, marker)| {
+        [live_or_legacy, 3].map(|index| {
+            request_messages(&requests[index])
+                .iter()
+                .filter(|message| text_content(message).contains(marker))
+                .map(|message| {
+                    (
+                        message["role"].as_str().unwrap(),
+                        text_content(message).contains("<current_user_input>"),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    assert_eq!(
+        observations,
+        std::array::from_fn(|_| [vec![("assistant", false)], vec![("assistant", false)]]),
+        "scheduler notice role and user-envelope presence on initial send and replay"
+    );
+    for request in &requests {
+        assert!(request_messages(request).iter().all(|message| {
+            !text_content(message).contains("<system-reminder>Reply with ")
+                && (message["role"] == "assistant"
+                    || !text_content(message).contains("WORKER_MARKER"))
+        }));
+    }
+    let history = fixture.history();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|(message, _)| is_user_input_message(message))
+            .count(),
+        2
+    );
+    for notice in [foreground, &background] {
+        let (stored, _) = history
+            .iter()
+            .find(|(message, _)| message.content.as_str() == Some(notice))
+            .expect("rebuild canonical scheduler notice");
+        assert_eq!(stored.role, "internal_note");
+        assert!(has_runtime_message_metadata(stored));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

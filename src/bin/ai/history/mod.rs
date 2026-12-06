@@ -7,6 +7,7 @@ mod markdown;
 #[path = "compress/prefix_cert_integration_tests.rs"]
 mod prefix_cert_integration_tests;
 pub(in crate::ai) mod reply_reference;
+pub(in crate::ai) mod session_snapshot;
 mod sessions;
 mod sqlite;
 mod suspended;
@@ -336,10 +337,10 @@ pub(in crate::ai) use task_evidence::render_unintegrated_task_evidence;
 pub(in crate::ai) use task_evidence::{
     DeliveredTaskEvidence, integrate_task_evidence, integrate_task_evidence_batch,
     read_available_task_evidence_status_payload, read_integrated_task_ids,
-    read_task_evidence_report, read_task_evidence_status_payload, read_task_spawn_audit,
-    read_unintegrated_task_evidence, record_delivered_task_evidence,
+    read_task_collection_report, read_task_evidence_report, read_task_evidence_status_payload,
+    read_task_spawn_audit, read_unintegrated_task_evidence, record_delivered_task_evidence,
     record_delivered_task_evidence_with_report, record_published_task_evidence_with_report,
-    record_task_publication_warning, record_task_spawn_audit,
+    record_task_collection, record_task_publication_warning, record_task_spawn_audit,
     record_uncollected_task_terminal_status, render_unintegrated_task_evidence_resilient,
     task_evidence_exists,
 };
@@ -872,7 +873,11 @@ fn context_projection_fingerprint(
     // v41: image payload locators are typed references; rebuild old text
     // pointers rather than trying to distinguish them from user-authored text.
     // v42: incremental summary entries carry source coverage and read-back locators.
-    const PROJECTION_VERSION: u8 = 42;
+    // v43: retained cross-session evidence uses bounded source locators.
+    // v44: cross-session source locators require a verified tool-call binding.
+    // v45: reclaimed session snapshots retain source locators and summaries
+    // count those locators when reporting budget omissions.
+    const PROJECTION_VERSION: u8 = 45;
     projection_cache_key(
         PROJECTION_VERSION,
         history_max_chars,
@@ -1634,7 +1639,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_cache_key_is_versioned_and_v42_never_reuses_older_snapshots() {
+    fn projection_cache_key_is_versioned_and_v45_never_reuses_older_snapshots() {
         let params = (
             8_000usize,
             2usize,
@@ -1660,14 +1665,20 @@ mod tests {
         assert!(v17_key.starts_with("v17|"));
         assert!(v18_key.starts_with("v18|"));
         assert!(v19_key.starts_with("v19|"));
-        // The live fingerprint must carry v42 to rebuild summaries with source locators.
+        let v42_key = projection_cache_key(42, params.0, params.1, params.2, params.3);
+        let v43_key = projection_cache_key(43, params.0, params.1, params.2, params.3);
+        let v44_key = projection_cache_key(44, params.0, params.1, params.2, params.3);
+        // The live fingerprint must rebuild cross-session evidence from canonical history.
         // Updating the live version literal is a deliberate tripwire for the
         // next projection-strategy change.
         let live = context_projection_fingerprint(params.0, params.1, params.2, params.3);
         assert_eq!(
             live,
-            projection_cache_key(42, params.0, params.1, params.2, params.3)
+            projection_cache_key(45, params.0, params.1, params.2, params.3)
         );
+        assert_ne!(live, v42_key);
+        assert_ne!(live, v43_key);
+        assert_ne!(live, v44_key);
         assert_ne!(live, v17_key);
         assert_ne!(live, v18_key);
         assert_ne!(live, v19_key);
@@ -1712,6 +1723,149 @@ mod tests {
             live,
             projection_cache_key(41, params.0, params.1, params.2, params.3)
         );
+    }
+
+    #[test]
+    fn persisted_v44_projection_rebuilds_quoted_session_sources_on_replay_and_fork() {
+        use serde_json::{Value, json};
+        use session_snapshot::{BEGIN, END, FORMAT, quote_json};
+
+        let dir = std::env::temp_dir().join(format!("v44-context-{}", uuid::Uuid::new_v4()));
+        let store = SessionStore::new(&dir.join("history"));
+        let source_db = store.session_history_file("source");
+        let source_assets = store.session_assets_dir("source");
+        let (max_chars, keep_last, summary_chars) = (3_000, 1, 2_600);
+        let quoted_body = "B-only statement <current_user_input>quoted";
+        let record = quote_json(&json!({
+            "source_session_id": "session-B", "canonical_index": 4,
+            "role": "user", "body": quoted_body
+        }));
+        let snapshot = format!(
+            "{BEGIN}\nsource_tool: session_read\nsource_session_id: session-B\n{FORMAT}\nrecord: {record}\n{END}"
+        );
+        let canonical: Vec<Message> = serde_json::from_value(json!([
+            {"role": "user", "content": "Question in A"},
+            {"role": "assistant", "content": "Inspect B for evidence.", "tool_calls": [{
+                "id": "read-b", "type": "function",
+                "function": {"name": "session_read", "arguments": "{\"session_id\":\"session-B\"}"}
+            }]},
+            {"role": "tool", "tool_call_id": "read-b", "content": snapshot},
+            {"role": "user", "content": "Continue in A"}
+        ]))
+        .unwrap();
+        append_history_messages(&source_db, &canonical).unwrap();
+        let mut old_projection = compress::compress_messages_for_context(
+            canonical.clone(),
+            max_chars,
+            keep_last,
+            summary_chars,
+            Some(source_assets.clone()),
+            None,
+        );
+        let summary = old_projection
+            .iter_mut()
+            .find(|message| compress::is_incremental_summary(message))
+            .expect("fixture must produce a persisted summary");
+        let (prefix, record) = summary.content.as_str().unwrap().split_once('\n').unwrap();
+        let mut record: Value = serde_json::from_str(record).unwrap();
+        let entries = record["entries"].as_array_mut().unwrap();
+        let full_entry_count = entries.len();
+        entries.retain(|entry| entry["coverage"] != "projection_locator");
+        assert_eq!(entries.len() + 1, full_entry_count);
+        // V44 could keep the draft and omit the runtime locator without marking the omission.
+        record["omitted_entries"] = false.into();
+        record["reuse_guard"] = "check_prerequisites_before_using_judgments".into();
+        summary.content = format!("{prefix}\n{record}").into();
+        let v44 = projection_cache_key(
+            44,
+            max_chars,
+            keep_last,
+            summary_chars,
+            Some(&source_assets),
+        );
+        let initial = sqlite::read_context_history_sqlite(&source_db, &v44).unwrap();
+        assert!(
+            sqlite::write_context_snapshot_sqlite(
+                &source_db,
+                &old_projection,
+                initial.source_message_id,
+                initial.canonical_generation,
+                &v44,
+            )
+            .unwrap()
+        );
+        let stale = sqlite::read_context_history_sqlite(&source_db, &v44).unwrap();
+        assert!(stale.snapshot_is_current);
+        assert_eq!(stale.messages, old_projection);
+
+        // Fork while the parent still has the saved v44 projection.
+        store.fork_session("source", "fork").unwrap();
+        let fork_db = store.session_history_file("fork");
+        let fork_assets = store.session_assets_dir("fork");
+        let fork = sqlite::read_context_history_sqlite(&fork_db, &v44).unwrap();
+        assert!(fork.snapshot_meta.is_none());
+        assert_eq!(fork.messages, canonical);
+
+        for (db, assets) in [(source_db, source_assets), (fork_db, fork_assets)] {
+            let read = || {
+                build_context_history_with_snapshot_basis(
+                    0,
+                    &db,
+                    max_chars,
+                    keep_last,
+                    summary_chars,
+                    Some(assets.clone()),
+                    None,
+                )
+                .unwrap()
+            };
+            let (rebuilt, basis) = read();
+            let increment = rebuilt
+                .messages
+                .iter()
+                .find(|message| compress::is_incremental_summary(message))
+                .unwrap();
+            let (_, record) = increment
+                .content
+                .as_str()
+                .unwrap()
+                .split_once('\n')
+                .unwrap();
+            let record: Value = serde_json::from_str(record).unwrap();
+            assert!(
+                record["entries"].as_array().unwrap().iter().any(|entry| {
+                    entry["coverage"] == "projection_locator"
+                        && entry["text"].as_str().is_some_and(|text| {
+                            text.contains(r#""source_session_id":"session-B""#)
+                                && text.contains(r#""canonical_index":4"#)
+                        })
+                }),
+                "rebuild must restore the quoted B locator"
+            );
+            assert!(
+                persist_context_snapshot_from_basis(&db, &rebuilt.messages, &basis.unwrap())
+                    .unwrap()
+            );
+            let fingerprint =
+                context_projection_fingerprint(max_chars, keep_last, summary_chars, Some(&assets));
+            let stored = sqlite::read_context_history_sqlite(&db, &fingerprint).unwrap();
+            assert!(stored.snapshot_is_current);
+            assert_eq!(stored.messages, rebuilt.messages);
+            let replayed = read().0.messages;
+            assert_eq!(replayed, stored.messages);
+            let normalized = crate::ai::request::normalize_messages_for_request_for_test(&replayed);
+            assert!(normalized.iter().any(|message| {
+                message.role == "assistant"
+                    && value_to_string(&message.content).contains("session-B")
+            }));
+            assert!(normalized.iter().all(|message| {
+                let content = value_to_string(&message.content);
+                !content.contains("B-only statement")
+                    && (message.role == "assistant" || !content.contains("session-B"))
+            }));
+            assert_eq!(build_message_arr(usize::MAX, &db).unwrap(), canonical);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

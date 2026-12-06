@@ -681,7 +681,8 @@ function sessionIsolationHarness(messages, phone) {
   });
   vm.runInContext(script.slice(script.indexOf("function canSend()"), script.indexOf("// The one send/stop button")), c);
   c.localStorage.removeItem = (key) => h.storage.delete(key);
-  for (const [start, end] of [["// BEGIN session switch", "// END session switch"],
+  for (const [start, end] of [["// BEGIN session lifecycle", "// END session lifecycle"],
+    ["// BEGIN session switch", "// END session switch"],
     ['  $("newbtn").onclick =', '  $("refresh").onclick =']]) {
     vm.runInContext(script.slice(script.indexOf(start), script.indexOf(end, script.indexOf(start))), c);
   }
@@ -3689,6 +3690,7 @@ test("reconnect does not bind input listeners twice and diagnostics never contai
   elements.inputtraceclear = {};
   const context = vm.createContext({
     $: (id) => elements[id], localStorage: { getItem: () => "" }, showStored() {}, syncStopButton() {},
+    store: { token: "" },
     // `wire()` now installs the composer undo history; this test exercises the
     // input trace, so a no-op history keeps the wiring dependency satisfied.
     createPromptHistory: () => ({
@@ -3923,6 +3925,7 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
   });
   if (!realHistory) loadHistoryReader(c);
   for (const [start, end] of [
+    ["// BEGIN session lifecycle", "// END session lifecycle"],
     ["// BEGIN mobile team mode", "async function ensureTeamConfig("],
     ["// BEGIN session config hydration", "// END session config hydration"],
     ["async function persistPicks()", "function fillSelect("],

@@ -1,7 +1,7 @@
 {
   "name": "session_read",
-  "description": "Read another session's messages by ID from session_list (read-only). Digest adds a header with the title, first prompt and checkpoints; raw omits that header. Both truncate long excerpts and overall output. A truncated page may omit the message counts; reduce `limit`. The 'reasoning:' line shows model reasoning, not runtime metadata. Use session_search for bounded asset search.",
-  "first_use_guidance": "Guidance for later session_read calls in this turn:\n- The result does not report the page's index range. Use `from: 0` for the oldest page; lower `limit` if the overall page is truncated.",
+  "description": "Read another session's messages by ID from session_list (read-only). Digest adds a header with the title, first prompt and checkpoints; raw omits that header. Both return quoted JSON records with the source session ID, canonical index, role, and bounded body. The page footer reports the emitted count and next_from. The optional reasoning field holds model reasoning. Use session_search for bounded asset search.",
+  "first_use_guidance": "Guidance for later session_read calls in this turn:\n- Use `from: 0` for the oldest page. The page footer's `next_from` identifies the next canonical index, including after output truncation.",
   "parameters": {
     "type": "object",
     "properties": {

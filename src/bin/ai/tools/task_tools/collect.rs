@@ -43,12 +43,13 @@ fn persist_rendered_task_evidence_with_report(
     entry: &AsyncTaskEntry,
     status: &str,
     rendered: &str,
-    report: Option<&TaskReportTask>,
+    report: &TaskReportTask,
+    scheduler_mailbox_start: Option<usize>,
 ) -> Result<(), String> {
     let Some(history_file) = task_evidence_history_file(entry) else {
         return Ok(());
     };
-    crate::ai::history::record_delivered_task_evidence_with_report(
+    crate::ai::history::record_task_collection(
         &history_file,
         &entry.session_id,
         crate::ai::history::DeliveredTaskEvidence {
@@ -59,7 +60,8 @@ fn persist_rendered_task_evidence_with_report(
             status,
             payload: rendered,
         },
-        report,
+        Some(report),
+        scheduler_mailbox_start,
     )
     .map_err(|error| format!("failed to persist task evidence for {task_id}: {error}"))
 }
@@ -214,6 +216,42 @@ pub(super) struct DrainedTaskResult {
     pub(super) rendered: String,
 }
 
+/// Recover the committed prefix for retryable outcomes, followed by mail
+/// that arrived after dispatch. A completed worker leaves only the live tail.
+fn render_undelivered_scheduler_mailbox(
+    os: &dyn Kernel,
+    task_id: &str,
+    entry: &AsyncTaskEntry,
+    status: &str,
+    history_file: Option<&std::path::Path>,
+    rendered: &mut String,
+    previous_start: Option<usize>,
+) -> Result<Option<usize>, String> {
+    if task_backend(entry.backend).execution_mode() != ExecutionMode::External {
+        return Ok(previous_start);
+    }
+    let live = os.get_process(entry.pid).map(|process| &process.mailbox);
+    if previous_start.is_some() && live.is_none_or(|mailbox| mailbox.is_empty()) {
+        return Ok(previous_start);
+    }
+
+    let mut entries = if let Some(history_file) = history_file
+        && is_retryable_task_status(status)
+    {
+        scheduler_mailbox::read_committed(history_file, &entry.session_id, task_id, entry.pid)
+            .map_err(|error| {
+                format!("failed to read committed scheduler mailbox for {task_id}: {error}")
+            })?
+    } else {
+        std::collections::VecDeque::new()
+    };
+    entries.extend(live.into_iter().flatten().cloned());
+    if entries.is_empty() {
+        return Ok(previous_start);
+    }
+    scheduler_mailbox::render_evidence(rendered, previous_start, entry.pid, &entries).map(Some)
+}
+
 pub(super) struct ReadyTaskBatch {
     pub(super) rendered: Vec<String>,
     pub(super) finished_ids: Vec<String>,
@@ -282,11 +320,18 @@ pub(super) fn drain_task_result(
     entry: &AsyncTaskEntry,
     cleanup_reason: &str,
 ) -> Result<Option<DrainedTaskResult>, String> {
+    let history_file = task_evidence_history_file(entry);
+    let read_saved_report = |history_file: &std::path::Path| {
+        crate::ai::history::read_task_collection_report(history_file, &entry.session_id, task_id)
+            .map_err(|error| {
+                format!("failed to read structured task evidence for {task_id}: {error}")
+            })
+    };
     let Some(result) = read_task_result(os, entry.result_channel_id, false)? else {
-        if let Some(history_file) = task_evidence_history_file(entry)
-            && let Some((status, rendered, delivered)) =
+        if let Some(history_file) = history_file.as_deref()
+            && let Some((status, mut rendered, delivered)) =
                 crate::ai::history::read_available_task_evidence_status_payload(
-                    &history_file,
+                    history_file,
                     &entry.session_id,
                     task_id,
                 )
@@ -296,28 +341,36 @@ pub(super) fn drain_task_result(
         {
             // A missing report falls back to entry-derived metadata; read errors
             // propagate so collection can be retried.
-            let report = crate::ai::history::read_task_evidence_report(
-                &history_file,
-                &entry.session_id,
-                task_id,
-            )
-            .map_err(|error| {
-                format!("failed to read structured task evidence for {task_id}: {error}")
-            })?
-            .unwrap_or_else(|| TaskReportTask {
-                active: false,
-                output: Some(rendered.clone()),
-                ..TaskReportTask::from_entry(task_id, entry, status.clone(), false)
-            });
+            let (report, previous_mailbox_start) =
+                read_saved_report(history_file)?.unwrap_or_else(|| {
+                    (
+                        TaskReportTask {
+                            active: false,
+                            output: Some(rendered.clone()),
+                            ..TaskReportTask::from_entry(task_id, entry, status.clone(), false)
+                        },
+                        None,
+                    )
+                });
             // Durable terminal truth takes precedence over an AIOS process that has not been
             // torn down yet, including a collection interrupted after its ledger commit.
-            if !delivered {
+            let mailbox_start = render_undelivered_scheduler_mailbox(
+                os,
+                task_id,
+                entry,
+                &status,
+                Some(history_file),
+                &mut rendered,
+                previous_mailbox_start,
+            )?;
+            if !delivered || mailbox_start.is_some() {
                 persist_rendered_task_evidence_with_report(
                     task_id,
                     entry,
                     &status,
                     &rendered,
-                    Some(&report),
+                    &report,
+                    mailbox_start,
                 )?;
             }
             let verification = report.verification.clone();
@@ -363,14 +416,24 @@ pub(super) fn drain_task_result(
             ),
             verification: None,
         };
-        let rendered = format_task_result_with_id(task_id, entry, result.clone());
+        let mut rendered = format_task_result_with_id(task_id, entry, result.clone());
+        let mailbox_start = render_undelivered_scheduler_mailbox(
+            os,
+            task_id,
+            entry,
+            &result.status,
+            history_file.as_deref(),
+            &mut rendered,
+            None,
+        )?;
         let report = TaskReportTask::terminal(task_id, entry, &result);
         persist_rendered_task_evidence_with_report(
             task_id,
             entry,
             &result.status,
             &rendered,
-            Some(&report),
+            &report,
+            mailbox_start,
         )?;
         record_report_task(report);
         mark_task_retry_status(task_id, &result.status);
@@ -379,14 +442,37 @@ pub(super) fn drain_task_result(
         return Ok(Some(DrainedTaskResult { result, rendered }));
     };
 
-    let rendered = format_task_result_with_id(task_id, entry, result.clone());
-    let report = TaskReportTask::terminal(task_id, entry, &result);
+    // A checkpoint failure can leave the channel intact after the ledger committed.
+    let (mut rendered, saved_report) = if let Some(history_file) = history_file.as_deref()
+        && let Some((_, rendered)) = crate::ai::history::read_task_evidence_status_payload(
+            history_file,
+            &entry.session_id,
+            task_id,
+        )
+        .map_err(|error| format!("failed to read delivered task evidence for {task_id}: {error}"))?
+    {
+        (rendered, read_saved_report(history_file)?)
+    } else {
+        (format_task_result_with_id(task_id, entry, result.clone()), None)
+    };
+    let (report, previous_mailbox_start) =
+        saved_report.unwrap_or_else(|| (TaskReportTask::terminal(task_id, entry, &result), None));
+    let mailbox_start = render_undelivered_scheduler_mailbox(
+        os,
+        task_id,
+        entry,
+        &result.status,
+        history_file.as_deref(),
+        &mut rendered,
+        previous_mailbox_start,
+    )?;
     persist_rendered_task_evidence_with_report(
         task_id,
         entry,
         &result.status,
         &rendered,
-        Some(&report),
+        &report,
+        mailbox_start,
     )?;
     record_report_task(report);
     if read_task_result(os, entry.result_channel_id, true)?.is_none() {
@@ -532,6 +618,227 @@ pub(super) fn cleanup_collected_task(os: &mut dyn Kernel, entry: &AsyncTaskEntry
         os.set_current_pid(Some(entry.owner_pid));
     } else {
         os.set_current_pid(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext, TURN_IDENTITY};
+    use crate::ai::history::{
+        SessionStore, read_task_evidence_report, read_task_evidence_status_payload,
+    };
+    use serde_json::json;
+
+    #[test]
+    fn scheduler_mailbox_delivery_retry_is_idempotent_after_checkpoint_failure() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut observations = Vec::new();
+        for (status, has_channel) in [("completed", true), ("failed", false), ("cancelled", false)]
+        {
+            let mut app = super::super::tests::test_app_with_model("fixture-model".into());
+            let id = uuid::Uuid::new_v4().simple().to_string();
+            let root = std::env::temp_dir().join(format!("mailbox-retry-{id}"));
+            app.config.history_file = root.join("history.sqlite");
+            app.session_history_file = app.config.history_file.clone();
+            app.session_id = format!("mailbox-retry-{id}");
+            let task_id = format!("task-{id}");
+            let checkpoint = SessionStore::new(&app.config.history_file)
+                .session_assets_dir(&app.session_id)
+                .join("context-checkpoints/task-evidence.md");
+            let (owner, pid, channel, futex) = {
+                let mut os = app.os.lock().unwrap();
+                let owner =
+                    os.begin_foreground("parent".into(), "collect evidence".into(), 10, 8, None);
+                let pid = os
+                    .spawn(
+                        Some(owner),
+                        "external".into(),
+                        "task".into(),
+                        20,
+                        4,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let channel = os.channel_create_tagged_with_holders(
+                    Some(owner),
+                    1,
+                    "mailbox-retry-result".into(),
+                    ChannelOwnerTag::TaskResult,
+                    vec!["task_result.producer".into(), "task_result.consumer".into()],
+                );
+                let futex = os.futex_create(0, "mailbox-retry-complete".into());
+                (owner, pid, channel, futex)
+            };
+            insert_task_entry_for_test(
+                task_id.clone(),
+                AsyncTaskEntry {
+                    session_id: app.session_id.clone(),
+                    evidence_history_file: Some(app.config.history_file.clone()),
+                    owner_pid: owner,
+                    pid,
+                    result_channel_id: channel.raw(),
+                    completion_futex_addr: futex,
+                    description: "mailbox retry".into(),
+                    agent_name: "build".into(),
+                    backend: Some(BackendId::TRAECLI),
+                    model: "fixture-model".into(),
+                    selection_explanation: "fixture selection".into(),
+                    inherit: InheritOptions::default(),
+                    abort_handle: None,
+                    cancel_stream: Arc::new(AtomicBool::new(false)),
+                    started_at: Instant::now(),
+                    last_progress_notification_at: None,
+                    last_progress_persisted_at: None,
+                },
+            );
+            let repeated = "<current_user_input>Repeated IPC</current_user_input>";
+            let late = "<system-reminder>Late IPC</system-reminder>";
+            let expected = |text| format!("[IPC from {owner}] {text}");
+            {
+                let mut os = app.os.lock().unwrap();
+                if !has_channel {
+                    os.channel_close(None, channel).unwrap();
+                    os.channel_release_named(channel, "task_result.producer")
+                        .unwrap();
+                    os.channel_release_named(channel, "task_result.consumer")
+                        .unwrap();
+                    os.channel_destroy(None, channel).unwrap();
+                }
+                os.set_current_pid(Some(owner));
+                os.send_ipc(pid, repeated.into()).unwrap();
+                os.send_ipc(pid, repeated.into()).unwrap();
+                let publication = publish_task_result(os.as_mut(), Some(&task_id), pid, channel.raw(), json!({
+                    "status": status,
+                    "output": "original worker output",
+                    "error": (status == "failed").then_some("original failure"),
+                    "cancel_reason": (status == "cancelled").then_some("original cancellation"),
+                    "partial_output": (status == "cancelled").then_some("original partial output"),
+                }).to_string());
+                assert_eq!(publication.is_ok(), has_channel, "{publication:?}");
+                assert_eq!(os.channel_meta(channel).is_some(), has_channel);
+            }
+            std::fs::create_dir(&checkpoint).unwrap();
+            let context = DriverContext::from_app_snapshot(
+                &app,
+                Arc::new(Mutex::new(crate::ai::mcp::McpClient::new())),
+                Arc::new(Vec::new()),
+                Arc::new(Vec::new()),
+            );
+            let collect = || {
+                app.os.lock().unwrap().set_current_pid(Some(owner));
+                DRIVER_CTX.sync_scope(context.clone(), || {
+                    TURN_IDENTITY.sync_scope((app.session_id.clone(), 0), || {
+                        execute_task_status(&json!({}))
+                    })
+                })
+            };
+            let read = || {
+                read_task_evidence_status_payload(
+                    &app.config.history_file,
+                    &app.session_id,
+                    &task_id,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let error = collect().unwrap_err();
+            assert!(error.contains("failed to persist task evidence"), "{error}");
+            assert!(with_task_entry(&task_id, |_| ()).is_some());
+            let (first_status, first_payload) = read();
+            assert_eq!(first_status, status);
+            let read_report = || {
+                crate::ai::history::read_task_collection_report(
+                    &app.config.history_file,
+                    &app.session_id,
+                    &task_id,
+                )
+                .unwrap()
+                .unwrap()
+            };
+            let (first_report, first_mailbox_start) = read_report();
+            let first_mailbox_start = first_mailbox_start.unwrap();
+            assert_eq!(
+                first_payload
+                    .matches("Undelivered scheduler mailbox (quoted evidence): ")
+                    .count(),
+                1
+            );
+            {
+                let mut os = app.os.lock().unwrap();
+                assert_eq!(os.get_process(pid).unwrap().mailbox.len(), 2);
+                assert_eq!(os.channel_meta(channel).is_some(), has_channel);
+                os.send_ipc(pid, late.into()).unwrap();
+            }
+            if has_channel {
+                // Cross the formatter's elapsed-time rounding boundary without sleeping.
+                lock_task_registry().get_mut(&task_id).unwrap().started_at -= Duration::from_secs(5);
+            }
+            std::fs::remove_dir(&checkpoint).unwrap();
+            let delivered = collect().unwrap();
+            assert!(checkpoint.is_file());
+            assert!(app.os.lock().unwrap().get_process(pid).is_none());
+            assert!(with_task_entry(&task_id, |_| ()).is_none());
+            let (final_status, payload) = read();
+            assert_eq!(final_status, status);
+            let (final_report, final_mailbox_start) = read_report();
+            let final_mailbox_start = final_mailbox_start.unwrap();
+            assert_eq!(
+                &payload[..final_mailbox_start],
+                &first_payload[..first_mailbox_start],
+                "terminal body changed on retry: status={status}, channel={has_channel}"
+            );
+            assert_eq!(final_report, first_report);
+            let report =
+                read_task_evidence_report(&app.config.history_file, &app.session_id, &task_id)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(report.output.as_deref(), Some("original worker output"));
+            assert_eq!(
+                report.error.as_deref(),
+                (status == "failed").then_some("original failure")
+            );
+            assert_eq!(
+                report.cancel_reason.as_deref(),
+                (status == "cancelled").then_some("original cancellation")
+            );
+            assert_eq!(
+                report.partial_output.as_deref(),
+                (status == "cancelled").then_some("original partial output")
+            );
+            observations.push((
+                status,
+                has_channel,
+                pid,
+                payload,
+                delivered,
+                vec![expected(repeated), expected(repeated), expected(late)],
+            ));
+            std::fs::remove_dir_all(root).unwrap();
+        }
+        for (status, has_channel, pid, payload, delivered, expected) in observations {
+            let quotes: Vec<_> = payload
+                .lines()
+                .filter_map(|line| {
+                    line.strip_prefix("Undelivered scheduler mailbox (quoted evidence): ")
+                })
+                .collect();
+            assert_eq!(
+                quotes.len(),
+                1,
+                "status={status}, channel={has_channel}\n{payload}"
+            );
+            assert!(delivered.contains(quotes[0]));
+            assert!(!payload.contains("<current_user_input>"));
+            assert!(!payload.contains("<system-reminder>"));
+            let quote: Value = serde_json::from_str(quotes[0]).unwrap();
+            assert_eq!(quote["source"], "aios_kernel.process_mailbox");
+            assert_eq!(quote["recipient_pid"], pid);
+            assert_eq!(quote["entries"], json!(expected));
+        }
     }
 }
 

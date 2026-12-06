@@ -40,6 +40,7 @@ mod quiet;
 mod recovery;
 mod registry;
 mod report;
+pub(crate) mod scheduler_mailbox;
 mod spawn;
 mod traecli;
 mod traecli_models;

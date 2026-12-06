@@ -3,6 +3,7 @@
 //! Fold earlier `assistant(tool_calls) + accompanying tool` groups in the message
 //! sequence into one `internal_note` stub per group, keeping recent groups verbatim.
 
+use crate::ai::history::session_snapshot::SessionSnapshotCalls;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::path::Path;
@@ -208,6 +209,7 @@ fn plan_tool_call_group_fold(
     messages: &[Message],
     group: &[usize],
     overflow_dir: Option<&Path>,
+    session_calls: &SessionSnapshotCalls,
 ) -> Option<(Message, Vec<PlannedArchiveWrite>)> {
     if group.is_empty() {
         return None;
@@ -236,6 +238,13 @@ fn plan_tool_call_group_fold(
                 return false;
             };
             let text = value_to_string(&message.content);
+            if session_calls
+                .get(message)
+                .and_then(|call| call.snapshot(&text))
+                .is_some()
+            {
+                return true;
+            }
             let already_summarized = !is_non_compressible_tool(&call.function.name)
                 && text.starts_with("tool_output_lines: ");
             !text.trim().is_empty()
@@ -323,20 +332,34 @@ fn plan_tool_call_group_fold(
     ));
     lines.push("evidence:".to_string());
 
+    let source_insert_at = lines.len() - 2;
+    let mut session_sources = Vec::new();
     let mut omitted = 0usize;
     for (index, tc) in tool_calls.iter().enumerate() {
-        let result_text = group
-            .iter()
-            .skip(1)
-            .find_map(|idx| {
-                let m = messages.get(*idx)?;
-                if m.tool_call_id.as_deref() == Some(tc.id.as_str()) {
-                    Some(value_to_string(&m.content))
-                } else {
-                    None
-                }
-            })
+        let result = group.iter().skip(1).find_map(|idx| {
+            let m = messages.get(*idx)?;
+            if m.tool_call_id.as_deref() == Some(tc.id.as_str()) {
+                Some(m)
+            } else {
+                None
+            }
+        });
+        let result_text = result
+            .map(|message| value_to_string(&message.content))
             .unwrap_or_default();
+        if let Some(call) = result.and_then(|message| session_calls.get(message))
+            && let Some(source) =
+                super::tool_overflow::session_snapshot_source_line(call, &result_text)
+        {
+            if !session_sources.contains(&source) {
+                session_sources.push(source);
+            }
+            if !is_preserved_tool_overflow_stub(&result_text) {
+                // The group archive contains the serialized read-only tool result.
+                // Its inline metadata carries the source without quoting a fragment.
+                continue;
+            }
+        }
         // Task recovery locators and modest results remain inline beyond the
         // ordinary recall limit; the group archive retains other omitted output.
         let retain_short_result =
@@ -367,6 +390,7 @@ fn plan_tool_call_group_fold(
     if omitted > 0 {
         lines.push(format!("- ... ({omitted} more tools omitted)"));
     }
+    lines.splice(source_insert_at..source_insert_at, session_sources);
     // Distinguish saved results from the fold-time projection, which may already
     // contain lossy summaries. Neither missing detail nor an unreadable archive
     // authorizes replaying historical tools; new observations are separate work.
@@ -1135,6 +1159,7 @@ pub(super) fn plan_early_tool_groups(
     // exact patch context. Protection ends when a later patch succeeds or the
     // relevant call leaves the projection.
     let pending_patch_paths = collect_pending_patch_paths(messages);
+    let session_calls = SessionSnapshotCalls::new(messages);
 
     let mut out: Vec<Message> = Vec::with_capacity(messages.len());
     let mut folded_groups = 0usize;
@@ -1187,7 +1212,7 @@ pub(super) fn plan_early_tool_groups(
                 continue;
             }
             if let Some((stub, group_archives)) =
-                plan_tool_call_group_fold(messages, &group, overflow_dir)
+                plan_tool_call_group_fold(messages, &group, overflow_dir, &session_calls)
             {
                 out.push(stub);
                 archives.extend(group_archives);

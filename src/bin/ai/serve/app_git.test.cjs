@@ -115,6 +115,7 @@ function harness({ sid = "s1", images = [], respond } = {}) {
     loadInfo: async () => {}, loadSessions: async () => {}, loadSessionConfig: async () => {},
   });
   for (const code of [
+    marked("session lifecycle"),
     between("// BEGIN execution model", "// END execution model"),
     between("function canSend()", "// The one send/stop button"),
     between("function headers(", "const esc ="),

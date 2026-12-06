@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use crate::ai::history::session_snapshot::SessionSnapshotCalls;
 use crate::ai::history::{
     Message, is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
     last_real_user_index,
@@ -196,6 +197,28 @@ fn render_reply_summary(message: &Message, parts: &[Value], max_chars: usize) ->
     out
 }
 
+pub(super) fn session_snapshot_source_lines(
+    message: &Message,
+    calls: &SessionSnapshotCalls,
+) -> Vec<String> {
+    let Some(text) = message.content.as_str() else {
+        return Vec::new();
+    };
+    if message.role == "tool" {
+        return calls
+            .get(message)
+            .and_then(|call| super::tool_overflow::session_snapshot_source_line(call, text))
+            .into_iter()
+            .collect();
+    }
+    if super::folded_prune::provenance(message).is_some() {
+        return super::folded_prune::session_snapshot_source_lines(text)
+            .map(str::to_owned)
+            .collect();
+    }
+    Vec::new()
+}
+
 pub(in crate::ai) fn render_summary_message(message: &Message, max_chars: usize) -> String {
     if is_side_note_message(message) {
         let rendered = format!(
@@ -327,23 +350,27 @@ pub(in crate::ai) fn build_summary_history_input(messages: &[Message], max_chars
 
     let last_index = messages.len().saturating_sub(1);
     let latest_user = last_real_user_index(messages);
+    let session_calls = SessionSnapshotCalls::new(messages);
     let mut candidates: Vec<(usize, usize, String, bool)> = messages
         .iter()
         .enumerate()
         .map(|(index, message)| {
             let side_note = is_side_note_message(message);
-            let raw = render_summary_message(
-                message,
-                if side_note {
-                    max_chars
-                } else {
-                    if has_reply_references(message) || latest_user == Some(index) {
-                        max_chars.min(SUMMARY_MESSAGE_MAX_CHARS)
-                    } else {
-                        SUMMARY_MESSAGE_MAX_CHARS
-                    }
-                },
-            );
+            let cap = if side_note {
+                max_chars
+            } else if has_reply_references(message) || latest_user == Some(index) {
+                max_chars.min(SUMMARY_MESSAGE_MAX_CHARS)
+            } else {
+                SUMMARY_MESSAGE_MAX_CHARS
+            };
+            let source = session_calls.get(message).and_then(|call| {
+                super::tool_overflow::session_snapshot_source_line(call, message.content.as_str()?)
+            });
+            let raw = if let Some(source) = source {
+                format!("### TOOL (quoted session snapshot locator)\n\n{source}")
+            } else {
+                render_summary_message(message, cap)
+            };
             let lower = raw.to_ascii_lowercase();
             let is_recent = last_index.saturating_sub(index) < 8;
             let is_priority_role = is_user_input_message(message)

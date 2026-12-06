@@ -45,7 +45,10 @@ function harness({ sessionId = "s1", images = [], items = [], respond } = {}) {
     localStorage: { setItem: () => {} },
   });
   const code = script.slice(script.indexOf("const CD_LINE_RE"), script.indexOf("async function send()"));
+  context.sessionListItem = (id) => context.lastItems.find((item) => item.id === id);
+  context.sessionMetadataRows = (id) => context.lastItems.filter((item) => item.id === id);
   vm.runInContext(script.slice(script.indexOf("// BEGIN execution model"), script.indexOf("// END execution model")), context);
+  vm.runInContext(script.slice(script.indexOf("// BEGIN session lifecycle"), script.indexOf("// END session lifecycle")), context);
   vm.runInContext(code, context);
   return {
     calls,

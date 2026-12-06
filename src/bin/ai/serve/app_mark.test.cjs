@@ -220,6 +220,9 @@ function harness({ phone = false, sid = "open-session", items = sessions(), cach
     addMsg: (...args) => messages.push(args), note: (text) => messages.push(text),
   });
   vm.runInContext(between("// BEGIN execution model", "const executionModel ="), context);
+  if (script.includes("// BEGIN session lifecycle")) {
+    vm.runInContext(between("// BEGIN session lifecycle", "// END session lifecycle"), context);
+  }
   vm.runInContext(between("function headers(", "const esc ="), context);
   vm.runInContext(between("function sessionTitle(s)", "// Phone drawer floats"), context);
   vm.runInContext(between("function renderSessionBar()", "// History is append-only"), context);

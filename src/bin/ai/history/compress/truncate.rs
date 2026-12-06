@@ -3,9 +3,10 @@
 
 use super::tool_overflow::{
     TOOL_RESULT_FOLD_MIN_CHARS, build_preserved_tool_overflow_stub_with_archive,
-    task_evidence_review_lines,
+    build_session_snapshot_pointer, task_evidence_review_lines,
 };
 use super::*;
+use crate::ai::history::session_snapshot::{SessionSnapshotCall, SessionSnapshotCalls};
 use crate::commonw::{FastMap, FastSet};
 
 fn mutable_content_can_truncate(
@@ -203,6 +204,7 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
     // history each time makes a large session quadratic in its own bytes.
     let mut counts = MessageFieldCounts::collect(messages);
     let mut dialogue = RecentDialogue::new(messages, max_chars);
+    let session_calls = SessionSnapshotCalls::new(messages);
     for include_protected in [false, true] {
         if include_protected && !allow_protected_fallback {
             break;
@@ -276,6 +278,7 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
             };
             let reduce_by = excess.min(reducible).max(1);
             let message_chars_before = message_billable_chars(&messages[message_index]);
+            let session_call = session_calls.get(&messages[message_index]);
             let outcome = truncate_mutable_field_with_policy(
                 &mut messages[message_index],
                 field,
@@ -283,6 +286,7 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
                 overflow_dir,
                 FieldArchivePolicy::BestEffort,
                 allow_protected_fallback,
+                session_call,
             );
             if outcome != FieldTruncateOutcome::Truncated {
                 // A fixed marker / archive path may already be the smallest
@@ -393,6 +397,7 @@ pub(in crate::ai) fn emergency_cap_messages_to_fit(
     minimize_truncated_previews_for_hard_budget(messages, overflow_dir, protected_tool_call_ids);
     let mut truncated_any = false;
     let dialogue = RecentDialogue::new(messages, max_chars);
+    let session_calls = SessionSnapshotCalls::new(messages);
     for (index, message) in messages.iter_mut().enumerate() {
         if is_system_like_role(&message.role) || message.role == "user" {
             continue;
@@ -411,6 +416,7 @@ pub(in crate::ai) fn emergency_cap_messages_to_fit(
             && !super::dedup::is_dedup_tool_stub(&message.content)
             && content_chars > per_field_cap
         {
+            let session_call = session_calls.get(message);
             truncated_any |= truncate_mutable_field_with_policy(
                 message,
                 MutableMessageField::Content,
@@ -418,6 +424,7 @@ pub(in crate::ai) fn emergency_cap_messages_to_fit(
                 overflow_dir,
                 FieldArchivePolicy::BestEffort,
                 true,
+                session_call,
             )
             .truncated();
         }
@@ -707,6 +714,7 @@ pub(in crate::ai) fn truncate_mutable_field(
         overflow_dir,
         archive_policy,
         false,
+        None,
     )
     .truncated()
 }
@@ -765,6 +773,7 @@ fn truncate_mutable_field_with_policy(
     overflow_dir: Option<&Path>,
     archive_policy: FieldArchivePolicy,
     allow_small_tool_results: bool,
+    session_call: Option<&SessionSnapshotCall>,
 ) -> FieldTruncateOutcome {
     // The archive path can be derived directly from overflow_dir (same source
     // as OverflowSink::new), so size the stub against that path first and do
@@ -793,6 +802,22 @@ fn truncate_mutable_field_with_policy(
             };
             let original_chars = text.chars().count();
             let target = original_chars.saturating_sub(reduce_by).max(160);
+            if let Some(snapshot) = session_call.and_then(|call| call.snapshot(&text)) {
+                let build_stub =
+                    |path: &str| build_session_snapshot_pointer(Path::new(path), &snapshot);
+                let Some(path_hint) = archive_path_hint.as_deref() else {
+                    return FieldTruncateOutcome::NoProgress;
+                };
+                if build_stub(path_hint).chars().count() >= original_chars {
+                    return FieldTruncateOutcome::NoProgress;
+                }
+                let Some(path) = archive_truncated_field_to_overflow(message, field, overflow_dir)
+                else {
+                    return FieldTruncateOutcome::archive_dependent(overflow_dir);
+                };
+                field.replace_content_text(message, build_stub(&path));
+                return FieldTruncateOutcome::Truncated;
+            }
             let task_review_lines = if message.role == "tool" {
                 task_evidence_review_lines(&text)
             } else {

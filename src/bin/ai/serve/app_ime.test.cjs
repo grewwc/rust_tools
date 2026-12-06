@@ -23,11 +23,14 @@ const restoreSrc = script.slice(
   script.indexOf("function clearDraft("),
 );
 const loadSessionsSrc = script.slice(
+  script.indexOf("// BEGIN session lifecycle"),
+  script.indexOf("// END session lifecycle"),
+) + script.slice(
   script.indexOf("let sessMarkedOnly = false;"),
   script.indexOf("function setSessionMarkedFilter("),
 ) + script.slice(
-  script.indexOf("// BEGIN session activity"),
-  script.indexOf("// END session activity"),
+  script.indexOf("let sessArchivedOnly = false;"),
+  script.indexOf("function setSessionArchiveFilter("),
 ) + script.slice(
   script.indexOf("let sessionsLoadSeq = 0;"),
   script.indexOf("// History is append-only"),
@@ -148,6 +151,16 @@ function makeContext(extra) {
   return context;
 }
 
+function wireSessionLoader(context, sid) {
+  Object.assign(context, {
+    lastItems: [], pendingNew: null, pendingCwd: "", sessionId: sid, turnRunning: false, sessFilter: "",
+    sessionGroupPages: new Map(),
+    sessionListItem: () => null, snapshotSessionActivityRevisions: () => new Map(),
+    mergeSessionActivities() {}, pollSessionActivity() {},
+  });
+  vm.runInContext(loadSessionsSrc, context);
+}
+
 function run(context, code) {
   return vm.runInContext(code, context);
 }
@@ -258,9 +271,7 @@ test("an automatic session switch does not replace the composer's text", async (
     loadSessionConfig: async () => {},
     resetPicks: () => {},
   });
-  vm.runInContext(script.slice(script.indexOf("function executionBase()"), script.indexOf("function executionState(")), context);
-  vm.runInContext(loadSessionsSrc, context);
-  vm.runInContext("let lastItems = []; let pendingNew = ''; let sessionId = 'gone'; let turnRunning = false; let sessFilter = '';", context);
+  wireSessionLoader(context, "gone");
 
   // The composer has focus: the user is typing, so no automatic switch.
   context.document.activeElement = context.prompt;
@@ -297,14 +308,12 @@ test("desktop session loading fetches only the bounded newest page", async () =>
     loadSessionConfig: async () => {},
     resetPicks: () => {},
   });
-  vm.runInContext(script.slice(script.indexOf("function executionBase()"), script.indexOf("function executionState(")), context);
-  vm.runInContext(loadSessionsSrc, context);
-  vm.runInContext("let lastItems = []; let pendingNew = ''; let sessionId = 's-51'; let turnRunning = false; let sessFilter = '';", context);
+  wireSessionLoader(context, "s-51");
 
   await run(context, "loadSessions()");
 
   assert.deepEqual(urls, [
-    "/sessions?newest=true&limit=12&offset=0&include=s-51",
+    "/sessions?newest=true&limit=12&offset=0&include=s-51&archived=exclude",
   ]);
   assert.equal(renders[0].length, 12, "the first bounded batch was not rendered immediately");
   assert.deepEqual(renders.at(-1), sourceItems.slice(0, 12).map((item) => item.id));
@@ -318,7 +327,7 @@ test("desktop session loading falls back when an older daemon ignores offset", a
     store: { base: "https://serve.test" },
     api: async (url) => {
       urls.push(url);
-      const items = url === "/sessions" ? sourceItems.slice() : sourceItems.slice(0, 50);
+      const items = url === "/sessions?archived=exclude" ? sourceItems.slice() : sourceItems.slice(0, 50);
       return { json: async () => items };
     },
     switchSession: () => {},
@@ -330,15 +339,13 @@ test("desktop session loading falls back when an older daemon ignores offset", a
     loadSessionConfig: async () => {},
     resetPicks: () => {},
   });
-  vm.runInContext(script.slice(script.indexOf("function executionBase()"), script.indexOf("function executionState(")), context);
-  vm.runInContext(loadSessionsSrc, context);
-  vm.runInContext("let lastItems = []; let pendingNew = ''; let sessionId = 's-51'; let turnRunning = false; let sessFilter = '';", context);
+  wireSessionLoader(context, "s-51");
 
   await run(context, "loadSessions()");
 
   assert.deepEqual(urls, [
-    "/sessions?newest=true&limit=12&offset=0&include=s-51",
-    "/sessions",
+    "/sessions?newest=true&limit=12&offset=0&include=s-51&archived=exclude",
+    "/sessions?archived=exclude",
   ]);
   assert.deepEqual(renders.at(-1), sourceItems.map((item) => item.id).reverse());
 });

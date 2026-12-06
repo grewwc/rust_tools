@@ -281,6 +281,7 @@ test("a pending visibility mutation cannot update a newly selected server", asyn
   const mutation = h.dispatch(action(row, "Hide from sidebar"), "click").done;
   h.context.store.base = "https://other.test";
   await h.context.loadSessionGroups();
+  await h.context.loadSessions({ preserveSelection: true });
   pending.resolve(response({ hidden: true }));
   await mutation;
   assert.ok(h.row("open-session"));

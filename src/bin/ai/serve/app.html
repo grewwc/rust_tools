@@ -2437,9 +2437,28 @@ function normalizeServeBase(value) {
   } catch (_) {}
   return base;
 }
+const SERVE_TOKEN_PREFIX = "serve-token-v1:";
+function readServeCredential() {
+  const value = localStorage.getItem("serve.token") || "";
+  if (value.startsWith(SERVE_TOKEN_PREFIX)) {
+    try {
+      const { id, token } = JSON.parse(value.slice(SERVE_TOKEN_PREFIX.length));
+      if (typeof id === "string" && /^[0-9a-f]{32}$/.test(id) && typeof token === "string") return { id, token };
+    } catch (_) {}
+  }
+  return { id: "", token: value };
+}
+function writeServeCredential(token) {
+  // Keep the opaque id with the existing credential, so replacing that
+  // credential also invalidates any pending session saved under its old id.
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  localStorage.setItem("serve.token", SERVE_TOKEN_PREFIX + JSON.stringify({ id, token }));
+  return id;
+}
 const store = {
   get base() { return normalizeServeBase(localStorage.getItem("serve.base")) || location.origin; },
-  get token() { return localStorage.getItem("serve.token") || ""; },
+  get credential() { return readServeCredential(); },
+  get token() { return this.credential.token; },
 };
 let sessionId = localStorage.getItem("serve.session") || "";
 const DRAFT_PREFIX = "serve.draft.";
@@ -2452,6 +2471,98 @@ let pendingNew = null;
 // The cwd reported by POST /sessions for a lazy id: it is not in /sessions
 // yet, so the session bar reads this value until the first turn persists it.
 let pendingCwd = "";
+
+// BEGIN session lifecycle
+const PENDING_SESSION_KEY = "serve.pendingSession";
+let sessionConnection = null, sessionConnectionSeq = 0;
+function currentSessionConnection() {
+  const base = store.base, credential = store.credential, token = credential?.token ?? store.token;
+  const credentialId = credential?.id || "";
+  if (sessionConnection?.base === base && sessionConnection.token === token &&
+      sessionConnection.credentialId === credentialId) return sessionConnection;
+  sessionConnection = { base, token, credentialId, seq: ++sessionConnectionSeq, generation: 0, pendingGeneration: 0,
+    missing: new Map(), confirmed: new Map(), rowGenerations: new WeakMap() };
+  pendingNew = null;
+  pendingCwd = "";
+  try {
+    const saved = readPendingSession(sessionConnection);
+    if (saved && saved.id === sessionId) {
+      pendingNew = saved.id;
+      pendingCwd = typeof saved.cwd === "string" ? saved.cwd : "";
+    }
+  } catch (_) {}
+  return sessionConnection;
+}
+function readPendingSession(connection) {
+  if (!connection.credentialId) return null;
+  const saved = JSON.parse(localStorage.getItem(PENDING_SESSION_KEY) || "null");
+  return saved?.base === connection.base && saved.credentialId === connection.credentialId ? saved : null;
+}
+function setPendingSession(id, cwd) {
+  const connection = currentSessionConnection();
+  const changed = pendingNew !== id;
+  if (changed) connection.pendingGeneration = ++connection.generation;
+  pendingNew = id;
+  pendingCwd = typeof cwd === "string" ? cwd : "";
+  try {
+    if (!connection.credentialId) connection.credentialId = writeServeCredential(connection.token || "");
+    localStorage.setItem(PENDING_SESSION_KEY, JSON.stringify({
+      base: connection.base, credentialId: connection.credentialId, id, cwd: pendingCwd,
+    }));
+  } catch (_) {}
+  if (changed && id === sessionId && typeof syncChangesSession === "function") syncChangesSession();
+}
+function clearPendingSession(id) {
+  const connection = currentSessionConnection();
+  if (!id || id !== pendingNew) return;
+  pendingNew = null;
+  pendingCwd = "";
+  try {
+    if (readPendingSession(connection)?.id === id) localStorage.removeItem(PENDING_SESSION_KEY);
+  } catch (_) {}
+}
+function observeSessionPresence(id, connection, generation) {
+  if (generation > (connection.confirmed.get(id) ?? 0)) connection.confirmed.set(id, generation);
+  const missing = connection.missing.get(id);
+  const wasMissing = missing !== undefined && missing <= generation;
+  const wasPending = id === pendingNew && connection.pendingGeneration <= generation;
+  if (wasMissing) connection.missing.delete(id);
+  if (wasPending) clearPendingSession(id);
+  return wasMissing || wasPending;
+}
+function observeSessionPage(items, connection, generation) {
+  if (connection !== currentSessionConnection()) return;
+  let lifecycleChanged = false, selectedListed = false;
+  let latest = sessionId ? sessionListItem(sessionId) : null;
+  for (const item of items) {
+    if (!connection.rowGenerations.has(item)) connection.rowGenerations.set(item, generation);
+    const { id } = item;
+    if (observeSessionPresence(id, connection, generation) && id === sessionId) lifecycleChanged = true;
+    if (id === sessionId) {
+      latest = newestSessionMetadata(latest, item, connection);
+      selectedListed = true;
+    }
+  }
+  if (selectedListed) {
+    selectedSessionMetadata = latest;
+    selectedSessionMetadataConnection = connection;
+  }
+  if (lifecycleChanged && typeof syncChangesSession === "function") syncChangesSession();
+  return selectedListed;
+}
+function updateSessionMetadata(row, fields, connection) {
+  if (!row) return;
+  for (const candidate of new Set([row, ...sessionMetadataRows(row.id, connection)])) {
+    Object.assign(candidate, fields);
+  }
+  connection.rowGenerations.set(row, ++connection.generation);
+}
+function newestSessionMetadata(current, candidate, connection) {
+  if (!current) return candidate;
+  return (connection.rowGenerations.get(candidate) || 0) > (connection.rowGenerations.get(current) || 0) ? candidate : current;
+}
+// END session lifecycle
+currentSessionConnection();
 let lastItems = []; // latest /sessions payload (newest-first), backing the session bar
 let lastMsgCount = null; // message count from the last history load
 let canonicalHistoryTotal = 0; // full canonical count, including rows outside the 200-row window
@@ -2930,7 +3041,8 @@ bindExecutionModel();
 function headers(json) {
   const h = {};
   if (json) h["Content-Type"] = "application/json";
-  if (store.token) h["Authorization"] = "Bearer " + store.token;
+  const token = store.token;
+  if (token) h["Authorization"] = "Bearer " + token;
   // The Android shell is the only client that can run native actions; the
   // server uses this to expose the phone tool group for just these turns.
   if (typeof nativeBridgeReady === "function" && nativeBridgeReady()) h["X-AServe-Native"] = "1";
@@ -3016,7 +3128,12 @@ const changesCommitErrors = new Map([
   [404, "Commit not found."], [409, "Git history is unavailable for this worktree."], [503, "Git is unavailable right now."],
 ]);
 function changesAvailable() {
-  return !!sessionId && !!changesConnection && changesConnection.base === store.base && changesConnection.token === store.token;
+  // A lazily-created session has an id but no history file until its first
+  // turn, so the server cannot resolve its changes yet. Keep the control
+  // hidden instead of opening a panel that can only report a 404.
+  const connection = currentSessionConnection();
+  return !!sessionId && sessionId !== pendingNew && !connection.missing.has(sessionId)
+    && changesConnection?.sessionConnection === connection;
 }
 function changesCommitsAvailable(view) {
   return view?.gitAvailable === true && view.connection.commits;
@@ -3037,10 +3154,10 @@ function syncChangesSession() {
   if (changesView?.mode === "committed" && !changesCommitsAvailable(changesView)) selectChangesMode(changesView, "working");
   if (changesView) syncChangesCommitPanel(changesView);
 }
-function applyChangesInfo(features, base, token) {
+function applyChangesInfo(features, connection) {
   if (features?.changes !== true) changesConnection = null;
   else {
-    if (changesConnection?.base !== base || changesConnection.token !== token) changesConnection = { base, token };
+    if (changesConnection?.sessionConnection !== connection) changesConnection = { sessionConnection: connection };
     changesConnection.commits = features.changes_commits === true;
     changesConnection.commitWrite = features.changes_commit === true;
     changesConnection.sync = features.changes_sync === true;
@@ -3048,12 +3165,30 @@ function applyChangesInfo(features, base, token) {
   syncChangesSession();
 }
 function resetChangesCapability() {
+  const connection = currentSessionConnection();
   ++changesInfoSeq;
   changesConnection = null;
   syncChangesSession();
+  if (typeof resetSessionIndexConnection === "function" && resetSessionIndexConnection(connection)) {
+    if (typeof closeSessionGroupDialog === "function" && $("sessiongroupdialog")) closeSessionGroupDialog(false);
+    renderSessionList(lastItems);
+    renderSessionBar();
+  } else if (typeof syncSessionCreationControls === "function") syncSessionCreationControls();
 }
 function currentChangesView(view) {
   return !!view && changesView === view && view.sid === sessionId && view.connection === changesConnection && changesAvailable();
+}
+function handleMissingChangesSession(view, error) {
+  if (error.status !== 404 || error.code !== "session_not_found" || !currentChangesView(view)) return false;
+  const connection = view.connection.sessionConnection;
+  // Require the next confirming list request to start after this observation.
+  connection.missing.set(view.sid, ++connection.generation);
+  closeChanges();
+  syncChangesSession();
+  if (typeof note === "function") {
+    note("This session has no history yet. Send your first message, then open Changes.", { visible: true });
+  }
+  return true;
 }
 function abortChangesRequest(view) {
   ++view.requestSeq;
@@ -3081,6 +3216,7 @@ function changesSnapshotParams(view, separator) {
 async function requestChanges(view, pane, suffix, render) {
   abortChangesRequest(view);
   const seq = view.requestSeq, dir = view.dir, controller = new AbortController();
+  const connection = view.connection.sessionConnection, generation = ++connection.generation;
   view.request = { pane, controller };
   const current = () => currentChangesView(view) && view.requestSeq === seq && view.dir === dir;
   try {
@@ -3088,9 +3224,11 @@ async function requestChanges(view, pane, suffix, render) {
     if (!current()) return;
     view.request = null;
     render(data);
+    if (currentChangesView(view)) observeSessionPresence(view.sid, connection, generation);
   } catch (error) {
     if (!current()) return;
     view.request = null;
+    if (handleMissingChangesSession(view, error)) return;
     // Older daemons report an unknown scope without a machine-readable code.
     const unknownScope = error.code === "unknown_scope" || (!error.code && error.message === "400 unknown changes scope");
     if (error.status === 400 && unknownScope && view.scope?.current === false) {
@@ -3440,10 +3578,11 @@ async function loadChangesScopes(view) {
   const restoreId = view.restoreScopeId;
   view.restoreScopeId = null;
   if (loadError) {
+    if (handleMissingChangesSession(view, loadError)) return;
     view.scopes = [];
     view.branches = [];
     renderChangesScopePicker(view);
-    if (view.gitAvailable !== false) setChangesStatus("scopes", changesNote("Could not discover worktrees.", loadError.message), true);
+    setChangesStatus("scopes", changesNote("Could not discover worktrees.", loadError.message), true);
     if (restoreId) return loadChanges(view, false);
     return;
   }
@@ -4144,6 +4283,7 @@ async function generateChangesCommitMessage(view) {
     }
   } catch (error) {
     if (current()) {
+      if (handleMissingChangesSession(view, error)) return;
       panel.error = true;
       panel.notice = "Could not generate a commit message. (" + changesCommitErrorCode(error) + ")";
     }
@@ -5203,7 +5343,10 @@ function wireChanges() {
     syncChangesGeometry(changesView);
   });
   window.addEventListener("storage", (event) => {
-    if (event.key === null || event.key === "serve.base" || event.key === "serve.token") syncChangesSession();
+    if (event.key === null || event.key === "serve.base" || event.key === "serve.token") {
+      const previous = sessionConnection;
+      if (currentSessionConnection() !== previous || changesConnection?.sessionConnection !== sessionConnection) resetChangesCapability();
+    }
   });
 }
 // END working-tree changes
@@ -11511,12 +11654,12 @@ function commandNavigationTarget(active, step, matches) {
 async function loadInfo() {
   clearInfoRetry();
   infoRetryPending = false;
-  const changesSeq = ++changesInfoSeq, base = store.base, token = store.token;
-  const current = () => changesSeq === changesInfoSeq && base === store.base && token === store.token;
+  const changesSeq = ++changesInfoSeq, connection = currentSessionConnection();
+  const current = () => changesSeq === changesInfoSeq && connection === currentSessionConnection();
   try {
     const info = await readJsonWithDeadline("/info", NETWORK_READ_TIMEOUT_MS);
     if (!current()) return;
-    applyChangesInfo(info.features, base, token);
+    applyChangesInfo(info.features, connection);
     replyReferenceVersion = info.reply_reference_version === 1 ? 1 : 0;
     $("msgs").querySelectorAll(".msg.md").forEach(updateAnswerReference);
     const parts = [info.model_label || info.model, info.agent, info.reasoning_effort].filter(Boolean);
@@ -11578,8 +11721,8 @@ function renderSessionBar() {
   syncSessionCreationControls();
   const s = sessionListItem(sessionId);
   if ($("sessrename")) $("sessrename").disabled = !s;
-  if (s) { selectedSessionMetadata = s; selectedSessionMetadataBase = store.base; }
-  const cwd = s ? (s.cwd || "") : (sessionId && sessionId === pendingNew ? (pendingCwd || "") : "");
+  if (s) { selectedSessionMetadata = s; selectedSessionMetadataConnection = currentSessionConnection(); }
+  const cwd = sessionId && sessionId === pendingNew ? pendingCwd : (s?.cwd || "");
   const cwdEl = $("sesscwd");
   if (cwdEl) {
     const pathText = cwd ? "📁 " + cwd : "";
@@ -11602,38 +11745,38 @@ function renderSessionBar() {
   $("sessmeta").textContent = meta + " · " + PAGE_ID;
 }
 function sessionListItem(id) {
-  return sessionGroupRenderedItems(lastItems).find((item) => item.id === id)
-    || (selectedSessionMetadataBase === store.base && selectedSessionMetadata?.id === id ? selectedSessionMetadata : null);
+  const connection = currentSessionConnection();
+  return sessionMetadataRows(id, connection).reduce((latest, row) => newestSessionMetadata(latest, row, connection), null);
 }
 async function toggleSessionMark(s) {
+  const connection = currentSessionConnection();
+  const markedBefore = (sessionListItem(s.id) || s).marked;
   try {
-    const { marked } = await (await api("/sessions/" + s.id + "/mark", { method: "POST", body: JSON.stringify({ marked: !s.marked }) })).json();
+    const { marked } = await (await api("/sessions/" + encodeURIComponent(s.id) + "/mark", { method: "POST", body: JSON.stringify({ marked: !markedBefore }) })).json();
+    if (connection !== currentSessionConnection()) return;
     // Update ordinary lists in place to preserve their order and scroll.
     // Starred lists also refresh their server total and refill the page.
-    const item = sessionListItem(s.id);
-    if (item) item.marked = marked;
+    updateSessionMetadata(sessionListItem(s.id) || s, { marked }, connection);
     renderSessionList(lastItems);
     renderSessionBar();
     if (sessionMarkedFilter()) await loadSessions({ preserveSelection: true });
   } catch (e) {
-    renderSessionList(lastItems, "mark failed: " + e.message);
+    if (connection === currentSessionConnection()) renderSessionList(lastItems, "mark failed: " + e.message);
   }
 }
 async function toggleSessionArchive(s) {
-  const base = store.base;
+  const connection = currentSessionConnection();
+  const archivedBefore = (sessionListItem(s.id) || s).archived;
   try {
     const result = await (await api("/sessions/" + encodeURIComponent(s.id) + "/archive", {
-      method: "POST", body: JSON.stringify({ archived: !s.archived }),
+      method: "POST", body: JSON.stringify({ archived: !archivedBefore }),
     })).json();
-    if (base !== store.base) return;
-    s.archived = result.archived;
-    const item = sessionListItem(s.id);
-    if (item) item.archived = result.archived;
-    if (selectedSessionMetadataBase === base && selectedSessionMetadata?.id === s.id) selectedSessionMetadata.archived = result.archived;
+    if (connection !== currentSessionConnection()) return;
+    updateSessionMetadata(sessionListItem(s.id) || s, { archived: result.archived }, connection);
     renderSessionBar();
     await loadSessions({ preserveSelection: true });
   } catch (e) {
-    if (base === store.base) renderSessionList(lastItems, "archive failed: " + e.message);
+    if (connection === currentSessionConnection()) renderSessionList(lastItems, "archive failed: " + e.message);
   }
 }
 let sessionActionTarget = null;
@@ -11642,6 +11785,7 @@ const SESSION_COPY_LABEL = "复制会话 ID";
 let sessionCopySeq = 0;
 let sessionCopyTimer = null;
 function openSessionActions(s, li, returnFocus) {
+  s = sessionListItem(s.id) || s;
   sessionActionTarget = s;
   sessionActionReturnFocus = returnFocus || li.querySelector(isPhoneLayout() ? ".mk" : "span");
   $("sessionactionstitle").textContent = sessionTitle(s);
@@ -11830,15 +11974,17 @@ async function forkSession(targetId) {
 async function deleteSession(targetId, confirmed = false) {
   if (!targetId) return;
   if (!confirmed) { openSessionDelete(targetId); return; }
+  const connection = currentSessionConnection();
   try {
     await api("/sessions/" + targetId, { method: "DELETE" });
+    if (connection !== currentSessionConnection()) return;
     clearDraft(targetId);
+    clearPendingSession(targetId);
     if (targetId !== sessionId) {
       await loadSessions();
       return;
     }
     switchSession("", false);
-    pendingNew = null;
     lastMsgCount = null;
     turnRunning = false;
     stopStaleFollow();
@@ -11943,7 +12089,7 @@ function wireSessionArchiveFilter() {
 // Global rows and temporary group pages share a display, but keep separate cursors.
 let sessionGroups = [];
 let sessionGroupAssignments = {};
-let sessionGroupsBase = null;
+let sessionGroupsConnection = null;
 let sessionGroupsLoadSeq = 0;
 const sessionGroupHeaders = new Map();
 // Temporary visibility and collapse state belong to this page, never storage.
@@ -11951,14 +12097,15 @@ const sessionGroupTemporaryOpen = new Map();
 const sessionGroupPages = new Map();
 let sessionGroupPageEpoch = 0;
 function sessionGroupPageKey(id) {
-  return JSON.stringify([store.base, id, sessFilter.trim(), sessionMarkedFilter(), sessionArchiveFilter()]);
+  return JSON.stringify([currentSessionConnection().seq, id, sessFilter.trim(), sessionMarkedFilter(), sessionArchiveFilter()]);
 }
 function sessionGroupPageRevealed(id) {
   if (id === null) return true;
   const group = orderedSessionGroups().find((candidate) => candidate.id === id);
   return !!group && sessionGroupVisible(group);
 }
-function sessionGroupRenderedItems(items = lastItems) {
+function sessionGroupRenderedItems(items = currentMainSessionItems()) {
+  if (items === lastItems) items = currentMainSessionItems();
   if (sessionViewMode === "list") return items;
   let merged = items;
   for (const id of [...orderedSessionGroups().map((group) => group.id), null]) {
@@ -11979,7 +12126,7 @@ function resetTemporarySessionGroups() {
   sessionGroupTemporaryOpen.clear();
   sessionGroupPages.clear();
 }
-let sessionCreationPending = false;
+let sessionCreationPending = null;
 const SESSION_GROUP_COLLAPSED_KEY = "serve.groups.collapsed.v1";
 let sessionGroupCollapsed = {};
 try {
@@ -11987,11 +12134,11 @@ try {
   if (saved && typeof saved === "object" && !Array.isArray(saved)) sessionGroupCollapsed = saved;
 } catch (_) {}
 function orderedSessionGroups() {
-  return sessionGroupsBase === store.base ? sessionGroups.slice().sort((a, b) =>
+  return sessionGroupsConnection === currentSessionConnection() ? sessionGroups.slice().sort((a, b) =>
     Number(!!b.pinned) - Number(!!a.pinned) || a.order - b.order || a.id.localeCompare(b.id)) : [];
 }
 function sessionGroupId(s) {
-  if (!s || sessionGroupsBase !== store.base) return null;
+  if (!s || sessionGroupsConnection !== currentSessionConnection()) return null;
   const id = Object.prototype.hasOwnProperty.call(s, "group_id") ? s.group_id : sessionGroupAssignments[s.id];
   return typeof id === "string" && sessionGroups.some((group) => group.id === id) ? id : null;
 }
@@ -12011,29 +12158,30 @@ function sessionCreationGroupId() {
   return sessionViewMode === "list" ? null : currentSessionGroupId();
 }
 function syncSessionCreationControls() {
+  const creating = sessionCreationPending === currentSessionConnection();
   const button = $("newbtn");
   if (button) {
     button.title = "New session in " + sessionGroupName(sessionCreationGroupId());
     button.setAttribute("aria-label", button.title);
-    button.disabled = sessionCreationPending;
-    button.setAttribute("aria-busy", String(sessionCreationPending));
+    button.disabled = creating;
+    button.setAttribute("aria-busy", String(creating));
   }
   for (const control of $("sesslist").querySelectorAll(".session-group-new")) {
-    control.disabled = sessionCreationPending;
-    control.setAttribute("aria-busy", String(sessionCreationPending));
+    control.disabled = creating;
+    control.setAttribute("aria-busy", String(creating));
   }
 }
 async function loadSessionGroups({ timeoutMs = 0 } = {}) {
-  const base = store.base, seq = ++sessionGroupsLoadSeq;
-  if (sessionGroupsBase !== base) {
-    sessionGroupsBase = base;
+  const connection = currentSessionConnection(), seq = ++sessionGroupsLoadSeq;
+  if (sessionGroupsConnection !== connection) {
+    sessionGroupsConnection = connection;
     sessionGroups = [];
     sessionGroupAssignments = {};
     resetTemporarySessionGroups();
   }
   try {
     const result = timeoutMs ? await readJsonWithDeadline("/session-groups", timeoutMs) : await (await api("/session-groups")).json();
-    if (base !== store.base || seq !== sessionGroupsLoadSeq) return false;
+    if (connection !== currentSessionConnection() || seq !== sessionGroupsLoadSeq) return false;
     sessionGroups = (Array.isArray(result.groups) ? result.groups : []).filter((group) =>
       typeof group?.id === "string" && typeof group.name === "string").map((group) => ({ ...group, hidden: group.hidden === true }));
     const hiddenKeys = new Set(sessionGroups.filter((group) => group.hidden).map((group) => sessionGroupTemporaryKey(group.id)));
@@ -12044,7 +12192,7 @@ async function loadSessionGroups({ timeoutMs = 0 } = {}) {
     void pollSessionGroupActivity(true);
     return true;
   } catch (e) {
-    if (base === store.base && seq === sessionGroupsLoadSeq) note("Groups refresh failed: " + e.message);
+    if (connection === currentSessionConnection() && seq === sessionGroupsLoadSeq) note("Groups refresh failed: " + e.message);
     return false;
   }
 }
@@ -12154,7 +12302,7 @@ function appendSessionGroupHeader(ul, group, items) {
   create.textContent = "＋ New";
   create.title = "New session in " + (group?.name || "Unassigned");
   create.setAttribute("aria-label", create.title);
-  create.disabled = sessionCreationPending;
+  create.disabled = sessionCreationPending === currentSessionConnection();
   create.onclick = (event) => { event.stopPropagation(); return createSessionInGroup(id); };
   head.appendChild(create);
   if (group) {
@@ -12230,19 +12378,19 @@ function appendSessionGroupAction(label, action, danger = false, parent = $("ses
   return button;
 }
 async function mutateSessionGroup(path, method, body, apply) {
-  const base = sessionGroupDialogBase, seq = sessionGroupDialogSeq;
-  if (base !== store.base) { closeSessionGroupDialog(); return; }
+  const connection = currentSessionConnection(), seq = sessionGroupDialogSeq;
+  if (sessionGroupDialogBase !== connection.base) { closeSessionGroupDialog(); return; }
   const controls = [...$("sessiongrouppanel").querySelectorAll("button,input,select")];
   for (const control of controls) control.disabled = true;
   try {
     const result = await (await api(path, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) })).json();
-    if (base !== store.base) return;
+    if (connection !== currentSessionConnection()) return;
     if (apply) apply(result);
     if (seq === sessionGroupDialogSeq) closeSessionGroupDialog();
     await loadSessionGroups();
-    await loadSessions({ preserveSelection: true });
+    if (connection === currentSessionConnection()) await loadSessions({ preserveSelection: true });
   } catch (e) {
-    if (base === store.base && seq === sessionGroupDialogSeq) $("sessiongrouperror").textContent = "Group update failed: " + e.message;
+    if (connection === currentSessionConnection() && seq === sessionGroupDialogSeq) $("sessiongrouperror").textContent = "Group update failed: " + e.message;
   } finally {
     for (const control of controls) control.disabled = false;
   }
@@ -12393,10 +12541,10 @@ async function fetchSessionGroupPage(id, offset, include = null, archived = sess
 }
 async function loadSessionGroupPage(id, more = false) {
   if (sessionViewMode !== "group") return;
-  const key = sessionGroupPageKey(id), base = store.base, epoch = sessionGroupPageEpoch;
+  const connection = currentSessionConnection(), epoch = sessionGroupPageEpoch, key = sessionGroupPageKey(id);
   let state = sessionGroupPages.get(key);
   if (!state) {
-    state = { items: [], total: null, offset: 0, hasMore: false, loading: false, seq: 0, loaded: false, error: "" };
+    state = { connection, items: [], total: null, offset: 0, hasMore: false, loading: false, seq: 0, loaded: false, error: "" };
     sessionGroupPages.set(key, state);
   }
   if ((state.loading && state.epoch === epoch) || (more && !state.hasMore)) return;
@@ -12405,17 +12553,20 @@ async function loadSessionGroupPage(id, more = false) {
   state.loading = true;
   state.error = "";
   renderSessionList(lastItems);
-  const current = () => base === store.base && epoch === sessionGroupPageEpoch && key === sessionGroupPageKey(id)
+  const current = () => connection === currentSessionConnection() && epoch === sessionGroupPageEpoch && key === sessionGroupPageKey(id)
     && sessionGroupPageRevealed(id) && sessionGroupPages.get(key) === state && state.seq === seq;
   try {
     const offset = more ? state.offset : 0;
+    const generation = ++connection.generation;
     const page = await fetchSessionGroupPage(id, offset);
     if (!current()) return;
+    const repaint = observeSessionPage(page.items, connection, generation);
     state.items = more ? mergeSessionPageItems(state.items, sessionPageOlderItems(state.items, page)) : page.items;
     state.total = page.total;
     state.offset = sessionPageNextOffset(offset, page.pageSize);
     state.hasMore = sessionPageHasMore(state.offset, state.total, page, SESSION_PAGE_SIZE);
     state.loaded = true;
+    if (repaint) renderSessionBar();
   } catch (e) {
     if (current()) state.error = "Group sessions unavailable: " + e.message;
   } finally {
@@ -12463,20 +12614,21 @@ function appendSessionGroupPageControl(ul, id) {
   sessionGroupHeaders.get(id)?.rows.push(row);
 }
 async function openHiddenActiveSession(group, active) {
-  const base = store.base, seq = sessionGroupDialogSeq;
+  const connection = currentSessionConnection(), seq = sessionGroupDialogSeq;
+  const current = () => connection === currentSessionConnection() && seq === sessionGroupDialogSeq;
   setSessionViewMode("group");
   try {
+    const generation = ++connection.generation;
     const page = await fetchSessionGroupPage(group.id, 0, active.id, "include");
-    if (base !== store.base || seq !== sessionGroupDialogSeq) return;
+    if (!current()) return;
     const item = page.items.find((item) => item.id === active.id && sessionGroupId(item) === group.id);
     if (!item) throw new Error("Active session is no longer available. Refresh activity and retry.");
-    selectedSessionMetadata = item;
-    selectedSessionMetadataBase = base;
+    observeSessionPage([item], connection, generation);
     closeSessionGroupDialog(false);
     selectSessionListItem(item);
     renderSessionList(lastItems);
   } catch (e) {
-    if (base === store.base && seq === sessionGroupDialogSeq) $("sessiongrouperror").textContent = "Session open failed: " + e.message;
+    if (current()) $("sessiongrouperror").textContent = "Session open failed: " + e.message;
   }
 }
 function openSelectedSessionRename() {
@@ -12485,7 +12637,8 @@ function openSelectedSessionRename() {
 }
 function openSessionRename(s) {
   const body = openSessionGroupDialog("Rename session");
-  const base = store.base, seq = sessionGroupDialogSeq;
+  const connection = currentSessionConnection(), seq = sessionGroupDialogSeq;
+  const current = () => connection === currentSessionConnection() && seq === sessionGroupDialogSeq;
   const input = document.createElement("input");
   input.value = sessionTitle(s);
   input.maxLength = 200;
@@ -12497,14 +12650,14 @@ function openSessionRename(s) {
     save.disabled = true;
     try {
       await api("/sessions/" + encodeURIComponent(s.id) + "/title", { method: "POST", body: JSON.stringify({ title }) });
-      if (base !== store.base || seq !== sessionGroupDialogSeq) return;
-      for (const item of [s, ...lastItems, ...[...sessionGroupPages.values()].flatMap((page) => page.items)]) if (item.id === s.id) item.summary = title;
+      if (!current()) return;
+      updateSessionMetadata(sessionListItem(s.id) || s, { summary: title }, connection);
       closeSessionGroupDialog();
       renderSessionList(lastItems);
       renderSessionBar();
       await loadSessions({ preserveSelection: true });
     } catch (e) {
-      if (base === store.base && seq === sessionGroupDialogSeq) $("sessiongrouperror").textContent = "Rename failed: " + e.message;
+      if (current()) $("sessiongrouperror").textContent = "Rename failed: " + e.message;
     } finally { save.disabled = false; }
   });
   input.onkeydown = (ev) => { if (ev.key === "Enter" && !ev.isComposing && !save.disabled) { ev.preventDefault(); return save.onclick(); } };
@@ -12527,40 +12680,38 @@ function openSessionGroupMenu(group) {
 }
 async function openSessionGroupMove(s) {
   openSessionGroupDialog("Move “" + sessionTitle(s) + "” to group");
-  const seq = sessionGroupDialogSeq;
+  const connection = currentSessionConnection(), seq = sessionGroupDialogSeq;
   $("sessiongroupcancel").focus();
   const loaded = await loadSessionGroups();
-  if (seq !== sessionGroupDialogSeq || sessionGroupDialogBase !== store.base) return;
+  if (seq !== sessionGroupDialogSeq || connection !== currentSessionConnection()) return;
   if (!loaded) { $("sessiongrouperror").textContent = "Could not load groups. Close this panel and try again."; return; }
   const selected = sessionGroupId(s);
   for (const group of [...orderedSessionGroups(), { id: null, name: "Unassigned" }]) {
     const button = appendSessionGroupAction((group.id === selected ? "✓ " : "") + group.name, () => mutateSessionGroup(
       "/sessions/" + encodeURIComponent(s.id) + "/group", "POST", { group_id: group.id }, (result) => {
-        s.group_id = result.group_id;
-        const item = sessionListItem(s.id);
-        if (item) item.group_id = result.group_id;
-        if (selectedSessionMetadataBase === store.base && selectedSessionMetadata?.id === s.id) selectedSessionMetadata.group_id = result.group_id;
+        updateSessionMetadata(sessionListItem(s.id) || s, { group_id: result.group_id }, connection);
       }));
     button.disabled = group.id === selected;
   }
 }
 async function createSessionInGroup(groupId = null) {
-  if (sessionCreationPending) return;
+  const connection = currentSessionConnection();
+  if (sessionCreationPending === connection) return;
   if (sessionViewMode === "list") groupId = null;
-  const base = store.base;
-  sessionCreationPending = true;
+  sessionCreationPending = connection;
   syncSessionCreationControls();
   try {
     const created = await (await api("/sessions", { method: "POST", body: JSON.stringify({ group_id: groupId }) })).json();
-    if (base !== store.base) return;
+    if (connection !== currentSessionConnection()) return;
     const newId = created.id;
+    // Mark the id lazy before switchSession syncs the Changes control: the
+    // server has no history file for it until the first turn.
+    setPendingSession(newId, created.cwd);
     if (!isPhoneLayout()) clearDraft(newId);
     switchSession(newId);
     if (typeof focusComposer === "function") focusComposer();
-    pendingNew = newId;
-    pendingCwd = created.cwd || "";
     selectedSessionMetadata = { id: newId, summary: "New session", size_bytes: 0, cwd: pendingCwd, archived: false, group_id: created.group_id === undefined ? groupId : created.group_id };
-    selectedSessionMetadataBase = base;
+    selectedSessionMetadataConnection = connection;
     lastMsgCount = null;
     turnRunning = false;
     // A newly created session must be visible even when the previous view was filtered.
@@ -12571,7 +12722,7 @@ async function createSessionInGroup(groupId = null) {
     syncSessionSearchVisibility();
     resetSessionSearch();
     if (sessionViewMode === "group") {
-      if (sessionGroups.some((group) => group.id === groupId && group.hidden)) sessionGroupTemporaryOpen.set(sessionGroupTemporaryKey(groupId), false);
+      if (orderedSessionGroups().some((group) => group.id === groupId && group.hidden)) sessionGroupTemporaryOpen.set(sessionGroupTemporaryKey(groupId), false);
       sessionGroupCollapsed[sessionGroupCollapseKey(groupId)] = false;
       try { localStorage.setItem(SESSION_GROUP_COLLAPSED_KEY, JSON.stringify(sessionGroupCollapsed)); } catch (_) {}
     }
@@ -12584,15 +12735,19 @@ async function createSessionInGroup(groupId = null) {
     syncStopButton();
     void loadSessionConfig();
     await loadSessionGroups();
+    if (connection !== currentSessionConnection()) return;
     await loadSessions({ preserveSelection: true });
+    if (connection !== currentSessionConnection()) return;
     if (sessionViewMode === "group" && sessionGroupPages.has(sessionGroupPageKey(groupId)) && sessionGroupPageRevealed(groupId)) {
       await loadSessionGroupPage(groupId, false);
     }
   } catch (e) {
-    if (base === store.base) addMsg("err", "create session failed: " + e.message, "asst err");
+    if (connection === currentSessionConnection()) addMsg("err", "create session failed: " + e.message, "asst err");
   } finally {
-    sessionCreationPending = false;
-    syncSessionCreationControls();
+    if (sessionCreationPending === connection) {
+      sessionCreationPending = null;
+      syncSessionCreationControls();
+    }
   }
 }
 function sessionListProjection(items, sessFilter, markedOnly = false) {
@@ -12676,7 +12831,7 @@ async function pollSessionGroupActivity(force = false) {
     // Returning to a server requires fresh evidence, including after an ABA switch.
     sessionGroupActivitySnapshots.delete(base);
   }
-  if (sessionGroupsBase !== base || !orderedSessionGroups().some((group) => group.hidden) || !force && document.visibilityState !== "visible") return;
+  if (!orderedSessionGroups().some((group) => group.hidden) || !force && document.visibilityState !== "visible") return;
   if (sessionGroupActivityFlight) {
     sessionGroupActivityFlight.again = true;
     return sessionGroupActivityFlight.promise;
@@ -12984,7 +13139,7 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
   const markedOnly = sessionMarkedFilter();
   const grouped = sessionViewMode === "group";
   if ($("sessviewmode")) $("sessviewmode").textContent = grouped ? "List view" : "Group view";
-  const globalItems = items;
+  const globalItems = items === lastItems ? currentMainSessionItems() : items;
   items = sessionGroupRenderedItems(items);
   const { q, shown } = sessionListProjection(items.filter((s) => sessionMatchesArchive(s)), sessFilter, markedOnly);
   const searchResults = !!q && sessionsResultQuery === sessFilter.trim() && sessionsResultMarkedOnly === markedOnly && sessionsResultArchived === sessionArchiveFilter();
@@ -13206,8 +13361,9 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
 }
 function selectSessionListItem(s) {
   const picked = s.id !== sessionId;
-  selectedSessionMetadata = s;
-  selectedSessionMetadataBase = store.base;
+  const connection = currentSessionConnection();
+  selectedSessionMetadata = newestSessionMetadata(sessionListItem(s.id), s, connection);
+  selectedSessionMetadataConnection = connection;
   switchSession(s.id);
   lastMsgCount = null;
   renderSessionBar();
@@ -13231,6 +13387,7 @@ function selectSessionListItem(s) {
 // POST /sessions/{id}/title, Esc cancels. A failed commit keeps the old
 // title and surfaces as a tail row instead of silently sticking.
 function startRename(li, s) {
+  const connection = currentSessionConnection();
   const title = li.querySelector(".session-title");
   if (!title) return;
   li.classList.add("session-renaming");
@@ -13250,9 +13407,12 @@ function startRename(li, s) {
     if (!v || v === old) { renderSessionList(lastItems); return; }
     try {
       await api("/sessions/" + s.id + "/title", { method: "POST", body: JSON.stringify({ title: v }) });
-      await loadSessions();
+      if (connection === currentSessionConnection()) {
+        updateSessionMetadata(sessionListItem(s.id) || s, { summary: v }, connection);
+        await loadSessions();
+      }
     } catch (e) {
-      renderSessionList(lastItems, "rename failed: " + e.message);
+      if (connection === currentSessionConnection()) renderSessionList(lastItems, "rename failed: " + e.message);
     }
   };
   inp.onkeydown = (ev) => {
@@ -13264,10 +13424,11 @@ function startRename(li, s) {
   inp.onblur = commit;
 }
 let sessionsLoadSeq = 0;
+let sessionListConnection = currentSessionConnection();
 const SESSION_PAGE_SIZE = 12;
 const SESSION_SEARCH_DELAY_MS = 250;
 let selectedSessionMetadata = null;
-let selectedSessionMetadataBase = null;
+let selectedSessionMetadataConnection = null;
 let sessionsSearchTimer = null;
 let sessionsSearchPending = false;
 let sessionsFilterComposing = false;
@@ -13280,6 +13441,31 @@ let sessionsPageOffset = 0;
 let sessionsHasMore = false;
 let sessionsLoadingMore = false;
 let sessionSearchReturnFocus = null;
+function currentMainSessionItems() {
+  return sessionListConnection === currentSessionConnection() ? lastItems : [];
+}
+function resetSessionIndexConnection(connection) {
+  if (sessionListConnection === connection) return false;
+  sessionListConnection = connection;
+  ++sessionsLoadSeq;
+  lastItems = [];
+  selectedSessionMetadata = selectedSessionMetadataConnection = null;
+  sessionsTotal = sessionsResultQuery = sessionsResultMarkedOnly = sessionsResultArchived = null;
+  sessionsPageOffset = 0;
+  sessionsHasMore = sessionsLoadingMore = sessionsSearching = false;
+  if (typeof resetTemporarySessionGroups === "function") resetTemporarySessionGroups();
+  return true;
+}
+function sessionMetadataRows(id, connection) {
+  // Pagination owns membership and order. Metadata can also come from a
+  // different page or the retained selected row, all within this connection.
+  const rows = currentMainSessionItems().filter((row) => row.id === id);
+  for (const page of sessionGroupPages.values()) {
+    if (page.connection === connection) for (const row of page.items) if (row.id === id) rows.push(row);
+  }
+  if (selectedSessionMetadataConnection === connection && selectedSessionMetadata?.id === id) rows.push(selectedSessionMetadata);
+  return rows;
+}
 function syncSessionSearchVisibility() {
   const filter = $("sessfilter");
   if (filter.value.trim() || sessFilter.trim() || sessionsFilterComposing) filter.hidden = false;
@@ -13307,6 +13493,7 @@ function closeSessionSearch(restoreFocus = false) {
   sessionSearchReturnFocus = null;
 }
 function resetSessionSearch() {
+  resetSessionIndexConnection(currentSessionConnection());
   // Invalidate requests immediately and cache the active metadata before clearing.
   ++sessionsLoadSeq;
   ++sessionGroupPageEpoch;
@@ -13423,28 +13610,30 @@ async function fetchSessionPage(offset, limit, includeSelected = false, query = 
   return timeoutMs ? withReadDeadline(path, timeoutMs, read) : read();
 }
 async function loadOlderSessions() {
-  if (sessionsLoadingMore || !sessionsHasMore) return;
+  const connection = currentSessionConnection();
+  if (sessionListConnection !== connection || sessionsLoadingMore || !sessionsHasMore) return;
   sessionsLoadingMore = true;
-  const loadId = sessionsLoadSeq, forSession = sessionId, base = store.base, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter();
+  const loadId = sessionsLoadSeq, forSession = sessionId;
+  const query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter();
   const activityRevisions = snapshotSessionActivityRevisions();
+  const current = () => loadId === sessionsLoadSeq && forSession === sessionId && connection === currentSessionConnection()
+    && query === sessFilter.trim() && markedOnly === sessionMarkedFilter() && archived === sessionArchiveFilter();
   try {
+    const generation = ++connection.generation;
     const page = await fetchSessionPage(sessionsPageOffset, SESSION_PAGE_SIZE, false, query, markedOnly, archived);
-    if (loadId !== sessionsLoadSeq || forSession !== sessionId || base !== store.base || query !== sessFilter.trim() || markedOnly !== sessionMarkedFilter() || archived !== sessionArchiveFilter()) return;
+    if (!current()) return;
     if (typeof page.total === "number") sessionsTotal = page.total;
     sessionsPageOffset = sessionPageNextOffset(sessionsPageOffset, page.pageSize);
     sessionsHasMore = sessionPageHasMore(sessionsPageOffset, sessionsTotal, page, SESSION_PAGE_SIZE);
     const older = sessionPageOlderItems(lastItems, page);
-    if (older.length) {
-      lastItems = mergeSessionPageItems(lastItems, older);
-      mergeSessionActivities(page.items, { base, revisions: activityRevisions });
-      renderSessionList(lastItems);
-    } else {
-      mergeSessionActivities(page.items, { base, revisions: activityRevisions });
-      renderSessionList(lastItems);
-    }
+    const repaint = observeSessionPage(page.items, connection, generation);
+    if (older.length) lastItems = mergeSessionPageItems(lastItems, older);
+    if (repaint) renderSessionBar();
+    mergeSessionActivities(page.items, { base: connection.base, revisions: activityRevisions });
+    renderSessionList(lastItems);
     void pollSessionActivity();
   } catch (e) {
-    if (loadId === sessionsLoadSeq && forSession === sessionId && base === store.base && query === sessFilter.trim() && markedOnly === sessionMarkedFilter() && archived === sessionArchiveFilter()) {
+    if (current()) {
       renderSessionList(lastItems, "sessions refresh failed: " + e.message);
     }
   } finally {
@@ -13463,19 +13652,26 @@ if ($("sesslist") && typeof $("sesslist").addEventListener === "function") {
   }, { passive: true });
 }
 async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHydration = false } = {}) {
-  const loadId = ++sessionsLoadSeq, forSession = sessionId, base = store.base, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter();
+  const connection = currentSessionConnection();
+  if (resetSessionIndexConnection(connection)) renderSessionBar();
+  const loadId = ++sessionsLoadSeq, forSession = sessionId;
+  const { base } = connection, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter();
+  const current = () => loadId === sessionsLoadSeq && forSession === sessionId && connection === currentSessionConnection()
+    && query === sessFilter.trim() && markedOnly === sessionMarkedFilter() && archived === sessionArchiveFilter();
   sessionsLoadingMore = false;
   const activityRevisions = snapshotSessionActivityRevisions();
   let items, total, offset, hasMore;
+  let generation = ++connection.generation;
   try {
     const requested = sessionRefreshLimit(sessionsPageOffset, SESSION_PAGE_SIZE);
     const page = await fetchSessionPage(0, requested, !query && !markedOnly, query, markedOnly, archived, timeoutMs);
-    if (loadId !== sessionsLoadSeq || forSession !== sessionId || base !== store.base || query !== sessFilter.trim() || markedOnly !== sessionMarkedFilter() || archived !== sessionArchiveFilter()) return;
+    if (!current()) return;
     if (!query && !markedOnly && typeof page.total !== "number") {
       // A running daemon from before paged ordering has no total/order headers.
       // Preserve its legacy full-list behavior until that daemon is restarted;
       // otherwise its oldest first page would be mistaken for the newest one.
       const path = "/sessions?archived=" + archived;
+      generation = ++connection.generation;
       const legacy = timeoutMs ? await readJsonWithDeadline(path, timeoutMs) : await (await api(path)).json();
       items = legacySessionItems(legacy).filter((s) => sessionMatchesArchive(s, archived)).reverse();
       total = items.length;
@@ -13488,14 +13684,15 @@ async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHyd
       items = page.items;
     }
   } catch (e) {
-    if (loadId !== sessionsLoadSeq || forSession !== sessionId || base !== store.base || query !== sessFilter.trim() || markedOnly !== sessionMarkedFilter() || archived !== sessionArchiveFilter()) return;
+    if (!current()) return;
     // Keep the last good list so one failed refresh (e.g. a token hiccup)
     // cannot hide every session; the error stays as a tail row instead.
     sessionsSearching = false;
     renderSessionList(lastItems, "sessions refresh failed: " + e.message);
     return;
   }
-  if (loadId !== sessionsLoadSeq || forSession !== sessionId || base !== store.base || query !== sessFilter.trim() || markedOnly !== sessionMarkedFilter() || archived !== sessionArchiveFilter()) return;
+  if (!current()) return;
+  const selectedListed = observeSessionPage(items, connection, generation);
   sessionsTotal = total;
   sessionsPageOffset = offset;
   sessionsHasMore = hasMore;
@@ -13503,18 +13700,20 @@ async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHyd
   sessionsResultQuery = query;
   sessionsResultMarkedOnly = markedOnly;
   sessionsResultArchived = archived;
+  const selected = sessionListItem(sessionId);
+  // An omission cannot override a newer observation of the selected session.
+  const selectedObservedLater = connection.confirmed.get(sessionId) > generation;
   let hydrate = false;
-  if (query || markedOnly || preserveSelection || sessArchivedOnly || sessionListItem(sessionId)?.archived) {
-    // Filter membership has no authority over the current session's lifecycle.
+  if (query || markedOnly || preserveSelection || sessArchivedOnly || selected?.archived ||
+      selectedListed || selectedObservedLater || (sessionId && sessionId === pendingNew)) {
+    // Retain explicit selections and sessions this page cannot show to be missing.
   }
-  else if (items.some((s) => s.id === sessionId)) { pendingNew = null; }
-  else if (sessionId === pendingNew && sessionId) {
-    // Fresh id, not yet materialized: stay on it; the first turn persists
-    // it and the following loadSessions picks it up normally.
+  else if (!items.length) {
+    switchSession("");
+    turnRunning = false;
+    resetPicks();
   }
-  else if (!items.length) { switchSession(""); pendingNew = null; turnRunning = false; resetPicks(); }
   else {
-    pendingNew = null;
     // An automatic switch restores another session's draft into the composer,
     // which would discard the word the user is typing. The current session
     // is only missing when it was deleted elsewhere, so the composer wins.
@@ -13541,7 +13740,7 @@ async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHyd
   if (hydrate && !deferHydration) {
     const selectedId = sessionId;
     await loadHistory();
-    if (selectedId !== sessionId || base !== store.base) return;
+    if (selectedId !== sessionId || connection !== currentSessionConnection()) return;
     await loadSessionConfig({ timeoutMs });
   }
   return true;
@@ -16081,10 +16280,12 @@ function cdCommandLine(text) {
 // /sessions refresh.
 function applySessionCwd(sid, cwd) {
   if (!sid || typeof cwd !== "string" || !cwd) return;
-  const item = sessionListItem(sid);
-  if (item) item.cwd = cwd;
+  const connection = currentSessionConnection();
+  updateSessionMetadata(sessionListItem(sid), { cwd }, connection);
   if (sid === sessionId) {
-    if (sid === pendingNew) pendingCwd = cwd;
+    if (sid === pendingNew) {
+      setPendingSession(sid, cwd);
+    }
     renderSessionBar();
   }
 }
@@ -16092,15 +16293,16 @@ function applySessionCwd(sid, cwd) {
 // BEGIN composer session adoption
 // A first turn, /cd or /git may create a lazy session. Carry committed picks
 // to that id without restoring an empty draft over the user's current input.
-function adoptComposerSession(newId, previousId, base) {
+function adoptComposerSession(newId, previousId, base, cwd = "") {
   if (typeof newId !== "string" || !newId.trim() || sessionId !== previousId || store.base !== base) return false;
   sessionId = newId;
-  if (typeof syncChangesSession === "function") syncChangesSession();
+  // The adopted id stays lazy until its first turn persists history, so mark
+  // it before syncing the Changes control.
+  setPendingSession(newId, cwd);
   if (newId !== previousId && typeof beginSessionTranscriptScroll === "function") beginSessionTranscriptScroll(newId);
   updateExecutionModel({ kind: "select" });
   commitExecutionView(newId, base);
   if (typeof mountTranscriptScroll === "function") mountTranscriptScroll(newId, newId !== previousId);
-  pendingNew = newId;
   localStorage.setItem("serve.session", newId);
   carrySkillPick(previousId, newId);
   carryTeamPick(previousId, newId, base);
@@ -16110,13 +16312,17 @@ function adoptComposerSession(newId, previousId, base) {
 async function runCdCommand(text) {
   const command = cdCommandLine(text);
   if (!command || pendingImages.length) return false;
+  const connection = currentSessionConnection();
+  const sameConnection = () => connection === currentSessionConnection();
   if (!sessionId) {
-    const previousId = sessionId, base = store.base;
+    const previousId = sessionId;
     let created;
     try { created = await (await api("/sessions", { method: "POST" })).json(); }
-    catch (e) { addMsg("err", "create session failed: " + e.message, "asst err"); return true; }
-    if (!adoptComposerSession(created.id, previousId, base)) return true;
-    pendingCwd = created.cwd || "";
+    catch (e) {
+      if (sameConnection()) addMsg("err", "create session failed: " + e.message, "asst err");
+      return true;
+    }
+    if (!sameConnection() || !adoptComposerSession(created.id, previousId, connection.base, created.cwd)) return true;
   }
   const sid = sessionId;
   setPromptValue("", true);
@@ -16132,10 +16338,11 @@ async function runCdCommand(text) {
       throw new Error(res.status + " " + detail);
     }
     const data = await res.json();
+    if (!sameConnection()) return true;
     out = [data.stdout || "", data.stderr || ""].filter(Boolean).join("\n").trim();
     applySessionCwd(sid, data.cwd);
   } catch (e) {
-    addMsg("err", "cd failed: " + e.message, "asst err");
+    if (sameConnection()) addMsg("err", "cd failed: " + e.message, "asst err");
     return true;
   }
   const last = out.split("\n").filter(Boolean).pop() || "done";
@@ -16194,16 +16401,20 @@ function renderGitOutput(output) {
 async function runGitCommand(text) {
   const command = gitCommandLine(text);
   if (!command) return false;
+  const connection = currentSessionConnection();
+  const sameConnection = () => connection === currentSessionConnection();
   if (!sessionId) {
-    const previousId = sessionId, base = store.base;
+    const previousId = sessionId;
     let created;
     try { created = await (await api("/sessions", { method: "POST" })).json(); }
-    catch (e) { addMsg("err", "create session failed: " + e.message, "asst err"); return true; }
-    if (!adoptComposerSession(created.id, previousId, base)) return true;
-    pendingCwd = created.cwd || "";
+    catch (e) {
+      if (sameConnection()) addMsg("err", "create session failed: " + e.message, "asst err");
+      return true;
+    }
+    if (!sameConnection() || !adoptComposerSession(created.id, previousId, connection.base, created.cwd)) return true;
   }
-  const sid = sessionId, base = store.base;
-  const stillSelected = () => sid === sessionId && base === store.base;
+  const sid = sessionId;
+  const stillSelected = () => sid === sessionId && sameConnection();
   setPromptValue("", true);
   $("prompt").style.height = "auto";
   clearDraft(sid);
@@ -16419,15 +16630,15 @@ async function runTransferCommand(text) {
 
 // BEGIN turn session preparation
 async function prepareTurnSession(previousId, base) {
-  if (sessionId !== previousId || store.base !== base) return "";
+  const connection = currentSessionConnection();
+  if (sessionId !== previousId || connection.base !== base) return "";
   if (isTurnRunning() || executionState().liveCount >= MAX_LIVE_TURNS) return "";
   let sid = previousId;
   if (!sid) {
     let created;
     try { created = await (await api("/sessions", { method: "POST" })).json(); }
     catch (_) { return ""; }
-    if (!adoptComposerSession(created.id, previousId, base)) return "";
-    pendingCwd = created.cwd || "";
+    if (connection !== currentSessionConnection() || !adoptComposerSession(created.id, previousId, base, created.cwd)) return "";
     sid = created.id;
     persistPicks();
   }
@@ -16436,7 +16647,7 @@ async function prepareTurnSession(previousId, base) {
   const ready = await ensureTeamConfig(sid, base);
   // A config request can wait for a running turn's snapshot. Navigation while
   // it waits must never send the old input with the newly shown session's picks.
-  if (sid !== sessionId || base !== store.base || !ready) return "";
+  if (sid !== sessionId || connection !== currentSessionConnection() || !ready) return "";
   if (isTurnRunning() || executionState().liveCount >= MAX_LIVE_TURNS) return "";
   return sid;
 }
@@ -17177,7 +17388,7 @@ function showStored() {
   const el = $("connstat");
   let msg;
   try {
-    msg = "stored token: " + (localStorage.getItem("serve.token") || "").length + " chars";
+    msg = "stored token: " + store.token.length + " chars";
   } catch (e) {
     msg = "stored token: unreadable (" + (e && e.message ? e.message : e) + ")";
   }
@@ -17254,7 +17465,7 @@ function wire() {
   // Show what is actually stored: typing alone never reaches localStorage
   // until Save, so prefill both inputs or an empty box misleads into a 401.
   $("base").value = localStorage.getItem("serve.base") || "";
-  $("token").value = localStorage.getItem("serve.token") || "";
+  $("token").value = store.token;
   showStored();
   syncStopButton();
   if (uiWired) return;
@@ -17544,7 +17755,7 @@ function wire() {
   } catch (e) {}
   applyTheme(themePref(), false);
   $("save").onclick = async () => {
-    const previousBase = executionBase(), previousToken = store.token;
+    const previous = currentSessionConnection();
     const b = normalizeServeBase($("base").value);
     $("base").value = b;
     // Phones love appending a trailing space via autocomplete; that single
@@ -17553,8 +17764,9 @@ function wire() {
     $("token").value = t;
     try {
       localStorage.setItem("serve.base", b);
-      localStorage.setItem("serve.token", t);
+      if (previous.base !== store.base || previous.token !== t) writeServeCredential(t);
     } catch (e) {
+      if (previous !== currentSessionConnection()) resetChangesCapability();
       // Blocked storage (private mode, locked-down WebView) throws here;
       // without this the tap silently does nothing and every call 401s.
       const el = $("connstat");
@@ -17562,8 +17774,8 @@ function wire() {
       el.classList.add("show");
       return;
     }
-    if (previousBase !== executionBase() || previousToken !== store.token) resetChangesCapability();
-    if (previousBase !== executionBase()) {
+    if (previous !== currentSessionConnection()) resetChangesCapability();
+    if (previous.base !== executionBase()) {
       closeSessionGroupDialog(false);
       abortEvents();
       pauseHistoryRetry(sessionId);

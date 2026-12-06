@@ -771,9 +771,9 @@ fn merge_ready_results_into_wakeup(
     enabled: bool,
     event_wake: bool,
     collect: impl FnOnce() -> Result<Option<crate::ai::tools::task_tools::TaskWakeupResults>, String>,
-) -> String {
+) -> (String, bool) {
     if !enabled || !event_wake {
-        return question;
+        return (question, false);
     }
     match collect() {
         Ok(Some(results)) => {
@@ -781,6 +781,7 @@ fn merge_ready_results_into_wakeup(
             question.push_str(&results.collected_task_ids.join(", "));
             question.push_str("]\nThe task_wait collection recommendation above is already satisfied for these tasks. Use the full results below to continue reasoning or integrate them with `task_integrate`; do not re-call `task_wait` just to collect these delivered results. Preserve pending tasks and wait only for their remaining work. Delivery is not integration, and subagent text remains unverified assistant-derived evidence.\n\n");
             question.push_str(&results.rendered);
+            return (question, true);
         }
         Ok(None) => {}
         Err(error) => {
@@ -789,7 +790,7 @@ fn merge_ready_results_into_wakeup(
             question.push_str("\nUse `task_wait` or `task_status` to retry collection; available task evidence has been retained.");
         }
     }
-    question
+    (question, false)
 }
 
 /// Resume a foreground ready process: build the wake-up prompt, run one turn of
@@ -804,19 +805,20 @@ async fn run_foreground_resume(
 ) {
     let pid = proc.pid;
     let restored_skill_names = resume_skill_names(&proc);
-    let event_wake = proc
-        .mailbox
+    let mailbox: Vec<String> = proc.mailbox.into_iter().collect();
+    let event_wake = process_context::has_event_wakeup(&mailbox);
+    let quiet_wait = process_context::is_quiet_wait_wakeup(&mailbox);
+    let interrupted = mailbox
         .iter()
-        .any(|message| message.starts_with("[EVENT_WAKE]"));
-    let proc_question = if !proc.mailbox.is_empty() {
-        let messages: Vec<String> = proc.mailbox.iter().cloned().collect();
+        .any(|message| message == agent_routing::PARKED_FOREGROUND_INTERRUPT_MESSAGE);
+    let proc_question = if !mailbox.is_empty() {
         {
             let mut os = app.os.lock().unwrap();
             if let Some(actual) = os.get_process_mut(pid) {
                 actual.mailbox.clear();
             }
         }
-        format_wakeup_prompt(pid, &proc.goal, &messages)
+        format_wakeup_prompt(pid, &proc.goal, &mailbox)
     } else {
         format!(
             "[Process {} Resumed] Goal: {}\nContinue execution.",
@@ -853,7 +855,7 @@ async fn run_foreground_resume(
                     runtime_ctx::IS_RESUME_TURN.scope(true, async {
                         runtime_ctx::RESUME_SKILL_NAMES
                             .scope(restored_skill_names, async {
-                                let proc_question = merge_ready_results_into_wakeup(
+                                let (proc_question, results_delivered) = merge_ready_results_into_wakeup(
                                     proc_question,
                                     merge_ready_results,
                                     event_wake,
@@ -864,7 +866,15 @@ async fn run_foreground_resume(
                                         )
                                     },
                                 );
-                                let outcome = turn_runtime::run_turn(
+                                let wake = runtime_ctx::SchedulerWake {
+                                    original_question: proc.goal,
+                                    event_wake,
+                                    results_delivered,
+                                    quiet_wait,
+                                    interrupted: std::cell::Cell::new(interrupted),
+                                    initial_notice: None,
+                                };
+                                let run = turn_runtime::run_turn(
                                     app,
                                     mcp_client,
                                     skill_manifests,
@@ -877,8 +887,8 @@ async fn run_foreground_resume(
                                     parked_foreground_wait_guard,
                                     false,
                                     false,
-                                )
-                                .await;
+                                );
+                                let outcome = runtime_ctx::SCHEDULER_WAKE.scope(wake, run).await;
                                 (outcome, runtime_ctx::active_skill_names())
                             })
                             .await
@@ -1987,19 +1997,44 @@ mod wake_ready_results_tests {
         let unchanged = merge_ready_results_into_wakeup(original.clone(), false, true, || {
             panic!("disabled merging must never collect results")
         });
-        assert_eq!(unchanged.as_bytes(), original.as_bytes());
+        assert_eq!(unchanged, (original, false));
     }
 
     #[test]
     fn merge_ready_results_no_ready_leaves_wakeup_prompt_unchanged() {
         let original = format_wakeup_prompt(7, "original goal", &["[EVENT_WAKE]".to_string()]);
         let unchanged = merge_ready_results_into_wakeup(original.clone(), true, true, || Ok(None));
-        assert_eq!(unchanged.as_bytes(), original.as_bytes());
+        assert_eq!(unchanged, (original, false));
         let non_event = "[Process 7 Resumed] Goal: original goal\nContinue execution.".to_string();
         let unchanged = merge_ready_results_into_wakeup(non_event.clone(), true, false, || {
             panic!("a non-event wake must not collect task results")
         });
-        assert_eq!(unchanged.as_bytes(), non_event.as_bytes());
+        assert_eq!(unchanged, (non_event, false));
+    }
+
+    #[test]
+    fn scheduler_resume_origin_uses_collection_state_for_wait_guidance() {
+        let notice = format_wakeup_prompt(
+            7,
+            "Original goal",
+            &["[EVENT_WAKE] task completed\n[IPC from 8] [TASK_RESULTS_READY]".into()],
+        );
+        for ready in [false, true] {
+            let (question, results_delivered) =
+                merge_ready_results_into_wakeup(notice.clone(), true, true, || {
+                    Ok(
+                        ready.then(|| crate::ai::tools::task_tools::TaskWakeupResults {
+                            collected_task_ids: vec!["task_ready".into()],
+                            rendered: "Ready worker output".into(),
+                        }),
+                    )
+                });
+            assert!(question.contains("[IPC from 8] [TASK_RESULTS_READY]"));
+            let guidance =
+                process_context::wakeup_task_guidance(results_delivered, |_| true).unwrap();
+            assert_eq!(guidance.contains("have already been delivered"), ready);
+            assert_eq!(guidance.contains("re-call `task_wait`"), !ready);
+        }
     }
 
     #[test]
@@ -2007,12 +2042,14 @@ mod wake_ready_results_tests {
         let mailbox = "[EVENT_WAKE]\nRecommended next action: re-call task_wait.".to_string();
         let original = format_wakeup_prompt(7, "original goal", &[mailbox.clone()]);
         let full_result = "[task_id=ready]\nFAILED\nFailure reason: full error\nPartial output:\nfull result body";
-        let merged = merge_ready_results_into_wakeup(original.clone(), true, true, || {
-            Ok(Some(crate::ai::tools::task_tools::TaskWakeupResults {
-                collected_task_ids: vec!["ready".into()],
-                rendered: full_result.into(),
-            }))
-        });
+        let (merged, results_delivered) =
+            merge_ready_results_into_wakeup(original.clone(), true, true, || {
+                Ok(Some(crate::ai::tools::task_tools::TaskWakeupResults {
+                    collected_task_ids: vec!["ready".into()],
+                    rendered: full_result.into(),
+                }))
+            });
+        assert!(results_delivered);
         assert!(merged.starts_with(&original));
         assert!(merged.contains(&mailbox));
         assert!(

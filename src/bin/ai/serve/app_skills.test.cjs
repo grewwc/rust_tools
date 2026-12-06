@@ -477,6 +477,7 @@ test("pending choices survive session switching and move into the first created 
   h.context.localStorage = { setItem() {} };
   h.context.pendingNew = null;
   h.context.carryTeamPick = () => {};
+  vm.runInContext(between("// BEGIN session lifecycle", "// END session lifecycle"), h.context);
   vm.runInContext(between("// BEGIN composer session adoption", "// END composer session adoption"), h.context);
   assert.equal(h.context.adoptComposerSession("new", "", h.context.store.base), true);
   assert.equal(h.context.pendingNew, "new");
