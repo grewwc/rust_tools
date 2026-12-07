@@ -275,7 +275,7 @@ pub(super) fn install_runtime_manifests(
         if let Some(agent) = agents::find_agent_by_name(agent_manifests, agent_name) {
             if agent.is_primary() && !agent.disabled {
                 activate_primary_agent(app, agent);
-                crate::ai::driver::print::print_line(&format!("[agent] using: {}", agent.name));
+                // crate::ai::driver::print::print_line(&format!("[agent] using: {}", agent.name));
             } else {
                 eprintln!(
                     "[Warning] Agent '{}' is not available, using default",
