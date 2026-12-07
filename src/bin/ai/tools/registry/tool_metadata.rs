@@ -315,7 +315,10 @@ pub(crate) fn tool_parameters(name: &str) -> Value {
     if super::common::irreversible_tool(name).is_some() {
         // Keep this optional in the wire schema so missing IDs reach the gate's recovery note.
         if let Some(schema) = parameters.as_object_mut()
-            && let Some(properties) = schema.entry("properties").or_insert_with(|| serde_json::json!({})).as_object_mut()
+            && let Some(properties) = schema
+                .entry("properties")
+                .or_insert_with(|| serde_json::json!({}))
+                .as_object_mut()
         {
             properties.insert(
                 crate::ai::tools::decision_receipts::RECEIPT_ID_ARGUMENT.to_owned(),
@@ -419,6 +422,24 @@ mod tests {
             metadata["task_spawn"].parameters["required"],
             serde_json::json!(["tasks"])
         );
+
+        // The per-item sandbox selector is a closed enum limited to the two
+        // permitted modes, and its description is expanded from the backends
+        // that support the field without advertising the forbidden one.
+        let sandbox = &tasks["items"]["properties"]["backend_sandbox"];
+        assert_eq!(sandbox["type"], "string");
+        assert_eq!(
+            sandbox["enum"],
+            serde_json::json!(["read-only", "workspace-write"])
+        );
+        let sandbox_description = crate::ai::tools::task_tools::backends::backend_registry()
+            .descriptors()
+            .filter_map(|descriptor| descriptor.text.sandbox_schema)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(sandbox["description"], sandbox_description);
+        assert!(!sandbox_description.contains("{subagent."));
+        assert!(!sandbox_description.contains("danger-full-access"));
     }
 
     #[test]

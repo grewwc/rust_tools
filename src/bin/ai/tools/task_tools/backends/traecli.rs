@@ -16,6 +16,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     supports_model_pick: true,
     supports_worker_model: true,
     supports_resume: true,
+    supports_sandbox: true,
     side_notes: SideNoteMode::DeferredContinuation,
     display_order: 1,
     use_order: 0,
@@ -40,6 +41,9 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
         ),
         continuation_schema: Some(
             "Continue a previous traecli run: pass the earlier task's `task_id` to resume its traecli session, or a raw traecli session UUID. Only for backend 'traecli'; the referenced run must have completed.",
+        ),
+        sandbox_schema: Some(
+            "Only for backend 'traecli'; rejected otherwise. Sandbox for a NEW traecli session: 'read-only' blocks writes and network; 'workspace-write' allows workspace writes (the default when `inherit` contains 'cwd'). Omit to derive it from `inherit`. Rejected with `backend_continue_from`, because a resumed session keeps its recorded sandbox.",
         ),
     },
 };

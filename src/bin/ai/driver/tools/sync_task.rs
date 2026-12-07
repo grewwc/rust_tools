@@ -447,6 +447,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     };
     let backend_cancel = subagent_cancel.clone();
     let backend_workspace_allowed = prepared.inherit.cwd;
+    let backend_sandbox = prepared.backend_sandbox;
     let backend_model = prepared.backend_model.clone();
     let backend_reasoning_effort = log_reasoning_effort.clone();
     let subagent_image_files = prepared.image_files.clone();
@@ -490,6 +491,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
                             prompt,
                             cwd: backend_cwd,
                             workspace_allowed: backend_workspace_allowed,
+                            backend_sandbox,
                             model: backend_model,
                             skills: crate::ai::skills::render_external_skill_context(
                                 task_skill_manifests_for_spawn.as_slice(),

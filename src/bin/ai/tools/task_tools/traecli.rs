@@ -18,12 +18,20 @@
 //! - `--permission-mode` is deliberately omitted: `exec` rejects `default`
 //!   (it cannot ask the user for approvals), and `auto`/`bypass_permissions`
 //!   would weaken safety. The headless default resolves approvals itself.
-//! - `-s/--sandbox` is the isolation control: workspace tasks (`inherit`
-//!   contains `cwd`) get `workspace-write`, pure analysis tasks stay
-//!   `read-only` (observed to block both writes and network).
+//!   Approval policy is not selectable from `task_spawn`.
+//! - `-s/--sandbox` is the isolation control. By default workspace tasks
+//!   (`inherit` contains `cwd`) get `workspace-write` and pure analysis tasks
+//!   stay `read-only` (observed to block both writes and network). An explicit
+//!   per-item `backend_sandbox` (`read-only` or `workspace-write`) overrides
+//!   that derivation for a NEW session; it is an explicit opt-in, never implied
+//!   by `inherit`. A resumed session keeps the sandbox recorded at creation,
+//!   so resume argv omits `-s` and `backend_sandbox` is rejected together
+//!   with `backend_continue_from`.
 //! - `workspace-write` is NOT a jail: the agent can write outside `-C` and
 //!   reach the network, same as a shell owned by the user. Only `read-only`
-//!   is strongly isolated.
+//!   is strongly isolated. `danger-full-access` is a valid TraeCLI mode that
+//!   subagents are never granted: `task_spawn` rejects it by policy, so this
+//!   runner has no value that could emit it.
 //! - `exec` never prompts the user. Blocked actions surface as tool errors
 //!   the agent sees and self-reports in its final message, which flows back
 //!   as the subagent result. CLI-level failures print `Error: ...` to stderr
@@ -46,7 +54,7 @@ use rust_tools::commonw::{FastMap, FastSet};
 
 #[cfg(test)]
 use super::backend::SubagentBackend;
-use super::backend::{BackendId, ContinueContext, ExternalSubagentSpec};
+use super::backend::{BackendId, BackendSandbox, ContinueContext, ExternalSubagentSpec};
 #[cfg(test)]
 use super::backend_session::SessionState as TraeCliSessionState;
 use super::backend_session::{self, SessionSlot as TraeCliSessionSlot};
@@ -164,16 +172,30 @@ pub(crate) fn resolve_traecli_model(
     TRAECLI_BUILTIN_DEFAULT_MODEL.to_string()
 }
 
+/// Sandbox a fresh run is launched with: an explicit per-item
+/// `backend_sandbox` wins in both directions; otherwise workspace tasks
+/// (`inherit` contains `cwd`) get `workspace-write` and the rest stay
+/// `read-only`.
+fn effective_sandbox(spec: &ExternalSubagentSpec) -> BackendSandbox {
+    spec.backend_sandbox.unwrap_or(if spec.workspace_allowed {
+        BackendSandbox::WorkspaceWrite
+    } else {
+        BackendSandbox::ReadOnly
+    })
+}
+
 /// Build the headless TraeCLI command for a subagent run.
 ///
 /// Fresh runs are `exec --json` with `--skip-git-repo-check`, an explicit
-/// `-C` working root, and a sandbox derived from workspace access. Runs are
-/// deliberately not `--ephemeral` so follow-up tasks can resume them via
-/// `backend_continue_from`. Resume runs are `exec resume --json
-/// --skip-git-repo-check --all <session>`: resume inherits the recorded
-/// working root and sandbox, so `-C`/`-s` are omitted, and skills are not
-/// re-prepended (the session already has them). `--permission-mode` stays
-/// omitted (see module docs). Never YOLO.
+/// `-C` working root, and `-s <effective_sandbox>`: the caller's explicit
+/// `backend_sandbox` when set, otherwise the sandbox derived from workspace
+/// access. Runs are deliberately not `--ephemeral` so follow-up tasks can
+/// resume them via `backend_continue_from`. Resume runs are `exec resume
+/// --json --skip-git-repo-check --all <session>`: resume inherits the
+/// recorded working root and sandbox, so `-C`/`-s` are omitted, and skills
+/// are not re-prepended (the session already has them). `--permission-mode`
+/// and `--yolo` stay omitted (see module docs): the only way to relax
+/// isolation is the explicit `backend_sandbox` opt-in.
 pub(crate) fn build_traecli_args(spec: &ExternalSubagentSpec) -> Vec<String> {
     if let Some(session) = spec
         .resume_session
@@ -202,12 +224,7 @@ pub(crate) fn build_traecli_args(spec: &ExternalSubagentSpec) -> Vec<String> {
         "-C".to_string(),
         cwd.to_string_lossy().into_owned(),
         "-s".to_string(),
-        if spec.workspace_allowed {
-            "workspace-write"
-        } else {
-            "read-only"
-        }
-        .to_string(),
+        effective_sandbox(spec).as_str().to_string(),
     ];
     args.push("-m".to_string());
     args.push(traecli_model(spec));
@@ -871,22 +888,26 @@ fn run_traecli_blocking_with_evidence(
 }
 
 const TRAECLI_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: This task ran read-only (no network; no writes outside temp). \
-     Respawn with inherit: \"cwd,skills\" to grant workspace-write.";
+     Respawn with inherit: \"cwd,skills\" for workspace-write in the current workspace; \
+     backend_sandbox changes only the sandbox mode, not the working root.";
 
 const TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: If this failure is due to the read-only sandbox \
-     (no network; no writes outside temp), respawn with inherit: \"cwd,skills\" to grant workspace-write.";
+     (no network; no writes outside temp), respawn with inherit: \"cwd,skills\" for workspace-write in \
+     the current workspace; backend_sandbox changes only the sandbox mode, not the working root.";
 
 /// Select advice according to the strength of the failure evidence.
 /// Permission denials must identify an operation, rather than a word in a path.
 /// Generic connectivity failures cannot establish that the sandbox caused them.
-/// Resume inherits its recorded sandbox, so the spec cannot prove its mode.
+/// Only a fresh run provably launched `read-only` qualifies: an explicit
+/// `workspace-write` suppresses the advice even without `inherit: cwd`, and a
+/// resume inherits its recorded sandbox, so the spec cannot prove its mode.
 fn read_only_sandbox_hint(
     spec: &ExternalSubagentSpec,
     failed: bool,
     evidence: &[&str],
 ) -> Option<&'static str> {
     if !failed
-        || spec.workspace_allowed
+        || effective_sandbox(spec) != BackendSandbox::ReadOnly
         || spec
             .resume_session
             .as_deref()
@@ -1698,6 +1719,7 @@ mod tests {
             prompt: "do work".to_string(),
             cwd: PathBuf::from("/tmp"),
             workspace_allowed: true,
+            backend_sandbox: None,
             model: None,
             skills: None,
             agent_prompt: None,
@@ -1706,6 +1728,69 @@ mod tests {
             reasoning_effort: None,
             image_files: Vec::new(),
             phase_slot: None,
+        }
+    }
+
+    #[test]
+    fn read_only_sandbox_hint_follows_the_effective_sandbox() {
+        let evidence = ["write output.txt: Permission denied"];
+        // An explicit workspace-write suppresses the hint even without `inherit: cwd`.
+        let mut spec = test_spec();
+        spec.workspace_allowed = false;
+        spec.backend_sandbox = Some(BackendSandbox::WorkspaceWrite);
+        assert_eq!(read_only_sandbox_hint(&spec, true, &evidence), None);
+        // An explicit read-only triggers it even when `inherit` contains `cwd`.
+        spec.workspace_allowed = true;
+        spec.backend_sandbox = Some(BackendSandbox::ReadOnly);
+        assert_eq!(
+            read_only_sandbox_hint(&spec, true, &evidence),
+            Some(TRAECLI_READ_ONLY_SANDBOX_HINT)
+        );
+        assert_eq!(
+            read_only_sandbox_hint(&spec, true, &["Network is unreachable"]),
+            Some(TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT)
+        );
+        // The advice recommends `inherit`, which points the task at the current
+        // workspace and grants workspace-write. `backend_sandbox` is named only
+        // with its limit: it changes the sandbox mode, never the working root,
+        // so it is not presented as an equivalent way to reach the workspace.
+        assert_eq!(
+            TRAECLI_READ_ONLY_SANDBOX_HINT,
+            "\n\nSandbox hint: This task ran read-only (no network; no writes outside temp). \
+             Respawn with inherit: \"cwd,skills\" for workspace-write in the current workspace; \
+             backend_sandbox changes only the sandbox mode, not the working root."
+        );
+        assert_eq!(
+            TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT,
+            "\n\nSandbox hint: If this failure is due to the read-only sandbox \
+             (no network; no writes outside temp), respawn with inherit: \"cwd,skills\" for \
+             workspace-write in the current workspace; backend_sandbox changes only the sandbox \
+             mode, not the working root."
+        );
+        for hint in [
+            TRAECLI_READ_ONLY_SANDBOX_HINT,
+            TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT,
+        ] {
+            assert!(hint.contains("inherit: \"cwd,skills\""), "{hint}");
+            assert!(hint.contains("current workspace"), "{hint}");
+            assert!(
+                hint.contains(
+                    "backend_sandbox changes only the sandbox mode, not the working root"
+                ),
+                "{hint}"
+            );
+            let inherit = hint
+                .find("inherit: \"cwd,skills\"")
+                .expect("inherit advice comes first");
+            let sandbox = hint.find("backend_sandbox").expect("sandbox caveat");
+            assert!(inherit < sandbox, "{hint}");
+            assert!(!hint.contains("or inherit:"), "{hint}");
+            assert!(!hint.contains("or backend_sandbox"), "{hint}");
+            assert!(
+                !hint.contains("backend_sandbox: \"workspace-write\""),
+                "{hint}"
+            );
+            assert!(!hint.contains("danger-full-access"), "{hint}");
         }
     }
 
@@ -2915,6 +3000,72 @@ sleep 2.5
         let args = build_traecli_args(&spec);
         assert!(args.contains(&"read-only".to_string()));
         assert!(!args.contains(&"workspace-write".to_string()));
+    }
+
+    #[test]
+    fn build_args_explicit_sandbox_overrides_workspace_derivation() {
+        let sandbox_value = |args: &[String]| {
+            let position = args.iter().position(|arg| arg == "-s").expect("-s flag");
+            args[position + 1].clone()
+        };
+        // Explicit read-only wins over `inherit: cwd`.
+        let mut spec = test_spec();
+        spec.backend_sandbox = Some(BackendSandbox::ReadOnly);
+        let args = build_traecli_args(&spec);
+        assert_eq!(sandbox_value(&args), "read-only");
+        assert!(!args.contains(&"workspace-write".to_string()));
+        // Explicit workspace-write wins without `inherit: cwd` and is passed
+        // as `-s workspace-write`, without `--yolo` or a permission mode.
+        spec.workspace_allowed = false;
+        spec.backend_sandbox = Some(BackendSandbox::WorkspaceWrite);
+        let args = build_traecli_args(&spec);
+        assert_eq!(sandbox_value(&args), "workspace-write");
+        assert!(!args.contains(&"read-only".to_string()));
+        assert!(!args.iter().any(|arg| arg == "-y" || arg == "--yolo"));
+        assert!(!args.iter().any(|arg| arg == "--permission-mode"));
+        assert_eq!(&args[0..3], &["exec", "--json", "--skip-git-repo-check"]);
+    }
+
+    #[test]
+    fn build_args_never_emit_the_forbidden_sandbox() {
+        // `danger-full-access` is rejected at preparation and has no enum
+        // variant, so no spec the runner can be handed emits it.
+        assert_eq!(BackendSandbox::parse("danger-full-access"), None);
+        for sandbox in BackendSandbox::ALL
+            .into_iter()
+            .map(Some)
+            .chain(std::iter::once(None))
+        {
+            for workspace_allowed in [true, false] {
+                for resume_session in [None, Some("recorded-session")] {
+                    let mut spec = test_spec();
+                    spec.backend_sandbox = sandbox;
+                    spec.workspace_allowed = workspace_allowed;
+                    spec.resume_session = resume_session.map(str::to_string);
+                    let args = build_traecli_args(&spec);
+                    assert!(
+                        !args.iter().any(|arg| arg == "danger-full-access"),
+                        "{args:?}"
+                    );
+                    if resume_session.is_some() {
+                        assert!(!args.iter().any(|arg| arg == "-s"), "{args:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn build_args_resume_omits_explicit_sandbox() {
+        // Preparation rejects this combination; the runner must still never
+        // forward a sandbox on resume, because the session keeps its recorded one.
+        let mut spec = test_spec();
+        spec.backend_sandbox = Some(BackendSandbox::WorkspaceWrite);
+        spec.resume_session = Some("01a1a036-538a-7003-8c48-7c0d1bef8fdd".to_string());
+        let args = build_traecli_args(&spec);
+        assert_eq!(&args[0..2], &["exec", "resume"]);
+        assert!(!args.iter().any(|arg| arg == "-C" || arg == "-s"));
+        assert!(!args.iter().any(|arg| arg == "workspace-write"));
     }
 
     #[test]

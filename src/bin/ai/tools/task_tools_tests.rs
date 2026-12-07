@@ -1,27 +1,26 @@
 use super::{
-    AsyncTaskEntry, InheritOptions, OsTaskGoal, OutstandingTaskSnapshot, PreparedSubagentTask,
-    SUBAGENT_BLOCKED_PARENT_GUIDANCE, SUBAGENT_PARENT_SUMMARY_REMINDER,
+    AsyncTaskEntry, BackendSandbox, InheritOptions, OsTaskGoal, OutstandingTaskSnapshot,
+    PreparedSubagentTask, SUBAGENT_BLOCKED_PARENT_GUIDANCE, SUBAGENT_PARENT_SUMMARY_REMINDER,
     SUBAGENT_WALL_CLOCK_TIMEOUT, SelectedSubagent, StoredTaskResult, SubagentBackend,
-    TASK_REGISTRY, TASK_RETRY_REGISTRY, TASK_WAIT_NOOP_COUNTS,
-    build_outstanding_task_anchor,
+    TASK_REGISTRY, TASK_RETRY_REGISTRY, TASK_WAIT_NOOP_COUNTS, build_outstanding_task_anchor,
     build_selection_explanation, bump_task_wait_noop_count, capped_subagent_manifest,
-    discard_tasks_for_session, encode_os_task_goal,
-    execute_task_cancel, execute_task_integrate, execute_task_retry, execute_task_spawn,
-    execute_task_status, execute_task_wait, expire_task_wait_states_for_test,
-    format_task_result_with_id, insert_task_entry_for_test, is_encoded_task_goal,
-    is_retryable_task_status, parse_subagent_handoff, parse_task_wait_options,
-    prepare_subagent_task, reap_timed_out_subagents, record_subagent_progress_update,
-    register_retry_spec, remove_task_entry, render_outstanding_task_anchor,
-    reset_task_wait_noop_counts_for_test, resolve_side_note_history_file, select_subagent,
-    set_task_reasoning_effort, task_reasoning_effort, task_wait_key,
-    task_wait_state_count_for_test, validate_subagent_response,
-    wake_expired_task_waits, with_task_entry_by_pid, wrap_subagent_prompt,
+    discard_tasks_for_session, encode_os_task_goal, execute_task_cancel, execute_task_integrate,
+    execute_task_retry, execute_task_spawn, execute_task_status, execute_task_wait,
+    expire_task_wait_states_for_test, format_task_result_with_id, insert_task_entry_for_test,
+    is_encoded_task_goal, is_retryable_task_status, parse_subagent_handoff,
+    parse_task_wait_options, prepare_subagent_task, reap_timed_out_subagents,
+    record_subagent_progress_update, register_retry_spec, remove_task_entry,
+    render_outstanding_task_anchor, reset_task_wait_noop_counts_for_test,
+    resolve_side_note_history_file, select_subagent, set_task_reasoning_effort,
+    task_reasoning_effort, task_wait_key, task_wait_state_count_for_test,
+    validate_subagent_response, wake_expired_task_waits, with_task_entry_by_pid,
+    wrap_subagent_prompt,
 };
+use crate::ai::agents::{AgentManifest, AgentMode, AgentModelTier};
 use aios_kernel::wait::{
     WaitManySource, append_current_process_cancel_source, epoll_wait_many,
     epoll_wait_many_channels, wait_sources_for_channel_and_futex,
 };
-use crate::ai::agents::{AgentManifest, AgentMode, AgentModelTier};
 
 #[test]
 fn inherit_options_accepts_plus_and_slash_separators() {
@@ -124,6 +123,7 @@ fn prepared_retry_task() -> PreparedSubagentTask {
         show_backend_launch_tag: false,
         backend_model: None,
         backend_continue_from: None,
+        backend_sandbox: None,
         image_files: Vec::new(),
     }
 }
@@ -324,6 +324,30 @@ fn task_spawn_requires_a_non_empty_tasks_array_and_preflights_every_item() {
     assert!(
         incomplete.contains("task_spawn tasks[0]: Missing 'prompt' parameter"),
         "err: {incomplete}"
+    );
+}
+
+#[test]
+fn task_spawn_rejects_forbidden_sandbox_before_spawn() {
+    // Every item is validated before any child is spawned, so one forbidden
+    // sandbox fails the whole call and leaves no task to wait on.
+    let error = execute_task_spawn(&serde_json::json!({
+        "tasks": [
+            { "description": "first", "prompt": "must not run" },
+            {
+                "description": "Migrate the schema",
+                "prompt": "Apply the prepared migration.",
+                "backend": "traecli",
+                "backend_sandbox": "danger-full-access"
+            }
+        ]
+    }))
+    .unwrap_err();
+
+    assert_eq!(
+        error,
+        "task_spawn tasks[1]: 'danger-full-access' is not permitted for subagents; use \
+         'workspace-write' (writes under the workspace) or 'read-only'"
     );
 }
 
@@ -1093,6 +1117,159 @@ fn prepare_subagent_task_continue_from_rejects_explicit_kernel() {
 
     assert!(error.contains("backend_continue_from"), "{error}");
     assert!(error.contains("traecli"), "{error}");
+}
+
+#[test]
+fn prepare_subagent_task_carries_explicit_sandbox_for_traecli() {
+    let current_model = crate::ai::model_names::all()
+        .first()
+        .map(|model| crate::ai::model_names::model_handle(model))
+        .expect("model registry must contain at least one model");
+    let navigator = manifest(
+        "navigator",
+        "Read-only codebase navigation agent",
+        AgentMode::Subagent,
+    );
+    let mut app = test_app_with_model(current_model);
+    app.session_default_subagent_backend = SubagentBackend::TraeCli;
+    let ctx = DriverContext::new(
+        app,
+        Arc::new(std::sync::Mutex::new(McpClient::new())),
+        Arc::new(Vec::new()),
+        Arc::new(vec![navigator]),
+    );
+    DRIVER_CTX.sync_scope(ctx, || {
+        let prepare = |sandbox: Option<serde_json::Value>| {
+            let mut args = serde_json::json!({
+                "description": "Migrate the schema",
+                "prompt": "Apply the prepared migration.",
+                "agent": "navigator"
+            });
+            if let Some(sandbox) = sandbox {
+                args["backend_sandbox"] = sandbox;
+            }
+            prepare_subagent_task(&args)
+        };
+        for (value, expected) in [
+            ("read-only", BackendSandbox::ReadOnly),
+            ("workspace-write", BackendSandbox::WorkspaceWrite),
+        ] {
+            let prepared = prepare(Some(serde_json::json!(value))).unwrap();
+            assert_eq!(prepared.backend, SubagentBackend::TraeCli);
+            assert_eq!(prepared.backend_sandbox, Some(expected), "{value}");
+        }
+        // Absent, null, and blank stay unset, so the backend keeps its own
+        // derivation from `inherit`.
+        assert_eq!(prepare(None).unwrap().backend_sandbox, None);
+        for unset in [
+            serde_json::Value::Null,
+            serde_json::json!(""),
+            serde_json::json!("  "),
+        ] {
+            assert_eq!(prepare(Some(unset)).unwrap().backend_sandbox, None);
+        }
+        // Unknown and non-string values name the allowed set.
+        let error = prepare(Some(serde_json::json!("yolo")))
+            .err()
+            .expect("unknown backend_sandbox must be rejected");
+        assert_eq!(
+            error,
+            "unknown backend_sandbox 'yolo' (expected 'read-only' or 'workspace-write'; \
+             'danger-full-access' is not permitted for subagents)"
+        );
+        let error = prepare(Some(serde_json::json!(1)))
+            .err()
+            .expect("non-string backend_sandbox must be rejected");
+        assert_eq!(error, "'backend_sandbox' must be a string");
+        // The forbidden mode is a policy prohibition, not an unknown value.
+        let error = prepare(Some(serde_json::json!("danger-full-access")))
+            .err()
+            .expect("danger-full-access must be rejected");
+        assert_eq!(
+            error,
+            "'danger-full-access' is not permitted for subagents; use 'workspace-write' (writes \
+             under the workspace) or 'read-only'"
+        );
+    });
+}
+
+#[test]
+fn prepare_subagent_task_rejects_sandbox_for_kernel_and_resume() {
+    let first_model = || {
+        crate::ai::model_names::all()
+            .first()
+            .map(|model| crate::ai::model_names::model_handle(model))
+            .expect("model registry must contain at least one model")
+    };
+    let new_context = |backend: SubagentBackend| {
+        let mut app = test_app_with_model(first_model());
+        app.session_default_subagent_backend = backend;
+        DriverContext::new(
+            app,
+            Arc::new(std::sync::Mutex::new(McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(vec![manifest(
+                "navigator",
+                "Read-only codebase navigation agent",
+                AgentMode::Subagent,
+            )]),
+        )
+    };
+    let spawn_args = |extra: serde_json::Value| {
+        let mut args = serde_json::json!({
+            "description": "Migrate the schema",
+            "prompt": "Apply the prepared migration.",
+            "agent": "navigator",
+            "backend_sandbox": "workspace-write"
+        });
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        args
+    };
+
+    // The field is traecli-only: an explicit kernel backend is rejected even
+    // when the session default is traecli.
+    let error = DRIVER_CTX
+        .sync_scope(new_context(SubagentBackend::TraeCli), || {
+            prepare_subagent_task(&spawn_args(serde_json::json!({"backend": "kernel"})))
+        })
+        .err()
+        .expect("backend_sandbox must be rejected for an explicit kernel backend");
+    assert_eq!(error, "'backend_sandbox' needs backend 'traecli'");
+    // A session-default kernel backend is rejected the same way.
+    let error = DRIVER_CTX
+        .sync_scope(new_context(SubagentBackend::Kernel), || {
+            prepare_subagent_task(&spawn_args(serde_json::json!({})))
+        })
+        .err()
+        .expect("backend_sandbox must be rejected for a session-default kernel backend");
+    assert_eq!(error, "'backend_sandbox' needs backend 'traecli'");
+    // Without the field the same kernel call still prepares.
+    let mut plain = spawn_args(serde_json::json!({}));
+    plain.as_object_mut().unwrap().remove("backend_sandbox");
+    let prepared = DRIVER_CTX
+        .sync_scope(new_context(SubagentBackend::Kernel), || {
+            prepare_subagent_task(&plain)
+        })
+        .unwrap();
+    assert_eq!(prepared.backend, SubagentBackend::Kernel);
+    assert_eq!(prepared.backend_sandbox, None);
+
+    // A resumed session keeps its recorded sandbox, so the pick is rejected
+    // next to a resume target.
+    let error = DRIVER_CTX
+        .sync_scope(new_context(SubagentBackend::TraeCli), || {
+            prepare_subagent_task(&spawn_args(
+                serde_json::json!({"backend_continue_from": "task_previous"}),
+            ))
+        })
+        .err()
+        .expect("backend_sandbox must be rejected next to a resume target");
+    assert!(
+        error.contains("'backend_sandbox' cannot be combined with 'backend_continue_from'"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3735,6 +3912,7 @@ fn encoded_task_goal_prefix_is_detectable_without_decoding() {
         backend: None,
         backend_model: None,
         backend_continue_from: None,
+        backend_sandbox: None,
         active_skill_names: Vec::new(),
         image_files: Vec::new(),
     })
@@ -4389,6 +4567,7 @@ fn side_note_target_queues_external_backend_for_continuation() {
                         prompt: prompt.clone(),
                         cwd: root.clone(),
                         workspace_allowed: true,
+                        backend_sandbox: None,
                         model: Some("test-model".into()),
                         skills: None,
                         agent_prompt: None,

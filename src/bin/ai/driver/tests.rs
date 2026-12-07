@@ -110,6 +110,7 @@ fn encoded_background_task_goal_rejects_corrupt_payload() {
         backend: None,
         backend_model: None,
         backend_continue_from: None,
+        backend_sandbox: None,
         active_skill_names: Vec::new(),
         image_files: Vec::new(),
     })
@@ -160,6 +161,7 @@ fn background_task_wakeup_prompt_prefers_mailbox_and_decoded_goal() {
         backend: None,
         backend_model: None,
         backend_continue_from: None,
+        backend_sandbox: None,
         active_skill_names: Vec::new(),
         image_files: Vec::new(),
     })

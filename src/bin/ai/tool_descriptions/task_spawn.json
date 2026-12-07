@@ -49,6 +49,11 @@
             "backend_continue_from": {
               "type": "string",
               "description": "{subagent.backend_continue_description}"
+            },
+            "backend_sandbox": {
+              "type": "string",
+              "enum": ["read-only", "workspace-write"],
+              "description": "{subagent.backend_sandbox_description}"
             }
           },
           "required": [

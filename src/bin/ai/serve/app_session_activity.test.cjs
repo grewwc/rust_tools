@@ -370,6 +370,73 @@ test("list loading and paging refresh only the newly loaded set", async () => {
   assert.equal(h.elements.sesscount.textContent, "30 sessions");
 });
 
+test("one merge repaints the group summary and the composer once, not once per sample", () => {
+  // A poll merges every loaded row, and each accepted sample fans out through
+  // the execution model. Per-sample group passes walk every loaded row, so
+  // that work grew with the square of the number of loaded sessions.
+  const items = Array.from({ length: 24 }, (_, index) => ({
+    id: "loaded-" + index, summary: "Loaded " + index, group_id: "workers", activity: "idle",
+  }));
+  const h = harness({ items, groups: [{ id: "workers", name: "Workers", order: 0 }], realNavigation: true });
+  const page = fs.readFileSync(path.join(__dirname, "app.html"), "utf8");
+  const start = page.indexOf("function refreshComposerControls("), end = page.indexOf("function canSendSideNote(", start);
+  assert.ok(start > 0 && end > start, "the composer refresh stays extractable");
+  vm.runInContext(page.slice(start, end), h.context);
+  run(h, `
+    globalThis.mergeCounts = { display: 0, composer: 0 };
+    for (const [name, key] of [["sessionActivityDisplay", "display"], ["syncStopButton", "composer"]]) {
+      const original = globalThis[name];
+      globalThis[name] = function (...args) { globalThis.mergeCounts[key]++; return original.apply(this, args); };
+    }
+    composerControlsReady = true;
+  `);
+  h.context.mergeSessionActivities(items.map(({ id }) => ({ id, activity: "running" })));
+  const counts = plain(h.context.mergeCounts);
+  assert.equal(counts.composer, 1, "the composer refreshes after the last sample only");
+  assert.ok(counts.display <= 4 * items.length, "group work stays linear in the loaded rows: " + counts.display);
+  // The single repaint still carries every merged sample.
+  assert.equal(h.elements.sesslist.querySelector(".session-group-badge").textContent, "24");
+  for (const item of items) assert.equal(running(h, item.id), true);
+});
+
+test("a merge that fails partway releases its hold on later repaints", () => {
+  const h = harness({ items: listed(), realNavigation: true });
+  run(h, `
+    globalThis.mergeCounts = { display: 0 };
+    const display = globalThis.sessionActivityDisplay;
+    globalThis.sessionActivityDisplay = function (...args) { globalThis.mergeCounts.display++; return display.apply(this, args); };
+    let updates = 0;
+    const update = globalThis.updateExecutionModel;
+    globalThis.updateExecutionModel = (...args) => { if (++updates === 2) throw new Error("model failed"); return update(...args); };
+  `);
+  assert.throws(() => h.context.mergeSessionActivities([
+    { id: "open-session", activity: "running" }, { id: "target-session", activity: "running" },
+  ]), /model failed/);
+  assert.equal(run(h, "sessionActivityMergeDepth"), 0);
+  run(h, "globalThis.mergeCounts.display = 0; paintSessionGroupActivity();");
+  assert.ok(h.context.mergeCounts.display > 0, "a later group paint is not suppressed");
+});
+
+test("the merge guards tolerate a context that binds the composer or group block alone", () => {
+  // Shared harnesses bind refreshComposerControls without the session
+  // activity block, so a merge-depth read must not resolve a missing name.
+  const page = fs.readFileSync(path.join(__dirname, "app.html"), "utf8");
+  const slice = (from, to) => {
+    const start = page.indexOf(from), end = page.indexOf(to, start);
+    assert.ok(start > 0 && end > start, from + " stays extractable");
+    return page.slice(start, end);
+  };
+  const composer = { calls: 0 };
+  const composerContext = vm.createContext({ composerControlsReady: true, syncStopButton() { composer.calls++; } });
+  vm.runInContext(slice("function refreshComposerControls(", "function canSendSideNote("), composerContext);
+  assert.doesNotThrow(() => composerContext.refreshComposerControls());
+  assert.equal(composer.calls, 1, "an unbound merge depth still refreshes the composer");
+  const groupContext = vm.createContext({ orderedSessionGroups: () => [], $: () => null,
+    sessionGroupHeaders: new Map(), sessionGroupManagerRender: null });
+  vm.runInContext(slice("function paintSessionGroupActivity(", "function appendSessionGroupHeader("), groupContext);
+  assert.doesNotThrow(() => groupContext.paintSessionGroupActivity());
+});
+
 test("bulk polling splits large loaded sets into bounded requests without loading history", async () => {
   const items = Array.from({ length: 300 }, (_, index) => ({ id: "full-id-" + index, activity: "idle" }));
   const h = harness({ items });

@@ -290,6 +290,18 @@ impl SessionStore {
     }
 
     pub(in crate::ai) fn list_sessions(&self) -> io::Result<Vec<SessionInfo>> {
+        self.list_sessions_matching(|_| true)
+    }
+
+    /// List the sessions whose id is accepted by `keep`, in the order of
+    /// [`Self::list_sessions`]. The directory scan still visits every entry,
+    /// but only the accepted databases are opened and read: a caller whose
+    /// filter depends on the id alone (a sidebar group page) pays for its
+    /// members instead of the whole catalog.
+    pub(in crate::ai) fn list_sessions_matching(
+        &self,
+        keep: impl Fn(&str) -> bool,
+    ) -> io::Result<Vec<SessionInfo>> {
         let entries = match fs::read_dir(&self.root) {
             Ok(v) => v,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -313,6 +325,11 @@ impl SessionStore {
             // Ignore invalid file names left by old versions or external
             // writers so they cannot re-enter the selectable session set.
             if Self::validate_session_id(&id).is_err() {
+                continue;
+            }
+            // Reject before the stat and the metadata job: a rejected session
+            // costs one directory entry, not a database open.
+            if !keep(&id) {
                 continue;
             }
             let file_modified = match entry.metadata() {
@@ -2459,7 +2476,7 @@ fn strip_filler_prefixes(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_SESSION_TITLE_CHARS, PromptSummary, SESSION_SIZE_CACHE_FILE, SessionStore,
+        MAX_SESSION_TITLE_CHARS, PromptSummary, SESSION_SIZE_CACHE_FILE, SessionInfo, SessionStore,
         SessionTitleOrigin, generate_session_summary, is_low_quality_session_title,
         normalize_generated_session_title, strip_terminal_prompt_echo, strip_think_tags,
         summarize_first_prompt,
@@ -2725,6 +2742,63 @@ mod tests {
 
         // Text without the echo passes through untouched.
         assert_eq!(strip_terminal_prompt_echo("普通消息"), "普通消息");
+    }
+
+    /// An id filter selects which databases the listing reads without
+    /// changing the order or the metadata of the sessions it keeps.
+    #[test]
+    fn list_sessions_matching_keeps_selected_ids_in_store_order() {
+        let store = SessionStore::new(&temp_history_file());
+        store.ensure_root_dir().unwrap();
+        for id in ["alpha", "bravo", "charlie"] {
+            store
+                .write_session_title_with_origin(id, id, SessionTitleOrigin::User)
+                .expect("persist session");
+        }
+        let rows = |sessions: Vec<SessionInfo>| {
+            sessions
+                .into_iter()
+                .map(|info| (info.id, info.summary))
+                .collect::<Vec<_>>()
+        };
+        let unfiltered = rows(store.list_sessions().unwrap());
+        assert_eq!(unfiltered.len(), 3);
+
+        let selected = rows(store.list_sessions_matching(|id| id != "bravo").unwrap());
+        let mut expected = unfiltered.clone();
+        expected.retain(|(id, _)| id != "bravo");
+        assert_eq!(selected, expected);
+
+        // A rejected database is left alone even when it is unreadable: the
+        // selected rows do not change, while the unfiltered listing still
+        // carries the damaged session with its file-mtime fallback. The
+        // committed pages must go as well: a pooled writer leaves them in the
+        // WAL, which by itself lets a reader open the session.
+        let bravo = store.session_history_file("bravo");
+        fs::write(&bravo, b"not a database").unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = fs::remove_file(PathBuf::from(format!("{}{}", bravo.display(), suffix)));
+        }
+        let selected_ids = || {
+            store
+                .list_sessions_matching(|id| id != "bravo")
+                .unwrap()
+                .into_iter()
+                .map(|info| info.id)
+                .collect::<Vec<_>>()
+        };
+        let expected: Vec<String> = selected.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(selected_ids(), expected);
+        let damaged: Vec<String> = store
+            .list_sessions()
+            .unwrap()
+            .into_iter()
+            .filter(|info| info.summary.is_none())
+            .map(|info| info.id)
+            .collect();
+        assert_eq!(damaged, ["bravo"]);
+
+        fs::remove_dir_all(store.sessions_root()).unwrap();
     }
 
     #[test]

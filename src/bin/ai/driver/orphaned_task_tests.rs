@@ -95,6 +95,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
             show_backend_launch_tag: true,
             backend_model: Some("fixture-model".to_string()),
             backend_continue_from: None,
+            backend_sandbox: None,
             image_files: Vec::new(),
         }
     }

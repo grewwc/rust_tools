@@ -44,6 +44,7 @@ function dom() {
         const match = (item, part) => {
           if (part === "[hidden]") return item.hidden;
           if (part === "[data-changes-ref]") return Object.hasOwn(item.dataset, "changesRef");
+          if (part === "[data-changes-branch]") return Object.hasOwn(item.dataset, "changesBranch");
           if (part.startsWith("[")) return item.getAttribute(part.slice(1, -1)) !== null;
           if (part.startsWith(".")) return item.className.split(/\s+/).includes(part.slice(1));
           return item.tagName === part;
@@ -299,10 +300,12 @@ async function openCommitList(h) {
 }
 function openRefMenu(h, node, point = { clientX: 100, clientY: 120 }) {
   assert.equal(node.dispatch("contextmenu", point).defaultPrevented, true, "the name opens the app's copy menu");
-  const menu = h.$("changes-copy-ref");
+  const menu = h.$("changes-copy-menu");
+  assert.ok(menu, "copy actions share one context menu");
   assert.equal(menu.hidden, false);
-  assert.equal(h.document.activeElement, menu);
-  return menu;
+  const action = h.$("changes-copy-ref").hidden ? h.$("changes-copy-branch") : h.$("changes-copy-ref");
+  assert.equal(h.document.activeElement, action);
+  return action;
 }
 async function copyRef(h, node, anchor = node) {
   const menu = openRefMenu(h, node);
@@ -913,6 +916,145 @@ test("worktree search: stays usable through a phone keyboard resize and resets o
   assert.equal(popup.hidden, true, "a layout width change still dismisses the popup");
 });
 
+test("picker context menu: current and linked worktrees copy name and full branch separately without selecting", async () => {
+  const current = { ...mainScope, branch: "wangwenchao.129/fix/" + "long-current-".repeat(30) + "α" };
+  const linked = { ...scope("linked", "worktree-".repeat(30) + "<é>"), branch: "topic/" + "long-".repeat(30) + "<end>" };
+  const h = await opened({ list: scopedManifest(current), respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(current, linked));
+    if (path === scopedListPath(linked)) return reply(scopedManifest(linked));
+  } });
+  await settle();
+  const before = h.calls.length, picks = [], pick = h.context.pickChangesScope;
+  h.context.pickChangesScope = (view, scope) => { picks.push(scope.id); return pick(view, scope); };
+  h.click("changes-scope");
+  const search = h.$("changes-scope-search");
+  search.value = "long";
+  search.dispatch("input");
+  const options = h.scopeOptions(), ids = options.map(({ value }) => value), status = h.$("changes-copy-status");
+  const menu = h.$("changes-copy-menu"), copyName = h.$("changes-copy-ref"), copyBranch = h.$("changes-copy-branch");
+  assert.equal(menu.getAttribute("role"), "menu");
+  for (const [index, scope] of [current, linked].entries()) {
+    const option = options.find(({ value }) => value === scope.id);
+    assert.equal(option.tagName, "button", "picker rows retain their single switch button layout");
+    assert.equal(option.parentNode, h.$("changes-scope-options"));
+    assert.equal(openRefMenu(h, option.children[1]), copyName, "right-clicking branch text targets its worktree row");
+    assert.equal(copyName.hidden, false);
+    assert.equal(copyBranch.hidden, false);
+    assert.equal(copyName.textContent, "Copy name");
+    assert.equal(copyBranch.textContent, "Copy branch");
+    assert.equal(copyBranch.getAttribute("role"), "menuitem");
+    assert.equal(copyBranch.getAttribute("aria-label"), "Copy branch: " + scope.branch);
+    assert.equal(copyBranch.title, copyBranch.getAttribute("aria-label"));
+    copyName.dispatch("click");
+    await settle();
+    assert.equal(h.copied[index * 2], scope.label);
+    assert.equal(menu.hidden, true);
+    assert.equal(h.document.activeElement, option);
+    assert.equal(h.key("ContextMenu").defaultPrevented, true);
+    assert.equal(menu.hidden, false);
+    assert.equal(h.key("ArrowDown").defaultPrevented, true);
+    assert.equal(h.document.activeElement, copyBranch);
+    assert.equal(h.key("ArrowUp").defaultPrevented, true);
+    assert.equal(h.document.activeElement, copyName);
+    assert.equal(h.key("End").defaultPrevented, true);
+    assert.equal(h.document.activeElement, copyBranch);
+    assert.equal(h.key("Enter").defaultPrevented, undefined);
+    copyBranch.dispatch("click"); // Native menu button activation from Enter.
+    await settle();
+    assert.equal(h.copied[index * 2 + 1], scope.branch);
+    assert.equal(menu.hidden, true);
+    assert.equal(h.document.activeElement, option);
+    assert.equal(status.getAttribute("role"), "status");
+    assert.equal(status.textContent, "Copied");
+    assert.equal(status.className.split(/\s+/).includes("error"), false);
+    assert.equal(h.$("changes-scope-popup").hidden, false);
+    assert.equal(h.$("changes-scope").getAttribute("aria-expanded"), "true");
+    assert.equal(h.$("changes-scope").value, current.id);
+    assert.equal(search.value, "long");
+    assert.deepEqual(h.scopeOptions().map(({ value }) => value), ids);
+    assert.equal(h.calls.length, before);
+    assert.deepEqual(picks, []);
+  }
+  assert.equal(h.timers.size, 1);
+  const [{ fn, delay }] = h.timers.values();
+  assert.ok(delay > 0 && delay <= 3000);
+  fn();
+  assert.equal(status.textContent, "");
+  options.find(({ value }) => value === linked.id).firstElementChild.dispatch("click");
+  await settle();
+  assert.deepEqual(picks, [linked.id], "clicking the row's name still selects its worktree");
+  assert.equal(h.$("changes-scope-popup").hidden, true);
+  assert.equal(h.$("changes-scope").value, linked.id);
+  assert.equal(h.calls.at(-1).path, scopedListPath(linked));
+});
+
+test("picker context menu: a branch without a worktree offers Copy branch without switching", async () => {
+  const branch = "topic/α+%&<tag>/" + "long-".repeat(30);
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => path === scopesPath()
+    ? reply({ ...catalog(mainScope), branches: [{ name: branch, worktree: null, current: false }] }) : undefined });
+  await settle();
+  const before = h.calls.length;
+  h.context.pickChangesScope = () => assert.fail("copying must not invoke the branch switch action");
+  h.click("changes-scope");
+  const option = h.scopeOptions().find(({ value }) => value === "branch:" + branch), copy = h.$("changes-copy-branch");
+  assert.equal(openRefMenu(h, option.firstElementChild), copy);
+  assert.equal(h.$("changes-copy-ref").hidden, true, "Copy name is omitted when it would duplicate the branch");
+  assert.equal(copy.hidden, false);
+  assert.equal(copy.getAttribute("aria-label"), "Copy branch: " + branch);
+  assert.equal(h.key(" ").defaultPrevented, undefined);
+  copy.dispatch("click"); // Native menu button activation from Space.
+  await settle();
+  assert.deepEqual(h.copied, [branch]);
+  assert.equal(h.$("changes-copy-menu").hidden, true);
+  assert.equal(h.document.activeElement, option);
+  assert.equal(h.$("changes-copy-status").textContent, "Copied");
+  assert.equal(h.$("changes-scope-popup").hidden, false);
+  assert.equal(h.$("changes-scope").value, mainScope.id);
+  assert.equal(h.calls.length, before);
+});
+
+test("picker context menu: Copy branch reports clipboard failure and permits a successful fallback retry", async () => {
+  const linked = { ...scope("linked", "worktree/<é>"), branch: "topic/α+%" };
+  const attempts = [], fallback = [];
+  let supported = false;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) =>
+    path === scopesPath() ? reply(catalog(mainScope, linked)) : undefined,
+    clipboard: { async writeText(text) { attempts.push(text); throw new Error("Permission denied"); } },
+    execCopy: (command, area) => { fallback.push([command, area.value]); return supported; },
+  });
+  await settle();
+  const before = h.calls.length;
+  h.context.pickChangesScope = () => assert.fail("copying must not pick a worktree");
+  h.click("changes-scope");
+  const option = h.scopeOptions().find(({ value }) => value === linked.id), copy = h.$("changes-copy-branch"), status = h.$("changes-copy-status");
+  openRefMenu(h, option.children[1]);
+  copy.focus();
+  copy.dispatch("click");
+  await settle();
+  const payload = linked.branch;
+  assert.deepEqual(attempts, [payload]);
+  assert.deepEqual(fallback, [["copy", payload]]);
+  assert.equal(status.textContent, "Could not copy name to clipboard.");
+  assert.match(status.className, /\berror\b/);
+  assert.equal(h.$("changes-copy-menu").hidden, true);
+  assert.equal(h.document.activeElement, option, "clipboard fallback preserves focus restored to the worktree row");
+  assert.equal(h.$("changes-scope-popup").hidden, false);
+  assert.equal(h.$("changes-scope").value, mainScope.id);
+  assert.equal(h.calls.length, before);
+  supported = true;
+  openRefMenu(h, option.children[1]);
+  copy.focus();
+  copy.dispatch("click");
+  await settle();
+  assert.deepEqual(attempts, [payload, payload]);
+  assert.deepEqual(fallback, [["copy", payload], ["copy", payload]]);
+  assert.equal(status.textContent, "Copied");
+  assert.equal(h.$("changes-copy-menu").hidden, true);
+  assert.equal(status.className.split(/\s+/).includes("error"), false);
+  assert.equal(h.$("changes-scope-popup").hidden, false);
+  assert.equal(h.calls.length, before);
+});
+
 test("branch copy: worktree options and selected text copy exact names without picking a scope", async () => {
   const long = scope("linked-id", "feature/α-" + "long-".repeat(30) + "<end>");
   const other = scope("other-id", "another-worktree");
@@ -950,7 +1092,7 @@ test("branch copy: worktree options and selected text copy exact names without p
 });
 
 test("branch copy: stacked menus dismiss independently and phone keyboard selection still refreshes the chosen scope", async () => {
-  const linked = scope("linked-id", "feature/notes");
+  const linked = { ...scope("linked-id", "feature/notes"), branch: "topic/notes" };
   const files = [file("one", "changed.txt")];
   const h = await opened({ phone: true, list: scopedManifest(mainScope, files), respond: ({ path }) => {
     if (path === scopesPath()) return reply(catalog(mainScope, linked));
@@ -970,9 +1112,13 @@ test("branch copy: stacked menus dismiss independently and phone keyboard select
   assert.equal(h.document.activeElement, current);
   h.key("End");
   assert.equal(h.document.activeElement, alternate);
-  const menu = openRefMenu(h, alternate, { clientX: 320, clientY: 304 });
+  const menu = h.$("changes-copy-menu");
+  menu.offsetHeight = 88;
+  openRefMenu(h, alternate, { clientX: 320, clientY: 304 });
   assert.equal(menu.style.left, "214px");
-  assert.equal(menu.style.top, "250px");
+  assert.equal(menu.style.top, "206px", "placement clamps the entire two-action menu inside the panel");
+  h.key("ArrowDown");
+  assert.equal(h.document.activeElement, h.$("changes-copy-branch"));
   assert.equal(h.key("Escape").defaultPrevented, true);
   assert.equal(menu.hidden, true);
   assert.equal(popup.hidden, false);

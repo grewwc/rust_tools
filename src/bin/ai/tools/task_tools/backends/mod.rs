@@ -165,6 +165,16 @@ impl BackendRegistry {
         format!("'backend_continue_from' needs backend {choices}")
     }
 
+    pub(crate) fn sandbox_required_error(&self) -> String {
+        let choices = self
+            .descriptors()
+            .filter(|descriptor| descriptor.supports_sandbox)
+            .map(|descriptor| format!("'{}'", descriptor.id.as_str()))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!("'backend_sandbox' needs backend {choices}")
+    }
+
     /// Expand built-in schema placeholders before user metadata overrides apply.
     pub(crate) fn expand_tool_schema(&self, value: &mut Value) {
         let descriptors: Vec<_> = self.descriptors().collect();
@@ -193,6 +203,11 @@ impl BackendRegistry {
             .filter_map(|descriptor| descriptor.text.continuation_schema)
             .collect::<Vec<_>>()
             .join(" ");
+        let sandbox_description = descriptors
+            .iter()
+            .filter_map(|descriptor| descriptor.text.sandbox_schema)
+            .collect::<Vec<_>>()
+            .join(" ");
         let replacements = [
             ("{subagent.backend_choices}", choices),
             ("{subagent.worker_backend_choices}", worker_choices),
@@ -200,6 +215,10 @@ impl BackendRegistry {
             (
                 "{subagent.backend_continue_description}",
                 continuation_description,
+            ),
+            (
+                "{subagent.backend_sandbox_description}",
+                sandbox_description,
             ),
         ];
         fn expand(value: &mut Value, names: &[Value], replacements: &[(&str, String)]) {
@@ -366,6 +385,10 @@ mod tests {
             registry.resume_required_error(),
             "'backend_continue_from' needs backend 'traecli'"
         );
+        assert_eq!(
+            registry.sandbox_required_error(),
+            "'backend_sandbox' needs backend 'traecli'"
+        );
         assert_eq!(BackendId::KERNEL.stored_value().as_deref(), Some("kernel"));
         assert_eq!(
             BackendId::TRAECLI.stored_value().as_deref(),
@@ -413,11 +436,17 @@ mod tests {
             plugins.worker_backend_for(BackendId::KERNEL),
             Some(BackendId::TRAECLI)
         );
+        // A plugin without sandbox support does not widen the sandbox field.
+        assert_eq!(
+            plugins.sandbox_required_error(),
+            "'backend_sandbox' needs backend 'traecli'"
+        );
         let schema_template = serde_json::json!({
             "backend": { "enum": ["{subagent.backend_ids}"], "description": "{subagent.backend_choices}" },
             "model": "{subagent.worker_backend_choices}",
             "backend_model": "{subagent.backend_model_description}",
             "backend_continue_from": "{subagent.backend_continue_description}",
+            "backend_sandbox": "{subagent.backend_sandbox_description}",
         });
         let mut original = schema_template.clone();
         registry.expand_tool_schema(&mut original);
@@ -433,6 +462,10 @@ mod tests {
         assert_eq!(
             original["backend_continue_from"],
             traecli::DESCRIPTOR.text.continuation_schema.unwrap()
+        );
+        assert_eq!(
+            original["backend_sandbox"],
+            traecli::DESCRIPTOR.text.sandbox_schema.unwrap()
         );
         let mut extended = schema_template;
         plugins.expand_tool_schema(&mut extended);
@@ -452,6 +485,10 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .ends_with("Codex resume target.")
+        );
+        assert_eq!(
+            extended["backend_sandbox"],
+            traecli::DESCRIPTOR.text.sandbox_schema.unwrap()
         );
     }
 

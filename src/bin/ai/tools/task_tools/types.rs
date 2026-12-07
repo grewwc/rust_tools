@@ -401,4 +401,9 @@ pub(crate) struct OsTaskGoal {
     /// foreground's current attachments. Old payloads decode to an empty list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) image_files: Vec<String>,
+    /// Explicit sandbox for a fresh external-backend session, in the backend's
+    /// own wire spelling. Old payloads without this field decode to `None` and
+    /// keep the backend's `inherit`-derived sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) backend_sandbox: Option<String>,
 }

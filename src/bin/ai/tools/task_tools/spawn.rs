@@ -171,6 +171,11 @@ pub(crate) struct PreparedSubagentTask {
     /// raw backend session id); resolved at dispatch time, when its queued
     /// side-notes are prepended to the follow-up prompt. Ignored by kernel.
     pub(crate) backend_continue_from: Option<String>,
+    /// Explicit sandbox for a fresh external-backend session
+    /// (`backend_sandbox`). `None` keeps the backend's own derivation from
+    /// `inherit`; rejected for backends without sandbox support and together
+    /// with `backend_continue_from`.
+    pub(crate) backend_sandbox: Option<BackendSandbox>,
     /// Original images attached to the parent turn. The kernel path attaches
     /// them to the child's first message; external backends receive them as
     /// image arguments and absolute paths in the prompt.
@@ -353,6 +358,7 @@ pub(crate) fn prepare_subagent_task(args: &Value) -> Result<PreparedSubagentTask
     let response_schema = parse_response_schema(args)?;
     let backend_model = parse_backend_model(args.get("backend_model"))?;
     let backend_continue_from = parse_backend_continue_from(args.get("backend_continue_from"))?;
+    let backend_sandbox = parse_backend_sandbox(args.get("backend_sandbox"))?;
     let explicit_backend = BackendId::parse_optional(args.get("backend"))?;
     let cached = crate::ai::driver::runtime_ctx::try_current();
     let session_backend = cached
@@ -386,6 +392,19 @@ pub(crate) fn prepare_subagent_task(args: &Value) -> Result<PreparedSubagentTask
     if backend_continue_from.is_some() && explicit_backend.is_some() && !descriptor.supports_resume
     {
         return Err(backends::backend_registry().resume_required_error());
+    }
+    if backend_sandbox.is_some() && !descriptor.supports_sandbox {
+        return Err(backends::backend_registry().sandbox_required_error());
+    }
+    // A resumed session keeps the sandbox recorded at its first run, so an
+    // explicit pick cannot be honored next to a resume target.
+    if backend_sandbox.is_some() && backend_continue_from.is_some() {
+        return Err(
+            "'backend_sandbox' cannot be combined with 'backend_continue_from': a resumed \
+             session keeps its recorded sandbox. Omit 'backend_sandbox' to resume, or drop \
+             'backend_continue_from' to start a new session with the chosen sandbox"
+                .to_string(),
+        );
     }
 
     // Prefer the agent_manifests cached in DRIVER_CTX, so each task_spawn does not re-read the
@@ -498,6 +517,7 @@ pub(crate) fn prepare_subagent_task(args: &Value) -> Result<PreparedSubagentTask
         show_backend_launch_tag,
         backend_model,
         backend_continue_from,
+        backend_sandbox,
         image_files,
     })
 }
@@ -675,6 +695,9 @@ pub(super) fn spawn_subagent_kernel_task_attempt(
                 .then(|| prepared.backend.as_str().to_string()),
             backend_model: prepared.backend_model.clone(),
             backend_continue_from: prepared.backend_continue_from.clone(),
+            backend_sandbox: prepared
+                .backend_sandbox
+                .map(|sandbox| sandbox.as_str().to_string()),
             // Snapshot now: background dispatch may run after this turn ends,
             // when the live driver context no longer carries the guard state.
             active_skill_names: if implementation.execution_mode() == ExecutionMode::External {
@@ -878,91 +901,89 @@ mod lifecycle_mount_tests {
             "ai.agent_team.optimizations_enabled = true\n\
              ai.agent_team.auto_mount_lifecycle_tools = true\n",
         ] {
-            with_agent_team_optimizations_for_test(
-                config,
-                || {
-                    let mut app = super::super::tests::test_app_with_model(String::new());
-                    app.session_id = format!("spawn-mount-{}", Uuid::new_v4().simple());
-                    app.config.history_file = std::env::temp_dir()
-                        .join(format!("spawn-mount-{}", Uuid::new_v4().simple()))
-                        .join("history.sqlite");
-                    let context = DriverContext::from_app_snapshot(
-                        &app,
-                        Arc::new(Mutex::new(crate::ai::mcp::McpClient::new())),
-                        Arc::new(Vec::new()),
-                        Arc::new(Vec::new()),
-                    );
-                    TURN_IDENTITY.sync_scope((app.session_id.clone(), 1), || {
-                        let _guard = enable_tools::EnableTurnStateGuard::enter();
-                        enable_tools::set_active_tool_names(vec!["task_spawn".to_string()]);
-                        DRIVER_CTX.sync_scope(context, || {
-                            assert_eq!(
-                                execute_task_spawn(&serde_json::json!({"tasks": []})).unwrap_err(),
-                                "task_spawn requires at least one task",
-                            );
-                            assert!(!enable_tools::task_lifecycle_tools_mounted());
-                            assert!(enable_tools::drain_pending_enable().is_empty());
-                            let prepared = PreparedSubagentTask {
-                                description: "mount fixture".to_string(),
-                                prompt: "No backend execution is performed.".to_string(),
-                                response_schema: None,
-                                agent_name: "build".to_string(),
-                                model: String::new(),
-                                reasoning_effort: None,
-                                is_model_auto_selected: false,
-                                auto_model_fallback: None,
-                                selection_explanation: "fixture".to_string(),
-                                inherit: InheritOptions::default(),
-                                backend: SubagentBackend::Kernel,
-                                show_backend_launch_tag: false,
-                                backend_model: None,
-                                backend_continue_from: None,
-                                image_files: Vec::new(),
-                            };
-                            let error = match spawn_subagent_kernel_task(&prepared) {
-                                Ok(_) => panic!("spawning without a foreground must fail"),
-                                Err(error) => error,
-                            };
-                            assert_eq!(
-                                error,
-                                "subagent task requires an active AIOS process context."
-                            );
-                            assert!(!enable_tools::task_lifecycle_tools_mounted());
-                            assert!(enable_tools::drain_pending_enable().is_empty());
-                            app.os.lock().unwrap().begin_foreground(
-                                "parent".to_string(),
-                                "goal".to_string(),
-                                10,
-                                8,
-                                None,
-                            );
-                            let first = spawn_subagent_kernel_task(&prepared).unwrap();
-                            let second = spawn_subagent_kernel_task(&prepared).unwrap();
-                            assert_ne!(first.task_id, second.task_id);
-                            assert!(with_task_entry(&first.task_id, |_| ()).is_some());
-                            assert!(enable_tools::task_lifecycle_tools_mounted());
-                            let mut queued = enable_tools::drain_pending_enable()
-                                .into_iter()
-                                .map(|tool| tool.function.name)
-                                .collect::<Vec<_>>();
-                            queued.sort_unstable();
-                            let lifecycle =
-                                crate::ai::tools::registry::common::task_lifecycle_tool_names();
-                            assert_eq!(queued, lifecycle);
-                            assert!(!queued.iter().any(|name| name == "task_spawn"));
-                            let mut explicit = enable_tools::explicit_enabled_tool_names();
-                            explicit.sort_unstable();
-                            assert_eq!(explicit, lifecycle);
-                            assert!(enable_tools::drain_pending_enable().is_empty());
-                            discard_tasks_for_session(&app.session_id);
-                            enable_tools::settle_task_lifecycle_mount();
-                            assert!(!enable_tools::task_lifecycle_tools_mounted());
-                            assert!(enable_tools::explicit_enabled_tool_names().is_empty());
-                            enable_tools::clear_explicitly_enabled_tools(&app.session_id);
-                        });
+            with_agent_team_optimizations_for_test(config, || {
+                let mut app = super::super::tests::test_app_with_model(String::new());
+                app.session_id = format!("spawn-mount-{}", Uuid::new_v4().simple());
+                app.config.history_file = std::env::temp_dir()
+                    .join(format!("spawn-mount-{}", Uuid::new_v4().simple()))
+                    .join("history.sqlite");
+                let context = DriverContext::from_app_snapshot(
+                    &app,
+                    Arc::new(Mutex::new(crate::ai::mcp::McpClient::new())),
+                    Arc::new(Vec::new()),
+                    Arc::new(Vec::new()),
+                );
+                TURN_IDENTITY.sync_scope((app.session_id.clone(), 1), || {
+                    let _guard = enable_tools::EnableTurnStateGuard::enter();
+                    enable_tools::set_active_tool_names(vec!["task_spawn".to_string()]);
+                    DRIVER_CTX.sync_scope(context, || {
+                        assert_eq!(
+                            execute_task_spawn(&serde_json::json!({"tasks": []})).unwrap_err(),
+                            "task_spawn requires at least one task",
+                        );
+                        assert!(!enable_tools::task_lifecycle_tools_mounted());
+                        assert!(enable_tools::drain_pending_enable().is_empty());
+                        let prepared = PreparedSubagentTask {
+                            description: "mount fixture".to_string(),
+                            prompt: "No backend execution is performed.".to_string(),
+                            response_schema: None,
+                            agent_name: "build".to_string(),
+                            model: String::new(),
+                            reasoning_effort: None,
+                            is_model_auto_selected: false,
+                            auto_model_fallback: None,
+                            selection_explanation: "fixture".to_string(),
+                            inherit: InheritOptions::default(),
+                            backend: SubagentBackend::Kernel,
+                            show_backend_launch_tag: false,
+                            backend_model: None,
+                            backend_continue_from: None,
+                            backend_sandbox: None,
+                            image_files: Vec::new(),
+                        };
+                        let error = match spawn_subagent_kernel_task(&prepared) {
+                            Ok(_) => panic!("spawning without a foreground must fail"),
+                            Err(error) => error,
+                        };
+                        assert_eq!(
+                            error,
+                            "subagent task requires an active AIOS process context."
+                        );
+                        assert!(!enable_tools::task_lifecycle_tools_mounted());
+                        assert!(enable_tools::drain_pending_enable().is_empty());
+                        app.os.lock().unwrap().begin_foreground(
+                            "parent".to_string(),
+                            "goal".to_string(),
+                            10,
+                            8,
+                            None,
+                        );
+                        let first = spawn_subagent_kernel_task(&prepared).unwrap();
+                        let second = spawn_subagent_kernel_task(&prepared).unwrap();
+                        assert_ne!(first.task_id, second.task_id);
+                        assert!(with_task_entry(&first.task_id, |_| ()).is_some());
+                        assert!(enable_tools::task_lifecycle_tools_mounted());
+                        let mut queued = enable_tools::drain_pending_enable()
+                            .into_iter()
+                            .map(|tool| tool.function.name)
+                            .collect::<Vec<_>>();
+                        queued.sort_unstable();
+                        let lifecycle =
+                            crate::ai::tools::registry::common::task_lifecycle_tool_names();
+                        assert_eq!(queued, lifecycle);
+                        assert!(!queued.iter().any(|name| name == "task_spawn"));
+                        let mut explicit = enable_tools::explicit_enabled_tool_names();
+                        explicit.sort_unstable();
+                        assert_eq!(explicit, lifecycle);
+                        assert!(enable_tools::drain_pending_enable().is_empty());
+                        discard_tasks_for_session(&app.session_id);
+                        enable_tools::settle_task_lifecycle_mount();
+                        assert!(!enable_tools::task_lifecycle_tools_mounted());
+                        assert!(enable_tools::explicit_enabled_tool_names().is_empty());
+                        enable_tools::clear_explicitly_enabled_tools(&app.session_id);
                     });
-                },
-            );
+                });
+            });
         }
     }
 }

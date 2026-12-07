@@ -15,6 +15,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     supports_model_pick: true,
     supports_worker_model: false,
     supports_resume: false,
+    supports_sandbox: false,
     side_notes: SideNoteMode::Live,
     display_order: 0,
     use_order: 1,
@@ -29,6 +30,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
         session_footer: None,
         worker_model_schema: None,
         continuation_schema: None,
+        sandbox_schema: None,
     },
 };
 

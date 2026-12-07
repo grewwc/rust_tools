@@ -471,6 +471,121 @@ mod tests {
         std::fs::remove_dir_all(state.history_file.parent().unwrap()).expect("remove test root");
     }
 
+    /// A group-scoped page is the unfiltered page reduced to that group's
+    /// rows: same rows, order, and total for a named group, the unassigned
+    /// bucket, and an unknown group, with paging and inclusion kept inside
+    /// the group. The catalog scan applies the same filter, so a damaged
+    /// database outside the group cannot alter the group's page.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_sessions_group_page_matches_the_filtered_catalog() {
+        let state = sessions_test_state();
+        let store = SessionStore::new(state.history_file.as_path());
+        for id in ["alpha", "bravo", "charlie", "delta"] {
+            store
+                .write_session_title_with_origin(id, id, SessionTitleOrigin::User)
+                .expect("persist session");
+        }
+        let req: CreateGroupReq =
+            serde_json::from_str(r#"{"name":"Topic"}"#).expect("group request");
+        let created = response_parts(
+            create_session_group(State(state.clone()), HeaderMap::new(), Json(req))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(created.0, StatusCode::OK);
+        let topic =
+            serde_json::from_slice::<serde_json::Value>(&created.2).expect("group json")["id"]
+                .as_str()
+                .expect("group id")
+                .to_string();
+        for id in ["alpha", "bravo"] {
+            assert!(
+                assign_session_group(&state, id, Some(&topic)).is_ok(),
+                "assign group"
+            );
+        }
+
+        let unfiltered = response_parts(sessions_page(&state, &sessions_query())).await;
+        assert_eq!(unfiltered.0, StatusCode::OK);
+        let all = listed_ids(&unfiltered.2);
+        assert_eq!(all.len(), 4);
+        let in_group = |group: &str| {
+            all.iter()
+                .filter(|id| {
+                    let member = matches!(id.as_str(), "alpha" | "bravo");
+                    member == (group != "unassigned")
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let group_page = |group: &str| {
+            let mut q = sessions_query();
+            q.group = Some(group.to_string());
+            q
+        };
+        for (group, expected) in [
+            (topic.as_str(), in_group(&topic)),
+            ("unassigned", in_group("unassigned")),
+            ("missing-group", Vec::new()),
+        ] {
+            let (route, inline) = route_and_inline(&state, |q| *q = group_page(group)).await;
+            assert_eq!(route, inline, "group {group}");
+            assert_eq!(route.0, StatusCode::OK, "group {group}");
+            assert_eq!(listed_ids(&route.2), expected, "group {group}");
+            assert_eq!(route.1["x-sessions-total"], expected.len().to_string());
+            assert_eq!(route.1["x-sessions-page-size"], expected.len().to_string());
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&route.2).expect("list json");
+            let want = (group != "unassigned").then_some(topic.as_str());
+            for row in &rows {
+                assert_eq!(row["group_id"].as_str(), want, "group {group}");
+                assert_eq!(row["summary"].as_str(), row["id"].as_str(), "group {group}");
+            }
+        }
+
+        // Paging and inclusion stay inside the group: an included session
+        // from outside it is not appended.
+        let topic_members = in_group(&topic);
+        let mut reversed = topic_members.clone();
+        reversed.reverse();
+        let (route, _) = route_and_inline(&state, |q| {
+            *q = group_page(&topic);
+            q.newest = true;
+            q.offset = Some(1);
+            q.limit = Some(1);
+        })
+        .await;
+        assert_eq!(listed_ids(&route.2), reversed[1..2]);
+        let (route, _) = route_and_inline(&state, |q| {
+            *q = group_page(&topic);
+            q.limit = Some(1);
+            q.include = Some(in_group("unassigned")[0].clone());
+        })
+        .await;
+        assert_eq!(listed_ids(&route.2), topic_members[..1]);
+        assert_eq!(route.1["x-sessions-total"], "2");
+
+        // A damaged database outside the group leaves the group's page intact.
+        // Its committed pages go too: a pooled writer leaves them in the WAL.
+        let charlie = store.session_history_file("charlie");
+        std::fs::write(&charlie, b"not a database").expect("damage non-member");
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let _ = std::fs::remove_file(std::path::PathBuf::from(format!(
+                "{}{}",
+                charlie.display(),
+                suffix
+            )));
+        }
+        let (route, _) = route_and_inline(&state, |q| *q = group_page(&topic)).await;
+        assert_eq!(route.0, StatusCode::OK);
+        assert_eq!(listed_ids(&route.2), topic_members);
+        let unfiltered = response_parts(sessions_page(&state, &sessions_query())).await;
+        assert_eq!(listed_ids(&unfiltered.2).len(), 4);
+
+        std::fs::remove_dir_all(state.history_file.parent().unwrap()).expect("remove test root");
+    }
+
     /// A panic inside the off-thread work is re-raised on the caller's task
     /// with its original payload instead of becoming a 500 response.
     #[tokio::test]
@@ -515,21 +630,25 @@ pub(crate) async fn list_sessions(
 /// it off the async worker.
 fn sessions_page(state: &ServeState, q: &SessionsQuery) -> Response {
     let store = SessionStore::new(state.history_file.as_path());
-    let items = match store.list_sessions() {
-        Ok(v) => v,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({"error": err.to_string()})),
-            )
-                .into_response();
-        }
-    };
-    let query = q.query.as_deref().unwrap_or_default().trim().to_lowercase();
-    let keywords: Vec<&str> = query.split_whitespace().collect();
     // Snapshot organization once, then release its lock before reading cwd
     // or live state. All returned rows use the same grouping snapshot.
     let groups = groups_snapshot(state);
+    // The group filter depends on the session id alone, so it is applied
+    // before the catalog scan opens a database: a group page reads its
+    // members' databases only, instead of every session's on each refresh.
+    let items =
+        match store.list_sessions_matching(|id| groups.matches_group(id, q.group.as_deref())) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({"error": err.to_string()})),
+                )
+                    .into_response();
+            }
+        };
+    let query = q.query.as_deref().unwrap_or_default().trim().to_lowercase();
+    let keywords: Vec<&str> = query.split_whitespace().collect();
     let mut all: Vec<SessionItem> = items
         .into_iter()
         .filter(|s| match q.archived.as_deref() {
@@ -537,7 +656,6 @@ fn sessions_page(state: &ServeState, q: &SessionsQuery) -> Response {
             Some("only") => s.archived,
             _ => true,
         })
-        .filter(|s| groups.matches_group(&s.id, q.group.as_deref()))
         .filter(|s| !q.marked || s.marked)
         .filter(|s| {
             if keywords.is_empty() {

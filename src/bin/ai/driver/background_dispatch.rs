@@ -2475,6 +2475,7 @@ pub(super) fn dispatch_background_batch(
         Vec<String>,
         Option<String>,
         Vec<String>,
+        Option<task_tools::BackendSandbox>,
     )> = Vec::new();
     let backend_reasoning_effort =
         crate::ai::request::resolve_reasoning_effort(app, &app.current_model)
@@ -2537,7 +2538,9 @@ pub(super) fn dispatch_background_batch(
                             os.as_mut(),
                             pid,
                             Some(goal.result_channel_id),
-                            Some(aios_kernel::primitives::FutexAddr(goal.completion_futex_addr)),
+                            Some(aios_kernel::primitives::FutexAddr(
+                                goal.completion_futex_addr,
+                            )),
                             &format!("Could not save scheduler mailbox evidence: {err}"),
                         );
                         continue;
@@ -2628,6 +2631,13 @@ pub(super) fn dispatch_background_batch(
                 .as_ref()
                 .map(|goal| goal.image_files.clone())
                 .unwrap_or_default(),
+            // The goal stores a value validated at preparation. An unknown
+            // stored value keeps the inherit-derived sandbox rather than
+            // guessing one.
+            task_goal
+                .as_ref()
+                .and_then(|goal| goal.backend_sandbox.as_deref())
+                .and_then(task_tools::BackendSandbox::parse),
         ));
     }
 
@@ -2653,6 +2663,7 @@ pub(super) fn dispatch_background_batch(
         active_skill_names,
         backend_reasoning_effort,
         image_files,
+        backend_sandbox,
     ) in task_specs
     {
         let backend = backend_id.resolve();
@@ -2836,6 +2847,7 @@ pub(super) fn dispatch_background_batch(
         };
         let backend_cancel = task_app.cancel_stream.clone();
         let backend_workspace_allowed = inherit.cwd;
+        // `backend_sandbox` is already an owned copy decoded from the task goal.
         let backend_parent_history = original_history_file.clone();
 
         let backend_session_slot: task_tools::backend_session::SessionSlot =
@@ -2890,6 +2902,7 @@ pub(super) fn dispatch_background_batch(
                                 prompt,
                                 cwd: backend_cwd,
                                 workspace_allowed: backend_workspace_allowed,
+                                backend_sandbox,
                                 model: backend_model,
                                 skills: crate::ai::skills::render_external_skill_context(
                                     task_skills.as_slice(),

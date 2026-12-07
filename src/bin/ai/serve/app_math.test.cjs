@@ -1119,6 +1119,59 @@ test("deleting a session during a group first-page request drops the stale respo
   );
 });
 
+test("bare prose scripts render single-letter subscripts and superscripts", () => {
+  const { render } = harness();
+  for (const [source, expected] of [
+    ["A_{i}", "A<sub>i</sub>"],
+    ["A_i", "A<sub>i</sub>"],
+    ["**A_{i}**", "<b>A<sub>i</sub></b>"],
+    ["X^{2}", "X<sup>2</sup>"],
+    ["X^2", "X<sup>2</sup>"],
+    ["A_{ij} and X^{20}", "A<sub>ij</sub> and X<sup>20</sup>"],
+    ["A_i.", "A<sub>i</sub>."],
+    [String.raw`\"A_i\"`, "&quot;A<sub>i</sub>&quot;"],
+  ]) assert.equal(render(source), '<div class="p">' + expected + '</div>', source);
+  assert.equal(render("2. **A_{i}** : advantage from group, Eq.3"),
+    '<div class="li" style="padding-left:0px"><span class="bullet">2.</span><span><b>A<sub>i</sub></b> : advantage from group, Eq.3</span></div>');
+});
+
+test("bare prose scripts leave opaque text, identifiers and paths literal", () => {
+  const { render } = harness();
+  for (const source of [
+    "`A_{i}` and `X^2`", "``A_i``", "```tex\nA_i X^{2}\n```", "unfinished `A_i X^2",
+    "foo_bar fooA_i AB^{2} A_ij A_i_j", "A_i.txt notes/A_{i}/math.md A_i/notes",
+    String.raw`C:\notes\A_i.txt A_i\\notes`,
+    String.raw`A\_i X\^2 A_\{i\}`,
+    "[A_i](https://example.test/X^2?value=A_{i})",
+    "[A_{i}](https://example.test/Foo_(X^2))",
+    "[A_i](notes/X^2.md)", "![A_i](https://example.test/X^{2}.png)",
+    "<https://example.test/?value=A_i>", "https://example.test/?value=A_i",
+    '<img src="A_i" onerror="alert(1)">',
+  ]) assert.doesNotMatch(render(source), /<(?:sub|sup)>/, source);
+  assert.match(render("**`A_{i}`**"), /<b><code>A_\{i\}<\/code><\/b>/);
+  const mixed = render("``A_i`` and X^2");
+  assert.match(mixed, /<code>A_i<\/code>/);
+  assert.match(mixed, /X<sup>2<\/sup>/);
+  assert.match(render("[A_i](https://example.test/X^2)"),
+    /href="https:\/\/example\.test\/X\^2"[^>]*>A_i<\/a>/);
+});
+
+test("bare prose scripts preserve delimited math, escaping and slot isolation", () => {
+  const { render } = harness();
+  const source = String.raw`A_i and X^2; $A_{i}$ \(X^{2}\) $$A_i = \frac{r_i}{s}$$ \[X^2\]`;
+  const output = render(source);
+  const nodes = nodesOf(output);
+  assert.deepEqual(nodes.map((node) => node.dataset.tex), ["A_{i}", "X^{2}", String.raw`A_i = \frac{r_i}{s}`, "X^2"]);
+  assert.deepEqual(nodes.map((node) => node.classList.contains("display")), [false, false, true, true]);
+  assert.deepEqual(nodes.map((node) => node.textContent), ["$A_{i}$", String.raw`\(X^{2}\)`, String.raw`$$A_i = \frac{r_i}{s}$$`, String.raw`\[X^2\]`]);
+  assert.match(output, /A<sub>i<\/sub> and X<sup>2<\/sup>/);
+  const literal = "\uE000code 0\uE001";
+  assert.ok(render(literal + " A_i").includes(literal));
+  assert.match(render(literal + " A_i"), /A<sub>i<\/sub>/);
+  assert.doesNotMatch(render("A_{<img src=x onerror=alert(1)>}"), /<img\b/);
+  for (let end = 0; end <= source.length; end++) assert.doesNotMatch(render(source.slice(0, end)), /[\uE000\uE001]/);
+});
+
 test("screenshot display and inline formulas preserve their exact TeX", () => {
   const { render } = harness();
   const formula = String.raw`0.999\ldots := \lim_{n\to\infty} S_n,\quad S_n = \underbrace{0.99\ldots9}_{n\text{个}} = 1 - 10^{-n}`;

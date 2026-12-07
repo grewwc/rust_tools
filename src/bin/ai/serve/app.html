@@ -1751,10 +1751,11 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-scope-option-name, .changes-scope-branch { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .changes-scope-branch { color:var(--dim); font-size:11px; }
 #changes [data-changes-ref]:not(button) { cursor:context-menu; }
-#changes-copy-ref, #changes-copy-status {
+#changes-copy-menu, #changes-copy-status {
   position:absolute; z-index:2; border-radius:8px; background:var(--panel); color:var(--fg); box-shadow:var(--shadow-panel);
 }
-#changes-copy-ref { max-width:calc(100% - 12px); }
+#changes-copy-menu { max-width:calc(100% - 12px); padding:3px; border:1px solid var(--line); }
+#changes-copy-menu button { display:flex; width:100%; justify-content:flex-start; border-color:transparent; border-radius:6px; background:transparent; }
 #changes-copy-status {
   margin:0; inset-inline:12px 12px; bottom:max(12px, env(safe-area-inset-bottom));
   width:fit-content; max-width:calc(100% - 24px); margin-inline-start:auto; font-size:13px; pointer-events:none;
@@ -1856,7 +1857,8 @@ button:active:not(:disabled) { filter:brightness(.96); }
   background:var(--session-selected-bg); border-color:var(--session-selected-edge); color:var(--session-selected-fg, var(--fg));
 }
 @media (hover:hover) {
-  .changes-file:not([aria-current="true"]):hover, #changes-scope-options [aria-selected="false"]:hover, #changes-copy-ref:hover { background:var(--surface-hover); }
+  .changes-file:not([aria-current="true"]):hover, #changes-scope-options [aria-selected="false"]:hover,
+  #changes-copy-ref:hover, #changes-copy-branch:hover { background:var(--surface-hover); }
 }
 .changes-badge { min-width:24px; padding:3px; border-radius:5px; text-align:center; font-weight:650; color:var(--diff-hunk-fg); background:var(--diff-hunk-bg); }
 .changes-badge[data-status="added"], .changes-line.add { color:var(--diff-add-fg); background:var(--diff-add-bg); }
@@ -2363,7 +2365,10 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <span id="changes-sync-status-mobile" class="changes-note" aria-live="polite" hidden></span>
 <p id="changes-stage-status" class="changes-notice" role="status" hidden></p>
 </footer>
-<button id="changes-copy-ref" class="changes-control" type="button" hidden>Copy name</button>
+<div id="changes-copy-menu" role="menu" aria-label="Copy actions" hidden>
+<button id="changes-copy-ref" class="changes-control" type="button" role="menuitem" tabindex="-1" hidden>Copy name</button>
+<button id="changes-copy-branch" class="changes-control" type="button" role="menuitem" tabindex="-1" hidden>Copy branch</button>
+</div>
 <p id="changes-copy-status" role="status"></p>
 </section>
 </div>
@@ -3337,10 +3342,12 @@ function showChangesGitUnavailable(view, reason) {
 function closeChangesRefMenu(restoreFocus = true) {
   const target = changesCopyTarget;
   if (!target) return false;
-  const menu = $("changes-copy-ref");
-  const hadFocus = document.activeElement === menu;
+  const menu = $("changes-copy-menu");
+  const hadFocus = menu.contains(document.activeElement);
   changesCopyTarget = null;
   menu.hidden = true;
+  $("changes-copy-ref").hidden = true;
+  $("changes-copy-branch").hidden = true;
   if (restoreFocus && hadFocus) {
     const visible = $("changes-panel").contains(target) && !target.closest("[hidden]");
     (visible ? target : $("changes-close")).focus({ preventScroll: true });
@@ -3348,9 +3355,21 @@ function closeChangesRefMenu(restoreFocus = true) {
   return true;
 }
 function openChangesRefMenu(from, x, y) {
-  const target = from?.closest?.("[data-changes-ref]");
+  const target = from?.closest?.("[data-changes-ref], [data-changes-branch]");
   if (!target || target.closest("[hidden]")) return false;
-  const panel = $("changes-panel"), menu = $("changes-copy-ref");
+  const panel = $("changes-panel"), menu = $("changes-copy-menu");
+  const name = target.dataset.changesRef, branch = target.dataset.changesBranch;
+  const copyName = $("changes-copy-ref"), copyBranch = $("changes-copy-branch");
+  copyName.hidden = !name;
+  copyBranch.hidden = !branch;
+  if (name) {
+    copyName.title = "Copy name: " + name;
+    copyName.setAttribute("aria-label", copyName.title);
+  }
+  if (branch) {
+    copyBranch.title = "Copy branch: " + branch;
+    copyBranch.setAttribute("aria-label", copyBranch.title);
+  }
   const bounds = panel.getBoundingClientRect();
   if (!x && !y) {
     const anchor = target.getBoundingClientRect();
@@ -3361,11 +3380,11 @@ function openChangesRefMenu(from, x, y) {
   menu.hidden = false;
   menu.style.left = Math.max(6, Math.min(x - bounds.left, panel.clientWidth - menu.offsetWidth - 6)) + "px";
   menu.style.top = Math.max(6, Math.min(y - bounds.top, panel.clientHeight - menu.offsetHeight - 6)) + "px";
-  menu.focus({ preventScroll: true });
+  (name ? copyName : copyBranch).focus({ preventScroll: true });
   return true;
 }
-async function copyChangesRefName() {
-  const view = changesView, name = changesCopyTarget?.dataset.changesRef;
+async function copyChangesRefName(name = changesCopyTarget?.dataset.changesRef) {
+  const view = changesView;
   if (!view || !name) return;
   closeChangesRefMenu();
   const seq = ++view.copySeq, status = $("changes-copy-status");
@@ -3497,7 +3516,8 @@ function renderChangesScopeOptions(view, { scopes, selected } = changesScopePick
     if (scope.branchOnly) option.append(changesSpan("Switch branch", "changes-scope-branch"));
     else if (scope.branch) option.append(changesSpan(scope.branch, "changes-scope-branch"));
     option.title = [scope.current ? view.currentScopePath || scope.path : scope.path, scope.branch].filter(Boolean).join("\n");
-    setChangesRefName(option, scope.label);
+    setChangesRefName(option, scope.branchOnly ? null : scope.label);
+    if (scope.branch) option.dataset.changesBranch = scope.branch;
     option.onclick = () => {
       closeChangesScopePicker();
       return pickChangesScope(view, scope);
@@ -5385,14 +5405,29 @@ function wireChanges() {
     const view = changesView;
     if (view) return pickChangesScope(view, view.scopes.find((scope) => scope.current) || null);
   };
-  const overlay = $("changes"), panel = $("changes-panel"), copy = $("changes-copy-ref");
-  copy.onclick = copyChangesRefName;
+  const overlay = $("changes"), panel = $("changes-panel"), menu = $("changes-copy-menu");
+  $("changes-copy-ref").onclick = () => copyChangesRefName();
+  $("changes-copy-branch").onclick = () => copyChangesRefName(changesCopyTarget?.dataset.changesBranch || "");
+  menu.onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229) return;
+    const items = [...menu.querySelectorAll("button")].filter((item) => !item.hidden), index = items.indexOf(event.target);
+    if (index < 0) return;
+    let next;
+    if (event.key === "ArrowDown") next = (index + 1) % items.length;
+    else if (event.key === "ArrowUp") next = (index - 1 + items.length) % items.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = items.length - 1;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    items[next].focus();
+  };
   overlay.addEventListener("contextmenu", (event) => {
     if (openChangesRefMenu(event.target, event.clientX, event.clientY)) event.preventDefault();
-    else if (!copy.contains(event.target)) closeChangesRefMenu();
+    else if (!menu.contains(event.target)) closeChangesRefMenu();
   });
   overlay.addEventListener("click", (event) => {
-    if (copy.contains(event.target)) return;
+    if (menu.contains(event.target)) return;
     closeChangesRefMenu();
     if (!$("changes-scope-control").contains(event.target)) closeChangesScopePicker();
   }, true);
@@ -5490,6 +5525,18 @@ const mdInline = (src) => {
     slots.push("<code>" + esc(code) + "</code>");
     return slot;
   });
+  // Bare scripts belong to single-letter prose symbols, not identifier tails
+  // or paths. Keep links, HTML source, escapes and remaining code spans opaque;
+  // slots preserve enclosing emphasis without exposing generated tags to it.
+  text = text.replace(
+    /!?\[[^\]\n]+?\]\((?:[^()\s]|\([^()\s]*\))+\)|https?:\/\/[^\s]+|<[^>\n]*>|\\.|`[^`\n]*`|`[^\n]*$|(?<![\w./\\@-])([A-Za-z])([_^])(?:\{([A-Za-z0-9]+)\}|([A-Za-z0-9]))(?![\w/^@-]|\.\w|\\[\w\\./])/g,
+    (raw, base, marker, braced, single) => {
+      if (!base) return raw;
+      const tag = marker === "_" ? "sub" : "sup";
+      const slot = key + slots.length + "\uE001";
+      slots.push(base + "<" + tag + ">" + (braced || single) + "</" + tag + ">");
+      return slot;
+    });
   text = text.replace(/\\([!"#$%&'()*+,\-.\/:;<=>?@\[\\\]^_`{|}~])/g, (_, ch) => {
     const slot = key + slots.length + "\uE001";
     slots.push(esc(ch));
@@ -12319,6 +12366,8 @@ function sessionGroupIsCollapsed(id, items, waiting) {
   return !items.some((item) => item.id === sessionId) && !waiting;
 }
 function paintSessionGroupActivity() {
+  // A merge repaints once after its last sample (mergeSessionActivities).
+  if (typeof sessionActivityMergeDepth !== "undefined" && sessionActivityMergeDepth) return;
   const hiddenIds = new Set(orderedSessionGroups().filter((group) => group.hidden).map((group) => group.id));
   let hiddenRunning = 0, hiddenWaiting = 0;
   const summaries = [...hiddenIds].map((id) => hiddenSessionGroupActivity(id));
@@ -13027,6 +13076,10 @@ let sessionActivitySupported = false;
 let sessionActivityTimer = null;
 let sessionActivityFlight = null;
 let nextSessionActivityRevision = 0;
+// `var` for the boot-order reason above: a group or composer repaint can run
+// while earlier blocks bind, before this line is evaluated, and reads it as
+// undefined (falsy, so it paints).
+var sessionActivityMergeDepth = 0;
 function normalizeSessionActivity(value) {
   return value === "running" || value === "idle" ? value : "unknown";
 }
@@ -13128,26 +13181,36 @@ function mergeSessionActivities(items, { base = executionBase(), revisions = nul
   const accepted = new Set();
   if (base !== executionBase() || Date.now() - at >= SESSION_ACTIVITY_MAX_AGE_MS) return accepted;
   const loaded = syncSessionActivityItems();
-  for (const item of items) {
-    if (!loaded.has(item.id) && !["confirm", "task", "terminal"].includes(source)) continue;
-    const revision = sessionActivityRevisions.get(item.id) || 0;
-    // A request made before a newer observation or an unload/reload cannot undo it.
-    if (revisions && revision !== (revisions.get(item.id) || 0)) continue;
-    let sample = { activity: normalizeSessionActivity(item.activity),
-      waiting: normalizeSessionWaiting(item.waiting),
-      waitingPrompt: typeof item.waiting_prompt === "string" ? item.waiting_prompt : "",
-      at, revision: ++nextSessionActivityRevision, source };
-    if (typeof updateExecutionModel === "function") {
-      const result = updateExecutionModel({ kind: "observation", sample, transport, generation }, item.id, base);
-      if (!result) continue;
-      sample = result.activitySample || sample;
+  // Each accepted sample fans out to the group summary and the composer, and
+  // the group pass walks every loaded row. Repainting per sample made one poll
+  // over N rows cost N² row reads, so the merge owns both repaints and runs
+  // each once after its last sample.
+  ++sessionActivityMergeDepth;
+  try {
+    for (const item of items) {
+      if (!loaded.has(item.id) && !["confirm", "task", "terminal"].includes(source)) continue;
+      const revision = sessionActivityRevisions.get(item.id) || 0;
+      // A request made before a newer observation or an unload/reload cannot undo it.
+      if (revisions && revision !== (revisions.get(item.id) || 0)) continue;
+      let sample = { activity: normalizeSessionActivity(item.activity),
+        waiting: normalizeSessionWaiting(item.waiting),
+        waitingPrompt: typeof item.waiting_prompt === "string" ? item.waiting_prompt : "",
+        at, revision: ++nextSessionActivityRevision, source };
+      if (typeof updateExecutionModel === "function") {
+        const result = updateExecutionModel({ kind: "observation", sample, transport, generation }, item.id, base);
+        if (!result) continue;
+        sample = result.activitySample || sample;
+      }
+      sessionActivitySamples.set(item.id, sample);
+      sessionActivityRevisions.set(item.id, sample.revision);
+      accepted.add(item.id);
+      paintSessionActivity(item.id);
     }
-    sessionActivitySamples.set(item.id, sample);
-    sessionActivityRevisions.set(item.id, sample.revision);
-    accepted.add(item.id);
-    paintSessionActivity(item.id);
+  } finally {
+    --sessionActivityMergeDepth;
+    paintSessionGroupActivity();
+    if (typeof refreshComposerControls === "function") refreshComposerControls();
   }
-  paintSessionGroupActivity();
   return accepted;
 }
 function expireSessionActivities() {
@@ -16163,7 +16226,10 @@ function canSend() {
 function canStop() { return isTurnRunning(); }
 // Execution accessors bind before the composer and command registries exist.
 var composerControlsReady = false;
-function refreshComposerControls() { if (composerControlsReady) syncStopButton(); }
+// A merge refreshes the composer once, after its last sample. The depth is
+// read like sessionActivityReady in syncStopButton: a harness may bind this
+// block without the session activity block.
+function refreshComposerControls() { if (composerControlsReady && (typeof sessionActivityMergeDepth === "undefined" || !sessionActivityMergeDepth)) syncStopButton(); }
 function canSendSideNote() {
   return !sideNoteBusy && !!sessionId && !promptComposing
     && (!!$("prompt").value.trim() || pendingImages.length > 0);

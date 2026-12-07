@@ -106,6 +106,8 @@ pub(crate) struct BackendText {
     pub(crate) session_footer: Option<&'static str>,
     pub(crate) worker_model_schema: Option<&'static str>,
     pub(crate) continuation_schema: Option<&'static str>,
+    /// Description of the per-call `backend_sandbox` field.
+    pub(crate) sandbox_schema: Option<&'static str>,
 }
 
 /// Shell completion invokes this command lazily, independently of registration.
@@ -132,6 +134,9 @@ pub(crate) struct Descriptor {
     pub(crate) supports_model_pick: bool,
     pub(crate) supports_worker_model: bool,
     pub(crate) supports_resume: bool,
+    /// Whether the backend maps the per-call `backend_sandbox` field onto its
+    /// own isolation control; other backends reject the field.
+    pub(crate) supports_sandbox: bool,
     pub(crate) side_notes: SideNoteMode,
     pub(crate) display_order: u16,
     pub(crate) use_order: u16,
@@ -302,6 +307,79 @@ pub(crate) fn parse_backend_continue_from(value: Option<&Value>) -> Result<Optio
     parse_optional_string_field(value, "backend_continue_from")
 }
 
+/// Sandbox an external backend runs a fresh task in. The wire values are the
+/// TraeCLI `-s/--sandbox` spellings and reach the CLI verbatim. The set is a
+/// deliberate subset of the CLI modes: [`FORBIDDEN_BACKEND_SANDBOX`] is a
+/// valid CLI spelling that no subagent may be given, so it has no variant
+/// here and cannot reach a backend spec.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackendSandbox {
+    ReadOnly,
+    WorkspaceWrite,
+}
+
+impl BackendSandbox {
+    pub(crate) const ALL: [Self; 2] = [Self::ReadOnly, Self::WorkspaceWrite];
+
+    /// Exact match: the value is passed to the backend CLI verbatim.
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "read-only" => Some(Self::ReadOnly),
+            "workspace-write" => Some(Self::WorkspaceWrite),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::WorkspaceWrite => "workspace-write",
+        }
+    }
+}
+
+/// TraeCLI sandbox mode that `task_spawn` refuses by policy: it removes the
+/// sandbox instead of scoping it. Named here so the rejection and the
+/// unknown-value error both identify it.
+const FORBIDDEN_BACKEND_SANDBOX: &str = "danger-full-access";
+
+/// Parse the optional per-call `backend_sandbox` field: missing, null, and
+/// blank mean "unset" (the backend derives its default sandbox); any other
+/// value must be one of the exact sandbox names. The forbidden mode gets its
+/// own error so the caller sees a policy prohibition, not a typo.
+pub(crate) fn parse_backend_sandbox(
+    value: Option<&Value>,
+) -> Result<Option<BackendSandbox>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let text = value.as_str().ok_or("'backend_sandbox' must be a string")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed == FORBIDDEN_BACKEND_SANDBOX {
+        return Err(format!(
+            "'{FORBIDDEN_BACKEND_SANDBOX}' is not permitted for subagents; use 'workspace-write' \
+             (writes under the workspace) or 'read-only'"
+        ));
+    }
+    BackendSandbox::parse(trimmed).map(Some).ok_or_else(|| {
+        let expected = BackendSandbox::ALL
+            .iter()
+            .map(|sandbox| format!("'{}'", sandbox.as_str()))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        format!(
+            "unknown backend_sandbox '{trimmed}' (expected {expected}; \
+             '{FORBIDDEN_BACKEND_SANDBOX}' is not permitted for subagents)"
+        )
+    })
+}
+
 /// Shared shape for optional neutral string fields: missing, null, and blank
 /// all mean "unset".
 fn parse_optional_string_field(
@@ -333,6 +411,11 @@ pub(crate) struct ExternalSubagentSpec {
     /// Whether the parent granted workspace access (`inherit` contains `cwd`).
     /// Backends map this to their own isolation control (TraeCLI: sandbox).
     pub(crate) workspace_allowed: bool,
+    /// Explicit per-task sandbox pick (`backend_sandbox`). `None` lets the
+    /// backend derive its isolation control from `workspace_allowed`. A fresh
+    /// run uses the pick verbatim; a resume run ignores it because the session
+    /// already recorded its sandbox.
+    pub(crate) backend_sandbox: Option<BackendSandbox>,
     /// Optional backend model override. Never fed from the parent model name:
     /// registries use different naming. `None` selects the backend default.
     pub(crate) model: Option<String>,
@@ -587,12 +670,84 @@ mod tests {
     }
 
     #[test]
+    fn backend_sandbox_parse_accepts_exact_values_and_rejects_others() {
+        for (value, expected) in [
+            (Value::from("read-only"), BackendSandbox::ReadOnly),
+            (
+                Value::from("workspace-write"),
+                BackendSandbox::WorkspaceWrite,
+            ),
+            (
+                Value::from(" workspace-write "),
+                BackendSandbox::WorkspaceWrite,
+            ),
+        ] {
+            assert_eq!(parse_backend_sandbox(Some(&value)).unwrap(), Some(expected));
+            assert_eq!(expected.as_str(), value.as_str().unwrap().trim());
+        }
+        assert_eq!(parse_backend_sandbox(None).unwrap(), None);
+        for value in [Value::Null, Value::from(""), Value::from("   ")] {
+            assert_eq!(parse_backend_sandbox(Some(&value)).unwrap(), None);
+        }
+        for value in [
+            Value::from("yolo"),
+            Value::from("READ-ONLY"),
+            Value::from("workspace"),
+            Value::from(1),
+            Value::from(["read-only"]),
+        ] {
+            assert!(parse_backend_sandbox(Some(&value)).is_err(), "{value}");
+        }
+        let error = parse_backend_sandbox(Some(&Value::from("yolo"))).unwrap_err();
+        assert_eq!(
+            error,
+            "unknown backend_sandbox 'yolo' (expected 'read-only' or 'workspace-write'; \
+             'danger-full-access' is not permitted for subagents)"
+        );
+        assert_eq!(
+            parse_backend_sandbox(Some(&Value::from(1))).unwrap_err(),
+            "'backend_sandbox' must be a string"
+        );
+    }
+
+    #[test]
+    fn backend_sandbox_parse_forbids_danger_full_access_by_policy() {
+        // The forbidden mode is a policy prohibition, not a typo: exact and
+        // trimmed spellings get the dedicated error, and no accepted value can
+        // produce it.
+        let forbidden = "'danger-full-access' is not permitted for subagents; use \
+                         'workspace-write' (writes under the workspace) or 'read-only'";
+        for value in [
+            Value::from("danger-full-access"),
+            Value::from(" danger-full-access "),
+        ] {
+            assert_eq!(parse_backend_sandbox(Some(&value)).unwrap_err(), forbidden);
+        }
+        // A differently-cased spelling is unknown rather than accepted, and the
+        // unknown-value error still names the prohibition.
+        let error = parse_backend_sandbox(Some(&Value::from("Danger-Full-Access"))).unwrap_err();
+        assert!(
+            error.starts_with("unknown backend_sandbox 'Danger-Full-Access'"),
+            "{error}"
+        );
+        assert!(
+            error.contains("'danger-full-access' is not permitted for subagents"),
+            "{error}"
+        );
+        assert_eq!(BackendSandbox::parse("danger-full-access"), None);
+        for sandbox in BackendSandbox::ALL {
+            assert_ne!(sandbox.as_str(), "danger-full-access");
+        }
+    }
+
+    #[test]
     fn external_skill_context_budget_fails_closed_on_fresh_runs() {
         let oversized = "x".repeat(MAX_EXTERNAL_SKILL_CONTEXT_CHARS + 1);
         let mut spec = ExternalSubagentSpec {
             prompt: "do work".to_string(),
             cwd: std::env::temp_dir(),
             workspace_allowed: false,
+            backend_sandbox: None,
             model: None,
             skills: Some(oversized),
             agent_prompt: None,
@@ -615,6 +770,7 @@ mod tests {
             prompt: "do work".to_string(),
             cwd: std::env::temp_dir(),
             workspace_allowed: false,
+            backend_sandbox: None,
             model: None,
             skills: Some("x".repeat(1024)),
             agent_prompt: None,
