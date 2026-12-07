@@ -363,14 +363,14 @@ test("parameter sources never add commands outside GET /commands", async () => {
 });
 // Mirrors `PLUGIN_USAGE` in `serve/commands.rs`.
 const pluginUsage = "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
-const pluginCatalog = ["plugin", "plugins"].map((name) => ({ name, usage: pluginUsage, description: "List, install, or manage plugins" }));
+const pluginCatalog = [{ name: "plugin", usage: pluginUsage, description: "List, install, or manage plugins" }];
 const pluginCalls = (h) => h.calls.filter(([url]) => url === "/plugins").length;
-test("desktop /plu offers the plugin aliases in catalog order", async () => {
+test("desktop /plu offers the plugin command from the catalog", async () => {
   const h = await ready({ catalog: pluginCatalog }); h.type("/plu");
-  assert.deepEqual(candidates(h), ["/plugin", "/plugins"]);
+  assert.deepEqual(candidates(h), ["/plugin"]);
   assert.equal(h.elements.cmdempty.hidden, true);
   h.key("Tab"); assert.equal(h.prompt.value, "/plugin ");
-  h.type("/plugins"); h.key("Enter"); assert.equal(h.prompt.value, "/plugins ");
+  h.type("/plugin"); h.key("Enter"); assert.equal(h.prompt.value, "/plugin ");
   assert.equal(pluginCalls(h), 0, "a first-token match never fetches names");
 });
 test("desktop /plugin offers every subcommand literal from the usage", async () => {
@@ -378,13 +378,13 @@ test("desktop /plugin offers every subcommand literal from the usage", async () 
   assert.deepEqual(candidates(h), ["list", "install", "remove", "uninstall", "enable", "disable", "info", "commands", "help"]);
   assert.equal(candidates(h).includes("name"), false, "the metavar is never offered");
   h.type("/plugin un"); h.key("Tab"); assert.equal(h.prompt.value, "/plugin uninstall ");
-  h.type("/plugins en"); h.key("Enter"); assert.equal(h.prompt.value, "/plugins enable ");
+  h.type("/plugin en"); h.key("Enter"); assert.equal(h.prompt.value, "/plugin enable ");
   h.type(":plugin hel"); h.key("Tab"); assert.equal(h.prompt.value, ":plugin help ");
   assert.equal(pluginCalls(h), 0);
 });
 test("desktop /plugin closed subcommands offer nothing further", async () => {
   const h = await ready({ catalog: pluginCatalog });
-  for (const line of ["/plugin list ", "/plugin install ", "/plugins commands ", "/plugin help "]) {
+  for (const line of ["/plugin list ", "/plugin install ", "/plugin commands ", "/plugin help "]) {
     h.type(line); assert.deepEqual(candidates(h), [], line); assert.equal(h.elements.cmdempty.hidden, false, line);
     assert.equal(h.key("Tab").prevented, undefined, line); assert.equal(h.prompt.value, line);
   }
@@ -402,9 +402,9 @@ test("desktop /plugin name operations fetch installed plugins once and cycle the
 });
 test("desktop /plugin name operations fuzzy-match and stop after a typed name", async () => {
   const h = await ready({ catalog: pluginCatalog });
-  h.type("/plugins enable be"); await settle();
+  h.type("/plugin enable be"); await settle();
   assert.deepEqual(candidates(h), ["beta-plugin"]);
-  h.key("Enter"); assert.equal(h.prompt.value, "/plugins enable beta-plugin ");
+  h.key("Enter"); assert.equal(h.prompt.value, "/plugin enable beta-plugin ");
   h.type("/plugin info alpha "); await settle();
   assert.deepEqual(candidates(h), [], "a second name position completes nothing");
   assert.equal(pluginCalls(h), 1);

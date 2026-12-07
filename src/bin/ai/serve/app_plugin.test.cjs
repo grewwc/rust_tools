@@ -81,8 +81,8 @@ test("a plugin line posts to the plugin endpoint instead of starting a turn", as
   assert.equal(h.cards.some((c) => c.cls && c.cls.includes("err")), false);
 });
 
-test("the /plugins alias, the :plugin spelling and a bare /plugin are all handled", async () => {
-  for (const [text, command] of [["/plugins list", "/plugins list"], [":plugin info demo", ":plugin info demo"], ["/plugin", "/plugin"]]) {
+test("the :plugin spelling and a bare /plugin are handled", async () => {
+  for (const [text, command] of [[":plugin info demo", ":plugin info demo"], ["/plugin", "/plugin"]]) {
     const h = harness();
     assert.equal(await h.run(text), true, text);
     assert.equal(h.calls[0].url, "/plugins");
@@ -92,7 +92,7 @@ test("the /plugins alias, the :plugin spelling and a bare /plugin are all handle
 
 test("no session is needed: the store is global, so none is created", async () => {
   const h = harness({ sessionId: "" });
-  assert.equal(await h.run("/plugins list"), true);
+  assert.equal(await h.run("/plugin list"), true);
   assert.deepEqual(h.calls.map((c) => c.url), ["/plugins"]);
   assert.ok(h.cards.some((c) => c.cleared === ""), "the draft is cleared under the current, empty session id");
 });
@@ -121,7 +121,7 @@ test("a rejected request shows the server error and no output card", async () =>
 });
 
 test("multi-line text, other prompts, look-alikes and pending images still go to the model", async () => {
-  for (const text of ["/plugin list\nand also explain", "list my plugins", "/pluginx list", "/plug", "/plugin-name:cmd"]) {
+  for (const text of ["/plugin list\nand also explain", "list my plugins", "/plugins list", ":plugins list", "/pluginx list", "/plug", "/plugin-name:cmd"]) {
     const h = harness();
     assert.equal(await h.run(text), false, JSON.stringify(text));
     assert.equal(h.calls.length, 0);
@@ -131,14 +131,14 @@ test("multi-line text, other prompts, look-alikes and pending images still go to
   assert.equal(withImage.calls.length, 0);
 });
 
-test("the composer registry routes /plugin and /plugins to the bridge after cd and git", async () => {
+test("the composer registry routes /plugin to the bridge after cd and git", async () => {
   const h = harness();
   assert.deepEqual(h.dispatch(), [
     { name: "runCdCommand", owner: true },
     { name: "runGitCommand", owner: true },
     { name: "runPluginCommand", owner: true },
   ]);
-  for (const text of ["/plugin list", "/plugins info demo", ":plugin help"]) {
+  for (const text of ["/plugin list", "/plugin info demo", ":plugin help"]) {
     assert.equal(h.line(text), text.trim(), text);
     const handled = [];
     for (const entry of vm.runInContext("[...dispatchComposerCommands()]", h.context)) {

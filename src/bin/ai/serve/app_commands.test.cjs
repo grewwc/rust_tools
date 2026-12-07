@@ -230,18 +230,17 @@ test("accepting preserves text after the command", async () => {
   assert.equal(h.prompt.selectionStart, 6);
 });
 
-test("phone /plu completes the plugin aliases as first tokens only", async () => {
+test("phone /plu completes the plugin command as a first token only", async () => {
   // Mirrors `PLUGIN_USAGE` in `serve/commands.rs`; phone argument completion
   // stays reserved for `/skills`, so subcommands are a desktop feature.
   const usage = "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
   const h = harness([...catalog,
     { name: "plugin", usage, description: "List, install, or manage plugins" },
-    { name: "plugins", usage, description: "List, install, or manage plugins" },
   ]);
   await h.context.loadCommands();
   h.type("/plu");
   assert.equal(h.elements.cmdmenu.hidden, false);
-  assert.deepEqual(candidates(h), ["plugin", "plugins"]);
+  assert.deepEqual(candidates(h), ["plugin"]);
   assert.equal(key(h, "Tab").handled, true);
   assert.equal(h.prompt.value, "/plugin ");
   assert.equal(h.elements.cmdmenu.hidden, true);

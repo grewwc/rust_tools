@@ -30,11 +30,11 @@ pub(crate) struct ServeCommand {
     pub group: &'static str,
 }
 
-/// Usage of `/plugin` and its `/plugins` alias. The web client parses the first
-/// bracket group into subcommand literals and treats `[name]` as a metavar, so
-/// only the subcommands are offered; installed names come from `GET /plugins`.
-/// Keep the group aligned with `plugin_subcommands` in `prompt/completion.rs`
-/// plus the `uninstall` alias the handler accepts.
+/// Usage of `/plugin`. The web client parses the first bracket group into
+/// subcommand literals and treats `[name]` as a metavar, so only the
+/// subcommands are offered; installed names come from `GET /plugins`. Keep the
+/// group aligned with `plugin_subcommands` in `prompt/completion.rs` plus the
+/// `uninstall` alias the handler accepts.
 const PLUGIN_USAGE: &str =
     "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
 
@@ -50,8 +50,8 @@ pub(crate) struct ServePlugins {
 /// input is not.
 const MAX_PLUGIN_COMMAND_CHARS: usize = 4096;
 
-/// Request body for `POST /plugins`: the full `/plugin` (or `/plugins`,
-/// either prefix) command line as typed.
+/// Request body for `POST /plugins`: the full `/plugin` (either prefix)
+/// command line as typed.
 #[derive(Debug, Deserialize)]
 pub(crate) struct PluginCommandRequest {
     command: String,
@@ -195,12 +195,6 @@ pub(crate) const SERVE_COMMANDS: &[ServeCommand] = &[
         group: "session",
     },
     ServeCommand {
-        name: "plugins",
-        usage: PLUGIN_USAGE,
-        description: "List, install, or manage plugins",
-        group: "session",
-    },
-    ServeCommand {
         name: "cd",
         usage: "[dir]",
         description: "Show or change the session working directory",
@@ -319,7 +313,7 @@ pub(crate) async fn post_plugin_command(
         return super::bad_request("oversized plugin command".to_string()).into_response();
     }
     // The same parser the REPL dispatcher uses, so both clients accept exactly
-    // the lines the terminal does (`/plugin`, `/plugins`, either prefix).
+    // the lines the terminal does (`/plugin`, either prefix).
     let Some(arguments) = plugin_arguments(&req.command).map(str::to_string) else {
         return super::bad_request("not a /plugin command".to_string()).into_response();
     };
@@ -420,15 +414,19 @@ mod tests {
     }
 
     #[test]
-    fn command_catalog_offers_plugin_management_aliases() {
-        for name in ["plugin", "plugins"] {
-            let command = SERVE_COMMANDS
+    fn command_catalog_offers_plugin_management_command() {
+        let command = SERVE_COMMANDS
+            .iter()
+            .find(|command| command.name == "plugin")
+            .expect("missing web composer command: plugin");
+        assert_eq!(command.usage, PLUGIN_USAGE);
+        assert_eq!(command.group, "session");
+        assert!(
+            !SERVE_COMMANDS
                 .iter()
-                .find(|command| command.name == name)
-                .unwrap_or_else(|| panic!("missing web composer command: {name}"));
-            assert_eq!(command.usage, PLUGIN_USAGE, "{name} shares one usage");
-            assert_eq!(command.group, "session", "{name} groups with /skills");
-        }
+                .any(|command| command.name == "plugins"),
+            "only /plugin is offered"
+        );
         // The web client turns the first bracket group into subcommand
         // literals; every word the handler accepts must appear there.
         let group = PLUGIN_USAGE
@@ -485,8 +483,8 @@ mod tests {
     #[test]
     fn plugin_command_request_parses_the_typed_line() {
         let request: PluginCommandRequest =
-            serde_json::from_str(r#"{"command":"/plugins list"}"#).expect("request parses");
-        assert_eq!(request.command, "/plugins list");
+            serde_json::from_str(r#"{"command":"/plugin list"}"#).expect("request parses");
+        assert_eq!(request.command, "/plugin list");
         // A missing or non-string command is a malformed body, never a default.
         assert!(serde_json::from_str::<PluginCommandRequest>(r#"{"command":1}"#).is_err());
         assert!(serde_json::from_str::<PluginCommandRequest>(r#"{}"#).is_err());

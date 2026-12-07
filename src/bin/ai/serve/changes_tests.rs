@@ -302,10 +302,14 @@ impl Fixture {
             .filter(|dir| !dir.is_empty())
             .map(|dir| format!("&{}", dir_query(dir)))
             .unwrap_or_default();
+        let compare = list["compare"]["name"]
+            .as_str()
+            .map(|name| format!("&{}", compare_query(name)))
+            .unwrap_or_default();
         let (status, detail, size) = self
             .get(
                 &format!(
-                    "/sessions/{id}/changes/{}?revision={}{query}{dir}",
+                    "/sessions/{id}/changes/{}?revision={}{query}{dir}{compare}",
                     row(list, path)["id"].as_str().unwrap(),
                     list["revision"].as_str().unwrap(),
                 ),
@@ -328,6 +332,14 @@ fn dir_query(dir: &str) -> String {
         .to_owned()
 }
 
+fn compare_query(name: &str) -> String {
+    reqwest::Url::parse_with_params("http://localhost/", [("compare", name)])
+        .unwrap()
+        .query()
+        .unwrap()
+        .to_owned()
+}
+
 fn rows(body: &Value) -> &[Value] {
     body["files"].as_array().unwrap()
 }
@@ -337,6 +349,665 @@ fn row<'a>(body: &'a Value, path: &str) -> &'a Value {
         .iter()
         .find(|row| row["path"] == path)
         .unwrap_or_else(|| panic!("missing {path}: {body}"))
+}
+
+#[tokio::test]
+async fn changes_compare_clean_committed_difference() {
+    for format in ["sha1", "sha256"] {
+        let fixture = Fixture::with_object_format(format);
+        fixture.file("note.txt", "common ancestor\n");
+        let ancestor = fixture.commit_named("common");
+        fixture.git(&["branch", "compare/base"]);
+        fixture.file("note.txt", "current committed\n");
+        fixture.commit_named("current");
+        let branch_worktree = fixture.worktree(fixture.scratch.0.join("baseline"));
+        Fixture::git_at(&branch_worktree, &[], &["reset", "--hard", &ancestor]);
+        fs::write(branch_worktree.join("note.txt"), "branch tip\n").unwrap();
+        Fixture::git_at(&branch_worktree, &[], &["add", "--", "note.txt"]);
+        Fixture::git_at(
+            &branch_worktree,
+            &[],
+            &["commit", "--quiet", "-m", "compare tip"],
+        );
+        let tip = Fixture::git_at(&branch_worktree, &[], &["rev-parse", "HEAD"]);
+        let tip = as_git_str(trimmed_line(&tip)).unwrap();
+        fixture.git(&["update-ref", "refs/heads/compare/base", tip]);
+        // A tag with the same short name must not change local-branch resolution.
+        fixture.git(&["tag", "compare/base"]);
+        fixture.session("one", fixture.repo.clone());
+        let (normal, _) = fixture.list("one").await;
+        assert!(rows(&normal).is_empty(), "{normal}");
+        assert!(normal.get("compare").is_none());
+
+        let (list, _) = fixture
+            .list_with_query("one", "?compare=compare%2Fbase")
+            .await;
+        assert_eq!(
+            list["compare"],
+            serde_json::json!({"name": "compare/base", "oid": tip})
+        );
+        assert_eq!(rows(&list).len(), 1, "{list}");
+        let entry = row(&list, "note.txt");
+        assert_eq!(entry["status"], "modified");
+        assert_eq!(entry["worktree_status"], "M");
+        assert_eq!(entry["additions"], 1);
+        assert_eq!(entry["deletions"], 1);
+        for key in ["staged_status", "staged_additions", "staged_deletions"] {
+            assert!(entry[key].is_null(), "{entry}");
+        }
+        let (again, _) = fixture
+            .list_with_query("one", "?compare=compare%2Fbase")
+            .await;
+        assert_eq!(again, list, "comparison IDs and revision must be stable");
+        for side in ["", "&side=compare", "&side=staged"] {
+            let (detail, _) = fixture
+                .detail_with_side("one", &list, "note.txt", side)
+                .await;
+            assert_eq!(detail["side"], "compare");
+            assert_eq!(detail["compare"], list["compare"]);
+            assert_eq!(detail["format"], "unified");
+            let diff = detail["diff"].as_str().unwrap();
+            assert!(
+                diff.contains("-branch tip\n+current committed\n"),
+                "{detail}"
+            );
+            assert!(!diff.contains("common ancestor"), "{detail}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn changes_compare_aggregates_staged_unstaged_and_untracked() {
+    let fixture = Fixture::new();
+    for (path, content) in [
+        ("staged.txt", "staged base\n"),
+        ("worktree.txt", "worktree base\n"),
+        ("mixed.txt", "mixed base\n"),
+        ("deleted.txt", "delete first\ndelete last\n"),
+        ("old name.txt", "rename first\nrename last\n"),
+        ("canceled.txt", "kept\n"),
+        ("committed-deleted.txt", "committed deletion\n"),
+    ] {
+        fixture.file(path, content);
+    }
+    fixture.file("binary.bin", b"old\0binary");
+    fixture.file(".gitignore", "ignored*\n");
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.file("mixed.txt", "committed middle\n");
+    fixture.file("committed-added.txt", "committed addition\n");
+    fs::remove_file(fixture.repo.join("committed-deleted.txt")).unwrap();
+    fixture.commit_named("committed changes");
+    fixture.session("one", fixture.repo.clone());
+
+    fixture.file("staged.txt", "index change\nextra index\n");
+    fixture.file("canceled.txt", "index only\n");
+    fixture.git(&["add", "--", "staged.txt", "canceled.txt"]);
+    fixture.file("canceled.txt", "kept\n");
+    fixture.file("worktree.txt", "disk change\n");
+    fixture.file("mixed.txt", "final worktree\nextra disk\n");
+    fixture.file("untracked.txt", "untracked first\nuntracked last");
+    fixture.file("ignored.txt", "ignored content\n");
+    fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
+    fixture.git(&["mv", "--", "old name.txt", "new name.txt"]);
+    fixture.file("binary.bin", b"new\0binary");
+
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    let expected = [
+        (
+            "staged.txt",
+            "modified",
+            "M",
+            2,
+            1,
+            "-staged base\n+index change\n+extra index\n",
+        ),
+        (
+            "worktree.txt",
+            "modified",
+            "M",
+            1,
+            1,
+            "-worktree base\n+disk change\n",
+        ),
+        (
+            "mixed.txt",
+            "modified",
+            "M",
+            2,
+            1,
+            "-mixed base\n+final worktree\n+extra disk\n",
+        ),
+        (
+            "untracked.txt",
+            "added",
+            "A",
+            2,
+            0,
+            "--- /dev/null\n+++ b/untracked.txt\n",
+        ),
+        ("deleted.txt", "deleted", "D", 0, 2, "+++ /dev/null\n"),
+        (
+            "new name.txt",
+            "renamed",
+            "R",
+            0,
+            0,
+            "rename from old name.txt\nrename to new name.txt\n",
+        ),
+        (
+            "committed-added.txt",
+            "added",
+            "A",
+            1,
+            0,
+            "+committed addition\n",
+        ),
+        (
+            "committed-deleted.txt",
+            "deleted",
+            "D",
+            0,
+            1,
+            "-committed deletion\n",
+        ),
+    ];
+    assert_eq!(rows(&list).len(), expected.len() + 1, "{list}");
+    for (path, status, code, additions, deletions, hunk) in expected {
+        let entry = row(&list, path);
+        assert_eq!(entry["status"], status, "{entry}");
+        assert_eq!(entry["worktree_status"], code, "{entry}");
+        assert_eq!(entry["additions"], additions, "{entry}");
+        assert_eq!(entry["deletions"], deletions, "{entry}");
+        assert_eq!(entry["untracked"], path == "untracked.txt");
+        for key in ["staged_status", "staged_additions", "staged_deletions"] {
+            assert!(entry[key].is_null(), "{entry}");
+        }
+        let (detail, _) = fixture.detail("one", &list, path).await;
+        assert_eq!(detail["side"], "compare");
+        assert!(
+            detail["diff"].as_str().unwrap().contains(hunk),
+            "{path}: {detail}"
+        );
+    }
+    assert_eq!(row(&list, "new name.txt")["old_path"], "old name.txt");
+    let binary = row(&list, "binary.bin");
+    assert_eq!(binary["binary"], true);
+    assert!(binary["additions"].is_null() && binary["deletions"].is_null());
+    let (detail, _) = fixture.detail("one", &list, "binary.bin").await;
+    assert_eq!(detail["format"], "none");
+    assert_eq!(detail["reason"], "binary");
+}
+
+#[tokio::test]
+async fn changes_compare_recreated_untracked_paths_use_branch_blobs() {
+    let fixture = Fixture::new();
+    fixture.file("same.txt", "same content\n");
+    fixture.file("nested/:(literal)[same]*.txt", "literal content\n");
+    fixture.file("changed.txt", "branch content\n");
+    fixture.file("old.txt", "rename content\n");
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.git(&["rm", "--cached", "--", "same.txt", "changed.txt"]);
+    fixture.git(&["rm", "--cached", "--", "nested/:(literal)[same]*.txt"]);
+    fixture.file("changed.txt", "recreated content\n");
+    fixture.git(&["mv", "--", "old.txt", "new.txt"]);
+    fixture.file("old.txt", "recreated source\n");
+    fixture.session("one", fixture.repo.clone());
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    assert_eq!(rows(&list).len(), 3, "{list}");
+    for (path, before, after) in [
+        ("changed.txt", "branch content", "recreated content"),
+        ("old.txt", "rename content", "recreated source"),
+    ] {
+        let entry = row(&list, path);
+        assert_eq!(entry["untracked"], true);
+        assert_eq!(entry["status"], "modified");
+        assert_eq!(entry["additions"], 1);
+        assert_eq!(entry["deletions"], 1);
+        let (detail, _) = fixture.detail("one", &list, path).await;
+        assert!(
+            detail["diff"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("-{before}\n+{after}\n")),
+            "{detail}"
+        );
+    }
+    let added = row(&list, "new.txt");
+    assert_eq!(added["status"], "added");
+    assert!(added["old_path"].is_null());
+    assert_eq!(added["additions"], 1);
+    assert_eq!(added["deletions"], 0);
+}
+
+#[tokio::test]
+async fn changes_compare_preserves_unmerged_paths_until_index_resolution() {
+    let fixture = Fixture::new();
+    fixture.git(&["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    fixture.git(&["config", "user.name", "Test"]);
+    fixture.git(&["config", "user.email", "test@example.invalid"]);
+    fixture.file("conflict.txt", "base\n");
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.git(&["checkout", "--quiet", "-b", "other"]);
+    fixture.file("conflict.txt", "theirs\n");
+    fixture.commit_named("theirs");
+    fixture.git(&["checkout", "--quiet", "trunk"]);
+    fixture.file("conflict.txt", "ours\n");
+    fixture.commit_named("ours");
+    let git = Git {
+        deadline: Instant::now() + TIME_LIMIT,
+    };
+    let merged =
+        crate::fork_guard::output(
+            git.command(&fixture.repo)
+                .args(["merge", "--no-edit", "other"]),
+        )
+        .unwrap();
+    assert_eq!(merged.status.code(), Some(1), "{merged:?}");
+    let raw = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &[
+            "diff",
+            "--raw",
+            "--no-abbrev",
+            "-z",
+            "baseline",
+            "--",
+            "conflict.txt",
+        ],
+    );
+    assert!(
+        raw.split(|byte| *byte == 0)
+            .next()
+            .unwrap()
+            .ends_with(b" M"),
+        "{raw:?}"
+    );
+    fixture.session("one", fixture.repo.clone());
+
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    assert_eq!(row(&list, "conflict.txt")["unmerged"], true, "{list}");
+    assert_eq!(list["conflict_count"], 1, "{list}");
+    let (detail, _) = fixture.detail("one", &list, "conflict.txt").await;
+    assert_eq!(detail["side"], "compare");
+    assert_eq!(detail["format"], "none");
+    assert_eq!(detail["diff"], "");
+    assert_eq!(detail["reason"], "file has unresolved merge conflicts");
+
+    fixture.file("conflict.txt", "resolved\n");
+    fixture.git(&["add", "--", "conflict.txt"]);
+    let (resolved, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    assert!(
+        row(&resolved, "conflict.txt").get("unmerged").is_none(),
+        "{resolved}"
+    );
+    assert!(resolved.get("conflict_count").is_none(), "{resolved}");
+    assert_ne!(resolved["revision"], list["revision"]);
+    let (detail, _) = fixture.detail("one", &resolved, "conflict.txt").await;
+    assert_eq!(detail["format"], "unified");
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-base\n+resolved\n"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn changes_compare_untracked_lookup_ignores_large_unrelated_branch_tree() {
+    let fixture = Fixture::new();
+    let padding = "x".repeat(200);
+    for index in 0..16_000 {
+        fixture.file(
+            &format!("bulk/{:02}/{padding}-{index:05}.txt", index / 512),
+            "bulk\n",
+        );
+    }
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    let full_tree = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["ls-tree", "-r", "-z", "--full-tree", "baseline", "--", "."],
+    );
+    assert!(
+        full_tree.len() > STATUS_LIMIT,
+        "fixture must exceed the former whole-tree collection limit"
+    );
+    fixture.file("fresh.txt", "small untracked\n");
+    fixture.session("one", fixture.repo.clone());
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    assert_eq!(rows(&list).len(), 1, "{list}");
+    assert_eq!(list["truncated"], false);
+    assert_eq!(row(&list, "fresh.txt")["untracked"], true);
+    let (detail, _) = fixture.detail("one", &list, "fresh.txt").await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+small untracked\n"),
+        "{detail}"
+    );
+}
+
+#[tokio::test]
+async fn changes_compare_untracked_lookup_covers_multiple_literal_path_batches() {
+    let fixture = Fixture::new();
+    let directory = "d".repeat(200);
+    let padding = "x".repeat(200);
+    let paths: Vec<_> = (0..256)
+        .map(|index| format!("{directory}/{padding}-[{index:03}]*.txt"))
+        .collect();
+    assert!(paths.iter().map(|path| path.len() + 1).sum::<usize>() > LIST_LIMIT);
+    for path in &paths {
+        fixture.file(path, "branch content\n");
+    }
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.git(&["rm", "--cached", "-r", "--", "."]);
+    fixture.session("one", fixture.repo.clone());
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    assert!(
+        rows(&list).is_empty(),
+        "every recreated file matches its branch blob: {list}"
+    );
+}
+
+#[tokio::test]
+async fn changes_compare_filters_directories_and_worktree_scopes() {
+    let fixture = Fixture::new();
+    fixture.file("sub/note.txt", "inside branch\n");
+    fixture.file("outside.txt", "outside branch secret\n");
+    fixture.file("other.txt", "other branch\n");
+    fixture.file("sub/.agent_tmp/private.txt", "private branch secret\n");
+    fixture.file(".gitignore", "sub/ignored*\n");
+    fixture.git(&["add", "-f", "--", "sub/.agent_tmp/private.txt"]);
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.file("sub/note.txt", "inside committed\n");
+    fixture.file("other.txt", "outside committed\n");
+    fixture.commit_named("current");
+    let linked = fixture.worktree(fixture.repo.join(".worktrees/feature"));
+    fs::write(linked.join("sub/note.txt"), "linked disk\n").unwrap();
+    fixture.git(&["mv", "--", "outside.txt", "sub/incoming.txt"]);
+    fixture.file("sub/incoming.txt", "authorized inside\n");
+    fixture.file("sub/new.txt", "new inside\n");
+    fixture.file("sub/ignored.txt", "ignored secret\n");
+    fixture.file("sub/.agent_tmp/private.txt", "changed private secret\n");
+    fixture.session("one", fixture.repo.clone());
+
+    let (list, _) = fixture
+        .list_with_query("one", "?compare=baseline&scope=current&dir=sub")
+        .await;
+    assert_eq!(list["current_path"], "sub");
+    assert_eq!(
+        rows(&list)
+            .iter()
+            .map(|row| row["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["incoming.txt", "new.txt", "note.txt"]
+    );
+    let (detail, _) = fixture.detail("one", &list, "note.txt").await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-inside branch\n+inside committed\n")
+    );
+    let (detail, _) = fixture.detail("one", &list, "incoming.txt").await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+authorized inside\n"),
+        "{detail}"
+    );
+    assert!(
+        !detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("outside branch secret")
+    );
+    assert!(row(&list, "incoming.txt")["old_path"].is_null());
+    let scope = worktree_scope_id(&linked);
+    let (selected, _) = fixture
+        .list_with_query("one", &format!("?compare=baseline&scope={scope}"))
+        .await;
+    assert_eq!(selected["scope"]["id"], scope);
+    let (detail, _) = fixture
+        .detail_with_side("one", &selected, "sub/note.txt", &format!("&scope={scope}"))
+        .await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-inside branch\n+linked disk\n")
+    );
+    let uri = format!(
+        "/sessions/one/changes/{}?compare=baseline&revision={}",
+        row(&list, "note.txt")["id"].as_str().unwrap(),
+        list["revision"].as_str().unwrap()
+    );
+    let (status, body, _) = fixture.get(&uri, true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+}
+
+#[tokio::test]
+async fn changes_compare_rejects_invalid_branches_without_writes() {
+    let fixture = Fixture::new();
+    fixture.file(".gitattributes", "*.txt filter=preview\n");
+    fixture.file("note.txt", "branch content\n");
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.file("note.txt", "working content\n");
+    fixture.session("one", fixture.repo.clone());
+    let head = fixture.oid("HEAD");
+    let branch = Fixture::git_at(&fixture.repo, &[], &["symbolic-ref", "HEAD"]);
+    let index = fs::read(fixture.repo.join(".git/index")).unwrap();
+    let marker = fixture.scratch.0.join("command-ran");
+    let hooks = fixture.scratch.0.join("hooks");
+    fs::create_dir(&hooks).unwrap();
+    fs::write(
+        hooks.join("post-checkout"),
+        format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(
+        hooks.join("post-checkout"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    fixture.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    fixture.git(&[
+        "config",
+        "filter.preview.clean",
+        &format!("touch '{}'; cat", marker.display()),
+    ]);
+    fixture.git(&["config", "filter.preview.required", "true"]);
+
+    for name in [
+        "--all",
+        "-c core.hooksPath=evil",
+        "baseline\0",
+        "baseline\n",
+        "baseline ",
+        "refs/heads/baseline",
+        "baseline~1",
+        "@{-1}",
+        "baseline..other",
+        "baseline^{commit}",
+        "baseline//other",
+    ] {
+        let uri = format!("/sessions/one/changes?{}", compare_query(name));
+        let (status, body, _) = fixture.get(&uri, true).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name:?}: {body}");
+        assert_eq!(body["code"], "invalid_compare_branch", "{name:?}: {body}");
+    }
+    let (status, body, _) = fixture
+        .get("/sessions/one/changes?compare=missing", true)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "compare_branch_not_found");
+    let (status, body, _) = fixture
+        .get(
+            "/sessions/one/changes?compare=baseline&compare=missing",
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "invalid_compare_branch");
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    let (detail, _) = fixture.detail("one", &list, "note.txt").await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("-branch content\n+working content\n")
+    );
+    assert!(
+        !marker.exists(),
+        "compare must not execute hooks or filters"
+    );
+    assert_eq!(fixture.oid("HEAD"), head);
+    assert_eq!(
+        Fixture::git_at(&fixture.repo, &[], &["symbolic-ref", "HEAD"]),
+        branch
+    );
+    assert_eq!(fs::read(fixture.repo.join(".git/index")).unwrap(), index);
+}
+
+#[tokio::test]
+async fn changes_compare_branch_tip_changes_and_deletion_are_stale() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "branch content\n");
+    let tip = fixture.commit_named("branch base");
+    fixture.git(&["branch", "baseline"]);
+    fixture.git(&["branch", "other-base"]);
+    fixture.file("note.txt", "working content\n");
+    fixture.commit_named("current");
+    fixture.session("one", fixture.repo.clone());
+    let head = fixture.oid("HEAD");
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    let uri = |list: &Value, name: &str| {
+        format!(
+            "/sessions/one/changes/{}?compare={name}&revision={}",
+            row(list, "note.txt")["id"].as_str().unwrap(),
+            list["revision"].as_str().unwrap()
+        )
+    };
+    let (status, body, _) = fixture.get(&uri(&list, "other-base"), true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    let tree = fixture.oid("baseline^{tree}");
+    let advanced = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["commit-tree", &tree, "-p", &tip, "-m", "advance same tree"],
+    );
+    let advanced = as_git_str(trimmed_line(&advanced)).unwrap();
+    fixture.git(&["update-ref", "refs/heads/baseline", advanced, &tip]);
+    let (status, body, _) = fixture.get(&uri(&list, "baseline"), true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    let (fresh, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    assert_eq!(fresh["compare"]["oid"], advanced);
+    assert_ne!(fresh["revision"], list["revision"]);
+    let (detail, _) = fixture.detail("one", &fresh, "note.txt").await;
+    assert_eq!(detail["compare"], fresh["compare"]);
+    fixture.git(&["update-ref", "-d", "refs/heads/baseline"]);
+    let (status, body, _) = fixture.get(&uri(&fresh, "baseline"), true).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+    let (status, body, _) = fixture
+        .get("/sessions/one/changes?compare=baseline", true)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "compare_branch_not_found");
+    assert_eq!(fixture.oid("HEAD"), head);
+}
+
+#[tokio::test]
+async fn changes_compare_empty_parameter_preserves_default_behavior() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "original\n");
+    fixture.commit();
+    fixture.file("note.txt", "staged\n");
+    fixture.git(&["add", "--", "note.txt"]);
+    fixture.file("note.txt", "working\n");
+    fixture.session("one", fixture.repo.clone());
+    let (default, default_size) = fixture.list("one").await;
+    let (empty, empty_size) = fixture.list_with_query("one", "?compare=").await;
+    assert_eq!(empty, default);
+    assert_eq!(empty_size, default_size);
+    assert!(empty.get("compare").is_none());
+    for side in ["staged", "worktree"] {
+        let (normal, normal_size) = fixture
+            .detail_with_side("one", &default, "note.txt", &format!("&side={side}"))
+            .await;
+        let (empty, empty_size) = fixture
+            .detail_with_side(
+                "one",
+                &default,
+                "note.txt",
+                &format!("&side={side}&compare="),
+            )
+            .await;
+        assert_eq!(normal, empty);
+        assert_eq!(normal_size, empty_size);
+        assert!(normal.get("compare").is_none());
+    }
+    let uri = format!(
+        "/sessions/one/changes/{}?revision={}&side=compare",
+        row(&default, "note.txt")["id"].as_str().unwrap(),
+        default["revision"].as_str().unwrap()
+    );
+    let (status, body, _) = fixture.get(&uri, true).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "unknown_side");
+}
+
+#[tokio::test]
+async fn changes_compare_preserves_unsupported_and_oversized_notices() {
+    let fixture = Fixture::new();
+    let large = "line\n".repeat(DIFF_INPUT_LIMIT / 5 + 1);
+    fixture.file("large.txt", &large);
+    fixture.file("invalid.bin", [255, 10]);
+    fixture.commit();
+    fixture.git(&["branch", "baseline"]);
+    fixture.file("large.txt", format!("{large}extra\n"));
+    fixture.file("invalid.bin", [254, 10]);
+    fixture.file(
+        "large-untracked.txt",
+        "line\n".repeat(UNTRACKED_STAT_LIMIT / 5 + 1),
+    );
+    symlink(
+        fixture.repo.join("large.txt"),
+        fixture.repo.join("link.txt"),
+    )
+    .unwrap();
+    fixture.session("one", fixture.repo.clone());
+    let (list, _) = fixture.list_with_query("one", "?compare=baseline").await;
+    for path in ["large.txt", "large-untracked.txt"] {
+        let (detail, _) = fixture.detail("one", &list, path).await;
+        assert_eq!(detail["side"], "compare");
+        assert_eq!(detail["format"], "none", "{detail}");
+        assert_eq!(detail["truncated"], true, "{detail}");
+        assert_eq!(
+            detail["reason"], "file exceeds diff input limit",
+            "{detail}"
+        );
+    }
+    for (path, reason) in [("invalid.bin", "binary"), ("link.txt", "symlink")] {
+        let (detail, _) = fixture.detail("one", &list, path).await;
+        assert_eq!(detail["format"], "none", "{detail}");
+        assert_eq!(detail["reason"], reason, "{detail}");
+    }
 }
 
 #[tokio::test]
@@ -914,9 +1585,12 @@ async fn changes_scope_discovers_filtered_counts() {
     assert_eq!(response["current_path"], scopes[0]["path"]);
     assert_eq!(response["truncated"], false);
     assert!(response["reason"].is_null());
-    assert!(scopes
-        .iter()
-        .all(|scope| scope["updated_at"].as_u64().is_some()), "{response}");
+    assert!(
+        scopes
+            .iter()
+            .all(|scope| scope["updated_at"].as_u64().is_some()),
+        "{response}"
+    );
     let scopes: Vec<_> = scopes
         .iter()
         .cloned()
@@ -4338,9 +5012,7 @@ async fn changes_sync_pushes_ahead_and_fast_forwards_behind() {
     let remote = fixture.remote();
 
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "up_to_date");
 
@@ -4348,9 +5020,7 @@ async fn changes_sync_pushes_ahead_and_fast_forwards_behind() {
     fixture.git(&["add", "note.txt"]);
     fixture.git(&["commit", "--quiet", "-m", "local"]);
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "pushed");
     let remote_head = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
@@ -4375,9 +5045,7 @@ async fn changes_sync_pushes_ahead_and_fast_forwards_behind() {
     fixture.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
     let before = fixture.oid("HEAD");
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "pulled");
     assert_ne!(fixture.oid("HEAD"), before);
@@ -4400,9 +5068,7 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
     fixture.session("one", fixture.repo.clone());
 
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "no_upstream");
 
@@ -4425,9 +5091,7 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
 
     fs::write(fixture.repo.join("other.txt"), "dirty\n").unwrap();
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "dirty_worktree");
 
@@ -4435,9 +5099,7 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
     fixture.git(&["add", "other.txt"]);
     fixture.git(&["commit", "--quiet", "-m", "local"]);
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "diverged");
 }
@@ -4454,7 +5116,12 @@ async fn changes_sync_trusts_fetched_refs_over_stale_cached_divergence() {
     Fixture::git_at(
         &fixture.scratch.0,
         &[("GIT_ALLOW_PROTOCOL", "file")],
-        &["clone", "--quiet", remote.to_str().unwrap(), peer.to_str().unwrap()],
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
     );
     fs::write(peer.join("note.txt"), "peer\n").unwrap();
     Fixture::git_at(&peer, &[], &["add", "note.txt"]);
@@ -4498,9 +5165,7 @@ async fn changes_sync_trusts_fetched_refs_over_stale_cached_divergence() {
     );
 
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
-    let (status, body) = fixture
-        .sync(inventory["revision"].as_str().unwrap())
-        .await;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["status"], "pulled", "{body}");
     assert_eq!(fixture.oid("HEAD"), merged);
@@ -4544,9 +5209,12 @@ async fn changes_branch_lists_and_switches_local_branches() {
     let (status, catalog, _) = fixture.get("/sessions/one/changes/scopes", true).await;
     assert_eq!(status, StatusCode::OK, "{catalog}");
     let branches = catalog["branches"].as_array().unwrap();
-    assert!(branches
-        .iter()
-        .any(|branch| branch["name"] == "feature" && branch["worktree"].is_null()), "{catalog}");
+    assert!(
+        branches
+            .iter()
+            .any(|branch| branch["name"] == "feature" && branch["worktree"].is_null()),
+        "{catalog}"
+    );
 
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
     let (status, body, _) = fixture

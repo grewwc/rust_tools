@@ -5712,14 +5712,14 @@ async fn plugin_command_endpoint_runs_read_only_subcommands() {
     assert!(stdout.contains("  /plugin install <source> [name]"));
     assert_eq!(help["stderr"], "");
 
-    // Both the alias and either prefix reach the same executor.
-    for command in ["/plugins help", ":plugin help", ":plugins help"] {
+    // Either prefix reaches the same executor.
+    for command in ["/plugin help", ":plugin help"] {
         let (status, body) = run_plugin_command(command).await;
         assert_eq!(status, StatusCode::OK, "{command}");
         assert_eq!(body["stdout"], help["stdout"], "{command}");
     }
 
-    let (status, list) = run_plugin_command("/plugins list").await;
+    let (status, list) = run_plugin_command("/plugin list").await;
     assert_eq!(status, StatusCode::OK);
     // The installed set depends on the host; only the shape is fixed.
     assert!(list["stdout"].is_string());
@@ -5744,7 +5744,14 @@ async fn plugin_command_endpoint_runs_read_only_subcommands() {
 
 #[tokio::test]
 async fn plugin_command_endpoint_rejects_malformed_requests() {
-    for command in ["plain prompt", "/plug list", "/pluginx list", ""] {
+    for command in [
+        "plain prompt",
+        "/plug list",
+        "/pluginx list",
+        "/plugins list",
+        ":plugins help",
+        "",
+    ] {
         let (status, body) = run_plugin_command(command).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{command:?}");
         assert_eq!(body["error"], "not a /plugin command", "{command:?}");
@@ -5842,7 +5849,7 @@ async fn plugin_command_endpoint_roundtrips_an_isolated_plugin_store() {
     );
     assert_eq!(installed["stderr"], "");
 
-    let (status, listed) = run_plugin_command("/plugins list").await;
+    let (status, listed) = run_plugin_command("/plugin list").await;
     assert_eq!(status, StatusCode::OK);
     let stdout = listed["stdout"].as_str().expect("list stdout");
     assert!(stdout.contains("demo 1.2.3 [enabled]"), "{stdout}");
@@ -5867,7 +5874,7 @@ async fn plugin_command_endpoint_roundtrips_an_isolated_plugin_store() {
         "{listed}"
     );
 
-    let (status, enabled) = run_plugin_command("/plugins enable demo").await;
+    let (status, enabled) = run_plugin_command("/plugin enable demo").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(enabled["stdout"], "Enabled plugin `demo`.\n");
 

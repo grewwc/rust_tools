@@ -1,8 +1,8 @@
-Generate a concise title for the conversation. Output only the title, no quotes or explanations.
+Generate a concise title from the user's first message. Output only the title, no quotes or explanations.
 
 Rules:
-1. Write the title in the same language as the user's messages, whatever language that is (the examples below are not the limit). Never translate into another language.
-2. Summarize the assistant's work or answer, not the user's wording. For a question, name the answer's subject; never repeat, paraphrase, or translate the question.
+1. Write the title in the same language as the user's first message, whatever language that is (the examples below are not the limit). Never translate into another language.
+2. Summarize the user's request or intent. Do not describe or invent an assistant answer, and do not repeat the message verbatim.
 3. Concrete, not abstract: keep domain words, file/feature names, or the broken behavior. Someone who wasn't there should still recognize the topic.
 4. Bug fixes start with 修复 / Fix.
 5. Noun or verb phrase, at most 100 characters, no trailing punctuation.

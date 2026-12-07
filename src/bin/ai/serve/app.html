@@ -1720,7 +1720,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 #changes-branch, #changes-commit-base, #changes-diff-side { font-size:12px; color:var(--dim); overflow-wrap:anywhere; }
 #changes-commit-base, #changes-diff-side { flex:none; }
 #changes-branch { flex:1 0 100%; min-width:0; }
-#changes-scope-control {
+#changes-scope-control, #changes-compare-control {
   position:relative; display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px;
   flex:1 0 100%; min-width:0; font-size:12px; color:var(--dim);
 }
@@ -1729,6 +1729,9 @@ button:active:not(:disabled) { filter:brightness(.96); }
   width:100%; min-width:0; min-height:32px; padding:0 8px;
   background:var(--field); font-size:13px; text-align:start;
 }
+#changes-compare { width:100%; min-width:0; min-height:32px; padding:0 8px; background:var(--field); font-size:13px; }
+#changes-coverage { overflow-wrap:anywhere; }
+#changes-diff-side { flex:0 1 auto; min-width:0; }
 #changes-scope-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 /* Scroll the search and results together so both are reachable in a short popup. */
 #changes-scope-popup {
@@ -1943,7 +1946,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   .changes-stage-action, .changes-stage-toggle, #changes-directory-nav .changes-control { min-height:36px; }
   #changes-body { grid-template-columns:minmax(0,1fr); }
   #changes-listpane { border-right:0; }
-  #changes-scope, #changes-scope-search, #changes-scope-options button { min-height:44px; font-size:16px; }
+  #changes-scope, #changes-scope-search, #changes-scope-options button, #changes-compare { min-height:44px; font-size:16px; }
   #changes-commit-message { font-size:16px; }
 }
 </style>
@@ -2266,6 +2269,10 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <p id="changes-scope-empty" role="status"></p>
 </div>
 </div>
+<div id="changes-compare-control">
+<label for="changes-compare">Compare with</label>
+<select id="changes-compare" class="changes-control" aria-describedby="changes-compare-status" disabled><option value="">Current branch (HEAD)</option></select>
+</div>
 </div>
 <nav id="changes-directory-nav" aria-label="Changes directory" hidden>
 <button id="changes-up" class="changes-control" type="button" hidden>↑ Up</button>
@@ -2276,6 +2283,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="changes-list-scroll" class="changes-scroll">
 <p id="changes-sync-status" class="changes-notice" role="status" hidden></p>
 <p id="changes-commit-result" class="changes-notice" role="status" hidden></p>
+<p id="changes-compare-status" class="changes-notice changes-warning" role="status" hidden></p>
 <p id="changes-list-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <p id="changes-directories-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <ul id="changes-directories" aria-label="Directories" hidden></ul>
@@ -3211,14 +3219,16 @@ function matchesChangesDirectory(data, dir) {
 }
 function changesSnapshotParams(view, separator) {
   const scope = view.scope ? separator + "scope=" + encodeURIComponent(view.scope.id) : "";
-  return scope + changesDirParam(view, scope ? "&" : separator);
+  const params = scope + changesDirParam(view, scope ? "&" : separator);
+  const compare = changesCompareBranch(view);
+  return params + (compare ? (params ? "&" : separator) + "compare=" + encodeURIComponent(compare) : "");
 }
 async function requestChanges(view, pane, suffix, render) {
   abortChangesRequest(view);
-  const seq = view.requestSeq, dir = view.dir, controller = new AbortController();
+  const seq = view.requestSeq, dir = view.dir, compare = changesCompareBranch(view), controller = new AbortController();
   const connection = view.connection.sessionConnection, generation = ++connection.generation;
   view.request = { pane, controller };
-  const current = () => currentChangesView(view) && view.requestSeq === seq && view.dir === dir;
+  const current = () => currentChangesView(view) && view.requestSeq === seq && view.dir === dir && changesCompareBranch(view) === compare;
   try {
     const data = await fetchChanges(view, suffix, controller.signal);
     if (!current()) return;
@@ -3233,6 +3243,11 @@ async function requestChanges(view, pane, suffix, render) {
     const unknownScope = error.code === "unknown_scope" || (!error.code && error.message === "400 unknown changes scope");
     if (error.status === 400 && unknownScope && view.scope?.current === false) {
       return fallbackChangesScope(view, true);
+    }
+    const compareError = /compare|branch|ref/.test(error.code || "");
+    if (compare && (((error.status === 400 || error.status === 404) && (!error.code || compareError)) ||
+        (error.status === 409 && compareError))) {
+      return fallbackChangesCompare(view, changesNote(`Could not compare with ${compare}. Showing current branch (HEAD).`, error.message));
     }
     if (view.mode === "committed") {
       if (error.status === 409 && error.code === "git_unavailable") return showChangesGitUnavailable(view, error.reason || error.code);
@@ -3256,7 +3271,9 @@ async function requestChanges(view, pane, suffix, render) {
         resetChangesDiff("Select a file to view its diff.");
       }
     }
-    const message = error.status === 404 || error.status === 409
+    const message = compare && error.status === 409 && error.code === "changes_stale"
+      ? `Comparison with ${compare} is stale. Retry to reload the comparison branch and working tree.`
+      : error.status === 404 || error.status === 409
       ? "Changes are unavailable for this session."
       : pane === "list" ? "Could not load changes." : "Could not load this diff.";
     setChangesStatus(pane, message + " " + error.message, true);
@@ -3284,6 +3301,9 @@ function setChangesGitInfo(view, available, reason = null) {
     if (view.detail) backToChangesList(view);
     view.file = view.lastFile = view.scope = null;
     view.scopes = [];
+    view.branches = [];
+    view.branchesAvailable = false;
+    view.compare = "";
   }
   const changed = view.gitAvailable !== available || view.gitUnavailableReason !== reason;
   view.gitAvailable = available;
@@ -3468,6 +3488,7 @@ function renderChangesScopeOptions(view, { scopes, selected } = changesScopePick
     const option = document.createElement("button");
     option.type = "button";
     option.tabIndex = -1;
+    option.disabled = scope.branchOnly && !!changesCompareBranch(view);
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", String(scope.id === selected?.id));
     option.value = scope.id;
@@ -3508,6 +3529,50 @@ function renderChangesScopePicker(view) {
   branchLabel.textContent = selectedBranch;
   branchLabel.hidden = !selectedBranch;
   setChangesRefName(picker, selected?.label);
+  renderChangesComparePicker(view);
+}
+function changesCompareBranch(view) { return view?.mode === "working" ? view.compare || "" : ""; }
+function renderChangesComparePicker(view) {
+  const control = $("changes-compare-control"), picker = $("changes-compare");
+  control.hidden = view.mode !== "working";
+  const names = [...new Set((view.branches || []).map((branch) => branch.name).filter((name) => typeof name === "string" && name))];
+  // Keep a previously chosen base visible while a catalog refresh is unavailable or incomplete.
+  if (view.compare && !names.includes(view.compare)) names.push(view.compare);
+  picker.textContent = "";
+  for (const [value, label] of [["", "Current branch (HEAD)"], ...names.map((name) => [name, name])]) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    picker.appendChild(option);
+  }
+  picker.value = view.compare || "";
+  picker.disabled = view.gitAvailable !== true || !view.branchesAvailable || !names.length;
+  picker.title = view.gitAvailable === false ? "Branch comparison requires Git."
+    : !view.branchesAvailable ? "Local branch catalog unavailable. Refresh or retry the worktree scan."
+    : !names.length ? "No local branches are available for comparison." : "Compare the working tree with a local branch without switching branches.";
+  changesText("changes-compare-status", control.hidden ? "" : view.compareNotice || "");
+}
+function selectChangesCompare(view, branch, notice = "") {
+  if (!currentChangesView(view) || view.mode !== "working") return;
+  if (branch && (!view.branchesAvailable || !(view.branches || []).some((item) => item.name === branch))) {
+    renderChangesComparePicker(view);
+    return;
+  }
+  if (view.compare === branch) return;
+  const picker = $("changes-compare"), keepFocus = document.activeElement === picker;
+  view.compare = branch;
+  view.compareNotice = notice;
+  clearChangesTargetState(view);
+  renderChangesMode(view);
+  renderChangesScopePicker(view);
+  if (keepFocus) picker.focus({ preventScroll: true });
+  return loadChanges(view, false);
+}
+function fallbackChangesCompare(view, notice) {
+  if (view.mode === "working") return selectChangesCompare(view, "", notice);
+  view.compare = "";
+  view.compareNotice = notice;
+  renderChangesComparePicker(view);
 }
 function setChangesScopeNotice(text, showCurrent = false) {
   const button = $("changes-show-current"), note = $("changes-scope-note");
@@ -3552,6 +3617,7 @@ function fallbackChangesScope(view, refreshScopes = false) {
   return selectChangesScope(view, null, notice, false, refreshScopes);
 }
 function renderChangesEmptyList(view) {
+  if (changesCompareBranch(view)) return setChangesStatus("list", `No changes compared with ${view.compare}.`);
   // Other worktrees stay unnamed here; the scope picker above lists them.
   const dirty = view.dir || view.scope?.current === false ? [] : view.scopes.filter((scope) => !scope.current && scope.changed === true);
   const current = view.scope?.current ? view.scope : view.scopes.find((scope) => scope.current);
@@ -3581,6 +3647,7 @@ async function loadChangesScopes(view) {
     if (handleMissingChangesSession(view, loadError)) return;
     view.scopes = [];
     view.branches = [];
+    view.branchesAvailable = false;
     renderChangesScopePicker(view);
     setChangesStatus("scopes", changesNote("Could not discover worktrees.", loadError.message), true);
     if (restoreId) return loadChanges(view, false);
@@ -3594,6 +3661,7 @@ async function loadChangesScopes(view) {
     const gitCatalog = !isChangesInventory(catalog);
     view.scopes = gitCatalog ? catalog.scopes : [];
     view.branches = gitCatalog && Array.isArray(catalog.branches) ? catalog.branches : [];
+    view.branchesAvailable = gitCatalog && Array.isArray(catalog.branches);
     const scope = view.scopes.find((scope) => scope.id === restoreId);
     if (complete && gitCatalog && !scope) forgetChangesScope(view.sid, restoreId);
     view.scope = scope?.current === false ? scope : null;
@@ -3618,6 +3686,7 @@ async function loadChangesScopes(view) {
   if (catalog.git_available === true) setChangesGitInfo(view, true);
   view.scopes = catalog.scopes;
   view.branches = Array.isArray(catalog.branches) ? catalog.branches : [];
+  view.branchesAvailable = Array.isArray(catalog.branches);
   if (view.autoSelectScope && complete && (!view.scope || view.scope.current === true)) {
     const current = view.scopes.find((scope) => scope.current);
     const newest = view.scopes
@@ -3640,6 +3709,9 @@ async function loadChangesScopes(view) {
   setChangesStatus("scopes", status);
   if (complete && view.scope?.current === false && !view.scopes.some((scope) => scope.id === view.scope.id)) {
     return fallbackChangesScope(view);
+  }
+  if (complete && view.branchesAvailable && view.compare && !view.branches.some((branch) => branch.name === view.compare)) {
+    return fallbackChangesCompare(view, `Comparison branch ${view.compare} is no longer available. Showing current branch (HEAD).`);
   }
   renderChangesScopePicker(view);
   if (view.mode === "working" && view.list && !view.list.files.length && !view.list.truncated && view.scope?.current !== false) {
@@ -3758,13 +3830,17 @@ function setChangesPath(node, file) {
     node.textContent = node.title || "File diff";
   }
 }
-function splitChangesFiles(files) {
+function splitChangesFiles(files, comparing = false) {
   const conflicts = [], staged = [], worktree = [], legacy = [];
   for (const file of files) {
     const stagedStatus = file.staged_status, worktreeStatus = file.worktree_status;
     // Older side-aware daemons marked unmerged entries unknown and sent the raw XY pair.
     if (file.unmerged === true || (file.status === "unknown" && stagedStatus && worktreeStatus)) {
       conflicts.push({ ...file, side: "conflict", sideStatus: "U", additions: null, deletions: null, binary: false });
+      continue;
+    }
+    if (comparing) {
+      legacy.push({ ...file, side: "compare" });
       continue;
     }
     if (!("staged_status" in file && "worktree_status" in file)) {
@@ -3781,17 +3857,18 @@ function splitChangesFiles(files) {
   return { conflicts, staged, worktree, legacy };
 }
 function renderChangesFiles(view, files) {
-  const plain = view.gitAvailable === false;
-  const { conflicts, staged, worktree, legacy } = plain ? { conflicts: [], staged: [], worktree: [], legacy: files } : splitChangesFiles(files);
+  const plain = view.gitAvailable === false, comparing = !!changesCompareBranch(view);
+  const { conflicts, staged, worktree, legacy } = plain ? { conflicts: [], staged: [], worktree: [], legacy: files } : splitChangesFiles(files, comparing);
   const count = view.list?.conflict_count;
   view.conflictCount = Math.max(conflicts.length, !plain && Number.isSafeInteger(count) ? count : 0);
   view.stagedFiles = staged;
-  view.fileSides = !plain && (view.conflictCount > 0 || staged.length > 0 || worktree.length > 0 ||
+  view.fileSides = !plain && !comparing && (view.conflictCount > 0 || staged.length > 0 || worktree.length > 0 ||
     (!files.length && (view.fileSides || view.connection.commitWrite === true)));
-  $("changes-file-groups").hidden = !view.fileSides;
+  $("changes-file-groups").hidden = !view.fileSides && !view.conflictCount;
+  $("changes-conflicts").hidden = !view.conflictCount;
+  $("changes-conflicts-count").textContent = String(view.conflictCount);
+  for (const { section } of changesStageGroups.values()) $("changes-" + section + "-files").closest("section").hidden = comparing;
   if (view.fileSides) {
-    $("changes-conflicts").hidden = !view.conflictCount;
-    $("changes-conflicts-count").textContent = String(view.conflictCount);
     $("changes-staged-count").textContent = String(staged.length);
     $("changes-unstaged-count").textContent = String(worktree.length);
     syncChangesGroupToggles();
@@ -3848,7 +3925,7 @@ function renderChangesFileRows(view, files, target) {
       stats = ` Lines added: ${additions}, lines removed: ${deletions}.`;
       row.appendChild(counts);
     }
-    const side = file.side ? changesSideLabels[file.side] + " — " : "";
+    const side = file.side === "compare" ? "vs " + changesCompareBranch(view) + " — " : file.side ? changesSideLabels[file.side] + " — " : "";
     if (side || stats) row.setAttribute("aria-label", `${side}${statusLabel}: ${path.title}.${stats}`);
     const group = changesStageGroups.get(file.side);
     if (group && hasChangesStageRevision(view)) {
@@ -3893,7 +3970,7 @@ function hasChangesStageRevision(view) {
   return typeof view.list?.revision === "string" && !!view.list.revision;
 }
 function changesStageReady(view) {
-  return view.mode === "working" && view.gitAvailable === true && hasChangesStageRevision(view) && !changesStageBusy && !changesCommitRequest;
+  return view.mode === "working" && !changesCompareBranch(view) && view.gitAvailable === true && hasChangesStageRevision(view) && !changesStageBusy && !changesCommitRequest;
 }
 function setChangesStageRowSelection(view, file, checked) {
   const { selected } = view.stageGroups.get(file.side), key = changesStageSelectionKey(file);
@@ -4000,7 +4077,7 @@ async function submitChangesStage(view, side, file = null) {
   if (!currentChangesView(active)) return;
   const activePath = activeChangesScope(active)?.path;
   const sameTarget = active.sid === view.sid && active.connection === view.connection && active.mode === "working" &&
-    active.dir === dir && active.gitAvailable !== false && changesStageScope(active) === scopeKey &&
+    !changesCompareBranch(active) && active.dir === dir && active.gitAvailable !== false && changesStageScope(active) === scopeKey &&
     (!scopePath || !activePath || scopePath === activePath);
   const conflict = failure?.status === 409;
   const stale = conflict && (!failure.code || failure.code === "changes_stale" || failure.code === "stale_revision");
@@ -4024,7 +4101,8 @@ async function submitChangesStage(view, side, file = null) {
 function renderChangesSelection(view) {
   for (const [file, row] of view.rows) row.setAttribute("aria-current", String(view.file === file));
   setChangesPath($("changes-path"), view.file);
-  changesText("changes-diff-side", changesSideLabels[view.file?.side] || "");
+  const compare = changesCompareBranch(view);
+  changesText("changes-diff-side", compare ? "vs " + compare : changesSideLabels[view.file?.side] || "");
 }
 function resetChangesDiff(status) {
   changesText("changes-diff", "");
@@ -4060,11 +4138,14 @@ function loadChangesDiff(view, file) {
     return resetChangesDiff("This file has unresolved merge conflicts. Resolve them to view a normal diff.");
   }
   const revision = view.list.revision;
+  const compare = changesCompareBranch(view);
   resetChangesDiff("Loading diff…");
-  const side = file.side ? "&side=" + file.side : "";
+  const side = !compare && file.side ? "&side=" + file.side : "";
   const suffix = "/" + encodeURIComponent(file.id) + "?revision=" + encodeURIComponent(revision) + side + changesSnapshotParams(view, "&");
   return requestChanges(view, "detail", suffix, (data) => {
-    if (data.revision !== revision || data.file_id !== file.id || (file.side && data.side && data.side !== file.side)) {
+    if (data.revision !== revision || data.file_id !== file.id || (compare
+        ? data.side !== "compare" || data.compare?.name !== compare
+        : file.side && data.side && data.side !== file.side)) {
       setChangesStatus("detail", "Changes are unavailable for this session. Refresh to check the current working tree.", true);
       return;
     }
@@ -4134,7 +4215,16 @@ function loadChanges(view, discoverScopes = true) {
   return requestChanges(view, "list", changesSnapshotParams(view, "?"), (data) => renderChangesInventory(view, data, discoverScopes && !view.dir));
 }
 function renderChangesInventory(view, data, discoverScopes = false) {
-  const plain = isChangesInventory(data), directories = Array.isArray(data.directories);
+  const plain = isChangesInventory(data), compare = changesCompareBranch(view);
+  if (compare && (plain || data?.compare?.name !== compare)) {
+    clearChangesFileList(view);
+    resetChangesListHeading();
+    clearChangesTargetState(view);
+    resetChangesDiff("Select a file to view its diff.");
+    setChangesStatus("list", `Could not compare with ${compare}: the server did not return comparison data.`, true);
+    return;
+  }
+  const directories = Array.isArray(data.directories);
   if (!matchesChangesDirectory(data, view.dir)) throw new Error("Unexpected changes directory.");
   view.directoryNavigation = directories;
   // Older inventory responses could put an absolute path in current_path.
@@ -4169,7 +4259,8 @@ function renderChangesInventory(view, data, discoverScopes = false) {
   renderChangesDirectories(view);
   if (!plain && empty && !discoverScopes) renderChangesEmptyList(view);
   else setChangesStatus("list", data.files.length ? "" : !empty ? "No files could be listed."
-    : plain ? (data.directories?.length ? "" : "No files in this directory.") : "No uncommitted changes");
+    : plain ? (data.directories?.length ? "" : "No files in this directory.")
+    : changesCompareBranch(view) ? `No changes compared with ${view.compare}.` : "No uncommitted changes");
   renderChangesFiles(view, data.files);
   // A refresh can issue new file IDs. Keep the selected path only if it is listed in the new snapshot.
   const file = retainChangesFile(view, view.file);
@@ -4185,7 +4276,7 @@ function renderChangesInventory(view, data, discoverScopes = false) {
 }
 function changesCommitScopeId(view) { return activeChangesScope(view)?.id ?? "current"; }
 function changesCommitPanelAvailable(view) {
-  return view.mode === "working" && !view.dir && view.gitAvailable === true && view.connection.commitWrite;
+  return view.mode === "working" && !changesCompareBranch(view) && !view.dir && view.gitAvailable === true && view.connection.commitWrite;
 }
 function stagedChangesSummary(view) {
   let additions = 0, deletions = 0, partial = false;
@@ -4352,11 +4443,11 @@ async function submitChangesCommit(view) {
 }
 function changesSyncReady(view) {
   return changesConnection?.sync === true && !!view?.list?.revision && view.mode === "working" &&
-    !view.dir && view.gitAvailable !== false && !view.syncing && !changesStageBusy && !changesCommitRequest;
+    !changesCompareBranch(view) && !view.dir && view.gitAvailable !== false && !view.syncing && !changesStageBusy && !changesCommitRequest;
 }
 function syncChangesSyncButton(view) {
   const button = $("changes-sync");
-  button.hidden = changesConnection?.sync !== true || view?.mode !== "working" || !!view?.dir;
+  button.hidden = changesConnection?.sync !== true || view?.mode !== "working" || !!view?.dir || !!changesCompareBranch(view);
   button.disabled = button.hidden || !changesSyncReady(view);
   button.tabIndex = button.hidden ? -1 : 0;
   button.setAttribute("aria-busy", view?.syncing ? "true" : "false");
@@ -4387,7 +4478,7 @@ async function syncChanges(view) {
       body: JSON.stringify({ scope: scopeId, dir: dir || undefined, revision }),
     })).json();
     if (!currentChangesView(view) || view.syncRequest !== token ||
-        view.scope?.id !== scopeId || (view.dir || "") !== dir || view.mode !== mode) return;
+        view.scope?.id !== scopeId || (view.dir || "") !== dir || view.mode !== mode || changesCompareBranch(view)) return;
     if (typeof data?.detail !== "string" || typeof data?.status !== "string") {
       throw Object.assign(new Error("Invalid sync result."), { code: "invalid_response" });
     }
@@ -4396,7 +4487,7 @@ async function syncChanges(view) {
     reload = true;
   } catch (error) {
     if (!currentChangesView(view) || view.syncRequest !== token ||
-        view.scope?.id !== scopeId || (view.dir || "") !== dir || view.mode !== mode) return;
+        view.scope?.id !== scopeId || (view.dir || "") !== dir || view.mode !== mode || changesCompareBranch(view)) return;
     const code = error.code || "sync_failed";
     setChangesSyncStatus("Could not sync. (" + code + ") " + (error.message || ""), true);
     reload = error.status === 409 && (code === "stale" || code === "changes_stale" ||
@@ -4413,7 +4504,7 @@ async function syncChanges(view) {
   }
 }
 async function switchChangesBranch(view, branch) {
-  if (!currentChangesView(view) || view.mode !== "working" || !view.list?.revision) return;
+  if (!currentChangesView(view) || view.mode !== "working" || changesCompareBranch(view) || !view.list?.revision) return;
   const revision = view.list.revision;
   const scopeId = view.scope?.id;
   closeChangesScopePicker();
@@ -4423,7 +4514,7 @@ async function switchChangesBranch(view, branch) {
       method: "POST",
       body: JSON.stringify({ scope: scopeId, revision, branch }),
     })).json();
-    if (!currentChangesView(view)) return;
+    if (!currentChangesView(view) || changesCompareBranch(view)) return;
     if (typeof data?.branch !== "string") throw new Error("Invalid branch switch response.");
     setChangesBranch(data.branch);
     if (view.scope) view.scope.branch = data.branch;
@@ -4435,7 +4526,7 @@ async function switchChangesBranch(view, branch) {
     if (!view.dir) await loadChangesScopes(view);
     await loadChanges(view, false);
   } catch (error) {
-    if (!currentChangesView(view)) return;
+    if (!currentChangesView(view) || changesCompareBranch(view)) return;
     setChangesStatus("list", "Could not switch branches. " + (error.message || ""), true);
   }
 }
@@ -4592,13 +4683,15 @@ function renderChangesMode(view) {
   $("changes-mode-working").setAttribute("aria-pressed", String(!committed));
   $("changes-mode-committed").setAttribute("aria-pressed", String(committed));
   $("changes-origin-label").textContent = plain ? (view.gitUnavailableReason === "not_a_repository" ? "Not a Git repository" : "Git unavailable")
-    : committed ? "Committed · first-parent history" : "Working tree · uncommitted";
+    : committed ? "Committed · first-parent history" : changesCompareBranch(view) ? "Working tree · comparison" : "Working tree · uncommitted";
   $("changes-coverage").textContent = plain ? "Showing files in this directory, not Git changes."
-    : committed ? "Showing first-parent commits in the selected worktree." : "Showing only uncommitted working-tree changes.";
+    : committed ? "Showing first-parent commits in the selected worktree."
+    : changesCompareBranch(view) ? `Comparing the working tree with ${view.compare}.` : "Showing only uncommitted working-tree changes.";
   $("changes-list-title").textContent = plain ? "Files" : committed ? "Commits" : "Changed files";
   $("changes-files").hidden = committed;
   $("changes-commits").hidden = !committed;
   syncChangesCommitPanel(view);
+  renderChangesComparePicker(view);
 }
 function resetChangesMode(view, mode) {
   if (view.detail) backToChangesList(view);
@@ -5092,7 +5185,7 @@ function openChanges() {
     commitRows: new Map(), commitHead: null, nextCursor: null, commit: null, commitPanel: null,
     gitAvailable: null, gitUnavailableReason: null, currentScopePath: "", dir: "", directoryNavigation: false,
     directoriesOpen: false, showHiddenDirectories: false,
-    scope: null, scopes: [], scopesRequest: null, restoreScopeId,
+    scope: null, scopes: [], branches: [], branchesAvailable: false, compare: "", compareNotice: "", scopesRequest: null, restoreScopeId,
     copySeq: 0, copyTimer: null, resizeSize: readChangesSize(), position: readChangesPosition(), columnWidth: readChangesColumnWidth(),
     wrapDiff: readChangesPreference(CHANGES_WRAP_KEY) === true,
   };
@@ -5179,6 +5272,7 @@ function wireChanges() {
   };
   $("changes-mode-working").onclick = () => selectChangesMode(changesView, "working");
   $("changes-mode-committed").onclick = () => selectChangesMode(changesView, "committed");
+  $("changes-compare").onchange = () => selectChangesCompare(changesView, $("changes-compare").value);
   $("changes-back").onclick = $("changes-commits-back").onclick = () => { if (changesView?.detail) backToChangesList(changesView); };
   $("changes-up").onclick = () => {
     const view = changesView;
@@ -5263,9 +5357,10 @@ function wireChanges() {
   };
   search.onkeydown = (event) => {
     if (event.isComposing || event.keyCode === 229 || event.altKey || event.ctrlKey || event.metaKey) return;
+    const items = [...options.children].filter((option) => !option.disabled);
     let option;
-    if (event.key === "ArrowDown") option = options.firstElementChild;
-    else if (event.key === "ArrowUp") option = options.children[options.children.length - 1];
+    if (event.key === "ArrowDown") option = items[0];
+    else if (event.key === "ArrowUp") option = items[items.length - 1];
     if (!option) return;
     event.preventDefault();
     option.focus();
@@ -5275,7 +5370,7 @@ function wireChanges() {
       if (event.key === "Enter") event.preventDefault(); // Suppress native button activation during composition.
       return;
     }
-    const items = [...options.children], index = items.indexOf(event.target);
+    const items = [...options.children].filter((option) => !option.disabled), index = items.indexOf(event.target);
     if (index < 0) return;
     let next;
     if (event.key === "ArrowDown") next = Math.min(index + 1, items.length - 1);
@@ -5321,7 +5416,7 @@ function wireChanges() {
     } else if (event.key === "Tab") {
       closeChangesRefMenu();
       closeChangesScopePicker();
-      const stops = [...panel.querySelectorAll('button, input, textarea, [tabindex="0"]')]
+      const stops = [...panel.querySelectorAll('button, input, select, textarea, [tabindex="0"]')]
         .filter((node) => !node.disabled && !node.closest("[hidden]"));
       const index = stops.indexOf(document.activeElement);
       if (stops.length) {
@@ -11305,7 +11400,7 @@ function desktopRemoteCommandSource(context) {
     return sid ? "/sessions/" + encodeURIComponent(sid) + "/cd-candidates?frag=" + encodeURIComponent(context.query) : null;
   }
   const name = context.command?.name.toLowerCase();
-  if ((name === "plugin" || name === "plugins") && context.index === 1
+  if (name === "plugin" && context.index === 1
       && DESKTOP_PLUGIN_NAME_COMMANDS.includes(context.args[0]?.toLowerCase())) return "/plugins";
   return (name === "use" || name === "subagent") && /\bbackend\b/.test(context.command.usage)
     && context.index === 1 && context.args[0] === "traecli" ? "/subagent-models" : null;
@@ -16507,7 +16602,7 @@ async function runGitCommand(text) {
 // message, so the page would show an empty reply. The page answers the command
 // through the plugin endpoint instead. The store is global: no session is
 // needed and none is created.
-const PLUGIN_LINE_RE = /^[:/](?:plugin|plugins)(?:\s|$)/;
+const PLUGIN_LINE_RE = /^[:/]plugin(?:\s|$)/;
 function pluginCommandLine(text) {
   const t = text.trim();
   return t && !/[\r\n]/.test(text) && PLUGIN_LINE_RE.test(t) ? t : "";
@@ -16719,7 +16814,7 @@ const COMPOSER_COMMANDS = [
     withoutTurn: (text) => !!cdCommandLine(text) && !pendingImages.length },
   { name: "git", resolveHandler: () => runGitCommand, withOwner: true, consumeInput: true, keepAttachments: true,
     withoutTurn: (text) => !!gitCommandLine(text) },
-  { name: "plugin", aliases: ["plugins"],
+  { name: "plugin",
     resolveHandler: () => typeof runPluginCommand === "function" ? runPluginCommand : undefined,
     withOwner: true, consumeInput: true, keepAttachments: true,
     withoutTurn: (text) => !!pluginCommandLine(text) && !pendingImages.length },

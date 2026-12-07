@@ -528,15 +528,28 @@ struct UserTitleScripts {
     latin: bool,
 }
 
+/// The first user input is the only title source: later turns and the
+/// assistant's answer must not change the title.
+fn first_session_title_user_text(
+    messages: &[crate::ai::history::Message],
+) -> Option<String> {
+    messages.iter().find_map(|message| {
+        if message.role != "user" || is_runtime_synthetic_user_message(message) {
+            return None;
+        }
+        let text = session_title_text_content(&message.content);
+        if text.is_empty()
+            || is_preserved_content_message(&text)
+            || crate::ai::history::is_command_only_user_text(&text)
+        {
+            return None;
+        }
+        Some(text)
+    })
+}
+
 fn session_title_user_script(messages: &[crate::ai::history::Message]) -> Option<UserTitleScripts> {
-    let text = messages
-        .iter()
-        .filter(|message| message.role == "user")
-        .filter(|message| !is_runtime_synthetic_user_message(message))
-        .map(|message| session_title_text_content(&message.content))
-        .filter(|text| !crate::ai::history::is_command_only_user_text(text))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = first_session_title_user_text(messages)?;
     let counts = TitleScriptCounts::of(&text);
     let scripts = UserTitleScripts {
         han: counts.han >= 2 || counts.kana > 0,
@@ -565,43 +578,10 @@ fn is_preserved_content_message(text: &str) -> bool {
     is_preserved_user_or_image_stub(text.trim_start())
 }
 
-fn session_title_dialog_lines(messages: &[crate::ai::history::Message]) -> Vec<String> {
-    messages
-        .iter()
-        // Tool results can consume the title's small context budget; use
-        // user/assistant dialogue to keep it focused on the conversation.
-        .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
-        // Exclude synthetic user handoffs so evidence deliveries do not read
-        // as new user intent in the title transcript.
-        .filter(|message| !is_runtime_synthetic_user_message(message))
-        .filter(|message| {
-            !message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| !calls.is_empty())
-        })
-        .filter_map(|message| {
-            let content = session_title_text_content(&message.content);
-            if content.is_empty() {
-                return None;
-            }
-            if is_preserved_content_message(&content) {
-                return None;
-            }
-            // Slash/colon commands are runtime actions, not user intent; they
-            // must not reach the transcript that produces the session title.
-            if message.role == "user" && crate::ai::history::is_command_only_user_text(&content) {
-                return None;
-            }
-
-            let role = match message.role.as_str() {
-                "user" => "user",
-                "assistant" => "assistant",
-                _ => return None,
-            };
-            Some(format!("{role}: {content}"))
-        })
-        .collect()
+fn session_title_first_user_lines(messages: &[crate::ai::history::Message]) -> Vec<String> {
+    first_session_title_user_text(messages)
+        .map(|content| vec![format!("user: {content}")])
+        .unwrap_or_default()
 }
 
 /// Record a failed title request in the decision log, so a transport failure is
@@ -619,7 +599,8 @@ fn record_title_failure(ctx: &AuxRequestContext<'_>, reason: &str, detail: &str)
 const SESSION_TITLE_TRANSCRIPT_MAX_CHARS: usize = 8_000;
 const SESSION_TITLE_TRANSCRIPT_HEAD_CHARS: usize = 2_400;
 
-/// 长对话保留开头的用户意图和结尾的最新结论，而不是只截取开头。
+/// A long first-user message keeps its opening intent and its closing detail;
+/// only the middle is dropped.
 fn compact_session_title_transcript(dialog: &[String]) -> String {
     let transcript = dialog.join("\n");
     if transcript.chars().count() <= SESSION_TITLE_TRANSCRIPT_MAX_CHARS {
@@ -819,7 +800,7 @@ mod session_title_tests {
             reasoning_content: None,
         }];
 
-        let dialog = session_title_dialog_lines(&messages);
+        let dialog = session_title_first_user_lines(&messages);
 
         assert_eq!(dialog, vec!["user: 优化图片请求的 session title"]);
         assert!(!dialog[0].contains("image_url"));
@@ -839,7 +820,7 @@ mod session_title_tests {
             reasoning_content: None,
         }];
 
-        assert!(session_title_dialog_lines(&messages).is_empty());
+        assert!(session_title_first_user_lines(&messages).is_empty());
     }
 
     #[test]
@@ -859,7 +840,7 @@ mod session_title_tests {
         })
         .collect::<Vec<_>>();
 
-        assert!(session_title_dialog_lines(&messages).is_empty());
+        assert!(session_title_first_user_lines(&messages).is_empty());
     }
 
     #[test]
@@ -882,7 +863,7 @@ mod session_title_tests {
         ];
 
         assert_eq!(
-            session_title_dialog_lines(&messages),
+            session_title_first_user_lines(&messages),
             vec!["user: 修复渲染问题"]
         );
     }
@@ -905,13 +886,13 @@ mod session_title_tests {
             )),
         ];
 
-        let dialog = session_title_dialog_lines(&messages);
+        let dialog = session_title_first_user_lines(&messages);
 
         assert_eq!(dialog, vec!["user: 修复 session title"]);
     }
 
     #[test]
-    fn title_transcript_ignores_tool_output_and_keeps_final_answer() {
+    fn title_transcript_uses_only_first_user_message() {
         let messages = vec![
             Message {
                 role: "user".to_string(),
@@ -934,30 +915,35 @@ mod session_title_tests {
                 tool_call_id: None,
                 reasoning_content: None,
             },
+            Message {
+                role: "user".to_string(),
+                content: Value::String("后续请求".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "assistant".to_string(),
+                content: Value::String("后续回复".to_string()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
         ];
 
-        let dialog = session_title_dialog_lines(&messages);
+        let dialog = session_title_first_user_lines(&messages);
 
-        assert_eq!(
-            dialog,
-            vec![
-                "user: 修复 session title",
-                "assistant: 已改为在完整回复后生成标题"
-            ]
-        );
+        assert_eq!(dialog, vec!["user: 修复 session title"]);
     }
 
     #[test]
-    fn long_title_transcript_keeps_initial_intent_and_final_conclusion() {
-        let dialog = vec![
-            format!("user: 任务意图{}", "a".repeat(3_000)),
-            format!("assistant: 最终结论{}", "b".repeat(6_000)),
-        ];
+    fn long_title_transcript_keeps_first_user_message_head_and_tail() {
+        let dialog = vec![format!("user: 任务意图{}", "a".repeat(9_000))];
 
         let transcript = compact_session_title_transcript(&dialog);
 
         assert!(transcript.starts_with("user: 任务意图"));
-        assert!(transcript.ends_with('b'));
+        assert!(transcript.ends_with('a'));
         assert!(transcript.contains("\n…\n"));
         assert!(transcript.chars().count() <= SESSION_TITLE_TRANSCRIPT_MAX_CHARS);
     }
@@ -980,7 +966,7 @@ mod session_title_tests {
             reasoning_content: None,
         }];
 
-        let dialog = session_title_dialog_lines(&messages);
+        let dialog = session_title_first_user_lines(&messages);
 
         assert_eq!(
             dialog,
@@ -1124,9 +1110,10 @@ pub(crate) async fn generate_session_title_with_context(
         return None;
     }
 
-    // Use user/assistant dialogue without tool calls as title input.
-    // Omit image_url parts so screenshot content cannot skew the title.
-    let dialog = session_title_dialog_lines(messages);
+    // The title is generated from the first user input only; the assistant's
+    // answer and later turns must not affect it. Omit image_url parts so
+    // screenshot content cannot skew the title.
+    let dialog = session_title_first_user_lines(messages);
 
     if dialog.is_empty() {
         return None;
@@ -1136,10 +1123,10 @@ pub(crate) async fn generate_session_title_with_context(
     let user_script = session_title_user_script(messages);
 
     // The language policy lives in the system prompt alone; the user turn
-    // carries only the transcript, so no per-request language label can
-    // misname a French or Japanese conversation.
+    // carries only the first user message, so no per-request language label
+    // can misname a French or Japanese conversation.
     let system_prompt = include_str!("prompts/session_title.md");
-    let user_prompt = format!("Conversation:\n\n{transcript}\n\nGenerate the title:");
+    let user_prompt = format!("User's first message:\n\n{transcript}\n\nGenerate the title:");
 
     let control_model = control_model_for_aux_tasks_from(ctx.config, current_model);
     let title_model = control_model;

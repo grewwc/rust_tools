@@ -132,7 +132,6 @@ pub fn is_local_command_start(token: &str) -> bool {
             | "persona"
             | "personas"
             | "plugin"
-            | "plugins"
             | "proc"
             | "pwd"
             | "s"
@@ -155,8 +154,8 @@ pub fn is_local_command_start(token: &str) -> bool {
 }
 
 /// Commands classified as server-owned. Serve-chat intercepts `/use` and
-/// `/reset` through the config endpoint, and `/plugin` (with its `/plugins`
-/// alias) through `POST /plugins`; the WebUI intercepts `/plugin` the same way.
+/// `/reset` through the config endpoint, and `/plugin` through `POST /plugins`;
+/// the WebUI intercepts `/plugin` the same way.
 /// Other forwarded words must pass `is_local_command_start`; `/memo` is
 /// recognized through its own parser. The turn child executes `/memo`
 /// after pre-turn dispatch, `/audit` and `/distill-session` in the turn
@@ -193,7 +192,6 @@ fn is_serve_forwarded_command_start(token: &str) -> bool {
             | "subagent"
             | "reset"
             | "plugin"
-            | "plugins"
     )
 }
 
@@ -242,7 +240,7 @@ pub(crate) fn serve_command_title_seed(input: &str) -> Option<String> {
     let word = local_command_word(trimmed);
     match word {
         "distill-session" | "export-md" | "mark" | "unmark" | "archive" | "title" | "reset"
-        | "subagent" | "memo" | "plugin" | "plugins" => Some(String::new()),
+        | "subagent" | "memo" | "plugin" => Some(String::new()),
         "use" => {
             let tail = trimmed
                 .split_once('\n')
@@ -1039,19 +1037,15 @@ mod tests {
             ServeInputRoute, classify_serve_input, is_local_command_start,
             is_serve_local_command_start, serve_command_title_seed,
         };
-        // `/plugin` used to fall into the Unsupported bucket, so serve-chat
-        // refused it and the WebUI forwarded a turn that printed nothing the
-        // page could show. Both spellings are server-owned now.
+        // `/plugin` is server-owned, so serve-chat must not refuse it as
+        // local-only or forward it as a turn.
         for input in [
             "/plugin",
             ":plugin",
-            "/plugins",
-            ":plugins",
             "/plugin list",
-            "/plugins list",
             ":plugin install https://example.com/repo.git",
             "/plugin remove demo",
-            "/plugins enable demo",
+            "/plugin enable demo",
             "/plugin disable demo",
             "/plugin info demo",
             "/plugin commands",
@@ -1066,6 +1060,15 @@ mod tests {
             );
             // A forwarded plugin command never becomes a session title.
             assert_eq!(serve_command_title_seed(input), Some(String::new()));
+        }
+        // `/plugins` is no longer an alias: it is an unknown command shape.
+        for input in ["/plugins", "/plugins list", ":plugins enable demo"] {
+            assert!(!is_local_command_start(input), "{input}");
+            assert_eq!(
+                classify_serve_input(input),
+                ServeInputRoute::UnknownCommand,
+                "{input}"
+            );
         }
         // Look-alikes keep their routes: an unknown command shape is rejected.
         assert_eq!(

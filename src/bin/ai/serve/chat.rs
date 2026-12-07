@@ -1992,7 +1992,7 @@ fn run_serve_cd_command(
     Ok(())
 }
 
-/// POST a `/plugin`/`/plugins` line to the server and render the captured result.
+/// POST a `/plugin` line to the server and render the captured result.
 ///
 /// The plugin store lives on the server host, so management runs there
 /// (`POST /plugins`) and the lines the REPL would print come back over HTTP;
@@ -2807,15 +2807,12 @@ mod serve_history_tests {
                 "{input}"
             );
         }
-        // `/plugin` and its `/plugins` alias run on the server through
-        // `POST /plugins`, so serve-chat must never refuse them as local-only.
+        // `/plugin` runs on the server through `POST /plugins`, so serve-chat
+        // must never refuse it as local-only.
         for input in [
             "/plugin",
             ":plugin",
-            "/plugins",
-            ":plugins",
             "/plugin list",
-            "/plugins list",
             ":plugin install ./demo",
             "/plugin remove demo",
         ] {
@@ -2823,6 +2820,13 @@ mod serve_history_tests {
             assert_eq!(
                 classify_serve_input(input),
                 ServeInputRoute::ServerCommand,
+                "{input}"
+            );
+        }
+        for input in ["/plugins", "/plugins list", ":plugins enable demo"] {
+            assert_eq!(
+                classify_serve_input(input),
+                ServeInputRoute::UnknownCommand,
                 "{input}"
             );
         }
@@ -5237,7 +5241,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
             "/quit" | "/exit" | ":q" => break,
             "/help" | "/h" => {
                 println!(
-                    "Enter inserts a newline, Esc or Alt+Enter submits (same as the local REPL).\n/quit - exit\n/new - start a new session\n/sessions (/ss, same as the local REPL) - list remote sessions (newest first, archived hidden); /sessions all - include archived; /sessions archive - list archived; /sessions current|cur|curr - show the current session; /sessions id - print its id\n/resume <number|id-prefix|id> - continue a listed session (Tab completes after /sessions)\n/fork - branch the current session and switch to it\n/close - delete the current remote session and exit\n/git [commit|checkout|branch|switch|tree|list|show|delete|clear|help] - operate on the remote session checkpoints and branches\n/history [N|full|user|assistant|tool|system|u<N>|grep <kw>|last [N]|replay|rewind <uN|last|grep <kw>>|help] - remote history over HTTP (never a turn)\n/export, /import - session ZIP commands available in the local REPL (same as /ss export/import)\n/export-md [path] - export the latest server-side assistant conclusion to a markdown file on the server (relative to the remote cwd; default: _summary.md)\n/cd [dir] - switch the remote working directory (Tab completes remote paths; `-` goes back)\n/pwd - print the remote working directory (same as bare /cd)\n/plugin [list|install <source>|remove|enable|disable|info <name>|commands|help] - manage plugins on the server (also /plugins; Tab completes installed names)\n/model <selector> [question] - switch remote model (/model list|current|help; question sends immediately)\n/effort <level> - switch remote reasoning effort (minimal|low|medium|high|xhigh|max|off|auto)\n/agent <name> - switch remote agent (/agent list|current|help)\n{use_usage} - show or switch the remote session's default subagent backend (also :use); a task on a new line runs immediately\n/reset - restore the default subagent backend and clear sticky agent-team\n/audit [-f|--fast] [instruction] - run the audit subagent on the server, then verify and fix findings\n/task [N] <goal> - run a multi-worker task room on the server (/task status [room] shows progress; /task help for details)\n/discuss [N] <topic> - run a multi-member discussion on the server (/discuss status [room] shows progress; /discuss help for details)\n/distill-session [session-id|archive.zip] [--dry-run] [--limit N] - distill a session into knowledge on the server (paths resolve on the server)\n/title [text] - set or show the current server-side session title (bare /title shows it)\n/mark [<id>|current|last] [message] - mark a server-side session as important (default: current; leading `--` makes the rest a literal message for current)\n/unmark [<id>|current|last|--] - remove a server-side important mark (default: current; `--` forces current)\n/archive [<id>|current|last] - toggle the server-side formal archive flag (default: current)\n/bg - exit and bind this terminal to the current remote session\nCtrl+C - interrupt the running remote turn (a second Ctrl+C exits the client)"
+                    "Enter inserts a newline, Esc or Alt+Enter submits (same as the local REPL).\n/quit - exit\n/new - start a new session\n/sessions (/ss, same as the local REPL) - list remote sessions (newest first, archived hidden); /sessions all - include archived; /sessions archive - list archived; /sessions current|cur|curr - show the current session; /sessions id - print its id\n/resume <number|id-prefix|id> - continue a listed session (Tab completes after /sessions)\n/fork - branch the current session and switch to it\n/close - delete the current remote session and exit\n/git [commit|checkout|branch|switch|tree|list|show|delete|clear|help] - operate on the remote session checkpoints and branches\n/history [N|full|user|assistant|tool|system|u<N>|grep <kw>|last [N]|replay|rewind <uN|last|grep <kw>>|help] - remote history over HTTP (never a turn)\n/export, /import - session ZIP commands available in the local REPL (same as /ss export/import)\n/export-md [path] - export the latest server-side assistant conclusion to a markdown file on the server (relative to the remote cwd; default: _summary.md)\n/cd [dir] - switch the remote working directory (Tab completes remote paths; `-` goes back)\n/pwd - print the remote working directory (same as bare /cd)\n/plugin [list|install <source>|remove|enable|disable|info <name>|commands|help] - manage plugins on the server (Tab completes installed names)\n/model <selector> [question] - switch remote model (/model list|current|help; question sends immediately)\n/effort <level> - switch remote reasoning effort (minimal|low|medium|high|xhigh|max|off|auto)\n/agent <name> - switch remote agent (/agent list|current|help)\n{use_usage} - show or switch the remote session's default subagent backend (also :use); a task on a new line runs immediately\n/reset - restore the default subagent backend and clear sticky agent-team\n/audit [-f|--fast] [instruction] - run the audit subagent on the server, then verify and fix findings\n/task [N] <goal> - run a multi-worker task room on the server (/task status [room] shows progress; /task help for details)\n/discuss [N] <topic> - run a multi-member discussion on the server (/discuss status [room] shows progress; /discuss help for details)\n/distill-session [session-id|archive.zip] [--dry-run] [--limit N] - distill a session into knowledge on the server (paths resolve on the server)\n/title [text] - set or show the current server-side session title (bare /title shows it)\n/mark [<id>|current|last] [message] - mark a server-side session as important (default: current; leading `--` makes the rest a literal message for current)\n/unmark [<id>|current|last|--] - remove a server-side important mark (default: current; `--` forces current)\n/archive [<id>|current|last] - toggle the server-side formal archive flag (default: current)\n/bg - exit and bind this terminal to the current remote session\nCtrl+C - interrupt the running remote turn (a second Ctrl+C exits the client)"
                 );
                 println!("{SERVE_REPLY_REFERENCE_HELP}");
                 continue;
@@ -5491,10 +5495,10 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                     eprintln!("[serve-chat] {err}");
                 }
             }
-            // Remote `/plugin` (and the `/plugins` alias): the plugin store
-            // lives on the server, so management runs there over HTTP and the
-            // printed lines come back; this client's own store is untouched.
-            "/plugin" | ":plugin" | "/plugins" | ":plugins" => {
+            // Remote `/plugin`: the plugin store lives on the server, so
+            // management runs there over HTTP and the printed lines come back;
+            // this client's own store is untouched.
+            "/plugin" | ":plugin" => {
                 if let Err(err) = run_serve_plugin_command(&client, &base, &token, &trimmed) {
                     eprintln!("[serve-chat] {err}");
                 }
@@ -5558,7 +5562,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                     ServeInputRoute::Unsupported => {
                         let command = trimmed.split_whitespace().next().unwrap_or(&trimmed);
                         eprintln!(
-                            "[serve-chat] {command} is a local command and is not supported over serve-chat; it was not sent. Supported here: /dirs (/add-dir), /cd, /pwd, /git, /plugin (/plugins), /history, /export-md, /model, /effort, /agent, /use, /reset, /skills, /sessions, /resume, /fork, /close, /bg, /new, /audit, /distill-session, /mark, /unmark, /archive, /title (see /help)."
+                            "[serve-chat] {command} is a local command and is not supported over serve-chat; it was not sent. Supported here: /dirs (/add-dir), /cd, /pwd, /git, /plugin, /history, /export-md, /model, /effort, /agent, /use, /reset, /skills, /sessions, /resume, /fork, /close, /bg, /new, /audit, /distill-session, /mark, /unmark, /archive, /title (see /help)."
                         );
                     }
                     // Unknown command shapes must not fall through to the
@@ -8230,7 +8234,7 @@ mod tests {
             r#"{"stdout":"demo 1.2.3 [enabled]\n  skills=/srv/plugins/demo/skills\n","stderr":""}"#,
         );
         let client = reqwest::blocking::Client::new();
-        run_serve_plugin_command(&client, &base, "tk", "/plugins list").expect("plugin command");
+        run_serve_plugin_command(&client, &base, "tk", "/plugin list").expect("plugin command");
         let head = captured.lock().expect("capture").clone().to_lowercase();
         assert!(
             head.starts_with("post /plugins http/1.1"),
@@ -8246,7 +8250,7 @@ mod tests {
         );
         // The typed line forwards verbatim so the server's REPL grammar decides.
         assert!(
-            head.ends_with(r#"{"command":"/plugins list"}"#),
+            head.ends_with(r#"{"command":"/plugin list"}"#),
             "request head: {head}"
         );
 

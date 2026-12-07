@@ -112,6 +112,11 @@ struct DirectoryQuery {
 }
 
 #[derive(Deserialize)]
+struct CompareQuery {
+    compare: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct RevisionQuery {
     revision: Option<String>,
 }
@@ -126,6 +131,13 @@ struct SideQuery {
 enum DiffSide {
     Worktree,
     Staged,
+    Compare,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize)]
+struct Comparison {
+    name: String,
+    oid: String,
 }
 
 struct DetailRequest {
@@ -202,6 +214,7 @@ enum ReadChanges {
     Scopes,
     Snapshot {
         selection: Result<Selection>,
+        compare: Result<Option<String>>,
         detail: Option<DetailRequest>,
     },
     Commits(Result<(Selection, CommitRequest)>),
@@ -290,6 +303,20 @@ fn scope_selection(
     Selection::new(scope.scope, dir.dir)
 }
 
+fn compare_selection(query: ParsedQuery<CompareQuery>) -> Result<Option<String>> {
+    let Query(query) = query.map_err(|_| Failure::CompareInput)?;
+    let Some(name) = query.compare.filter(|name| !name.is_empty()) else {
+        return Ok(None);
+    };
+    if name.starts_with('-')
+        || name.starts_with("refs/heads/")
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Failure::CompareInput);
+    }
+    Ok(Some(name))
+}
+
 fn parse_scope(scope: Option<String>) -> Result<Option<String>> {
     match scope {
         None => Ok(None),
@@ -311,6 +338,7 @@ async fn list_changes(
     RoutePath(id): RoutePath<String>,
     scope: ParsedQuery<ScopeQuery>,
     dir: ParsedQuery<DirectoryQuery>,
+    compare: ParsedQuery<CompareQuery>,
 ) -> Response {
     changes(
         state,
@@ -318,6 +346,7 @@ async fn list_changes(
         id,
         ChangesRequest::Read(ReadChanges::Snapshot {
             selection: scope_selection(scope, dir),
+            compare: compare_selection(compare),
             detail: None,
         }),
     )
@@ -346,6 +375,7 @@ async fn file_change(
     dir: ParsedQuery<DirectoryQuery>,
     revision: ParsedQuery<RevisionQuery>,
     side: ParsedQuery<SideQuery>,
+    compare: ParsedQuery<CompareQuery>,
 ) -> Response {
     changes(
         state,
@@ -353,6 +383,7 @@ async fn file_change(
         id,
         ChangesRequest::Read(ReadChanges::Snapshot {
             selection: scope_selection(scope, dir),
+            compare: compare_selection(compare),
             detail: Some(DetailRequest {
                 file_id,
                 revision: revision.ok().and_then(|Query(query)| query.revision),
@@ -441,7 +472,10 @@ async fn switch_branch(
         state,
         headers,
         id,
-        ChangesRequest::Switch(body.map(|Json(body)| body).map_err(|_| Failure::BranchInput)),
+        ChangesRequest::Switch(
+            body.map(|Json(body)| body)
+                .map_err(|_| Failure::BranchInput),
+        ),
     )
     .await
 }
@@ -533,9 +567,7 @@ async fn changes(
     };
     let mut response = match tokio::time::timeout_at(response_deadline.into(), job).await {
         Ok(Ok(Ok(response))) => response,
-        Ok(Ok(Err(Failure::Timeout))) if syncing => {
-            Failure::SyncOutcomeUnknown.response(writing)
-        }
+        Ok(Ok(Err(Failure::Timeout))) if syncing => Failure::SyncOutcomeUnknown.response(writing),
         Ok(Ok(Err(error))) => error.response(writing),
         Ok(Err(_)) | Err(_) if committing => Failure::CommitOutcomeUnknown.response(writing),
         Ok(Err(_)) | Err(_) if syncing => Failure::SyncOutcomeUnknown.response(writing),
@@ -561,10 +593,14 @@ impl ReadChanges {
         let mut current = Scope::new(state, store, id, CwdPolicy::Effective)?;
         let response = match self {
             Self::Scopes => list_scopes(git, &mut current, id),
-            Self::Snapshot { selection, detail } => {
+            Self::Snapshot {
+                selection,
+                compare,
+                detail,
+            } => {
                 let Selection { scope_id, dir } = selection?;
                 current.navigate(dir)?;
-                read_changes(git, &mut current, id, scope_id, detail)
+                read_changes(git, &mut current, id, scope_id, compare?, detail)
             }
             Self::Commits(request) => {
                 let (Selection { scope_id, dir }, request) = request?;
@@ -636,6 +672,8 @@ enum Failure {
     BranchInput,
     BranchNotFound,
     BranchSwitchFailed(String),
+    CompareInput,
+    CompareBranchNotFound,
     CommitQuery,
     CommitId,
     CommitNotFound,
@@ -871,13 +909,23 @@ impl Failure {
                 "branch_input",
                 "invalid branch switch request",
             ),
-            Self::BranchNotFound => (
-                StatusCode::CONFLICT,
-                "branch_not_found",
-                "branch not found",
-            ),
+            Self::BranchNotFound => (StatusCode::CONFLICT, "branch_not_found", "branch not found"),
             Self::BranchSwitchFailed(message) => {
                 return coded(StatusCode::CONFLICT, "branch_switch_failed", &message);
+            }
+            Self::CompareInput => {
+                return coded(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_compare_branch",
+                    "comparison requires an exact local branch name without refs/heads/",
+                );
+            }
+            Self::CompareBranchNotFound => {
+                return coded(
+                    StatusCode::NOT_FOUND,
+                    "compare_branch_not_found",
+                    "comparison branch was not found; select an existing local branch",
+                );
             }
             Self::CommitQuery => (
                 StatusCode::BAD_REQUEST,
@@ -1488,6 +1536,15 @@ impl Current {
 }
 
 impl Kind {
+    fn mode(self) -> Option<&'static str> {
+        match self {
+            Self::Regular(Stamp(values)) if values[3] & 0o111 != 0 => Some("100755"),
+            Self::Regular(_) => Some("100644"),
+            Self::Symlink => Some("120000"),
+            _ => None,
+        }
+    }
+
     fn hash(self, digest: &mut Sha256) {
         let tag = match self {
             Self::Regular(_) => 0,
@@ -2277,6 +2334,126 @@ impl Repo {
         Ok(output.data)
     }
 
+    fn comparison_inventory(&self, scope: &Scope, comparison: &Comparison) -> Result<Bounded> {
+        let output = self.git.run(
+            self.scoped_command(scope).args([
+                "diff",
+                "--raw",
+                "--no-abbrev",
+                "-z",
+                "--no-relative",
+                "--find-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                &comparison.oid,
+                "--",
+                ".",
+            ]),
+            STATUS_LIMIT,
+        )?;
+        if output.data.capped {
+            return Err(Failure::InventoryLimit);
+        }
+        if output.code() != Some(0) {
+            return Err(Failure::Git);
+        }
+        Ok(output.data)
+    }
+
+    fn comparison_tree(
+        &self,
+        scope: &Scope,
+        comparison: &Comparison,
+        paths: &[&Path],
+    ) -> Result<FastMap<PathBuf, FileBlob>> {
+        let mut tree = FastMap::default();
+        if paths.is_empty() {
+            return Ok(tree);
+        }
+        let prefix = scope
+            .cwd
+            .strip_prefix(&self.root)
+            .map_err(|_| Failure::Cwd)?;
+        let requested: FastSet<_> = paths.iter().copied().collect();
+        let mut remaining = paths.iter().map(|path| prefix.join(path)).peekable();
+        while remaining.peek().is_some() {
+            self.git.remaining()?;
+            let mut batch = Vec::new();
+            let mut budget = LIST_LIMIT;
+            while let Some(path) = remaining.peek() {
+                let size = path.as_os_str().len() + 1 + std::mem::size_of::<usize>();
+                if size > LIST_LIMIT {
+                    return Err(Failure::InventoryLimit);
+                }
+                let Some(next) = budget.checked_sub(size) else {
+                    break;
+                };
+                budget = next;
+                batch.push(remaining.next().ok_or(Failure::Git)?);
+            }
+            // Git::command already makes pathspecs literal. Nonrecursive
+            // lookup also avoids scanning a branch directory at a file path.
+            let output = self.git.run(
+                self.root_command()
+                    .args(["ls-tree", "-z", "--full-tree", &comparison.oid, "--"])
+                    .args(batch),
+                STATUS_LIMIT,
+            )?;
+            if output.data.capped {
+                return Err(Failure::InventoryLimit);
+            }
+            if output.code() != Some(0) {
+                return Err(Failure::Git);
+            }
+            for record in output.data.bytes.split_inclusive(|byte| *byte == 0) {
+                self.git.remaining()?;
+                let record = record.strip_suffix(b"\0").ok_or(Failure::Git)?;
+                let separator = record
+                    .iter()
+                    .position(|byte| *byte == b'\t')
+                    .ok_or(Failure::Git)?;
+                let parts: Vec<_> = record[..separator].split(|byte| *byte == b' ').collect();
+                let [mode, kind, oid] = parts.as_slice() else {
+                    return Err(Failure::Git);
+                };
+                if *mode == b"040000" && *kind == b"tree" {
+                    continue;
+                }
+                let blob = FileBlob::parse(mode, oid).ok_or(Failure::Git)?;
+                if let Some(path) = scope.relative(&self.root, &record[separator + 1..])
+                    && requested.contains(path.as_path())
+                {
+                    tree.insert(path, blob);
+                }
+            }
+        }
+        Ok(tree)
+    }
+
+    fn worktree_oid(&self, scope: &Scope, path: &Path, kind: Kind) -> Result<Vec<u8>> {
+        let Current::Regular(stamp, file) = scope.inspect(path)? else {
+            return Err(Failure::Stale);
+        };
+        if kind != Kind::Regular(stamp) {
+            return Err(Failure::Stale);
+        }
+        let output = self.git.run_with(
+            self.root_command()
+                .args(["hash-object", "--no-filters", "--stdin"]),
+            256,
+            Stdio::from(file.try_clone()?),
+            |_| false,
+        )?;
+        if output.code() != Some(0) || !valid_oid(trimmed_line(&output.data.bytes)) {
+            return Err(Failure::Git);
+        }
+        if Stamp::from(&file.metadata()?) != stamp {
+            return Err(Failure::Stale);
+        }
+        Ok(trimmed_line(&output.data.bytes).to_vec())
+    }
+
     fn incoming_staged_renames(&self, scope: &Scope) -> Result<FastSet<Vec<u8>>> {
         // A scoped status can report an inbound rename as an addition. Check
         // the pinned HEAD and copied index, without scanning worktree files
@@ -2327,6 +2504,7 @@ impl Repo {
         entries: &'a [Entry],
         side: DiffSide,
         blobs: &FastSet<&[u8]>,
+        comparison: Option<&Comparison>,
     ) -> Result<FastMap<&'a Path, LineStats>> {
         let mut command = self.scoped_command(scope);
         command.args([
@@ -2341,6 +2519,8 @@ impl Repo {
         ]);
         if side == DiffSide::Staged {
             command.arg("--cached");
+        } else if side == DiffSide::Compare {
+            command.arg(comparison.ok_or(Failure::Git)?.oid.as_str());
         }
         command.arg("--");
         // Only include displayed candidates and their authorized rename sources.
@@ -2388,12 +2568,19 @@ impl Repo {
                     .map(|path| path.as_os_str().as_bytes());
                 if row.old_path != old
                     || git.remaining().is_err()
-                    || side == DiffSide::Worktree
+                    || side != DiffSide::Staged
                         && scope.inspect(&entry.path).ok()?.kind() != entry.kind
                 {
                     return None;
                 }
-                Some((entry.path.as_path(), row.line_stats()?))
+                Some((
+                    entry.path.as_path(),
+                    if side == DiffSide::Compare {
+                        row.stats
+                    } else {
+                        row.line_stats()?
+                    },
+                ))
             })
             .collect())
     }
@@ -2765,7 +2952,7 @@ impl Entry {
     fn status(&self, side: DiffSide) -> Option<&'static str> {
         match side {
             DiffSide::Staged => self.staged_status,
-            DiffSide::Worktree => self.worktree_status,
+            DiffSide::Worktree | DiffSide::Compare => self.worktree_status,
         }
     }
 
@@ -2783,7 +2970,7 @@ impl Entry {
         }
         match side {
             DiffSide::Staged => self.head.as_ref(),
-            DiffSide::Worktree => self.index.as_ref(),
+            DiffSide::Worktree | DiffSide::Compare => self.index.as_ref(),
         }
     }
 
@@ -2797,12 +2984,12 @@ impl Entry {
     fn numstat_eligible(&self, side: DiffSide) -> bool {
         self.status(side).is_some()
             && !self.redacted_source
-            && !(side == DiffSide::Worktree && self.untracked)
+            && !(side != DiffSide::Staged && self.untracked)
             && self.unavailable(side).is_none()
     }
 
     fn unavailable(&self, side: DiffSide) -> Option<&'static str> {
-        let worktree = side == DiffSide::Worktree;
+        let worktree = side != DiffSide::Staged;
         if worktree && self.kind == Kind::Symlink
             || self.blobs(side).any(|file| file.mode == "120000")
         {
@@ -3049,12 +3236,11 @@ fn read_branches(
 ) -> Result<(Vec<BranchRow>, bool)> {
     const BRANCH_LIMIT: usize = 500;
     let output = git.run(
-        git.in_directory(&layout.root_directory)
-            .args([
-                "for-each-ref",
-                "--format=%(refname:short)%00%(committerdate:unix)",
-                "refs/heads",
-            ]),
+        git.in_directory(&layout.root_directory).args([
+            "for-each-ref",
+            "--format=%(refname:short)%00%(committerdate:unix)",
+            "refs/heads",
+        ]),
         LIST_LIMIT,
     )?;
     if output.code() != Some(0) {
@@ -3101,9 +3287,13 @@ fn read_changes(
     current: &mut Scope,
     session_id: &str,
     scope_id: Option<String>,
+    compare: Option<String>,
     detail: Option<DetailRequest>,
 ) -> Result<Response> {
-    if detail.as_ref().is_some_and(|request| request.side.is_err()) {
+    if detail.as_ref().is_some_and(|request| {
+        request.side.is_err()
+            || compare.is_none() && matches!(request.side, Ok(Some(DiffSide::Compare)))
+    }) {
         return Err(Failure::UnknownSide);
     }
     with_scope(
@@ -3118,13 +3308,31 @@ fn read_changes(
                 {
                     return Err(Failure::Stale);
                 }
-                Snapshot::read(scope, layout, session_id, git)?.respond(detail)
+                let comparison = compare
+                    .as_deref()
+                    .map(|name| Comparison::read(git, layout, name))
+                    .transpose()
+                    .map_err(|error| match error {
+                        Failure::CompareBranchNotFound if detail.is_some() => Failure::Stale,
+                        error => error,
+                    })?;
+                let mut snapshot = Snapshot::read(scope, layout, session_id, git)?;
+                if let Some(comparison) = comparison {
+                    snapshot.compare(comparison, layout)?;
+                }
+                let response = snapshot.respond(detail)?;
+                if let Some(comparison) = &snapshot.comparison {
+                    match Comparison::read(git, layout, &comparison.name) {
+                        Ok(current) if &current == comparison => {}
+                        Ok(_) | Err(Failure::CompareBranchNotFound) => return Err(Failure::Stale),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Ok(response)
             }
-            ScopeSource::Plain(unavailable) if detail.is_none() => Ok(Json(ListReply::plain(
-                scope,
-                unavailable,
-                git.deadline - SCAN_RESPONSE_MARGIN,
-            )?)
+            ScopeSource::Plain(unavailable) if detail.is_none() && compare.is_none() => Ok(Json(
+                ListReply::plain(scope, unavailable, git.deadline - SCAN_RESPONSE_MARGIN)?,
+            )
             .into_response()),
             ScopeSource::Plain(Unavailable::Worktree)
                 if detail
@@ -3137,6 +3345,66 @@ fn read_changes(
             ScopeSource::Plain(_) => Err(Failure::NotGitRepository),
         },
     )
+}
+
+impl Comparison {
+    fn read(git: Git, layout: &RepoLayout, name: &str) -> Result<Self> {
+        let refname = format!("refs/heads/{name}");
+        // Validate the full ref rather than --branch, which expands @{-n}.
+        let checked = git.run(
+            layout
+                .live_root_command(git)
+                .args(["check-ref-format", &refname]),
+            PROBE_LIMIT,
+        )?;
+        if checked.code() != Some(0) {
+            return Err(Failure::CompareInput);
+        }
+        let refs = git.run(
+            layout
+                .live_root_command(git)
+                .args(["for-each-ref", "--format=%(refname)", &refname]),
+            STATUS_LIMIT,
+        )?;
+        if refs.data.capped {
+            return Err(Failure::InventoryLimit);
+        }
+        if refs.code() != Some(0) {
+            return Err(Failure::Git);
+        }
+        if !refs
+            .data
+            .bytes
+            .split(|byte| *byte == b'\n')
+            .any(|line| line == refname.as_bytes())
+        {
+            return Err(Failure::CompareBranchNotFound);
+        }
+        let commit = format!("{refname}^{{commit}}");
+        let resolved = git.run(
+            layout.live_root_command(git).args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &commit,
+            ]),
+            256,
+        )?;
+        match resolved.code() {
+            Some(0)
+                if !resolved.data.capped
+                    && layout.valid_commit_id(trimmed_line(&resolved.data.bytes)) =>
+            {
+                Ok(Self {
+                    name: name.to_owned(),
+                    oid: as_git_str(trimmed_line(&resolved.data.bytes))?.to_owned(),
+                })
+            }
+            Some(1) => Err(Failure::CompareBranchNotFound),
+            _ => Err(Failure::Git),
+        }
+    }
 }
 
 enum ScopeSource<'a> {
@@ -3431,7 +3699,8 @@ fn sync_target(git: Git, directory: &Arc<File>) -> Result<SyncTarget> {
         .to_string();
     let remote_key = format!("branch.{branch}.remote");
     let remote = git.run(
-        git.in_directory(directory).args(["config", "--get", remote_key.as_str()]),
+        git.in_directory(directory)
+            .args(["config", "--get", remote_key.as_str()]),
         PROBE_LIMIT,
     )?;
     if remote.code() != Some(0) {
@@ -3446,7 +3715,8 @@ fn sync_target(git: Git, directory: &Arc<File>) -> Result<SyncTarget> {
         .to_string();
     let merge_key = format!("branch.{branch}.merge");
     let merge = git.run(
-        git.in_directory(directory).args(["config", "--get-all", merge_key.as_str()]),
+        git.in_directory(directory)
+            .args(["config", "--get-all", merge_key.as_str()]),
         PROBE_LIMIT,
     )?;
     if merge.code() != Some(0) {
@@ -3515,12 +3785,8 @@ fn sync_head(git: Git, directory: &Arc<File>) -> Result<String> {
 fn sync_counts(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<(usize, usize)> {
     let range = format!("HEAD...{upstream_ref}");
     let output = git.run(
-        git.in_directory(directory).args([
-            "rev-list",
-            "--left-right",
-            "--count",
-            range.as_str(),
-        ]),
+        git.in_directory(directory)
+            .args(["rev-list", "--left-right", "--count", range.as_str()]),
         PROBE_LIMIT,
     )?;
     if output.code() != Some(0) {
@@ -3530,16 +3796,18 @@ fn sync_counts(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<(u
     }
     let text = output.data.text().ok_or(Failure::Git)?;
     let mut fields = text.split_whitespace();
-    let ahead = fields.next().and_then(|value| value.parse().ok()).ok_or(Failure::Git)?;
-    let behind = fields.next().and_then(|value| value.parse().ok()).ok_or(Failure::Git)?;
+    let ahead = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or(Failure::Git)?;
+    let behind = fields
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or(Failure::Git)?;
     Ok((ahead, behind))
 }
 
-fn sync_worktree_clean(
-    git: Git,
-    directory: &Arc<File>,
-    upstream_ref: &str,
-) -> Result<bool> {
+fn sync_worktree_clean(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<bool> {
     let tracked = git.run(
         git.in_directory(directory).args([
             "status",
@@ -3599,11 +3867,7 @@ fn sync_worktree_clean(
     Ok(!blocked)
 }
 
-fn sync_repo_config_safe(
-    git: Git,
-    directory: &Arc<File>,
-    target: &SyncTarget,
-) -> Result<()> {
+fn sync_repo_config_safe(git: Git, directory: &Arc<File>, target: &SyncTarget) -> Result<()> {
     let filters = git.run(
         git.in_directory(directory)
             .args(["config", "--get-regexp", "^filter\\."]),
@@ -3670,12 +3934,7 @@ fn sync_merge(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<Git
     merge.run_sync(&mut command)
 }
 
-fn sync_push(
-    git: Git,
-    directory: &Arc<File>,
-    target: &SyncTarget,
-    oid: &str,
-) -> Result<GitOutput> {
+fn sync_push(git: Git, directory: &Arc<File>, target: &SyncTarget, oid: &str) -> Result<GitOutput> {
     let push = git.limited(SYNC_PUSH_TIME_LIMIT);
     let mut command = push.network_command_in(directory);
     let receivepack = format!("remote.{}.receivepack=git-receive-pack", target.remote);
@@ -3807,9 +4066,7 @@ fn write_sync(
         }
         verify_scope()?;
         let after_merge = sync_target(sync, &layout.root_directory)?;
-        if after_merge.branch != target.branch
-            || after_merge.upstream_ref != target.upstream_ref
-        {
+        if after_merge.branch != target.branch || after_merge.upstream_ref != target.upstream_ref {
             return Err(Failure::BranchChanged);
         }
         let (ahead_after, behind_after) =
@@ -5021,6 +5278,8 @@ struct ListReply {
     scope: ScopeInfo,
     git_available: bool,
     revision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare: Option<Comparison>,
     files: Vec<FileRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     conflict_count: Option<usize>,
@@ -5040,6 +5299,7 @@ impl ListReply {
             git_available: false,
             // Reserve the maximum response overhead before adding rows.
             revision: format!("{PLAIN_REVISION_PREFIX}{:064x}", 0),
+            compare: None,
             files: Vec::new(),
             conflict_count: None,
             truncated: true,
@@ -5225,6 +5485,8 @@ struct DetailReply {
     path: String,
     status: &'static str,
     side: DiffSide,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compare: Option<Comparison>,
     format: &'static str,
     diff: String,
     truncated: bool,
@@ -5236,6 +5498,7 @@ struct Snapshot<'a> {
     repo: Repo,
     revision: String,
     entries: Vec<Entry>,
+    comparison: Option<Comparison>,
 }
 
 impl<'a> Snapshot<'a> {
@@ -5411,7 +5674,251 @@ impl<'a> Snapshot<'a> {
             repo,
             revision: URL_SAFE_NO_PAD.encode(digest.finalize()),
             entries,
+            comparison: None,
         })
+    }
+
+    fn compare(&mut self, comparison: Comparison, layout: &RepoLayout) -> Result<()> {
+        let raw = self.repo.comparison_inventory(self.scope, &comparison)?;
+        let previous = std::mem::take(&mut self.entries);
+        let conflicts: FastSet<_> = previous
+            .iter()
+            .filter(|entry| entry.unmerged)
+            .map(|entry| entry.path.clone())
+            .collect();
+        let untracked_paths: Vec<_> = previous
+            .iter()
+            .filter(|entry| entry.untracked)
+            .map(|entry| entry.path.as_path())
+            .collect();
+        let mut tree = self
+            .repo
+            .comparison_tree(self.scope, &comparison, &untracked_paths)?;
+        let mut entries = FastMap::default();
+        let mut records = raw.bytes.split_inclusive(|byte| *byte == 0);
+        while let Some(meta) = records.next() {
+            self.repo.git.remaining()?;
+            let fields: Vec<_> = meta
+                .strip_suffix(b"\0")
+                .and_then(|meta| meta.strip_prefix(b":"))
+                .ok_or(Failure::Git)?
+                .split(|byte| *byte == b' ')
+                .collect();
+            let [old_mode, new_mode, old_id, new_id, status] = fields.as_slice() else {
+                return Err(Failure::Git);
+            };
+            if !layout.valid_commit_id(old_id) || !layout.valid_commit_id(new_id) {
+                return Err(Failure::Git);
+            }
+            let code = *status.first().ok_or(Failure::Git)?;
+            let worktree_status = file_status(code)?.ok_or(Failure::Git)?;
+            let mut path = records
+                .next()
+                .and_then(|path| path.strip_suffix(b"\0"))
+                .ok_or(Failure::Git)?;
+            let old = matches!(code, b'R' | b'C').then_some(path);
+            if old.is_some() {
+                path = records
+                    .next()
+                    .and_then(|path| path.strip_suffix(b"\0"))
+                    .ok_or(Failure::Git)?;
+            }
+            let Some(path) = self.scope.relative(&self.repo.root, path) else {
+                continue;
+            };
+            let kind = self.scope.inspect(&path)?.kind();
+            if kind == Kind::Outside {
+                continue;
+            }
+            let source = old
+                .and_then(|old| self.scope.relative(&self.repo.root, old))
+                .map(|path| -> Result<Option<RenameSource>> {
+                    let kind = self.scope.inspect(&path)?.kind();
+                    Ok(matches!(kind, Kind::Regular(_) | Kind::Missing)
+                        .then_some(RenameSource { path, kind }))
+                })
+                .transpose()?
+                .flatten();
+            let redacted_source = old.is_some() && source.is_none();
+            // Raw branch-to-disk diffs can report M for an unmerged index path.
+            let unmerged = code == b'U' || conflicts.contains(&path);
+            let status = match code {
+                b'R' => "renamed",
+                b'A' | b'C' => "added",
+                b'D' => "deleted",
+                b'U' => "unknown",
+                _ => "modified",
+            };
+            entries.insert(
+                path.clone(),
+                Entry {
+                    display: path.to_string_lossy().into_owned(),
+                    path,
+                    source,
+                    head: None,
+                    index: FileBlob::parse(old_mode, old_id),
+                    worktree_mode: file_mode(new_mode),
+                    kind,
+                    redacted_source,
+                    unmerged,
+                    untracked: false,
+                    status,
+                    // Compare mode has one branch-to-disk side. Keep the staged
+                    // fields empty and use worktree fields for its aggregate.
+                    staged_status: None,
+                    worktree_status: Some(worktree_status),
+                },
+            );
+        }
+        let mut untracked = FastSet::default();
+        for entry in previous.into_iter().filter(|entry| entry.untracked) {
+            let before = tree.remove(&entry.path);
+            let mode = entry.kind.mode();
+            untracked.insert(entry.path.clone());
+            // An index deletion followed by an untracked recreation is still
+            // a comparison against the branch blob at that exact path.
+            if let Some(blob) = &before
+                && matches!(entry.kind, Kind::Regular(_))
+                && matches!(blob.mode, "100644" | "100755")
+                && mode == Some(blob.mode)
+                && self
+                    .repo
+                    .worktree_oid(self.scope, &entry.path, entry.kind)?
+                    == blob.oid
+            {
+                entries.remove(&entry.path);
+                continue;
+            }
+            let worktree_status = if before.is_none() {
+                "A"
+            } else if before
+                .as_ref()
+                .is_some_and(|blob| blob.mode == "120000" || blob.mode == "160000")
+            {
+                "T"
+            } else {
+                "M"
+            };
+            entries.insert(
+                entry.path.clone(),
+                Entry {
+                    path: entry.path,
+                    display: entry.display,
+                    source: None,
+                    head: None,
+                    index: before,
+                    worktree_mode: mode,
+                    kind: entry.kind,
+                    redacted_source: false,
+                    unmerged: false,
+                    untracked: true,
+                    status: if worktree_status == "A" {
+                        "added"
+                    } else {
+                        "modified"
+                    },
+                    staged_status: None,
+                    worktree_status: Some(worktree_status),
+                },
+            );
+        }
+        for entry in entries.values_mut() {
+            // A recreated rename source still exists on disk. Its new
+            // destination is an addition rather than consuming that baseline.
+            if entry
+                .source
+                .as_ref()
+                .is_some_and(|source| untracked.contains(&source.path))
+            {
+                entry.source = None;
+                entry.index = None;
+                entry.status = "added";
+                entry.worktree_status = Some("A");
+            }
+        }
+        self.entries = entries.into_values().collect();
+        self.entries
+            .sort_by(|a, b| a.display.cmp(&b.display).then_with(|| a.path.cmp(&b.path)));
+        if self.entries.iter().any(|entry| entry.unmerged) {
+            self.entries.sort_by_key(|entry| !entry.unmerged);
+        }
+        let mut digest = Sha256::new();
+        hash_piece(&mut digest, self.revision.as_bytes());
+        hash_piece(&mut digest, comparison.name.as_bytes());
+        hash_piece(&mut digest, comparison.oid.as_bytes());
+        for entry in &self.entries {
+            hash_piece(&mut digest, entry.path.as_os_str().as_bytes());
+            hash_piece(&mut digest, entry.status.as_bytes());
+            hash_piece(&mut digest, entry.worktree_mode.unwrap_or("").as_bytes());
+            if let Some(blob) = &entry.index {
+                hash_piece(&mut digest, blob.mode.as_bytes());
+                hash_piece(&mut digest, &blob.oid);
+            }
+            digest.update([u8::from(entry.untracked), u8::from(entry.redacted_source)]);
+            entry.kind.hash(&mut digest);
+            if let Some(source) = &entry.source {
+                hash_piece(&mut digest, source.path.as_os_str().as_bytes());
+                source.kind.hash(&mut digest);
+            }
+        }
+        self.revision = URL_SAFE_NO_PAD.encode(digest.finalize());
+        self.comparison = Some(comparison);
+        Ok(())
+    }
+
+    fn comparison_stats(&self, entry: &Entry, git: Git) -> Result<LineStats> {
+        if entry.redacted_source || entry.unavailable(DiffSide::Compare).is_some() {
+            return Err(Failure::Git);
+        }
+        let Some(before) = entry.index.as_ref() else {
+            return self.scope.untracked_stats(entry, git);
+        };
+        let before = read_blob(
+            git,
+            &mut self.repo.root_command(),
+            &before.oid,
+            UNTRACKED_STAT_LIMIT,
+        )?;
+        let after = self.scope.contents(entry, UNTRACKED_STAT_LIMIT)?;
+        if before.capped || after.as_ref().is_some_and(|file| file.capped) {
+            return Err(Failure::Git);
+        }
+        if before.text().is_none() || after.as_ref().is_some_and(|file| file.text().is_none()) {
+            return Ok(LineStats::Binary);
+        }
+        let scratch = Scratch::new(SCRATCH_PREFIX)?;
+        scratch.file("before")?.write_all(&before.bytes)?;
+        let after_path = if let Some(after) = after {
+            scratch.file("after")?.write_all(&after.bytes)?;
+            "after"
+        } else {
+            "/dev/null"
+        };
+        let output = git.run(
+            git.command(&scratch.0)
+                .env("GIT_DIR", scratch.0.join("no-git"))
+                .args([
+                    "diff",
+                    "--no-index",
+                    "--numstat",
+                    "-z",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--",
+                    "before",
+                    after_path,
+                ]),
+            PROBE_LIMIT,
+        )?;
+        if output.data.capped || !matches!(output.code(), Some(0 | 1)) {
+            return Err(Failure::Git);
+        }
+        let stats = parse_numstats(&output.data.bytes)?;
+        Ok(stats
+            .values()
+            .next()
+            .and_then(|row| row.as_ref())
+            .map_or(LineStats::Text(0, 0), |row| row.stats))
     }
 
     fn row(&self, entry: &Entry, stats: SideStats) -> FileRow {
@@ -5463,6 +5970,7 @@ impl<'a> Snapshot<'a> {
             scope,
             git_available: true,
             revision: self.revision.clone(),
+            compare: self.comparison.clone(),
             files: Vec::new(),
             conflict_count: (conflict_count > 0).then_some(conflict_count),
             truncated: true,
@@ -5476,13 +5984,19 @@ impl<'a> Snapshot<'a> {
         let scan =
             include_directories.then(|| DirectoryScan::read(self.scope, git.deadline, false));
         let candidates = &self.entries[..self.entries.len().min(FILE_LIMIT)];
+        let sides: &[DiffSide] = if self.comparison.is_some() {
+            &[DiffSide::Compare]
+        } else {
+            &[DiffSide::Staged, DiffSide::Worktree]
+        };
         let blobs = self
             .repo
             .available_blobs(
                 git,
                 candidates.iter().flat_map(|entry| {
-                    [DiffSide::Staged, DiffSide::Worktree]
-                        .into_iter()
+                    sides
+                        .iter()
+                        .copied()
                         .filter(|side| entry.numstat_eligible(*side))
                         .flat_map(|side| entry.blobs(side).map(|blob| blob.oid.as_slice()))
                 }),
@@ -5490,17 +6004,37 @@ impl<'a> Snapshot<'a> {
             .unwrap_or_default();
         let stats_for = |side| {
             self.repo
-                .numstats(git, self.scope, candidates, side, &blobs)
+                .numstats(
+                    git,
+                    self.scope,
+                    candidates,
+                    side,
+                    &blobs,
+                    self.comparison.as_ref(),
+                )
                 .unwrap_or_default()
         };
-        let staged = stats_for(DiffSide::Staged);
-        let worktree = stats_for(DiffSide::Worktree);
+        let staged = if self.comparison.is_some() {
+            FastMap::default()
+        } else {
+            stats_for(DiffSide::Staged)
+        };
+        let worktree = stats_for(if self.comparison.is_some() {
+            DiffSide::Compare
+        } else {
+            DiffSide::Worktree
+        });
         let mut size = wire_size(&list);
         let mut entries = Vec::new();
         for entry in candidates {
             let stats = SideStats {
                 staged: staged.get(entry.path.as_path()).copied(),
-                worktree: if entry.untracked && entry.unavailable(DiffSide::Worktree).is_none() {
+                worktree: if self.comparison.is_some() {
+                    worktree
+                        .get(entry.path.as_path())
+                        .copied()
+                        .or_else(|| self.comparison_stats(entry, git).ok())
+                } else if entry.untracked && entry.unavailable(DiffSide::Worktree).is_none() {
                     // An untracked file is a diff from /dev/null, not an index entry.
                     self.scope.untracked_stats(entry, git).ok()
                 } else {
@@ -5581,6 +6115,7 @@ impl<'a> Snapshot<'a> {
             return Err(Failure::File);
         };
         let side = match request.side? {
+            _ if self.comparison.is_some() => DiffSide::Compare,
             Some(side) if entry.unmerged || entry.status(side).is_some() => side,
             Some(_) => return Err(Failure::DiffSideUnavailable),
             None if entry.worktree_status.is_none() && entry.staged_status.is_some() => {
@@ -5594,12 +6129,13 @@ impl<'a> Snapshot<'a> {
             path: row.path,
             status: row.status,
             side,
+            compare: self.comparison.clone(),
             format: "none",
             diff: String::new(),
             truncated: false,
             reason: None,
         };
-        let untracked = side == DiffSide::Worktree && entry.untracked;
+        let untracked = side != DiffSide::Staged && entry.untracked && entry.before(side).is_none();
         if entry.unmerged {
             reply.reason = Some("file has unresolved merge conflicts");
         } else if entry.status(side).is_none() {
@@ -5620,7 +6156,7 @@ impl<'a> Snapshot<'a> {
                     read_blob(entry.index.as_ref())?,
                     entry.index.as_ref().map(|file| file.mode),
                 ),
-                DiffSide::Worktree => (
+                DiffSide::Worktree | DiffSide::Compare => (
                     self.scope.contents(entry, DIFF_INPUT_LIMIT)?,
                     entry.worktree_mode,
                 ),
@@ -5702,7 +6238,7 @@ impl SideStats {
     fn get(self, side: DiffSide) -> Option<LineStats> {
         match side {
             DiffSide::Staged => self.staged,
-            DiffSide::Worktree => self.worktree,
+            DiffSide::Worktree | DiffSide::Compare => self.worktree,
         }
     }
 }

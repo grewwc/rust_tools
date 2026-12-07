@@ -4995,3 +4995,631 @@ test("Changes commit AI: a scope switch aborts an old generation and cannot repl
   assert.equal(message.value, "Message in the other worktree");
   assert.equal(h.$("changes-commit-model").hidden, true);
 });
+
+const compareBranch = "topic/α+%&<tag>";
+const branchCatalog = (...scopes) => ({ ...catalog(...scopes), branches: [
+  { name: "main", worktree: mainScope.path, current: true, updated_at: 2 },
+  { name: compareBranch, worktree: null, current: false, updated_at: 1 },
+] });
+const comparisonList = (list, overrides = {}) => ({ ...list, revision: "comparison/" + list.revision,
+  compare: { name: compareBranch, oid: headCommit.id }, ...overrides });
+const comparisonListPath = (branch, scope = null, dir = "") => (scope ? scopedListPath(scope) : listPath())
+  + (dir ? dirParam(dir, scope ? "&" : "?") : "") + (scope || dir ? "&" : "?") + "compare=" + encodeURIComponent(branch);
+const comparisonDetailPath = (list, item, branch, dir = "") => detailPath(list, item)
+  + (dir ? dirParam(dir) : "") + "&compare=" + encodeURIComponent(branch);
+const comparisonDiff = (list, item, branch, overrides = {}) => diff(list, item, {
+  side: "compare", compare: { name: branch, oid: headCommit.id }, ...overrides,
+});
+function pickCompare(h, branch) {
+  const picker = h.$("changes-compare");
+  assert.ok(picker, "the Changes panel has a comparison selector");
+  picker.value = branch;
+  picker.dispatch("change");
+}
+
+test("Changes compare: default selection preserves grouped working-tree URLs and controls", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === sideDetailPath(list, item, "staged")) return reply(diff(list, item, { side: "staged", diff: "staged\n" }));
+  } }, syncEnabled);
+  await settle();
+  assert.equal(h.$("changes-compare").value, "");
+  assert.equal(h.$("changes-file-groups").hidden, false);
+  assert.equal(h.rows().length, 0);
+  assert.equal(sideRows(h, "staged").length, 1);
+  assert.equal(sideRows(h, "unstaged").length, 1);
+  assert.equal(h.$("changes-commit-toggle").hidden, false);
+  assert.equal(h.$("changes-sync").hidden, false);
+  sideRows(h, "staged")[0].dispatch("click");
+  await settle();
+  assert.deepEqual(h.calls.map(({ path }) => path), ["/info", listPath(), scopesPath(), sideDetailPath(list, item, "staged")]);
+  assert.equal(h.$("changes-diff-side").textContent, "Staged");
+  assert.equal(h.$("changes-coverage").textContent, "Showing only uncommitted working-tree changes.");
+});
+
+test("Changes compare: catalog options include current and checked-out branches without switching", async () => {
+  const linked = { ...scope("linked", "linked repo"), branch: "topic/linked" };
+  const available = branchCatalog(mainScope, linked);
+  available.branches.push({ name: linked.branch, worktree: linked.path, current: false, updated_at: 0 });
+  const list = scopedManifest(mainScope, [stagedFile()]);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(available);
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(comparisonList(list));
+    if (path === comparisonListPath(compareBranch, linked)) return reply(comparisonList(scopedManifest(linked)));
+  } });
+  await settle();
+  const picker = h.$("changes-compare");
+  assert.deepEqual(picker.children.map(({ value }) => value), ["", ...available.branches.map(({ name }) => name)]);
+  assert.deepEqual(picker.children.map(({ textContent }) => textContent), ["Current branch (HEAD)", "main", compareBranch, linked.branch]);
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.calls.at(-1).path, comparisonListPath(compareBranch, mainScope));
+  const switchOption = h.scopeOptions().find(({ value }) => value === "branch:" + compareBranch);
+  assert.equal(switchOption.disabled, true);
+  switchOption.dispatch("click");
+  assert.equal(h.calls.every(({ method }) => method === "GET"), true);
+  h.setScope(linked);
+  await settle();
+  assert.equal(picker.value, compareBranch);
+  assert.equal(h.calls.at(-1).path, comparisonListPath(compareBranch, linked));
+  assert.equal(h.calls.some(({ path }) => path.endsWith("/changes/branch")), false);
+});
+
+test("Changes compare: encoded branch reaches list and revision-bound detail URLs without a staged side", async () => {
+  const item = stagedFile("opaque/a?%+", "src/changed.txt"), list = manifest([item]);
+  const compared = comparisonList(list), raw = "@@ -1 +1 @@\n-before\n+working tree\n";
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch)) return reply(compared);
+    if (path === comparisonDetailPath(compared, item, compareBranch)) return reply(comparisonDiff(compared, item, compareBranch, { diff: raw }));
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  assert.equal(h.calls.at(-1).path, comparisonListPath(compareBranch));
+  await settle();
+  h.rows()[0].dispatch("click");
+  assert.equal(h.calls.at(-1).path, comparisonDetailPath(compared, item, compareBranch));
+  const params = new URL(h.calls.at(-1).url).searchParams;
+  assert.equal(params.get("compare"), compareBranch);
+  assert.equal(params.get("revision"), compared.revision);
+  assert.equal(params.has("side"), false);
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, raw);
+  assert.equal(h.$("changes-diff-side").textContent, "vs " + compareBranch);
+  assert.equal(h.$("changes-path").title, item.old_path + " → " + item.path);
+  assert.equal(h.calls.at(-1).cache, "no-store");
+});
+
+for (const [label, response] of [
+  ["a missing comparison echo", (list) => list],
+  ["an empty list without a comparison echo", () => scopedManifest(mainScope)],
+  ["a mismatched comparison echo", (list) => comparisonList(list, { compare: { name: "another branch", oid: headCommit.id } })],
+  ["a plain inventory with a comparison echo", (list) => comparisonList(list, { source: "plain", git_available: false })],
+]) test("Changes compare: rejects " + label + " without rendering files or falling back", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(response(list));
+  } });
+  await settle();
+  const requests = h.calls.length;
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.rows().length, 0);
+  assert.equal(h.$("changes-file-groups").hidden, true);
+  assert.equal(h.evaluate("changesView.list"), null);
+  assert.equal(h.evaluate("changesView.file"), null);
+  for (const id of ["changes-root", "changes-count", "changes-list-warning", "changes-diff"]) assert.equal(h.$(id).textContent, "");
+  assert.equal(h.$("changes-path").textContent, "File diff");
+  assert.equal(h.$("changes-detail-status").textContent, "Select a file to view its diff.");
+  assert.equal(h.$("changes-list-status").hidden, false);
+  assert.equal(h.$("changes-list-status").textContent, "Could not compare with " + compareBranch + ": the server did not return comparison data.");
+  assert.equal(h.$("changes-list-retry").hidden, false);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.equal(h.evaluate("changesView.compare"), compareBranch);
+  assert.equal(h.$("changes-compare-status").hidden, true);
+  assert.deepEqual(h.calls.slice(requests).map(({ path }) => path), [comparisonListPath(compareBranch, mainScope)]);
+});
+
+test("Changes compare: an unconfirmed refresh clears the selected diff and Retry reloads the retained base", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]), compared = comparisonList(list);
+  let unconfirmed = false;
+  const h = await opened({ phone: true, list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(unconfirmed ? list : compared);
+    if (path === comparisonDetailPath(compared, item, compareBranch)) return reply(comparisonDiff(compared, item, compareBranch, { diff: "+comparison\n" }));
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  h.rows()[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "+comparison\n");
+  unconfirmed = true;
+  const requests = h.calls.length;
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(h.rows().length, 0);
+  assert.equal(h.evaluate("changesView.list"), null);
+  assert.equal(h.evaluate("changesView.file"), null);
+  assert.equal(h.evaluate("changesView.lastFile"), null);
+  assert.equal(h.evaluate("changesView.detail"), false);
+  assert.equal(h.$("changes-path").textContent, "File diff");
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-detail-status").textContent, "Select a file to view its diff.");
+  assert.equal(h.$("changes-list-status").hidden, false);
+  assert.match(h.$("changes-list-status").textContent, /the server did not return comparison data/);
+  assert.equal(h.$("changes-list-retry").hidden, false);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.deepEqual(h.calls.slice(requests).map(({ path }) => path), [comparisonListPath(compareBranch, mainScope)]);
+  unconfirmed = false;
+  h.click("changes-list-retry");
+  await settle();
+  assert.equal(h.rows().length, 1);
+  assert.equal(h.evaluate("changesView.list.revision"), compared.revision);
+  assert.equal(h.$("changes-list-status").hidden, true);
+  assert.equal(h.$("changes-list-retry").hidden, true);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+});
+
+test("Changes compare: flat rows hide stage, commit, and sync controls and reject all write actions", async () => {
+  const both = stagedFile(), stagedOnly = stagedFile("staged", "staged.txt", { worktree_status: null });
+  const untracked = file("loose", "new.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const list = scopedManifest(mainScope, [both, stagedOnly, untracked]), compared = comparisonList(list);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+  } }, syncEnabled);
+  await settle();
+  h.click("changes-commit-toggle");
+  h.$("changes-commit-message").value = "a draft";
+  stageAll(h, "staged").checked = true;
+  stageAll(h, "staged").dispatch("change");
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.$("changes-file-groups").hidden, true);
+  assert.equal(h.$("changes-files").hidden, false);
+  assert.equal(h.rows().length, 3, "each changed file appears once");
+  assert.deepEqual(h.rows()[0].children.map(({ textContent }) => textContent), ["R", "previous/name.txt → new/name.txt", "+3−1"]);
+  assert.match(h.rows()[0].getAttribute("aria-label"), /^vs topic\/.*Renamed:/);
+  for (const section of ["staged", "unstaged"]) {
+    assert.ok(stageAll(h, section).closest("[hidden]"));
+    assert.ok(stageBulk(h, section).closest("[hidden]"));
+    assert.equal(stageAll(h, section).disabled, true);
+    assert.equal(stageBulk(h, section).disabled, true);
+    assert.equal(h.$(`changes-${section}-files`).children.length, 0);
+    stageAll(h, section).checked = true;
+    stageAll(h, section).dispatch("change");
+    stageBulk(h, section).dispatch("click");
+  }
+  assert.ok(h.$("changes-files").children.every(({ children }) => children.length === 1 && children[0].tagName === "button"));
+  assert.equal(h.$("changes-commit-toggle").hidden, true);
+  assert.equal(h.$("changes-commit-panel").hidden, true);
+  assert.equal(h.$("changes-commit-message").value, "");
+  assert.equal(h.$("changes-sync").hidden, true);
+  assert.equal(h.$("changes-count").textContent, "3");
+  assert.equal(h.$("changes-diff-side").textContent, "vs " + compareBranch);
+  assert.equal(h.$("changes-coverage").textContent, "Comparing the working tree with " + compareBranch + ".");
+  for (const id of ["changes-commit-toggle", "changes-commit-generate", "changes-commit-submit", "changes-sync"]) h.click(id);
+  await h.context.switchChangesBranch(h.evaluate("changesView"), "main");
+  assert.equal(h.calls.every(({ method }) => method === "GET"), true);
+});
+
+test("Changes compare: clearing resets the diff and restores default grouping and URLs", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]), compared = comparisonList(list);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+    if (path === comparisonDetailPath(compared, item, compareBranch)) return reply(comparisonDiff(compared, item, compareBranch, { diff: "+compare\n" }));
+    if (path === sideDetailPath(list, item, "worktree")) return reply(diff(list, item, { side: "worktree", diff: "+unstaged\n" }));
+  } }, syncEnabled);
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  h.rows()[0].dispatch("click");
+  await settle();
+  pickCompare(h, "");
+  assert.equal(h.calls.at(-1).path, scopedListPath(mainScope));
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-path").textContent, "File diff");
+  await settle();
+  assert.equal(h.$("changes-compare").value, "");
+  assert.equal(h.$("changes-file-groups").hidden, false);
+  assert.equal(h.rows().length, 0);
+  assert.equal(h.$("changes-commit-toggle").hidden, false);
+  assert.equal(h.$("changes-sync").hidden, false);
+  assert.equal(h.$("changes-diff-side").hidden, true);
+  assert.equal(h.$("changes-coverage").textContent, "Showing only uncommitted working-tree changes.");
+  sideRows(h, "unstaged")[0].dispatch("click");
+  await settle();
+  assert.equal(h.calls.at(-1).path, sideDetailPath(list, item, "worktree"));
+  assert.equal(h.$("changes-diff").textContent, "+unstaged\n");
+});
+
+test("Changes compare: Refresh retains the base and reloads the selected path with a fresh revision", async () => {
+  const item = stagedFile(), nextItem = { ...item, id: "fresh file ID" };
+  const list = scopedManifest(mainScope, [item]), compared = comparisonList(list);
+  const fresh = comparisonList(scopedManifest(mainScope, [nextItem]), { revision: "fresh/α+%" });
+  let refresh = false;
+  const h = await opened({ phone: true, list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(refresh ? fresh : compared);
+    if (path === comparisonDetailPath(compared, item, compareBranch)) return reply(comparisonDiff(compared, item, compareBranch, { diff: "+before refresh\n" }));
+    if (path === comparisonDetailPath(fresh, nextItem, compareBranch)) return reply(comparisonDiff(fresh, nextItem, compareBranch, { diff: "+fresh diff\n" }));
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  h.rows()[0].dispatch("click");
+  await settle();
+  refresh = true;
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.equal(h.$("changes-detail").hidden, false);
+  assert.equal(h.$("changes-diff").textContent, "+fresh diff\n");
+  assert.deepEqual(h.calls.slice(-3).map(({ path }) => path), [comparisonListPath(compareBranch, mainScope), comparisonDetailPath(fresh, nextItem, compareBranch), scopesPath()]);
+});
+
+test("Changes compare: directory browsing, hidden-folder filtering, Refresh, and Retry retain the base", async () => {
+  const dir = "src α+%&", childScope = { ...mainScope, path: mainScope.path + "/" + dir };
+  const item = stagedFile(), list = inDirectory(mainScope, [item], "", [dir, ".cache"]);
+  const compared = comparisonList(list), child = comparisonList(inDirectory(childScope, [item], dir, []));
+  let unavailable = false;
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+    if (path === comparisonListPath(compareBranch, mainScope, dir)) return unavailable ? reply({ code: "invalid_directory", error: "Directory unavailable" }, 400) : reply(child);
+    if (path === comparisonDetailPath(child, item, compareBranch, dir)) return reply(comparisonDiff(child, item, compareBranch, { diff: "+child\n" }));
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.$("changes-directory-nav").hidden, false);
+  h.click("changes-folders");
+  const requests = h.calls.length;
+  h.click("changes-hidden");
+  assert.equal(h.calls.length, requests, "the existing hidden-folder filter stays local");
+  assert.ok(directoryButtons(h).some(({ title }) => title === ".cache"));
+  directoryButton(h, dir).dispatch("click");
+  assert.equal(h.calls.at(-1).path, comparisonListPath(compareBranch, mainScope, dir));
+  await settle();
+  assert.deepEqual(breadcrumbButtons(h).map(({ textContent }) => textContent), ["Root", dir]);
+  h.rows()[0].dispatch("click");
+  await settle();
+  assert.equal(h.calls.at(-1).path, comparisonDetailPath(child, item, compareBranch, dir));
+  assert.equal(h.$("changes-diff").textContent, "+child\n");
+  unavailable = true;
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(h.$("changes-list-retry").hidden, false);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  unavailable = false;
+  h.click("changes-list-retry");
+  await settle();
+  assert.equal(h.calls.at(-1).path, comparisonListPath(compareBranch, mainScope, dir));
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.equal(h.$("changes-up").hidden, false);
+});
+
+test("Changes compare: Committed hides the selector and omits compare until returning to Working tree", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]), compared = comparisonList(list);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitPath(mainScope, headCommit)) return reply(commitDiff(mainScope, headCommit));
+  } }, commitsEnabled);
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  await openCommitList(h);
+  assert.equal(h.$("changes-compare-control").hidden, true);
+  assert.equal(h.calls.at(-1).path, commitsPath(mainScope));
+  h.commitRows()[0].firstElementChild.dispatch("click");
+  await settle();
+  assert.equal(h.calls.at(-1).path, commitPath(mainScope, headCommit));
+  h.click("changes-mode-working");
+  await settle();
+  assert.equal(h.$("changes-compare-control").hidden, false);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.ok(h.calls.some(({ path }) => path === comparisonListPath(compareBranch, mainScope)));
+});
+
+for (const [label, unavailable] of [
+  ["an older catalog", catalog(mainScope)],
+  ["an empty branch catalog", { ...catalog(mainScope), branches: [] }],
+  ["a failed catalog", null],
+]) test("Changes compare: " + label + " disables comparison and keeps default requests", async () => {
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => path === scopesPath()
+    ? unavailable ? reply(unavailable) : reply({ error: "Git busy" }, 503) : undefined });
+  await settle();
+  const picker = h.$("changes-compare"), requests = h.calls.length;
+  assert.equal(picker.disabled, true);
+  assert.match(picker.title, /unavailable|No local branches/);
+  assert.equal(picker.value, "");
+  pickCompare(h, compareBranch);
+  assert.equal(picker.value, "");
+  assert.equal(h.calls.length, requests);
+});
+
+for (const incomplete of [true, false]) test("Changes compare: an " + (incomplete ? "incomplete" : "failed") + " catalog refresh preserves the active selection", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]), compared = comparisonList(list);
+  let refresh = false;
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return refresh
+      ? incomplete ? reply({ ...branchCatalog(mainScope), branches: [], truncated: true, reason: "scan limit" }) : reply({ error: "Git busy" }, 503)
+      : reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  refresh = true;
+  h.click("changes-refresh");
+  await settle();
+  const picker = h.$("changes-compare");
+  assert.equal(picker.value, compareBranch);
+  assert.ok(picker.children.some(({ value }) => value === compareBranch));
+  assert.equal(picker.disabled, !incomplete);
+  assert.equal(h.$("changes-file-groups").hidden, true);
+  assert.equal(h.evaluate("changesView.compare"), compareBranch);
+  refresh = false;
+  h.click("changes-scopes-retry");
+  await settle();
+  assert.equal(picker.disabled, false);
+  assert.equal(picker.value, compareBranch);
+});
+
+for (const [label, response] of [
+  ["invalid branch", reply({ code: "invalid_compare_branch", error: "comparison requires an exact local branch name without refs/heads/" }, 400)],
+  ["missing branch (400)", reply({ code: "compare_branch_not_found", error: "comparison branch was not found; select an existing local branch" }, 400)],
+  ["missing branch (404)", reply({ code: "compare_branch_not_found", error: "comparison branch was not found; select an existing local branch" }, 404)],
+]) test("Changes compare: " + label + " falls back to HEAD, clears the diff, and retains a notice", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return response;
+  } }, syncEnabled);
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.$("changes-compare").value, "");
+  assert.equal(h.evaluate("changesView.compare"), "");
+  assert.equal(h.calls.at(-1).path, scopedListPath(mainScope));
+  assert.equal(h.$("changes-file-groups").hidden, false);
+  assert.equal(h.$("changes-commit-toggle").hidden, false);
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-path").textContent, "File diff");
+  assert.equal(h.$("changes-compare-status").hidden, false);
+  assert.match(h.$("changes-compare-status").textContent, /Showing current branch \(HEAD\)/);
+  assert.ok(h.$("changes-compare-status").textContent.includes(compareBranch));
+  const notice = h.$("changes-compare-status").textContent;
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(h.$("changes-compare-status").textContent, notice);
+  assert.equal(h.calls.every(({ method }) => method === "GET"), true);
+});
+
+test("Changes compare: changes_stale retains the base and Retry reloads the comparison before requesting a new diff", async () => {
+  const item = stagedFile(), nextItem = { ...item, id: "new ID" }, list = scopedManifest(mainScope, [item]);
+  const compared = comparisonList(list), fresh = comparisonList(scopedManifest(mainScope, [nextItem]), { revision: "fresh revision" });
+  let changed = false;
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(changed ? fresh : compared);
+    if (path === comparisonDetailPath(compared, item, compareBranch)) return reply({ code: "changes_stale", error: "changes revision is missing or stale" }, 409);
+    if (path === comparisonDetailPath(fresh, nextItem, compareBranch)) return reply(comparisonDiff(fresh, nextItem, compareBranch, { diff: "+fresh\n" }));
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  h.rows()[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-detail-status").hidden, false);
+  assert.equal(h.$("changes-detail-status").textContent, "Comparison with " + compareBranch + " is stale. Retry to reload the comparison branch and working tree. 409 changes revision is missing or stale");
+  assert.equal(h.$("changes-detail-retry").hidden, false);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.equal(h.evaluate("changesView.compare"), compareBranch);
+  assert.equal(h.$("changes-compare-status").hidden, true);
+  assert.equal(h.calls.at(-1).path, comparisonDetailPath(compared, item, compareBranch));
+  changed = true;
+  h.click("changes-detail-retry");
+  await settle();
+  assert.deepEqual(h.calls.slice(-3).map(({ path }) => path), [comparisonListPath(compareBranch, mainScope), comparisonDetailPath(fresh, nextItem, compareBranch), scopesPath()]);
+  assert.equal(h.$("changes-diff").textContent, "+fresh\n");
+  assert.equal(h.$("changes-detail-retry").hidden, true);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+});
+
+test("Changes compare: a changes_stale list response keeps the comparison selected and offers Retry", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]);
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply({ code: "changes_stale", error: "changes revision is missing or stale" }, 409);
+  } });
+  await settle();
+  const requests = h.calls.length;
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.rows().length, 0);
+  assert.equal(h.evaluate("changesView.list"), null);
+  assert.equal(h.$("changes-list-status").hidden, false);
+  assert.equal(h.$("changes-list-status").textContent, "Comparison with " + compareBranch + " is stale. Retry to reload the comparison branch and working tree. 409 changes revision is missing or stale");
+  assert.equal(h.$("changes-list-retry").hidden, false);
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.equal(h.evaluate("changesView.compare"), compareBranch);
+  assert.equal(h.$("changes-compare-status").hidden, true);
+  assert.deepEqual(h.calls.slice(requests).map(({ path }) => path), [comparisonListPath(compareBranch, mainScope)]);
+});
+
+test("Changes compare: a complete catalog removing the selected branch restores default behavior", async () => {
+  const list = scopedManifest(mainScope, [stagedFile()]), compared = comparisonList(list);
+  let removed = false;
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(removed ? { ...branchCatalog(mainScope), branches: [] } : branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  removed = true;
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(h.$("changes-compare").value, "");
+  assert.equal(h.calls.at(-1).path, scopedListPath(mainScope));
+  assert.equal(h.$("changes-file-groups").hidden, false);
+  assert.match(h.$("changes-compare-status").textContent, /no longer available.*Showing current branch/);
+});
+
+test("Changes compare: rapid selections abort old lists and diffs and ignore late responses", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]), oldDiff = deferred(), oldList = deferred();
+  const newest = comparisonList(list, { revision: "main comparison", compare: { name: "main", oid: headCommit.id } });
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === sideDetailPath(list, item, "worktree")) return oldDiff.promise;
+    if (path === comparisonListPath(compareBranch, mainScope)) return oldList.promise;
+    if (path === comparisonListPath("main", mainScope)) return reply(newest);
+  } });
+  await settle();
+  sideRows(h, "unstaged")[0].dispatch("click");
+  const diffRequest = h.calls.at(-1);
+  pickCompare(h, compareBranch);
+  assert.equal(diffRequest.signal.aborted, true);
+  const listRequest = h.calls.at(-1);
+  pickCompare(h, "main");
+  assert.equal(listRequest.signal.aborted, true);
+  oldDiff.resolve(reply(diff(list, item, { side: "worktree", diff: "+old diff\n" })));
+  oldList.resolve(reply(comparisonList(scopedManifest(mainScope, [file("late", "wrong.txt")]))));
+  await settle();
+  assert.equal(h.$("changes-compare").value, "main");
+  assert.equal(h.$("changes-diff-side").textContent, "vs main");
+  assert.equal(h.$("changes-path").textContent, "File diff");
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.rows()[0].title, item.old_path + " → " + item.path);
+  assert.equal(h.evaluate("changesView.list.revision"), newest.revision);
+});
+
+test("Changes compare: clearing a pending diff cannot reapply its late branch error", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]), compared = comparisonList(list), pending = deferred();
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+    if (path === comparisonDetailPath(compared, item, compareBranch)) return pending.promise;
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  h.rows()[0].dispatch("click");
+  const detailRequest = h.calls.at(-1);
+  pickCompare(h, "");
+  assert.equal(detailRequest.signal.aborted, true);
+  await settle();
+  pending.resolve(reply({ code: "changes_stale", error: "changes revision is missing or stale" }, 409));
+  await settle();
+  assert.equal(h.$("changes-compare").value, "");
+  assert.equal(h.$("changes-compare-status").hidden, true);
+  assert.equal(h.$("changes-file-groups").hidden, false);
+});
+
+test("Changes compare: mismatched detail base or side never renders as the selected comparison", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]), compared = comparisonList(list);
+  for (const invalid of [{ side: "staged" }, { compare: { name: "another branch", oid: headCommit.id } }]) {
+    const h = await opened({ list, respond: ({ path }) => {
+      if (path === scopesPath()) return reply(branchCatalog(mainScope));
+      if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+      if (path === comparisonDetailPath(compared, item, compareBranch)) return reply(comparisonDiff(compared, item, compareBranch, { diff: "+wrong base\n", ...invalid }));
+    } });
+    await settle();
+    pickCompare(h, compareBranch);
+    await settle();
+    h.rows()[0].dispatch("click");
+    await settle();
+    assert.equal(h.$("changes-diff").textContent, "");
+    assert.equal(h.$("changes-detail-retry").hidden, false);
+    assert.equal(h.$("changes-compare").value, compareBranch);
+  }
+});
+
+test("Changes compare: an earlier stage response cannot replace the read-only comparison inventory", async () => {
+  const item = stagedFile(), list = scopedManifest(mainScope, [item]), compared = comparisonList(list), pending = deferred();
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
+    if (path === stagePath("unstage")) return pending.promise;
+  } });
+  await settle();
+  stageAll(h, "staged").checked = true;
+  stageAll(h, "staged").dispatch("change");
+  stageBulk(h, "staged").dispatch("click");
+  assert.equal(h.calls.at(-1).method, "POST");
+  pickCompare(h, compareBranch);
+  await settle();
+  const requests = h.calls.length;
+  pending.resolve(reply(scopedManifest(mainScope, [{ ...item, staged_status: null }], { revision: "unstaged response" })));
+  await settle();
+  assert.equal(h.$("changes-compare").value, compareBranch);
+  assert.equal(h.$("changes-file-groups").hidden, true);
+  assert.equal(h.evaluate("changesView.list.revision"), compared.revision);
+  assert.equal(h.calls.length, requests);
+  assert.equal(h.rows().length, 1);
+});
+
+test("Changes compare: empty, truncated, binary, and conflict notices keep the read-only presentation", async () => {
+  const binary = file("binary", "image.png", { binary: true, additions: null, deletions: null });
+  const conflict = file("conflict", "merge.txt", { unmerged: true, staged_status: "U", worktree_status: "U" });
+  const list = scopedManifest(mainScope), clipped = comparisonList(scopedManifest(mainScope, [binary, conflict]), { truncated: true, reason: "file limit", conflict_count: 1 });
+  let truncated = false;
+  const h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(truncated ? clipped : comparisonList(list));
+    if (path === comparisonDetailPath(clipped, binary, compareBranch)) return reply(comparisonDiff(clipped, binary, compareBranch, { format: "none", reason: "binary" }));
+  } });
+  await settle();
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.$("changes-list-status").textContent, "No changes compared with " + compareBranch + ".");
+  truncated = true;
+  h.click("changes-refresh");
+  await settle();
+  assert.equal(h.$("changes-count").textContent, "2+");
+  assert.equal(h.$("changes-list-warning").textContent, "File list truncated. file limit");
+  assert.equal(h.$("changes-conflicts").hidden, false);
+  assert.ok(stageAll(h, "staged").closest("[hidden]"));
+  assert.equal(h.rows()[0].children[2].textContent, "Binary");
+  h.rows()[0].dispatch("click");
+  await settle();
+  assert.match(h.$("changes-detail-status").textContent, /Binary file. No text diff/);
+  const requests = h.calls.length;
+  sideRows(h, "conflicts")[0].dispatch("click");
+  assert.equal(h.calls.length, requests);
+  assert.match(h.$("changes-detail-status").textContent, /unresolved merge conflicts/);
+  assert.equal(h.$("changes-diff-side").textContent, "vs " + compareBranch);
+});
+
+test("Changes compare: the labeled native selector participates in the Tab loop and resets after closing", async () => {
+  const list = scopedManifest(mainScope), h = await opened({ list, respond: ({ path }) => {
+    if (path === scopesPath()) return reply(branchCatalog(mainScope));
+    if (path === comparisonListPath(compareBranch, mainScope)) return reply(comparisonList(list));
+  } });
+  await settle();
+  const picker = h.$("changes-compare");
+  assert.equal(picker.tagName, "select");
+  assert.ok(picker.parentNode.children.some((node) => node.tagName === "label" && node.getAttribute("for") === "changes-compare" && node.textContent === "Compare with"));
+  assert.equal(picker.getAttribute("aria-describedby"), "changes-compare-status");
+  assert.match(picker.className, /\bchanges-control\b/);
+  for (let index = 0; index < 40 && h.document.activeElement !== picker; index++) h.key("Tab");
+  assert.equal(h.document.activeElement, picker);
+  assert.equal(h.key("ArrowDown").defaultPrevented, undefined, "native select keyboard handling is preserved");
+  pickCompare(h, compareBranch);
+  await settle();
+  assert.equal(h.document.activeElement, picker);
+  h.click("changes-close");
+  h.flushHistory();
+  h.click("changesbtn");
+  await settle();
+  assert.equal(picker.value, "");
+  assert.equal(h.$("changes-compare-status").hidden, true);
+  assert.equal(h.calls.at(-2).path, listPath());
+});
