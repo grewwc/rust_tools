@@ -11976,7 +11976,9 @@ async function forkSession(targetId) {
 // affected page instead of leaving a hole in its offset-based pagination.
 function forgetDeletedSessionInGroupPages(targetId) {
   for (const [key, page] of [...sessionGroupPages]) {
-    if (page.items.some((item) => item.id === targetId)) sessionGroupPages.delete(key);
+    // A first-page response still in flight does not contain targetId yet, so
+    // drop it too; otherwise its stale rows repaint the deleted session.
+    if (page.loading || page.items.some((item) => item.id === targetId)) sessionGroupPages.delete(key);
   }
 }
 async function deleteSession(targetId, confirmed = false) {
@@ -11989,6 +11991,9 @@ async function deleteSession(targetId, confirmed = false) {
     clearDraft(targetId);
     clearPendingSession(targetId);
     forgetDeletedSessionInGroupPages(targetId);
+    // The global refresh below is asynchronous; keep the deleted row out of
+    // every repaint that an older in-flight response may trigger meanwhile.
+    lastItems = lastItems.filter((item) => item.id !== targetId);
     if (targetId !== sessionId) {
       await loadSessions();
       return;

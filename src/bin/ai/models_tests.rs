@@ -561,21 +561,23 @@ fn platform_changes_model_handle_but_legacy_adapter_handle_still_resolves() {
 }
 
 #[test]
-fn legacy_hy4_flash_free_alias_resolves_to_its_entry() {
-    // The entry was renamed to subq-savant-1.4-free; a config that still names
-    // hy4-flash-free must hit this alias instead of fuzzy-matching a different
-    // free model.
-    let def = super::model_names::find_by_identifier("hy4-flash-free")
-        .expect("hy4-flash-free must remain a migration alias");
-    assert!(
-        def.aliases.iter().any(|alias| alias == "hy4-flash-free"),
-        "the entry reached by hy4-flash-free must declare the migration alias"
-    );
-    assert_eq!(
-        determine_model("hy4-flash-free"),
-        super::model_names::model_handle(def),
-        "the legacy identifier must resolve exactly instead of fuzzy-matching another model"
-    );
+fn legacy_hy4_flash_free_aliases_resolve_to_their_entry() {
+    // The entry was renamed to subq-savant-1.4-free; configs and restored
+    // sessions still name either the short or the full legacy identifier and
+    // must hit this entry instead of fuzzy-matching a different free model.
+    for identifier in ["hy4-flash-free", "hy4-flash-free-opencode"] {
+        let def = super::model_names::find_by_identifier(identifier)
+            .unwrap_or_else(|| panic!("{identifier} must remain a migration alias"));
+        assert!(
+            def.aliases.iter().any(|alias| alias == identifier),
+            "the entry reached by {identifier} must declare the migration alias"
+        );
+        assert_eq!(
+            determine_model(identifier),
+            super::model_names::model_handle(def),
+            "the legacy identifier {identifier} must resolve exactly instead of fuzzy-matching another model"
+        );
+    }
 }
 
 #[test]

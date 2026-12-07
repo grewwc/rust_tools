@@ -3777,14 +3777,6 @@ fn write_sync(
     let sync = git.limited(SYNC_TIME_LIMIT);
     let target = sync_target(sync, &layout.root_directory)?;
     sync_repo_config_safe(sync, &layout.root_directory, &target)?;
-    // Divergence needs a manual merge whichever way the upstream-tracking ref
-    // moves, so report it from cached refs instead of spending a network round
-    // trip that can time out. A missing cached ref falls through to fetch.
-    if let Ok((ahead, behind)) = sync_counts(sync, &layout.root_directory, &target.upstream_ref) {
-        if ahead > 0 && behind > 0 {
-            return Err(Failure::Diverged);
-        }
-    }
     let head = sync_head(sync, &layout.root_directory)?;
     let fetched = sync_fetch(sync, &layout.root_directory, &target)?;
     if fetched.code() != Some(0) {

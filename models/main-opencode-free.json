@@ -1,6 +1,6 @@
 {
   "key": "subq-savant-1.4-free",
-  "aliases": ["hy4-flash-free"],
+  "aliases": ["hy4-flash-free", "hy4-flash-free-opencode"],
   "name": "subq-savant-1.4-free",
   "adapter": "opencode",
   "quality_tier": "standard",

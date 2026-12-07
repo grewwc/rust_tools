@@ -1068,6 +1068,57 @@ test("targeted session delete preserves the open session", async () => {
   assert.equal(vm.runInContext("sessionGroupPages.has('other')", context), true, "unrelated group pages stay cached");
 });
 
+test("deleting a session during a group first-page request drops the stale response", async () => {
+  const forgetStart = script.indexOf("function forgetDeletedSessionInGroupPages(");
+  const deleteStart = script.indexOf("async function deleteSession(", forgetStart);
+  const start = script.indexOf("async function loadSessionGroupPage(");
+  const end = script.indexOf("// Fill each visible group", start);
+  assert.ok(forgetStart >= 0 && deleteStart > forgetStart && start >= 0 && end > start);
+  const connection = { generation: 0 };
+  const state = {
+    connection, items: [], total: null, offset: 0, hasMore: false,
+    loading: false, seq: 0, loaded: false, error: "", epoch: 0,
+  };
+  let resolvePage;
+  const response = new Promise((resolve) => { resolvePage = resolve; });
+  const context = vm.createContext({
+    sessionViewMode: "group", sessionGroupPageEpoch: 0,
+    sessionGroupPages: new Map([["work", state]]),
+    lastItems: [{ id: "deleted" }], sessionId: "open", SESSION_GROUP_PAGE_SIZE: 5,
+    currentSessionConnection: () => connection,
+    sessionGroupPageKey: (id) => id || "",
+    sessionGroupPageRevealed: () => true,
+    renderSessionList: () => {},
+    renderSessionBar: () => {},
+    pollSessionActivity: () => {},
+    sessionGroupId: () => "work",
+    sessionListItem: () => null,
+    observeSessionPage: () => false,
+    mergeSessionPageItems: (items, older) => [...items, ...older.items],
+    sessionPageOlderItems: (items, page) => page.items,
+    sessionPageNextOffset: (offset) => offset + 5,
+    sessionPageHasMore: () => false,
+    fetchSessionGroupPage: () => response,
+  });
+  vm.runInContext(script.slice(forgetStart, deleteStart), context);
+  vm.runInContext(script.slice(start, end), context);
+  const pending = vm.runInContext('loadSessionGroupPage("work")', context);
+  assert.equal(state.loading, true);
+  vm.runInContext('forgetDeletedSessionInGroupPages("deleted")', context);
+  resolvePage({
+    items: [{ id: "deleted" }, { id: "fresh" }],
+    total: 2,
+    pageSize: 5,
+    hasMore: false,
+  });
+  await pending;
+  assert.equal(
+    vm.runInContext("sessionGroupPages.has('work')", context),
+    false,
+    "the deleted session's stale first-page response must not be reinserted",
+  );
+});
+
 test("screenshot display and inline formulas preserve their exact TeX", () => {
   const { render } = harness();
   const formula = String.raw`0.999\ldots := \lim_{n\to\infty} S_n,\quad S_n = \underbrace{0.99\ldots9}_{n\text{个}} = 1 - 10^{-n}`;

@@ -4443,7 +4443,7 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
 }
 
 #[tokio::test]
-async fn changes_sync_reports_cached_divergence_without_fetching() {
+async fn changes_sync_trusts_fetched_refs_over_stale_cached_divergence() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "one\n");
     fixture.commit_named("initial");
@@ -4454,38 +4454,56 @@ async fn changes_sync_reports_cached_divergence_without_fetching() {
     Fixture::git_at(
         &fixture.scratch.0,
         &[("GIT_ALLOW_PROTOCOL", "file")],
-        &[
-            "clone",
-            "--quiet",
-            remote.to_str().unwrap(),
-            peer.to_str().unwrap(),
-        ],
+        &["clone", "--quiet", remote.to_str().unwrap(), peer.to_str().unwrap()],
     );
     fs::write(peer.join("note.txt"), "peer\n").unwrap();
     Fixture::git_at(&peer, &[], &["add", "note.txt"]);
     Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
     Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
 
+    fixture.git_remote(&["fetch", "--quiet"]);
+    let cached = fixture.oid("refs/remotes/origin/main");
+    fixture.file("note.txt", "local\n");
+    let local = fixture.commit_named("local");
+    assert_ne!(cached, local);
+
+    // The remote merges the local commit into the peer head, so fetching can
+    // fast-forward. Rewind the cached remote-tracking ref afterwards to keep
+    // the pre-fetch snapshot divergent.
+    let tree = fixture.oid("HEAD^{tree}");
+    let pushed = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &local,
+            "-p",
+            &cached,
+            "-m",
+            "remote merge",
+        ],
+    );
+    let merged = as_git_str(trimmed_line(&pushed)).unwrap().to_owned();
     Fixture::git_at(
         &fixture.repo,
         &[("GIT_ALLOW_PROTOCOL", "file")],
-        &["fetch", "--quiet"],
+        &["push", "--quiet", "origin", &format!("{merged}:main")],
     );
-    fixture.file("note.txt", "local\n");
-    fixture.commit_named("local");
-
-    let missing = fixture.scratch.0.join("missing-remote");
     Fixture::git_at(
         &fixture.repo,
         &[],
-        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        &["update-ref", "refs/remotes/origin/main", &cached],
     );
+
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
     let (status, body) = fixture
         .sync(inventory["revision"].as_str().unwrap())
         .await;
-    assert_eq!(status, StatusCode::CONFLICT, "{body}");
-    assert_eq!(body["code"], "diverged", "{body}");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pulled", "{body}");
+    assert_eq!(fixture.oid("HEAD"), merged);
 }
 
 #[tokio::test]
