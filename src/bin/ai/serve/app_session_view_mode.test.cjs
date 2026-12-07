@@ -280,3 +280,50 @@ test("explicit hidden-group Open leaves list mode before issuing a group request
   assert.ok(h.row("hidden-session"));
   assert.ok(requests(h).some((request) => request.searchParams.get("group") === "hidden"));
 });
+
+test("group view preloads about five sessions per group and pages each group independently", async () => {
+  const older = Array.from({ length: 3 }, (_, index) => ({ id: "conc-" + index, summary: "Conciliator " + index, group_id: "conciliator", size_bytes: 1024 }));
+  const newer = Array.from({ length: 20 }, (_, index) => ({ id: "work-" + index, summary: "Work " + index, group_id: "work", size_bytes: 1024 }));
+  const all = [...older, ...newer];
+  const h = await setup({
+    items: all,
+    cachedItems: [],
+    sid: "work-0",
+    groups: [
+      { id: "conciliator", name: "Conciliator", order: 0, pinned: true },
+      { id: "work", name: "Work", order: 1, pinned: true },
+    ],
+    assignments: Object.fromEntries(all.map((item) => [item.id, item.group_id])),
+  });
+  await h.context.loadSessions();
+  await settle();
+  const names = () => plain(heads(h).map((head) => head.querySelector(".session-group-name").textContent));
+  const toggleFor = (name) => heads(h).find((head) => head.querySelector(".session-group-name").textContent === name).querySelector(".session-group-toggle");
+  const moreFor = (name) => heads(h).find((head) => head.querySelector(".session-group-name").textContent === name).querySelector(".session-group-more");
+  assert.equal(h.context.lastItems.length, 13, "the global page keeps its twelve newest rows plus the open session");
+  assert.ok(!h.context.lastItems.some((item) => item.id.startsWith("conc-")), "older group rows stay outside the global page");
+  assert.deepEqual(names(), ["Conciliator", "Work", "Unassigned"], "a group older than the global page is still listed");
+  assert.ok(requests(h).some((request) => request.searchParams.get("group") === "conciliator" && request.searchParams.get("limit") === "5"), "a group outside the global page preloads its own short page");
+  assert.ok(requests(h).some((request) => request.searchParams.get("group") === "work" && request.searchParams.get("limit") === "5"));
+  const groupRequests = () => plain(requests(h).filter((request) => request.searchParams.has("group")).map((request) => [request.searchParams.get("group"), request.searchParams.get("offset")]));
+  assert.deepEqual(groupRequests(), [["conciliator", "0"], ["work", "0"]]);
+  assert.equal(h.row("conc-0").hidden, true, "groups without the open session stay collapsed by default");
+  await h.dispatch(toggleFor("Conciliator"), "click").done;
+  await settle();
+  assert.equal(h.row("conc-0").hidden, false, "expanding the group reveals its preloaded sessions");
+  assert.equal(plain(h.elements.sesslist.querySelectorAll("[data-session-id]").filter((row) => row.dataset.sessionId.startsWith("conc-")).length), 3, "a group with fewer than five sessions shows all of them");
+  assert.equal(h.row("work-19").hidden, false);
+  assert.equal(h.row("work-15").hidden, false);
+  assert.equal(h.row("work-14"), undefined, "the default group page stops after five sessions");
+  assert.equal(h.row("work-0").hidden, false, "the open session is kept even outside the newest five");
+  assert.equal(h.elements.sesslist.children.filter((child) => child.className === "session-more" && child.textContent.includes("Load more sessions")).length, 0, "group view pages inside each group");
+  await h.dispatch(moreFor("Work"), "click").done;
+  await settle();
+  await h.dispatch(moreFor("Work"), "click").done;
+  await settle();
+  assert.ok(h.row("work-5"), "the group pager appends five more sessions per click");
+  assert.equal(h.row("work-4"), undefined, "two more pages do not exhaust a twenty-session group");
+  assert.deepEqual(groupRequests(), [
+    ["conciliator", "0"], ["work", "0"], ["work", "5"], ["work", "10"],
+  ]);
+});

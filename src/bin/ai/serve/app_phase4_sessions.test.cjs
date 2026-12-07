@@ -176,6 +176,7 @@ test("creation blocks duplicate taps and restores controls after a failed reques
 
 test("load more shows progress without duplicating requests and recovers after failure", async () => {
   const h = harness();
+  h.context.setSessionViewMode("list");
   setPager(h, { total: 40, offset: 12, hasMore: true });
   h.context.renderSessionList(h.context.lastItems);
   let reject, requests = 0;
@@ -555,6 +556,7 @@ test("older-page merge keeps loaded records first and retains duplicates within 
 
 test("an all-known older page updates the rendered pager without replacing the list", async () => {
   const h = harness(), items = h.context.lastItems, row = h.elements.sesslist.children[0];
+  h.context.setSessionViewMode("list");
   setPager(h, { total: 40, offset: 12, hasMore: true });
   h.elements.sesslist.scrollTop = 77;
   installResponse(h, items, { "x-sessions-total": "40", "x-sessions-page-size": "12" });

@@ -358,7 +358,7 @@ test("archived RUNNING shortcuts include and select the off-page target without 
   assert.equal(request.searchParams.get("group"), target.group_id);
   assert.equal(request.searchParams.get("include"), target.id);
   assert.equal(request.searchParams.get("archived"), "include");
-  assert.equal(request.searchParams.get("limit"), "12");
+  assert.equal(request.searchParams.get("limit"), "5");
   assert.equal(request.searchParams.get("offset"), "0");
   assert.equal(h.context.sessionId, target.id);
   assert.equal(h.context.currentSessionGroupId(), target.group_id);
@@ -367,7 +367,7 @@ test("archived RUNNING shortcuts include and select the off-page target without 
   assert.equal(h.elements.sessiongroupdialog.hidden, true);
   assert.equal(h.elements.sessiongrouperror.textContent, "");
   assert.deepEqual(globalState(h), before);
-  assert.equal(run(h, "sessionGroupPages.size"), 0, "shortcut metadata does not create or advance a group page");
+  assert.equal(run(h, "sessionGroupPages.has(sessionGroupPageKey('hidden/group'))"), false, "shortcut metadata does not create or advance the hidden group's page");
 });
 
 test("temporary Open fetches the group's own first and second pages without changing the global cursor", async () => {
@@ -379,27 +379,28 @@ test("temporary Open fetches the group's own first and second pages without chan
   await h.context.openSessionGroupManager("hidden");
   await click(h, managerRows(h)[0], "Open");
   assert.ok(h.row("group-24"));
-  assert.equal(pageState(h).items.length, 12);
+  assert.equal(pageState(h).items.length, 5);
   assert.equal(pageState(h).total, 25);
-  assert.equal(pageState(h).offset, 12);
+  assert.equal(pageState(h).offset, 5);
   assert.equal(pageState(h).hasMore, true);
-  const first = groupPageRequests(h)[0];
+  const first = groupPageRequests(h).find((request) => request.searchParams.get("group") === "hidden/group");
   assert.equal(first.searchParams.get("group"), "hidden/group");
   assert.equal(first.searchParams.get("group_id"), null);
   assert.equal(first.searchParams.get("newest"), "true");
   assert.equal(first.searchParams.get("archived"), "exclude");
-  assert.equal(first.searchParams.get("limit"), "12");
+  assert.equal(first.searchParams.get("limit"), "5");
   assert.equal(first.searchParams.get("offset"), "0");
   await click(h, h.elements.sesslist, "Load more in Old Work");
-  assert.ok(h.row("group-1"));
-  assert.equal(pageState(h).items.length, 24);
-  assert.equal(pageState(h).offset, 24);
-  assert.equal(groupPageRequests(h)[1].searchParams.get("offset"), "12");
+  assert.ok(h.row("group-15"));
+  assert.equal(pageState(h).items.length, 10);
+  assert.equal(pageState(h).offset, 10);
+  assert.equal(groupPageRequests(h).filter((request) => request.searchParams.get("group") === "hidden/group").at(-1).searchParams.get("offset"), "5");
   assert.deepEqual(globalState(h), before);
   assert.deepEqual(plain([...h.stored]), storageBefore);
   assert.equal(h.requests.some((request) => request.method === "PATCH"), false);
   assert.equal(h.requests.filter((request) => request.path === "/sessions" && !request.searchParams.has("group")).length, 0);
-  await click(h, h.elements.sesslist, "Load more in Old Work");
+  while (pageState(h).hasMore) await click(h, h.elements.sesslist, "Load more in Old Work");
+  assert.ok(h.row("group-1"));
   assert.equal(pageState(h).offset, 25);
   assert.equal(pageState(h).hasMore, false);
   run(h, "resetTemporarySessionGroups(); renderSessionList(lastItems)");
@@ -412,26 +413,31 @@ test("visible group paging loads older group rows without moving the global curs
   const work = Array.from({ length: 25 }, (_, i) => ({ id: "work-" + i, summary: "Work " + i, group_id: "visible", size_bytes: 1024 }));
   const h = await setup({ items: [...work, items()[2]], cachedItems: [work[24], work[23], work[22], items()[2]] });
   run(h, "sessionsTotal = 26; sessionsPageOffset = 4; sessionsHasMore = true");
+  await h.context.loadSessionGroupPage("visible", false);
+  await settle();
   h.context.renderSessionList(h.context.lastItems);
   assert.equal(h.row("work-13"), undefined);
   const before = globalState(h);
+  const preloaded = groupPageRequests(h).at(-1);
+  assert.equal(preloaded.searchParams.get("group"), "visible");
+  assert.equal(preloaded.searchParams.get("offset"), "0");
+  assert.equal(preloaded.searchParams.get("limit"), "5");
+  assert.equal(pageState(h, "visible").offset, 5);
 
   await click(h, h.elements.sesslist, "More");
   await settle();
-  const first = groupPageRequests(h).at(-1);
-  assert.equal(first.searchParams.get("group"), "visible");
-  assert.equal(first.searchParams.get("offset"), "0");
-  assert.equal(first.searchParams.get("limit"), "12");
-  assert.ok(h.row("work-13"));
-  assert.equal(pageState(h, "visible").offset, 12);
+  assert.ok(h.row("work-15"));
+  assert.equal(h.row("work-14"), undefined);
+  assert.equal(pageState(h, "visible").offset, 10);
   assert.equal(pageState(h, "visible").hasMore, true);
   assert.deepEqual(globalState(h), before);
 
   await click(h, h.elements.sesslist, "More");
   await settle();
-  assert.equal(groupPageRequests(h).at(-1).searchParams.get("offset"), "12");
-  assert.ok(h.row("work-1"));
-  assert.equal(pageState(h, "visible").offset, 24);
+  assert.equal(groupPageRequests(h).at(-1).searchParams.get("offset"), "10");
+  assert.ok(h.row("work-13"));
+  assert.equal(h.row("work-9"), undefined);
+  assert.equal(pageState(h, "visible").offset, 15);
   assert.deepEqual(globalState(h), before);
 });
 

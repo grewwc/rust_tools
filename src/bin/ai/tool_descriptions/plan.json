@@ -33,7 +33,7 @@
             },
             "delegate": {
               "type": "boolean",
-              "description": "Whether a subagent should do this step. true for substantive bounded work; keep trivial work and final review in the parent unless an active skill requires delegation."
+              "description": "Whether a subagent should do this step.\nWhen no active skill requires delegation, delegate a distinct, bounded goal only if expected latency or context-isolation benefit outweighs handoff overhead. Keep work in the parent when net benefit is marginal or uncertain — unless an active skill requires delegation."
             }
           },
           "required": [

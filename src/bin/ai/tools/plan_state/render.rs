@@ -374,21 +374,25 @@ fn render_status_suffix(status: StepStatus, note: Option<&str>) -> String {
 
 /// Delegation/parallel orchestration hint copy (operation suggestions visible to the model),
 /// separate from structural plan rendering. Delegated steps get spawning and collection
-/// advice; without delegation, it suggests proceeding but considering delegation.
+/// advice; without delegation, the schema's net-benefit policy still governs.
 fn delegation_guidance(
     delegated: usize,
     parallel_delegated: usize,
     serial_delegated: usize,
 ) -> String {
     if delegated == 0 {
-        return " Proceed to execute, but reconsider: any substantive step with real intermediate reads or commands is usually better delegated to a subagent (cleaner, focused context); keep only trivial single-tool steps and final review in the parent."
-            .to_string();
+        return format!(
+            " Proceed to execute only if active skill delegation requirements are met; otherwise reconsider. {}",
+            super::delegation_policy()
+        );
     }
     let mut s = String::new();
     if parallel_delegated >= 2 {
         s.push_str(" Launch the parallel delegated steps concurrently via task_spawn, then collect with a single task_wait.");
     } else if parallel_delegated == 1 && serial_delegated == 0 {
-        s.push_str(" Spawn the single delegated step via task_spawn, then collect it with task_wait.");
+        s.push_str(
+            " Spawn the single delegated step via task_spawn, then collect it with task_wait.",
+        );
     } else if parallel_delegated == 1 {
         s.push_str(" Spawn the single parallel delegated step via task_spawn while you run the serial ones, then collect it with task_wait.");
     }
@@ -411,13 +415,21 @@ mod tests {
         let mut state = PlanState::build("Fix X", raw.as_array().unwrap(), None).unwrap();
         state.apply_update(1, StepStatus::Done, None).unwrap();
         let carried = state.render_carried_context("/tmp/s.assets/plan-state.json");
-        assert!(carried.starts_with("[active-plan]\n"), "pair replacement keys off this header");
+        assert!(
+            carried.starts_with("[active-plan]\n"),
+            "pair replacement keys off this header"
+        );
         assert!(is_carried_plan_context(&carried));
         assert!(carried.contains("Plan: Fix X"));
         assert!(carried.contains("/tmp/s.assets/plan-state.json"));
-        assert!(!carried.contains("Patch the bug"), "carried context must not list steps");
+        assert!(
+            !carried.contains("Patch the bug"),
+            "carried context must not list steps"
+        );
         assert!(carried.chars().count() < 800, "{}", carried.chars().count());
-        assert!(!is_carried_plan_context(&state.render_active_context(4_096)));
+        assert!(!is_carried_plan_context(
+            &state.render_active_context(4_096)
+        ));
     }
 
     #[test]

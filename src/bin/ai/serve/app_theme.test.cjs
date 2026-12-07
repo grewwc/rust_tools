@@ -447,6 +447,13 @@ test("light surfaces keep their page, panel and readable field hierarchy at ever
   });
 });
 
+test("light keeps the composer footer below the prompt like dark and eye-care", () => {
+  const shared = style.slice(0, style.indexOf("@media (min-width:701px)"));
+  assert.equal(ruleValues(shared, "#ovrwrap").order, "1", "the footer follows the composer in the shared shell");
+  assert.equal(ruleValues(shared, ':root[data-theme="light"] #ovrwrap').order, undefined,
+    "light must not move the model controls above the composer");
+});
+
 test("desktop light surfaces have low saturation and a distinct canvas from eye-care", () => {
   const desktop = desktopMediaQueries()[0].body;
   const light = { ...tokenValues(tokenBlock(PALETTES.light)), ...tokenValues(tokenBlock(PALETTES.light, desktop)) };
@@ -612,7 +619,7 @@ test("desktop light surfaces soften without losing activity and keyboard focus c
   assert.deepEqual(ruleValues(desktop, light + '#sessions'), { "border-right-color": "var(--card-edge)" });
   for (const selector of ["#promptnav", "#ovrwrap"]) {
     assert.deepEqual(ruleValues(desktop, light + selector), selector === "#ovrwrap"
-      ? { "border-top-color": "var(--card-edge)", order: "0", padding: "10px 24px 4px" }
+      ? { "border-top-color": "var(--card-edge)", padding: "10px 24px 4px" }
       : { "border-top-color": "var(--card-edge)" });
   }
   assert.deepEqual(ruleValues(desktop, light + '#prompt'), {
@@ -642,7 +649,7 @@ test("desktop themes share a lightly inset content width and light top separator
   for (const selector of ["#msgwrap", "#ovrwrap", "#sidequeue", "#composer"]) {
     for (const [theme, root] of Object.entries(PALETTES)) {
       const expected = theme === "light" ? (selector === "#ovrwrap"
-        ? { "border-top-color": "var(--card-edge)", order: "0", padding: "10px 24px 4px" }
+        ? { "border-top-color": "var(--card-edge)", padding: "10px 24px 4px" }
         : selector === "#composer" ? { padding: "8px 24px 20px" } : {}) : {};
       const scope = root.replace(/\s*\{$/, "");
       assert.deepEqual(ruleValues(desktop, scope + " " + selector), expected, theme + " inherits the shared content width");

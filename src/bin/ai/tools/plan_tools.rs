@@ -80,6 +80,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn plan_delegation_schema_requires_net_benefit() {
+        let schema: Value = serde_json::from_str(include_str!("../tool_descriptions/plan.json"))
+            .expect("valid built-in plan schema");
+        let description = schema["parameters"]["properties"]["steps"]["items"]["properties"]
+            ["delegate"]["description"]
+            .as_str()
+            .expect("delegate field guidance");
+        assert!(description.contains("When no active skill requires delegation"));
+        assert!(description.contains("distinct, bounded goal"));
+        assert!(description.contains("benefit outweighs handoff overhead"));
+        assert!(description.contains("net benefit is marginal or uncertain"));
+        assert!(description.contains("unless an active skill requires delegation"));
+        assert!(!description.contains("true for substantive bounded work"));
+        assert!(
+            description.chars().count() < 350,
+            "compact field guidance: {description}"
+        );
+    }
+
+    #[test]
+    fn plan_delegation_zero_serial_reads_uses_schema_policy() {
+        let schema: Value = serde_json::from_str(include_str!("../tool_descriptions/plan.json"))
+            .expect("valid built-in plan schema");
+        let description = schema["parameters"]["properties"]["steps"]["items"]["properties"]
+            ["delegate"]["description"]
+            .as_str()
+            .expect("delegate field guidance");
+        let policy = description
+            .split_once('\n')
+            .map_or(description, |(_, policy)| policy);
+        let result = execute_plan(&serde_json::json!({
+            "summary": "Serial shared discovery with uncertain handoff benefit",
+            "steps": [
+                {"step": 1, "action": "Read file A", "tool": "read_file", "delegate": false},
+                {"step": 2, "action": "Read file B using A", "tool": "read_file", "delegate": false},
+                {"step": 3, "action": "Check the result", "tool": "execute_command", "delegate": false}
+            ]
+        })).unwrap();
+        assert!(
+            result.contains(policy),
+            "zero-delegate output must use the schema policy: {result}"
+        );
+        assert!(result.contains("benefit outweighs handoff overhead"));
+        assert!(result.contains("net benefit is marginal or uncertain"));
+        assert!(result.contains("only if active skill delegation requirements are met"));
+        let footer = result.split_once("step(s) planned.").unwrap().1;
+        assert!(
+            footer.chars().count() < 450,
+            "compact zero-delegate footer: {footer}"
+        );
+        assert!(!result.contains("usually better delegated"));
+        assert!(!result.contains("task_spawn"));
+        assert!(!result.contains("[delegate]"));
+    }
+
+    #[test]
     fn test_plan_basic() {
         let args = serde_json::json!({
             "steps": [
@@ -186,8 +242,8 @@ mod tests {
 
     #[test]
     fn test_plan_no_delegate_no_parallel_advises_proceed_to_execute() {
-        // Zero delegated steps: guidance falls back to "Proceed to execute." but nudges
-        // the model to reconsider delegating substantive steps.
+        // Zero delegated steps: proceed only when active skill requirements are met;
+        // ordinary-mode reconsideration still uses the net-benefit threshold.
         let args = serde_json::json!({
             "summary": "Sequential read then patch",
             "steps": [

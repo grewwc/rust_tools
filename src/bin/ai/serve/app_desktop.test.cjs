@@ -1283,7 +1283,7 @@ test("completed execution groups add vertical breathing room without changing th
     "base and desktop spacing stay intact while the phone uses a compact gap");
 });
 
-test("desktop light restores baseline composer order while other themes and phone retain input-first order", () => {
+test("desktop light keeps the same composer order as dark and eye-care while preserving light spacing", () => {
   for (const id of ["ovrwrap", "sidequeue", "composer"]) {
     assert.equal(shellPathTo(id).at(-2).id, "chat", id + " remains a direct child of the chat column");
   }
@@ -1293,26 +1293,26 @@ test("desktop light restores baseline composer order while other themes and phon
   for (const width of [390, 700, 701, 1024, 1148, 1280]) {
     const phone = width <= 700;
     for (const theme of ["light", "dark", "warm"]) {
-    const restored = !phone && theme === "light";
+    const lightDesktop = !phone && theme === "light";
     const rule = (selector) => ({ ...responsiveRule(selector, phone),
-      ...(restored ? cssRule(desktopCss, ':root[data-theme="light"] ' + selector) : {}),
+      ...(lightDesktop ? cssRule(desktopCss, ':root[data-theme="light"] ' + selector) : {}),
       ...(!phone && width <= 1100 ? cssRule(narrowCss, selector) : {}) });
     assert.equal(rule("#chat").display, "flex");
     assert.equal(rule("#chat")["flex-direction"], "column");
     assert.equal(rule("#ovrwrap").display, phone ? "block" : "grid",
       "override controls form a flex item at " + width + "px");
-    assert.equal(rule("#ovrwrap").order, restored ? "0" : "1", theme + " override order at " + width + "px");
+    assert.equal(rule("#ovrwrap").order, "1", theme + " override order at " + width + "px");
     const sourceOrder = ["ovrwrap", "sidequeue", "composer"];
     const visualOrder = [...sourceOrder].sort((a, b) => Number(rule("#" + a).order || 0) - Number(rule("#" + b).order || 0));
-    assert.deepEqual(visualOrder, restored ? ["ovrwrap", "sidequeue", "composer"] : ["sidequeue", "composer", "ovrwrap"],
+    assert.deepEqual(visualOrder, ["sidequeue", "composer", "ovrwrap"],
       "pending notes remain above the input at " + width + "px");
     if (phone) {
       assert.equal(rule("#composer").padding, "6px 8px");
       assert.equal(rule("#ovrwrap")["padding-bottom"], "env(safe-area-inset-bottom)",
         "the lower controls reserve the phone safe area");
     } else {
-      assert.equal(rule("#composer").padding, restored ? "8px 24px 20px" : "10px 24px 8px");
-      assert.equal(rule("#ovrwrap").padding, restored ? "10px 24px 4px" : "4px 24px 20px");
+      assert.equal(rule("#composer").padding, lightDesktop ? "8px 24px 20px" : "10px 24px 8px");
+      assert.equal(rule("#ovrwrap").padding, lightDesktop ? "10px 24px 4px" : "4px 24px 20px");
     }
   }
   }

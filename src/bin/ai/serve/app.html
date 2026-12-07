@@ -1133,7 +1133,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   /* Light-theme shell overrides set spacing and visual order without moving DOM nodes.
      The positioned composer anchors the command completion menu. */
   :root[data-theme="light"] body { font-weight:400; }
-  :root[data-theme="light"] #ovrwrap { order:0; padding:10px 24px 4px; }
+  :root[data-theme="light"] #ovrwrap { padding:10px 24px 4px; }
   :root[data-theme="light"] #composer { padding:8px 24px 20px; }
   /* Light-theme answer cards use a thin border without changing other themes. */
   :root[data-theme="light"] .msg.asst.md:not(.pending):not(.err):not(.git-output) {
@@ -12010,6 +12010,7 @@ function setSessionViewMode(mode) {
   if (next === "list") resetTemporarySessionGroups();
   syncSessionCreationControls();
   renderSessionList(lastItems);
+  if (next === "group" && typeof preloadSessionGroupPages === "function") void preloadSessionGroupPages();
 }
 function sessionMarkedFilter() {
   return sessMarkedOnly && !isPhoneLayout();
@@ -12189,6 +12190,7 @@ async function loadSessionGroups({ timeoutMs = 0 } = {}) {
     sessionGroupAssignments = result.assignments && typeof result.assignments === "object" && !Array.isArray(result.assignments)
       ? result.assignments : {};
     renderSessionList(lastItems);
+    if (typeof preloadSessionGroupPages === "function") void preloadSessionGroupPages();
     void pollSessionGroupActivity(true);
     return true;
   } catch (e) {
@@ -12323,7 +12325,14 @@ function appendSessionGroupHeader(ul, group, items) {
   more.setAttribute("aria-label", "Load more sessions in " + (group?.name || "Unassigned"));
   if (group && !group.hidden) {
     more.hidden = false;
-    more.onclick = (event) => { event.stopPropagation(); loadSessionGroupPage(id, false); };
+    more.onclick = (event) => {
+      event.stopPropagation();
+      // A group whose sessions are all older than the global window starts
+      // collapsed with no rows; the first fetched page must be visible.
+      if (toggle.getAttribute("aria-expanded") === "false") toggleGroup();
+      const state = sessionGroupPages.get(sessionGroupPageKey(id));
+      loadSessionGroupPage(id, !!state?.loaded && state.hasMore);
+    };
   } else {
     more.onclick = (event) => event.stopPropagation();
   }
@@ -12531,13 +12540,13 @@ async function openHiddenSessionGroup(group) {
   header?.toggle.focus();
 }
 async function fetchSessionGroupPage(id, offset, include = null, archived = sessionArchiveFilter()) {
-  let path = "/sessions?group=" + encodeURIComponent(id || "unassigned") + "&newest=true&archived=" + archived + "&limit=" + SESSION_PAGE_SIZE + "&offset=" + offset;
+  let path = "/sessions?group=" + encodeURIComponent(id || "unassigned") + "&newest=true&archived=" + archived + "&limit=" + SESSION_GROUP_PAGE_SIZE + "&offset=" + offset;
   if (include) path += "&include=" + encodeURIComponent(include);
   const response = await api(path);
   const items = await response.json();
   if (!Array.isArray(items)) throw new Error("Invalid group sessions response");
   const header = (name) => response.headers?.get?.(name) ?? null;
-  return sessionPageProjection(items, header("x-sessions-total"), header("x-sessions-page-size"), SESSION_PAGE_SIZE);
+  return sessionPageProjection(items, header("x-sessions-total"), header("x-sessions-page-size"), SESSION_GROUP_PAGE_SIZE);
 }
 async function loadSessionGroupPage(id, more = false) {
   if (sessionViewMode !== "group") return;
@@ -12558,13 +12567,16 @@ async function loadSessionGroupPage(id, more = false) {
   try {
     const offset = more ? state.offset : 0;
     const generation = ++connection.generation;
-    const page = await fetchSessionGroupPage(id, offset);
+    // Keep the open session listed even when newer rows fill the group page.
+    const include = !more && sessionId && typeof sessionGroupId === "function"
+      && sessionGroupId(sessionListItem(sessionId) || { id: sessionId }) === id ? sessionId : null;
+    const page = await fetchSessionGroupPage(id, offset, include);
     if (!current()) return;
     const repaint = observeSessionPage(page.items, connection, generation);
     state.items = more ? mergeSessionPageItems(state.items, sessionPageOlderItems(state.items, page)) : page.items;
     state.total = page.total;
     state.offset = sessionPageNextOffset(offset, page.pageSize);
-    state.hasMore = sessionPageHasMore(state.offset, state.total, page, SESSION_PAGE_SIZE);
+    state.hasMore = sessionPageHasMore(state.offset, state.total, page, SESSION_GROUP_PAGE_SIZE);
     state.loaded = true;
     if (repaint) renderSessionBar();
   } catch (e) {
@@ -12573,6 +12585,22 @@ async function loadSessionGroupPage(id, more = false) {
     if (state.seq === seq) state.loading = false;
     if (current()) { renderSessionList(lastItems); void pollSessionActivity(); }
   }
+}
+// Fill each visible group with its first short page so the default sidebar
+// shows roughly the same number of sessions per group, not whatever the
+// global newest page happened to contain.
+function preloadSessionGroupPages() {
+  if (typeof sessionGroups === "undefined" || typeof sessionGroupAssignments === "undefined") return [];
+  if (sessionViewMode !== "group" || sessFilter.trim() || sessionMarkedFilter() || sessArchivedOnly) return [];
+  const assigned = new Set(Object.values(sessionGroupAssignments));
+  const pending = [];
+  for (const group of orderedSessionGroups()) {
+    if (group.hidden || !assigned.has(group.id) || !sessionGroupVisible(group)) continue;
+    const state = sessionGroupPages.get(sessionGroupPageKey(group.id));
+    if (state && (state.loaded || state.loading || state.error)) continue;
+    pending.push(loadSessionGroupPage(group.id, false));
+  }
+  return pending;
 }
 function appendSessionGroupPageControl(ul, id) {
   const state = sessionGroupPages.get(sessionGroupPageKey(id));
@@ -12610,6 +12638,7 @@ function appendSessionGroupPageControl(ul, id) {
   button.setAttribute("aria-busy", String(!!state?.loading));
   button.onclick = () => loadSessionGroupPage(id, !!state?.loaded && state.hasMore);
   row.appendChild(button);
+  if (header?.toggle) row.hidden = header.toggle.getAttribute("aria-expanded") === "false";
   ul.appendChild(row);
   sessionGroupHeaders.get(id)?.rows.push(row);
 }
@@ -13167,11 +13196,18 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
   else if (shown.length || (!markedOnly && !sessArchivedOnly)) {
     const buckets = new Map([...orderedSessionGroups().filter(sessionGroupVisible).map((group) => [group.id, { group, items: [] }]), [null, { group: null, items: [] }]]);
     for (const s of shown) buckets.get(sessionGroupId(s))?.items.push(s);
+    const assignedGroups = new Set(Object.values(sessionGroupAssignments));
     for (const [groupId, bucket] of buckets) {
-      if (!bucket.items.length && (groupId !== null || markedOnly || sessArchivedOnly) && !sessionGroupTemporaryOpen.has(sessionGroupTemporaryKey(groupId))) continue;
+      const page = sessionGroupPages.get(sessionGroupPageKey(groupId));
+      const pageBusy = !!page && (page.loading || !!page.error);
+      // Assignments prove a group has sessions even when they are all older
+      // than the loaded global window, so keep its header discoverable and
+      // let the header's pager fetch them.
+      const assignedHeader = groupId !== null && !markedOnly && !sessArchivedOnly && assignedGroups.has(groupId);
+      if (!bucket.items.length && !pageBusy && !assignedHeader && (groupId !== null || markedOnly || sessArchivedOnly) && !sessionGroupTemporaryOpen.has(sessionGroupTemporaryKey(groupId))) continue;
       entries.push(bucket);
       for (const s of bucket.items) entries.push({ s, groupId });
-      if (groupId !== null && sessionGroupPageRevealed(groupId)) entries.push({ pageControl: true, groupId });
+      if (!markedOnly && !sessArchivedOnly && sessionGroupPageRevealed(groupId)) entries.push({ pageControl: true, groupId });
     }
   }
   for (const entry of entries) {
@@ -13325,7 +13361,9 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
     if (sessionsHasMore) empty.textContent += "（已加载范围内）";
     ul.appendChild(empty);
   }
-  if (sessionsHasMore) {
+  // Group view pages inside each group: a global page is authoritative only
+  // for groups without their own page and would discard loaded group rows.
+  if (sessionsHasMore && (q || !grouped || markedOnly || sessArchivedOnly)) {
     const more = document.createElement("li"), button = document.createElement("button");
     more.className = "session-more";
     button.type = "button";
@@ -13426,6 +13464,9 @@ function startRename(li, s) {
 let sessionsLoadSeq = 0;
 let sessionListConnection = currentSessionConnection();
 const SESSION_PAGE_SIZE = 12;
+// Group view shows a short first page per group so every group is represented
+// without one busy group consuming the global page.
+const SESSION_GROUP_PAGE_SIZE = 5;
 const SESSION_SEARCH_DELAY_MS = 250;
 let selectedSessionMetadata = null;
 let selectedSessionMetadataConnection = null;
@@ -13735,6 +13776,7 @@ async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHyd
   renderSessionList(items, undefined, {
     followNewest: !query && !markedOnly && (!sessionId || items[0]?.id === sessionId),
   });
+  if (typeof preloadSessionGroupPages === "function") void preloadSessionGroupPages();
   renderSessionBar();
   void pollSessionActivity();
   if (hydrate && !deferHydration) {

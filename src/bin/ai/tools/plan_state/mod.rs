@@ -18,6 +18,21 @@ pub(crate) use store::{
 
 use serde_json::Value;
 
+/// The built-in plan schema owns the compact delegation threshold shared with
+/// plan output. User metadata overrides remain tool-local.
+pub(crate) fn delegation_policy() -> &'static str {
+    static SCHEMA: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let schema = SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("../../tool_descriptions/plan.json"))
+            .expect("valid built-in plan schema")
+    });
+    schema["parameters"]["properties"]["steps"]["items"]["properties"]["delegate"]["description"]
+        .as_str()
+        .and_then(|description| description.split_once('\n'))
+        .map(|(_, policy)| policy)
+        .expect("built-in delegate description has a field label followed by its policy")
+}
+
 use crate::ai::tools::common::{
     ToolDisplayConfig, ToolDisplayRegistration, ToolHistoryPolicy, ToolHistoryPolicyRegistration,
     ToolLossyCompressPolicy, ToolPrunePolicy, ToolRegistration, ToolSpec,
