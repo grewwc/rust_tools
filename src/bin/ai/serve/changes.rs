@@ -95,6 +95,14 @@ pub(super) fn routes(app: Router<ServeState>) -> Router<ServeState> {
             "/sessions/{id}/changes/commits/{commit_id}",
             get(commit_change),
         )
+        .route(
+            "/sessions/{id}/changes/commits/{commit_id}/files",
+            get(commit_files),
+        )
+        .route(
+            "/sessions/{id}/changes/commits/{commit_id}/files/{file_id}",
+            get(commit_file),
+        )
         .route("/sessions/{id}/commit", post(create_commit))
 }
 
@@ -251,6 +259,15 @@ enum CommitRequest {
     Detail {
         commit_id: String,
     },
+    Files {
+        commit_id: String,
+        limit: usize,
+        after: Option<String>,
+    },
+    File {
+        commit_id: String,
+        file_id: String,
+    },
 }
 
 type CommitQuery = ParsedQuery<Vec<(String, String)>>;
@@ -289,6 +306,47 @@ fn commit_selection(
         None => CommitRequest::History {
             limit: limit.unwrap_or(COMMIT_PAGE_DEFAULT),
             before,
+        },
+    };
+    Ok((Selection::new(scope, dir)?, request))
+}
+
+fn commit_files_selection(
+    query: CommitQuery,
+    commit_id: String,
+    file_id: Option<String>,
+) -> Result<(Selection, CommitRequest)> {
+    let Query(query) = query.map_err(|_| Failure::CommitQuery)?;
+    let mut scope = None;
+    let mut dir = None;
+    let mut limit = None;
+    let mut after = None;
+    for (key, value) in query {
+        match key.as_str() {
+            "scope" if scope.is_none() => scope = Some(value),
+            "scope" => return Err(Failure::UnknownScope),
+            "dir" if dir.is_none() => dir = Some(value),
+            "dir" => return Err(Failure::InvalidDirectory),
+            "after" if file_id.is_none() && after.is_none() => after = Some(value),
+            "limit" if file_id.is_none() && limit.is_none() => {
+                limit = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| (1..=FILE_LIMIT).contains(n))
+                    .filter(|_| value.bytes().all(|b| b.is_ascii_digit()));
+                if limit.is_none() {
+                    return Err(Failure::CommitQuery);
+                }
+            }
+            _ => return Err(Failure::CommitQuery),
+        }
+    }
+    let request = match file_id {
+        Some(file_id) => CommitRequest::File { commit_id, file_id },
+        None => CommitRequest::Files {
+            commit_id,
+            limit: limit.unwrap_or(FILE_LIMIT),
+            after,
         },
     };
     Ok((Selection::new(scope, dir)?, request))
@@ -424,6 +482,42 @@ async fn commit_change(
         ChangesRequest::Read(ReadChanges::Commits(commit_selection(
             query,
             Some(commit_id),
+        ))),
+    )
+    .await
+}
+
+async fn commit_files(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath((id, commit_id)): RoutePath<(String, String)>,
+    query: CommitQuery,
+) -> Response {
+    changes(
+        state,
+        headers,
+        id,
+        ChangesRequest::Read(ReadChanges::Commits(commit_files_selection(
+            query, commit_id, None,
+        ))),
+    )
+    .await
+}
+
+async fn commit_file(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath((id, commit_id, file_id)): RoutePath<(String, String, String)>,
+    query: CommitQuery,
+) -> Response {
+    changes(
+        state,
+        headers,
+        id,
+        ChangesRequest::Read(ReadChanges::Commits(commit_files_selection(
+            query,
+            commit_id,
+            Some(file_id),
         ))),
     )
     .await
@@ -677,6 +771,8 @@ enum Failure {
     CommitQuery,
     CommitId,
     CommitNotFound,
+    CommitFileNotFound,
+    CommitFilesCursor,
     Unavailable(Unavailable),
     RepositoryUnavailable,
     Git,
@@ -942,6 +1038,20 @@ impl Failure {
                 "commit_not_found",
                 "commit not found",
             ),
+            Self::CommitFileNotFound => {
+                return coded(
+                    StatusCode::NOT_FOUND,
+                    "commit_file_not_found",
+                    "file ID is not in this commit's authorized file manifest",
+                );
+            }
+            Self::CommitFilesCursor => {
+                return coded(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_commit_files_cursor",
+                    "file cursor is not in this commit's authorized file manifest",
+                );
+            }
             Self::Unavailable(unavailable) => {
                 let message = match unavailable {
                     Unavailable::Git => "Git is unavailable",
@@ -4473,7 +4583,9 @@ fn read_commits(
 ) -> Result<Response> {
     let requested_id = match &request {
         CommitRequest::History { before, .. } => before.as_deref(),
-        CommitRequest::Detail { commit_id } => Some(commit_id.as_str()),
+        CommitRequest::Detail { commit_id }
+        | CommitRequest::Files { commit_id, .. }
+        | CommitRequest::File { commit_id, .. } => Some(commit_id.as_str()),
     };
     if requested_id.is_some_and(|id| !layout.valid_commit_id(id.as_bytes())) {
         return Err(Failure::CommitId);
@@ -4485,6 +4597,14 @@ fn read_commits(
             .into_response()),
         CommitRequest::Detail { commit_id } => {
             Ok(Json(repo.detail(scope, &commit_id)?).into_response())
+        }
+        CommitRequest::Files {
+            commit_id,
+            limit,
+            after,
+        } => Ok(Json(repo.files(scope, &commit_id, limit, after.as_deref())?).into_response()),
+        CommitRequest::File { commit_id, file_id } => {
+            Ok(Json(repo.file(scope, &commit_id, &file_id)?).into_response())
         }
     }
 }
@@ -4756,28 +4876,22 @@ impl<'a> CommitRepo<'a> {
         Ok(reply)
     }
 
-    fn detail(&self, scope: &Scope, id: &str) -> Result<CommitDiffReply> {
+    fn detail_base(&self, id: &str) -> Result<CommitBase> {
         let head = self.head.as_deref().ok_or(Failure::CommitNotFound)?;
         if !self.verify_commit(id)? || !self.on_first_parent_chain(head, id)? {
             return Err(Failure::CommitNotFound);
         }
         let parent = self.first_parent(id)?;
-        let mut reply = CommitDiffReply {
-            source: "commit",
-            scope: scope.info(),
-            commit_id: id.to_owned(),
-            base: "root",
-            base_id: None,
-            format: "none",
-            diff: String::new(),
-            truncated: false,
+        let mut base = CommitBase {
+            label: "root",
+            id: None,
             reason: None,
         };
         if let Some(parent) = parent.as_deref() {
             match self.object_info(&[parent], "parent-input")?.as_slice() {
                 [CommitObject::Commit] => {
-                    reply.base = "first_parent";
-                    reply.base_id = Some(parent.to_owned());
+                    base.label = "first_parent";
+                    base.id = Some(parent.to_owned());
                 }
                 [CommitObject::Missing]
                     if self
@@ -4785,19 +4899,154 @@ impl<'a> CommitRepo<'a> {
                         .split(|b| *b == b'\n')
                         .any(|oid| oid == id.as_bytes()) =>
                 {
-                    reply.base = "shallow_boundary";
-                    reply.reason = Some("parent unavailable in shallow clone".to_owned());
-                    return Ok(reply);
+                    base.label = "shallow_boundary";
+                    base.reason = Some("parent unavailable in shallow clone");
                 }
                 _ => return Err(Failure::Git),
             }
         }
-        let inventory = self.inventory(id, parent.as_deref())?;
+        Ok(base)
+    }
+
+    fn detail(&self, scope: &Scope, id: &str) -> Result<CommitDiffReply> {
+        let base = self.detail_base(id)?;
+        let mut reply = CommitDiffReply {
+            source: "commit",
+            scope: scope.info(),
+            commit_id: id.to_owned(),
+            base: base.label,
+            base_id: base.id,
+            format: "none",
+            diff: String::new(),
+            truncated: false,
+            reason: base.reason.map(str::to_owned),
+        };
+        if reply.reason.is_some() {
+            return Ok(reply);
+        }
+        let inventory = self.inventory(id, reply.base_id.as_deref())?;
         let changes = self.authorized_changes(scope, &inventory.bytes)?;
         if changes.is_empty() {
             reply.reason = Some("no changes in this scope".to_string());
             return Ok(reply);
         }
+        let blobs = self.blob_sizes(&changes)?;
+        reply.collect(self, changes, &blobs)?;
+        Ok(reply)
+    }
+
+    fn files(
+        &self,
+        scope: &Scope,
+        id: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<CommitFilesReply> {
+        let base = self.detail_base(id)?;
+        let mut reply = CommitFilesReply {
+            source: "commit_files",
+            scope: scope.info(),
+            commit_id: id.to_owned(),
+            base: base.label,
+            base_id: base.id,
+            files: Vec::new(),
+            total_files: 0,
+            next_cursor: None,
+            truncated: false,
+            reason: base.reason.map(str::to_owned),
+        };
+        if reply.reason.is_some() {
+            return if after.is_some() {
+                Err(Failure::CommitFilesCursor)
+            } else {
+                Ok(reply)
+            };
+        }
+        let inventory = self.inventory(id, reply.base_id.as_deref())?;
+        let mut changes = self.authorized_changes(scope, &inventory.bytes)?;
+        // Sort raw authorized paths, not their potentially lossy display strings.
+        changes.sort_by(|a, b| {
+            a.path()
+                .as_os_str()
+                .as_bytes()
+                .cmp(b.path().as_os_str().as_bytes())
+                .then_with(|| {
+                    a.before
+                        .as_ref()
+                        .map(|side| &side.path)
+                        .cmp(&b.before.as_ref().map(|side| &side.path))
+                })
+        });
+        reply.total_files = changes.len();
+        let start = match after {
+            Some(cursor) => changes
+                .iter()
+                .position(|change| change.id(scope, id) == cursor)
+                .map(|index| index + 1)
+                .ok_or(Failure::CommitFilesCursor)?,
+            None => 0,
+        };
+        if changes.is_empty() {
+            reply.reason = Some("no changes in this scope".to_owned());
+            return Ok(reply);
+        }
+        // Reserve the cursor and reason before admitting rows so byte clipping
+        // can always resume after the last complete file.
+        reply.next_cursor = changes.last().map(|change| change.id(scope, id));
+        reply.reason = Some(LIST_TRUNCATED.to_owned());
+        let mut wire = wire_size(&reply);
+        for change in changes.iter().skip(start).take(limit) {
+            self.git.remaining()?;
+            let file = change.file(scope, id);
+            let size = wire_size(&file) + usize::from(!reply.files.is_empty());
+            if wire + size > LIST_LIMIT {
+                break;
+            }
+            wire += size;
+            reply.files.push(file);
+        }
+        if reply.files.is_empty() && start < changes.len() {
+            return Err(Failure::InventoryLimit);
+        }
+        reply.truncated = start + reply.files.len() < changes.len();
+        reply.next_cursor = reply
+            .files
+            .last()
+            .filter(|_| reply.truncated)
+            .map(|file| file.id.clone());
+        reply.reason = reply.truncated.then(|| LIST_TRUNCATED.to_owned());
+        Ok(reply)
+    }
+
+    fn file(&self, scope: &Scope, id: &str, file_id: &str) -> Result<CommitFileReply> {
+        let base = self.detail_base(id)?;
+        if base.reason.is_some() {
+            return Err(Failure::CommitFileNotFound);
+        }
+        let inventory = self.inventory(id, base.id.as_deref())?;
+        let changes = self.authorized_changes(scope, &inventory.bytes)?;
+        let change = changes
+            .iter()
+            .find(|change| change.id(scope, id) == file_id)
+            .ok_or(Failure::CommitFileNotFound)?;
+        let blobs = self.blob_sizes(std::slice::from_ref(change))?;
+        let mut reply = CommitFileReply {
+            source: "commit_file",
+            scope: scope.info(),
+            commit_id: id.to_owned(),
+            base: base.label,
+            base_id: base.id,
+            file: change.file(scope, id),
+            format: "none",
+            diff: None,
+            truncated: false,
+            reason: None,
+        };
+        reply.collect(change.patch(self, &blobs)?)?;
+        Ok(reply)
+    }
+
+    fn blob_sizes<'b>(&self, changes: &[CommitDelta<'b>]) -> Result<FastMap<&'b str, u64>> {
         let oids: FastSet<_> = changes
             .iter()
             .flat_map(CommitDelta::sides)
@@ -4805,17 +5054,14 @@ impl<'a> CommitRepo<'a> {
             .map(|side| side.oid)
             .collect();
         let oids: Vec<_> = oids.into_iter().collect();
-        let blobs = self
-            .object_info(&oids, "blob-input")?
+        self.object_info(&oids, "blob-input")?
             .into_iter()
             .zip(oids)
             .map(|(info, oid)| match info {
                 CommitObject::Blob(size) => Ok((oid, size)),
                 _ => Err(Failure::Git),
             })
-            .collect::<Result<FastMap<_, _>>>()?;
-        reply.collect(self, changes, &blobs)?;
-        Ok(reply)
+            .collect()
     }
 
     fn first_parent(&self, id: &str) -> Result<Option<String>> {
@@ -5034,6 +5280,53 @@ struct CommitDelta<'a> {
     after: Option<CommitSide<'a>>,
 }
 
+struct CommitBase {
+    label: &'static str,
+    id: Option<String>,
+    reason: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct CommitFile {
+    id: String,
+    path: String,
+    old_path: Option<String>,
+    status: &'static str,
+    old_mode: Option<String>,
+    new_mode: Option<String>,
+    binary: Option<bool>,
+    additions: Option<u32>,
+    deletions: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct CommitFilesReply {
+    source: &'static str,
+    scope: ScopeInfo,
+    commit_id: String,
+    base: &'static str,
+    base_id: Option<String>,
+    files: Vec<CommitFile>,
+    total_files: usize,
+    next_cursor: Option<String>,
+    truncated: bool,
+    reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct CommitFileReply {
+    source: &'static str,
+    scope: ScopeInfo,
+    commit_id: String,
+    base: &'static str,
+    base_id: Option<String>,
+    file: CommitFile,
+    format: &'static str,
+    diff: Option<String>,
+    truncated: bool,
+    reason: Option<String>,
+}
+
 #[derive(Serialize)]
 struct CommitHistoryReply {
     source: &'static str,
@@ -5100,6 +5393,57 @@ struct CommitDiffReply {
 }
 
 impl<'a> CommitDelta<'a> {
+    fn path(&self) -> &Path {
+        &self
+            .after
+            .as_ref()
+            .or(self.before.as_ref())
+            .expect("authorized commit delta has at least one side")
+            .path
+    }
+
+    fn id(&self, scope: &Scope, commit_id: &str) -> String {
+        let mut hash = Sha256::new();
+        hash_piece(&mut hash, b"commit-file-v1");
+        hash_piece(&mut hash, commit_id.as_bytes());
+        hash_piece(&mut hash, scope.id.as_bytes());
+        hash_piece(&mut hash, scope.cwd.as_os_str().as_bytes());
+        for side in [self.before.as_ref(), self.after.as_ref()] {
+            hash_piece(
+                &mut hash,
+                side.map_or(b"".as_slice(), |side| side.path.as_os_str().as_bytes()),
+            );
+        }
+        format!("cf-{}", URL_SAFE_NO_PAD.encode(hash.finalize()))
+    }
+
+    fn file(&self, scope: &Scope, commit_id: &str) -> CommitFile {
+        let path = self.path();
+        let status = match (self.before.as_ref(), self.after.as_ref()) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "deleted",
+            (Some(old), Some(new)) if old.path != new.path => "renamed",
+            (Some(old), Some(new)) if old.mode[..3] != new.mode[..3] => "type_changed",
+            _ => "modified",
+        };
+        CommitFile {
+            id: self.id(scope, commit_id),
+            path: path.to_string_lossy().into_owned(),
+            old_path: self
+                .before
+                .as_ref()
+                .filter(|side| side.path != path)
+                .map(|side| side.path.to_string_lossy().into_owned()),
+            status,
+            old_mode: self.before.as_ref().map(|side| side.mode.to_owned()),
+            new_mode: self.after.as_ref().map(|side| side.mode.to_owned()),
+            // Raw tree metadata does not establish text counts or binary status.
+            binary: None,
+            additions: None,
+            deletions: None,
+        }
+    }
+
     fn sides(&self) -> impl Iterator<Item = &CommitSide<'a>> {
         self.before.iter().chain(&self.after)
     }
@@ -5203,6 +5547,44 @@ impl<'a> CommitDelta<'a> {
 enum CommitPatch {
     Unified(String, bool),
     Notice(&'static str, bool),
+}
+
+impl CommitFileReply {
+    fn collect(&mut self, patch: CommitPatch) -> Result<()> {
+        match patch {
+            CommitPatch::Notice(reason, oversized) => {
+                self.file.binary = (reason == "binary").then_some(true);
+                self.reason = Some(reason.to_owned());
+                self.truncated = oversized;
+                if wire_size(self) > DETAIL_LIMIT {
+                    return Err(Failure::InventoryLimit);
+                }
+            }
+            CommitPatch::Unified(patch, clipped) => {
+                self.file.binary = Some(false);
+                self.format = "unified";
+                self.diff = Some(String::new());
+                self.reason = Some(DIFF_TRUNCATED.to_owned());
+                let mut budget = DETAIL_LIMIT
+                    .checked_sub(wire_size(self))
+                    .ok_or(Failure::InventoryLimit)?;
+                let diff = self.diff.as_mut().expect("unified diff initialized");
+                for (index, line) in patch.split_inclusive('\n').enumerate() {
+                    if index == DIFF_LINES || !append_within(diff, line, &mut budget) {
+                        self.truncated = true;
+                        break;
+                    }
+                }
+                self.truncated |= clipped;
+                if diff.is_empty() {
+                    self.format = "none";
+                    self.diff = None;
+                }
+                self.reason = self.truncated.then(|| DIFF_TRUNCATED.to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 impl CommitDiffReply {

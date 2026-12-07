@@ -4521,6 +4521,712 @@ async fn changes_commits_cap_patch_lines_and_serialized_bytes() {
 }
 
 #[tokio::test]
+async fn changes_commits_files_manifest_lists_and_paginates_all_files() {
+    for format in ["sha1", "sha256"] {
+        let fixture = Fixture::with_object_format(format);
+        for index in 0..FILE_LIMIT + 3 {
+            fixture.file(
+                &format!("file-{index:03}.txt"),
+                format!("content {index}\n"),
+            );
+        }
+        let commit = fixture.commit_named("all files");
+        fixture.session("one", fixture.repo.clone());
+        let (first, size) = fixture.commits(&format!("/{commit}/files")).await;
+        assert_eq!(first["source"], "commit_files");
+        assert_eq!(first["commit_id"], commit);
+        assert_eq!(first["base"], "root");
+        assert!(first["base_id"].is_null());
+        assert_eq!(first["total_files"], FILE_LIMIT + 3);
+        assert_eq!(rows(&first).len(), FILE_LIMIT);
+        assert!(size <= LIST_LIMIT, "{size}");
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["reason"], LIST_TRUNCATED);
+        assert_eq!(first["next_cursor"], rows(&first).last().unwrap()["id"]);
+        let (repeated, _) = fixture
+            .commits(&format!("/{commit}/files?scope=current&limit=200"))
+            .await;
+        assert_eq!(first, repeated);
+        let cursor = first["next_cursor"].as_str().unwrap();
+        let (second, _) = fixture
+            .commits(&format!("/{commit}/files?limit=200&after={cursor}"))
+            .await;
+        assert_eq!(second["total_files"], FILE_LIMIT + 3);
+        assert_eq!(rows(&second).len(), 3);
+        assert_eq!(second["truncated"], false);
+        assert!(second["next_cursor"].is_null() && second["reason"].is_null());
+        let mut ids = FastSet::default();
+        for (index, file) in rows(&first).iter().chain(rows(&second)).enumerate() {
+            assert_eq!(file["path"], format!("file-{index:03}.txt"));
+            assert_eq!(file["status"], "added");
+            assert_eq!(file["new_mode"], "100644");
+            assert!(file["old_mode"].is_null() && file["old_path"].is_null());
+            assert!(file["binary"].is_null());
+            assert!(file["additions"].is_null() && file["deletions"].is_null());
+            assert_ne!(file["id"], file["path"]);
+            assert!(ids.insert(file["id"].as_str().unwrap()));
+        }
+        let file = rows(&second).last().unwrap();
+        let id = file["id"].as_str().unwrap();
+        let (detail, _) = fixture.commits(&format!("/{commit}/files/{id}")).await;
+        assert_eq!(detail["file"]["id"], file["id"]);
+        assert_eq!(detail["file"]["path"], file["path"]);
+        assert_eq!(detail["format"], "unified");
+        assert!(
+            detail["diff"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("+content {}\n", FILE_LIMIT + 2))
+        );
+        let last_cursor = file["id"].as_str().unwrap();
+        let (end, _) = fixture
+            .commits(&format!("/{commit}/files?after={last_cursor}"))
+            .await;
+        assert!(rows(&end).is_empty());
+        assert_eq!(end["total_files"], FILE_LIMIT + 3);
+        assert!(end["next_cursor"].is_null());
+        assert_eq!(end["truncated"], false);
+    }
+}
+
+#[tokio::test]
+async fn changes_commits_files_detail_isolated_and_combined_compatible() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    fixture.file("edited.txt", "before edit\n");
+    fixture.file("deleted.txt", "removed content\n");
+    fixture.file("mode.txt", "executable content\n");
+    fixture.file("typed.txt", "regular file\n");
+    fixture.file("unchanged.txt", "unchanged content\n");
+    let base = fixture.commit_named("base");
+    fixture.file("edited.txt", "after edit\n");
+    fixture.file("added.txt", "added content\n");
+    fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
+    fs::set_permissions(
+        fixture.repo.join("mode.txt"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::remove_file(fixture.repo.join("typed.txt")).unwrap();
+    symlink("hidden target", fixture.repo.join("typed.txt")).unwrap();
+    let commit = fixture.commit_named("selected changes");
+    fixture.session("one", fixture.repo.clone());
+    let (manifest, _) = fixture.commits(&format!("/{commit}/files")).await;
+    assert_eq!(manifest["base"], "first_parent");
+    assert_eq!(manifest["base_id"], base);
+    assert_eq!(manifest["total_files"], 5);
+    assert_eq!(rows(&manifest).len(), 5);
+    assert_eq!(row(&manifest, "added.txt")["status"], "added");
+    assert_eq!(row(&manifest, "deleted.txt")["status"], "deleted");
+    assert_eq!(row(&manifest, "edited.txt")["status"], "modified");
+    let mode = row(&manifest, "mode.txt");
+    assert_eq!(mode["status"], "modified");
+    assert_eq!(mode["old_mode"], "100644");
+    assert_eq!(mode["new_mode"], "100755");
+    let typed = row(&manifest, "typed.txt");
+    assert_eq!(typed["status"], "type_changed");
+    assert_eq!(typed["old_mode"], "100644");
+    assert_eq!(typed["new_mode"], "120000");
+    assert!(typed["old_path"].is_null());
+    let file = row(&manifest, "edited.txt");
+    let id = file["id"].as_str().unwrap();
+    let (detail, _) = fixture.commits(&format!("/{commit}/files/{id}")).await;
+    assert_eq!(detail["source"], "commit_file");
+    assert_eq!(detail["scope"], manifest["scope"]);
+    assert_eq!(detail["commit_id"], commit);
+    assert_eq!(detail["base_id"], base);
+    let mut expected_file = file.clone();
+    expected_file["binary"] = false.into();
+    assert_eq!(detail["file"], expected_file);
+    assert_eq!(detail["format"], "unified");
+    assert_eq!(detail["truncated"], false);
+    assert!(detail["reason"].is_null());
+    let diff = detail["diff"].as_str().unwrap();
+    assert!(diff.contains("--- a/edited.txt\n+++ b/edited.txt\n"));
+    assert!(diff.contains("-before edit\n+after edit\n"));
+    for excluded in [
+        "added.txt",
+        "deleted.txt",
+        "mode.txt",
+        "typed.txt",
+        "unchanged.txt",
+    ] {
+        assert!(!diff.contains(excluded), "{diff}");
+    }
+    let deleted = row(&manifest, "deleted.txt")["id"].as_str().unwrap();
+    let (detail, _) = fixture.commits(&format!("/{commit}/files/{deleted}")).await;
+    let diff = detail["diff"].as_str().unwrap();
+    assert!(diff.contains("--- a/deleted.txt\n+++ /dev/null\n"));
+    assert!(diff.contains("-removed content\n"));
+    let (combined, _) = fixture.commits(&format!("/{commit}")).await;
+    assert_eq!(combined["source"], "commit");
+    assert_eq!(combined["format"], "unified");
+    assert_eq!(combined["truncated"], false);
+    let diff = combined["diff"].as_str().unwrap();
+    for expected in [
+        "+added content\n",
+        "-removed content\n",
+        "+after edit\n",
+        "old mode 100644\nnew mode 100755\n",
+    ] {
+        assert!(diff.contains(expected), "{diff}");
+    }
+    assert_eq!(combined["reason"], "symlink: typed.txt");
+}
+
+#[tokio::test]
+async fn changes_commits_files_late_file_survives_early_patch_limits() {
+    let fixture = Fixture::new();
+    fixture.file("a-lines.txt", "line\n".repeat(DIFF_LINES + 40));
+    fixture.file(
+        "b-escaped.txt",
+        format!("{}\n", "\\".repeat(300)).repeat(400),
+    );
+    fixture.file("c-oversized.txt", vec![b'x'; DIFF_INPUT_LIMIT + 1]);
+    fixture.file("z-late.txt", "late file content\n");
+    let commit = fixture.commit_named("bounded files");
+    fixture.session("one", fixture.repo.clone());
+    let (manifest, _) = fixture.commits(&format!("/{commit}/files")).await;
+    assert_eq!(manifest["total_files"], 4);
+    assert_eq!(rows(&manifest).len(), 4);
+    assert_eq!(manifest["truncated"], false);
+    for path in [
+        "a-lines.txt",
+        "b-escaped.txt",
+        "c-oversized.txt",
+        "z-late.txt",
+    ] {
+        let id = row(&manifest, path)["id"].as_str().unwrap();
+        let (detail, size) = fixture.commits(&format!("/{commit}/files/{id}")).await;
+        assert_eq!(detail["file"]["path"], path);
+        assert!(size <= DETAIL_LIMIT, "{size}");
+        assert!(detail["file"]["additions"].is_null());
+        assert!(detail["file"]["deletions"].is_null());
+        match path {
+            "a-lines.txt" => {
+                assert_eq!(detail["truncated"], true);
+                let diff = detail["diff"].as_str().unwrap();
+                assert_eq!(diff.lines().count(), DIFF_LINES);
+                assert!(diff.ends_with('\n'));
+            }
+            "b-escaped.txt" => {
+                assert_eq!(detail["truncated"], true);
+                assert!(size > DETAIL_LIMIT - 1000, "{size}");
+                let diff = detail["diff"].as_str().unwrap();
+                assert!(diff.ends_with('\n') && diff.lines().count() < DIFF_LINES);
+            }
+            "c-oversized.txt" => {
+                assert_eq!(detail["truncated"], true);
+                assert_eq!(detail["format"], "none");
+                assert!(detail["diff"].is_null());
+                assert_eq!(detail["reason"], "file exceeds diff input limit");
+                assert!(detail["file"]["binary"].is_null());
+            }
+            "z-late.txt" => {
+                assert_eq!(detail["truncated"], false);
+                assert_eq!(detail["format"], "unified");
+                assert!(
+                    detail["diff"]
+                        .as_str()
+                        .unwrap()
+                        .contains("+late file content\n")
+                );
+                assert!(detail["reason"].is_null());
+            }
+            _ => unreachable!(),
+        }
+    }
+    let (combined, _) = fixture.commits(&format!("/{commit}")).await;
+    assert_eq!(combined["truncated"], true);
+    assert!(!combined["diff"].as_str().unwrap().contains("z-late.txt"));
+}
+
+#[tokio::test]
+async fn changes_commits_files_rename_authorizes_each_side() {
+    let fixture = Fixture::new();
+    let inbound = "unchanged inbound line\n".repeat(12);
+    let outbound = "unchanged outbound line\n".repeat(12);
+    let local = "unchanged local line\n".repeat(12);
+    fixture.file(
+        "outside/original.txt",
+        format!("{inbound}hidden old content\n"),
+    );
+    fixture.file(
+        "work/outgoing.txt",
+        format!("{outbound}eligible old content\n"),
+    );
+    fixture.file(
+        "work/old name.txt",
+        format!("{local}original local content\n"),
+    );
+    fixture.file("work/.agent_tmp/private.txt", "private old data\n");
+    let base = fixture.commit_named("base");
+    fixture.git(&["mv", "--", "outside/original.txt", "work/incoming.txt"]);
+    fixture.git(&["mv", "--", "work/outgoing.txt", "outside/destination.txt"]);
+    fixture.git(&["mv", "--", "work/old name.txt", "work/new name.txt"]);
+    fixture.file(
+        "work/incoming.txt",
+        format!("{inbound}eligible new content\n"),
+    );
+    fixture.file(
+        "outside/destination.txt",
+        format!("{outbound}hidden new content\n"),
+    );
+    fixture.file(
+        "work/new name.txt",
+        format!("{local}updated local content\n"),
+    );
+    fixture.file("work/.agent_tmp/private.txt", "private new data\n");
+    fixture.file("work/odd\nname.txt", "odd path content\n");
+    let commit = fixture.commit_named("renames");
+    fixture.session("one", fixture.repo.join("work"));
+    fixture.session("repo-root", fixture.repo.clone());
+    let (manifest, _) = fixture.commits(&format!("/{commit}/files")).await;
+    assert_eq!(manifest["base_id"], base);
+    assert_eq!(manifest["total_files"], 4);
+    assert_eq!(rows(&manifest).len(), 4);
+    let added = row(&manifest, "incoming.txt");
+    assert_eq!(added["status"], "added");
+    assert!(added["old_path"].is_null() && added["old_mode"].is_null());
+    let deleted = row(&manifest, "outgoing.txt");
+    assert_eq!(deleted["status"], "deleted");
+    assert!(deleted["old_path"].is_null() && deleted["new_mode"].is_null());
+    let renamed = row(&manifest, "new name.txt");
+    assert_eq!(renamed["status"], "renamed");
+    assert_eq!(renamed["old_path"], "old name.txt");
+    for (path, expected, excluded) in [
+        (
+            "incoming.txt",
+            "+eligible new content\n",
+            "hidden old content",
+        ),
+        (
+            "outgoing.txt",
+            "-eligible old content\n",
+            "hidden new content",
+        ),
+        (
+            "new name.txt",
+            "rename from old name.txt\nrename to new name.txt\n",
+            "outside/",
+        ),
+        ("odd\nname.txt", "b/odd\\012name.txt", "outside/"),
+    ] {
+        let file = row(&manifest, path);
+        let id = file["id"].as_str().unwrap();
+        let (detail, _) = fixture.commits(&format!("/{commit}/files/{id}")).await;
+        assert_eq!(detail["file"]["id"], file["id"]);
+        assert_eq!(detail["file"]["status"], file["status"]);
+        let diff = detail["diff"].as_str().unwrap();
+        assert!(diff.contains(expected), "{diff}");
+        assert!(!detail.to_string().contains(excluded), "{detail}");
+        if path == "incoming.txt" {
+            assert!(diff.contains("--- /dev/null\n+++ b/incoming.txt\n"));
+        } else if path == "outgoing.txt" {
+            assert!(diff.contains("--- a/outgoing.txt\n+++ /dev/null\n"));
+        }
+    }
+    for excluded in [
+        "outside/",
+        "original.txt",
+        "destination.txt",
+        ".agent_tmp",
+        "private.txt",
+    ] {
+        assert!(!manifest.to_string().contains(excluded), "{manifest}");
+    }
+    let (status, root_manifest, _) = fixture
+        .get(
+            &format!("/sessions/repo-root/changes/commits/{commit}/files"),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{root_manifest}");
+    let root_file = row(&root_manifest, "work/incoming.txt");
+    assert_eq!(root_file["status"], "renamed");
+    assert_eq!(root_file["old_path"], "outside/original.txt");
+    assert_ne!(root_file["id"], added["id"]);
+    let root_id = root_file["id"].as_str().unwrap();
+    let (status, error, _) = fixture
+        .get(
+            &format!("/sessions/one/changes/commits/{commit}/files/{root_id}"),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["code"], "commit_file_not_found");
+    let (status, error, _) = fixture
+        .get(
+            &format!("/sessions/one/changes/commits/{commit}/files?after={root_id}"),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(error["code"], "invalid_commit_files_cursor");
+    fixture.session("one", fixture.repo.clone());
+    let (navigated, _) = fixture.commits(&format!("/{commit}/files?dir=work")).await;
+    assert_eq!(navigated, manifest);
+    let id = added["id"].as_str().unwrap();
+    let (detail, _) = fixture
+        .commits(&format!("/{commit}/files/{id}?dir=work"))
+        .await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+eligible new content\n")
+    );
+}
+
+#[tokio::test]
+async fn changes_commits_files_binary_and_non_text_visible_without_side_effects() {
+    let fixture = Fixture::new();
+    fixture.file(".gitattributes", "*.txt diff=preview\n");
+    fixture.commit_named("attributes");
+    fixture.file("artifact.bin", b"\0binary secret\n");
+    fixture.file("invalid.txt", b"invalid secret\xff\n");
+    symlink("symlink secret", fixture.repo.join("link")).unwrap();
+    fixture.git(&["add", "--", "artifact.bin", "invalid.txt", "link"]);
+    let gitlink = "ab".repeat(20);
+    fixture.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("160000,{gitlink},module"),
+    ]);
+    fixture.git(&["commit", "--quiet", "-m", "non-text files"]);
+    let commit = fixture.oid("HEAD");
+    let marker = fixture.scratch.0.join("driver-ran");
+    let script = fixture.scratch.0.join("external-driver");
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(&script)
+        .unwrap()
+        .write_all(format!("#!/bin/sh\nprintf ran > '{}'\n", marker.display()).as_bytes())
+        .unwrap();
+    for config in [
+        "diff.external",
+        "diff.preview.command",
+        "diff.preview.textconv",
+    ] {
+        fixture.git(&["config", config, script.to_str().unwrap()]);
+    }
+    let index = fixture.repo.join(".git/index");
+    fs::write(&index, b"not an index").unwrap();
+    fixture.session("one", fixture.repo.clone());
+    let (manifest, _) = fixture.commits(&format!("/{commit}/files")).await;
+    assert_eq!(manifest["total_files"], 4);
+    assert_eq!(rows(&manifest).len(), 4);
+    for (path, reason, binary) in [
+        ("artifact.bin", "binary", Some(true)),
+        ("invalid.txt", "binary", Some(true)),
+        ("link", "symlink", None),
+        ("module", "gitlink", None),
+    ] {
+        let file = row(&manifest, path);
+        assert!(file["binary"].is_null());
+        let id = file["id"].as_str().unwrap();
+        let (detail, _) = fixture.commits(&format!("/{commit}/files/{id}")).await;
+        assert_eq!(detail["file"]["path"], path);
+        assert_eq!(
+            detail["file"]["binary"],
+            serde_json::to_value(binary).unwrap()
+        );
+        assert_eq!(detail["format"], "none");
+        assert!(detail["diff"].is_null());
+        assert_eq!(detail["reason"], reason);
+        assert_eq!(detail["truncated"], false);
+        for secret in [
+            "binary secret",
+            "invalid secret",
+            "symlink secret",
+            &gitlink,
+        ] {
+            assert!(!detail.to_string().contains(secret), "{detail}");
+            assert!(!manifest.to_string().contains(secret), "{manifest}");
+        }
+    }
+    assert!(!marker.exists());
+    assert_eq!(fs::read(index).unwrap(), b"not an index");
+}
+
+#[tokio::test]
+async fn changes_commits_files_reject_unknown_ids_and_invalid_queries() {
+    let fixture = Fixture::new();
+    fixture.file("file.txt", "before\n");
+    let base = fixture.commit_named("base");
+    fixture.file("file.txt", "after\n");
+    let commit = fixture.commit_named("changed");
+    fixture.session("one", fixture.repo.clone());
+    fixture.session("no-git", fixture.scratch.0.clone());
+    let (manifest, _) = fixture.commits(&format!("/{commit}/files")).await;
+    let id = row(&manifest, "file.txt")["id"].as_str().unwrap();
+    let (old_manifest, _) = fixture.commits(&format!("/{base}/files")).await;
+    let old_id = row(&old_manifest, "file.txt")["id"].as_str().unwrap();
+    assert_ne!(id, old_id);
+    for unknown in ["unknown", "file.txt", old_id] {
+        let (status, error, _) = fixture
+            .get(
+                &format!("/sessions/one/changes/commits/{commit}/files/{unknown}"),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{error}");
+        assert_eq!(error["code"], "commit_file_not_found");
+        assert_eq!(
+            error["error"],
+            "file ID is not in this commit's authorized file manifest"
+        );
+    }
+    for suffix in [format!("/{commit}/files"), format!("/{commit}/files/{id}")] {
+        assert_eq!(
+            fixture
+                .get(&format!("/sessions/one/changes/commits{suffix}"), false)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            fixture
+                .get(&format!("/sessions/absent/changes/commits{suffix}"), true)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            fixture
+                .get(&format!("/sessions/bad.id/changes/commits{suffix}"), true)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (status, error, _) = fixture
+            .get(&format!("/sessions/no-git/changes/commits{suffix}"), true)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(error["code"], "git_unavailable");
+        for query in [
+            "scope=current&scope=current",
+            "scope=%2Ftmp",
+            "dir=..",
+            "dir=x&dir=x",
+            "unknown=x",
+        ] {
+            assert_eq!(
+                fixture
+                    .get(
+                        &format!("/sessions/one/changes/commits{suffix}?{query}"),
+                        true
+                    )
+                    .await
+                    .0,
+                StatusCode::BAD_REQUEST,
+                "{query}"
+            );
+        }
+    }
+    for query in [
+        "limit=0",
+        "limit=201",
+        "limit=%2B2",
+        "limit=1&limit=2",
+        "after=&after=",
+        "before=unknown",
+    ] {
+        assert_eq!(
+            fixture
+                .get(
+                    &format!("/sessions/one/changes/commits/{commit}/files?{query}"),
+                    true
+                )
+                .await
+                .0,
+            StatusCode::BAD_REQUEST,
+            "{query}"
+        );
+    }
+    for cursor in ["unknown", old_id] {
+        let (status, error, _) = fixture
+            .get(
+                &format!("/sessions/one/changes/commits/{commit}/files?after={cursor}"),
+                true,
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(error["code"], "invalid_commit_files_cursor");
+    }
+    for query in ["limit=1", "after=unknown"] {
+        assert_eq!(
+            fixture
+                .get(
+                    &format!("/sessions/one/changes/commits/{commit}/files/{id}?{query}"),
+                    true
+                )
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        fixture
+            .get("/sessions/one/changes/commits/HEAD/files", true)
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn changes_commits_files_follow_first_parent_and_shallow_boundary() {
+    let fixture = Fixture::new();
+    fixture.git(&["symbolic-ref", "HEAD", "refs/heads/trunk"]);
+    fixture.file("root.txt", "root content\n");
+    let root = fixture.commit_named("root");
+    fixture.git(&["checkout", "--quiet", "-b", "side"]);
+    fixture.file("side-only.txt", "side content\n");
+    let side = fixture.commit_named("side");
+    fixture.git(&["checkout", "--quiet", "trunk"]);
+    fixture.file("trunk-only.txt", "trunk content\n");
+    let trunk = fixture.commit_named("trunk");
+    fixture.git(&["merge", "--quiet", "--no-ff", "-m", "merge", "side"]);
+    let merge = fixture.oid("HEAD");
+    fixture.session("one", fixture.repo.clone());
+    let (manifest, _) = fixture.commits(&format!("/{root}/files")).await;
+    assert_eq!(manifest["base"], "root");
+    assert!(manifest["base_id"].is_null());
+    assert_eq!(manifest["total_files"], 1);
+    assert_eq!(row(&manifest, "root.txt")["status"], "added");
+    let (manifest, _) = fixture.commits(&format!("/{merge}/files")).await;
+    assert_eq!(manifest["base"], "first_parent");
+    assert_eq!(manifest["base_id"], trunk);
+    assert_eq!(manifest["total_files"], 1);
+    let id = row(&manifest, "side-only.txt")["id"].as_str().unwrap();
+    let (detail, _) = fixture.commits(&format!("/{merge}/files/{id}")).await;
+    assert!(detail["diff"].as_str().unwrap().contains("+side content\n"));
+    assert!(!detail["diff"].as_str().unwrap().contains("trunk-only.txt"));
+    for suffix in [format!("/{side}/files"), format!("/{side}/files/{id}")] {
+        assert_eq!(
+            fixture
+                .get(&format!("/sessions/one/changes/commits{suffix}"), true)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let shallow = fixture.scratch.0.join("shallow");
+    Fixture::git_at(
+        &fixture.repo,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            "--depth=1",
+            &format!("file://{}", fixture.repo.display()),
+            shallow.to_str().unwrap(),
+        ],
+    );
+    fixture.session("one", shallow);
+    let (boundary, _) = fixture.commits(&format!("/{merge}/files")).await;
+    assert_eq!(boundary["base"], "shallow_boundary");
+    assert!(boundary["base_id"].is_null());
+    assert_eq!(boundary["total_files"], 0);
+    assert!(rows(&boundary).is_empty() && boundary["next_cursor"].is_null());
+    assert_eq!(boundary["truncated"], false);
+    assert_eq!(boundary["reason"], "parent unavailable in shallow clone");
+    let (status, error, _) = fixture
+        .get(
+            &format!("/sessions/one/changes/commits/{merge}/files/{id}"),
+            true,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error["code"], "commit_file_not_found");
+}
+
+#[tokio::test]
+async fn changes_commits_files_manifest_bounds_serialized_pages() {
+    let fixture = Fixture::new();
+    let directory = "\\".repeat(160);
+    for index in 0..FILE_LIMIT {
+        fixture.file(
+            &format!("{directory}/{}-{index:03}.txt", "\\".repeat(120)),
+            "content\n",
+        );
+    }
+    let commit = fixture.commit_named("escaped paths");
+    fixture.session("one", fixture.repo.clone());
+    let (mut manifest, mut size) = fixture.commits(&format!("/{commit}/files?limit=200")).await;
+    assert!(rows(&manifest).len() < FILE_LIMIT);
+    assert_eq!(manifest["truncated"], true);
+    let mut ids = FastSet::default();
+    loop {
+        assert!(size <= LIST_LIMIT, "{size}");
+        assert_eq!(manifest["total_files"], FILE_LIMIT);
+        assert!(!rows(&manifest).is_empty());
+        for file in rows(&manifest) {
+            assert!(ids.insert(file["id"].as_str().unwrap().to_owned()));
+        }
+        let Some(cursor) = manifest["next_cursor"].as_str() else {
+            assert_eq!(manifest["truncated"], false);
+            break;
+        };
+        assert_eq!(
+            manifest["next_cursor"],
+            rows(&manifest).last().unwrap()["id"]
+        );
+        (manifest, size) = fixture
+            .commits(&format!("/{commit}/files?limit=200&after={cursor}"))
+            .await;
+    }
+    assert_eq!(ids.len(), FILE_LIMIT);
+}
+
+#[tokio::test]
+async fn changes_commits_files_manifest_and_detail_do_not_read_unselected_blobs() {
+    let fixture = Fixture::new();
+    fixture.file("missing.txt", "missing blob\n");
+    fixture.file("available.txt", "available blob\n");
+    let commit = fixture.commit_named("independent files");
+    let missing = fixture.oid("HEAD:missing.txt");
+    fs::remove_file(
+        fixture
+            .repo
+            .join(".git/objects")
+            .join(&missing[..2])
+            .join(&missing[2..]),
+    )
+    .unwrap();
+    fixture.session("one", fixture.repo.clone());
+    let (manifest, _) = fixture.commits(&format!("/{commit}/files")).await;
+    assert_eq!(manifest["total_files"], 2);
+    assert_eq!(rows(&manifest).len(), 2);
+    let available_id = row(&manifest, "available.txt")["id"].as_str().unwrap();
+    let (detail, _) = fixture
+        .commits(&format!("/{commit}/files/{available_id}"))
+        .await;
+    assert!(
+        detail["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+available blob\n")
+    );
+    let missing_id = row(&manifest, "missing.txt")["id"].as_str().unwrap();
+    assert_eq!(
+        fixture
+            .get(
+                &format!("/sessions/one/changes/commits/{commit}/files/{missing_id}"),
+                true
+            )
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
 async fn changes_commits_reject_tree_inventory_overflow() {
     let fixture = Fixture::new();
     fixture.file("blob.txt", "one blob\n");

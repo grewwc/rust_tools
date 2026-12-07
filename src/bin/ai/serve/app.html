@@ -1708,6 +1708,25 @@ button:active:not(:disabled) { filter:brightness(.96); }
 #changes-listpane { border-right:1px solid var(--line); }
 #changes-body[data-mode="committed"] #changes-listpane, #changes-body[data-mode="plain"] #changes-listpane { border-right:0; }
 #changes-detail { background:var(--code-bg); }
+#changes-commit-content { display:grid; flex:1; min-width:0; min-height:0; grid-template-columns:minmax(0,1fr); }
+#changes-body[data-mode="committed"] #changes-commit-content { grid-template-columns:310px minmax(0,1fr); }
+#changes-commit-files-pane { border-right:1px solid var(--line); background:var(--panel); }
+#changes-commit-files { list-style:none; margin:0; padding:6px; }
+#changes-commit-files-scroll { overflow-x:hidden; }
+.changes-commit-summary { flex:1; min-width:0; overflow-wrap:anywhere; }
+.changes-commit-summary > div { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; }
+.changes-commit-summary p { margin:4px 0 0; }
+#changes-commit-id { flex:none; color:var(--acc-soft); font-size:12px; }
+#changes-commit-subject { min-width:0; font-size:13px; }
+#changes-body[data-mode="committed"] #changes-commit-content[data-columns="stacked"] {
+  grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr);
+}
+#changes-commit-content[data-columns="stacked"] #changes-commit-files-pane {
+  max-height:min(32vh,240px); border-right:0; border-bottom:1px solid var(--line);
+}
+.changes-file.changes-commit-file { grid-template-columns:auto minmax(0,1fr); }
+.changes-commit-file .changes-file-path { display:block; }
+.changes-commit-file .changes-counts { grid-column:2; justify-content:flex-start; }
 .changes-pane-head {
   display:flex; flex:none; align-items:center; gap:8px; min-height:45px; padding:8px 14px;
   border-bottom:1px solid var(--line); background:var(--surface-2);
@@ -1718,7 +1737,6 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-diff-heading { display:flex; flex:1 1 14rem; align-items:center; gap:inherit; min-width:0; }
 #changes-wrap { flex:none; margin-inline-start:auto; }
 #changes-branch, #changes-commit-base, #changes-diff-side { font-size:12px; color:var(--dim); overflow-wrap:anywhere; }
-#changes-commit-base, #changes-diff-side { flex:none; }
 #changes-branch { flex:1 0 100%; min-width:0; }
 #changes-scope-control, #changes-compare-control {
   position:relative; display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:8px;
@@ -2258,7 +2276,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 <div id="changes-body">
 <section id="changes-listpane" class="changes-pane" aria-labelledby="changes-list-title">
-<div class="changes-pane-head">
+<div id="changes-list-head" class="changes-pane-head">
 <h3 id="changes-list-title">Changed files</h3><span id="changes-count" class="changes-count" hidden></span>
 <button id="changes-commit-toggle" class="changes-control" type="button" aria-controls="changes-commit-panel" aria-expanded="false" lang="zh" hidden>提交…</button>
 <span id="changes-branch" hidden></span>
@@ -2344,11 +2362,28 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </section>
 <div id="changes-column-resize" role="separator" tabindex="0" aria-orientation="vertical" aria-controls="changes-listpane" aria-label="Resize changed files column" title="Drag or use arrow keys to resize; double-click to reset" hidden></div>
 <section id="changes-detail" class="changes-pane" aria-labelledby="changes-path changes-diff-side">
+<div id="changes-commit-heading" class="changes-pane-head" hidden>
+<button id="changes-commits-back" class="changes-control" type="button" hidden>Back to commits</button>
+<div class="changes-commit-summary">
+<div><code id="changes-commit-id"></code><strong id="changes-commit-subject"></strong></div>
+<p id="changes-commit-base" hidden></p>
+</div>
+</div>
+<div id="changes-commit-content">
+<section id="changes-commit-files-pane" class="changes-pane" aria-labelledby="changes-list-title" hidden>
+<div id="changes-commit-files-head" class="changes-pane-head"></div>
+<div id="changes-commit-files-scroll" class="changes-scroll">
+<p id="changes-commit-files-status" class="changes-notice" role="status" hidden></p>
+<button id="changes-commit-files-retry" class="changes-control changes-retry" type="button" aria-describedby="changes-commit-files-status" hidden>Retry</button>
+<p id="changes-commit-files-warning" class="changes-notice changes-warning" role="status" hidden></p>
+<ul id="changes-commit-files"></ul>
+</div>
+</section>
+<div id="changes-diff-pane" class="changes-pane">
 <div class="changes-pane-head">
 <button id="changes-back" class="changes-control" type="button" aria-label="Back to changed files" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m14 6-6 6 6 6"/></svg>Back</button>
-<button id="changes-commits-back" class="changes-control" type="button" hidden>Back to commits</button>
 <div class="changes-diff-heading">
-<h3 id="changes-path">File diff</h3><span id="changes-diff-side" hidden></span><span id="changes-commit-base" hidden></span>
+<h3 id="changes-path">File diff</h3><span id="changes-diff-side" hidden></span>
 <button id="changes-wrap" class="changes-control" type="button" aria-pressed="false" aria-controls="changes-diff" title="Wrap long diff lines">Wrap</button>
 </div>
 </div>
@@ -2357,6 +2392,8 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <button id="changes-detail-retry" class="changes-control changes-retry" type="button" hidden>Retry</button>
 <p id="changes-detail-warning" class="changes-notice changes-warning" role="status" hidden></p>
 <pre id="changes-diff" aria-label="Unified diff" hidden></pre>
+</div>
+</div>
 </div>
 </section>
 </div>
@@ -3140,6 +3177,7 @@ const changesCommitBases = new Map([["root", "root"], ["first_parent", "first pa
 const changesCommitErrors = new Map([
   [404, "Commit not found."], [409, "Git history is unavailable for this worktree."], [503, "Git is unavailable right now."],
 ]);
+const changesCommitFileBadges = new Map([...changesBadges, ["type_changed", ["T", "Type changed"]]]);
 function changesAvailable() {
   // A lazily-created session has an id but no history file until its first
   // turn, so the server cannot resolve its changes yet. Keep the control
@@ -3228,12 +3266,12 @@ function changesSnapshotParams(view, separator) {
   const compare = changesCompareBranch(view);
   return params + (compare ? (params ? "&" : separator) + "compare=" + encodeURIComponent(compare) : "");
 }
-async function requestChanges(view, pane, suffix, render) {
+async function requestChanges(view, pane, suffix, render, stillCurrent = () => true) {
   abortChangesRequest(view);
   const seq = view.requestSeq, dir = view.dir, compare = changesCompareBranch(view), controller = new AbortController();
   const connection = view.connection.sessionConnection, generation = ++connection.generation;
   view.request = { pane, controller };
-  const current = () => currentChangesView(view) && view.requestSeq === seq && view.dir === dir && changesCompareBranch(view) === compare;
+  const current = () => currentChangesView(view) && view.requestSeq === seq && view.dir === dir && changesCompareBranch(view) === compare && stillCurrent();
   try {
     const data = await fetchChanges(view, suffix, controller.signal);
     if (!current()) return;
@@ -3259,7 +3297,11 @@ async function requestChanges(view, pane, suffix, render) {
       if (error.status === 409 && error.code === "stale_cursor" && pane === "commits" && view.nextCursor !== null) {
         return restartChangesCommitHistory(view);
       }
-      const message = changesCommitErrors.get(error.status) || (pane === "detail" ? "Could not load this commit diff." : "Could not load commits.");
+      const fileView = pane === "commit-files" || (pane === "detail" && !!view.commitFile);
+      const message = fileView && error.status === 404
+        ? "Commit file view is unavailable. The serve daemon may need a restart."
+        : changesCommitErrors.get(error.status) || (pane === "commit-files" ? "Could not load this commit's files."
+          : pane === "detail" ? "Could not load this commit diff." : "Could not load commits.");
       setChangesStatus(pane, message, true);
       if (pane === "commits") syncChangesLoadMore(view);
       return;
@@ -4585,6 +4627,7 @@ function clearChangesCommitList(view) {
   if (list.contains(document.activeElement)) $("changes-refresh").focus({ preventScroll: true });
   view.commitRows.clear();
   view.commitHead = view.nextCursor = null;
+  view.commitHistoryTruncated = null;
   list.textContent = "";
   setChangesBranch(null);
   setChangesStatus("commits", "");
@@ -4644,7 +4687,8 @@ function loadChangesCommitPage(view, cursor = null, discoverScopes = false) {
     setChangesBranch(data.branch, "detached HEAD");
     changesText("changes-list-warning", data.truncated ? changesNote("Commit history truncated.", data.reason) : "");
     renderChangesCommits(view, data.rows, head);
-    changesText("changes-count", String(view.commitRows.size) + (data.truncated ? "+" : ""));
+    view.commitHistoryTruncated = !!data.truncated;
+    renderChangesListHeading(view);
     setChangesStatus("commits", view.commitRows.size ? "" : data.truncated ? "No commits could be listed." : "No commits yet");
     if (document.activeElement === $("changes-load-more")) view.commitRows.get(data.rows[0])?.button.focus();
     syncChangesLoadMore(view);
@@ -4653,16 +4697,29 @@ function loadChangesCommitPage(view, cursor = null, discoverScopes = false) {
   syncChangesLoadMore(view);
   return pending;
 }
-function renderChangesCommitHeading(commit, base = null) {
-  const heading = $("changes-path");
-  heading.classList.toggle("changes-renamed", false);
-  heading.title = commit ? commit.id + " · " + commit.subject : "";
-  heading.textContent = commit ? commit.id.slice(0, 7) + " · " + commit.subject : "Commit diff";
+function renderChangesCommitHeading(commit, base = null, baseId = null) {
+  changesText("changes-commit-id", commit?.id.slice(0, 7) || "");
+  $("changes-commit-id").title = commit?.id || "";
+  changesText("changes-commit-subject", commit?.subject || "");
+  $("changes-commit-subject").title = commit?.subject || "";
   changesText("changes-diff-side", "");
-  changesText("changes-commit-base", changesCommitBases.get(base) || "");
+  const bases = { root: "Root commit", shallow_boundary: "Parent unavailable in shallow clone",
+    first_parent: "Compared with first parent" + (baseId ? " " + baseId.slice(0, 7) : "") };
+  changesText("changes-commit-base", bases[base] || "");
+}
+function clearChangesCommitFiles(view) {
+  view.commitFiles.clear();
+  view.commitManifest = view.commitFile = null;
+  view.commitFileId = null;
+  $("changes-commit-files").textContent = "";
+  $("changes-commit-files-scroll").scrollTop = 0;
+  setChangesStatus("commit-files", "");
+  changesText("changes-commit-files-warning", "");
+  setChangesPath($("changes-path"), null);
 }
 function resetChangesCommitView(view) {
   clearChangesCommitList(view);
+  clearChangesCommitFiles(view);
   resetChangesListHeading();
   renderChangesCommitHeading(null);
   resetChangesDiff("");
@@ -4696,6 +4753,149 @@ function loadChangesCommitDiff(view, commit) {
     else { setChangesStatus("detail", ""); renderChangesDiff(data.diff); }
   });
 }
+function validChangesCommitFileData(data, source, scope, oid) {
+  return data?.source === source && isChangesOid(data.commit_id) && data.commit_id.toLowerCase() === oid.toLowerCase() &&
+    sameChangesCommitScope(data.scope, scope) && changesCommitBases.has(data.base) &&
+    (data.base_id === null || (isChangesOid(data.base_id) && data.base_id.length === oid.length));
+}
+function validChangesCommitFile(file) {
+  return typeof file?.id === "string" && !!file.id && typeof file.path === "string" &&
+    (file.old_path === null || typeof file.old_path === "string") && changesCommitFileBadges.has(file.status) &&
+    (file.binary === null || typeof file.binary === "boolean") &&
+    [file.additions, file.deletions].every((value) => value === null || (Number.isSafeInteger(value) && value >= 0));
+}
+function changesCommitFileLabels(file) {
+  const kinds = new Map([[0o120000, "Symlink"], [0o160000, "Submodule"]]), labels = new Set();
+  for (const value of [file.old_mode, file.new_mode]) {
+    const mode = typeof value === "string" ? parseInt(value, 8) : value;
+    const label = kinds.get(mode & 0o170000);
+    if (label) labels.add(label);
+  }
+  if (file.binary === true) labels.add("Binary");
+  return [...labels];
+}
+function renderChangesCommitFiles(view, files) {
+  const fragment = document.createDocumentFragment();
+  for (const file of files) {
+    const item = document.createElement("li"), button = document.createElement("button");
+    button.type = "button";
+    button.className = "changes-file changes-commit-file";
+    button.setAttribute("aria-current", "false");
+    const [symbol, label] = changesCommitFileBadges.get(file.status);
+    const badge = changesSpan(symbol, "changes-badge"), path = changesSpan("", "changes-file-path");
+    badge.dataset.status = file.status;
+    badge.title = label;
+    path.textContent = file.old_path ? file.old_path + " → " + file.path : file.path;
+    path.title = button.title = path.textContent;
+    const counts = changesSpan("", "changes-counts"), labels = changesCommitFileLabels(file);
+    const hasCounts = hasChangesLineCounts(file);
+    if (hasCounts) counts.append(changesSpan("+" + file.additions, "add"), changesSpan("−" + file.deletions, "del"));
+    for (const kind of labels) counts.appendChild(changesSpan(kind, ""));
+    const stats = hasCounts ? ` Lines added: ${file.additions}, lines removed: ${file.deletions}.` : "";
+    button.setAttribute("aria-label", label + ": " + path.title + "." + stats + (labels.length ? " " + labels.join(", ") + "." : ""));
+    button.append(badge, path);
+    if (counts.children.length) button.appendChild(counts);
+    button.onclick = () => selectChangesCommitFile(view, file);
+    item.appendChild(button);
+    fragment.appendChild(item);
+    view.commitFiles.set(file.id, { file, button });
+  }
+  $("changes-commit-files").appendChild(fragment);
+}
+function currentChangesCommit(view, oid, scopeId) {
+  return view.mode === "committed" && view.detail && view.commit?.id === oid && changesCommitScopeId(view) === scopeId;
+}
+function loadChangesCommitFiles(view, commit, selectedId = view.commitFileId) {
+  if (!currentChangesView(view) || !commit || !currentChangesCommit(view, commit.id, changesCommitScopeId(view))) return;
+  const scope = view.scope, scopeId = changesCommitScopeId(view), oid = commit.id;
+  const restoreFocus = $("changes-commit-files").contains(document.activeElement);
+  if (restoreFocus) $("changes-commits-back").focus({ preventScroll: true });
+  clearChangesCommitFiles(view);
+  view.commitFileId = selectedId;
+  renderChangesCommitHeading(commit);
+  renderChangesListHeading(view);
+  resetChangesDiff("");
+  setChangesStatus("commit-files", "Loading commit files…");
+  const files = [], ids = new Set(), cursors = new Set();
+  let firstPage = null;
+  const loadPage = (after = null) => {
+    const suffix = "/commits/" + encodeURIComponent(oid) + "/files?scope=" + encodeURIComponent(scopeId) +
+      changesDirParam(view, "&") + "&limit=200" + (after ? "&after=" + encodeURIComponent(after) : "");
+    return requestChanges(view, "commit-files", suffix, (data) => {
+      if (!validChangesCommitFileData(data, "commit_files", scope, oid) || !Array.isArray(data.files) ||
+          !Number.isSafeInteger(data.total_files) || data.total_files < data.files.length ||
+          (data.next_cursor !== null && (typeof data.next_cursor !== "string" || !data.next_cursor || cursors.has(data.next_cursor))) ||
+          (firstPage && (data.base !== firstPage.base || data.base_id !== firstPage.base_id || data.total_files !== firstPage.total_files))) {
+        throw new Error("Invalid commit files.");
+      }
+      for (const file of data.files) {
+        if (!validChangesCommitFile(file) || ids.has(file.id)) throw new Error("Invalid commit file.");
+        ids.add(file.id);
+        files.push(file);
+      }
+      firstPage ||= data;
+      if (data.next_cursor) {
+        cursors.add(data.next_cursor);
+        return loadPage(data.next_cursor);
+      }
+      view.commitManifest = { ...data, files };
+      renderChangesCommitHeading(commit, data.base, data.base_id);
+      renderChangesListHeading(view);
+      renderChangesCommitFiles(view, files);
+      changesText("changes-commit-files-warning", data.truncated ? changesNote("Commit file list truncated.", data.reason) : "");
+      setChangesStatus("commit-files", files.length ? "" : "No file changes in the selected scope.");
+      const selected = view.commitFiles.get(selectedId)?.file || files.find((file) => file.binary !== true) || files[0];
+      if (selected) {
+        void selectChangesCommitFile(view, selected);
+        if (restoreFocus) view.commitFiles.get(selected.id).button.focus({ preventScroll: true });
+      } else view.commitFileId = null;
+    }, () => currentChangesCommit(view, oid, scopeId));
+  };
+  return loadPage();
+}
+function selectChangesCommitFile(view, file) {
+  if (!currentChangesView(view) || view.mode !== "committed" || !view.detail || view.commitFiles.get(file.id)?.file !== file) return;
+  view.commitFile = file;
+  view.commitFileId = file.id;
+  for (const { file: rowFile, button } of view.commitFiles.values()) button.setAttribute("aria-current", String(rowFile.id === file.id));
+  setChangesPath($("changes-path"), file);
+  return loadChangesCommitFileDiff(view, file);
+}
+function loadChangesCommitFileDiff(view, file) {
+  const scope = view.scope, scopeId = changesCommitScopeId(view), oid = view.commit.id;
+  resetChangesDiff("Loading diff…");
+  const suffix = "/commits/" + encodeURIComponent(oid) + "/files/" + encodeURIComponent(file.id) +
+    "?scope=" + encodeURIComponent(scopeId) + changesDirParam(view, "&");
+  return requestChanges(view, "detail", suffix, (data) => {
+    if (!validChangesCommitFileData(data, "commit_file", scope, oid) || !validChangesCommitFile(data.file) || data.file.id !== file.id ||
+        data.base !== view.commitManifest.base || data.base_id !== view.commitManifest.base_id ||
+        !["unified", "none"].includes(data.format) ||
+        (typeof data.diff !== "string" && !(data.format === "none" && data.diff === null))) throw new Error("Invalid commit file diff.");
+    if (data.truncated) changesText("changes-detail-warning", changesNote("Diff truncated.", data.reason));
+    if (data.format === "none") {
+      const labels = changesCommitFileLabels(data.file);
+      const reason = labels.length ? labels.join(" / ") + " file. No text diff is available." : "No text diff is available for this file.";
+      setChangesStatus("detail", changesNote(reason, ["binary", "symlink", "submodule"].includes(data.reason) ? null : data.reason));
+    } else if (!data.diff) setChangesStatus("detail", "No textual differences.");
+    else { setChangesStatus("detail", ""); renderChangesDiff(data.diff); }
+  }, () => currentChangesCommit(view, oid, scopeId) && view.commitFile?.id === file.id);
+}
+function renderChangesListHeading(view) {
+  const committed = view.mode === "committed", commitDetail = committed && view.detail;
+  const title = $("changes-list-title"), badge = $("changes-count");
+  const head = $(commitDetail ? "changes-commit-files-head" : "changes-list-head");
+  if (title.parentNode !== head) {
+    const before = commitDetail ? null : $("changes-commit-toggle");
+    head.insertBefore(title, before);
+    head.insertBefore(badge, before);
+  }
+  title.textContent = committed ? (commitDetail ? "Commit files" : "Commits") : view.gitAvailable === false ? "Files" : "Changed files";
+  if (!committed) return;
+  const manifest = view.commitManifest;
+  const count = commitDetail ? manifest?.total_files : view.commitHistoryTruncated === null ? undefined : view.commitRows.size;
+  const truncated = commitDetail ? manifest?.truncated : view.commitHistoryTruncated;
+  changesText("changes-count", count === undefined ? "" : String(count) + (truncated ? "+" : ""));
+}
 function renderChangesMode(view) {
   const committed = view.mode === "committed", plain = view.gitAvailable === false;
   syncChangesModes(view);
@@ -4707,7 +4907,7 @@ function renderChangesMode(view) {
   $("changes-coverage").textContent = plain ? "Showing files in this directory, not Git changes."
     : committed ? "Showing first-parent commits in the selected worktree."
     : changesCompareBranch(view) ? `Comparing the working tree with ${view.compare}.` : "Showing only uncommitted working-tree changes.";
-  $("changes-list-title").textContent = plain ? "Files" : committed ? "Commits" : "Changed files";
+  renderChangesListHeading(view);
   $("changes-files").hidden = committed;
   $("changes-commits").hidden = !committed;
   syncChangesCommitPanel(view);
@@ -4761,6 +4961,8 @@ function syncChangesLayout(view) {
   diff.hidden = singlePane && !detail;
   fileBack.hidden = !detail || committed;
   commitBack.hidden = !detail || !committed;
+  $("changes-commit-heading").hidden = $("changes-commit-files-pane").hidden = !detail || !committed;
+  $("changes-commit-content").dataset.columns = $("changes-body").clientWidth < 900 ? "stacked" : "split";
   if (list.hidden && focusWasInList) changesBackButton(view).focus({ preventScroll: true });
   else if ((diff.hidden && focusWasInDiff) || (fileBack.hidden && active === fileBack)) {
     (selectedChangesButton(view) || $("changes-close")).focus({ preventScroll: true });
@@ -4799,18 +5001,20 @@ function selectChangesCommit(view, commit) {
   view.commit = commit;
   view.commitScrollTop = $("changes-list-scroll").scrollTop;
   showChangesDetail(view);
-  return loadChangesCommitDiff(view, commit);
+  return loadChangesCommitFiles(view, commit);
 }
 function backToChangesList(view, fromHistory = false) {
   const selected = selectedChangesButton(view);
-  if (view.request?.pane === "detail") abortChangesRequest(view);
+  if (["detail", "commit-files"].includes(view.request?.pane)) abortChangesRequest(view);
   if (view.file) view.lastFile = view.file;
   view.file = view.commit = null;
   view.detail = false;
   syncChangesLayout(view);
   if (view.mode === "committed") {
     $("changes-list-scroll").scrollTop = view.commitScrollTop;
+    clearChangesCommitFiles(view);
     renderChangesCommitHeading(null);
+    renderChangesListHeading(view);
     resetChangesDiff("");
   } else {
     renderChangesSelection(view);
@@ -5202,7 +5406,8 @@ function openChanges() {
     rows: new Map(), list: null, file: null, lastFile: null, autoSelectScope: !restoreScopeId, stagedFiles: [], conflictCount: 0,
     stageAnchor: null,
     stageGroups: new Map([...changesStageGroups.keys()].map((side) => [side, { selected: new Set(), rows: new Map() }])),
-    commitRows: new Map(), commitHead: null, nextCursor: null, commit: null, commitPanel: null,
+    commitRows: new Map(), commitHead: null, nextCursor: null, commitHistoryTruncated: null, commit: null, commitPanel: null,
+    commitFiles: new Map(), commitManifest: null, commitFile: null, commitFileId: null,
     gitAvailable: null, gitUnavailableReason: null, currentScopePath: "", dir: "", directoryNavigation: false,
     directoriesOpen: false, showHiddenDirectories: false,
     scope: null, scopes: [], branches: [], branchesAvailable: false, compare: "", compareNotice: "", scopesRequest: null, restoreScopeId,
@@ -5242,6 +5447,7 @@ function closeChanges(fromHistory = false) {
   clearChangesFileList(view);
   if (view.mode === "committed") {
     clearChangesCommitList(view);
+    clearChangesCommitFiles(view);
     renderChangesCommitHeading(null);
     resetChangesDiff("");
   } else $("changes-diff").textContent = "";
@@ -5337,13 +5543,26 @@ function wireChanges() {
     view.showHiddenDirectories = !view.showHiddenDirectories;
     renderChangesDirectories(view);
   };
-  $("changes-refresh").onclick = $("changes-list-retry").onclick = $("changes-detail-retry").onclick = () => {
+  $("changes-refresh").onclick = $("changes-list-retry").onclick = () => {
     const view = changesView;
     if (view?.mode !== "committed") {
       if (!changesStageBusy) setChangesStageNotice("");
       return loadChanges(view);
     }
-    return view.detail ? loadChangesCommitDiff(view, view.commit) : loadChangesCommitHistory(view);
+    return view.detail ? loadChangesCommitFiles(view, view.commit) : loadChangesCommitHistory(view);
+  };
+  $("changes-detail-retry").onclick = () => {
+    const view = changesView;
+    if (view?.mode === "committed") {
+      if (view.detail && view.commitFile) return loadChangesCommitFileDiff(view, view.commitFile);
+    } else {
+      if (!changesStageBusy) setChangesStageNotice("");
+      return loadChanges(view);
+    }
+  };
+  $("changes-commit-files-retry").onclick = () => {
+    const view = changesView;
+    if (view?.mode === "committed" && view.detail) return loadChangesCommitFiles(view, view.commit);
   };
   $("changes-sync").onclick = () => syncChanges(changesView);
   $("changes-commits-retry").onclick = () => {

@@ -32,6 +32,15 @@ function dom() {
         this.children.push(child);
         return child;
       },
+      insertBefore(child, reference) {
+        child.parentNode?.removeChild(child);
+        if (reference === null) return this.appendChild(child);
+        const index = this.children.indexOf(reference);
+        assert.ok(index >= 0, "the reference node must belong to this parent");
+        child.parent = this;
+        this.children.splice(index, 0, child);
+        return child;
+      },
       removeChild(child) { this.children.splice(this.children.indexOf(child), 1); child.parent = null; },
       append(...children) { for (const child of children) this.appendChild(typeof child === "string" ? document.createTextNode(child) : child); },
       replaceChildren(...children) { this.textContent = ""; this.append(...children); },
@@ -170,8 +179,11 @@ const headCommit = { id: "ab123cd".padEnd(40, "e"), subject: "Fix <README> & kee
 const olderCommit = { id: "dfe420a".padEnd(40, "b"), subject: "Add sample file", committed_at: 1761854400 };
 const commitHistory = (scope, rows, overrides = {}) => ({ source: "commit_history", scope: scopeInfo(scope), branch: "main",
   head: rows[0]?.id ?? null, rows, next_cursor: null, truncated: false, reason: null, ...overrides });
-const commitDiff = (scope, item, overrides = {}) => ({ source: "commit", scope: scopeInfo(scope), commit_id: item.id,
-  base: "first_parent", base_id: olderCommit.id, format: "unified", diff: "", truncated: false, reason: null, ...overrides });
+const commitFile = (id, path, overrides = {}) => file(id, path, { old_mode: 0o100644, new_mode: 0o100644, ...overrides });
+const commitFiles = (scope, item, files = [], overrides = {}) => ({ source: "commit_files", scope: scopeInfo(scope), commit_id: item.id,
+  base: "first_parent", base_id: olderCommit.id, files, total_files: files.length, next_cursor: null, truncated: false, reason: null, ...overrides });
+const commitFileDiff = (scope, commit, file, overrides = {}) => ({ source: "commit_file", scope: scopeInfo(scope), commit_id: commit.id,
+  base: "first_parent", base_id: olderCommit.id, file, format: "unified", diff: overrides.format === "none" ? null : "", truncated: false, reason: null, ...overrides });
 const listPath = (sid = defaultId) => "/sessions/" + encodeURIComponent(sid) + "/changes";
 const scopesPath = (sid = defaultId) => listPath(sid) + "/scopes";
 const scopedListPath = (scope, sid) => listPath(sid) + "?scope=" + encodeURIComponent(scope.id);
@@ -180,6 +192,12 @@ const detailPath = (list, item) => listPath() + "/" + encodeURIComponent(item.id
 const commitsPath = (scope, cursor, sid) => listPath(sid) + "/commits?scope=" + encodeURIComponent(scope.id) + "&limit=25"
   + (cursor ? "&before=" + encodeURIComponent(cursor) : "");
 const commitPath = (scope, item, sid) => listPath(sid) + "/commits/" + encodeURIComponent(item.id) + "?scope=" + encodeURIComponent(scope.id);
+const commitFilesPath = (scope, item, dir = "", after = null, sid) => listPath(sid) + "/commits/" + encodeURIComponent(item.id) +
+  "/files?scope=" + encodeURIComponent(scope.id) + (dir ? "&dir=" + encodeURIComponent(dir) : "") + "&limit=200" +
+  (after ? "&after=" + encodeURIComponent(after) : "");
+const commitFilePath = (scope, commit, file, dir = "", sid) => listPath(sid) + "/commits/" + encodeURIComponent(commit.id) +
+  "/files/" + encodeURIComponent(file.id) + "?scope=" + encodeURIComponent(scope.id) + (dir ? "&dir=" + encodeURIComponent(dir) : "");
+const commitFileRows = (h) => h.$("changes-commit-files").children.map((item) => item.children[0]);
 const reply = (body, status = 200) => ({ ok: status >= 200 && status < 300, status, statusText: "HTTP error", json: async () => body });
 function deferred() {
   let resolve;
@@ -1401,7 +1419,7 @@ test("Changes wrap: sits after the path in the non-draggable diff pane header", 
   await settle();
   const button = assertChangesWrap(h, false), path = h.$("changes-path");
   const head = path.closest(".changes-pane-head");
-  assert.equal(head.parentNode, h.$("changes-detail"));
+  assert.equal(head.parentNode, h.$("changes-diff-pane"));
   assert.ok(head.contains(button), "Wrap belongs to the diff pane header");
   assert.equal(changesHeader(h).contains(button), false);
   assert.equal(button.parentNode, path.parentNode);
@@ -3268,16 +3286,23 @@ test("Committed lists the selected worktree's commits with local times, subject,
   assert.equal(h.commitRows()[0].children[0].title, olderCommit.id);
 });
 
-test("a commit ID opens the full-OID unified diff and Back restores the existing list", async () => {
-  const raw = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+<new>\n"
-    + "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -0,0 +1 @@\n+second\n";
+test("a commit ID lists all files, opens one text diff, and Back restores scroll and focus", async () => {
+  const raw = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+<new>\n";
+  const second = "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -0,0 +1 @@\n+second\n";
+  const files = [commitFile("image", "assets/banner.png", { binary: true, additions: null, deletions: null }),
+    commitFile("a/α?+%", "a"), commitFile("b", "b", { status: "added" })];
   const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
     if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit, olderCommit]));
-    if (path === commitPath(mainScope, headCommit)) return reply(commitDiff(mainScope, headCommit, { diff: raw }));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, files));
+    if (path === commitFilePath(mainScope, headCommit, files[1])) return reply(commitFileDiff(mainScope, headCommit, files[1], { diff: raw }));
+    if (path === commitFilePath(mainScope, headCommit, files[2])) return reply(commitFileDiff(mainScope, headCommit, files[2], { diff: second }));
   } }, commitsEnabled);
   await settle();
   await openCommitList(h);
   const before = [...h.commitRows()], id = before[0].children[0];
+  const title = h.$("changes-list-title"), count = h.$("changes-count");
+  assert.equal(title.textContent, "Commits");
+  assert.equal(count.textContent, "2");
   assert.equal(h.calls.some((call) => call.path === commitPath(mainScope, headCommit)), false);
   h.$("changes-directory").focus();
   h.key("Tab");
@@ -3286,19 +3311,52 @@ test("a commit ID opens the full-OID unified diff and Back restores the existing
   assert.equal(h.document.activeElement, id);
   // Native buttons activate with Space; the fixture dispatches the resulting click.
   assert.equal(h.key(" ").defaultPrevented, undefined);
+  const start = h.calls.length;
+  h.$("changes-list-scroll").scrollTop = 80;
   id.dispatch("click");
-  assert.equal(h.calls.at(-1).path, commitPath(mainScope, headCommit));
+  assert.equal(h.calls.at(-1).path, commitFilesPath(mainScope, headCommit));
   assert.equal(h.$("changes-listpane").hidden, true);
   assert.equal(h.$("changes-detail").hidden, false);
+  assert.equal(title.textContent, "Commit files");
+  assert.equal(count.hidden, true, "the history count clears while files load");
   assert.equal(h.$("changes-commits-back").textContent, "Back to commits");
   assert.equal(h.document.activeElement, h.$("changes-commits-back"));
   await settle();
-  assert.equal(h.$("changes-path").textContent, "ab123cd · " + headCommit.subject);
-  assert.equal(h.$("changes-commit-base").textContent, "first parent");
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilesPath(mainScope, headCommit), commitFilePath(mainScope, headCommit, files[1])]);
+  assert.equal(h.calls.some(({ path }) => path === commitPath(mainScope, headCommit)), false, "the combined endpoint remains unused");
+  assert.equal(h.$("changes-commit-id").textContent, "ab123cd");
+  assert.equal(h.$("changes-commit-subject").textContent, headCommit.subject);
+  assert.equal(h.$("changes-commit-subject").tagName, "strong");
+  assert.equal(h.$("changes-commit-base").textContent, "Compared with first parent " + olderCommit.id.slice(0, 7));
+  assert.equal(count.textContent, "3");
+  const filesPane = h.$("changes-commit-files-pane");
+  for (const node of [title, count]) {
+    assert.equal(filesPane.contains(node), true);
+    assert.equal(node.closest("[hidden]"), null);
+  }
+  assert.equal(h.$("changes-path").textContent, "a");
+  const rows = commitFileRows(h);
+  assert.deepEqual(rows.map((row) => row.title), files.map((file) => file.path));
+  assert.deepEqual(rows.map((row) => row.getAttribute("aria-current")), ["false", "true", "false"]);
+  assert.match(rows[0].textContent, /Binary/);
+  assert.doesNotMatch(rows[0].textContent, /null|undefined|\+/);
   assert.equal(h.$("changes-diff").textContent, raw);
   assert.deepEqual(h.$("changes-diff").children.filter((line) => line.tagName === "span").map((line) => line.className),
-    ["changes-line meta", "changes-line meta", "changes-line meta", "changes-line hunk", "changes-line del", "changes-line add",
-      "changes-line meta", "changes-line meta", "changes-line meta", "changes-line hunk", "changes-line add"]);
+    ["changes-line meta", "changes-line meta", "changes-line meta", "changes-line hunk", "changes-line del", "changes-line add"]);
+  for (const row of rows) {
+    h.key("Tab");
+    assert.equal(h.document.activeElement, row, "the file list follows Back in the Tab loop");
+    assert.equal(row.type, "button");
+    assert.equal(h.key("Enter").defaultPrevented, undefined);
+    assert.equal(h.key(" ").defaultPrevented, undefined);
+  }
+  const beforePick = h.calls.length;
+  rows[2].dispatch("click");
+  await settle();
+  assert.deepEqual(h.calls.slice(beforePick).map(({ path }) => path), [commitFilePath(mainScope, headCommit, files[2])]);
+  assert.equal(h.$("changes-diff").textContent, second, "selecting another file replaces the patch");
+  assert.equal(h.$("changes-path").textContent, "b");
+  assert.deepEqual(rows.map((row) => row.getAttribute("aria-current")), ["false", "false", "true"]);
   h.key("Tab");
   assert.equal(h.document.activeElement, h.$("changes-wrap"));
   h.key("Tab");
@@ -3309,14 +3367,359 @@ test("a commit ID opens the full-OID unified diff and Back restores the existing
   }
   assert.equal(h.$("changes-sync").hidden, true);
   const requests = h.calls.length;
+  h.$("changes-list-scroll").scrollTop = 0;
   h.click("changes-commits-back");
   h.flushHistory();
   assert.equal(h.calls.length, requests);
   assert.equal(h.$("changes-listpane").hidden, false);
   assert.equal(h.$("changes-detail").hidden, true);
+  assert.equal(title.textContent, "Commits");
+  assert.equal(count.textContent, "2");
+  for (const node of [title, count]) assert.equal(h.$("changes-listpane").contains(node), true);
   assert.equal(h.$("changes-diff").textContent, "");
   assert.deepEqual(h.commitRows(), before);
+  assert.equal(h.$("changes-list-scroll").scrollTop, 80);
+  assert.equal(commitFileRows(h).length, 0);
   assert.equal(h.document.activeElement, id);
+});
+
+test("commit files: Refresh retains the selected ID and falls back to the first text file when it disappears", async () => {
+  const binary = commitFile("image", "image.png", { binary: true, additions: null, deletions: null });
+  const first = commitFile("first", "first.txt"), selected = commitFile("selected", "selected.txt");
+  let files = [binary, first, selected], scans = 0;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) { scans++; return reply(commitFiles(mainScope, headCommit, files)); }
+    const item = files.find((file) => path === commitFilePath(mainScope, headCommit, file));
+    if (item) return reply(commitFileDiff(mainScope, headCommit, item, { diff: "@@ -0,0 +1 @@\n+" + item.id + " scan " + scans + "\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  commitFileRows(h)[2].dispatch("click");
+  await settle();
+  commitFileRows(h)[2].focus();
+  files = [binary, selected, first].map((item) => ({ ...item }));
+  const start = h.calls.length;
+  h.click("changes-refresh");
+  assert.equal(commitFileRows(h).length, 0);
+  assert.equal(h.$("changes-diff").textContent, "");
+  await settle();
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilesPath(mainScope, headCommit), commitFilePath(mainScope, headCommit, selected)]);
+  assert.equal(commitFileRows(h)[1].getAttribute("aria-current"), "true");
+  assert.equal(h.document.activeElement, commitFileRows(h)[1]);
+  assert.match(h.$("changes-diff").textContent, /selected scan 2/);
+  files = [binary, first];
+  const fallback = h.calls.length;
+  h.click("changes-refresh");
+  await settle();
+  assert.deepEqual(h.calls.slice(fallback).map(({ path }) => path), [commitFilesPath(mainScope, headCommit), commitFilePath(mainScope, headCommit, first)]);
+  assert.equal(commitFileRows(h)[1].getAttribute("aria-current"), "true");
+  assert.match(h.$("changes-diff").textContent, /first scan 3/);
+});
+
+test("commit files: opaque manifest cursors load all pages before requesting exactly one text diff", async () => {
+  const binary = commitFile("binary", "image.png", { binary: true, additions: null, deletions: null });
+  const text = commitFile("text/α+%", "docs/notes.txt"), cursor = "opaque/α?= +%";
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [binary], { total_files: 2, next_cursor: cursor }));
+    if (path === commitFilesPath(mainScope, headCommit, "", cursor)) return reply(commitFiles(mainScope, headCommit, [text], { total_files: 2 }));
+    if (path === commitFilePath(mainScope, headCommit, text)) return reply(commitFileDiff(mainScope, headCommit, text, { diff: "+only text\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  const start = h.calls.length;
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilesPath(mainScope, headCommit),
+    commitFilesPath(mainScope, headCommit, "", cursor), commitFilePath(mainScope, headCommit, text)]);
+  assert.deepEqual(commitFileRows(h).map((row) => row.title), [binary.path, text.path]);
+  assert.equal(h.$("changes-count").textContent, "2");
+  assert.equal(h.$("changes-diff").textContent, "+only text\n");
+});
+
+test("commit files: the truncated total and commit history counts follow detail, Back, and Refresh", async () => {
+  const item = commitFile("one", "one.txt");
+  let historyLoads = 0;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(++historyLoads === 1
+      ? commitHistory(mainScope, [headCommit], { truncated: true }) : commitHistory(mainScope, []));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [item], { total_files: 207, truncated: true }));
+    if (path === commitFilePath(mainScope, headCommit, item)) return reply(commitFileDiff(mainScope, headCommit, item));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  const title = h.$("changes-list-title"), count = h.$("changes-count");
+  assert.equal(count.textContent, "1+");
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  assert.equal(title.textContent, "Commit files");
+  assert.equal(count.textContent, "207+");
+  assert.equal(commitFileRows(h).length, 1);
+  h.click("changes-commits-back");
+  h.flushHistory();
+  assert.equal(title.textContent, "Commits");
+  assert.equal(count.textContent, "1+");
+  h.click("changes-refresh");
+  assert.equal(title.textContent, "Commits");
+  assert.equal(count.hidden, true);
+  await settle();
+  assert.equal(count.textContent, "0");
+  assert.equal(count.hidden, false);
+});
+
+for (const changeScope of [false, true]) test("commit files: a late manifest cannot restore the previous " + (changeScope ? "worktree" : "commit"), async () => {
+  const pending = deferred(), linked = scope("linked", "linked worktree");
+  const target = changeScope ? linked : mainScope, current = commitFile("current", "current.txt");
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope, linked));
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit, olderCommit]));
+    if (path === commitsPath(linked)) return reply(commitHistory(linked, [olderCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return { ...reply(null), json: () => pending.promise };
+    if (path === commitFilesPath(target, olderCommit)) return reply(commitFiles(target, olderCommit, [current], { base: "root", base_id: null }));
+    if (path === commitFilePath(target, olderCommit, current)) return reply(commitFileDiff(target, olderCommit, current,
+      { base: "root", base_id: null, diff: "+current\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  const stale = h.calls.at(-1);
+  await settle();
+  h.click("changes-commits-back");
+  h.flushHistory();
+  assert.equal(stale.signal.aborted, true);
+  if (changeScope) { h.setScope(linked); await settle(); }
+  h.commitRows()[changeScope ? 0 : 1].children[0].dispatch("click");
+  assert.equal(commitFileRows(h).length, 0);
+  assert.equal(h.$("changes-diff").textContent, "");
+  await settle();
+  const requests = h.calls.length;
+  pending.resolve(commitFiles(mainScope, headCommit, [commitFile("stale", "stale.txt")]));
+  await settle();
+  assert.equal(h.calls.length, requests, "the stale manifest must not start a file request");
+  assert.deepEqual(commitFileRows(h).map((row) => row.title), [current.path]);
+  assert.equal(h.$("changes-diff").textContent, "+current\n");
+  assert.equal(h.$("changes-commit-id").textContent, olderCommit.id.slice(0, 7));
+  assert.equal(h.$("changes-commit-base").textContent, "Root commit");
+  assert.equal(h.$("changes-scope").value, target.id);
+});
+
+test("commit files: file selection and a commit switch abort and ignore late patch bodies", async () => {
+  const first = commitFile("first", "first.txt"), second = commitFile("second", "second.txt"), next = commitFile("first", "next.txt");
+  const oldFile = deferred(), oldCommit = deferred();
+  let firstReads = 0;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit, olderCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [first, second]));
+    if (path === commitFilePath(mainScope, headCommit, first)) return { ...reply(null), json: () => (++firstReads === 1 ? oldFile : oldCommit).promise };
+    if (path === commitFilePath(mainScope, headCommit, second)) return reply(commitFileDiff(mainScope, headCommit, second, { diff: "+second\n" }));
+    if (path === commitFilesPath(mainScope, olderCommit)) return reply(commitFiles(mainScope, olderCommit, [next]));
+    if (path === commitFilePath(mainScope, olderCommit, next)) return reply(commitFileDiff(mainScope, olderCommit, next, { diff: "+next commit\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  const staleFile = h.calls.at(-1);
+  commitFileRows(h)[1].dispatch("click");
+  assert.equal(staleFile.signal.aborted, true);
+  await settle();
+  oldFile.resolve(commitFileDiff(mainScope, headCommit, first, { diff: "+old file\n" }));
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "+second\n");
+  assert.equal(h.$("changes-path").textContent, second.path);
+  commitFileRows(h)[0].dispatch("click");
+  await settle();
+  const staleCommit = h.calls.at(-1);
+  h.click("changes-commits-back");
+  h.flushHistory();
+  assert.equal(staleCommit.signal.aborted, true);
+  h.commitRows()[1].children[0].dispatch("click");
+  assert.equal(commitFileRows(h).length, 0);
+  assert.equal(h.$("changes-diff").textContent, "");
+  await settle();
+  oldCommit.resolve(commitFileDiff(mainScope, headCommit, first, { diff: "+old commit\n" }));
+  await settle();
+  assert.deepEqual(commitFileRows(h).map((row) => row.title), [next.path]);
+  assert.equal(h.$("changes-path").textContent, next.path);
+  assert.equal(h.$("changes-diff").textContent, "+next commit\n");
+});
+
+for (const status of [500, 404]) test("commit files: a file " + status + " keeps the list and Retry requests only that patch", async () => {
+  const files = [commitFile("first", "first.txt"), commitFile("second", "second.txt")];
+  let reads = 0;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, files));
+    if (path === commitFilePath(mainScope, headCommit, files[0])) return ++reads === 1 ? reply({ error: "file unavailable" }, status)
+      : reply(commitFileDiff(mainScope, headCommit, files[0], { diff: "+retried\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  const rows = commitFileRows(h), start = h.calls.length;
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].getAttribute("aria-current"), "true");
+  assert.equal(h.$("changes-detail-retry").hidden, false);
+  assert.equal(h.$("changes-commit-files-retry").hidden, true);
+  assert.equal(h.$("changes-detail-status").textContent, status === 404
+    ? "Commit file view is unavailable. The serve daemon may need a restart." : "Could not load this commit diff.");
+  h.click("changes-detail-retry");
+  await settle();
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilePath(mainScope, headCommit, files[0])]);
+  assert.deepEqual(commitFileRows(h), rows);
+  assert.equal(h.$("changes-detail-retry").hidden, true);
+  assert.equal(h.$("changes-diff").textContent, "+retried\n");
+});
+
+test("commit files: non-text entries, renames, type changes, and incomplete counts remain visible", async () => {
+  const files = [commitFile("binary", "media/image.png", { binary: true, additions: null, deletions: null }),
+    commitFile("symlink", "new/link", { status: "renamed", old_path: "old/link", old_mode: "120000", new_mode: "120000", binary: true, additions: 1, deletions: null }),
+    commitFile("module", "vendor/module", { status: "type_changed", new_mode: 0o160000, binary: true, additions: null, deletions: null })];
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, files));
+    const item = files.find((file) => path === commitFilePath(mainScope, headCommit, file));
+    if (item) return reply(commitFileDiff(mainScope, headCommit, item, { format: "none", diff: null, reason: item.id === "module" ? "submodule" : item.id }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  const start = h.calls.length;
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilesPath(mainScope, headCommit), commitFilePath(mainScope, headCommit, files[0])]);
+  const rows = commitFileRows(h);
+  assert.deepEqual(rows.map((row) => row.children[0].textContent), ["M", "R", "T"]);
+  assert.equal(rows[0].getAttribute("aria-current"), "true");
+  assert.equal(rows[1].title, "old/link → new/link");
+  assert.match(rows[1].textContent, /Symlink/);
+  assert.match(rows[2].textContent, /Submodule/);
+  assert.ok(rows.every((row) => !/[+−]\d/.test(row.textContent)), "partial or absent counts stay absent");
+  assert.equal(h.$("changes-detail-status").textContent, "Binary file. No text diff is available.");
+  assert.equal(h.$("changes-diff").hidden, true);
+  assert.equal(h.$("changes-detail-status").className.includes("error"), false);
+  assert.equal(h.$("changes-detail-retry").hidden, true);
+  for (const [index, label] of [[1, "Symlink"], [2, "Submodule"]]) {
+    rows[index].dispatch("click");
+    await settle();
+    assert.equal(h.$("changes-detail-status").textContent, label + " / Binary file. No text diff is available.");
+    assert.equal(h.$("changes-detail-status").className.includes("error"), false);
+    assert.equal(h.$("changes-detail-retry").hidden, true);
+    assert.equal(h.$("changes-diff").hidden, true);
+  }
+});
+
+for (const [format, type, value] of [
+  ["unified", "null", null], ["unified", "array", []], ["unified", "number", 42],
+  ["none", "array", []], ["none", "number", 42],
+]) test("commit files: diff validation rejects " + type + " for " + format, async () => {
+  const item = commitFile("invalid", "invalid.txt");
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [item]));
+    if (path === commitFilePath(mainScope, headCommit, item)) return reply(commitFileDiff(mainScope, headCommit, item, { format, diff: value }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-detail-status").textContent, "Could not load this commit diff.");
+  assert.equal(h.$("changes-detail-status").className.includes("error"), true);
+  assert.equal(h.$("changes-detail-retry").hidden, false);
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-diff").hidden, true);
+});
+
+test("commit files: the desktop grid collapses on narrow viewports and resized modals", async () => {
+  const item = commitFile("long", "very/".repeat(40) + "long.txt");
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [item]));
+    if (path === commitFilePath(mainScope, headCommit, item)) return reply(commitFileDiff(mainScope, headCommit, item, { diff: "+content\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-commit-content").dataset.columns, "split");
+  assert.equal(h.$("changes-commit-files-pane").hidden, false);
+  h.resize(true);
+  assert.equal(h.$("changes-commit-content").dataset.columns, "stacked");
+  assert.equal(h.$("changes-commit-files-pane").hidden, false);
+  h.resize(false);
+  h.evaluate("applyChangesSize(changesView, { width: 800, height: 760 })");
+  assert.equal(h.$("changes-commit-content").dataset.columns, "stacked");
+  assert.equal(commitFileRows(h)[0].title, item.path);
+  assert.equal(h.$("changes-diff").textContent, "+content\n");
+  const css = between('<style id="changes-style">', '</style>', html);
+  assert.match(css, /#changes-body\[data-mode="committed"\] #changes-commit-content\s*\{[^}]*grid-template-columns:310px minmax\(0,1fr\)/);
+  assert.match(css, /#changes-commit-content\[data-columns="stacked"\] #changes-commit-files-pane\s*\{[^}]*max-height:min\(32vh,240px\)/);
+  assert.match(css, /#changes :focus-visible\s*\{[^}]*outline:2px/);
+});
+
+test("commit files: repeated Refresh retains selection and ignores a late manifest from the earlier refresh", async () => {
+  const first = commitFile("first", "first.txt"), selected = commitFile("selected", "selected.txt"), pending = deferred();
+  let scans = 0;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return ++scans === 2 ? { ...reply(null), json: () => pending.promise }
+      : reply(commitFiles(mainScope, headCommit, [first, selected]));
+    const item = [first, selected].find((file) => path === commitFilePath(mainScope, headCommit, file));
+    if (item) return reply(commitFileDiff(mainScope, headCommit, item, { diff: "+" + item.id + " scan " + scans + "\n" }));
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  commitFileRows(h)[1].dispatch("click");
+  await settle();
+  h.click("changes-refresh");
+  const stale = h.calls.at(-1);
+  await settle();
+  const start = h.calls.length;
+  h.click("changes-refresh");
+  assert.equal(stale.signal.aborted, true);
+  await settle();
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilesPath(mainScope, headCommit), commitFilePath(mainScope, headCommit, selected)]);
+  assert.equal(commitFileRows(h)[1].getAttribute("aria-current"), "true");
+  assert.equal(h.$("changes-diff").textContent, "+selected scan 3\n");
+  const requests = h.calls.length;
+  pending.resolve(commitFiles(mainScope, headCommit, [commitFile("stale", "stale.txt")]));
+  await settle();
+  assert.equal(h.calls.length, requests);
+  assert.deepEqual(commitFileRows(h).map((row) => row.title), [first.path, selected.path]);
+  assert.equal(h.$("changes-diff").textContent, "+selected scan 3\n");
+});
+
+for (const mismatch of ["commit", "scope", "file"]) test("commit files: a mismatched " + mismatch + " patch never renders and can retry", async () => {
+  const item = commitFile("expected", "expected.txt");
+  let reads = 0;
+  const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
+    if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [item]));
+    if (path === commitFilePath(mainScope, headCommit, item)) {
+      const valid = commitFileDiff(mainScope, headCommit, item, { diff: "+expected\n" });
+      const invalid = mismatch === "commit" ? { commit_id: headCommit.id.slice(0, 7).padEnd(40, "f") }
+        : mismatch === "scope" ? { scope: scopeInfo(scope("other", "other worktree")) } : { file: { ...item, id: "other" } };
+      return reply(++reads === 1 ? { ...valid, ...invalid, diff: "+wrong\n" } : valid);
+    }
+  } }, commitsEnabled);
+  await settle();
+  await openCommitList(h);
+  h.commitRows()[0].children[0].dispatch("click");
+  await settle();
+  assert.equal(h.$("changes-diff").textContent, "");
+  assert.equal(h.$("changes-detail-status").textContent, "Could not load this commit diff.");
+  assert.equal(h.$("changes-detail-retry").hidden, false);
+  assert.equal(commitFileRows(h)[0].getAttribute("aria-current"), "true");
+  const start = h.calls.length;
+  h.click("changes-detail-retry");
+  await settle();
+  assert.deepEqual(h.calls.slice(start).map(({ path }) => path), [commitFilePath(mainScope, headCommit, item)]);
+  assert.equal(h.$("changes-diff").textContent, "+expected\n");
 });
 
 test("Load more uses the full cursor, appends and keeps the existing commit rows", async () => {
@@ -3372,15 +3775,15 @@ test("changing the worktree drops the list and ignores a late page body", async 
   assert.equal(h.$("changes-scope").value, worktree.id);
 });
 
-test("mode and session switches reset commit state and reject old list and diff bodies", async () => {
-  const lateDiff = deferred(), lateList = deferred();
+test("mode and session switches reset commit state and reject old list and manifest bodies", async () => {
+  const lateFiles = deferred(), lateList = deferred();
   const nextSession = "other/β";
   let lists = 0;
   const h = await opened({ list: scopedManifest(mainScope, [file("work", "working.txt")]), respond: ({ path }) => {
     if (path === commitsPath(mainScope)) return ++lists === 1 ? reply(commitHistory(mainScope, [headCommit]))
       : { ...reply(null), json: () => lateList.promise };
     if (path === commitsPath(mainScope, null, nextSession)) return reply(commitHistory(mainScope, [olderCommit]));
-    if (path === commitPath(mainScope, headCommit)) return { ...reply(null), json: () => lateDiff.promise };
+    if (path === commitFilesPath(mainScope, headCommit)) return { ...reply(null), json: () => lateFiles.promise };
   } }, commitsEnabled);
   await settle();
   await openCommitList(h);
@@ -3409,7 +3812,7 @@ test("mode and session switches reset commit state and reject old list and diff 
   await openCommitList(h);
   assert.ok(h.calls.some((call) => call.path === commitsPath(mainScope, null, nextSession)));
   lateList.resolve(commitHistory(mainScope, [headCommit]));
-  lateDiff.resolve(commitDiff(mainScope, headCommit, { diff: "+stale detail\n" }));
+  lateFiles.resolve(commitFiles(mainScope, headCommit, [commitFile("stale", "stale.txt")]));
   await settle();
   assert.deepEqual(h.commitRows().map((row) => row.children[0].title), [olderCommit.id]);
   assert.equal(h.$("changes-diff").textContent, "");
@@ -3496,35 +3899,43 @@ test("history explains Git errors, retries, and distinguishes the unborn branch"
   assert.equal(retry.hidden, true);
 });
 
-test("a missing commit can retry its detail; empty diffs show the reason and base", async () => {
+test("a manifest 404 gives a restart hint and Retry; shallow and empty root commits show their bases", async () => {
   let requests = 0;
-  const reason = "Commit has no changes in the selected directory.";
+  const binary = commitFile("image", "image.png", { binary: true, additions: null, deletions: null });
   const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
     if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit, olderCommit]));
-    if (path === commitPath(mainScope, headCommit)) return ++requests === 1 ? reply({ error: "off chain" }, 404)
-      : reply(commitDiff(mainScope, headCommit, { base: "shallow_boundary", base_id: null, format: "none", reason }));
-    if (path === commitPath(mainScope, olderCommit)) return reply(commitDiff(mainScope, olderCommit, { base: "root", base_id: null, format: "none" }));
+    if (path === commitFilesPath(mainScope, headCommit)) return ++requests === 1 ? reply({ error: "route missing" }, 404)
+      : reply(commitFiles(mainScope, headCommit, [binary], { base: "shallow_boundary", base_id: null }));
+    if (path === commitFilePath(mainScope, headCommit, binary)) return reply(commitFileDiff(mainScope, headCommit, binary,
+      { base: "shallow_boundary", base_id: null, format: "none", reason: "binary" }));
+    if (path === commitFilesPath(mainScope, olderCommit)) return reply(commitFiles(mainScope, olderCommit, [], { base: "root", base_id: null }));
   } }, commitsEnabled);
   await settle();
   await openCommitList(h);
   h.commitRows()[0].children[0].dispatch("click");
   await settle();
-  const status = h.$("changes-detail-status"), retry = h.$("changes-detail-retry");
-  assert.equal(status.textContent, "Commit not found.");
+  const status = h.$("changes-commit-files-status"), retry = h.$("changes-commit-files-retry");
+  assert.equal(status.textContent, "Commit file view is unavailable. The serve daemon may need a restart.");
   assert.equal(retry.hidden, false);
-  h.click("changes-detail-retry");
-  assert.equal(h.calls.at(-1).path, commitPath(mainScope, headCommit));
+  assert.equal(h.$("changes-diff").textContent, "");
+  h.click("changes-commit-files-retry");
+  assert.equal(h.calls.at(-1).path, commitFilesPath(mainScope, headCommit));
   await settle();
-  assert.equal(status.textContent, reason);
-  assert.equal(h.$("changes-commit-base").textContent, "shallow boundary");
+  assert.equal(h.$("changes-detail-status").textContent, "Binary file. No text diff is available.");
+  assert.equal(h.$("changes-commit-base").textContent, "Parent unavailable in shallow clone");
   assert.equal(h.$("changes-diff").hidden, true);
   assert.equal(retry.hidden, true);
   h.click("changes-commits-back");
   h.flushHistory();
+  const beforeEmpty = h.calls.length;
   h.commitRows()[1].children[0].dispatch("click");
   await settle();
-  assert.equal(h.$("changes-commit-base").textContent, "root");
-  assert.equal(status.textContent, "No changes in this worktree for this commit.");
+  assert.equal(h.$("changes-commit-base").textContent, "Root commit");
+  assert.equal(status.textContent, "No file changes in the selected scope.");
+  assert.equal(h.$("changes-count").textContent, "0");
+  assert.equal(commitFileRows(h).length, 0);
+  assert.equal(h.$("changes-diff").hidden, true);
+  assert.deepEqual(h.calls.slice(beforeEmpty).map(({ path }) => path), [commitFilesPath(mainScope, olderCommit)], "an empty commit never requests a diff");
 });
 
 test("phone Back restores commit paging and a failed next page retries the same cursor", async () => {
@@ -3538,7 +3949,7 @@ test("phone Back restores commit paging and a failed next page retries the same 
       if (pages === 2) return reply({ error: "Git busy" }, 503);
       return reply(last);
     }
-    if (path === commitPath(mainScope, headCommit)) return detail.promise;
+    if (path === commitFilesPath(mainScope, headCommit)) return detail.promise;
   } }, commitsEnabled);
   await settle();
   await openCommitList(h);
@@ -3562,7 +3973,7 @@ test("phone Back restores commit paging and a failed next page retries the same 
   assert.equal(h.document.activeElement, id);
   assert.equal(more.getAttribute("aria-disabled"), "false");
   page.resolve(reply(last));
-  detail.resolve(reply(commitDiff(mainScope, headCommit, { diff: "+stale\n" })));
+  detail.resolve(reply(commitFiles(mainScope, headCommit, [commitFile("stale", "stale.txt")])));
   await settle();
   assert.equal(h.commitRows().length, 1);
   assert.equal(h.$("changes-diff").textContent, "");
@@ -3741,7 +4152,7 @@ for (const [mode, shape] of ["working", "committed"].flatMap((mode) => [[mode, "
   test(`${shape} unknown_scope from a ${mode} diff rediscovers worktrees and makes refresh target current`, async () => {
     const current = scope("current", "session repo", { current: true }), worktree = scope("linked", "linked worktree");
     const item = file("one", "working.txt"), linked = scopedManifest(worktree, [item]);
-    const invalid = mode === "working" ? detailPath(linked, item) : commitPath(worktree, headCommit);
+    const invalid = mode === "working" ? detailPath(linked, item) : commitFilesPath(worktree, headCommit);
     const fallback = mode === "working" ? listPath() : commitsPath(current);
     let removed = false;
     const h = await opened({ phone: true, list: scopedManifest(current, [item]), respond: ({ path }) => {
@@ -3781,6 +4192,7 @@ test("commit identity checks reject malformed rows, cross-scope pages and collid
   const wrongScope = scope("different", "wrong worktree");
   const sha256 = { ...headCommit, id: headCommit.id.padEnd(64, "a") }, cursor = sha256.id;
   const collision = sha256.id.slice(0, 7).padEnd(64, "f");
+  const item = commitFile("expected", "expected.txt");
   let lists = 0, details = 0;
   const h = await opened({ list: scopedManifest(mainScope), respond: ({ path }) => {
     if (path === commitsPath(mainScope)) {
@@ -3788,12 +4200,14 @@ test("commit identity checks reject malformed rows, cross-scope pages and collid
       return reply(commitHistory(mainScope, [sha256], { next_cursor: lists === 2 ? cursor : null }));
     }
     if (path === commitsPath(mainScope, cursor)) return reply(commitHistory(wrongScope, [sha256]));
-    if (path === commitPath(mainScope, sha256)) {
-      const valid = commitDiff(mainScope, sha256, { base: "root", base_id: null, diff: "@@ -0,0 +1 @@\n+expected\n" });
+    if (path === commitFilesPath(mainScope, sha256)) {
+      const valid = commitFiles(mainScope, sha256, [item], { base: "root", base_id: null });
       if (++details === 1) return reply({ ...valid, commit_id: collision });
       if (details === 2) return reply({ ...valid, scope: scopeInfo(wrongScope) });
       return reply(valid);
     }
+    if (path === commitFilePath(mainScope, sha256, item)) return reply(commitFileDiff(mainScope, sha256, item,
+      { base: "root", base_id: null, diff: "@@ -0,0 +1 @@\n+expected\n" }));
   } }, commitsEnabled);
   await settle();
   await openCommitList(h);
@@ -3814,14 +4228,14 @@ test("commit identity checks reject malformed rows, cross-scope pages and collid
   await settle();
 
   h.commitRows()[0].children[0].dispatch("click");
-  assert.equal(h.calls.at(-1).path, commitPath(mainScope, sha256));
-  const detailStatus = h.$("changes-detail-status");
+  assert.equal(h.calls.at(-1).path, commitFilesPath(mainScope, sha256));
+  const detailStatus = h.$("changes-commit-files-status");
   for (let i = 0; i < 2; i++) {
     await settle();
-    assert.equal(detailStatus.textContent, "Could not load this commit diff.");
+    assert.equal(detailStatus.textContent, "Could not load this commit's files.");
     assert.equal(h.$("changes-diff").hidden, true);
-    assert.equal(h.$("changes-detail-retry").hidden, false);
-    h.click("changes-detail-retry");
+    assert.equal(h.$("changes-commit-files-retry").hidden, false);
+    h.click("changes-commit-files-retry");
   }
   await settle();
   assert.equal(h.$("changes-diff").textContent, "@@ -0,0 +1 @@\n+expected\n");
@@ -4077,14 +4491,17 @@ test("Changes directories: staging, unstaging, and committed history use the chi
   const added = inDirectory(nestedScope, [staged], literalDir, [], { revision: "after stage" });
   const reverted = inDirectory(nestedScope, [item], literalDir, [], { revision: "after unstage" });
   const historyUrl = commitsPath(nestedScope) + dirParam(literalDir);
-  const commitUrl = commitPath(nestedScope, headCommit) + dirParam(literalDir);
+  const commitUrl = commitFilesPath(nestedScope, headCommit, literalDir);
+  const committed = commitFile("child", "child.txt");
+  const fileUrl = commitFilePath(nestedScope, headCommit, committed, literalDir);
   const h = await opened({ list: root, respond: ({ path }) => {
     if (path === scopesPath()) return reply(catalog(homeScope));
     if (path === dirListPath(literalDir, homeScope)) return reply(ready);
     if (path === stagePath("stage")) return reply(added);
     if (path === stagePath("unstage")) return reply(reverted);
     if (path === historyUrl) return reply(commitHistory(nestedScope, [headCommit]));
-    if (path === commitUrl) return reply(commitDiff(nestedScope, headCommit, { diff: "+child commit\n" }));
+    if (path === commitUrl) return reply(commitFiles(nestedScope, headCommit, [committed]));
+    if (path === fileUrl) return reply(commitFileDiff(nestedScope, headCommit, committed, { diff: "+child commit\n" }));
   } }, commitWriteEnabled);
   await settle();
   h.click("changes-commit-toggle");
@@ -4114,6 +4531,7 @@ test("Changes directories: staging, unstaging, and committed history use the chi
   commit.dispatch("click");
   assert.equal(h.calls.at(-1).path, commitUrl);
   await settle();
+  assert.equal(h.calls.at(-1).path, fileUrl);
   assert.equal(h.$("changes-diff").textContent, "+child commit\n");
   h.click("changes-mode-working");
   await settle();
@@ -5451,11 +5869,13 @@ test("Changes compare: directory browsing, hidden-folder filtering, Refresh, and
 
 test("Changes compare: Committed hides the selector and omits compare until returning to Working tree", async () => {
   const list = scopedManifest(mainScope, [stagedFile()]), compared = comparisonList(list);
+  const committed = commitFile("committed", "committed.txt");
   const h = await opened({ list, respond: ({ path }) => {
     if (path === scopesPath()) return reply(branchCatalog(mainScope));
     if (path === comparisonListPath(compareBranch, mainScope)) return reply(compared);
     if (path === commitsPath(mainScope)) return reply(commitHistory(mainScope, [headCommit]));
-    if (path === commitPath(mainScope, headCommit)) return reply(commitDiff(mainScope, headCommit));
+    if (path === commitFilesPath(mainScope, headCommit)) return reply(commitFiles(mainScope, headCommit, [committed]));
+    if (path === commitFilePath(mainScope, headCommit, committed)) return reply(commitFileDiff(mainScope, headCommit, committed));
   } }, commitsEnabled);
   await settle();
   pickCompare(h, compareBranch);
@@ -5465,7 +5885,7 @@ test("Changes compare: Committed hides the selector and omits compare until retu
   assert.equal(h.calls.at(-1).path, commitsPath(mainScope));
   h.commitRows()[0].firstElementChild.dispatch("click");
   await settle();
-  assert.equal(h.calls.at(-1).path, commitPath(mainScope, headCommit));
+  assert.equal(h.calls.at(-1).path, commitFilePath(mainScope, headCommit, committed));
   h.click("changes-mode-working");
   await settle();
   assert.equal(h.$("changes-compare-control").hidden, false);
