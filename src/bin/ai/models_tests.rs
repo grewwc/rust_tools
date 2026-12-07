@@ -561,6 +561,24 @@ fn platform_changes_model_handle_but_legacy_adapter_handle_still_resolves() {
 }
 
 #[test]
+fn legacy_hy4_flash_free_alias_resolves_to_its_entry() {
+    // The entry was renamed to subq-savant-1.4-free; a config that still names
+    // hy4-flash-free must hit this alias instead of fuzzy-matching a different
+    // free model.
+    let def = super::model_names::find_by_identifier("hy4-flash-free")
+        .expect("hy4-flash-free must remain a migration alias");
+    assert!(
+        def.aliases.iter().any(|alias| alias == "hy4-flash-free"),
+        "the entry reached by hy4-flash-free must declare the migration alias"
+    );
+    assert_eq!(
+        determine_model("hy4-flash-free"),
+        super::model_names::model_handle(def),
+        "the legacy identifier must resolve exactly instead of fuzzy-matching another model"
+    );
+}
+
+#[test]
 fn volcano_models_keep_dedicated_reasoning_channel() {
     // Volcengine GLM/DeepSeek streams return reasoning_content separately; if the content
     // demux is also armed, the body is held back until the stream ends and would be misrouted into thinking on a response event.

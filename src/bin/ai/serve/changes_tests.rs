@@ -4443,6 +4443,52 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
 }
 
 #[tokio::test]
+async fn changes_sync_reports_cached_divergence_without_fetching() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.session("one", fixture.repo.clone());
+
+    let remote = fixture.remote();
+    let peer = fixture.scratch.0.join("peer");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(peer.join("note.txt"), "peer\n").unwrap();
+    Fixture::git_at(&peer, &[], &["add", "note.txt"]);
+    Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
+    Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
+
+    Fixture::git_at(
+        &fixture.repo,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &["fetch", "--quiet"],
+    );
+    fixture.file("note.txt", "local\n");
+    fixture.commit_named("local");
+
+    let missing = fixture.scratch.0.join("missing-remote");
+    Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["remote", "set-url", "origin", missing.to_str().unwrap()],
+    );
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture
+        .sync(inventory["revision"].as_str().unwrap())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "diverged", "{body}");
+}
+
+#[tokio::test]
 async fn changes_sync_rejects_subdirectory_and_unsafe_config() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "one\n");

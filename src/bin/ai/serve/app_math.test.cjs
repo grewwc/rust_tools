@@ -1031,7 +1031,7 @@ test("phone session hold targets its own row and scrolling cancels it", () => {
 });
 
 test("targeted session delete preserves the open session", async () => {
-  const start = script.indexOf("async function deleteSession(");
+  const start = script.indexOf("function forgetDeletedSessionInGroupPages(");
   const end = script.indexOf("// Search pages come from the server", start);
   assert.ok(start >= 0 && end > start);
   const calls = [];
@@ -1041,6 +1041,10 @@ test("targeted session delete preserves the open session", async () => {
     lastItems: [{ id: "hi-session", title: "hi" }, { id: "open-session", title: "open" }],
     sessionId: "open-session", pendingNew: null, lastMsgCount: 5, turnRunning: true,
     store: { base: "https://serve.test" },
+    sessionGroupPages: new Map([
+      ["work", { items: [{ id: "hi-session" }, { id: "keep-session" }], loaded: true }],
+      ["other", { items: [{ id: "other-session" }], loaded: true }],
+    ]),
     sessionTitle: (s) => s.title,
     api: async (path, options) => { calls.push([path, options]); },
     loadSessions: async () => { sessionsLoaded += 1; },
@@ -1060,6 +1064,8 @@ test("targeted session delete preserves the open session", async () => {
   assert.equal(sessionsLoaded, 1);
   assert.equal(historyLoaded, 0);
   assert.equal(calls.some(([kind, id]) => kind === "clearDraft" && id === "hi-session"), true);
+  assert.equal(vm.runInContext("sessionGroupPages.has('work')", context), false, "the page holding the deleted session must be dropped");
+  assert.equal(vm.runInContext("sessionGroupPages.has('other')", context), true, "unrelated group pages stay cached");
 });
 
 test("screenshot display and inline formulas preserve their exact TeX", () => {

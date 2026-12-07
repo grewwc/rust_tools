@@ -11971,6 +11971,14 @@ async function forkSession(targetId) {
     await loadSessionConfig(); // the fork inherits the source session's picks
   } catch (e) { addMsg("err", "fork failed: " + e.message, "asst err"); }
 }
+// A loaded group page is authoritative when the sidebar merges rows, so a
+// deleted session would reappear until that page is fetched again. Drop the
+// affected page instead of leaving a hole in its offset-based pagination.
+function forgetDeletedSessionInGroupPages(targetId) {
+  for (const [key, page] of [...sessionGroupPages]) {
+    if (page.items.some((item) => item.id === targetId)) sessionGroupPages.delete(key);
+  }
+}
 async function deleteSession(targetId, confirmed = false) {
   if (!targetId) return;
   if (!confirmed) { openSessionDelete(targetId); return; }
@@ -11980,6 +11988,7 @@ async function deleteSession(targetId, confirmed = false) {
     if (connection !== currentSessionConnection()) return;
     clearDraft(targetId);
     clearPendingSession(targetId);
+    forgetDeletedSessionInGroupPages(targetId);
     if (targetId !== sessionId) {
       await loadSessions();
       return;
