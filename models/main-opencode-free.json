@@ -1,6 +1,6 @@
 {
-  "key": "hy4-flash-free",
-  "name": "hy4-flash-free",
+  "key": "subq-savant-1.4-free",
+  "name": "subq-savant-1.4-free",
   "adapter": "opencode",
   "quality_tier": "standard",
   "is_vl": true,
@@ -9,7 +9,8 @@
   "enable_thinking": true,
   "default_reasoning_effort": "high",
   "subagent_priority": 80,
-  "context_window_tokens": 1048576,
-  "max_output_tokens": 65536,
-  "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions"
+  "context_window_tokens": 4194304,
+  "max_output_tokens": 1048576,
+  "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions",
+  "_comment": "OpenCode Go model (https://opencode.ai/docs/console/go): SubQ Savant 1.4 Free (id subq-savant-1.4-free), free for a limited time. No training on prompts/completions, but requests are retained and may be reviewed to detect misuse (Not ZDR). Per models.dev: 4M-token context, 4M output limit, reasoning effort low/high/max, tool calling, image/PDF input. The registry requires max_output_tokens to stay strictly below context_window_tokens, so the response cap is declared as 1M."
 }
