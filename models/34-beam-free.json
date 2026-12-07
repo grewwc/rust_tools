@@ -1,9 +1,9 @@
 {
-  "key": "beam-free",
+  "key": "beam-contributor",
   "aliases": [
     "beam"
   ],
-  "name": "beam-free",
+  "name": "beam-contributor",
   "adapter": "opencode",
   "quality_tier": "strong",
   "is_vl": false,
