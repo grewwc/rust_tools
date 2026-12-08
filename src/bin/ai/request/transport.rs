@@ -455,8 +455,9 @@ pub(crate) async fn do_request_messages(
     model: &str,
     messages: &[Message],
     stream: bool,
+    prepared: Option<&PreparedProjection>,
 ) -> Result<Response, RequestError> {
-    do_request_messages_with_tool_mode(app, model, messages, stream, true).await
+    do_request_messages_with_tool_mode(app, model, messages, stream, true, prepared).await
 }
 
 /// Send a request that exposes no tools.
@@ -468,8 +469,9 @@ pub(crate) async fn do_request_messages_without_tools(
     model: &str,
     messages: &[Message],
     stream: bool,
+    prepared: Option<&PreparedProjection>,
 ) -> Result<Response, RequestError> {
-    do_request_messages_with_tool_mode(app, model, messages, stream, false).await
+    do_request_messages_with_tool_mode(app, model, messages, stream, false, prepared).await
 }
 
 /// Preview the same normalized input and output reservation used by transport.
@@ -484,13 +486,39 @@ pub(crate) async fn preview_request_budget(
     stream: bool,
     tools_enabled: bool,
 ) -> CurrentRequestBudget {
+    // Receipt locators are wire-only navigation. Neither their text nor the
+    // handoff they can create belongs in the compaction or summary gate input.
+    let core = prepare_projection_core(app, model, messages, tools_enabled, None).await;
+    preview_budget_from_core(app, model, stream, tools_enabled, &core)
+}
+
+/// Preview that also returns its receipt-free projection, so the send that
+/// follows can reuse it instead of preparing the same projection again.
+pub(crate) async fn preview_request_budget_with_projection(
+    app: &App,
+    model: &str,
+    messages: &[Message],
+    stream: bool,
+    tools_enabled: bool,
+) -> (CurrentRequestBudget, PreparedProjection) {
+    let core = prepare_projection_core(app, model, messages, tools_enabled, None).await;
+    let prepared = PreparedProjection::new(core, model, messages, tools_enabled);
+    let budget = preview_budget_from_core(app, model, stream, tools_enabled, &prepared.core);
+    (budget, prepared)
+}
+
+/// Budget of one prepared receipt-free projection.
+fn preview_budget_from_core(
+    app: &App,
+    model: &str,
+    stream: bool,
+    tools_enabled: bool,
+    core: &ProjectionCore,
+) -> CurrentRequestBudget {
     // Preview estimates skip the tool-schema `Value`: the send path still builds
     // it once for the wire body, but budgets only need its token estimate and
     // settings fingerprint, both derived directly from the definitions
     // (parity-tested in builder/prompt_feedback).
-    // Receipt locators are wire-only navigation. Neither their text nor the
-    // handoff they can create belongs in the compaction or summary gate input.
-    let core = prepare_projection_core(app, model, messages, tools_enabled, None).await;
     // `Some` exactly when the send path would carry tools (non-empty and
     // model-enabled, as in `agent_tools_for_request`), so effort-conflict
     // handling and fingerprints agree between preview and send.
@@ -591,13 +619,13 @@ struct RequestProjection {
 /// minus the tool schema value (built only for sends). Preview budgets derive
 /// their token estimate and settings fingerprint directly from the tool
 /// definitions, skipping the per-request `to_value` deep clone.
+#[derive(Clone, Debug)]
 struct ProjectionCore {
     messages: Vec<Message>,
     enable_thinking: bool,
     reasoning_effort: Option<&'static str>,
     reasoning_items: ReasoningItemMap,
     spliced_replay_keys: SplicedReplayKeys,
-    tool_errors: rustc_hash::FxHashMap<String, bool>,
     includes_receipt_locators: bool,
     endpoint: String,
 }
@@ -705,7 +733,6 @@ async fn prepare_projection_core_with_thinking(
         reasoning_effort,
         reasoning_items: turn_reasoning_items,
         spliced_replay_keys,
-        tool_errors: app.turn_tool_errors.clone(),
         includes_receipt_locators,
         endpoint,
     }
@@ -719,6 +746,17 @@ async fn prepare_request_projection(
 ) -> RequestProjection {
     let receipt_locators = crate::ai::tools::decision_receipts::projection();
     let core = prepare_projection_core(app, model, messages, tools_enabled, receipt_locators).await;
+    request_projection_from_core(core, app, model, tools_enabled)
+}
+
+/// Send-path projection from a prepared core: adds the tool schema value and
+/// resolves the wire effort against it.
+fn request_projection_from_core(
+    core: ProjectionCore,
+    app: &App,
+    model: &str,
+    tools_enabled: bool,
+) -> RequestProjection {
     let (tools_value, tool_choice) = if tools_enabled {
         agent_tools_for_request(app, model)
     } else {
@@ -759,7 +797,9 @@ async fn prepare_request_projection(
         reasoning_effort,
         reasoning_items: core.reasoning_items,
         spliced_replay_keys: core.spliced_replay_keys,
-        tool_errors: core.tool_errors,
+        // Turn-scoped tool failure flags ride on the wire body only; previews
+        // never read them, so only the send path pays for the copy.
+        tool_errors: app.turn_tool_errors.clone(),
         includes_receipt_locators: core.includes_receipt_locators,
         endpoint: core.endpoint,
     }
@@ -858,12 +898,78 @@ fn receipt_free_compaction_inputs(
     (clean, counts)
 }
 
+/// Receipt-free projection prepared by a budget preview and offered to the
+/// send that follows. The send consumes it only when the raw input is
+/// unchanged and no decision receipts decorate the wire; see
+/// [`send_projection_core`]. The fingerprint covers the raw messages in
+/// order, so the position-keyed replay owners stay valid for the consumer.
+#[derive(Debug)]
+pub(crate) struct PreparedProjection {
+    core: ProjectionCore,
+    model: String,
+    tools_enabled: bool,
+    input_fingerprint: u64,
+}
+
+impl PreparedProjection {
+    fn new(core: ProjectionCore, model: &str, messages: &[Message], tools_enabled: bool) -> Self {
+        Self {
+            core,
+            model: model.to_string(),
+            tools_enabled,
+            input_fingerprint: prepared_input_fingerprint(messages),
+        }
+    }
+
+    /// Whether this projection was prepared from exactly these raw inputs.
+    fn reusable_for(&self, model: &str, messages: &[Message], tools_enabled: bool) -> bool {
+        self.tools_enabled == tools_enabled
+            && self.model == model
+            && self.input_fingerprint == prepared_input_fingerprint(messages)
+    }
+}
+
+/// Fingerprint of the raw messages a projection was prepared from. The tag
+/// keeps it distinct from the usage-calibration fingerprints.
+fn prepared_input_fingerprint(messages: &[Message]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    const PREPARED_PROJECTION_TAG: u64 = 0x5052_4f4a_5052_4550;
+    let mut hasher = rustc_hash::FxHasher::default();
+    PREPARED_PROJECTION_TAG.hash(&mut hasher);
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        super::hash_message(message, &mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Core for one send. A prepared projection is consumed only when it still
+/// describes this exact request and the wire carries no decision receipts;
+/// every other send prepares afresh, receipts included.
+async fn send_projection_core(
+    app: &App,
+    model: &str,
+    messages: &[Message],
+    tools_enabled: bool,
+    prepared: Option<&PreparedProjection>,
+) -> ProjectionCore {
+    let receipt_locators = crate::ai::tools::decision_receipts::projection();
+    if receipt_locators.is_none()
+        && let Some(prepared) = prepared
+        && prepared.reusable_for(model, messages, tools_enabled)
+    {
+        return prepared.core.clone();
+    }
+    prepare_projection_core(app, model, messages, tools_enabled, receipt_locators).await
+}
+
 async fn do_request_messages_with_tool_mode(
     app: &mut App,
     model: &str,
     messages: &[Message],
     stream: bool,
     tools_enabled: bool,
+    prepared: Option<&PreparedProjection>,
 ) -> Result<Response, RequestError> {
     clear_stale_request_interrupt_before_request(app);
     // Take feedback before any await: failed/cancelled requests must not leave
@@ -880,7 +986,12 @@ async fn do_request_messages_with_tool_mode(
     // Thinking, tools and endpoint are resolved once per request: the
     // cross-resource repair below only changes which replay items ride along,
     // so it must not re-run the thinking gate or rebuild the tool schema.
-    let mut projection = prepare_request_projection(app, model, messages, tools_enabled).await;
+    let mut projection = request_projection_from_core(
+        send_projection_core(app, model, messages, tools_enabled, prepared).await,
+        app,
+        model,
+        tools_enabled,
+    );
     let includes_receipt_locators = projection.includes_receipt_locators;
     let endpoint = projection.endpoint.clone();
     maybe_emit_responses_reasoning_replay_diagnostic(
@@ -1655,6 +1766,335 @@ mod budget_tests {
         }
         assert_eq!(serde_json::to_value(&messages).unwrap(), original);
         assert_eq!(app.agent_context.as_ref().unwrap().tools.len(), 1);
+    }
+
+    /// Registry model with the smallest window, so an over-budget fixture
+    /// stays small whatever the other registry entries declare.
+    fn smallest_window_model() -> String {
+        crate::ai::model_names::all()
+            .iter()
+            .filter(|entry| {
+                models::tools_enabled(&entry.key)
+                    && !models::reasoning_encrypted_replay_enabled(&entry.key)
+            })
+            .min_by_key(|entry| models::context_window_tokens(&entry.key))
+            .expect("registry must contain a tool model without opaque replay")
+            .key
+            .clone()
+    }
+
+    /// History billed above `soft_target_tokens`: CJK text costs about one
+    /// token per character.
+    fn over_budget_history(soft_target_tokens: usize) -> Vec<Message> {
+        let mut messages = vec![message("system", "runtime policy")];
+        for round in 0..(soft_target_tokens * 3 / 2).div_ceil(1_000) {
+            messages.push(message(
+                "assistant",
+                &format!("{round}:{}", "长期计划".repeat(250)),
+            ));
+        }
+        messages.push(message("user", "continue"));
+        messages
+    }
+
+    /// Pins what the send path adds to the shared projection. Without decision
+    /// receipts both paths normalize to the same messages, reasoning items and
+    /// budget for under- and over-budget histories alike; the send path only
+    /// builds the tool schema value.
+    #[test]
+    fn preview_and_send_share_the_receipt_free_projection() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app = app();
+        let model = smallest_window_model();
+        let under_budget = vec![
+            message("system", "runtime policy"),
+            message("user", "inspect the decision"),
+        ];
+        let soft_target_tokens = preview_request_budget(&app, &model, &under_budget, true, true)
+            .now_or_never()
+            .expect("preview must finish without network I/O")
+            .limits
+            .soft_target_tokens;
+        let over_budget = over_budget_history(soft_target_tokens);
+        for tools_enabled in [true, false] {
+            for messages in [&under_budget, &over_budget] {
+                let preview = preview_request_budget(&app, &model, messages, true, tools_enabled)
+                    .now_or_never()
+                    .expect("preview must finish without network I/O");
+                let core = prepare_projection_core(&app, &model, messages, tools_enabled, None)
+                    .now_or_never()
+                    .expect("preparation must not invoke an auxiliary LLM");
+                let mut send = prepare_request_projection(&app, &model, messages, tools_enabled)
+                    .now_or_never()
+                    .expect("preparation must not invoke an auxiliary LLM");
+                assert!(!send.includes_receipt_locators);
+                assert_eq!(send.messages, core.messages);
+                assert_eq!(send.reasoning_items, core.reasoning_items);
+                assert_eq!(
+                    send.spliced_replay_keys.message_owners(),
+                    core.spliced_replay_keys.message_owners()
+                );
+                assert_eq!(send.endpoint, core.endpoint);
+                assert_eq!(send.enable_thinking, core.enable_thinking);
+                let (body, _, measured) = send.measure(&app, &model, true, None);
+                assert_eq!(body.messages, core.messages.as_slice());
+                assert_eq!(body.tools.is_some(), tools_enabled);
+                assert_eq!(body.tool_choice, tools_enabled.then(|| json!("auto")));
+                assert_eq!(measured, preview);
+            }
+        }
+        assert!(
+            !preview_request_budget(&app, &model, &under_budget, true, true)
+                .now_or_never()
+                .unwrap()
+                .exceeds_soft_target()
+        );
+        assert!(
+            preview_request_budget(&app, &model, &over_budget, true, true)
+                .now_or_never()
+                .unwrap()
+                .exceeds_soft_target()
+        );
+    }
+
+    /// Decision receipts are the one send-only input: the wire projection
+    /// carries their locators, the preview deliberately does not, so a preview
+    /// result cannot stand in for the send projection once receipts exist.
+    #[tokio::test]
+    async fn decision_receipts_make_the_send_projection_diverge_from_the_preview() {
+        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
+        use crate::ai::mcp::McpClient;
+        use std::sync::{Arc, Mutex};
+
+        let root =
+            std::env::temp_dir().join(format!("receipt-divergence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut app = app();
+        app.session_id = "receipt-divergence".into();
+        app.session_history_file = root.join("session.sqlite");
+        app.config.history_file = root.join("history.sqlite");
+        let model = model();
+        let messages = [
+            message("system", "runtime policy"),
+            message("user", "inspect the decision"),
+        ];
+        let context = DriverContext::from_app_snapshot(
+            &app,
+            Arc::new(Mutex::new(McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+        DRIVER_CTX
+            .scope(context, async {
+                let receipt_id = record_budget_test_receipt(&root);
+                let preview = preview_request_budget(&app, &model, &messages, true, true).await;
+                let core = prepare_projection_core(&app, &model, &messages, true, None).await;
+                let mut send = prepare_request_projection(&app, &model, &messages, true).await;
+
+                assert!(send.includes_receipt_locators);
+                let mentions_receipt = |message: &Message| {
+                    message
+                        .content
+                        .as_str()
+                        .is_some_and(|text| text.contains(&receipt_id))
+                };
+                assert!(send.messages.iter().any(mentions_receipt));
+                assert!(!core.messages.iter().any(mentions_receipt));
+                assert_ne!(send.messages, core.messages);
+                let (_, _, measured) = send.measure(&app, &model, true, None);
+                assert!(measured.prompt_tokens > preview.prompt_tokens);
+            })
+            .await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Builds the send projection twice for the same input: once through the
+    /// prepared handoff and once the way a send without a handoff prepares it.
+    async fn prepared_and_fresh_send_projections(
+        app: &App,
+        model: &str,
+        messages: &[Message],
+        tools_enabled: bool,
+        prepared: &PreparedProjection,
+    ) -> (RequestProjection, RequestProjection) {
+        let handoff = request_projection_from_core(
+            send_projection_core(app, model, messages, tools_enabled, Some(prepared)).await,
+            app,
+            model,
+            tools_enabled,
+        );
+        let fresh = prepare_request_projection(app, model, messages, tools_enabled).await;
+        (handoff, fresh)
+    }
+
+    fn assert_same_wire_projection(handoff: &RequestProjection, fresh: &RequestProjection) {
+        assert_eq!(handoff.messages, fresh.messages);
+        assert_eq!(handoff.tools, fresh.tools);
+        assert_eq!(handoff.tool_choice, fresh.tool_choice);
+        assert_eq!(handoff.reasoning_items, fresh.reasoning_items);
+        assert_eq!(
+            handoff.spliced_replay_keys.message_owners(),
+            fresh.spliced_replay_keys.message_owners()
+        );
+        assert_eq!(handoff.endpoint, fresh.endpoint);
+        assert_eq!(handoff.enable_thinking, fresh.enable_thinking);
+        assert_eq!(handoff.reasoning_effort, fresh.reasoning_effort);
+        assert_eq!(
+            handoff.includes_receipt_locators,
+            fresh.includes_receipt_locators
+        );
+    }
+
+    /// A prepared projection reaches the send unchanged: for under- and
+    /// over-budget histories, with tools on or off, the send built from the
+    /// handoff matches the one prepared afresh field for field.
+    #[test]
+    fn prepared_projection_handoff_matches_the_fresh_send_projection() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app = app();
+        let model = smallest_window_model();
+        let under_budget = vec![
+            message("system", "runtime policy"),
+            message("user", "inspect the decision"),
+        ];
+        let soft_target_tokens = preview_request_budget(&app, &model, &under_budget, true, true)
+            .now_or_never()
+            .expect("preview must finish without network I/O")
+            .limits
+            .soft_target_tokens;
+        let over_budget = over_budget_history(soft_target_tokens);
+        for tools_enabled in [true, false] {
+            for messages in [&under_budget, &over_budget] {
+                let (_, prepared) = preview_request_budget_with_projection(
+                    &app,
+                    &model,
+                    messages,
+                    true,
+                    tools_enabled,
+                )
+                .now_or_never()
+                .expect("preview must finish without network I/O");
+                assert!(prepared.reusable_for(&model, messages, tools_enabled));
+                let (handoff, fresh) = prepared_and_fresh_send_projections(
+                    &app,
+                    &model,
+                    messages,
+                    tools_enabled,
+                    &prepared,
+                )
+                .now_or_never()
+                .expect("preparation must not invoke an auxiliary LLM");
+                assert!(!handoff.includes_receipt_locators);
+                assert_same_wire_projection(&handoff, &fresh);
+            }
+        }
+    }
+
+    /// Any change to the raw input invalidates the prepared projection: the
+    /// send then prepares the changed input afresh, exactly like a send
+    /// without a handoff.
+    #[test]
+    fn prepared_projection_is_invalidated_by_changed_input() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let app = app();
+        let model = smallest_window_model();
+        let messages = vec![
+            message("system", "runtime policy"),
+            message("user", "inspect the decision"),
+        ];
+        let (_, prepared) =
+            preview_request_budget_with_projection(&app, &model, &messages, true, true)
+                .now_or_never()
+                .expect("preview must finish without network I/O");
+        assert!(prepared.reusable_for(&model, &messages, true));
+
+        let mut edited = messages.clone();
+        edited[1].content = Value::String("inspect another decision".to_owned());
+        let mut pushed = messages.clone();
+        pushed.push(message("assistant", "partial answer"));
+        let other_model = crate::ai::model_names::all()
+            .iter()
+            .map(|entry| entry.key.clone())
+            .find(|key| key != &model)
+            .expect("registry must contain a second model");
+        let cases = [
+            (model.as_str(), edited.as_slice(), true),
+            (model.as_str(), pushed.as_slice(), true),
+            (model.as_str(), messages.as_slice(), false),
+            (other_model.as_str(), messages.as_slice(), true),
+        ];
+        for (case_model, case_messages, tools_enabled) in cases {
+            assert!(!prepared.reusable_for(case_model, case_messages, tools_enabled));
+            let (handoff, fresh) = prepared_and_fresh_send_projections(
+                &app,
+                case_model,
+                case_messages,
+                tools_enabled,
+                &prepared,
+            )
+            .now_or_never()
+            .expect("preparation must not invoke an auxiliary LLM");
+            assert_same_wire_projection(&handoff, &fresh);
+        }
+    }
+
+    /// Decision receipts decorate the wire, so the send never consumes a
+    /// prepared receipt-free projection: it prepares afresh and matches the
+    /// send projection built without a handoff.
+    #[tokio::test]
+    async fn decision_receipts_prevent_prepared_projection_reuse() {
+        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
+        use crate::ai::mcp::McpClient;
+        use std::sync::{Arc, Mutex};
+
+        let root = std::env::temp_dir().join(format!("receipt-handoff-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let mut app = app();
+        app.session_id = "receipt-handoff".into();
+        app.session_history_file = root.join("session.sqlite");
+        app.config.history_file = root.join("history.sqlite");
+        let model = model();
+        let messages = [
+            message("system", "runtime policy"),
+            message("user", "inspect the decision"),
+        ];
+        let context = DriverContext::from_app_snapshot(
+            &app,
+            Arc::new(Mutex::new(McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+        DRIVER_CTX
+            .scope(context, async {
+                let receipt_id = record_budget_test_receipt(&root);
+                let (_, prepared) =
+                    preview_request_budget_with_projection(&app, &model, &messages, true, true)
+                        .await;
+                // The raw input still matches; only the receipts rule it out.
+                assert!(prepared.reusable_for(&model, &messages, true));
+                let (handoff, fresh) =
+                    prepared_and_fresh_send_projections(&app, &model, &messages, true, &prepared)
+                        .await;
+                let mentions_receipt = |message: &Message| {
+                    message
+                        .content
+                        .as_str()
+                        .is_some_and(|text| text.contains(&receipt_id))
+                };
+                assert!(handoff.includes_receipt_locators);
+                assert!(handoff.messages.iter().any(mentions_receipt));
+                assert!(!prepared.core.messages.iter().any(mentions_receipt));
+                assert_ne!(handoff.messages, prepared.core.messages);
+                assert_same_wire_projection(&handoff, &fresh);
+            })
+            .await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

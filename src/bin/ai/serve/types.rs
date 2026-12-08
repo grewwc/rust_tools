@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[cfg(feature = "serve")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "serve")]
-use tokio::sync::Notify;
+use tokio::sync::watch;
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
@@ -99,12 +99,12 @@ pub(crate) fn claim_web_session(
     }
     let history_file =
         crate::ai::history::SessionStore::new(&state.history_file).session_history_file(session_id);
-    let lease = aios_kernel::flock::SessionOpenLease::acquire_for_history(
-        &history_file,
-        session_id,
-    )
-    .map_err(|err| err.to_string())?
-    .ok_or_else(|| format!("session '{session_id}' history is not a shared SQLite database"))?;
+    let lease =
+        aios_kernel::flock::SessionOpenLease::acquire_for_history(&history_file, session_id)
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| {
+                format!("session '{session_id}' history is not a shared SQLite database")
+            })?;
     sessions.insert(
         session_id.to_string(),
         OpenSession {
@@ -183,7 +183,10 @@ pub(crate) struct SessionEventLog {
     task_reports: std::sync::Mutex<VecDeque<EventRecord>>,
     bytes: AtomicUsize,
     running: AtomicBool,
-    notify: Notify,
+    /// Change version, bumped by every `publish` and `finish`. A follower
+    /// subscribes before taking its snapshot, so a change landing between
+    /// the snapshot and the wait is still reported.
+    changes: watch::Sender<u64>,
 }
 
 #[cfg(feature = "serve")]
@@ -195,7 +198,7 @@ impl Default for SessionEventLog {
             task_reports: std::sync::Mutex::new(VecDeque::new()),
             bytes: AtomicUsize::new(0),
             running: AtomicBool::new(true),
-            notify: Notify::new(),
+            changes: watch::channel(0).0,
         }
     }
 }
@@ -206,6 +209,11 @@ const MAX_EVENT_RECORDS: usize = 2000;
 const MAX_EVENT_BYTES: usize = 1 << 20;
 #[cfg(feature = "serve")]
 const TASK_REPLAY_OUTPUT_BYTES: usize = 2000;
+/// How long a follower waits for the log's change signal before re-reading
+/// the log anyway. The signal carries a version, so this only bounds the
+/// staleness of a signal that is ever left unbumped by a mutation.
+#[cfg(feature = "serve")]
+pub(crate) const CHANGE_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(feature = "serve")]
 fn task_report_replay_preview(event: &str, data: &str) -> Option<String> {
@@ -218,28 +226,55 @@ fn task_report_replay_preview(event: &str, data: &str) -> Option<String> {
         return None;
     }
     let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
+    // Read the report from the borrowed tree and cut the output down in
+    // place: neither is copied in full before being truncated.
     let mut report: crate::ai::tools::task_tools::TaskReport =
-        serde_json::from_value(value.get("task_report")?.clone()).ok()?;
+        Deserialize::deserialize(value.get("task_report")?).ok()?;
     if !report.supported() {
         return None;
     }
     report.truncate_outputs(TASK_REPLAY_OUTPUT_BYTES);
-    value["task_report"] = serde_json::to_value(report).ok()?;
-    if let Some(output) = value
-        .get("output")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string)
+    if let Some(serde_json::Value::String(output)) = value.get_mut("output")
+        && output.len() > TASK_REPLAY_OUTPUT_BYTES
     {
-        if output.len() > TASK_REPLAY_OUTPUT_BYTES {
-            let mut end = TASK_REPLAY_OUTPUT_BYTES;
-            while !output.is_char_boundary(end) {
-                end -= 1;
-            }
-            value["output"] = serde_json::json!(&output[..end]);
-            value["output_truncated"] = serde_json::json!(true);
+        let mut end = TASK_REPLAY_OUTPUT_BYTES;
+        while !output.is_char_boundary(end) {
+            end -= 1;
         }
+        output.truncate(end);
+        value["output_truncated"] = serde_json::json!(true);
     }
-    Some(value.to_string())
+    let payload = ReplayPayload {
+        fields: value.as_object()?,
+        report: &report,
+    };
+    // The truncated report is written straight into the payload rather than
+    // rebuilt as a `Value` tree and serialized from there.
+    Some(serde_json::to_string(&payload).ok()?)
+}
+
+/// A replayed payload: every field keeps its position and value except
+/// `task_report`, which is written from the truncated report.
+#[cfg(feature = "serve")]
+struct ReplayPayload<'a> {
+    fields: &'a serde_json::Map<String, serde_json::Value>,
+    report: &'a crate::ai::tools::task_tools::TaskReport,
+}
+
+#[cfg(feature = "serve")]
+impl Serialize for ReplayPayload<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(self.fields.len()))?;
+        for (key, value) in self.fields {
+            if key == "task_report" {
+                map.serialize_entry(key, self.report)?;
+            } else {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 #[cfg(feature = "serve")]
@@ -271,21 +306,40 @@ impl SessionEventBus {
         }
     }
 
-    /// Retained events after `after`, the running flag, and the log to follow.
-    /// `None` means this session has no live turn to attach to.
+    /// Retained events after `after`, the running flag, the log to follow, and
+    /// a change receiver created before the snapshot was read. `None` means
+    /// this session has no live turn to attach to.
     pub(crate) fn snapshot(
         &self,
         session: &str,
         after: u64,
-    ) -> Option<(Vec<EventRecord>, bool, Arc<SessionEventLog>)> {
+    ) -> Option<(
+        Vec<EventRecord>,
+        bool,
+        Arc<SessionEventLog>,
+        watch::Receiver<u64>,
+    )> {
         let log = self.log(session)?;
+        let changes = log.subscribe();
         let (events, running) = log.since(after);
-        Some((events, running, log))
+        Some((events, running, log, changes))
     }
 
     fn log(&self, session: &str) -> Option<Arc<SessionEventLog>> {
         self.logs.lock().ok()?.get(session).cloned()
     }
+}
+
+/// Records after `after` in one log deque. Records are appended with rising
+/// sequence numbers, so the unconsumed ones are a suffix: locate where it
+/// starts instead of scanning every retained record on each poll.
+#[cfg(feature = "serve")]
+fn records_after(
+    records: &VecDeque<EventRecord>,
+    after: u64,
+) -> impl Iterator<Item = &EventRecord> {
+    let consumed = records.partition_point(|record| record.seq <= after);
+    records.iter().skip(consumed)
 }
 
 #[cfg(feature = "serve")]
@@ -294,20 +348,20 @@ impl SessionEventLog {
     /// by [`SessionEventBus::begin`], so a later turn replacing the session
     /// entry cannot redirect or finish this turn's records.
     pub(crate) fn publish(&self, event: &str, data: &str) {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let record = EventRecord {
-            seq,
-            event: event.to_string(),
-            data: data.to_string(),
-        };
-        let size = record.data.len();
-        let preview = task_report_replay_preview(event, data);
+        let event = event.to_string();
+        let data = data.to_string();
+        let size = data.len();
+        let preview = task_report_replay_preview(&event, &data);
         if let Ok(mut events) = self.events.lock() {
+            // Assign the sequence under the lock: the deque is then ordered by
+            // sequence, which is what `since` relies on to find a cursor.
+            let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            let record = EventRecord { seq, event, data };
             if let Some(data) = preview {
                 if let Ok(mut reports) = self.task_reports.lock() {
                     reports.push_back(EventRecord {
                         seq,
-                        event: event.to_string(),
+                        event: record.event.clone(),
                         data,
                     });
                     while reports.len() > MAX_EVENT_RECORDS {
@@ -324,12 +378,12 @@ impl SessionEventLog {
                 self.bytes.fetch_sub(old.data.len(), Ordering::Relaxed);
             }
         }
-        self.notify.notify_waiters();
+        self.changes.send_modify(|version| *version += 1);
     }
 
     pub(crate) fn finish(&self) {
         self.running.store(false, Ordering::Relaxed);
-        self.notify.notify_waiters();
+        self.changes.send_modify(|version| *version += 1);
     }
 
     pub(crate) fn since(&self, after: u64) -> (Vec<EventRecord>, bool) {
@@ -341,19 +395,10 @@ impl SessionEventLog {
         let mut events: Vec<EventRecord> = self
             .events
             .lock()
-            .map(|events| {
-                events
-                    .iter()
-                    .filter(|record| record.seq > after)
-                    .cloned()
-                    .collect()
-            })
+            .map(|events| records_after(&events, after).cloned().collect())
             .unwrap_or_default();
         if let Ok(reports) = self.task_reports.lock() {
-            let mut previews = reports
-                .iter()
-                .filter(|record| record.seq > after)
-                .peekable();
+            let mut previews = records_after(&reports, after).peekable();
             // A retained complete payload wins over its preview, so a preview
             // whose ordinary record was just cloned is skipped rather than
             // cloned only for a dedup pass to drop it.
@@ -372,11 +417,18 @@ impl SessionEventLog {
         (events, self.running.load(Ordering::Relaxed))
     }
 
-    /// Wake on a change, with a bounded wait so a missed notification cannot
-    /// leave a reconnecting page parked forever.
-    pub(crate) async fn changed(&self) {
-        let _ =
-            tokio::time::timeout(std::time::Duration::from_secs(2), self.notify.notified()).await;
+    /// Register interest in this log's changes. Create the receiver before
+    /// reading a snapshot: it reports every change made after this call, so a
+    /// change landing between the snapshot and the wait is never lost.
+    pub(crate) fn subscribe(&self) -> watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// Wait for the next change reported to `changes`, a receiver from
+    /// [`Self::subscribe`]. The wait is bounded so a follower still re-reads
+    /// the log if a signal is ever missed.
+    pub(crate) async fn changed(changes: &mut watch::Receiver<u64>) {
+        let _ = tokio::time::timeout(CHANGE_BACKSTOP, changes.changed()).await;
     }
 }
 
@@ -1141,7 +1193,7 @@ mod tests {
         let log = bus.begin("task-report-budget");
         log.publish("tool", &payload);
         log.publish("delta", "later answer");
-        let (records, _, _) = bus.snapshot("task-report-budget", 0).unwrap();
+        let (records, _, _, _) = bus.snapshot("task-report-budget", 0).unwrap();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].seq, 1);
         assert_eq!(records[1].seq, 2);
@@ -1164,7 +1216,7 @@ mod tests {
         bus.publish("s", "delta", "a");
         bus.publish("s", "tool", "b");
         bus.publish("s", "delta", "c");
-        let (events, running, _) = bus.snapshot("s", 1).expect("live log");
+        let (events, running, _, _) = bus.snapshot("s", 1).expect("live log");
         assert!(running);
         assert_eq!(
             events.iter().map(|record| record.seq).collect::<Vec<_>>(),
@@ -1172,7 +1224,7 @@ mod tests {
         );
         assert_eq!(events[1].data, "c");
         bus.finish("s");
-        let (_, running, _) = bus.snapshot("s", 3).expect("finished log");
+        let (_, running, _, _) = bus.snapshot("s", 3).expect("finished log");
         assert!(!running);
         assert!(bus.snapshot("missing", 0).is_none());
     }
@@ -1187,7 +1239,7 @@ mod tests {
         let second = bus.begin("s");
         first.publish("delta", "two");
         first.finish();
-        let (events, running, _) = bus.snapshot("s", 0).expect("second log");
+        let (events, running, _, _) = bus.snapshot("s", 0).expect("second log");
         assert!(
             events.is_empty(),
             "a stale turn must not write into the new log"
@@ -1196,7 +1248,7 @@ mod tests {
         second.publish("delta", "three");
         second.finish();
         // Each log restarts its sequence: a cursor beyond the new log is stale.
-        let (events, running, _) = bus.snapshot("s", 99).expect("finished log");
+        let (events, running, _, _) = bus.snapshot("s", 99).expect("finished log");
         assert!(!running);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "three");
@@ -1218,6 +1270,331 @@ mod tests {
             task_report_replay_preview("tool", r#"{"task_report":"text"}"#),
             None
         );
+    }
+
+    /// The preview before the typed path: clone the report subtree, reparse
+    /// it, rebuild it as a `Value` tree, then reserialize the whole payload.
+    fn legacy_task_report_replay_preview(event: &str, data: &str) -> Option<String> {
+        if !matches!(event, "tool" | "subagent_progress") {
+            return None;
+        }
+        if !data.contains("task_report") {
+            return None;
+        }
+        let mut value: serde_json::Value = serde_json::from_str(data).ok()?;
+        let mut report: crate::ai::tools::task_tools::TaskReport =
+            serde_json::from_value(value.get("task_report")?.clone()).ok()?;
+        if !report.supported() {
+            return None;
+        }
+        report.truncate_outputs(TASK_REPLAY_OUTPUT_BYTES);
+        value["task_report"] = serde_json::to_value(report).ok()?;
+        if let Some(output) = value
+            .get("output")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        {
+            if output.len() > TASK_REPLAY_OUTPUT_BYTES {
+                let mut end = TASK_REPLAY_OUTPUT_BYTES;
+                while !output.is_char_boundary(end) {
+                    end -= 1;
+                }
+                value["output"] = serde_json::json!(&output[..end]);
+                value["output_truncated"] = serde_json::json!(true);
+            }
+        }
+        Some(value.to_string())
+    }
+
+    #[test]
+    fn task_report_replay_preview_matches_the_legacy_payload_byte_for_byte() {
+        use crate::ai::tools::task_tools::{
+            TaskReport, TaskReportProgress, TaskReportProgressEvent, TaskReportTask, TaskReportWait,
+        };
+        let long = "x".repeat(TASK_REPLAY_OUTPUT_BYTES + 1);
+        let mut report = TaskReport::for_task(TaskReportTask {
+            task_id: Some("task".into()),
+            description: "report".into(),
+            agent: "build".into(),
+            model: "model".into(),
+            status: "completed".into(),
+            output: Some(long.clone()),
+            partial_output: Some(long.clone()),
+            progress: Some(TaskReportProgress {
+                phase: "working".into(),
+                latest_activity: Some("activity".into()),
+                checkpoint_summary: None,
+                checkpoint_excerpt: None,
+                checkpoint_revision: 3,
+                elapsed_ms: 1200,
+                stale_for_ms: 0,
+                checkpoint_due: false,
+                sequence: 7,
+                timeline: vec![TaskReportProgressEvent {
+                    sequence: 1,
+                    kind: "activity".into(),
+                    elapsed_ms: 100,
+                    summary: "started".into(),
+                }],
+            }),
+            ..TaskReportTask::default()
+        });
+        report.wait = Some(TaskReportWait {
+            reason: "busy".into(),
+            waited_ms: 10,
+            timeout_secs: 30,
+        });
+        report.tasks_omitted = Some(2);
+        let supported = serde_json::to_string(&report).unwrap();
+        let cases = [
+            ("tool", "typical", format!(r#"{{"id":"call","name":"task_wait","phase":"finished","output":"short","task_report":{supported}}}"#)),
+            ("subagent_progress", "report before a long output", format!(r#"{{"task_report":{supported},"output":"{long}","id":"p1"}}"#)),
+            ("tool", "multibyte output crosses the budget", format!(r#"{{"task_report":{supported},"output":"{}"}}"#, "界".repeat(700))),
+            ("tool", "output absent", format!(r#"{{"id":"c","task_report":{supported}}}"#)),
+            ("tool", "output null", format!(r#"{{"output":null,"task_report":{supported}}}"#)),
+            ("tool", "output number", format!(r#"{{"output":42,"task_report":{supported}}}"#)),
+            ("tool", "output object", format!(r#"{{"output":{{"a":1}},"task_report":{supported}}}"#)),
+            ("tool", "output exactly at the budget", format!(r#"{{"output":"{}","task_report":{supported}}}"#, "x".repeat(TASK_REPLAY_OUTPUT_BYTES))),
+            ("tool", "existing false flag", format!(r#"{{"output_truncated":false,"output":"{long}","task_report":{supported}}}"#)),
+            ("tool", "existing null flag", format!(r#"{{"output_truncated":null,"output":"{long}","task_report":{supported}}}"#)),
+            ("tool", "existing true flag with a short output", format!(r#"{{"output_truncated":true,"output":"short","task_report":{supported}}}"#)),
+            ("tool", "existing non-bool flag with a short output", format!(r#"{{"output_truncated":"keep","output":"short","task_report":{supported}}}"#)),
+            ("tool", "unsupported schema", r#"{"task_report":{"schema":"other","version":1,"operation":"o","snapshot":false,"tasks":[]}}"#.to_string()),
+            ("tool", "unsupported version", r#"{"task_report":{"schema":"ai.task-report","version":2,"operation":"o","snapshot":false,"tasks":[]}}"#.to_string()),
+            ("tool", "report is a string", r#"{"task_report":"text"}"#.to_string()),
+            ("tool", "report lacks required tasks", r#"{"task_report":{"schema":"ai.task-report","version":1,"operation":"o","snapshot":false}}"#.to_string()),
+            ("tool", "unknown report fields are dropped", format!(r#"{{"task_report":{{"schema":"ai.task-report","version":1,"operation":"o","snapshot":false,"tasks":[],"extra":"dropped"}}}}"#)),
+            ("tool", "explicit nulls for optional report fields", format!(r#"{{"task_report":{{"schema":"ai.task-report","version":1,"operation":"o","snapshot":false,"tasks":[],"wait":null,"error":null,"error_truncated":false,"tasks_omitted":null}}}}"#)),
+            ("tool", "top-level array", format!(r#"[{{"task_report":{supported}}}]"#)),
+            ("tool", "top-level string", r#""task_report""#.to_string()),
+            ("tool", "report nested deeper", format!(r#"{{"result":{{"task_report":{supported}}}}}"#)),
+            ("tool", "empty object", "{}".to_string()),
+            ("tool", "invalid json", r#"{"task_report":"#.to_string()),
+            ("delta", "other event kinds", format!(r#"{{"task_report":{supported}}}"#)),
+            ("tool", "whitespace and escapes", format!(r#"{{ "id" : "c\u00e9" , "task_report" : {supported} , "n" : 1.0 }}"#)),
+            ("tool", "numbers keep their text", format!(r#"{{"a":-0.0,"b":18446744073709551615,"c":1e2,"task_report":{supported}}}"#)),
+            ("tool", "duplicate output keys", format!(r#"{{"output":"first","output":"{long}","task_report":{supported}}}"#)),
+        ];
+        for (event, name, data) in &cases {
+            assert_eq!(
+                task_report_replay_preview(event, data),
+                legacy_task_report_replay_preview(event, data),
+                "{name}"
+            );
+        }
+
+        // The exposed shape, independent of the legacy copy.
+        let preview = task_report_replay_preview("tool", &cases[0].2).unwrap();
+        assert!(preview.starts_with(
+            r#"{"id":"call","name":"task_wait","phase":"finished","output":"short","task_report":"#
+        ));
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(value["id"], "call");
+        assert_eq!(value["output"], "short");
+        assert!(value.get("output_truncated").is_none());
+        let task = &value["task_report"]["tasks"][0];
+        assert_eq!(
+            task["output"].as_str().unwrap().len(),
+            TASK_REPLAY_OUTPUT_BYTES
+        );
+        assert_eq!(
+            task["partial_output"].as_str().unwrap().len(),
+            TASK_REPLAY_OUTPUT_BYTES
+        );
+        assert_eq!(task["output_truncated"], true);
+        assert_eq!(task["output_total_bytes"], TASK_REPLAY_OUTPUT_BYTES + 1);
+        assert_eq!(task["description"], "report");
+        assert_eq!(task["progress"]["timeline"][0]["summary"], "started");
+        assert_eq!(value["task_report"]["wait"]["reason"], "busy");
+        assert_eq!(value["task_report"]["tasks_omitted"], 2);
+
+        let preview = task_report_replay_preview("subagent_progress", &cases[1].2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(
+            value["output"].as_str().unwrap().len(),
+            TASK_REPLAY_OUTPUT_BYTES
+        );
+        assert_eq!(value["output_truncated"], true);
+        // A flag the producer did not write is appended after its fields.
+        assert!(preview.ends_with(r#""id":"p1","output_truncated":true}"#));
+
+        let preview = task_report_replay_preview("tool", &cases[2].2).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        let output = value["output"].as_str().unwrap();
+        assert_eq!(output.len(), 1998);
+        assert_eq!(output.chars().count(), 666);
+    }
+
+    /// Sequence numbers and data a client receives for a cursor.
+    fn replayed(log: &SessionEventLog, after: u64) -> Vec<String> {
+        log.since(after)
+            .0
+            .iter()
+            .map(|record| format!("{}:{}", record.seq, record.data))
+            .collect()
+    }
+
+    #[test]
+    fn event_log_since_on_an_empty_log() {
+        let log = SessionEventLog::default();
+        for after in [0, 1, u64::MAX] {
+            let (events, running) = log.since(after);
+            assert!(events.is_empty(), "after={after}");
+            assert!(running, "after={after}");
+        }
+        log.finish();
+        let (events, running) = log.since(0);
+        assert!(events.is_empty());
+        assert!(!running);
+    }
+
+    #[test]
+    fn event_log_since_returns_only_records_after_the_cursor() {
+        let log = SessionEventLog::default();
+        for i in 1..=5 {
+            log.publish("delta", &format!("m{i}"));
+        }
+        let all = ["1:m1", "2:m2", "3:m3", "4:m4", "5:m5"];
+        assert_eq!(replayed(&log, 0), all);
+        assert_eq!(replayed(&log, 1), ["2:m2", "3:m3", "4:m4", "5:m5"]);
+        assert_eq!(replayed(&log, 4), ["5:m5"]);
+        // The newest sequence is fully consumed.
+        assert!(replayed(&log, 5).is_empty());
+        // A cursor past the newest sequence belongs to an earlier turn: the
+        // whole turn is replayed rather than nothing.
+        assert_eq!(replayed(&log, 6), all);
+        assert_eq!(replayed(&log, u64::MAX), all);
+    }
+
+    #[test]
+    fn event_log_since_starts_after_consumed_previews() {
+        use crate::ai::tools::task_tools::{TaskReport, TaskReportTask};
+        let report = |id: &str| {
+            serde_json::json!({
+                "id": id,
+                "name": "task_wait",
+                "phase": "finished",
+                "task_report": TaskReport::for_task(TaskReportTask {
+                    task_id: Some(id.into()),
+                    description: "report".into(),
+                    agent: "build".into(),
+                    model: "model".into(),
+                    status: "completed".into(),
+                    ..TaskReportTask::default()
+                }),
+            })
+            .to_string()
+        };
+        let log = SessionEventLog::default();
+        log.publish("delta", "one");
+        log.publish("tool", &report("two"));
+        log.publish("delta", "three");
+        log.publish("tool", &report("four"));
+        log.publish("delta", "five");
+        // A body over the byte budget evicts every earlier ordinary record;
+        // the report previews survive in their own deque.
+        log.publish("delta", &"y".repeat(MAX_EVENT_BYTES + 1));
+        let seqs = |after: u64| {
+            log.since(after)
+                .0
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seqs(0), [2, 4, 6]);
+        assert_eq!(seqs(1), [2, 4, 6]);
+        assert_eq!(seqs(2), [4, 6]);
+        assert_eq!(seqs(3), [4, 6]);
+        assert_eq!(seqs(4), [6]);
+        assert_eq!(seqs(5), [6]);
+        assert!(seqs(6).is_empty());
+        assert_eq!(seqs(7), [2, 4, 6]);
+        let (records, _) = log.since(1);
+        assert!(records[0].data.contains(r#""task_id":"two""#));
+        assert_eq!(records[2].data.len(), MAX_EVENT_BYTES + 1);
+    }
+
+    #[test]
+    fn event_log_since_waits_for_new_events_without_duplicates() {
+        let log = SessionEventLog::default();
+        log.publish("delta", "a");
+        log.publish("delta", "b");
+        // Attach: replay the backlog, then follow from the newest sequence.
+        let (mut backlog, running) = log.since(0);
+        assert!(running);
+        let mut next_seq = backlog.last().map(|record| record.seq).unwrap_or(0);
+        // Nothing was published while waiting: the follower stays parked.
+        let (events, running) = log.since(next_seq);
+        assert!(events.is_empty());
+        assert!(running);
+        // Events published while waiting arrive once, in order.
+        log.publish("delta", "c");
+        log.publish("tool", "d");
+        let (events, running) = log.since(next_seq);
+        assert!(running);
+        backlog.extend(events);
+        next_seq = backlog.last().map(|record| record.seq).unwrap_or(next_seq);
+        assert!(log.since(next_seq).0.is_empty());
+        // The turn ends: the tail is delivered once, then nothing is left.
+        log.publish("delta", "e");
+        log.finish();
+        let (events, running) = log.since(next_seq);
+        assert!(!running);
+        backlog.extend(events);
+        next_seq = backlog.last().map(|record| record.seq).unwrap_or(next_seq);
+        let (events, running) = log.since(next_seq);
+        assert!(events.is_empty());
+        assert!(!running);
+        let delivered = backlog
+            .iter()
+            .map(|record| record.data.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(delivered, ["a", "b", "c", "d", "e"]);
+        // A cursor left over from an earlier turn is stale for a new log: the
+        // follower replays the new turn from its first event instead of
+        // waiting for a sequence that will never be published.
+        let next_turn = SessionEventLog::default();
+        next_turn.publish("delta", "new");
+        let (events, running) = next_turn.since(next_seq);
+        assert!(running);
+        assert_eq!(events.len(), 1);
+        assert_eq!((events[0].seq, events[0].data.as_str()), (1, "new"));
+    }
+
+    #[test]
+    fn event_log_concurrent_publish_keeps_records_ordered_by_sequence() {
+        let log = Arc::new(SessionEventLog::default());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..250 {
+                        log.publish("delta", "concurrent");
+                    }
+                });
+            }
+        });
+        let stored = log
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| record.seq)
+            .collect::<Vec<_>>();
+        assert_eq!(stored, (1..=2000).collect::<Vec<_>>());
+        // Every cursor then splits the log without a gap or a duplicate.
+        for after in [0, 1, 999, 1000, 1999, 2000] {
+            let seqs = log
+                .since(after)
+                .0
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                seqs,
+                (after + 1..=2000).collect::<Vec<_>>(),
+                "after={after}"
+            );
+        }
     }
 
     /// The replay before the tail optimization: clone every matching record

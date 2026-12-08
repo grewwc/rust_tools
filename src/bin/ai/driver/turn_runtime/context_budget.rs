@@ -185,12 +185,18 @@ struct BestNormalizedProjection {
     report: ContextBudgetReport,
 }
 
+/// Retain the live projection as the committed candidate when it strictly
+/// lowers the normalized prompt tokens below the baseline and every earlier
+/// candidate. The live buffer is moved into the candidate rather than copied;
+/// when another pass follows, the buffer is restored from the candidate so the
+/// next pass compresses exactly what this pass produced.
 fn retain_best_normalized_projection(
     best: &mut Option<BestNormalizedProjection>,
     baseline_prompt_tokens: usize,
     budget: crate::ai::request::CurrentRequestBudget,
-    messages: &[Message],
+    messages: &mut Vec<Message>,
     report: &ContextBudgetReport,
+    more_passes: bool,
 ) {
     if budget.prompt_tokens >= baseline_prompt_tokens
         || best
@@ -199,11 +205,15 @@ fn retain_best_normalized_projection(
     {
         return;
     }
-    *best = Some(BestNormalizedProjection {
+    let retained = BestNormalizedProjection {
         budget,
-        messages: messages.to_vec(),
+        messages: std::mem::take(messages),
         report: report.clone(),
-    });
+    };
+    if more_passes {
+        messages.clone_from(&retained.messages);
+    }
+    *best = Some(retained);
 }
 
 fn finish_pressured_projection(
@@ -365,6 +375,8 @@ pub(super) async fn apply_measured_context_budget_until_soft_target(
         budget =
             crate::ai::request::preview_request_budget(app, model, messages, true, tools_enabled)
                 .await;
+        let chars = crate::ai::history::messages_total_chars_pub(messages);
+        target = convergence.next_target(budget, chars, pass_changed);
         if pressured_original.is_some() {
             retain_best_normalized_projection(
                 &mut best_projection,
@@ -374,10 +386,11 @@ pub(super) async fn apply_measured_context_budget_until_soft_target(
                 aggregate
                     .as_ref()
                     .expect("context budget always runs at least one pass"),
+                // The live buffer is only needed again as the input of the next
+                // pass; the final candidate is handed over by move.
+                target.is_some(),
             );
         }
-        let chars = crate::ai::history::messages_total_chars_pub(messages);
-        target = convergence.next_target(budget, chars, pass_changed);
         if target.is_none() {
             break;
         }
@@ -1176,15 +1189,17 @@ mod tests {
             &mut best,
             initial.prompt_tokens,
             request_budget(1_100, 1_000),
-            &live,
+            &mut live,
             &report,
+            true,
         );
         retain_best_normalized_projection(
             &mut best,
             initial.prompt_tokens,
             request_budget(1_200, 1_000),
-            &live,
+            &mut live,
             &report,
+            false,
         );
         let (budget, report) =
             finish_pressured_projection(&mut live, original.clone(), initial, best, report);
@@ -1205,30 +1220,35 @@ mod tests {
         let initial = request_budget(1_300, 1_000);
         let original = vec![msg("assistant", "original")];
         let best_messages = vec![msg("assistant", "best")];
-        let later_messages = vec![msg("assistant", "later")];
+        let mut later_messages = vec![msg("assistant", "later")];
         let best_report = changed_report(100, 70);
         let later_report = changed_report(100, 40);
         let mut best = None;
 
+        // Another pass follows the retained candidate, so the live buffer must
+        // still carry that pass's result as the next pass's input.
+        let mut live = best_messages.clone();
         retain_best_normalized_projection(
             &mut best,
             initial.prompt_tokens,
             request_budget(1_150, 1_000),
-            &best_messages,
+            &mut live,
             &best_report,
+            true,
         );
+        assert_eq!(live, best_messages);
         retain_best_normalized_projection(
             &mut best,
             initial.prompt_tokens,
             request_budget(1_200, 1_000),
-            &later_messages,
+            &mut later_messages,
             &later_report,
+            false,
         );
-        let mut live = later_messages;
         let (budget, report) =
-            finish_pressured_projection(&mut live, original, initial, best, later_report);
+            finish_pressured_projection(&mut later_messages, original, initial, best, later_report);
 
-        assert_eq!(live, best_messages);
+        assert_eq!(later_messages, best_messages);
         assert_eq!(budget.prompt_tokens, 1_150);
         assert_eq!(report.after_chars, best_report.after_chars);
         assert!(report.projection_committed());
@@ -1241,25 +1261,216 @@ mod tests {
         let first_report = changed_report(100, 70);
         let lower_report = changed_report(100, 50);
 
+        let mut first = vec![msg("assistant", "first")];
         retain_best_normalized_projection(
             &mut best,
             initial.prompt_tokens,
             request_budget(1_200, 1_000),
-            &[msg("assistant", "first")],
+            &mut first,
             &first_report,
+            true,
         );
+        let mut lower = vec![msg("assistant", "lower")];
         retain_best_normalized_projection(
             &mut best,
             initial.prompt_tokens,
             request_budget(1_100, 1_000),
-            &[msg("assistant", "lower")],
+            &mut lower,
             &lower_report,
+            false,
         );
 
         let best = best.expect("lower-token candidate should be retained");
         assert_eq!(best.budget.prompt_tokens, 1_100);
         assert_eq!(best.messages, vec![msg("assistant", "lower")]);
         assert_eq!(best.report.after_chars, lower_report.after_chars);
+    }
+
+    #[test]
+    fn pressured_projection_moves_final_candidate_into_the_committed_request() {
+        let initial = request_budget(1_300, 1_000);
+        let original = vec![msg("assistant", "original")];
+        let final_messages = vec![msg("assistant", "final")];
+        let mut live = final_messages.clone();
+        let live_buffer = live.as_ptr();
+        let mut best = None;
+
+        // No pass follows, so the live buffer itself becomes the candidate.
+        retain_best_normalized_projection(
+            &mut best,
+            initial.prompt_tokens,
+            request_budget(1_100, 1_000),
+            &mut live,
+            &changed_report(100, 50),
+            false,
+        );
+        assert!(live.is_empty());
+        assert_eq!(
+            best.as_ref().unwrap().messages.as_ptr(),
+            live_buffer,
+            "the final candidate must take the live buffer without copying it"
+        );
+
+        let (budget, report) = finish_pressured_projection(
+            &mut live,
+            original,
+            initial,
+            best,
+            changed_report(100, 50),
+        );
+
+        assert_eq!(live, final_messages);
+        assert_eq!(budget.prompt_tokens, 1_100);
+        assert!(report.projection_committed());
+    }
+
+    /// Registry model with the smallest window, so over-budget fixtures stay
+    /// small whatever the other registry entries declare.
+    fn smallest_window_model() -> String {
+        crate::ai::model_names::all()
+            .iter()
+            .filter(|entry| !crate::ai::models::reasoning_encrypted_replay_enabled(&entry.key))
+            .min_by_key(|entry| crate::ai::models::context_window_tokens(&entry.key))
+            .expect("registry must contain a model without opaque replay")
+            .key
+            .clone()
+    }
+
+    #[test]
+    fn pressured_soft_target_loop_commits_the_projection_its_budget_describes() {
+        use futures_util::FutureExt;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root =
+            std::env::temp_dir().join(format!("context-budget-pressured-{}", uuid::Uuid::new_v4()));
+        let mut app = test_app(root.join("test.sqlite"));
+        app.session_id = "pressured".into();
+        app.cli.thinking_disabled_override = true;
+        let model = smallest_window_model();
+        let canonical = vec![
+            msg("system", "exact system"),
+            msg("assistant", "old narration ".repeat(4_000)),
+            msg("user", "exact current user"),
+        ];
+        // Above its own soft target; the deficit leaves a target the lossy pass
+        // can reach while the result stays far below the baseline token count.
+        let initial = request_budget(16_000, 1_000);
+        let mut messages = canonical.clone();
+
+        let (budget, report) = apply_measured_context_budget_until_soft_target(
+            &app,
+            &model,
+            initial,
+            &mut messages,
+            false,
+        )
+        .now_or_never()
+        .expect("the budget loop must not await an auxiliary LLM");
+
+        assert!(report.changed);
+        assert!(report.projection_committed());
+        assert!(!report.rolled_back);
+        assert!(budget.prompt_tokens < initial.prompt_tokens);
+        assert_eq!(messages.first(), canonical.first());
+        assert_eq!(messages.last(), canonical.last());
+        assert!(
+            crate::ai::history::messages_total_chars_pub(&messages)
+                < crate::ai::history::messages_total_chars_pub(&canonical)
+        );
+        // The returned budget describes exactly the committed projection.
+        let described =
+            crate::ai::request::preview_request_budget(&app, &model, &messages, true, false)
+                .now_or_never()
+                .expect("preview must not await an auxiliary LLM");
+        assert_eq!(budget, described);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pressured_soft_target_loop_keeps_the_lowest_token_pass_across_several_passes() {
+        use futures_util::FutureExt;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "context-budget-pressured-passes-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let mut app = test_app(root.join("test.sqlite"));
+        app.session_id = "pressured-passes".into();
+        app.cli.thinking_disabled_override = true;
+        let model = smallest_window_model();
+        let soft_target = crate::ai::request::preview_request_budget(
+            &app,
+            &model,
+            &[msg("user", "probe")],
+            true,
+            false,
+        )
+        .now_or_never()
+        .expect("preview must not await an auxiliary LLM")
+        .limits
+        .soft_target_tokens;
+        // CJK text bills at about one token per character: three soft targets of
+        // narration stay above the model's soft target after the first pass.
+        // Trimming protects the tail from the second-to-last user turn on and
+        // never removes user messages, so the removable narration needs
+        // completed turns and has to come before each old user message.
+        let mut canonical = vec![msg("system", "exact system")];
+        let rounds = (soft_target * 3).div_ceil(1_000);
+        for round in 0..rounds {
+            canonical.push(msg(
+                "assistant",
+                format!("{round}:{}", "长期计划".repeat(250)),
+            ));
+            canonical.push(msg(
+                "user",
+                if round + 1 == rounds {
+                    "exact current user".to_string()
+                } else {
+                    format!("turn {round}")
+                },
+            ));
+        }
+        // The first pass removes one soft target of tokens at the budget's
+        // default ratio, leaving the request above the model's soft target so
+        // the loop measures again and runs a follow-up pass.
+        let initial = request_budget(soft_target * 3, soft_target * 5 / 2);
+        let first_target = initial
+            .compression_target_chars(crate::ai::history::messages_total_chars_pub(&canonical));
+        let mut messages = canonical.clone();
+
+        let (budget, report) = apply_measured_context_budget_until_soft_target(
+            &app,
+            &model,
+            initial,
+            &mut messages,
+            false,
+        )
+        .now_or_never()
+        .expect("the budget loop must not await an auxiliary LLM");
+
+        assert!(report.changed);
+        assert!(report.projection_committed());
+        assert!(!report.rolled_back);
+        assert!(
+            report.target_chars < first_target,
+            "a follow-up pass must run: first target {first_target}, last target {}",
+            report.target_chars
+        );
+        assert!(budget.prompt_tokens < initial.prompt_tokens);
+        assert_eq!(messages.first(), canonical.first());
+        assert_eq!(messages.last(), canonical.last());
+        // The returned budget describes exactly the committed projection.
+        let described =
+            crate::ai::request::preview_request_budget(&app, &model, &messages, true, false)
+                .now_or_never()
+                .expect("preview must not await an auxiliary LLM");
+        assert_eq!(budget, described);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     fn test_app(history_file: PathBuf) -> App {

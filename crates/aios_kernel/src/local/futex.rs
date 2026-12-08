@@ -11,21 +11,24 @@ impl FutexOps for LocalOS {
         self.inc_event_source_ref(event_id);
         // Label and owner used to live on FutexState; emitting a trace event
         // at create time keeps them visible for diagnostics without bloating
-        // the per-futex struct.
-        let mut fields = FastMap::default();
-        if let Some(pid) = owner {
-            fields.insert("owner_pid".to_string(), pid.to_string());
+        // the per-futex struct. The fields are only built while tracing is on:
+        // a disabled ring would drop the record anyway.
+        if self.trace.is_enabled() {
+            let mut fields = FastMap::default();
+            if let Some(pid) = owner {
+                fields.insert("owner_pid".to_string(), pid.to_string());
+            }
+            fields.insert("label".to_string(), label);
+            fields.insert("addr".to_string(), id.to_string());
+            <Self as TraceOps>::trace_event(
+                self,
+                "futex.create".to_string(),
+                TraceLevel::Debug,
+                None,
+                fields,
+                None,
+            );
         }
-        fields.insert("label".to_string(), label);
-        fields.insert("addr".to_string(), id.to_string());
-        <Self as TraceOps>::trace_event(
-            self,
-            "futex.create".to_string(),
-            TraceLevel::Debug,
-            None,
-            fields,
-            None,
-        );
         FutexAddr(id)
     }
 

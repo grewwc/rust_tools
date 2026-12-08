@@ -1279,30 +1279,39 @@ fn under_reclaim_pressure(budget: request::CurrentRequestBudget) -> bool {
 
 /// Reclaim old tool evidence only while the measured request is under token
 /// pressure, re-measuring after every round that changed the projection.
-/// Returns the budget of the final projection, so callers need no extra
-/// preview of an unchanged request. Rate (TPM) pressure is not a reason to
-/// reclaim: the request-layer TPM budget waits instead of failing, and only
-/// discounts cached tokens behind an unchanged prefix, so a stub would forfeit
-/// that discount for the whole tail behind it.
+/// Returns the budget and receipt-free projection of the final preview, so
+/// callers need no extra preview of an unchanged request and the send can
+/// reuse the projection. Rate (TPM) pressure is not a reason to reclaim: the
+/// request-layer TPM budget waits instead of failing, and only discounts cached
+/// tokens behind an unchanged prefix, so a stub would forfeit that discount for
+/// the whole tail behind it.
 async fn reclaim_tool_evidence_under_pressure(
     app: &App,
     model: &str,
     messages: &mut Vec<Message>,
     tools_enabled: bool,
-) -> request::CurrentRequestBudget {
+) -> (request::CurrentRequestBudget, request::PreparedProjection) {
     // Legacy protocol notes are removed on every request regardless of pressure.
     llm_prune::remove_prune_protocol_prompt(messages);
-    let mut budget =
-        request::preview_request_budget(app, model, messages, true, tools_enabled).await;
+    let (mut budget, mut prepared) =
+        request::preview_request_budget_with_projection(app, model, messages, true, tools_enabled)
+            .await;
     for _ in 0..MAX_RECLAIM_ROUNDS_PER_REQUEST {
         if !under_reclaim_pressure(budget)
             || reclaim_tool_evidence_before_request(app, messages) == 0
         {
             break;
         }
-        budget = request::preview_request_budget(app, model, messages, true, tools_enabled).await;
+        (budget, prepared) = request::preview_request_budget_with_projection(
+            app,
+            model,
+            messages,
+            true,
+            tools_enabled,
+        )
+        .await;
     }
-    budget
+    (budget, prepared)
 }
 
 /// Wrap DefaultLlmClient with the configured request middleware in registration order.
@@ -1312,18 +1321,22 @@ fn build_llm_request_client(app: &App) -> Box<dyn LlmClient> {
 
 /// Send one LLM request through the client chain and retain typed `RequestError`s;
 /// non-`RequestError` errors produced by custom middleware count as local policy failures and do not trigger model fallback.
+/// `prepared` is the receipt-free projection of the last budget preview; the
+/// send reuses it only while the raw input is unchanged.
 async fn send_llm_request(
     client: &dyn LlmClient,
     app: &mut App,
     model: &str,
     messages: &[Message],
     tools_enabled: bool,
+    prepared: Option<&request::PreparedProjection>,
 ) -> Result<reqwest::Response, request::RequestError> {
     let request = LlmRequest {
         model: model.to_string(),
         messages,
         stream: true,
         tools_enabled,
+        prepared,
     };
     match client.send(app, request).await {
         Ok(response) => Ok(response.response),
@@ -1699,7 +1712,7 @@ async fn request_model_response(
     // model has no housekeeping protocol to follow either way.
     super::prepare::refresh_verification_reminder(app, messages, false);
     context_budget::ensure_active_plan(app, messages);
-    let before_budget =
+    let (before_budget, prepared_projection) =
         reclaim_tool_evidence_under_pressure(app, next_model, messages, !force_final_response)
             .await;
     let context_before = super::context_metrics::ContextSizeBreakdown::measure(messages);
@@ -1739,12 +1752,32 @@ async fn request_model_response(
     let mut provider_overflows = 0usize;
     let mut overflow_request_retries = 0usize;
     let llm_client = build_llm_request_client(app);
+    // Only the first send may reuse the prepared projection. The model
+    // fallback and every later retry send another model or a shrunk
+    // projection, so those sends prepare their own.
+    let mut prepared_for_send = Some(&prepared_projection);
     loop {
         let mut actual_model = next_model.to_string();
         let mut request_result = if force_final_response {
-            send_llm_request(&*llm_client, app, next_model, messages, false).await
+            send_llm_request(
+                &*llm_client,
+                app,
+                next_model,
+                messages,
+                false,
+                prepared_for_send,
+            )
+            .await
         } else {
-            send_llm_request(&*llm_client, app, next_model, messages, true).await
+            send_llm_request(
+                &*llm_client,
+                app,
+                next_model,
+                messages,
+                true,
+                prepared_for_send,
+            )
+            .await
         };
         if let Err(err) = &request_result
             && let Some(fallback_spec) = auto_model_fallback_spec
@@ -1787,9 +1820,10 @@ async fn request_model_response(
                 .await;
                 fallback_report.emit();
                 request_result = if force_final_response {
-                    send_llm_request(&*llm_client, app, &fallback_model, messages, false).await
+                    send_llm_request(&*llm_client, app, &fallback_model, messages, false, None)
+                        .await
                 } else {
-                    send_llm_request(&*llm_client, app, &fallback_model, messages, true).await
+                    send_llm_request(&*llm_client, app, &fallback_model, messages, true, None).await
                 };
                 if let Err(fallback_err) = &request_result
                     && request::should_temporarily_disable_auto_selected_model(fallback_err)
@@ -1868,7 +1902,8 @@ async fn request_model_response(
                     ),
                 );
                 // The next retry starts with the selected model again, not
-                // necessarily the fallback whose provider rejected this request.
+                // necessarily the fallback whose provider rejected this request,
+                // and sends the shrunk projection.
                 request_budget = request::preview_request_budget(
                     app,
                     next_model,
@@ -1877,6 +1912,7 @@ async fn request_model_response(
                     !force_final_response,
                 )
                 .await;
+                prepared_for_send = None;
                 continue;
             }
             // No progress even after the current-user-message rescue: retrying
@@ -2296,9 +2332,25 @@ pub(super) async fn execute_turn_iteration(
                     let retry_request = tokio::select! {
                         result = async {
                             if force_final_response {
-                                send_llm_request(&*llm_client, app, &actual_model, messages, false).await
+                                send_llm_request(
+                                    &*llm_client,
+                                    app,
+                                    &actual_model,
+                                    messages,
+                                    false,
+                                    None,
+                                )
+                                .await
                             } else {
-                                send_llm_request(&*llm_client, app, &actual_model, messages, true).await
+                                send_llm_request(
+                                    &*llm_client,
+                                    app,
+                                    &actual_model,
+                                    messages,
+                                    true,
+                                    None,
+                                )
+                                .await
                             }
                         } => result,
                         _ = wait_until_deadline(request_deadline) => {
@@ -2823,7 +2875,7 @@ mod tests {
         // request is guaranteed to fail, but the middleware send is definitely invoked (proving the production path really goes through the chain).
         let client = build_llm_request_client(&app);
         let mut messages = Vec::new();
-        let _ = send_llm_request(&*client, &mut app, "gpt-4o", &mut messages, true).await;
+        let _ = send_llm_request(&*client, &mut app, "gpt-4o", &mut messages, true, None).await;
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2835,7 +2887,7 @@ mod tests {
 
         let client = build_llm_request_client(&app);
         let mut messages = Vec::new();
-        let err = send_llm_request(&*client, &mut app, "gpt-4o", &mut messages, true)
+        let err = send_llm_request(&*client, &mut app, "gpt-4o", &mut messages, true, None)
             .await
             .unwrap_err();
         assert!(

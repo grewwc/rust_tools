@@ -415,6 +415,15 @@ pub trait Kernel:
     + crate::primitives::DaemonOps
     + crate::primitives::IpcOps
 {
+    /// Check whether a foreground process is in a state other than `Terminated` or
+    /// `Ready` (for scheduling decisions). The default scans a `list_processes` snapshot;
+    /// implementations that own the process table override it to answer in place.
+    fn has_pending_foreground_process(&self) -> bool {
+        self.list_processes().into_iter().any(|proc| {
+            proc.is_foreground
+                && !matches!(proc.state, ProcessState::Terminated | ProcessState::Ready)
+        })
+    }
 }
 
 /// SharedKernel - shared reference to kernel implementation.

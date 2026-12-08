@@ -43,15 +43,9 @@ pub(super) fn activate_primary_agent(app: &mut App, agent: &AgentManifest) {
 }
 
 pub(super) fn has_pending_foreground_process(app: &App) -> bool {
-    let os = app.os.lock().unwrap();
-    os.list_processes().into_iter().any(|proc| {
-        proc.is_foreground
-            && !matches!(
-                proc.state,
-                aios_kernel::kernel::ProcessState::Terminated
-                    | aios_kernel::kernel::ProcessState::Ready
-            )
-    })
+    // The kernel answers from its process table in place; `list_processes` would clone
+    // every process on each scheduler-loop poll.
+    app.os.lock().unwrap().has_pending_foreground_process()
 }
 
 pub(super) const PARKED_FOREGROUND_INTERRUPT_MESSAGE: &str = "The user pressed Ctrl+C while this foreground process was waiting for subagents. \

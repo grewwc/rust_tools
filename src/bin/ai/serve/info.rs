@@ -33,13 +33,61 @@ fn stamp_page(raw: &str) -> String {
         .replace("__ASERVE_APK_FILENAME__", &android_apk_filename())
 }
 
-/// Page source to serve: the checkout's own `app.html` when it exists, so a
-/// front-end edit shows up on the next page load without rebuilding the
-/// binary, and the embedded copy otherwise (an installed binary next to no
-/// sources). `A_SERVE_APP_HTML` points the lookup at another file. Read on
-/// every request, which is why the stamped page id tracks the served bytes.
-fn page_source() -> std::borrow::Cow<'static, str> {
-    let path = std::env::var_os("A_SERVE_APP_HTML")
+/// Identity of the bytes a stamped page was built from: the resolved page
+/// path with the file's modification time and length. An edit changes at least
+/// one of the two, so the next request re-reads and re-stamps the page.
+#[derive(Debug, PartialEq, Eq)]
+struct PageKey {
+    path: std::path::PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: Option<u64>,
+}
+
+impl PageKey {
+    fn of(path: std::path::PathBuf) -> Self {
+        let meta = std::fs::metadata(&path).ok();
+        Self {
+            path,
+            modified: meta.as_ref().and_then(|meta| meta.modified().ok()),
+            len: meta.as_ref().map(|meta| meta.len()),
+        }
+    }
+}
+
+/// The latest stamped page. The daemon serves one page, so a single slot keyed
+/// by [`PageKey`] covers it. The lock guards only the key comparison and the
+/// slot swap, never file I/O.
+#[derive(Default)]
+struct StampedPageCache(std::sync::Mutex<Option<(PageKey, std::sync::Arc<str>)>>);
+
+impl StampedPageCache {
+    fn get(&self, key: &PageKey) -> Option<std::sync::Arc<str>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|(cached, _)| cached == key)
+            .map(|(_, page)| page.clone())
+    }
+
+    fn store(&self, key: PageKey, page: std::sync::Arc<str>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((key, page));
+    }
+}
+
+static STAMPED_PAGE: StampedPageCache = StampedPageCache(std::sync::Mutex::new(None));
+
+/// Stamped embedded copy. It is a compile-time constant, so an installed binary
+/// next to no sources stamps it once per process.
+static EMBEDDED_PAGE: std::sync::LazyLock<std::sync::Arc<str>> =
+    std::sync::LazyLock::new(|| stamp_page(include_str!("app.html")).into());
+
+/// Page path to serve: `A_SERVE_APP_HTML` points the lookup at another file.
+fn page_path() -> std::path::PathBuf {
+    std::env::var_os("A_SERVE_APP_HTML")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
             std::path::Path::new(concat!(
@@ -47,10 +95,30 @@ fn page_source() -> std::borrow::Cow<'static, str> {
                 "/src/bin/ai/serve/app.html"
             ))
             .to_path_buf()
-        });
+        })
+}
+
+/// Stamped page for `path`: the checkout's own `app.html` when it is readable,
+/// so a front-end edit shows up on the next page load without rebuilding the
+/// binary, and the embedded copy otherwise (an installed binary next to no
+/// sources). The file is stat'ed on every request and re-read only when its
+/// modification time or length changed, which is why the stamped page id
+/// still tracks the served bytes.
+fn stamped_page(cache: &StampedPageCache, path: &std::path::Path) -> std::sync::Arc<str> {
+    let key = PageKey::of(path.to_path_buf());
+    if let Some(page) = cache.get(&key) {
+        return page;
+    }
     match std::fs::read_to_string(path) {
-        Ok(raw) => std::borrow::Cow::Owned(raw),
-        Err(_) => std::borrow::Cow::Borrowed(include_str!("app.html")),
+        Ok(raw) => {
+            let page: std::sync::Arc<str> = stamp_page(&raw).into();
+            cache.store(key, page.clone());
+            page
+        }
+        // Not cached: making an unreadable file readable (a permission fix)
+        // does not change its modification time, and the next request must
+        // serve it.
+        Err(_) => EMBEDDED_PAGE.clone(),
     }
 }
 
@@ -69,7 +137,7 @@ pub(crate) async fn serve_app() -> (
 ) {
     (
         [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Html(stamp_page(&page_source())),
+        Html(stamped_page(&STAMPED_PAGE, &page_path()).to_string()),
     )
 }
 
@@ -364,4 +432,59 @@ pub(crate) async fn subagent_models(
         .await
         .unwrap_or_default();
     (StatusCode::OK, Json(SubagentModels { models })).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The cache under test is local and its page lives in a private temporary
+    // directory, so this needs neither `ENV_LOCK` nor the daemon's cache slot.
+    #[test]
+    fn stamped_page_cache_reloads_only_a_changed_file() {
+        let dir = std::env::temp_dir().join(format!("aserve-page-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("app.html");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = StampedPageCache::default();
+        let modified =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write = |text: &str, modified: std::time::SystemTime| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        };
+        let first = "page __ASERVE_PAGE_ID__ one";
+        write(first, modified);
+        let page = stamped_page(&cache, &path);
+        assert_eq!(&*page, stamp_page(first).as_str());
+        // An unchanged file answers with the same bytes.
+        assert_eq!(&*stamped_page(&cache, &path), &*page);
+        // Same length and modification time: the file changed, its key did not.
+        write("page __ASERVE_PAGE_ID__ two", modified);
+        assert_eq!(&*stamped_page(&cache, &path), &*page);
+        // A changed modification time reloads the file.
+        let edited = modified + std::time::Duration::from_secs(1);
+        write("page __ASERVE_PAGE_ID__ two", edited);
+        assert_eq!(
+            &*stamped_page(&cache, &path),
+            stamp_page("page __ASERVE_PAGE_ID__ two").as_str()
+        );
+        // A changed length reloads it as well.
+        write("page __ASERVE_PAGE_ID__ three", edited);
+        assert_eq!(
+            &*stamped_page(&cache, &path),
+            stamp_page("page __ASERVE_PAGE_ID__ three").as_str()
+        );
+        // A missing file falls back to the embedded copy.
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            &*stamped_page(&cache, &path),
+            stamp_page(include_str!("app.html")).as_str()
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

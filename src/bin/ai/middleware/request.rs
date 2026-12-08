@@ -76,6 +76,7 @@ mod tests {
             messages,
             stream: false,
             tools_enabled: false,
+            prepared: None,
         }
     }
 

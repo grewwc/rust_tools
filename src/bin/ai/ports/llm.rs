@@ -17,6 +17,10 @@ pub(crate) struct LlmRequest<'a> {
     pub messages: &'a [Message],
     pub stream: bool,
     pub tools_enabled: bool,
+    /// Receipt-free projection a budget preview prepared for exactly these
+    /// inputs. The send reuses it instead of preparing the same projection
+    /// again; `None` always prepares afresh.
+    pub prepared: Option<&'a crate::ai::request::PreparedProjection>,
 }
 
 /// Unified LLM response handle: passes through the `reqwest::Response`.
@@ -57,13 +61,21 @@ impl LlmClient for DefaultLlmClient {
         Box::pin(async move {
             let model = req.model.clone();
             let raw = if req.tools_enabled {
-                crate::ai::request::do_request_messages(app, &model, req.messages, req.stream).await
+                crate::ai::request::do_request_messages(
+                    app,
+                    &model,
+                    req.messages,
+                    req.stream,
+                    req.prepared,
+                )
+                .await
             } else {
                 crate::ai::request::do_request_messages_without_tools(
                     app,
                     &model,
                     req.messages,
                     req.stream,
+                    req.prepared,
                 )
                 .await
             }

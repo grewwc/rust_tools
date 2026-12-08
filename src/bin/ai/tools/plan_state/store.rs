@@ -4,15 +4,24 @@
 //! (temp file + rename) plus an in-process mutex prevent concurrent read-modify-write
 //! races on the state file.
 //!
+//! Loads go through a process-wide cache keyed by the plan-state path, so plan
+//! gates and checkpoints do not re-read and re-parse the JSON on every check. Every
+//! load still stats the file and compares its stamp (device, inode, mtime, length)
+//! with the cached one: a hit returns exactly what a read would have parsed, and any
+//! writer (this process or another one) invalidates by changing the stamp. The
+//! cache is bounded (`CACHE_MAX_ENTRIES`, least-recently-used eviction).
+//!
 //! Layer responsibilities: `model` is pure data (no I/O, no rendering), `store` is
 //! persistence only, `render` produces user-facing text. `update_plan_step` enriches
 //! "step not found" error with the full rendered plan and its persisted path so
 //! step numbers remain discoverable after the plan-creation turn leaves the context.
 
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 
+use rust_tools::commonw::FastMap;
 use serde_json::Value;
 
 use crate::ai::driver::side_note::assets_dir_for_history;
@@ -30,16 +39,188 @@ pub(crate) fn plan_state_path(app: &App) -> PathBuf {
     assets_dir_for_history(&app.session_history_file).join(PLAN_STATE_FILE_NAME)
 }
 
+/// Identity of one on-disk version of the plan-state file. A load compares the
+/// current stamp with the cached one, so any change invalidates the cached state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime: SystemTime,
+    len: u64,
+    /// An atomic tmp+rename always lands on a new inode, so a replacement is
+    /// detected even when it repeats the previous mtime and length (same-length
+    /// rewrite within the filesystem's timestamp granularity).
+    #[cfg(unix)]
+    inode: (u64, u64),
+}
+
+impl FileStamp {
+    /// `None` when the platform reports no mtime: such files are never cached,
+    /// because a stamp without a time could match across rewrites.
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            mtime: metadata.modified().ok()?,
+            len: metadata.len(),
+            #[cfg(unix)]
+            inode: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.dev(), metadata.ino())
+            },
+        })
+    }
+}
+
+/// Upper bound on cached sessions. One process normally serves one session (a few
+/// in serve mode or with subagents); once full, inserting a new path evicts the
+/// least recently used entry, so a long-lived process never accumulates entries for
+/// finished sessions. Entries are also dropped when their file goes missing or
+/// fails to load.
+const CACHE_MAX_ENTRIES: usize = 16;
+
+struct CacheEntry {
+    stamp: FileStamp,
+    state: PlanState,
+    /// Touch order driving least-recently-used eviction.
+    last_used: u64,
+    /// Loads served from this entry; test-only observability.
+    #[cfg(test)]
+    hits: u64,
+}
+
+#[derive(Default)]
+struct PlanCache {
+    entries: FastMap<PathBuf, CacheEntry>,
+    tick: u64,
+}
+
+/// Process-wide plan-state cache. The mutex is only held to look up, replace, or
+/// drop an entry, never across file I/O, so a slow read never blocks other
+/// sessions. A poisoned cache only costs performance: loads fall through to the
+/// file.
+static PLAN_CACHE: LazyLock<Mutex<PlanCache>> = LazyLock::new(|| Mutex::new(PlanCache::default()));
+
+/// Cached state for `path` when its stamp still matches. A mismatched entry is
+/// dropped right away, so a failed re-read never leaves it behind.
+fn cache_get(path: &Path, stamp: FileStamp) -> Option<PlanState> {
+    let mut cache = PLAN_CACHE.lock().ok()?;
+    cache.tick += 1;
+    let tick = cache.tick;
+    if cache
+        .entries
+        .get(path)
+        .is_some_and(|entry| entry.stamp != stamp)
+    {
+        cache.entries.remove(path);
+        return None;
+    }
+    let entry = cache.entries.get_mut(path)?;
+    entry.last_used = tick;
+    #[cfg(test)]
+    {
+        entry.hits += 1;
+    }
+    Some(entry.state.clone())
+}
+
+fn cache_insert(path: PathBuf, stamp: FileStamp, state: PlanState) {
+    let Ok(mut cache) = PLAN_CACHE.lock() else {
+        return;
+    };
+    cache.tick += 1;
+    let tick = cache.tick;
+    if let Some(entry) = cache.entries.get_mut(&path) {
+        entry.stamp = stamp;
+        entry.state = state;
+        entry.last_used = tick;
+        // Hit counts describe the cached version, which was just replaced.
+        #[cfg(test)]
+        {
+            entry.hits = 0;
+        }
+        return;
+    }
+    if cache.entries.len() >= CACHE_MAX_ENTRIES {
+        let oldest = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            cache.entries.remove(&oldest);
+        }
+    }
+    cache.entries.insert(
+        path,
+        CacheEntry {
+            stamp,
+            state,
+            last_used: tick,
+            #[cfg(test)]
+            hits: 0,
+        },
+    );
+}
+
+fn cache_remove(path: &Path) {
+    if let Ok(mut cache) = PLAN_CACHE.lock() {
+        cache.entries.remove(path);
+    }
+}
+
+/// Test-only views of the cache that bypass the file system: the cached state
+/// with its hit count for one session, and the total number of entries.
+#[cfg(test)]
+fn cached_plan_state(app: &App) -> Option<(PlanState, u64)> {
+    let cache = PLAN_CACHE.lock().ok()?;
+    let entry = cache.entries.get(&plan_state_path(app))?;
+    Some((entry.state.clone(), entry.hits))
+}
+
+#[cfg(test)]
+fn cached_entry_count() -> usize {
+    PLAN_CACHE
+        .lock()
+        .map(|cache| cache.entries.len())
+        .unwrap_or(0)
+}
+
 pub(crate) fn load_plan_state(app: &App) -> Result<Option<PlanState>, String> {
     let path = plan_state_path(app);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+    // Stamp before reading: the cached stamp is then never newer than the content
+    // it describes, so a writer racing the read surfaces as a stamp mismatch on the
+    // next load instead of hiding behind a matching stamp.
+    let stamp = match std::fs::metadata(&path) {
+        Ok(metadata) => FileStamp::of(&metadata),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            cache_remove(&path);
+            return Ok(None);
+        }
         Err(e) => return Err(format!("read plan state {}: {e}", path.display())),
     };
-    serde_json::from_slice(&bytes)
-        .map(Some)
-        .map_err(|e| format!("plan state {} is corrupt: {e}", path.display()))
+    if let Some(stamp) = stamp
+        && let Some(state) = cache_get(&path, stamp)
+    {
+        return Ok(Some(state));
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        // Removed between the stat and the read: still "no plan".
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            cache_remove(&path);
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("read plan state {}: {e}", path.display())),
+    };
+    // Errors are never cached, so a repaired file loads on the next call.
+    let state = match serde_json::from_slice::<PlanState>(&bytes) {
+        Ok(state) => state,
+        Err(e) => {
+            cache_remove(&path);
+            return Err(format!("plan state {} is corrupt: {e}", path.display()));
+        }
+    };
+    if let Some(stamp) = stamp {
+        cache_insert(path, stamp, state.clone());
+    }
+    Ok(Some(state))
 }
 
 /// Monotonic sequence used to give temp files unique names (see `save_plan_state`).
@@ -73,10 +254,18 @@ pub(crate) fn save_plan_state(app: &App, state: &PlanState) -> Result<(), String
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("write plan state {}: {e}", path.display()));
     }
+    // The temp file's stamp is exactly the stamp of the final path once renamed
+    // (same inode, mtime, and length), so the cache is primed without a re-read;
+    // a later writer still changes the stamp and invalidates it.
+    let stamp = std::fs::metadata(&tmp).ok().and_then(|m| FileStamp::of(&m));
     std::fs::rename(&tmp, &path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         format!("persist plan state {}: {e}", path.display())
     })?;
+    match stamp {
+        Some(stamp) => cache_insert(path, stamp, state.clone()),
+        None => cache_remove(&path),
+    }
     Ok(())
 }
 
@@ -109,7 +298,10 @@ fn stamp_current_turn(state: &mut PlanState) {
 pub(crate) fn plan_binds_current_turn(app: &App, plan: &PlanState) -> bool {
     plan.turn_id == crate::ai::driver::runtime_ctx::current_turn_id_or_zero() as u64
         || crate::ai::driver::runtime_ctx::is_resume_turn()
-        || app.goal_mode.as_deref().is_some_and(|goal| !goal.is_empty())
+        || app
+            .goal_mode
+            .as_deref()
+            .is_some_and(|goal| !goal.is_empty())
 }
 
 pub(crate) fn update_plan_step(
@@ -200,6 +392,24 @@ mod tests {
         record_plan(app, "Demo", steps.as_array().unwrap()).unwrap();
     }
 
+    fn one_step_plan(summary: &str) -> PlanState {
+        let steps = serde_json::json!([{ "step": 1, "action": "Read", "tool": "read_file" }]);
+        PlanState::build(summary, steps.as_array().unwrap(), None).unwrap()
+    }
+
+    /// Another process persisting plan state: the same tmp+rename protocol under a
+    /// different temp name, so the final file lands on a new inode.
+    fn external_save(app: &App, state: &PlanState) {
+        let path = plan_state_path(app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let tmp = path.with_extension(format!(
+            "external-{}.tmp",
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&tmp, serde_json::to_vec_pretty(state).unwrap()).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+    }
+
     #[test]
     fn update_missing_step_reports_full_plan_for_self_healing() {
         let (app, _guard) = test_app();
@@ -268,5 +478,151 @@ mod tests {
         let legacy = load_plan_state(&app).unwrap().unwrap();
         assert_eq!(legacy.turn_id, 0);
         in_turn(1, &|| assert!(!plan_binds_current_turn(&app, &legacy)));
+    }
+
+    #[test]
+    fn load_miss_reads_the_file_and_caches_the_parsed_state() {
+        let (app, _guard) = test_app();
+        let state = one_step_plan("Demo");
+        external_save(&app, &state);
+        assert_eq!(cached_plan_state(&app), None);
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state.clone()));
+        assert_eq!(cached_plan_state(&app), Some((state.clone(), 0)));
+        // The second load is served from the cache.
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state.clone()));
+        assert_eq!(cached_plan_state(&app), Some((state.clone(), 1)));
+    }
+
+    #[test]
+    fn save_primes_the_cache_so_the_next_load_is_a_hit() {
+        let (app, _guard) = test_app();
+        let state = one_step_plan("Demo");
+        save_plan_state(&app, &state).unwrap();
+        assert_eq!(cached_plan_state(&app), Some((state.clone(), 0)));
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state.clone()));
+        assert_eq!(cached_plan_state(&app), Some((state.clone(), 1)));
+        // A second save replaces the cached value.
+        let mut updated = state.clone();
+        updated.apply_update(1, StepStatus::Done, None).unwrap();
+        save_plan_state(&app, &updated).unwrap();
+        assert_eq!(cached_plan_state(&app), Some((updated.clone(), 0)));
+        assert_eq!(load_plan_state(&app).unwrap(), Some(updated));
+    }
+
+    #[test]
+    fn external_atomic_rewrite_invalidates_the_cached_state() {
+        let (app, _guard) = test_app();
+        let first = one_step_plan("Demo");
+        save_plan_state(&app, &first).unwrap();
+        assert_eq!(load_plan_state(&app).unwrap(), Some(first.clone()));
+
+        // Same length as the cached document (`pending` and `running` both have
+        // seven characters) and written right after it, so the mtime may repeat:
+        // the rename still lands on a new inode, which the stamp must detect.
+        let mut second = first.clone();
+        second.apply_update(1, StepStatus::Running, None).unwrap();
+        assert_eq!(
+            serde_json::to_vec_pretty(&first).unwrap().len(),
+            serde_json::to_vec_pretty(&second).unwrap().len()
+        );
+        external_save(&app, &second);
+        assert_eq!(load_plan_state(&app).unwrap(), Some(second.clone()));
+        assert_eq!(cached_plan_state(&app), Some((second.clone(), 0)));
+    }
+
+    #[test]
+    fn in_place_rewrite_is_detected_by_the_new_length() {
+        let (app, _guard) = test_app();
+        let first = one_step_plan("Demo");
+        save_plan_state(&app, &first).unwrap();
+        assert_eq!(load_plan_state(&app).unwrap(), Some(first.clone()));
+        // Same inode: only mtime and length can reveal this change.
+        let mut second = first.clone();
+        second.summary = "A longer summary".to_string();
+        std::fs::write(
+            plan_state_path(&app),
+            serde_json::to_vec_pretty(&second).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(load_plan_state(&app).unwrap(), Some(second.clone()));
+    }
+
+    #[test]
+    fn update_after_an_external_rewrite_starts_from_the_latest_file() {
+        let (app, _guard) = test_app();
+        three_step_plan(&app);
+        update_plan_step(&app, 1, StepStatus::Done, None).unwrap();
+        // Another process replaces the plan with a fresh two-step one.
+        let steps = serde_json::json!([
+            { "step": 1, "action": "Read", "tool": "read_file" },
+            { "step": 2, "action": "Patch", "tool": "apply_patch" }
+        ]);
+        external_save(
+            &app,
+            &PlanState::build("External", steps.as_array().unwrap(), None).unwrap(),
+        );
+        // The read-modify-write must start from the external file, not the cache.
+        update_plan_step(&app, 2, StepStatus::Done, None).unwrap();
+        let state = load_plan_state(&app).unwrap().unwrap();
+        assert_eq!(state.summary, "External");
+        assert_eq!(state.steps.len(), 2);
+        assert_eq!(state.steps[0].status, StepStatus::Pending);
+        assert_eq!(state.steps[1].status, StepStatus::Done);
+    }
+
+    #[test]
+    fn missing_file_returns_none_and_drops_the_cached_entry() {
+        let (app, _guard) = test_app();
+        assert_eq!(load_plan_state(&app).unwrap(), None);
+        let state = one_step_plan("Demo");
+        save_plan_state(&app, &state).unwrap();
+        assert!(cached_plan_state(&app).is_some());
+        std::fs::remove_file(plan_state_path(&app)).unwrap();
+        assert_eq!(load_plan_state(&app).unwrap(), None);
+        assert_eq!(cached_plan_state(&app), None);
+        // A later file at the same path is read, not served from the dropped entry.
+        external_save(&app, &state);
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state));
+    }
+
+    #[test]
+    fn corrupt_file_returns_the_same_error_and_is_never_cached() {
+        let (app, _guard) = test_app();
+        let path = plan_state_path(&app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+        let expected = format!(
+            "plan state {} is corrupt: {}",
+            path.display(),
+            serde_json::from_slice::<PlanState>(b"{not json").unwrap_err()
+        );
+        assert_eq!(load_plan_state(&app).unwrap_err(), expected);
+        assert_eq!(cached_plan_state(&app), None);
+        // A repaired file loads.
+        let state = one_step_plan("Demo");
+        external_save(&app, &state);
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state.clone()));
+        // A cached good state never masks a file that turned corrupt.
+        std::fs::write(&path, b"{corrupt again").unwrap();
+        let err = load_plan_state(&app).unwrap_err();
+        assert!(
+            err.contains(&format!("plan state {} is corrupt:", path.display())),
+            "{err}"
+        );
+        assert_eq!(cached_plan_state(&app), None);
+    }
+
+    #[test]
+    fn cache_stays_bounded_and_evicts_the_least_recently_used_entry() {
+        let mut apps = Vec::new();
+        for _ in 0..CACHE_MAX_ENTRIES + 4 {
+            let (app, guard) = test_app();
+            save_plan_state(&app, &one_step_plan("Demo")).unwrap();
+            apps.push((app, guard));
+        }
+        assert!(cached_entry_count() <= CACHE_MAX_ENTRIES);
+        // The most recent session is cached; the oldest one was evicted.
+        assert!(cached_plan_state(&apps.last().unwrap().0).is_some());
+        assert!(cached_plan_state(&apps[0].0).is_none());
     }
 }

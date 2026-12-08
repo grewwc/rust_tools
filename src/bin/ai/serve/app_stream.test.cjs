@@ -335,6 +335,35 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
   };
 }
 
+// Replay coalesces answer paints on one timer (paintAnswerBubble in
+// recoveredProgressView), and no harness clock advances on its own. Run one
+// replay dispatch with the context's timer stubs swapped for capturing ones,
+// then fire the answer paint it armed, so assertions observe the bubble where
+// the synchronous paint used to render it. Every other timer keeps its stub.
+function settleReplayPaint(context, run) {
+  const held = [], schedule = context.setTimeout, cancel = context.clearTimeout;
+  context.setTimeout = (fn, delay) => {
+    const id = schedule(fn, delay);
+    if (fn.name === "paintAnswerBubble") held.push({ id, fn });
+    return id;
+  };
+  context.clearTimeout = (id) => {
+    const index = held.findIndex((timer) => timer.id === id);
+    if (index >= 0) held.splice(index, 1);
+    cancel(id);
+  };
+  try { return run(); } finally {
+    context.setTimeout = schedule; context.clearTimeout = cancel;
+    for (const { id, fn } of held) { cancel(id); fn(); }
+  }
+}
+
+// Fire the answer paint after every replay event dispatched in `context`.
+function flushReplayPaintOn(context) {
+  const dispatch = context.handleReplayEvent;
+  context.handleReplayEvent = (...args) => settleReplayPaint(context, () => dispatch(...args));
+}
+
 function replayHarness(options) {
   const live = streamHarness(options), { context, storage } = live;
   function node() {
@@ -398,6 +427,8 @@ function replayHarness(options) {
   context.handleNativeRequest = (...args) => requests.push(args);
   vm.runInContext(script.slice(script.indexOf("function recoveredProgressView("), script.indexOf("function handleReplayEvent(")), context);
   vm.runInContext(script.slice(script.indexOf("function showEventWarning("), script.indexOf("async function pollConfirm(")), context);
+  // A test that drives the paint clock itself keeps browser timing instead.
+  if (!options?.deferReplayPaint) flushReplayPaintOn(context);
   const view = context.recoveredProgressView();
   return {
     context, msgs, view, requests, storage, ageOutput: live.ageOutput, step: live.step,
@@ -3119,6 +3150,48 @@ test("replayed final text replaces provisional deltas", () => {
   h.emit("replace", { text: "" });
   assert.equal(h.reply(), "");
   assert.equal(h.status(), "Processing… · 0:00");
+});
+
+// Browser timing for the replay answer paint: it waits on a clock that only
+// advances when the test fires it, and each markdown render is recorded with
+// its `previews` argument.
+function deferredReplayPaintHarness() {
+  const h = replayHarness({ deferReplayPaint: true }), c = h.context, timers = new Map(), renders = [];
+  let timerId = 0;
+  const render = c.renderMarkdown;
+  c.renderMarkdown = (text, previews) => { renders.push(previews); return render(text, previews); };
+  c.setTimeout = (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; };
+  c.clearTimeout = (id) => timers.delete(id);
+  return { ...h, timers, renders };
+}
+
+test("replay coalesces a delta burst into one paint and finish flushes the pending paint once", () => {
+  const h = deferredReplayPaintHarness(), bubble = h.view.box.children[0];
+  for (const text of ["first ", "second ", "third"]) h.emit("delta", { delta: text });
+  assert.deepEqual([...h.timers.values()].map((timer) => timer.ms), [50], "a delta burst arms one paint at the throttle delay");
+  assert.deepEqual(h.renders, [], "no delta paints before the timer fires");
+  assert.equal(h.status(), "Responding… · 0:00", "state still updates per event");
+  const [[id, timer]] = [...h.timers];
+  h.timers.delete(id); timer.fn();
+  assert.deepEqual(h.renders, [false], "the burst paints once");
+  assert.equal(h.reply(), "first second third");
+  // The last delta and done arrive in one chunk, so their paint is pending.
+  h.emit("delta", { delta: "fourth" });
+  assert.equal(h.timers.size, 1);
+  h.view.finish();
+  assert.equal(h.timers.size, 0, "finish settles the pending paint");
+  assert.deepEqual(h.renders, [false, false, undefined], "finish flushes the pending paint once, then renders the final body");
+  assert.equal(bubble.hidden, false, "the flushed paint leaves the final bubble visible");
+  assert.equal(bubble.innerHTML, "first second thirdfourth");
+});
+
+test("replay remove cancels a pending paint without repainting", () => {
+  const h = deferredReplayPaintHarness();
+  h.emit("delta", { delta: "draft" });
+  assert.equal(h.timers.size, 1);
+  h.view.remove();
+  assert.equal(h.timers.size, 0, "remove settles the pending paint");
+  assert.deepEqual(h.renders, [], "a removed view paints nothing");
 });
 
 function visibleAssistantAnswers(root) {

@@ -12,12 +12,13 @@ HTTP/SSE surface lives in `mod.rs`.
    `<state-dir>/run/a-<content-hash>` produced by `freeze_daemon_exe` (`ctl.rs`),
    never the install path. Installing a new `bin/a` does not change a running
    daemon — only a restart re-freezes. That freeze covers the binary, not the
-   served page: `page_source` (`info.rs`) re-reads `app.html` from the build
+   served page: `page_path` (`info.rs`) resolves `app.html` from the build
    checkout (`CARGO_MANIFEST_DIR` path baked at compile time, or
-   `A_SERVE_APP_HTML`) on every request and falls back to the embedded
-   `include_str!` copy when that read fails. While the file is readable, a
-   front-end edit needs only a page reload; the embedded fallback changes only
-   with a rebuild and restart.
+   `A_SERVE_APP_HTML`), and `stamped_page` stats it on every request and
+   re-reads it only when the path, modification time, or length changed, falling
+   back to the embedded `include_str!` copy when that read fails. While the
+   file is readable, a front-end edit needs only a page reload; the embedded
+   fallback changes only with a rebuild and restart.
 2. **Deferred restart.** Never stop the daemon while it carries the current
    turn's SSE reply: `restart_daemon` and `schedule_restart_after_turn` (`ctl.rs`)
    defer in-turn requests until the owning turn exits, bound the wait with

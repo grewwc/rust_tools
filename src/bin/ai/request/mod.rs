@@ -44,8 +44,7 @@ pub(crate) use error::{
     control_model_for_aux_tasks_from, endpoint_for_request_model, is_context_overflow_error,
     is_rate_limited_stream_error, is_retryable_reqwest_error, is_retryable_status_with_body,
     is_retryable_stream_error, is_retryable_transport_error, is_transient_error, parse_retry_after,
-    request_retry_policy,
-    request_retry_policy_for_current_context, retry_delay, retry_delay_429,
+    request_retry_policy, request_retry_policy_for_current_context, retry_delay, retry_delay_429,
     should_abort_retry_wait, should_retry_status, should_rotate_key,
     should_temporarily_disable_auto_selected_model, should_temporarily_disable_model,
     should_try_model_fallback, sleep_with_cancel,
@@ -93,6 +92,10 @@ pub(in crate::ai) fn messages_wire_for_test(
     })
 }
 
+#[allow(unused_imports)]
+pub(crate) use builder::{
+    build_content, build_reference_content, materialize_image_references, materialize_references,
+};
 pub(crate) use protocol::extract_response_text;
 #[cfg(test)]
 use protocol::responses_reasoning_replay_stats;
@@ -117,12 +120,10 @@ pub(in crate::ai) use wire_parse::{
     ParsedStreamPayload, ResponseTerminalStatus, try_parse_anthropic_event,
     try_parse_stream_chunk_from_value, try_parse_stream_chunk_loose,
 };
-#[allow(unused_imports)]
-pub(crate) use builder::{
-    build_content, build_reference_content, materialize_image_references, materialize_references,
-};
 
-pub(crate) use transport::preview_request_budget;
+pub(crate) use transport::{
+    PreparedProjection, preview_request_budget, preview_request_budget_with_projection,
+};
 pub use transport::{do_request_json, do_request_text_streaming};
 pub(super) use transport::{do_request_messages, do_request_messages_without_tools, print_info};
 

@@ -915,17 +915,21 @@ fn resolved_mcp_servers(
 }
 
 fn filter_mcp_tools_by_allowed_servers(
-    tools: Vec<ToolDef>,
+    tools: &[ToolDef],
     allowed_servers: &[String],
 ) -> Vec<ToolDef> {
     tools
-        .into_iter()
+        .iter()
         .filter(|tool| tool_uses_mcp_server(&tool.function.name, allowed_servers))
+        .cloned()
         .collect()
 }
 
+/// Selects the MCP tools mounted into this turn's schema. Borrows the cached
+/// catalog: the lazy branches return before touching it, and the eager branch
+/// clones only the tools on the declared servers.
 fn select_mcp_tools(
-    all_tools: Vec<ToolDef>,
+    all_tools: &[ToolDef],
     skills: &[&SkillManifest],
     active_agent: Option<&AgentManifest>,
 ) -> Vec<ToolDef> {
@@ -1900,8 +1904,11 @@ fn build_skill_turn_guard(
     skills: &[&SkillManifest],
     question: &str,
 ) -> SkillTurnGuard {
-    let all_mcp_tools = mcp_client.get_all_tools();
-    super::super::tools::enable_tools::set_available_mcp_tools(all_mcp_tools.clone());
+    // O(1) snapshot of the cached catalog; the consumers below borrow it. Only
+    // `set_available_mcp_tools` takes an owned copy (its turn state owns a
+    // `Vec`), and `select_mcp_tools` clones just the tools it mounts.
+    let all_mcp_tools = mcp_client.cached_tool_definitions_arc();
+    super::super::tools::enable_tools::set_available_mcp_tools(all_mcp_tools.as_ref().clone());
     let matched_skill_names: Vec<String> = skills.iter().map(|s| s.name.clone()).collect();
     // Subagent dispatch reads this snapshot to decide which skill instructions
     // an external backend should receive. It must follow every guard rebuild,
@@ -1988,7 +1995,7 @@ fn build_skill_turn_guard(
             builtin_tools.extend(missing);
         }
     }
-    let mcp_tools = select_mcp_tools(all_mcp_tools.clone(), skills, active_agent.as_ref());
+    let mcp_tools = select_mcp_tools(all_mcp_tools.as_slice(), skills, active_agent.as_ref());
     // Prompt gating must see exactly the tool set this request will carry,
     // including tools enabled via `enable_tools` in earlier turns; otherwise
     // the hidden-tool catalogs keep advertising loaded tools as "not loaded"
@@ -2050,7 +2057,8 @@ fn build_skill_turn_guard(
     // keeps the prompt to the safety/protocol core, so none of them render.
     if !pure_mode
         && has_tool(&available_tools, "enable_tools")
-        && let Some(catalog) = build_hidden_mcp_tool_catalog(&all_mcp_tools, &loaded_tools)
+        && let Some(catalog) =
+            build_hidden_mcp_tool_catalog(all_mcp_tools.as_slice(), &loaded_tools)
     {
         builder.push(ContextKind::Capability, catalog);
     }

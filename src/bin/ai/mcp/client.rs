@@ -61,6 +61,25 @@ impl McpClient {
         }
     }
 
+    /// Test-only client whose cached tool catalog is `tool_definitions`. No
+    /// server connection exists behind it, so catalog consumers can be
+    /// exercised without I/O.
+    #[cfg(test)]
+    pub(in crate::ai) fn with_cached_tool_definitions_for_test(
+        tool_definitions: Vec<ToolDefinition>,
+    ) -> Self {
+        // `McpClient` implements `Drop`, so struct update syntax cannot be
+        // used here; every field is listed explicitly instead.
+        Self {
+            servers: SkipMap::default(),
+            next_id: AtomicU64::new(1),
+            cached_tool_definitions: RwLock::new(Arc::new(tool_definitions)),
+            cached_resources: RwLock::new(Arc::new(Vec::new())),
+            cached_prompts: RwLock::new(Arc::new(Vec::new())),
+            cached_server_prefixes: RwLock::new(Arc::new(Vec::new())),
+        }
+    }
+
     pub(in crate::ai) fn routing_snapshot(&self) -> Self {
         Self {
             servers: SkipMap::default(),
@@ -383,7 +402,6 @@ impl McpClient {
             }
             Err(err) => return Err(err),
         }
-
     }
 
     pub(in crate::ai) fn get_all_tools(&self) -> Vec<ToolDefinition> {
@@ -472,5 +490,55 @@ impl McpClient {
 impl Drop for McpClient {
     fn drop(&mut self) {
         self.disconnect_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str) -> ToolDefinition {
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: name.to_string(),
+                description: format!("description of {name}"),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }),
+            },
+        }
+    }
+
+    fn wire(tools: &[ToolDefinition]) -> Value {
+        serde_json::to_value(tools).expect("tool definitions serialize")
+    }
+
+    #[test]
+    fn mcp_catalog_snapshot_matches_owned_copy_and_survives_rebuild() {
+        let client = McpClient::with_cached_tool_definitions_for_test(vec![
+            tool("mcp_beta_lookup"),
+            tool("mcp_alpha_search"),
+        ]);
+        let snapshot = client.cached_tool_definitions_arc();
+
+        // The snapshot carries exactly what the owned accessor returns: the
+        // same names, order, descriptions, and schemas.
+        assert_eq!(wire(&snapshot), wire(&client.get_all_tools()));
+        // Repeated reads share one allocation instead of cloning the catalog.
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &client.cached_tool_definitions_arc()
+        ));
+
+        // A rebuild replaces the cache wholesale; a snapshot taken earlier
+        // keeps serving the definitions it was taken from.
+        client.rebuild_metadata_cache();
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[0].function.name, "mcp_beta_lookup");
+        assert!(client.cached_tool_definitions_arc().is_empty());
+        assert!(client.get_all_tools().is_empty());
     }
 }

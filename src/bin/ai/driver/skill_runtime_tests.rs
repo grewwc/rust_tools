@@ -5,9 +5,9 @@ use super::{
     build_scoped_project_instruction_prompt, build_system_prompt, builtin_tools_for_skill,
     declares_hidden_group, ensure_required_baseline_tools, escape_xml_attr,
     filter_mcp_tools_by_allowed_servers, has_tool, manifest_tool_definitions,
-    merge_with_runtime_enabled_tools, push_project_context, resolve_max_iterations,
-    select_mcp_tools, session_context_prompt, session_id_referenced, session_issue_likely,
-    set_native_tools, skill_authoring_referenced, tool_uses_mcp_server, project_instruction_body,
+    merge_with_runtime_enabled_tools, project_instruction_body, push_project_context,
+    resolve_max_iterations, select_mcp_tools, session_context_prompt, session_id_referenced,
+    session_issue_likely, set_native_tools, skill_authoring_referenced, tool_uses_mcp_server,
 };
 use crate::ai::agents::{AgentManifest, AgentMode, ProjectInstructionDoc};
 use crate::ai::driver::runtime_ctx::{
@@ -2022,9 +2022,10 @@ fn system_prompt_resists_sycophancy() {
     assert!(default_prompt.contains(
         "an evaluation of quality, harm, or acceptability is not a factual finding and does not by itself prescribe an action"
     ));
-    assert!(default_prompt.contains(
-        "a conclusion changes only when evidence or a corrected premise changes it"
-    ));
+    assert!(
+        default_prompt
+            .contains("a conclusion changes only when evidence or a corrected premise changes it")
+    );
     assert!(default_prompt.contains(
         "A disputed factual conclusion is checked against source evidence or a valid derivation"
     ));
@@ -3701,7 +3702,7 @@ fn active_agent_mcp_servers_auto_load_matching_mcp_tools() {
     let build_agent = agent("build", vec!["example"]);
     let allowed_servers = build_agent.mcp_servers.clone();
 
-    let tools = filter_mcp_tools_by_allowed_servers(all_tools, &allowed_servers);
+    let tools = filter_mcp_tools_by_allowed_servers(&all_tools, &allowed_servers);
     let names = tools
         .into_iter()
         .map(|tool| tool.function.name)
@@ -3723,7 +3724,7 @@ fn agent_without_mcp_servers_field_lazy_loads_mcp_tools() {
     ];
     let build_agent = agent("build", vec![]);
 
-    let tools = select_mcp_tools(all_tools, &[], Some(&build_agent));
+    let tools = select_mcp_tools(&all_tools, &[], Some(&build_agent));
 
     assert!(tools.is_empty());
 }
@@ -3734,7 +3735,7 @@ fn agent_disable_mcp_tools_hides_default_mcp_tools() {
     let mut build_agent = agent("build", vec![]);
     build_agent.disable_mcp_tools = true;
 
-    let tools = select_mcp_tools(all_tools, &[], Some(&build_agent));
+    let tools = select_mcp_tools(&all_tools, &[], Some(&build_agent));
 
     assert!(tools.is_empty());
 }
@@ -3747,7 +3748,7 @@ fn skill_mcp_servers_can_opt_in_when_agent_disables_mcp_tools() {
     let mut s = skill("example-docs", "");
     s.mcp_servers = vec!["example".to_string()];
 
-    let tools = select_mcp_tools(all_tools, &[&s], Some(&build_agent));
+    let tools = select_mcp_tools(&all_tools, &[&s], Some(&build_agent));
     let names = tools
         .into_iter()
         .map(|tool| tool.function.name)
@@ -3762,7 +3763,7 @@ fn no_active_agent_or_skill_lazy_loads_mcp_tools() {
     // the hidden MCP catalog + enable_tools on demand.
     let all_tools = vec![tool("mcp_example_docs_search"), tool("mcp_other_lookup")];
 
-    let tools = select_mcp_tools(all_tools, &[], None);
+    let tools = select_mcp_tools(&all_tools, &[], None);
 
     assert!(tools.is_empty());
 }
@@ -3774,7 +3775,7 @@ fn skill_disable_mcp_tools_overrides_agent_default_fallback() {
     let mut s = skill("focus", "");
     s.disable_mcp_tools = true;
 
-    let tools = select_mcp_tools(all_tools, &[&s], Some(&build_agent));
+    let tools = select_mcp_tools(&all_tools, &[&s], Some(&build_agent));
     assert!(tools.is_empty());
 }
 
@@ -3783,13 +3784,223 @@ fn explicit_agent_whitelist_still_narrows_when_set() {
     let all_tools = vec![tool("mcp_example_docs_search"), tool("mcp_ocr_extract")];
     let agent = agent("build", vec!["example"]);
 
-    let tools = select_mcp_tools(all_tools, &[], Some(&agent));
+    let tools = select_mcp_tools(&all_tools, &[], Some(&agent));
     let names = tools
         .into_iter()
         .map(|tool| tool.function.name)
         .collect::<Vec<_>>();
 
     assert_eq!(names, vec!["mcp_example_docs_search".to_string()]);
+}
+
+/// One catalog entry with a non-trivial schema, so definition equality
+/// covers the description and the parameter schema, not only the name.
+fn catalog_tool(name: &str, parameters: serde_json::Value) -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".to_string(),
+        function: FunctionDefinition {
+            name: name.to_string(),
+            description: format!("Description of {name}."),
+            parameters,
+        },
+    }
+}
+
+/// Catalog in a deliberately unsorted order: selection keeps catalog order,
+/// while the hidden catalog sorts by name.
+fn sample_mcp_catalog() -> Vec<ToolDefinition> {
+    vec![
+        catalog_tool(
+            "mcp_beta_lookup",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        ),
+        catalog_tool(
+            "mcp_alpha_search",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer" }
+                }
+            }),
+        ),
+        catalog_tool(
+            "mcp_gamma_translate",
+            serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "target": { "type": "string" }
+                }
+            }),
+        ),
+        catalog_tool(
+            "mcp_alpha_fetch",
+            serde_json::json!({
+                "type": "object",
+                "properties": { "url": { "type": "string" } },
+                "required": ["url"]
+            }),
+        ),
+    ]
+}
+
+fn mcp_names(tools: &[ToolDefinition]) -> Vec<String> {
+    tools
+        .iter()
+        .filter(|tool| tool.function.name.starts_with("mcp_"))
+        .map(|tool| tool.function.name.clone())
+        .collect()
+}
+
+/// The `Available:` line of the hidden MCP catalog in a rendered system prompt.
+fn hidden_mcp_catalog_line(prompt: &str) -> &str {
+    prompt
+        .lines()
+        .find(|line| line.starts_with("Available: `mcp_"))
+        .unwrap_or_else(|| panic!("no hidden MCP catalog line in prompt:\n{prompt}"))
+}
+
+#[test]
+fn mcp_catalog_selection_borrows_the_catalog_and_keeps_its_definitions() {
+    let catalog = sample_mcp_catalog();
+    let original = catalog.clone();
+    let mut gamma_skill = skill("gamma", "");
+    gamma_skill.mcp_servers = vec!["gamma".to_string()];
+    let build_agent = agent("build", vec!["alpha"]);
+
+    // Catalog order is preserved and only the declared servers' tools are
+    // returned, each equal to its catalog definition.
+    let selected = select_mcp_tools(&catalog, &[&gamma_skill], Some(&build_agent));
+    assert_eq!(
+        mcp_names(&selected),
+        vec![
+            "mcp_alpha_search".to_string(),
+            "mcp_gamma_translate".to_string(),
+            "mcp_alpha_fetch".to_string()
+        ]
+    );
+    for tool in &selected {
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.function.name == tool.function.name)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(tool).unwrap(),
+            serde_json::to_value(entry).unwrap()
+        );
+    }
+
+    // The borrowed catalog is left untouched.
+    assert_eq!(
+        serde_json::to_value(&catalog).unwrap(),
+        serde_json::to_value(&original).unwrap()
+    );
+
+    // Lazy branches return before reading the catalog.
+    assert!(select_mcp_tools(&[], &[&skill("focus", "")], None).is_empty());
+    assert!(select_mcp_tools(&[], &[], Some(&agent("build", vec![]))).is_empty());
+}
+
+#[test]
+fn mcp_catalog_hidden_split_lists_exactly_the_unloaded_tools() {
+    let catalog = sample_mcp_catalog();
+    let loaded = vec![catalog[3].clone(), catalog[0].clone()];
+
+    // Unloaded names only, sorted by name regardless of catalog order.
+    assert_eq!(
+        build_hidden_mcp_tool_catalog(&catalog, &loaded).unwrap(),
+        "Configured MCP tools are available but not loaded in this turn.\n\
+         If the task needs an external system or MCP-backed capability, discover and enable matching \
+         `mcp_*` tools via `enable_tools` first.\n\
+         Available: `mcp_alpha_search`, `mcp_gamma_translate`."
+    );
+
+    // Nothing loaded: every catalog tool is advertised.
+    assert!(
+        build_hidden_mcp_tool_catalog(&catalog, &[])
+            .unwrap()
+            .ends_with(
+                "Available: `mcp_alpha_fetch`, `mcp_alpha_search`, `mcp_beta_lookup`, \
+                 `mcp_gamma_translate`."
+            )
+    );
+
+    // Everything loaded: no catalog is rendered.
+    assert!(build_hidden_mcp_tool_catalog(&catalog, &catalog).is_none());
+}
+
+#[test]
+fn mcp_catalog_lazy_turn_mounts_nothing_and_advertises_every_tool() {
+    let _guard = EXPLICIT_TOOL_TEST_GUARD.lock().unwrap();
+    TURN_IDENTITY.sync_scope(("mcp-catalog-lazy".to_string(), 0), || {
+        set_explicit_enabled_tool_names(Vec::new());
+        let mcp_client = McpClient::with_cached_tool_definitions_for_test(sample_mcp_catalog());
+        let mut app = super::super::tests::test_app("build");
+
+        let mut guard =
+            super::build_skill_turn_guard(&mut app, &mcp_client, &[], "plain follow-up");
+
+        // Lazy by default: no skill or agent declares `mcp_servers`, so no MCP
+        // schema is mounted and the whole catalog stays discoverable.
+        let tools = &app.agent_context.as_ref().unwrap().tools;
+        assert!(mcp_names(tools).is_empty());
+        assert_eq!(
+            hidden_mcp_catalog_line(guard.system_prompt()),
+            "Available: `mcp_alpha_fetch`, `mcp_alpha_search`, `mcp_beta_lookup`, \
+             `mcp_gamma_translate`."
+        );
+    });
+}
+
+#[test]
+fn mcp_catalog_declared_servers_mount_exact_tools_and_split_the_hidden_catalog() {
+    let _guard = EXPLICIT_TOOL_TEST_GUARD.lock().unwrap();
+    TURN_IDENTITY.sync_scope(("mcp-catalog-declared".to_string(), 0), || {
+        set_explicit_enabled_tool_names(Vec::new());
+        let catalog = sample_mcp_catalog();
+        let mcp_client = McpClient::with_cached_tool_definitions_for_test(catalog.clone());
+        let mut app = super::super::tests::test_app("build");
+        app.current_agent_manifest = Some(agent("build", vec!["alpha"]));
+
+        let mut guard =
+            super::build_skill_turn_guard(&mut app, &mcp_client, &[], "plain follow-up");
+
+        // Only the declared server's tools are mounted, sorted by name, and
+        // each is byte-identical to its catalog definition.
+        let tools = &app.agent_context.as_ref().unwrap().tools;
+        assert_eq!(
+            mcp_names(tools),
+            vec![
+                "mcp_alpha_fetch".to_string(),
+                "mcp_alpha_search".to_string()
+            ]
+        );
+        let mounted: Vec<&ToolDefinition> = tools
+            .iter()
+            .filter(|tool| tool.function.name.starts_with("mcp_"))
+            .collect();
+        for tool in &mounted {
+            let entry = catalog
+                .iter()
+                .find(|entry| entry.function.name == tool.function.name)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_string(tool).unwrap(),
+                serde_json::to_string(entry).unwrap()
+            );
+        }
+
+        // Mounted tools leave the hidden catalog; the rest stays discoverable.
+        assert_eq!(
+            hidden_mcp_catalog_line(guard.system_prompt()),
+            "Available: `mcp_beta_lookup`, `mcp_gamma_translate`."
+        );
+    });
 }
 
 #[test]
@@ -3958,7 +4169,8 @@ fn multi_skill_any_disable_mcp_tools_disables_all() {
     skill_a.mcp_servers.push("server_a".to_string());
     let mut skill_b = skill("beta", "beta skill");
     skill_b.disable_mcp_tools = true;
-    let tools = super::select_mcp_tools(vec![mcp_tool], &[&skill_a, &skill_b], None);
+    let tools =
+        super::select_mcp_tools(std::slice::from_ref(&mcp_tool), &[&skill_a, &skill_b], None);
     assert!(tools.is_empty());
 }
 

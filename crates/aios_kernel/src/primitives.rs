@@ -251,6 +251,12 @@ impl TraceRing {
         self.buf.push_back(rec);
     }
 
+    /// Whether records are retained. A zero capacity makes `push` drop every record, so
+    /// callers can skip building payloads up front.
+    pub(super) fn is_enabled(&self) -> bool {
+        self.capacity != 0
+    }
+
     pub(super) fn alloc_seq(&mut self) -> u64 {
         let s = self.next_seq;
         self.next_seq += 1;

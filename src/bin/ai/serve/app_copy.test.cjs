@@ -507,6 +507,29 @@ test("recovered partial answers do not expose a copy control", () => {
   assert.equal(view.box.querySelectorAll("[data-copy-answer]").length, 0);
 });
 
+// Replay coalesces answer paints on one timer (paintAnswerBubble in
+// recoveredProgressView), and this harness clock never advances. Hold that
+// timer apart from the stubs and fire it as each view call returns, so
+// assertions observe the bubble where the synchronous paint used to render it.
+function flushReplayPaintOn(view, context) {
+  let timerId = 0, held = null;
+  context.setTimeout = (fn) => {
+    const id = ++timerId;
+    if (fn.name === "paintAnswerBubble") held = { id, fn };
+    return id;
+  };
+  context.clearTimeout = (id) => { if (held?.id === id) held = null; };
+  for (const [name, method] of Object.entries(view)) {
+    if (typeof method !== "function") continue;
+    view[name] = (...args) => {
+      const result = method(...args), paint = held;
+      held = null;
+      paint?.fn();
+      return result;
+    };
+  }
+}
+
 function replayHarness(options) {
   const h = harness(options), renders = [], decorations = [];
   const render = h.context.renderMarkdown;
@@ -516,7 +539,9 @@ function replayHarness(options) {
   };
   h.context.decorateAndLoad = (node) => decorations.push(node);
   vm.runInContext(between("function recoveredProgressView(", "function handleReplayEvent("), h.context);
-  return { ...h, renders, decorations, view: h.context.recoveredProgressView() };
+  const view = h.context.recoveredProgressView();
+  flushReplayPaintOn(view, h.context);
+  return { ...h, renders, decorations, view };
 }
 
 for (const phone of [false, true]) test(`user copy preserves exact source and excludes references and metadata (phone=${phone})`, async () => {

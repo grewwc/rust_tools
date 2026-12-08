@@ -216,7 +216,11 @@ impl Drop for BgSubagentGuard {
 }
 
 pub(crate) fn new_local_kernel() -> aios_kernel::kernel::SharedKernel {
-    aios_kernel::kernel::new_shared_kernel(aios_kernel::local::LocalOS::new())
+    // Nothing in the agent reads the kernel trace ring (`trace_recent` / `trace_drain_since`
+    // have kernel-test callers only), so the agent kernel starts with tracing disabled
+    // rather than filling a ring nobody drains. Re-enable by constructing with a non-zero
+    // capacity once a reader exists.
+    aios_kernel::kernel::new_shared_kernel(aios_kernel::local::LocalOS::with_trace_capacity(0))
 }
 
 fn should_auto_drop_terminated(os: &dyn aios_kernel::kernel::Syscall, pid: u64) -> bool {
@@ -987,12 +991,10 @@ fn ensure_session_work_lease(
     session_id: &str,
 ) -> std::io::Result<()> {
     if lease.is_none() && aios_kernel::flock::is_sqlite_path(history_file) {
-        *lease = Some(
-            aios_kernel::flock::SessionWorkLease::acquire_retrying(
-                history_file,
-                session_id,
-            )?,
-        );
+        *lease = Some(aios_kernel::flock::SessionWorkLease::acquire_retrying(
+            history_file,
+            session_id,
+        )?);
     }
     Ok(())
 }

@@ -419,7 +419,7 @@ impl ReplayTier {
 /// each tagged with the tier that supplied its items. The position map is
 /// captured before normalization clears persisted reasoning markers, and is
 /// shared by wire splicing and prompt counting for this projection.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct SplicedReplayKeys {
     message_owners: ReasoningReplayOwners,
     owners: Vec<(String, ReplayTier)>,

@@ -886,6 +886,10 @@ impl LocalOS {
         bytes: u64,
         verdict: Option<&RlimitVerdict>,
     ) {
+        // A disabled ring drops the record in `push`; skip building the payload too.
+        if !self.trace.is_enabled() {
+            return;
+        }
         use crate::types::FastMap;
         let mut fields: FastMap<String, String> = FastMap::default();
         fields.insert("path".to_string(), path.display().to_string());
@@ -915,6 +919,9 @@ impl LocalOS {
         parent_pid: Option<u64>,
         err: Option<&str>,
     ) {
+        if !self.trace.is_enabled() {
+            return;
+        }
         use crate::types::FastMap;
         let mut fields: FastMap<String, String> = FastMap::default();
         fields.insert("handle".to_string(), handle.raw().to_string());
@@ -982,6 +989,9 @@ impl LocalOS {
         label: &str,
         depth: usize,
     ) {
+        if !self.trace.is_enabled() {
+            return;
+        }
         use crate::types::FastMap;
         let mut fields: FastMap<String, String> = FastMap::default();
         fields.insert("channel".to_string(), channel.raw().to_string());
@@ -1210,7 +1220,15 @@ impl LocalOS {
     }
 }
 
-impl Kernel for LocalOS {}
+impl Kernel for LocalOS {
+    // In-place scan of the process table; the trait default clones every process first.
+    fn has_pending_foreground_process(&self) -> bool {
+        self.processes.values().any(|proc| {
+            proc.is_foreground
+                && !matches!(proc.state, ProcessState::Terminated | ProcessState::Ready)
+        })
+    }
+}
 
 mod daemon;
 mod epoll;
@@ -1223,7 +1241,188 @@ mod syscall;
 mod trace;
 mod vfs;
 
-pub use vfs::{decode_range_utf8, FILE_CHANGED_MSG};
+pub use vfs::{FILE_CHANGED_MSG, decode_range_utf8};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod trace_fast_path_tests {
+    use super::*;
+    use crate::primitives::{DaemonKind, DaemonOps, IpcOps, VfsOps};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_path() -> std::path::PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "aios_trace_fast_path_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    /// Drive each trace helper in this module (VFS, channel, daemon) once.
+    fn exercise_trace_helpers(os: &mut LocalOS, path: &std::path::Path) {
+        let pid = os.begin_foreground("fg".into(), "goal".into(), 10, 8, None);
+        os.vfs_write_all(Some(pid), path, "x").unwrap();
+        os.vfs_read_to_string(Some(pid), path).unwrap();
+        let channel = os.channel_create(Some(pid), 1, "trace".into());
+        os.channel_send(Some(pid), channel, "x".into()).unwrap();
+        let _ = os.channel_try_recv(Some(pid), channel).unwrap();
+        os.channel_close(Some(pid), channel).unwrap();
+        let (handle, _cancel) = os.daemon_register("worker".into(), DaemonKind::Other, Some(pid));
+        os.daemon_exit(handle, None);
+    }
+
+    fn trace_names(os: &LocalOS) -> Vec<String> {
+        os.trace_drain_since(0)
+            .into_iter()
+            .map(|record| record.name)
+            .collect()
+    }
+
+    #[test]
+    fn trace_helpers_skip_disabled_ring_and_record_once_enabled() {
+        let expected = [
+            "vfs.write",
+            "vfs.read",
+            "ipc.channel_create",
+            "ipc.send",
+            "ipc.recv",
+            "ipc.close",
+            "daemon.spawn",
+            "daemon.exit",
+        ];
+
+        // Enabled ring: the early return must not drop or reorder anything.
+        let mut enabled = LocalOS::new();
+        let path = tmp_path();
+        exercise_trace_helpers(&mut enabled, &path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(trace_names(&enabled), expected);
+
+        // Disabled ring: the same ops leave it empty.
+        let mut disabled = LocalOS::with_trace_capacity(0);
+        let path = tmp_path();
+        exercise_trace_helpers(&mut disabled, &path);
+        let _ = std::fs::remove_file(&path);
+        assert!(disabled.trace_drain_since(0).is_empty());
+        assert_eq!(disabled.trace_head_seq(), 0);
+
+        // Raising the capacity later re-enables recording for subsequent ops.
+        disabled.trace_set_capacity(16);
+        let path = tmp_path();
+        exercise_trace_helpers(&mut disabled, &path);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(trace_names(&disabled), expected);
+    }
+}
+
+#[cfg(test)]
+mod foreground_predicate_tests {
+    use super::*;
+
+    /// The snapshot scan the driver ran before the kernel predicate existed: clone the
+    /// table, then look for a foreground process that is neither `Terminated` nor `Ready`.
+    fn legacy_list_scan(os: &LocalOS) -> bool {
+        os.list_processes().into_iter().any(|proc| {
+            proc.is_foreground
+                && !matches!(proc.state, ProcessState::Terminated | ProcessState::Ready)
+        })
+    }
+
+    fn assert_matches_legacy_scan(os: &LocalOS, step: &str) {
+        assert_eq!(
+            os.has_pending_foreground_process(),
+            legacy_list_scan(os),
+            "{step}"
+        );
+    }
+
+    #[test]
+    fn has_pending_foreground_process_matches_list_scan_across_states() {
+        let mut os = LocalOS::new();
+        // Empty table.
+        assert!(!os.has_pending_foreground_process());
+
+        let root = os.begin_foreground("fg".into(), "goal".into(), 10, 8, None);
+        let child = os
+            .spawn(Some(root), "child".into(), "goal".into(), 20, 8, None, None)
+            .unwrap();
+        let states = [
+            ProcessState::Ready,
+            ProcessState::Running,
+            ProcessState::Waiting {
+                reason: WaitReason::ProcessExit { on_pid: child },
+            },
+            ProcessState::Waiting {
+                reason: WaitReason::Events {
+                    event_ids: vec![EventId::new(7)],
+                    policy: WaitPolicy::All,
+                    timeout_tick: Some(3),
+                },
+            },
+            ProcessState::Sleeping { until_tick: 4 },
+            ProcessState::Stopped,
+            ProcessState::Terminated,
+        ];
+        // Every foreground state combined with every background state.
+        for fg_state in &states {
+            for bg_state in &states {
+                os.processes.get_mut(&root).unwrap().state = fg_state.clone();
+                os.processes.get_mut(&child).unwrap().state = bg_state.clone();
+                assert_matches_legacy_scan(
+                    &os,
+                    &format!("foreground {fg_state:?} / background {bg_state:?}"),
+                );
+            }
+        }
+
+        // Only the foreground flag decides, whichever process carries it.
+        os.processes.get_mut(&root).unwrap().state = ProcessState::Terminated;
+        let promoted = os.processes.get_mut(&child).unwrap();
+        promoted.is_foreground = true;
+        promoted.state = ProcessState::Waiting {
+            reason: WaitReason::ProcessExit { on_pid: root },
+        };
+        assert!(os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "promoted child waiting");
+        os.processes.get_mut(&child).unwrap().state = ProcessState::Ready;
+        assert!(!os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "promoted child ready");
+    }
+
+    #[test]
+    fn has_pending_foreground_process_tracks_foreground_lifecycle() {
+        let mut os = LocalOS::new();
+        let root = os.begin_foreground("fg".into(), "goal".into(), 10, 8, None);
+        // A freshly begun foreground is Running.
+        assert!(os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "running");
+
+        let event = EventId::new(11);
+        os.wait_on_events(vec![event], WaitPolicy::All, None)
+            .unwrap();
+        assert!(os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "waiting");
+
+        assert_eq!(os.notify_events_completed(&[event]), vec![root]);
+        // Woken to Ready: not pending until the scheduler dispatches it again.
+        assert!(!os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "ready");
+
+        assert_eq!(os.pop_ready().unwrap().pid, root);
+        assert!(os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "dispatched");
+
+        os.terminate_current("done".into());
+        assert!(!os.has_pending_foreground_process());
+        assert_matches_legacy_scan(&os, "terminated");
+    }
+}

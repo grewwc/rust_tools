@@ -50,6 +50,11 @@ impl TraceOps for LocalOS {
         fields: FastMap<String, String>,
         message: Option<String>,
     ) {
+        // A disabled ring drops every record, so skip the sequence number and
+        // the record build instead of allocating them for nothing.
+        if !self.trace.is_enabled() {
+            return;
+        }
         let seq = self.trace.alloc_seq();
         let rec = TraceRecord {
             seq,

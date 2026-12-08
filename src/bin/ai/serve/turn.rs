@@ -110,9 +110,7 @@ pub(crate) async fn post_interrupt(
 
 /// Read the durable active-turn map. A missing or malformed file is treated as
 /// empty: it is a recovery hint, never session truth.
-pub(crate) fn load_active_turns(
-    path: &std::path::Path,
-) -> std::collections::HashMap<String, u32> {
+pub(crate) fn load_active_turns(path: &std::path::Path) -> std::collections::HashMap<String, u32> {
     std::fs::read(path)
         .ok()
         .and_then(|body| serde_json::from_slice(&body).ok())
@@ -412,13 +410,9 @@ pub(crate) async fn get_confirm(
         if session_activity(&state, &store, &id) == SessionActivity::Running {
             // The shared lease verdict proves activity; a PID is only diagnostic data.
             Some(
-                aios_kernel::flock::session_work_lease_owner(
-                    &store.session_history_file(&id),
-                )
+                aios_kernel::flock::session_work_lease_owner(&store.session_history_file(&id))
                     .or_else(|| {
-                        aios_kernel::flock::turn_lease_owner(
-                            &store.session_history_file(&id),
-                        )
+                        aios_kernel::flock::turn_lease_owner(&store.session_history_file(&id))
                     })
                     .map(serde_json::Value::String)
                     .unwrap_or(serde_json::Value::Bool(true)),
@@ -477,6 +471,9 @@ pub(crate) struct ClientQuery {
 
 struct AttachState {
     log: Arc<SessionEventLog>,
+    /// Subscribed before the backlog snapshot, so a change landing between
+    /// the snapshot and a wait is reported instead of lost.
+    changes: tokio::sync::watch::Receiver<u64>,
     pending: std::collections::VecDeque<EventRecord>,
     next_seq: u64,
     done: bool,
@@ -498,7 +495,7 @@ pub(crate) async fn stream_session_events(
     // Any authenticated client may follow the read-only event stream.
     // Browser open claims are managed separately by `open_session`,
     // `heartbeat_session`, and `release_session`.
-    let Some((mut backlog, running, log)) = state.events.snapshot(&id, query.after) else {
+    let Some((mut backlog, running, log, changes)) = state.events.snapshot(&id, query.after) else {
         // Nothing to attach to: this session has no event log because no turn
         // ever ran, or the log was retired. Close the stream with the same
         // terminal marker the turn stream uses, so a client can tell "no live
@@ -515,7 +512,10 @@ pub(crate) async fn stream_session_events(
     // backlog; otherwise the live tail would replay the same records again.
     let next_seq = match query.tail {
         Some(limit) => {
-            let latest = backlog.last().map(|record| record.seq).unwrap_or(query.after);
+            let latest = backlog
+                .last()
+                .map(|record| record.seq)
+                .unwrap_or(query.after);
             if backlog.len() > limit {
                 backlog.drain(..backlog.len() - limit);
             }
@@ -526,6 +526,7 @@ pub(crate) async fn stream_session_events(
     let stream = stream::unfold(
         AttachState {
             log,
+            changes,
             pending: backlog.into(),
             next_seq,
             done: !running,
@@ -555,7 +556,7 @@ pub(crate) async fn stream_session_events(
                         state,
                     ));
                 }
-                state.log.changed().await;
+                SessionEventLog::changed(&mut state.changes).await;
                 let (events, running) = state.log.since(state.next_seq);
                 state.pending.extend(events);
                 state.done = !running && state.pending.is_empty();

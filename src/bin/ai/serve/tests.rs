@@ -1328,7 +1328,7 @@ async fn task_report_json_frames_reassemble_and_replay_complete_tool_and_progres
         assert!(text.contains(&format!("event: {}", sse.kind)));
         assert!(text.contains(&sse.data));
     }
-    let (replay, _, _) = bus.snapshot("task-report-test", 0).unwrap();
+    let (replay, _, _, _) = bus.snapshot("task-report-test", 0).unwrap();
     assert_eq!(replay.len(), 2);
     assert_eq!(replay[0].data, tool);
     assert_eq!(replay[1].data, progress);
@@ -1525,6 +1525,67 @@ async fn session_events_stream_allows_a_read_only_follower() {
         claim_web_session(&state, "s-shared", "follower").is_err(),
         "a second client must not take over a session for writing"
     );
+}
+
+/// A change published after the attach snapshot but before the follower
+/// waits must still wake it: the change signal is versioned and subscribed
+/// before the snapshot, so the first event is not delayed to the backstop.
+#[tokio::test]
+async fn session_events_stream_sees_a_change_published_after_the_snapshot() {
+    use super::EventsQuery;
+    use axum::body::BodyDataStream;
+    use axum::extract::{Path, Query, State};
+    use futures_util::StreamExt;
+
+    /// Read the next event frame, skipping keep-alive comments.
+    async fn next_event(body: &mut BodyDataStream) -> String {
+        tokio::time::timeout(CHANGE_BACKSTOP / 2, async {
+            while let Some(frame) = body.next().await {
+                let frame = frame.expect("frame");
+                let text = String::from_utf8(frame.to_vec()).expect("utf-8");
+                if !text.starts_with(':') {
+                    return text;
+                }
+            }
+            panic!("the stream ended before the event arrived");
+        })
+        .await
+        .expect("the event must arrive well before the change backstop")
+    }
+
+    let state = lifecycle_test_state();
+    let log = state.events.begin("s-raced");
+    // The handler snapshots the (empty) backlog before it returns. The body is
+    // first polled below, so this change lands between the snapshot and the
+    // wait: a signal raised only for waiters registered by then is lost here.
+    let response = stream_session_events(
+        State(state),
+        HeaderMap::new(),
+        Path("s-raced".to_string()),
+        Query(EventsQuery {
+            after: 0,
+            tail: None,
+            client: "test".to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    log.publish("delta", "raced");
+
+    let mut body = response.into_body().into_data_stream();
+    let first = next_event(&mut body).await;
+    assert!(first.contains("event: delta"), "{first}");
+    assert!(first.contains("data: raced"), "{first}");
+    // The follower is live again: the next change arrives at once and the
+    // raced one is not delivered a second time.
+    log.publish("delta", "next");
+    let second = next_event(&mut body).await;
+    assert!(second.contains("data: next"), "{second}");
+    assert!(!second.contains("data: raced"), "{second}");
+    // The turn ends: the terminal marker follows without waiting.
+    log.finish();
+    let done = next_event(&mut body).await;
+    assert!(done.contains("event: done"), "{done}");
 }
 
 /// A reattach can cap the replay to the newest records without replaying the
@@ -5005,7 +5066,7 @@ fn live_done_timestamps_match_persisted_final_answer_and_replay() {
     assert!(rx.try_recv().is_err(), "OutputComplete remains idempotent");
     let log = state.events.begin("timestamp-live");
     log.publish(&terminal.kind, &terminal.data);
-    let (events, _, _) = state.events.snapshot("timestamp-live", 0).unwrap();
+    let (events, _, _, _) = state.events.snapshot("timestamp-live", 0).unwrap();
     assert_eq!(events[0].data, terminal.data);
     metadata.record_committed_answer(r#"{"text":"unpersisted answer"}"#);
     let unmatched: serde_json::Value = serde_json::from_str(&metadata.done_event().data).unwrap();

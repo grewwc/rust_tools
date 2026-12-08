@@ -24,8 +24,10 @@ impl LlmOps for LocalOS {
             .try_into()
             .unwrap_or(u64::MAX);
 
-        // 2) trace: record the accounting event (best-effort; never fails)
-        {
+        // 2) trace: record the accounting event (best-effort; never fails).
+        // The payload is only built while tracing is on: a disabled ring would
+        // drop the record anyway.
+        if self.trace.is_enabled() {
             use crate::types::FastMap;
             let mut fields: FastMap<String, String> = FastMap::default();
             fields.insert("model".to_string(), report.model.clone());

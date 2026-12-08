@@ -15786,6 +15786,31 @@ function recoveredProgressView(sid = sessionId) {
       || (outputRate.counts() ? "output " + outputRate.counts() : ""));
     phaseBubble.textContent = activity.label() + (counts ? " · " + counts : "") + " · " + formatElapsed(Date.now() - clockStart);
   };
+  // The retained tail arrives as a burst, and a markdown paint per delta would
+  // render the whole answer once per event. State still updates per event in
+  // wire order; only the bubble paint waits on one pending timer, as the live
+  // stream's schedulePaint does. A pending paint still owes the bubble its
+  // visibility, so finish flushes it; remove cancels it.
+  let answerPaintTimer = null;
+  const cancelAnswerPaint = () => {
+    if (answerPaintTimer === null) return;
+    clearTimeout(answerPaintTimer);
+    answerPaintTimer = null;
+  };
+  const flushAnswerPaint = () => {
+    if (answerPaintTimer === null) return;
+    clearTimeout(answerPaintTimer);
+    paintAnswerBubble();
+  };
+  const paintAnswerBubble = () => {
+    answerPaintTimer = null;
+    if (closed || !bubble) return;
+    bubble.hidden = !answer || Boolean(bubble._replayHistoryOwned);
+    if (!bubble._replayHistoryOwned) bubble.innerHTML = renderMarkdown(answer, false);
+    if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
+      bubble.parentNode._executionGroups.sync();
+    }
+  };
   const paintAnswer = (timeSource = null) => {
     if (answer && !tokenRate && !lastOutputRate) {
       lastOutputRate = storedRate("turn", sid, answer);
@@ -15796,14 +15821,10 @@ function recoveredProgressView(sid = sessionId) {
       bubble._replayAnswerText = answer;
       if (timeSource && typeof timeSource === "object") bubble._messageTimeSource = { ...timeSource, source_session_id: sid };
       reconcileHistory();
-      bubble.hidden = !answer || Boolean(bubble._replayHistoryOwned);
-      if (!bubble._replayHistoryOwned) bubble.innerHTML = renderMarkdown(answer, false);
-      if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
-        bubble.parentNode._executionGroups.sync();
-      }
     }
     activity.setPhase(answer ? "Responding…" : "Processing…");
     paintPhase();
+    if (answerPaintTimer === null) answerPaintTimer = setTimeout(paintAnswerBubble, replyPaintDelay(answer.length));
   };
   const endThinking = (newRound = false, outcome = null) => {
     if (newRound) answerToolCallId = null;
@@ -15901,6 +15922,7 @@ function recoveredProgressView(sid = sessionId) {
     },
     phase(text, waiting) { activity.setPhase(text, waiting); paintPhase(); },
     finish(reason = "ended", source = null) {
+      flushAnswerPaint();
       if (bubble && source) bubble._messageTimeSource = { ...source, source_session_id: sid };
       if (bubble && Number.isSafeInteger(source?.message_id) && source.message_id > 0) {
         bubble._replayAnswerSource = { messageId: source.message_id };
@@ -15926,7 +15948,7 @@ function recoveredProgressView(sid = sessionId) {
       }
       phaseBubble.remove();
     },
-    remove() { closed = true; clearInterval(phaseTimer); endThinking(); activity.remove?.(); removeDisplayedNode(box); },
+    remove() { cancelAnswerPaint(); closed = true; clearInterval(phaseTimer); endThinking(); activity.remove?.(); removeDisplayedNode(box); },
   };
 }
 

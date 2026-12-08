@@ -21,7 +21,7 @@ function loadFixtures(file, names) {
 
 const stream = loadFixtures("app_stream.test.cjs", [
   "script", "streamHarness", "replayHarness", "retainedHistoryHarness", "descendants",
-  "nodeList", "structuredTask", "structuredSubagents", "rateNodes",
+  "nodeList", "structuredTask", "structuredSubagents", "rateNodes", "flushReplayPaintOn",
 ]);
 const desktop = loadFixtures("app_desktop.test.cjs", ["harness", "loadChat"]);
 const errors = loadFixtures("app_error_rows.test.cjs", ["harness"]);
@@ -499,6 +499,7 @@ function sendHarness(options = {}) {
   runSlice(c, "function ensureConfirmPoll()", "// A pick is the moment");
   runSlice(c, "function recoveredProgressView(", "function handleReplayEvent(");
   runSlice(c, "function showEventWarning(", "async function pollConfirm(");
+  stream.flushReplayPaintOn(c);
   const fetch = c.fetch;
   c.fetch = async (url, options = {}) => {
     const pathname = new URL(url).pathname;
