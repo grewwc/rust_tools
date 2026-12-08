@@ -665,7 +665,7 @@ impl ProgressLedger {
         let has_tool_work = tool_calls.iter().any(|tool_call| {
             let name = tool_call.function.name.as_str();
             !crate::ai::tools::is_subagent_orchestration_tool_name(name)
-                && !matches!(name, "plan" | "plan_update")
+                && !matches!(name, "plan" | "plan_read" | "plan_update")
         });
         if has_direct_mutation || !has_tool_work {
             return ToolLoopSignal::None;

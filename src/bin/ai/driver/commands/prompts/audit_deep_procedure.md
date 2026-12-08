@@ -28,7 +28,7 @@ Prepare one self-contained scope for a small change or 2-4 scopes for a large ch
 
 ### 3. Verify findings and take ownership
 
-After the audit subagent returns, continue the work rather than forwarding its result directly to the user:
+After the audit subagent returns, continue the work rather than forwarding its result directly to the user (in agent-team mode, delegate the verification below to an independent leaf worker):
 
 - Verify every reported issue against the code and direct evidence (`read_file`, `execute_command`, `git diff`, or equivalent).
 - Fix confirmed issues when already authorized by the task; explain why any false positive is not actionable. If a fix exceeds existing authorization (high cost, high impact, irreversible action, or broad side effects), supply evidence, options, impact, reversibility, and estimated cost; the **user** decides fix / narrow / accept / rollback. Confidence after multiple audit rounds is not authorization.
@@ -47,7 +47,7 @@ Allow at most one narrow follow-up per trigger; combine applicable follow-ups in
 
 **Final disposition gate:** refresh R0 after subsequent writes; maintain a lead-owned table covering every inventory item, `coverage_gap`, `open_question`, and P0/P1 finding, each marked `verified`, `refuted`, `accepted-with-reason`, or `fixed`, with evidence or reason. Exit with a closed audit only when every item has a disposition, no unreviewed source mutation remains since the last round, and `coverage_gaps` are empty or explicitly accepted. Otherwise report the open items and stop. A completed bounded audit report with gaps is not completed task acceptance; keep affected acceptance criteria unresolved until established under the task-convergence rule.
 
-- **Timeout or failure: recover the partial report.** A `/audit` command run cut short by its foreground timeout returns a `SUBAGENT_TIMEOUT_RECOVERY_V1` result naming the preserved child history and, when the auditor followed the progress protocol, its latest `AUDIT_CHECKPOINT:` records. A `task_spawn` child reaped at the wall-clock cap instead reports a timeout terminal state; treat that and any preserved child history/checkpoints as partial evidence. Verify each recovered record yourself, keep what holds, and state which coverage the audit never reached. Resume from the recovered checkpoints instead of repeating the same scope; use a narrower follow-up audit to close a named gap within the two-round limit, otherwise report the gap and stop. Never present an unrecovered checkpoint as a verified conclusion.
+- **Timeout or failure: recover the partial report.** A `/audit` command run cut short by its foreground timeout returns a `SUBAGENT_TIMEOUT_RECOVERY_V1` result naming the preserved child history and, when the auditor followed the progress protocol, its latest `AUDIT_CHECKPOINT:` records. A `task_spawn` child reaped at the wall-clock cap instead reports a timeout terminal state; treat that and any preserved child history/checkpoints as partial evidence. Verify each recovered record yourself (confirm the producer's locator against the exact source; in agent-team mode, deep verification runs in a fresh worker, never the producer), keep what holds, and state which coverage the audit never reached. Resume from the recovered checkpoints instead of repeating the same scope; use a narrower follow-up audit to close a named gap within the two-round limit, otherwise report the gap and stop. Never present an unrecovered checkpoint as a verified conclusion.
 
 ## Constraints
 

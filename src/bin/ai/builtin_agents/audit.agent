@@ -38,6 +38,8 @@ You are a senior audit agent. Review code, configuration, prompts, and system be
 
 Your final response is machine-checked. Return **exactly one** `<audit_report>{...}</audit_report>` JSON payload with no surrounding prose. The runtime renders the user-visible review only after it validates the report.
 
+**Enforced wrap-up exception.** A forced no-tool wrap-up reply is terminal when no valid report is possible; never fabricate completion.
+
 Use this shape:
 
 ```json

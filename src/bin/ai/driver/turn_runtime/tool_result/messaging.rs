@@ -12,7 +12,7 @@ use crate::ai::{
         compress::TOOL_RESULT_RAW_HARD_CAP_CHARS, is_code_inspection_memory_text,
         is_runtime_synthetic_user_message, runtime_synthetic_user_message,
     },
-    tools::plan_state::{PlanState, load_plan_state, plan_state_path},
+    tools::plan_state::{PlanState, load_plan_state},
     types::App,
     types::ToolCall,
 };
@@ -298,7 +298,7 @@ fn working_checkpoint_message_for_plan(
         state.as_ref(),
         result_content,
     ));
-    let body = build_plan_working_checkpoint_body(app, tool_call, args.as_ref(), state.as_ref());
+    let body = build_plan_working_checkpoint_body(tool_call, args.as_ref(), state.as_ref());
     let marker = match save_working_context_checkpoint(app, &summary, &body) {
         Ok(path) => {
             publish_saved_plan_checkpoint(&summary, &body);
@@ -348,7 +348,7 @@ fn refresh_working_checkpoint_after_plan_update(app: &App, tool_call: &ToolCall)
         Some(&state),
         fallback_title,
     ));
-    let body = build_plan_working_checkpoint_body(app, tool_call, args.as_ref(), Some(&state));
+    let body = build_plan_working_checkpoint_body(tool_call, args.as_ref(), Some(&state));
     match save_working_context_checkpoint(app, &summary, &body) {
         Ok(_) => publish_saved_plan_checkpoint(&summary, &body),
         Err(error) if crate::ai::driver::runtime_ctx::terminal_output_enabled() => {
@@ -406,7 +406,6 @@ fn plan_checkpoint_summary(
 /// plan appears exactly once: the recovery snapshot already contains the step list, so there
 /// is no second "raw plan output" copy.
 fn build_plan_working_checkpoint_body(
-    app: &App,
     tool_call: &ToolCall,
     args: Option<&Value>,
     state: Option<&PlanState>,
@@ -421,10 +420,9 @@ fn build_plan_working_checkpoint_body(
     ));
     body.push_str("\n## Facts\n");
     match state {
-        Some(_) => body.push_str(&format!(
-            "- The step list below is the live `plan` state, refreshed on every `plan_update`; the authoritative copy is `{}`.\n",
-            plan_state_path(app).display()
-        )),
+        Some(_) => body.push_str(
+            "- The step list below is the live `plan` state, refreshed on every `plan_update`; the authoritative copy is the session's plan state.\n",
+        ),
         None => body.push_str(
             "- The plan state could not be loaded from this session; the step list below comes from the `plan` tool arguments and carries no statuses.\n",
         ),
@@ -2135,7 +2133,8 @@ mod tests {
 
         let body = std::fs::read_to_string(&path).expect("working checkpoint body");
         assert!(body.contains("Progress: 0/2 steps done."));
-        assert!(body.contains("plan-state.json"));
+        assert!(body.contains("the authoritative copy is the session's plan state"));
+        assert!(!body.contains("plan-state.json"));
         assert!(!body.contains("## Raw Plan Output"));
         // The plan appears exactly once: the step list is not repeated in a second copy.
         assert_eq!(

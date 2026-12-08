@@ -619,8 +619,7 @@ fn active_plan_text(app: &App) -> String {
     if crate::ai::tools::plan_state::plan_binds_current_turn(app, &plan) {
         plan.render_active_context(4_096)
     } else if plan.has_unsettled_steps() {
-        let path = crate::ai::tools::plan_state::plan_state_path(app);
-        plan.render_carried_context(&path.display().to_string())
+        plan.render_carried_context()
     } else {
         String::new()
     }

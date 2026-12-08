@@ -44,7 +44,7 @@ A task subagent cannot see your conversation history. The `/audit` path adds the
 
 ### 3. Resolve findings before saving
 
-After the audit subagent returns, continue the work rather than forwarding its result directly to the user:
+After the audit subagent returns, continue the work rather than forwarding its result directly to the user (in agent-team mode, delegate the verification below to an independent leaf worker):
 
 - Verify every reported issue against the artifact and direct evidence (`read_file`, `execute_command`, `git diff`, rendered output, or equivalent).
 - Fix confirmed issues yourself (the auditor is read-only); in agent-team mode, delegate the fix. Keep fixes within this request's authorization; if a fix would exceed it, report the evidence and options instead. Explain why any false positive is not actionable.
@@ -54,7 +54,7 @@ After the audit subagent returns, continue the work rather than forwarding its r
 - Do not save while a material finding or required acceptance criterion is unresolved.
 - After the review is resolved, save exactly the reviewed artifact. For code, inspect `git diff` and the staged tree, commit only the reviewed paths, and confirm the push target; if a reviewed path also carries unrelated hunks you cannot separate, stop and report instead of committing the whole file. If a confirmation gate cannot prompt, report the save as blocked; never work around it. For other artifacts, apply the exact reviewed version and verify the effective or rendered result. Record what was saved and its evidence.
 
-- **Timeout or failure: recover the partial report.** A `/audit` command run cut short by its foreground timeout returns a `SUBAGENT_TIMEOUT_RECOVERY_V1` result naming the preserved child history and, when the auditor followed the progress protocol, its latest `AUDIT_CHECKPOINT:` records. A `task_spawn` child reaped at the wall-clock cap instead reports a timeout terminal state; treat that and any preserved child history/checkpoints as partial evidence. Verify each recovered record yourself, keep what holds, and state which coverage the audit never reached. Resume from the recovered checkpoints instead of repeating the same scope; use a narrower follow-up audit to close a named gap, and never present an unrecovered checkpoint as a verified conclusion.
+- **Timeout or failure: recover the partial report.** A `/audit` command run cut short by its foreground timeout returns a `SUBAGENT_TIMEOUT_RECOVERY_V1` result naming the preserved child history and, when the auditor followed the progress protocol, its latest `AUDIT_CHECKPOINT:` records. A `task_spawn` child reaped at the wall-clock cap instead reports a timeout terminal state; treat that and any preserved child history/checkpoints as partial evidence. Verify each recovered record yourself (confirm the producer's locator against the exact source; in agent-team mode, deep verification runs in a fresh worker, never the producer), keep what holds, and state which coverage the audit never reached. Resume from the recovered checkpoints instead of repeating the same scope; use a narrower follow-up audit to close a named gap, and never present an unrecovered checkpoint as a verified conclusion.
 
 ## Constraints
 

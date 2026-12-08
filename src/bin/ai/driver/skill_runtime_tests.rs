@@ -1834,15 +1834,18 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     "but do not fix it without user approval",
                     "**Preserve existing changes.**",
                     "**Evidence provenance.**",
-                    "Stopping with any required condition unverified is failure; deliver only when all are closed and NEVER recheck closed conditions for confidence or reassurance.",
+                    "Required authorization, safety checks, and skill-mandated verification remain mandatory; when blocked, report the unmet conditions rather than claiming completion.",
                     "Reopen only for a material change, contradiction, or untested dependency.",
                     "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes.",
                     "Before acting, identify the request's acceptance conditions; omissions waive no requirements.",
-                    "Stopping with any required condition unverified is failure",
+                    "when blocked, report the unmet conditions rather than claiming completion",
                     "Continue only to close the request's unresolved conditions with evidence or a valid derivation",
                     "Resolve material gaps or state what is verified, what is unknown, and what would settle it",
                     "NEVER recheck closed conditions for confidence or reassurance",
-                    "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes. Stopping with any required condition unverified is failure; deliver only when all are closed and NEVER recheck closed conditions for confidence or reassurance.",
+                    "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes. NEVER recheck closed conditions for confidence or reassurance.",
+                    "Verification requirements constrain what you may claim, not what you are authorized to do.",
+                    "a broader gate is not permission to expand execution",
+                    "If required verification exceeds that scope, report the gap or request authorization instead of claiming full sign-off.",
                     "Use the fewest checks sufficient to cover the acceptance conditions, not a fixed check count",
                     "Complete required authorization, safety checks, impact mapping, and edit-target inspection before acting",
                     "Deferred actions are scheduled, not completed",
@@ -2330,7 +2333,7 @@ fn system_prompt_uses_success_criteria_for_normal_and_goal_convergence() {
     assert!(normal.contains("<task_convergence>"));
     assert!(normal.contains("task-level success criteria"));
     assert!(normal.contains(
-        "Stopping with any required condition unverified is failure; deliver only when all are closed and NEVER recheck closed conditions for confidence or reassurance."
+        "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes. NEVER recheck closed conditions for confidence or reassurance."
     ));
     assert!(normal.contains("Stopping investigation is not stopping execution"));
     assert!(normal.contains("perform it and verify its relevant outcome"));
@@ -2347,6 +2350,16 @@ fn system_prompt_uses_success_criteria_for_normal_and_goal_convergence() {
         },
     )
     .render_system_prompt();
+    for prompt in [&normal, &goal] {
+        for rule in [
+            "Required authorization, safety checks, and skill-mandated verification remain mandatory; when blocked, report the unmet conditions rather than claiming completion.",
+            "Verification requirements constrain what you may claim, not what you are authorized to do.",
+            "a broader gate is not permission to expand execution",
+            "If required verification exceeds that scope, report the gap or request authorization instead of claiming full sign-off.",
+        ] {
+            assert!(prompt.contains(rule));
+        }
+    }
     assert!(goal.contains("Analysis-only goals are complete"));
     assert!(!goal.contains("your job is to act, not analyze"));
     assert!(!goal.contains("every detail of the goal is complete"));

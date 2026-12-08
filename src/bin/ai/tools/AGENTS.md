@@ -57,4 +57,4 @@ Applies to `src/bin/ai/tools/**`. Layers: `registry/` (schema/metadata), `servic
     background processes install policy in the driver setup (`driver/mod.rs`),
     while in-process subagents skip it: `App::fork_for_subagent`
     (`src/bin/ai/types.rs`) clears the middleware vectors.
-17. **Plan state is durable.** `plan` atomically creates/replaces active state so it survives compression. `plan_update` failures stay non-mutating; only the `apply_update` failure path (e.g., unknown step) reports the full plan and its persisted path (`plan_state/store.rs`), while parameter errors return plain errors. Inspect stored state with `read_file`, never `plan`.
+17. **Plan state is durable.** `plan` atomically creates/replaces active state so it survives compression. `plan_update` failures stay non-mutating; only the `apply_update` failure path (e.g., unknown step) reports the full plan (`plan_state/store.rs`), while parameter errors return plain errors. Inspect stored state with `plan_read`, which neither writes nor changes turn binding; `plan_update` is for status changes, never inspection.

@@ -17,20 +17,20 @@ fn execute_plan(args: &Value) -> Result<String, String> {
         return Err("Plan must contain at least one step.".to_string());
     }
 
-    // Render through the shared state model and `PlanState::render`, which is also
-    // used by `plan_update`, rather than maintaining duplicate formatting here.
+    // Render through the shared state model rather than duplicating formatting here.
     // Then register the plan as session state for later updates. Registration
     // failures do not suppress the plan output, but must remain visible as a warning.
     let rendered = crate::ai::tools::plan_state::PlanState::build(summary, steps, None)?.render();
     if let Some(ctx) = crate::ai::driver::runtime_ctx::try_current() {
         match crate::ai::tools::plan_state::record_plan(&ctx.app_proto, summary, steps) {
             // Render persisted state so replanning preserves completed-step suffixes and progress.
+            // Inspection uses a read-only tool, not a status update or a session-file read.
             Ok(state) => Ok(format!(
-                "{}\nPlan state persists at {} (plan-state.json, session assets) and survives \
-                 context compression; read it with read_file if you need the current steps later. \
-                 `plan` only creates or replaces a plan — keep statuses current with `plan_update`.\n",
-                state.render(),
-                crate::ai::tools::plan_state::plan_state_path(&ctx.app_proto).display()
+                "{}\nPlan state persists in the session assets (plan-state.json) and survives \
+                 context compression; use `plan_read` to inspect the stored plan without \
+                 changing it. `plan` only creates or replaces a plan — keep statuses current with \
+                 `plan_update`.\n",
+                state.render()
             )),
             Err(e) => Ok(format!(
                 "{rendered}\nWarning: could not register this plan as session state (plan_update will fail until this is fixed): {e}\n"
@@ -215,8 +215,8 @@ mod tests {
     #[test]
     fn test_plan_delegate_without_parallelizable_stays_serial() {
         // delegate=true without explicit parallelizable: the step is SERIAL — it must not
-        // get the parallel prefix or parallel counting, and guidance routes it to a
-        // sequential task_spawn + task_wait, not concurrent task_spawn branches.
+        // get the parallel prefix or parallel counting, and guidance keeps it out of
+        // concurrent task_spawn branches: it is collected with task_wait once spawned.
         let args = serde_json::json!({
             "summary": "Delegate a single independent module fix",
             "steps": [
@@ -233,10 +233,13 @@ mod tests {
         assert!(result.contains("[delegate]"));
         assert!(result.contains("1 step(s) marked for delegation."));
         assert!(!result.contains("can run in parallel."));
-        // Serial delegated steps use task_spawn + task_wait one at a time.
+        // Serial delegated steps are spawned and then collected with task_wait.
         assert!(result.contains("task_spawn"));
         assert!(result.contains("task_wait"));
-        assert!(result.contains("one at a time"));
+        assert!(
+            result.contains("collect with task_wait when needed"),
+            "{result}"
+        );
         assert!(!result.contains("Proceed to execute."));
     }
 
@@ -285,8 +288,9 @@ mod tests {
 
     #[test]
     fn test_plan_multiple_serial_delegates_advise_sequential_task() {
-        // Two delegated steps WITHOUT parallelizable are dependent/serial: they must run
-        // one at a time via task_spawn + task_wait — never concurrently.
+        // Two delegated steps WITHOUT parallelizable are serial: independent ones batch into
+        // one task_spawn, a dependent one is spawned only after the result it needs exists,
+        // and they never run concurrently.
         let args = serde_json::json!({
             "summary": "Two dependent module fixes",
             "steps": [
@@ -296,15 +300,18 @@ mod tests {
         });
         let result = execute_plan(&args).unwrap();
         assert!(result.contains("2 step(s) marked for delegation."));
-        assert!(result.contains("one at a time via task_spawn followed by task_wait"));
+        assert!(
+            result.contains("spawn a dependent step only after its input exists"),
+            "{result}"
+        );
         assert!(result.contains("never run dependent steps concurrently"));
         assert!(!result.contains("can run in parallel."));
     }
 
     #[test]
     fn test_plan_mixed_parallel_and_serial_delegates() {
-        // Mixed plans should recommend task_spawn for the parallel step and a
-        // sequential task_spawn + task_wait for the serial step.
+        // Mixed plans should recommend task_spawn for the parallel step and batch-then-wait
+        // guidance for the serial step.
         let args = serde_json::json!({
             "summary": "One independent fix plus one dependent step",
             "steps": [
@@ -314,7 +321,10 @@ mod tests {
         });
         let result = execute_plan(&args).unwrap();
         assert!(result.contains("Spawn the single parallel delegated step via task_spawn"));
-        assert!(result.contains("one at a time via task_spawn followed by task_wait"));
+        assert!(
+            result.contains("Batch independent delegated steps in one task_spawn"),
+            "{result}"
+        );
         assert!(result.contains("1 step(s) can run in parallel."));
         assert!(result.contains("2 step(s) marked for delegation."));
     }
@@ -376,17 +386,19 @@ mod tests {
             let first = execute_plan(&args).unwrap();
             assert!(!first.contains("(done)"));
             assert!(!first.contains("Progress: 1/2 steps done."));
-            // The persistence pointer teaches the model that the plan survives context
-            // compression (readable via read_file on plan-state.json; `plan` itself is
-            // create/replace-only and must never be used to "view" it), so it never has
-            // to guess step numbers after early turns are folded away.
+            // The persistence pointer routes step lookup to `plan_read`, never a direct
+            // `read_file` of the session asset or `plan` (create/replace-only) as a view.
             assert!(
                 first.contains("plan-state.json"),
                 "new plan echo must point at the persisted state:\n{first}"
             );
             assert!(
-                first.contains("read_file"),
-                "new plan echo must point at a read-only way to see the plan:\n{first}"
+                first.contains("use `plan_read` to inspect the stored plan without changing it"),
+                "new plan echo must route step lookup to plan_read:\n{first}"
+            );
+            assert!(
+                !first.contains("read it with read_file"),
+                "new plan echo must not invite a direct read of the session asset:\n{first}"
             );
             assert!(
                 !first.contains("re-view"),

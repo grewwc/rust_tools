@@ -30,11 +30,12 @@ Runtime-wide contracts for the `a` binary, applying to `src/bin/ai/**`.
 Sessions are the persistence unit; IDs are opaque names, not necessarily UUIDs,
 and the session layout is independent of cwd. The model may inspect session data
 only read-only and only through the `session` tools
-(`session_list` / `session_read` / `session_search`, loaded via `enable_tools`);
-`/sessions` owns lifecycle. The on-disk session storage (sqlite and asset
-files) is not a sanctioned read path — `session_search` surfaces asset content
-at runtime, and `history.sessions/` at the repo root is gitignored test data,
-not the store. Capability-first: a question that names
+(`session_list` / `session_read` / `session_search`, loaded via `enable_tools`)
+or exact runtime-listed archive/overflow paths; `/sessions` owns lifecycle.
+Other on-disk session storage (sqlite and `.assets` files such as
+plan-state.json or side-note/checkpoint files) is not a sanctioned read path —
+`session` or dedicated tools reach it, and `history.sessions/` at the repo root
+is gitignored test data, not the store. Capability-first: a question that names
 a session id must be answered with the `session` tools — never by probing the
 filesystem or sqlite. A top-level turn referencing a UUID-shaped session id
 auto-loads the `session` tools (`session_id_referenced` in

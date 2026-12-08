@@ -4,7 +4,7 @@
 //! - `store`: persistence with explicit `&App`, atomic writes, and shared asset paths
 //! - `render`: user-facing output and delegation guidance
 //!
-//! This module also hosts the `plan_update` entry point and public re-exports.
+//! This module also hosts the plan inspection/update entry points and public re-exports.
 
 mod model;
 mod render;
@@ -12,9 +12,10 @@ mod store;
 
 pub(crate) use model::{PlanState, StepStatus};
 pub(crate) use render::is_carried_plan_context;
-pub(crate) use store::{
-    load_plan_state, plan_binds_current_turn, plan_state_path, record_plan, update_plan_step,
-};
+pub(crate) use store::{load_plan_state, plan_binds_current_turn, record_plan, update_plan_step};
+// Only tests locate the plan-state file directly; runtime code never surfaces its path.
+#[cfg(test)]
+pub(crate) use store::plan_state_path;
 
 use serde_json::Value;
 
@@ -37,6 +38,21 @@ use crate::ai::tools::common::{
     ToolDisplayConfig, ToolDisplayRegistration, ToolHistoryPolicy, ToolHistoryPolicyRegistration,
     ToolLossyCompressPolicy, ToolPrunePolicy, ToolRegistration, ToolSpec,
 };
+
+fn execute_plan_read(args: &Value) -> Result<String, String> {
+    if !args.as_object().is_some_and(|object| object.is_empty()) {
+        return Err("plan_read takes no parameters; use plan_update for status changes.".into());
+    }
+    let ctx = crate::ai::driver::runtime_ctx::try_current()
+        .ok_or("plan_read requires an active driver session; no session context is available.")?;
+    match load_plan_state(&ctx.app_proto)? {
+        Some(state) => Ok(format!(
+            "Read-only plan snapshot; inspection does not change its status or turn binding.\n{}",
+            state.render_recovery_snapshot()
+        )),
+        None => Ok("No stored plan in this session.".into()),
+    }
+}
 
 fn execute_plan_update(args: &Value) -> Result<String, String> {
     let step = args
@@ -119,6 +135,24 @@ fn compact_plan_update_echo(content: &str, args: &Value) -> String {
 
 inventory::submit!(ToolRegistration {
     spec: ToolSpec {
+        name: "plan_read",
+        description: "",
+        execute: execute_plan_read,
+    }
+});
+inventory::submit!(ToolDisplayRegistration {
+    name: "plan_read",
+    config: ToolDisplayConfig {
+        print_args: false,
+        print_result: true,
+        emphasize_result: false,
+        display: None,
+        status_target: None,
+    },
+});
+
+inventory::submit!(ToolRegistration {
+    spec: ToolSpec {
         name: "plan_update",
         description: "",
         execute: execute_plan_update,
@@ -147,6 +181,106 @@ inventory::submit!(ToolHistoryPolicyRegistration {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn plan_read_entry_is_read_only_and_preserves_update_behavior() {
+        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
+        use crate::ai::mcp::{McpClient, SharedMcpClient};
+        use std::sync::{Arc, Mutex};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!(
+            "plan-read-entry-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let _guard = TempDirGuard(base.clone());
+        let mut app = crate::ai::middleware::test_util::test_app();
+        app.session_history_file = base.join("session.sqlite");
+        app.session_id = "plan-read-entry-test".into();
+        let ctx = DriverContext::new(
+            app.clone(),
+            Arc::new(Mutex::new(McpClient::new())) as SharedMcpClient,
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+        let definition =
+            crate::ai::tools::tool_definitions_for_groups(&[crate::ai::tools::ToolGroup::Core])
+                .into_iter()
+                .find(|tool| tool.function.name == "plan_read")
+                .expect("plan_read is registered and visible in core");
+        assert_eq!(definition.function.parameters["properties"], json!({}));
+        let read = inventory::iter::<ToolRegistration>
+            .into_iter()
+            .find(|tool| tool.spec.name == "plan_read")
+            .unwrap()
+            .spec
+            .execute;
+
+        DRIVER_CTX.sync_scope(ctx, || {
+            let path = plan_state_path(&app);
+            assert_eq!(read(&json!({})).unwrap(), "No stored plan in this session.");
+            assert!(
+                !path.parent().unwrap().exists(),
+                "inspection creates no assets"
+            );
+            let steps = json!([
+                {"step": 1, "action": "Read", "tool": "read_file", "reason": "Locate input"},
+                {"step": 2, "action": "Verify", "tool": "execute_command", "reason": "Check output"}
+            ]);
+            let mut state = record_plan(&app, "Inspection", steps.as_array().unwrap()).unwrap();
+            state
+                .apply_update(1, StepStatus::Done, Some("located".into()))
+                .unwrap();
+            state.turn_id = 41;
+            store::save_plan_state(&app, &state).unwrap();
+            assert!(!plan_binds_current_turn(&app, &state));
+            let bytes = std::fs::read(&path).unwrap();
+            let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+            for _ in 0..2 {
+                let out = read(&json!({})).unwrap();
+                assert!(out.contains("Read-only plan snapshot"), "{out}");
+                assert!(out.contains("Progress: 1/2 steps done"), "{out}");
+                assert!(
+                    out.contains("Step 1. [read_file] Read (done, note: located)"),
+                    "{out}"
+                );
+                assert!(out.contains("Reason: Check output"), "{out}");
+                assert!(!out.contains("Proceed to execute"), "{out}");
+            }
+            assert!(read(&json!({"step": 2, "status": "done"})).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                modified
+            );
+            let unchanged = load_plan_state(&app).unwrap().unwrap();
+            assert_eq!(unchanged.turn_id, 41);
+            assert!(!plan_binds_current_turn(&app, &unchanged));
+
+            execute_plan_update(&json!({"step": 2, "status": "done"})).unwrap();
+            let updated = load_plan_state(&app).unwrap().unwrap();
+            assert_eq!(updated.steps[1].status, StepStatus::Done);
+            assert!(plan_binds_current_turn(&app, &updated));
+            std::fs::write(&path, "invalid json").unwrap();
+            assert!(read(&json!({})).unwrap_err().contains("is corrupt"));
+        });
+        assert!(
+            read(&json!({}))
+                .unwrap_err()
+                .contains("active driver session")
+        );
+    }
 
     #[test]
     fn compact_echo_keeps_changed_step_and_progress() {

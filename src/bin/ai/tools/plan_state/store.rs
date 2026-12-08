@@ -13,7 +13,7 @@
 //!
 //! Layer responsibilities: `model` is pure data (no I/O, no rendering), `store` is
 //! persistence only, `render` produces user-facing text. `update_plan_step` enriches
-//! "step not found" error with the full rendered plan and its persisted path so
+//! "step not found" error with the full rendered plan and read-only inspection guidance so
 //! step numbers remain discoverable after the plan-creation turn leaves the context.
 
 use std::path::{Path, PathBuf};
@@ -326,16 +326,14 @@ pub(crate) fn update_plan_step(
         Ok(transition) => transition,
         // The plan-creation turns may be folded away by context compression, so a bare
         // "Step N not found" would leave the model guessing step numbers from memory.
-        // Attach the full rendered plan plus a read-only persistence pointer (the
-        // absolute plan-state.json path) to make the error self-healing. The pointer
-        // must NOT suggest calling `plan` to "view": `plan` only creates/replaces the
-        // plan and requires `steps`, so a view call would either fail or silently
-        // replace the plan.
+        // Attach the full rendered plan plus read-only inspection guidance to make
+        // the error self-healing. The pointer must NOT suggest calling `plan` to "view":
+        // `plan` only creates/replaces the plan and requires `steps`, so a view call
+        // would either fail or silently replace the plan.
         Err(msg) => {
             return Err(format!(
-                "{msg}\nCurrent plan:\n{}Plan state persists at {} (plan-state.json, session assets) and survives context compression; read it with read_file if you need the current steps later. `plan` only creates or replaces the plan — use `plan_update` for status changes.\n",
-                state.render(),
-                plan_state_path(app).display()
+                "{msg}\nCurrent plan:\n{}Plan state persists in the session assets (plan-state.json) and survives context compression; use `plan_read` to inspect the stored plan without changing it. `plan` only creates or replaces the plan — use `plan_update` for status changes.\n",
+                state.render()
             ));
         }
     };
@@ -430,10 +428,13 @@ mod tests {
         assert!(err.contains("3 step(s) planned."), "{err}");
         // Persistence pointer: the plan survives compression at plan-state.json.
         assert!(err.contains("plan-state.json"), "{err}");
-        // The recovery pointer must stay read-only: `plan` only creates/replaces the
-        // plan, so using it for inspection could fail on missing arguments or
-        // replace the plan.
-        assert!(err.contains("read_file"), "{err}");
+        // The recovery pointer routes step lookup to `plan_read`, never a direct read of
+        // the session asset or `plan` (create/replace-only) as a view.
+        assert!(
+            err.contains("use `plan_read` to inspect the stored plan without changing it"),
+            "{err}"
+        );
+        assert!(!err.contains("read it with read_file"), "{err}");
         assert!(!err.contains("re-view"), "{err}");
 
         // The failed update must not have mutated any state.

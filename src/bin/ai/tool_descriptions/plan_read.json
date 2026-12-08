@@ -1,0 +1,11 @@
+{
+  "name": "plan_read",
+  "description": "Inspect the stored plan, including every step's status, note, and reason, without changing state or making an older plan binding. Use `plan_update` for status changes and `plan` only to create or replace a plan.",
+  "parameters": {
+    "type": "object",
+    "properties": {},
+    "required": [],
+    "additionalProperties": false
+  },
+  "groups": ["builtin", "core"]
+}

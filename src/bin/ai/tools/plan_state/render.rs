@@ -1,7 +1,7 @@
 //! plan rendering: decoupled from the state model / persistence. `PlanState::render` is the
 //! full-plan entry point used by `plan`; `plan_update` returns a delta through
 //! `PlanState::render_update_delta`, and working checkpoints store their single full copy
-//! through `PlanState::render_recovery_snapshot`. The delegation/parallel orchestration
+//! through `PlanState::render_recovery_snapshot`, also used by `plan_read`. The delegation/parallel orchestration
 //! hints live in `delegation_guidance`, separate from structural rendering.
 //! `render_active_context` is a bounded projection of persisted state for request context.
 
@@ -21,7 +21,7 @@ pub(crate) fn is_carried_plan_context(text: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(CARRIED_PLAN_CONTEXT_SCOPE))
 }
 const ACTIVE_CONTEXT_RECOVERY: &str =
-    "\n[Projection truncated; read the session's plan-state.json for all steps.]\n";
+    "\n[Projection truncated.]\nUse `plan_read` to inspect the full plan.\n";
 
 impl StepStatus {
     fn suffix(self) -> &'static str {
@@ -40,10 +40,10 @@ impl PlanState {
     /// unsettled steps. It does not bind the current turn: the latest user request
     /// decides whether this work resumes. Keeps the `[active-plan]` header so the
     /// request-side pair replacement treats it like the full projection.
-    pub(crate) fn render_carried_context(&self, plan_path: &str) -> String {
+    pub(crate) fn render_carried_context(&self) -> String {
         format!(
             "{ACTIVE_CONTEXT_HEADER}{CARRIED_PLAN_CONTEXT_SCOPE}\
-             Progress: {}.\nPlan: {}\nFull steps: {plan_path}\n",
+             Progress: {}.\nPlan: {}\nInspect without resuming with `plan_read`.\n",
             self.progress_line(),
             active_context_excerpt(&self.summary, 240),
         )
@@ -127,8 +127,7 @@ impl PlanState {
                 ));
             }
         }
-        let footer =
-            "Full text/statuses: read the session's plan-state.json; ellipses mark excerpts.\n";
+        let footer = "Ellipses mark excerpts.\n";
         let footer_chars = footer.chars().count();
         if output.chars().count() + footer_chars <= max_chars {
             output.push_str(footer);
@@ -222,7 +221,7 @@ impl PlanState {
         }
         formatted.push_str(&format!("Progress: {}\n", self.progress_line()));
         // Failures persist in every later delta: the model must see outstanding work without
-        // reading `plan-state.json` once the update that produced the failure scrolls out.
+        // calling `plan_read` once the update that produced the failure scrolls out.
         let failed = self
             .steps
             .iter()
@@ -397,7 +396,7 @@ fn delegation_guidance(
         s.push_str(" Spawn the single parallel delegated step via task_spawn while you run the serial ones, then collect it with task_wait.");
     }
     if serial_delegated > 0 {
-        s.push_str(" Run serial delegated steps one at a time via task_spawn followed by task_wait, passing the needed context from prior results in the prompt; never run dependent steps concurrently.");
+        s.push_str(" Batch independent delegated steps in one task_spawn; spawn a dependent step only after its input exists, passing prior results in its prompt, and collect with task_wait when needed; never run dependent steps concurrently.");
     }
     s
 }
@@ -414,14 +413,17 @@ mod tests {
         ]);
         let mut state = PlanState::build("Fix X", raw.as_array().unwrap(), None).unwrap();
         state.apply_update(1, StepStatus::Done, None).unwrap();
-        let carried = state.render_carried_context("/tmp/s.assets/plan-state.json");
+        let carried = state.render_carried_context();
         assert!(
             carried.starts_with("[active-plan]\n"),
             "pair replacement keys off this header"
         );
         assert!(is_carried_plan_context(&carried));
         assert!(carried.contains("Plan: Fix X"));
-        assert!(carried.contains("/tmp/s.assets/plan-state.json"));
+        assert!(
+            !carried.contains("plan-state.json"),
+            "carried context must not point at a file read"
+        );
         assert!(
             !carried.contains("Patch the bug"),
             "carried context must not list steps"
@@ -502,7 +504,7 @@ mod tests {
                 assert!(out.is_empty(), "budget={budget}");
             } else {
                 assert!(out.starts_with(ACTIVE_CONTEXT_HEADER), "budget={budget}");
-                assert!(out.contains("plan-state.json"));
+                assert!(!out.contains("plan-state.json"), "budget={budget}");
             }
         }
         assert_eq!(
@@ -532,7 +534,7 @@ mod tests {
                 "Plan: Demo\nActive step index: 1=pending;\n",
                 "Step 1 [pending]: Verify\n",
                 "  Tool: read_file; delegate=false; parallelizable=false\n",
-                "Full text/statuses: read the session's plan-state.json; ellipses mark excerpts.\n",
+                "Ellipses mark excerpts.\n",
             )
         );
         let steps = (1..=20)

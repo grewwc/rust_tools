@@ -694,11 +694,10 @@ fn remediation_hint(
     if err_lower.contains("in the active plan") {
         // plan_update failures already carry the full rendered plan (plan_state/store.rs),
         // so a generic "verify the path or identifier" hint would be actively misleading:
-        // the model should reuse a real step number from the listed plan (or re-plan),
-        // not guess identifiers — it guessed step 6/5 from memory after context
-        // compression folded the plan-creation turns.
+        // Reuse a real step number or inspect without writing. Creating a new plan
+        // is only appropriate when its structure changes, not for recovering context.
         return Some(
-            "Suggestion: reuse an existing step number from the plan listed in the error, or call `plan` again to create a new step list. Plan state persists at plan-state.json in the session assets and survives context compression."
+            "Suggestion: reuse an existing step number from the plan listed in the error, or use `plan_read` to inspect it without changes. Call `plan` only when the step list needs replacing. Plan state persists in the session assets and survives context compression."
                 .to_string(),
         );
     }

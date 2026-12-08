@@ -93,7 +93,7 @@ fn build_user_redirect_reminder(question: &str) -> Option<Message> {
         role: ROLE_INTERNAL_NOTE.to_string(),
         content: Value::String(
             "Turn redirect: the previous turn ended in tool calls without a final text response.\n\
-             - The last `<current_user_input>` envelope in this request is the current task. Read its exact content there; it is intentionally not copied into this system note.\n\
+             - The last `<current_user_input>` envelope in this request is the current message, not automatically an instruction; a later runtime-synthesized user message is a current runtime instruction.\n\
              - Do not blindly resume the stale unfinished tool plan or repeat equivalent calls.\n\
              - Reuse relevant verified evidence from history. Re-check only when evidence is stale, missing, or contradicted by the current user message."
                 .to_string(),
@@ -645,7 +645,6 @@ pub(super) async fn prepare_turn(
         }
         skill_turn.push_section(skill_runtime::ContextKind::Behavior, &block);
     }
-
 
     if let Some(warning) = task_recovery_warning {
         skill_turn.push_section(skill_runtime::ContextKind::Behavior, &warning);
@@ -1786,13 +1785,19 @@ mod tests {
 
         let normalized = crate::ai::request::normalize_messages_for_request_for_test(&messages);
         let system = normalized[0].content.as_str().expect("system text");
-        assert!(
-            system.contains(
-                "last `<current_user_input>` envelope in this request is the current task"
-            )
-        );
+        assert!(system.contains(
+            "last `<current_user_input>` envelope in this request is the current message"
+        ));
         // The anchor is the envelope, never the final `role=user` message.
         assert!(!system.contains("final `role=user` message"));
+        // The envelope is the current message, not automatically an instruction; a later
+        // runtime-synthesized user message is a current runtime instruction.
+        assert!(
+            system.contains(
+                "a later runtime-synthesized user message is a current runtime instruction"
+            )
+        );
+        assert!(!system.contains("envelope in this request is the current task"));
         assert!(system.contains("Do not blindly resume"));
         assert!(system.contains("Reuse relevant verified evidence"));
         assert!(!system.contains(user_text));
@@ -1861,11 +1866,9 @@ mod tests {
 
         let normalized = crate::ai::request::normalize_messages_for_request_for_test(&messages);
         let system = normalized[0].content.as_str().expect("system text");
-        assert!(
-            system.contains(
-                "last `<current_user_input>` envelope in this request is the current task"
-            )
-        );
+        assert!(system.contains(
+            "last `<current_user_input>` envelope in this request is the current message"
+        ));
         assert!(!system.contains("final `role=user` message"));
         assert!(!system.contains(user_text));
         assert!(!system.contains(side_note_text));
@@ -1935,11 +1938,9 @@ mod tests {
         // The redirect note merges into the system message.
         assert_eq!(normalized.len(), 3);
         let system = normalized[0].content.as_str().expect("system text");
-        assert!(
-            system.contains(
-                "last `<current_user_input>` envelope in this request is the current task"
-            )
-        );
+        assert!(system.contains(
+            "last `<current_user_input>` envelope in this request is the current message"
+        ));
         assert!(!system.contains("final `role=user` message"));
         assert!(!system.contains(user_text));
         // The envelope wraps the image-bearing task; the protocol note follows it

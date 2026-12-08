@@ -1489,7 +1489,12 @@ fn plan_update_not_found_gets_plan_specific_hint() {
         hint.contains("Suggestion: reuse an existing step number"),
         "plan hint differs: {hint}"
     );
-    assert!(hint.contains("plan-state.json"), "{hint}");
+    assert!(hint.contains("persists in the session assets"), "{hint}");
+    assert!(
+        hint.contains("`plan_read` to inspect it without changes"),
+        "{hint}"
+    );
+    assert!(!hint.contains("plan-state.json"), "{hint}");
     assert!(!hint.contains("search/list tool"), "{hint}");
 
     // Generic file-not-found errors keep the original, file-oriented hint.
