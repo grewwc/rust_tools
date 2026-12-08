@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 
 class BrowserRegressions(unittest.TestCase):
+    TOOL_COUNT = 17
     RPC_TIMEOUT_SECONDS = 30
 
     @classmethod
@@ -48,7 +49,7 @@ class BrowserRegressions(unittest.TestCase):
         cls.rpc("initialize")
         cls.rpc("notifications/initialized", notify=True)
         tools = {tool["name"]: tool["inputSchema"] for tool in cls.rpc("tools/list")["result"]["tools"]}
-        assert len(tools) == 16, tools
+        assert len(tools) == cls.TOOL_COUNT, tools
         assert set(tools["click"]["properties"]) == {"selector", "ref"}, tools["click"]
 
     @classmethod
@@ -129,6 +130,22 @@ class BrowserRegressions(unittest.TestCase):
         self.assertIn("error", reply, reply)
         self.assertEqual(reply["error"]["code"], -32000, reply)
         self.assertIn(reason, reply["error"]["message"], reply)
+
+    def test_import_login_sync_failure_preserves_session(self):
+        self.page('<p id="import-fixture">Existing session</p>')
+        with tempfile.TemporaryDirectory(prefix="mb-import-") as directory:
+            root = Path(directory)
+            source = root / "missing-source"
+            self.assertFalse(source.exists())
+            reply = self.rpc("tools/call", {
+                "name": "import_login",
+                "arguments": {"confirm": True, "from": str(source),
+                              "destination": str(root / "imported")},
+            })
+        self.assertIn("error", reply, reply)
+        self.assertEqual(reply["error"]["code"], -32000, reply)
+        self.assertIn("profile import failed", reply["error"]["message"], reply)
+        self.assertIn("Existing session", self.call("get_text", selector="#import-fixture"))
 
     def test_password_text_toggle(self):
         self.page('''<input id="field" aria-label="Toggle field">

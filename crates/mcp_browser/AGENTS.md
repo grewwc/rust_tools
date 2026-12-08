@@ -21,7 +21,7 @@ src/browser.rs     # driver/config, Chrome launch and shutdown, profile GC, owne
 src/login_interrupt.rs # standalone login signal and console event handling
 src/profile.rs     # persistent profile marker, settings, and ownership checks
 src/profile_cli.rs # standalone --sync-profile and --login entry points
-src/profile_sync.rs # filtered copy, consistency checks, staging and replacement
+src/profile_sync.rs # auth allowlist/filtered copy, consistency checks, staging and replacement
 src/attach.rs      # AttachGuard: ownership enforcement before CDP reaches an external browser
 src/action_feedback.rs # Best-effort CDP action settling and popup target evidence
 src/tools.rs       # MCP schemas, CDP dispatch, shared human-action detector
@@ -150,7 +150,8 @@ runs the standalone login path using Chrome's virtual Ozone display.
 
 Existing names remain available: navigate, click, type_text, press_key, scroll,
 wait_for, evaluate_js, get_text, get_html, wait_for_human, screenshot, list_tabs,
-close_browser. Additional names are switch_tab, close_tab, and snapshot.
+close_browser. Additional names are switch_tab, close_tab, snapshot, and
+import_login.
 
 - `type_text` replaces the complete input/textarea value on both drivers,
   including clearing with empty text. Both drivers support Unicode (Chinese,
@@ -176,10 +177,33 @@ close_browser. Additional names are switch_tab, close_tab, and snapshot.
   unsuccessful exit, or unknown exit returns an error instead of claiming
   profile writes completed. Attach closes only controlled tabs and leaves the
   external browser running.
-- `wait_for` takes exactly one of selector or url. Selector conditions are
-  present (default), visible, and absent. The url parameter waits for exact
-  string equality to location.href, including query and fragment; condition
-  applies only to selectors, and URL-plus-selector/ref arguments are invalid.
+- `import_login(confirm=true, destination?, from?, profile?, auth_only?, force?)`
+  defaults to `auth_only=true`: copy only root `Local State` and the selected
+  profile's `Preferences`, `Cookies`, `Cookies-journal`, `Network/Cookies` and
+  `Network/Cookies-journal` when present. `Local State` and a regular `Cookies`
+  database at either location are required; missing auth sources fail before
+  replacing the current session. `auth_only=false` explicitly opts into the
+  broader exclusion-based filtered profile, including site storage, `Sync Data`
+  and extensions. Both modes use the same one-shot `--sync-profile` child,
+  consistency checks, staging, marker, leases and destination ownership checks.
+  `confirm=true` is required because the copy reads the user's Chrome login
+  data; describe the chosen scope and get explicit user consent before calling
+  it. Rejected in AppleScript and attached CDP
+  modes. `destination` defaults to `MCP_BROWSER_USER_DATA_DIR`; `force` must
+  default to false. Sync must succeed before closing the current session; a
+  sync failure must preserve that session. Then relaunch with the imported
+  profile directory and marker settings, ignoring
+  `MCP_BROWSER_PROFILE_DIRECTORY` and `MCP_BROWSER_PROFILE_KEYSTORE` overrides.
+  The imported profile is preferred for later lazy launches in this server
+  process; persistence across restarts requires `MCP_BROWSER_USER_DATA_DIR`
+  in the host configuration. The source Chrome may stay open.
+- `wait_for` takes exactly one of selector, url, or text. Selector conditions
+  are present (default), visible, and absent. The url parameter waits for exact
+  string equality to location.href, including query and fragment. The text
+  parameter waits for an exact substring of document.body.innerText, which
+  covers single-page apps that report `readyState: complete` before rendering.
+  Condition applies only to selectors, and any multi-target combination is
+  invalid.
   Its own timeout_ms deadline is subordinate to the call cap; both drivers
   report actual elapsed time and the observed current URL.
 - `snapshot(offset, limit)` uses Chrome's Accessibility domain for native
@@ -222,19 +246,22 @@ values in code. Screenshot paths belong to `resolve_screenshot_path`
 
 ## Opt-in login reuse
 
-**Use a dedicated directory.** `--sync-profile` takes a one-time, best-effort
-snapshot of one profile plus `Local State`; it does not connect to the source
-browser. Later logins in the ordinary browser do not reach the copy unless you
-explicitly sync again. The copy uses an exclusion list, not an authentication
-allowlist: data outside the excluded caches, locks, and selected private files
-can still be copied, including `Account Web Data` or `Sync Data`. The destination
-contains active session cookies and site storage; a model using it may act as
-you. Do not commit or share it. Stop the agent browser before syncing or
-using `--login` on the same profile.
+**Use a dedicated directory.** `import_login` defaults to the auth-only files
+listed above; `--sync-profile --auth-only` uses the same allowlist. Both take a
+one-time, best-effort snapshot without connecting to the source browser. Later
+logins in the ordinary browser do not reach the copy unless you explicitly
+sync again. `import_login(auth_only=false)` and standalone `--sync-profile`
+without `--auth-only` copy the broader filtered profile: data outside excluded
+caches, locks and selected private files can still be copied, including site
+storage, `Account Web Data`, `Sync Data` and extensions. The destination contains
+active session cookies; the broader mode also imports site storage and other
+private profile data. A model using it may act as you. Do not commit or share it.
+Stop the agent browser before running standalone
+`--sync-profile` or `--login` on the same profile.
 
 ```bash
-# Copy the last-used profile from the auto-detected browser, once:
-mcp_browser --sync-profile --profile-dir "$HOME/.local/share/mcp-browser/profile"
+# Copy only login files from the auto-detected browser's last-used profile, once:
+mcp_browser --sync-profile --auth-only --profile-dir "$HOME/.local/share/mcp-browser/profile"
 # Select a source root (or its profile subdirectory) and a display name or directory:
 mcp_browser --sync-profile --from "/path/to/Chrome/User Data" --profile "Work" \
   --profile-dir "$HOME/.local/share/mcp-browser/profile"
@@ -273,15 +300,19 @@ handle. An unavailable or zero count blocks startup because the file cannot
 be shown to be private to the profile.
 Use a new/empty directory with `--login`, or clone into a dedicated directory
 with `--sync-profile`; do not mark an ordinary profile in place. On Unix,
-existing roots must be owned by the current user with mode `0700`; broader
-permissions are rejected, not changed. Newly initialized roots are `0700`, and
-markers and copied files are `0600`.
+managed roots must be owned by the current user with mode `0700`; broader
+permissions on existing nonempty managed roots are rejected, not changed.
+`--sync-profile` accepts an existing empty destination without requiring `0700`
+beforehand and replaces it with a managed `0700` tree after import. Newly
+initialized roots are `0700`, and markers and copied files are `0600`.
 
 `--login` and the first self-launch with an explicit empty/missing directory
 initialize a marker before starting Chrome. `--login` uses the marker, or
-mock with Chrome's normal profile selection for first use. The server never
-copies profiles. The server-only `MCP_BROWSER_PROFILE_DIRECTORY` (nonblank)
-and `MCP_BROWSER_PROFILE_KEYSTORE` (`native` or `mock`) override marker settings.
+mock with Chrome's normal profile selection for first use. Server profile
+copying is opt-in through `import_login`. The server-only
+`MCP_BROWSER_PROFILE_DIRECTORY` (nonblank) and `MCP_BROWSER_PROFILE_KEYSTORE`
+(`native` or `mock`) override marker settings for ordinary launches. Imported
+launches must use the copied marker settings and ignore both overrides.
 Unsafe explicit configuration never falls back to a temporary profile.
 Without profile options, default isolation and Chrome launch flags are unchanged.
 
