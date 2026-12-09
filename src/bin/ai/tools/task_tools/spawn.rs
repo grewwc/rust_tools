@@ -753,6 +753,7 @@ pub(super) fn spawn_subagent_kernel_task_attempt(
                 selection_explanation: prepared.selection_explanation.clone(),
                 inherit: prepared.inherit,
                 started_at: Instant::now(),
+                dispatched_at: None,
                 last_progress_notification_at: None,
                 last_progress_persisted_at: None,
                 abort_handle: None,
@@ -822,6 +823,8 @@ pub(crate) fn execute_task_spawn(args: &Value) -> Result<String, String> {
             Ok(spawned) => {
                 spawned_count += 1;
                 record_subagent_spawn_audit(&spawned.task_id, task);
+                // The turn starts the task as soon as this tool round ends.
+                crate::ai::driver::runtime_ctx::queue_inline_start(spawned.pid);
                 let mut entry = serde_json::json!({
                     "index": index,
                     "status": "spawned",
@@ -837,9 +840,8 @@ pub(crate) fn execute_task_spawn(args: &Value) -> Result<String, String> {
                 if task.show_backend_launch_tag {
                     entry["backend"] = serde_json::json!(task.backend.as_str());
                 }
-                if let Some(progress) = current_task_progress(&spawned.task_id) {
-                    entry["progress"] = serde_json::json!(progress);
-                }
+                // No progress key here: the task is queued until this tool round
+                // ends, and task_status reports progress once it is dispatched.
                 entries.push(entry);
             }
             Err(error) => {
@@ -878,7 +880,7 @@ pub(crate) fn execute_task_spawn(args: &Value) -> Result<String, String> {
         "spawned": spawned_count,
         "failed": entries.len() - spawned_count,
         "tasks": entries,
-        "next": "Continue your own independent work first; use task_status for non-blocking progress. Call task_wait only when no independent work remains and your next step needs a result, then task_integrate."
+        "next": "Spawned subagents start on their own without task_wait. Continue your own independent work and use task_status for non-blocking progress; a task shown as queued has not started yet. Call task_wait only when your next step needs a result, then task_integrate."
     }))
     .expect("serializing task_spawn result cannot fail"))
 }

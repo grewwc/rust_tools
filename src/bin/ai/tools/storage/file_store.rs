@@ -653,6 +653,43 @@ fn blocked_overflow_read_reason(path: &Path) -> Option<String> {
     blocked_overflow_read_reason_for_assets(path, current_session_assets_dir().as_deref())
 }
 
+/// Read-side authorization for command path arguments.
+///
+/// Read tools normally accept any path except another session's `read_file`
+/// overflow artifact. Commands additionally stay out of every other session's
+/// asset storage under `.history_file.sessions/<id>.assets`: the read policy is
+/// not a licence to inspect session state the session tools own.
+pub(crate) fn path_read_allowed(path: &Path) -> bool {
+    if blocked_overflow_read_reason(path).is_some() {
+        return false;
+    }
+    let Some(owner) = session_asset_owner(path) else {
+        return true;
+    };
+    let current_owner = current_session_assets_dir().and_then(|assets_dir| {
+        let name = assets_dir.file_name()?.to_str()?;
+        Some(name.strip_suffix(".assets").unwrap_or(name).to_string())
+    });
+    current_owner.as_deref() == Some(owner)
+}
+
+/// Session id owning a path under `.history_file.sessions/<id>[.assets]/...`.
+fn session_asset_owner(path: &Path) -> Option<&str> {
+    let components: Vec<&str> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(name) => name.to_str(),
+            _ => None,
+        })
+        .collect();
+    components.windows(2).find_map(|pair| {
+        if pair[0] != ".history_file.sessions" {
+            return None;
+        }
+        Some(pair[1].strip_suffix(".assets").unwrap_or(pair[1]))
+    })
+}
+
 fn blocked_overflow_read_reason_for_assets(
     path: &Path,
     current_session_assets: Option<&Path>,
@@ -894,9 +931,9 @@ mod tests {
         remove_partial_create_file, session_asset_for_alias, session_overflow_asset_for_bare_name,
         temp_registry,
     };
-    use aios_kernel::local::is_sensitive_fs_path;
     use crate::ai::path_utils::normalize_lexical;
     use crate::ai::test_support::ENV_LOCK;
+    use aios_kernel::local::is_sensitive_fs_path;
     use std::path::{Path, PathBuf};
 
     struct AddDirFixture {

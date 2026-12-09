@@ -4,10 +4,11 @@ use super::git::{
     is_cargo_fmt_program,
 };
 use super::lexer::{
-    command_word_index, effective_chain_uses_xargs, effective_command_tokens,
-    indirect_command_index, parse_env_options, tokenize_shell_words,
+    ShellWord, command_word_index, effective_chain_uses_xargs, effective_command_tokens,
+    indirect_command_index, parse_env_options, tokenize_shell_words_with_provenance,
 };
 use super::osascript;
+use super::policy::{self, PathScope};
 use super::substitute::{expand_tilde_and_home, normalize_path, validate_substitution_positions};
 use super::traecli::blocked_direct_traecli;
 use super::wrapper::{
@@ -16,7 +17,6 @@ use super::wrapper::{
 };
 use crate::ai::config_schema::AiConfig;
 use crate::ai::tools::storage;
-use crate::ai::tools::storage::file_store::path_within_allowed_roots;
 
 pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
     let command = command.trim();
@@ -24,7 +24,11 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
         return Err("empty command".to_string());
     }
 
-    let tokens = tokenize_shell_words(command);
+    let words = tokenize_shell_words_with_provenance(command);
+    let tokens = words
+        .iter()
+        .map(|word| word.text.clone())
+        .collect::<Vec<_>>();
     if tokens.is_empty() {
         return Err("empty command".to_string());
     }
@@ -44,6 +48,8 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
     };
     let command_tokens = &lower_tokens[command_idx..];
     let raw_command_tokens = &tokens[command_idx..];
+    let raw_words = &words[command_idx..];
+    let path_scope = policy::path_scope(policy::segment_capability(command));
     let program = command_tokens[0].as_str();
     // Take the basename of the program path so `/bin/rm`, `./rm` and other
     // absolute/relative paths cannot bypass the blacklist.
@@ -52,6 +58,34 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
         .and_then(|n| n.to_str())
         .unwrap_or(program);
     let program = program_basename;
+    // Mutating segments may only write where the write tools may. Option-driven
+    // writers (sed -i, sort -o, git --output, find -delete, ...) carry their
+    // destination in an argument; the policy table names those arguments and
+    // this loop enforces the same write scope for all of them. Read-only
+    // segments keep the read policy and are not checked here.
+    if path_scope == PathScope::Write {
+        let effective = effective_command_tokens(command);
+        let effective_program = policy::effective_program_name(program, &effective);
+        if policy::has_write_targets(&effective_program, &effective) {
+            let base_dir = crate::ai::driver::runtime_ctx::effective_cwd()
+                .map_err(|err| format!("failed to resolve current directory: {err}"))?;
+            let base_dir = normalize_path(&base_dir);
+            for raw_target in policy::write_targets(&effective_program, &effective) {
+                let raw_target = strip_quotes(&raw_target);
+                if raw_target.is_empty() {
+                    continue;
+                }
+                let resolved = resolve_path_arg(raw_target, &base_dir)?;
+                if !storage::file_store::path_within_allowed_roots(&resolved) {
+                    return Err(format!(
+                        "`{effective_program}` write target '{raw_target}' is outside the \
+                         current directory; only write inside the current directory (or add the \
+                         root to ai.sandbox.allowed_roots)"
+                    ));
+                }
+            }
+        }
+    }
     validate_env_origin_marker_unsets(command_tokens, raw_command_tokens)?;
     let extra_blocked = config_blocked_commands();
     // ---- tilde / $HOME escape detection ----
@@ -305,12 +339,18 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
         let base_dir = crate::ai::driver::runtime_ctx::effective_cwd()
             .map_err(|err| format!("failed to resolve current directory: {err}"))?;
         let base_dir = normalize_path(&base_dir);
-        validate_glob_scope(program, raw_command_tokens, &base_dir)?;
+        validate_glob_scope(program, raw_words, &base_dir, path_scope)?;
         if program == "find" {
-            validate_find_scope(command_tokens, raw_command_tokens, &base_dir)?;
+            validate_find_scope(command_tokens, raw_command_tokens, &base_dir, path_scope)?;
         }
         if matches!(program, "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack") {
-            validate_grep_scope(program, command_tokens, raw_command_tokens, &base_dir)?;
+            validate_grep_scope(
+                program,
+                command_tokens,
+                raw_command_tokens,
+                &base_dir,
+                path_scope,
+            )?;
         }
         if program == "locate" {
             validate_locate_scope(raw_command_tokens, &base_dir)?;
@@ -483,9 +523,7 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
                 return Err(xargs_rm_blocked_message());
             }
             validate_rm_targets(&effective)?;
-        } else if is_env_program(eff_program)
-            && env_split_string_index(&effective).is_some()
-        {
+        } else if is_env_program(eff_program) && env_split_string_index(&effective).is_some() {
             return Err(env_split_string_message());
         } else if is_scp_program(eff_program) {
             // Layered wrappers (`nohup env scp ...`) must not bypass the
@@ -787,8 +825,9 @@ fn validate_scp_sftp_option(value: &str) -> Result<(), String> {
     }
 }
 
-const REMOTE_SHELL_METACHARACTERS: &[char] =
-    &[';', '&', '|', '$', '`', '<', '>', '(', ')', '\n', '\r', '\0'];
+const REMOTE_SHELL_METACHARACTERS: &[char] = &[
+    ';', '&', '|', '$', '`', '<', '>', '(', ')', '\n', '\r', '\0',
+];
 
 fn validate_scp_remote_path(argument: &str, legacy: bool) -> Result<(), String> {
     if let Some(rest) = argument.strip_prefix("scp://") {
@@ -798,9 +837,7 @@ fn validate_scp_remote_path(argument: &str, legacy: bool) -> Result<(), String> 
         return Ok(());
     };
     if host.is_empty() {
-        return Err(format!(
-            "scp remote target '{argument}' is missing a host"
-        ));
+        return Err(format!("scp remote target '{argument}' is missing a host"));
     }
     if host.starts_with('-') {
         return Err(format!(
@@ -814,9 +851,10 @@ fn validate_scp_remote_path(argument: &str, legacy: bool) -> Result<(), String> 
 /// before use, so both the raw text (old clients that do not understand URIs
 /// treat the whole string as `host:path`) and the decoded text are checked.
 fn validate_scp_uri(rest: &str, legacy: bool) -> Result<(), String> {
-    if let Some(character) = rest.chars().find(|character| {
-        character.is_control() || REMOTE_SHELL_METACHARACTERS.contains(character)
-    }) {
+    if let Some(character) = rest
+        .chars()
+        .find(|character| character.is_control() || REMOTE_SHELL_METACHARACTERS.contains(character))
+    {
         return Err(format!(
             "scp URI contains control or shell metacharacter '{}', which could run commands on the remote host",
             character.escape_default()
@@ -849,9 +887,10 @@ fn validate_scp_remote_path_text(path: &str, legacy: bool) -> Result<(), String>
             "scp remote path '{path}' starts with '-', which the remote scp could parse as an option"
         ));
     }
-    if let Some(character) = path.chars().find(|character| {
-        character.is_control() || REMOTE_SHELL_METACHARACTERS.contains(character)
-    }) {
+    if let Some(character) = path
+        .chars()
+        .find(|character| character.is_control() || REMOTE_SHELL_METACHARACTERS.contains(character))
+    {
         return Err(format!(
             "scp remote path '{path}' contains control or shell metacharacter '{}', which could run commands on the remote host",
             character.escape_default()
@@ -1347,11 +1386,12 @@ pub(crate) fn validate_rm_targets(raw_tokens: &[String]) -> Result<(), String> {
 //   affected.
 // - `locate`: reject relative glob patterns and relative names absent from the cwd.
 // - glob patterns (`/Users/*/request.txt`): the literal path prefix before the
-//   first metacharacter must lie inside the allowed roots. Bare relative globs
-//   (`*.rs`, `src/*.rs`) can only match inside the cwd and stay allowed.
+//   first metacharacter must lie inside the scope selected by the command's
+//   capability. Bare relative globs (`*.rs`, `src/*.rs`) can only match inside
+//   the cwd and stay allowed.
 //
-// Root checks use `path_within_allowed_roots` in `storage/file_store.rs`, including
-// session `--add-dir` roots and runtime-managed directories. Like the rest of this
+// Read-only commands use the read tools' policy; mutating/unknown commands keep
+// the writable-root confinement (`storage/file_store.rs`). Like the rest of this
 // module, this is static best-effort: shell variable expansion inside paths is not tracked.
 
 /// True when `arg` contains a glob / brace-expansion metacharacter.
@@ -1388,8 +1428,9 @@ fn resolve_path_arg(arg: &str, base_dir: &std::path::Path) -> Result<std::path::
 /// Reject glob patterns whose literal prefix escapes the allowed search roots.
 fn validate_glob_scope(
     program: &str,
-    raw_command_tokens: &[String],
+    raw_command_tokens: &[ShellWord],
     base_dir: &std::path::Path,
+    scope: PathScope,
 ) -> Result<(), String> {
     // For the grep family, option values (`--include '*.h'`, `--glob '*.rs'`)
     // are filter patterns, not search paths; skip them so they are not
@@ -1401,7 +1442,7 @@ fn validate_glob_scope(
     };
     let mut i = 1usize;
     while i < raw_command_tokens.len() {
-        let raw = &raw_command_tokens[i];
+        let raw = &raw_command_tokens[i].text;
         if raw.starts_with('-') {
             if let Some(opts) = value_options {
                 if opts.contains(&raw.as_str()) {
@@ -1412,9 +1453,9 @@ fn validate_glob_scope(
             i += 1;
             continue;
         }
-        // Quoted tokens are not globs (quotes make the shell treat the token
-        // as a literal file name).
-        if raw.starts_with('\'') || raw.starts_with('"') {
+        // Only unquoted, unescaped metacharacters are active globs. A fully
+        // quoted token is literal data even when it contains `*`.
+        if !raw_command_tokens[i].unquoted_glob {
             i += 1;
             continue;
         }
@@ -1430,16 +1471,27 @@ fn validate_glob_scope(
         }
         let prefix = &raw[..meta_idx];
         let resolved = resolve_path_arg(prefix, base_dir)?;
-        if !path_within_allowed_roots(&resolved) {
-            return Err(format!(
-                "glob pattern '{raw}' would expand outside the current directory; \
-                 use explicit paths inside the current directory (or add the directory \
-                 to ai.sandbox.allowed_roots)"
-            ));
+        if !policy::path_allowed_in_scope(&resolved, scope) {
+            return Err(scope_violation_message(raw, scope));
         }
         i += 1;
     }
     Ok(())
+}
+
+/// Error text for a path argument outside the command's authorization scope.
+fn scope_violation_message(path: &str, scope: PathScope) -> String {
+    match scope {
+        PathScope::Write => format!(
+            "glob pattern '{path}' would expand outside the current directory; \
+             use explicit paths inside the current directory (or add the directory \
+             to ai.sandbox.allowed_roots)"
+        ),
+        PathScope::Read => format!(
+            "path '{path}' belongs to another session's asset storage and cannot be read \
+             from commands; use the session tools to inspect session history"
+        ),
+    }
 }
 
 /// Confine `find` search roots to the allowed roots and reject bare-name
@@ -1448,6 +1500,7 @@ fn validate_find_scope(
     command_tokens: &[String],
     raw_command_tokens: &[String],
     base_dir: &std::path::Path,
+    scope: PathScope,
 ) -> Result<(), String> {
     // Search roots are the leading positional arguments before the first
     // expression token (`-flag`, `(`, `)`, `!`); with no roots `find` searches
@@ -1472,12 +1525,18 @@ fn validate_find_scope(
         // them on would make the quoted string lexically land under base_dir
         // and pass the confinement check while the real search escapes it.
         let resolved = resolve_path_arg(strip_quotes(raw_root), base_dir)?;
-        if !path_within_allowed_roots(&resolved) {
-            return Err(format!(
-                "find search root '{raw_root}' is outside the current directory; \
-                 only search inside the current directory (or add the root to \
-                 ai.sandbox.allowed_roots)"
-            ));
+        if !policy::path_allowed_in_scope(&resolved, scope) {
+            return Err(match scope {
+                PathScope::Write => format!(
+                    "find search root '{raw_root}' is outside the current directory; \
+                     only search inside the current directory (or add the root to \
+                     ai.sandbox.allowed_roots)"
+                ),
+                PathScope::Read => format!(
+                    "find search root '{raw_root}' belongs to another session's asset \
+                     storage and cannot be read from commands; use the session tools"
+                ),
+            });
         }
         resolved_roots.push(resolved);
     }
@@ -1567,13 +1626,15 @@ fn grep_value_options(program: &str) -> &'static [&'static str] {
     }
 }
 
-/// Confine recursive search paths (`grep -r`, `rg`, `ag`, `ack`) to the
-/// allowed roots. Non-recursive `grep file` single-file reads stay unrestricted.
+/// Confine recursive search paths (`grep -r`, `rg`, `ag`, `ack`) to the scope
+/// selected by the command's capability. Non-recursive `grep file` single-file
+/// reads stay unrestricted.
 fn validate_grep_scope(
     program: &str,
     command_tokens: &[String],
     raw_command_tokens: &[String],
     base_dir: &std::path::Path,
+    scope: PathScope,
 ) -> Result<(), String> {
     let always_recursive = matches!(program, "rg" | "ag" | "ack");
     let value_options = grep_value_options(program);
@@ -1637,12 +1698,18 @@ fn validate_grep_scope(
             continue;
         }
         let resolved = resolve_path_arg(raw_path, base_dir)?;
-        if !path_within_allowed_roots(&resolved) {
-            return Err(format!(
-                "`{program}` search path '{raw_path}' is outside the current directory; \
-                 only search inside the current directory (or add the root to \
-                 ai.sandbox.allowed_roots)"
-            ));
+        if !policy::path_allowed_in_scope(&resolved, scope) {
+            return Err(match scope {
+                PathScope::Write => format!(
+                    "`{program}` search path '{raw_path}' is outside the current directory; \
+                     only search inside the current directory (or add the root to \
+                     ai.sandbox.allowed_roots)"
+                ),
+                PathScope::Read => format!(
+                    "`{program}` search path '{raw_path}' belongs to another session's asset \
+                     storage and cannot be read from commands; use the session tools"
+                ),
+            });
         }
     }
     // Recursive `grep` does not honor repository ignore files, so build output can bury

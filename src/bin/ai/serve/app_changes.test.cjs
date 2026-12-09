@@ -4465,8 +4465,8 @@ const stagePath = (action) => listPath() + "/" + action;
 const stageAll = (h, section) => h.$(`changes-${section}-select-all`);
 const stageBulk = (h, section) => h.$(`changes-${section}-apply`);
 function stageRow(h, section, index = 0) {
-  const row = sideRows(h, section)[index], [check, , action] = row.parentNode.children;
-  return { row, check, action };
+  const row = sideRows(h, section)[index], [check, , ...controls] = row.parentNode.children;
+  return { row, check, revert: controls.length > 1 ? controls[0] : null, action: controls.at(-1) };
 }
 function checkStageRow(check, value = true) {
   check.checked = value;
@@ -4615,7 +4615,7 @@ test("Changes staging: a row adds only its selected file and Unstage uses the re
   assert.equal(stageAll(h, "unstaged").getAttribute("aria-label"), "Select all unstaged files");
   checkStageRow(stageRow(h, "unstaged", 1).check);
   stageAll(h, "unstaged").focus();
-  for (const stop of [h.$("changes-unstaged-toggle"), stageBulk(h, "unstaged"), check, row, action]) {
+  for (const stop of [h.$("changes-unstaged-toggle"), stageBulk(h, "unstaged"), check, row, stageRow(h, "unstaged").revert, action]) {
     assert.equal(h.key("Tab").defaultPrevented, true);
     assert.equal(h.document.activeElement, stop);
   }
@@ -4638,6 +4638,122 @@ test("Changes staging: a row adds only its selected file and Unstage uses the re
   assert.equal(sideRows(h, "staged").length, 0);
   assert.equal(h.$("changes-unstaged-count").textContent, "2");
   assert.equal(h.$("changes-stage-status").hidden, true);
+});
+
+test("Changes revert: tracked rows discard worktree changes and untracked rows delete files", async () => {
+  const tracked = file("tracked", "tracked.txt", { staged_status: null, worktree_status: "M" });
+  const loose = file("loose", "untracked.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const staged = file("staged", "staged.txt", { staged_status: "M", worktree_status: null });
+  const list = scopedManifest(mainScope, [tracked, loose, staged]);
+  const afterTracked = scopedManifest(mainScope, [loose, staged], { revision: "after tracked revert" });
+  const afterLoose = scopedManifest(mainScope, [staged], { revision: "after untracked revert" });
+  const prompts = [];
+  const h = await opened({ list, confirm: (prompt) => { prompts.push(prompt); return true; }, respond: ({ path, method, body }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope));
+    if (method === "POST" && path === stagePath("revert")) {
+      return reply(JSON.parse(body).ids[0] === tracked.id ? afterTracked : afterLoose);
+    }
+  } });
+  await settle();
+  const rowFor = (path) => sideRows(h, "unstaged").find((row) => row.title === path);
+  const trackedRow = rowFor(tracked.path), looseRow = rowFor(loose.path);
+  const trackedRevert = trackedRow.parentNode.children[2], looseRevert = looseRow.parentNode.children[2];
+  assert.equal(trackedRevert.title, "Discard unstaged changes");
+  assert.equal(trackedRevert.getAttribute("aria-label"), "Revert " + tracked.path);
+  assert.equal(looseRevert.title, "Delete untracked file");
+  assert.equal(looseRevert.getAttribute("aria-label"), "Delete " + loose.path);
+  assert.equal(stageRow(h, "staged", 0).revert, null, "staged rows keep only the Unstage action");
+
+  trackedRevert.dispatch("click");
+  assert.match(prompts.at(-1), /Discard unstaged changes to tracked\.txt/);
+  assertStageRequest(h, "revert", { scope: mainScope.id, revision: list.revision, ids: [tracked.id] });
+  await settle();
+  assert.deepEqual(sideRows(h, "unstaged").map((row) => row.title), [loose.path]);
+
+  const looseRevertAgain = rowFor(loose.path).parentNode.children[2];
+  looseRevertAgain.dispatch("click");
+  assert.match(prompts.at(-1), /Delete untracked file untracked\.txt/);
+  assertStageRequest(h, "revert", { scope: mainScope.id, revision: afterTracked.revision, ids: [loose.id] }, 2);
+  await settle();
+  assert.equal(sideRows(h, "unstaged").length, 0);
+});
+
+test("Changes revert: a row inside a multi-row selection reverts every selected row", async () => {
+  const tracked = file("tracked", "tracked.txt", { staged_status: null, worktree_status: "M" });
+  const first = file("first", "first.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const second = file("second", "second.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const list = scopedManifest(mainScope, [tracked, first, second]);
+  const cleared = scopedManifest(mainScope, [], { revision: "after batch revert" });
+  const prompts = [];
+  const h = await opened({ list, confirm: (prompt) => { prompts.push(prompt); return true; }, respond: ({ path, method }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope));
+    if (method === "POST" && path === stagePath("revert")) return reply(cleared);
+  } });
+  await settle();
+  for (const index of [0, 1, 2]) checkStageRow(stageRow(h, "unstaged", index).check);
+  assert.equal(stageBulk(h, "unstaged").textContent, "Add (3)");
+
+  // The middle row is part of the selection, so its own trash control discards
+  // the whole batch in one request instead of only that file.
+  stageRow(h, "unstaged", 1).revert.dispatch("click");
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /Revert 3 selected files\?/);
+  assert.match(prompts[0], /delete 2 untracked files and discard unstaged changes to 1 tracked file/);
+  assertStageRequest(h, "revert", { scope: mainScope.id, revision: list.revision, ids: [tracked.id, first.id, second.id] });
+  await settle();
+  assert.equal(sideRows(h, "unstaged").length, 0);
+  assert.equal(stageBulk(h, "unstaged").textContent, "Add (0)");
+});
+
+test("Changes revert: a failed batch revert refreshes the list because rows may already be discarded", async () => {
+  const tracked = file("tracked", "tracked.txt", { staged_status: null, worktree_status: "M" });
+  const first = file("first", "first.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const list = scopedManifest(mainScope, [tracked, first]);
+  const partial = scopedManifest(mainScope, [first], { revision: "after partial revert" });
+  let posted = false;
+  const h = await opened({ list, confirm: () => true, respond: ({ path, method }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope));
+    if (method === "POST" && path === stagePath("revert")) {
+      posted = true;
+      return reply({ code: "changes_update_failed", error: "could not delete tracked.txt" }, 500);
+    }
+    if (method === "GET" && path.split("?")[0].endsWith("/changes")) return reply(posted ? partial : list);
+  } });
+  await settle();
+  for (const index of [0, 1]) checkStageRow(stageRow(h, "unstaged", index).check);
+  stageRow(h, "unstaged", 0).revert.dispatch("click");
+  await settle();
+  // The server applies rows one at a time, so a failure can land after earlier
+  // rows were discarded; the panel reloads instead of trusting the old list.
+  assert.equal(h.evaluate("changesView.list.revision"), "after partial revert");
+  assert.equal(sideRows(h, "unstaged").length, 1);
+});
+
+test("Changes stage: a row inside a multi-row selection stages every selected row", async () => {
+  const tracked = file("tracked", "tracked.txt", { staged_status: null, worktree_status: "M" });
+  const first = file("first", "first.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const second = file("second", "second.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const list = scopedManifest(mainScope, [tracked, first, second]);
+  const staged = scopedManifest(mainScope, [
+    { ...tracked, staged_status: "M", worktree_status: null },
+    { ...first, staged_status: "A", worktree_status: null },
+    { ...second, staged_status: "A", worktree_status: null },
+  ], { revision: "after batch stage" });
+  const h = await opened({ list, respond: ({ path, method }) => {
+    if (path === scopesPath()) return reply(catalog(mainScope));
+    if (method === "POST" && path === stagePath("stage")) return reply(staged);
+  } });
+  await settle();
+  for (const index of [0, 1, 2]) checkStageRow(stageRow(h, "unstaged", index).check);
+  assert.equal(stageBulk(h, "unstaged").textContent, "Add (3)");
+
+  // The middle row's own Add control stages the whole selection, matching the
+  // group button, rather than only that file.
+  stageRow(h, "unstaged", 1).action.dispatch("click");
+  assertStageRequest(h, "stage", { scope: mainScope.id, revision: list.revision, ids: [tracked.id, first.id, second.id] });
+  await settle();
+  assert.equal(sideRows(h, "unstaged").length, 0);
+  assert.equal(sideRows(h, "staged").length, 3);
 });
 
 test("Changes file groups: each heading folds its own list, keeps its count, and remembers the choice", async () => {
@@ -4950,8 +5066,10 @@ test("Changes pick: Tab reaches unchecked checkboxes in order and focus reveals 
     for (const section of changesPickSections) {
       const all = stageAll(h, section), stops = [all, h.$(`changes-${section}-toggle`)];
       for (const index of sideRows(h, section).keys()) {
-        const { check, row, action } = stageRow(h, section, index);
-        stops.push(check, row, action);
+        const { check, row, revert, action } = stageRow(h, section, index);
+        stops.push(check, row);
+        if (revert) stops.push(revert);
+        stops.push(action);
       }
       for (const stop of stops) {
         assert.equal(h.key("Tab").defaultPrevented, true);
@@ -4969,13 +5087,13 @@ test("Changes pick: Tab reaches unchecked checkboxes in order and focus reveals 
 test("Changes pick: revealing a checkbox preserves its hit area and sibling positions", async () => {
   const h = await openedChangesPick();
   for (const section of changesPickSections) {
-    const all = stageAll(h, section), { check, row, action } = stageRow(h, section);
+    const all = stageAll(h, section), { check, row, revert, action } = stageRow(h, section);
     for (const selected of [false, true, false]) {
       checkStageRow(all, selected);
       assert.equal(row.dataset.stageSelected, String(selected));
       assert.equal(check.closest(changesPickCheck), check);
       assert.equal(all.closest(changesPickCheck), all);
-      assert.deepEqual(check.closest(".changes-stage-row").children, [check, row, action]);
+      assert.deepEqual(check.closest(".changes-stage-row").children, [check, row, revert, action].filter(Boolean));
       assert.deepEqual(all.closest(".changes-stage-head").children.filter((child) => child.tagName !== "#text").slice(0, 3),
         [all, h.$(`changes-${section}-title`), stageBulk(h, section)]);
     }
@@ -4992,11 +5110,18 @@ test("Changes pick: revealing a checkbox preserves its hit area and sibling posi
 
 test("Changes pick: the checkbox gutter is absent from file and section header layout", () => {
   assert.match(changesPickRule(changesPickCheck), /\bposition:\s*absolute;/, "the checkbox cannot take up an inline track");
-  for (const owner of [".changes-stage-row", ".changes-stage-head"]) {
+  // A row reserves one trailing track per action, so file, revert, and the
+  // index action share a single line; the header only has its bulk action.
+  const tracks = new Map([
+    [".changes-stage-row", /\bgrid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto\s+auto;/],
+    [".changes-stage-head", /\bgrid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/],
+  ]);
+  for (const [owner, tracksRule] of tracks) {
     const rule = changesPickRule(owner);
     assert.match(rule, /\bposition:\s*relative;/);
-    assert.match(rule, /\bgrid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto;/, `${owner} only lays out its label and action`);
+    assert.match(rule, tracksRule, `${owner} lays out its label and trailing actions without a checkbox track`);
   }
+  assert.doesNotMatch(changesPickRule(".changes-stage-row"), /\bgrid-row\s*:/, "row actions never move to another line");
 });
 
 test("Changes pick: the overlay shares the leading markers and stays above a visible limit note", () => {
@@ -5102,7 +5227,7 @@ test("Changes row selection: Shift+Space extends the range from a focused row", 
   }
   assert.equal(h.key("Enter").defaultPrevented, undefined);
   first.row.dispatch("click", { detail: 0 }); // Native Enter activation in the browser.
-  for (const stop of [first.action, second.check, second.row, second.action, third.check, third.row]) {
+  for (const stop of [first.revert, first.action, second.check, second.row, second.revert, second.action, third.check, third.row]) {
     h.key("Tab");
     assert.equal(h.document.activeElement, stop);
   }
@@ -5112,6 +5237,33 @@ test("Changes row selection: Shift+Space extends the range from a focused row", 
   assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt", "b.txt", "c.txt"]);
   assert.equal(h.document.activeElement, third.row);
   assert.equal(h.calls.length, requests);
+});
+
+test("Changes row selection: Shift-click on a checkbox extends from the anchor row", async () => {
+  const list = manifest(selectableChangesFiles("unstaged", ["a", "b", "c"]));
+  const h = await opened({ list });
+  await settle();
+  checkStageRow(stageRow(h, "unstaged", 0).check);
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt"]);
+  const box = stageRow(h, "unstaged", 2).check;
+  box.dispatch("click", { shiftKey: true });
+  checkStageRow(box);
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt", "b.txt", "c.txt"]);
+  assert.equal(box.checked, true, "the shift-clicked row itself stays selected");
+});
+
+test("Changes row selection: a Shift-click marker never widens a later plain toggle", async () => {
+  const list = manifest(selectableChangesFiles("unstaged", ["a", "b", "c"]));
+  const h = await opened({ list });
+  await settle();
+  checkStageRow(stageRow(h, "unstaged", 0).check);
+  const third = stageRow(h, "unstaged", 2).check;
+  third.dispatch("click", { shiftKey: true });
+  checkStageRow(third);
+  const middle = stageRow(h, "unstaged", 1).check;
+  middle.dispatch("click");
+  checkStageRow(middle, false);
+  assert.deepEqual(selectedChangesPaths(h, "unstaged"), ["a.txt", "c.txt"]);
 });
 
 for (const [section, otherSection, side, operation] of [

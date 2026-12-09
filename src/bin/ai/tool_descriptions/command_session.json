@@ -12,7 +12,7 @@
           "write",
           "close"
         ],
-        "description": "`poll`: Collect output over the yield window or until exit/interruption. `write`: send `write_stdin`, then collect the same way. `close`: terminate and remove the session."
+        "description": "`poll`: Collect output over the yield window or until exit/interruption, at most 16,000 bytes per stream per poll. `write`: send `write_stdin`, then collect the same way. `close`: terminate and remove the session. Each stream retains at most 128 KiB; older bytes are permanently dropped."
       },
       "session_id": {
         "type": "string",

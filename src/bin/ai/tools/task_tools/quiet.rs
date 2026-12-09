@@ -188,16 +188,25 @@ pub(super) fn execute_agent_team_task_status_filtered(
     let mut finished_ids = Vec::new();
     let kernel_result = with_os_kernel(|os| {
         for (task_id, entry) in tracked {
-            let state = task_state_string(os, entry.result_channel_id, entry.pid)?;
+            let (state, queued) = task_state_label(os, entry)?;
             // Snapshot before collection releases the progress slot. This read does not consume
             // checkpoint excerpts, which remain available through the existing evidence path.
-            let progress = task_progress_slot(task_id)
-                .and_then(|slot| runtime_ctx::subagent_progress_state_snapshot(&slot));
+            // A queued task has no progress and no running time to report.
+            let progress = (!queued)
+                .then(|| {
+                    task_progress_slot(task_id)
+                        .and_then(|slot| runtime_ctx::subagent_progress_state_snapshot(&slot))
+                })
+                .flatten();
             let mut task = TaskDigest::new(
                 task_id,
                 state,
                 progress.as_ref(),
-                entry.started_at.elapsed(),
+                if queued {
+                    Duration::ZERO
+                } else {
+                    entry.started_at.elapsed()
+                },
                 pending_task_side_note_progress(task_id),
             );
             if let Some(collected) = drain_task_result(
@@ -337,11 +346,17 @@ pub(super) fn format_agent_team_task_wait(
                 .and_then(|slot| runtime_ctx::subagent_progress_state_snapshot(&slot));
             let pending_side_note = pending_task_side_note_progress(task_id);
             with_task_entry(task_id, |entry| {
+                // An undispatched task has no progress and no running time to report.
+                let queued = entry.dispatched_at.is_none();
                 TaskDigest::new(
                     task_id,
                     "running".to_string(),
-                    progress.as_ref(),
-                    entry.started_at.elapsed(),
+                    if queued { None } else { progress.as_ref() },
+                    if queued {
+                        Duration::ZERO
+                    } else {
+                        entry.started_at.elapsed()
+                    },
                     pending_side_note,
                 )
             })
@@ -634,6 +649,7 @@ mod tests {
                     abort_handle: None,
                     cancel_stream: Arc::new(AtomicBool::new(false)),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                     last_progress_notification_at: None,
                     last_progress_persisted_at: None,
                 },
@@ -741,6 +757,99 @@ mod tests {
                 .retain(|key, _| key.session_id != self.context.app_proto.session_id);
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn queued_task_is_reported_distinctly_from_a_running_task() {
+        let _env_guard = lock_unpoisoned(&crate::ai::test_support::ENV_LOCK);
+        let _config = StatusConfigGuard::new("ai.agent_team.optimizations_enabled = true\n");
+        let mut fixture = RuntimeFixture::new();
+        let queued_id = fixture.spawn();
+        let running_id = fixture.spawn();
+        // The queued task has never been dispatched; the running one left the ready queue.
+        lock_task_registry()
+            .get_mut(&queued_id)
+            .unwrap()
+            .dispatched_at = None;
+        let running_pid = with_task_entry(&running_id, |entry| entry.pid).unwrap();
+        let taken = fixture
+            .context
+            .app_proto
+            .os
+            .lock()
+            .unwrap()
+            .take_ready_process(running_pid);
+        assert!(
+            taken.is_some(),
+            "a spawned child is ready until it is taken"
+        );
+        let tracked = || {
+            [&queued_id, &running_id]
+                .iter()
+                .map(|id| ((*id).clone(), with_task_entry(id, Clone::clone).unwrap()))
+                .collect::<Vec<_>>()
+        };
+
+        let digest = fixture
+            .scope(|| execute_agent_team_task_status(&tracked()))
+            .unwrap();
+        assert!(
+            digest.contains(&format!("{queued_id} status=queued phase=- idle=0s rev=0")),
+            "{digest}"
+        );
+        assert!(
+            digest.contains(&format!("{running_id} status=running phase=starting")),
+            "{digest}"
+        );
+
+        let table = fixture
+            .scope(|| super::super::dispatch::execute_full_task_status(tracked()))
+            .unwrap();
+        let row = |task_id: &str| {
+            table
+                .lines()
+                .find(|line| line.starts_with(task_id))
+                .unwrap_or_else(|| panic!("{task_id} must have a status row: {table}"))
+        };
+        assert!(row(&queued_id).contains(" queued "), "{table}");
+        assert!(row(&running_id).contains(" running "), "{table}");
+        assert!(
+            !table.contains(&format!("progress[{queued_id}]")),
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("progress[{running_id}]")),
+            "{table}"
+        );
+
+        let wait = format_agent_team_task_wait(
+            &[queued_id.clone(), running_id.clone()],
+            TaskWaitReturnReason::Parked,
+            Duration::ZERO,
+        );
+        assert!(
+            wait.contains(&format!("{queued_id}(idle=0s,phase=-)")),
+            "{wait}"
+        );
+        assert!(
+            wait.contains(&format!("{running_id}(idle=0s,phase=starting)")),
+            "{wait}"
+        );
+
+        let anchor = fixture
+            .scope(|| {
+                build_agent_team_outstanding_task_anchor(&fixture.context.app_proto.session_id)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(
+            anchor.contains(&format!("{queued_id} status=queued phase=- idle=0s")),
+            "{anchor}"
+        );
+        assert!(
+            anchor.contains(&format!("{running_id} status=running phase=starting")),
+            "{anchor}"
+        );
     }
 
     #[test]

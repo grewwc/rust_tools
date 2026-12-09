@@ -558,9 +558,9 @@ fn tools() -> Value {
                         "items": { "type": "number" },
                         "description": "[x, y, width, height] in global display points; omit for the whole desktop."
                     },
-                    "window_id": { "type": "integer", "description": "Capture only this window (id from list_windows)." },
-                    "display": { "type": "integer", "description": "Capture only this display (id from screen_info)." },
-                    "include_cursor": { "type": "boolean", "description": "Draw the mouse pointer into the capture (default false)." },
+                    "window_id": { "type": "integer", "description": "Capture only this window (id from list_windows). On Linux this requires ImageMagick `import`." },
+                    "display": { "type": "integer", "description": "Capture only this display (id from screen_info). Not available on Linux; capture the whole session or pass a `region` instead." },
+                    "include_cursor": { "type": "boolean", "description": "Draw the mouse pointer into the capture (default false). On Linux it is rejected whenever the capture uses ImageMagick `import`: always for `window_id` captures, and for whole-screen or `region` captures when neither `grim` nor `scrot` is on `PATH`." },
                     "previous_frame_id": { "type": "string", "description": "frame_id from the preceding screenshot of the exact same scope; matching pixels and capture geometry avoid another read_file call." }
                 },
                 "required": []
@@ -660,7 +660,7 @@ fn tools() -> Value {
                     "y": { "type": "number", "description": "Move the pointer here first (global display point y)." },
                     "dx": { "type": "number", "description": "Horizontal amount (default 0)." },
                     "dy": { "type": "number", "description": "Vertical amount; positive scrolls up." },
-                    "unit": { "type": "string", "enum": ["line", "pixel"], "description": "Scroll unit (default line)." }
+                    "unit": { "type": "string", "enum": ["line", "pixel"], "description": "Scroll unit (default line). `pixel` is rejected on Linux; use `line` with a click count there." }
                 },
                 "required": []
             }

@@ -111,7 +111,7 @@ fn handle_tools_list() -> Result<Value, JsonRpcErr> {
             },
             {
                 "name": "ocr_pdf",
-                "description": "Perform OCR on a PDF file and extract text as Markdown. Extracts embedded images from scanned PDF pages and runs OCR on them. Falls back to native text extraction if PDF has text layer.",
+                "description": "Extract a PDF's text as Markdown, one `## Page <n>` section per page. A page with a text layer uses that text; only pages without one are OCR'd from their embedded images. Pages with no text and no images, and images whose OCR fails, are skipped, so the result can be empty.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

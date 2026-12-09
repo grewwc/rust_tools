@@ -2449,6 +2449,7 @@ mod tests {
                     abort_handle: None,
                     cancel_stream: cancelled.clone(),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                     last_progress_notification_at: None,
                     last_progress_persisted_at: None,
                 },

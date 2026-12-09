@@ -1,7 +1,7 @@
 ---
 name: audit_own_changes
-version: 1.1.1
-description: "Review before save: use before committing code, publishing a document, applying config, importing data, saving a prompt/skill, sending a message, deploying, deleting, or otherwise making a change durable, shared, or hard to reverse — and for user-requested audits or mandatory full audits. Build a self-contained audit prompt and start `audit` per the procedure below."
+version: 1.1.2
+description: "Audit a turn's changes with an independent subagent before save or completion: use before committing code, publishing a document, applying config, importing data, saving a prompt/skill, sending a message, deploying, deleting, or otherwise making a change durable, shared, or hard to reverse — and for user-requested audits or mandatory full audits. Build a self-contained audit prompt and start `audit` per the procedure below."
 author: rust_tools
 priority: 0
 tool_groups:
@@ -12,7 +12,9 @@ tool_groups:
 
 ## When to use
 
-Activate for a user-requested audit, a mandatory full audit, or an unresolved review criterion. Also activate before a save — any action that makes a change durable, shared, published, or hard to reverse (`git commit`/`git push`, final file write, config apply, data import, prompt/skill save, message send, deployment, deletion, permission change). Editing a working draft is not a save. Review first, then save; only the depth is risk-based. This covers every artifact, not only code (documents, config, data, prompts/skills, messages, operations).
+Activate after you have made changes for a user request and completed relevant verification, before reporting completion; also activate for a user-requested audit, a mandatory full audit, or an unresolved review criterion. Also activate before a save — any action that makes a change durable, shared, published, or hard to reverse (`git commit`/`git push`, final file write, config apply, data import, prompt/skill save, message send, deployment, deletion, permission change). Editing a working draft is not a save, but a turn that produced deliverable changes still requires the audit before you report completion, even when the user did not ask to commit. When the changes will be saved, audit first and commit only after the review is resolved. Review first, then save; only the depth is risk-based. This covers every artifact, not only code (documents, config, data, prompts/skills, messages, operations).
+
+The audit is the independent `audit`/`audit-fast` subagent from §2; reviewing your own diff in the main context is not an audit.
 
 In agent-team mode, ordinary low-risk deliveries whose exact final artifacts and evidence close the acceptance criteria may be accepted by the parent without audit-fast. This exception never waives an explicit `/audit` or mandatory full audit. Audit only the changes made for this request, including its delegated writes.
 

@@ -618,6 +618,7 @@ function coldHistoryHarness(savedRates, { phone = true } = {}) {
     ["function addMsg(", "// --- server-side media"],
     ["function addFold(", "function createThinkingFold("],
     ["function addUserBubble(", "function findUserHistoryIndex("],
+    ["const userInputStarts =", "function baseNameOf("],
     ["// BEGIN execution event dispatcher", "// END execution event dispatcher"],
     ["function historyRowsOf(", "// A session the server reports as running"],
   ]) {
@@ -663,6 +664,7 @@ function retainedHistoryHarness(messages, options = {}) {
       return parent.appendChild(bubble);
     },
     addMsg(role, text) { assert.fail(text); },
+    note() {},
     async api(url) {
       assert.match(url, /^\/sessions\/s\/history\?limit=/);
       historyCalls.push(url);
@@ -2343,6 +2345,21 @@ for (const recovered of [false, true]) {
     assert.equal(refreshed.restoredRate(), "", "cold history duplicated the measured thinking rate");
   });
 }
+
+test("replayed elapsed clock counts from the user input that opened the turn", () => {
+  const h = replayHarness({ phaseClock: true });
+  // A reattached stream replays a turn that started before this view mounted;
+  // the clock must report that turn's age, not the time since the attach.
+  h.step(90000);
+  vm.runInContext("noteUserInputStart(sessionId, Date.now() - 90000)", h.context);
+  h.emit("thinking", { text: "current thought" });
+  assert.equal(h.status(), "Thinking… · 1:30");
+  h.step(5000);
+  assert.equal(h.status(), "Thinking… · 1:35");
+  h.emit("thinking_done");
+  assert.equal(h.status(), "Processing… · 1:35");
+  h.view.finish();
+});
 
 for (const recovered of [false, true]) {
   test((recovered ? "replayed" : "live") + " phone thinking folds receive late server samples across model rounds and cold reopen", () => {

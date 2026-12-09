@@ -31,7 +31,7 @@
       },
       "yield_time_ms": {
         "type": "integer",
-        "description": "For a spawned command, start a persistent session and wait up to this many milliseconds for output (5000-60000). Use for servers, REPLs, multi-step interactive work, or commands that may exceed the blocking timeout; prefer this to `&` plus log polling. Omit for finite work that fits the timeout. Returns a session ID if still running or output remains unread; otherwise returns output directly. If a simple `zip`/`unzip` call uses the internal fallback because the binary is missing from `PATH`, it runs synchronously under `timeout` and creates no session.",
+        "description": "For a spawned command, start a persistent session and wait up to this many milliseconds for output (5000-60000). Use for servers, REPLs, multi-step interactive work, or commands that may exceed the blocking timeout; prefer this to `&` plus log polling. At most 8 sessions can be open at once; one that no call touches for 10 minutes is closed. Each stream retains at most 128 KiB; older bytes are permanently dropped. Omit for finite work that fits the timeout. Returns a session ID if still running or output remains unread; otherwise returns output directly. If a simple `zip`/`unzip` call uses the internal fallback because the binary is missing from `PATH`, it runs synchronously under `timeout` and creates no session.",
         "minimum": 5000,
         "maximum": 60000
       }

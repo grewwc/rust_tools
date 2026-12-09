@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 
-use mcp_stdio::{JsonRpcErr, cap_text, text_content, with_timeout};
+use mcp_stdio::{JsonRpcErr, cap_text_with_hint, text_content, with_timeout};
 
 /// Per-operation timeout (ms). Default 90s, below the host request_timeout_ms (120s).
 fn op_timeout_ms() -> u64 {
@@ -37,7 +37,7 @@ pub fn tools_list_result() -> Value {
                     "properties": {
                         "path": { "type": "string", "description": "Absolute POSIX path to the PDF file" },
                         "extract_text": { "type": "boolean", "description": "Whether to extract page text (default true; set false for metadata only)" },
-                        "pages": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional 1-based page numbers to extract; default all pages" }
+                        "pages": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "description": "Optional 1-based page numbers to extract; default all pages. Large output is truncated: request a page range instead of all pages" }
                     },
                     "required": ["path"]
                 }
@@ -61,6 +61,13 @@ pub async fn handle_tools_call(params: Option<Value>) -> Result<Value, JsonRpcEr
         _ => Err(JsonRpcErr::new(-32601, &format!("Unknown tool: {name}"), None)),
     }
 }
+
+/// Advice appended when `parse_pdf` output is cut at the shared char cap. This
+/// server exposes only `parse_pdf` and has no tool to write a file, so the shared
+/// default hint ("write the full result to a file instead") would point the model
+/// at a tool that does not exist; steer it to the `pages` argument instead.
+const TRUNCATION_HINT: &str =
+    "request a page range or a single page with the `pages` argument instead of all pages";
 
 async fn parse_pdf_tool(args: &Value) -> Result<Value, JsonRpcErr> {
     let path = args
@@ -103,7 +110,7 @@ async fn parse_pdf_tool(args: &Value) -> Result<Value, JsonRpcErr> {
             out.push('\n');
             out.push_str(&text);
         }
-        Ok(text_content(cap_text(&out)))
+        Ok(text_content(cap_text_with_hint(&out, TRUNCATION_HINT)))
     })
     .await
 }

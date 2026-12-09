@@ -917,7 +917,7 @@ pub(super) fn execute_full_task_status(
     let mut printed_progress = false;
     let kernel_result = with_os_kernel(|os| {
         for (tid, entry) in &tracked {
-            let state_str = task_state_string(os, entry.result_channel_id, entry.pid)?;
+            let (state_str, _queued) = task_state_label(os, entry)?;
             let reasoning_effort = task_reasoning_effort(tid);
             lines.push(format!(
                 "{:<37} {:<8} {:<14} {:<model_width$} {:<17} {:<11} {}",
@@ -1073,6 +1073,7 @@ mod optimization_gate_tests {
                     abort_handle: None,
                     cancel_stream: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                     last_progress_notification_at: None,
                     last_progress_persisted_at: None,
                 },

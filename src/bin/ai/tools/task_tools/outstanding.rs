@@ -16,6 +16,7 @@ pub(super) fn collect_outstanding_task_snapshots(
                 entry.agent_name.clone(),
                 entry.model.clone(),
                 entry.description.clone(),
+                entry.dispatched_at.is_none(),
             )
         })
         .collect::<Vec<_>>();
@@ -27,15 +28,21 @@ pub(super) fn collect_outstanding_task_snapshots(
 
     with_os_kernel(|os| {
         let mut snapshots = Vec::with_capacity(tracked.len());
-        for (task_id, result_channel_id, pid, agent_name, model, description) in &tracked {
+        for (task_id, result_channel_id, pid, agent_name, model, description, undispatched) in
+            &tracked
+        {
+            let (status, queued) = label_queued_task_state(
+                task_state_string(os, *result_channel_id, *pid)?,
+                *undispatched,
+            );
             snapshots.push(OutstandingTaskSnapshot {
                 task_id: task_id.clone(),
-                status: task_state_string(os, *result_channel_id, *pid)?,
+                status,
                 agent_name: agent_name.clone(),
                 model: model.clone(),
                 reasoning_effort: task_reasoning_effort(task_id),
                 description: description.clone(),
-                progress: current_task_progress(task_id),
+                progress: (!queued).then(|| current_task_progress(task_id)).flatten(),
             });
         }
         Ok(snapshots)
@@ -157,6 +164,7 @@ pub(crate) fn build_agent_team_outstanding_task_anchor(
                     entry.result_channel_id,
                     entry.pid,
                     entry.started_at,
+                    entry.dispatched_at.is_none(),
                 )
             })
             .collect::<Vec<_>>()
@@ -167,20 +175,38 @@ pub(crate) fn build_agent_team_outstanding_task_anchor(
     with_os_kernel(|os| {
         let tasks = tracked
             .iter()
-            .map(|(task_id, channel, pid, started_at)| {
-                let progress = task_progress_slot(task_id).and_then(|slot| {
-                    crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&slot)
-                });
+            .map(|(task_id, channel, pid, started_at, undispatched)| {
+                // Preserve the ID and diagnostic even when one child's stored result is invalid.
+                let (status, queued) = label_queued_task_state(
+                    task_state_string(os, *channel, *pid)
+                        .unwrap_or_else(|error| format!("error({error})")),
+                    *undispatched,
+                );
+                // A queued task has no progress and no running time to report.
+                let progress = (!queued)
+                    .then(|| {
+                        task_progress_slot(task_id).and_then(|slot| {
+                            crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&slot)
+                        })
+                    })
+                    .flatten();
                 AgentTeamOutstandingTaskDigest {
                     task_id: task_id.clone(),
-                    // Preserve the ID and diagnostic even when one child's stored result is invalid.
-                    status: task_state_string(os, *channel, *pid)
-                        .unwrap_or_else(|error| format!("error({error})")),
+                    status,
                     phase: progress
                         .as_ref()
                         .map_or_else(|| "-".to_string(), |progress| progress.phase.clone()),
                     idle_secs: progress
-                        .map_or_else(|| started_at.elapsed(), |progress| progress.stale_for)
+                        .map_or_else(
+                            || {
+                                if queued {
+                                    Duration::ZERO
+                                } else {
+                                    started_at.elapsed()
+                                }
+                            },
+                            |progress| progress.stale_for,
+                        )
                         .as_secs(),
                 }
             })

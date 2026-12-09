@@ -905,6 +905,27 @@ pub(super) fn task_state_snapshot(
     Ok((state.to_string(), active))
 }
 
+/// Model-facing state label plus a flag telling whether the task is still
+/// waiting for its first dispatch. An undispatched `ready` task reads as
+/// `queued`, so it is never mistaken for a running task that has gone quiet.
+pub(super) fn task_state_label(
+    os: &mut dyn Kernel,
+    entry: &AsyncTaskEntry,
+) -> Result<(String, bool), String> {
+    let state = task_state_string(os, entry.result_channel_id, entry.pid)?;
+    Ok(label_queued_task_state(
+        state,
+        entry.dispatched_at.is_none(),
+    ))
+}
+
+/// Same label rule for callers that already hold the kernel state and cannot
+/// take the kernel lock again.
+pub(super) fn label_queued_task_state(state: String, undispatched: bool) -> (String, bool) {
+    let queued = undispatched && state == "ready";
+    (if queued { "queued".to_string() } else { state }, queued)
+}
+
 pub(crate) fn format_subagent_model_label(model: &str, reasoning_effort: Option<&str>) -> String {
     match reasoning_effort {
         Some(effort) => format!("{model} (effort: {effort})"),
@@ -1158,6 +1179,7 @@ mod tests {
                     abort_handle: None,
                     cancel_stream: Arc::new(AtomicBool::new(false)),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                     last_progress_notification_at: None,
                     last_progress_persisted_at: None,
                 },
@@ -1783,6 +1805,7 @@ mod tests {
                 abort_handle: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
                 last_progress_notification_at: None,
                 last_progress_persisted_at: None,
             },
@@ -1967,6 +1990,7 @@ mod tests {
                     abort_handle: None,
                     cancel_stream: Arc::new(AtomicBool::new(false)),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                     last_progress_notification_at: None,
                     last_progress_persisted_at: None,
                 };

@@ -1,6 +1,6 @@
 {
   "name": "task_status",
-  "description": "Show status of all asynchronously spawned tasks: full task_id, agent, model, current state (ready/running/waiting/sleeping/stopped/terminated/completed/failed/timeout/cancelled), and each task's latest live progress/checkpoint snapshot, without blocking. Finished tasks' output is included inline and collected immediately, so you can use the result and integrate its full task_id without calling task_wait or task_audit.",
+  "description": "Show status of all asynchronously spawned tasks: full task_id, agent, model, current state (queued/ready/running/waiting/sleeping/stopped/terminated/completed/blocked/failed/timeout/cancelled), and each task's latest live progress/checkpoint snapshot, without blocking. `queued` = not started yet; it starts automatically in a later tool round of the same turn, subject to the per-round start limit. Phase `starting` = dispatched, no progress yet. Finished tasks' output is included inline and collected immediately, so you can use the result and integrate its full task_id without calling task_wait or task_audit.",
   "parameters": {
     "type": "object",
     "properties": {}

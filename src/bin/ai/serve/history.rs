@@ -27,9 +27,11 @@ pub(crate) struct RewindReq {
 /// after it is removed, while titles and other metadata are untouched. The
 /// anchor must be a real user turn boundary: assistant/tool messages and
 /// runtime-injected user messages are rejected with 400, because rewinding to
-/// those would split a turn in the middle. Holds the session lock, so a
-/// rewind tapped during an active turn waits for the turn to finish instead
-/// of racing it. Like the local rewind, the stale-patch ledger is rebuilt
+/// those would split a turn in the middle. The session lock is shared with
+/// turns, so a rewind tapped during an active turn stops that turn first (its
+/// input and output are part of what the rewind deletes) and then truncates;
+/// without the stop the request would wait invisibly behind the whole turn.
+/// Like the local rewind, the stale-patch ledger is rebuilt
 /// from the surviving messages (keeping pre-rewind entries would let the next
 /// patch bypass the fresh-read gate) and the context cache is invalidated.
 pub(crate) async fn rewind_history(
@@ -48,9 +50,33 @@ pub(crate) async fn rewind_history(
     let session_file = store.session_history_file(&id);
     // Serialize with turns (see `post_turn_sse`): the anchored index points
     // into the message prefix, which a running turn only appends to, so the
-    // truncate below lands on a quiescent file.
+    // truncate below lands on a quiescent file. A running turn belongs to the
+    // range being deleted, so signal it (the same SIGINT `/interrupt` sends)
+    // instead of queueing invisibly behind a whole model turn. A turn parked
+    // on a confirmation is unblocked by closing its answer pipe, like the
+    // interrupt route does. The turn task takes the lock before its child is
+    // registered, so retry briefly while that registration lands.
     let lock = session_lock(&state, &id).await;
-    let _guard = lock.lock().await;
+    let mut registration_tries = 0u16;
+    let mut interrupted = false;
+    let _guard = loop {
+        match lock.try_lock() {
+            Ok(guard) => break guard,
+            Err(_) => {
+                // Signal at most once: the child reads a second SIGINT as a
+                // forced-exit request, which would abort its turn finalization.
+                if !interrupted && interrupt_active_turn(&state.active_turns, &id) {
+                    interrupted = true;
+                    dismiss_pending_confirm(&state.confirms, &id);
+                }
+                if interrupted || registration_tries >= 100 {
+                    break lock.lock().await;
+                }
+                registration_tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    };
     let messages = match store.read_all_messages(&id) {
         Ok(v) => v,
         Err(err) => {

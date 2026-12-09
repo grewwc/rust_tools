@@ -453,7 +453,10 @@ pub(super) fn drain_task_result(
     {
         (rendered, read_saved_report(history_file)?)
     } else {
-        (format_task_result_with_id(task_id, entry, result.clone()), None)
+        (
+            format_task_result_with_id(task_id, entry, result.clone()),
+            None,
+        )
     };
     let (report, previous_mailbox_start) =
         saved_report.unwrap_or_else(|| (TaskReportTask::terminal(task_id, entry, &result), None));
@@ -691,6 +694,7 @@ mod tests {
                     abort_handle: None,
                     cancel_stream: Arc::new(AtomicBool::new(false)),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                     last_progress_notification_at: None,
                     last_progress_persisted_at: None,
                 },
@@ -775,7 +779,8 @@ mod tests {
             }
             if has_channel {
                 // Cross the formatter's elapsed-time rounding boundary without sleeping.
-                lock_task_registry().get_mut(&task_id).unwrap().started_at -= Duration::from_secs(5);
+                lock_task_registry().get_mut(&task_id).unwrap().started_at -=
+                    Duration::from_secs(5);
             }
             std::fs::remove_dir(&checkpoint).unwrap();
             let delivered = collect().unwrap();

@@ -88,6 +88,27 @@ impl KernelInternal for LocalOS {
         result
     }
 
+    fn take_ready_process(&mut self, pid: u64) -> Option<Process> {
+        if !self.ready_set.contains(&pid) {
+            return None;
+        }
+        let Some(proc) = self.processes.get(&pid) else {
+            // A membership marker without a table entry is stale: drop it so it stops
+            // counting as ready. Its queue slot, if any, is a tombstone the pops skip.
+            self.ready_set.remove(&pid);
+            return None;
+        };
+        if proc.is_foreground || proc.state != ProcessState::Ready {
+            return None;
+        }
+        self.ready_set.remove(&pid);
+        self.ready_queue
+            .retain(|(queued_pid, _)| *queued_pid != pid);
+        let proc = self.processes.get_mut(&pid)?;
+        proc.state = ProcessState::Running;
+        Some(proc.clone())
+    }
+
     fn set_current_pid(&mut self, pid: Option<u64>) {
         self.current_pid = pid;
     }

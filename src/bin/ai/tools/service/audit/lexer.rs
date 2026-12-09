@@ -371,13 +371,31 @@ pub(crate) fn validate_and_skip_heredoc_bodies(
 // Shell lexical analysis (used for per-segment validation)
 // ---------------------------------------------------------------------------
 
+/// One shell word after quote removal, carrying whether pathname/brace
+/// expansion would act on it. `unquoted_glob` is true only for a metacharacter
+/// that survived quoting and escaping, so a fully quoted literal glob stays
+/// plain data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ShellWord {
+    pub(crate) text: String,
+    pub(crate) unquoted_glob: bool,
+}
+
 pub(crate) fn tokenize_shell_words(command: &str) -> Vec<String> {
+    tokenize_shell_words_with_provenance(command)
+        .into_iter()
+        .map(|word| word.text)
+        .collect()
+}
+
+pub(crate) fn tokenize_shell_words_with_provenance(command: &str) -> Vec<ShellWord> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
     let mut token_started = false;
+    let mut unquoted_glob = false;
 
     for ch in command.chars() {
         if escaped {
@@ -407,8 +425,12 @@ pub(crate) fn tokenize_shell_words(command: &str) -> Vec<String> {
 
         if ch.is_whitespace() {
             if token_started {
-                tokens.push(std::mem::take(&mut current));
+                tokens.push(ShellWord {
+                    text: std::mem::take(&mut current),
+                    unquoted_glob,
+                });
                 token_started = false;
+                unquoted_glob = false;
             }
             continue;
         }
@@ -427,6 +449,9 @@ pub(crate) fn tokenize_shell_words(command: &str) -> Vec<String> {
                 token_started = true;
             }
             _ => {
+                if matches!(ch, '*' | '?' | '[' | '{' | '}') {
+                    unquoted_glob = true;
+                }
                 current.push(ch);
                 token_started = true;
             }
@@ -437,7 +462,10 @@ pub(crate) fn tokenize_shell_words(command: &str) -> Vec<String> {
         current.push('\\');
     }
     if token_started {
-        tokens.push(current);
+        tokens.push(ShellWord {
+            text: current,
+            unquoted_glob,
+        });
     }
     tokens
 }
@@ -447,7 +475,7 @@ pub(crate) fn tokenize_shell_words(command: &str) -> Vec<String> {
 // actually run)
 // ---------------------------------------------------------------------------
 
-fn is_env_assignment_word(token: &str) -> bool {
+pub(crate) fn is_env_assignment_word(token: &str) -> bool {
     let Some((name, _)) = token.split_once('=') else {
         return false;
     };

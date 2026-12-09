@@ -287,6 +287,15 @@ pub(crate) type SubagentPhaseSlot = Arc<std::sync::Mutex<SubagentProgress>>;
 /// model request, switching to the tool-free final answer mode.
 pub(crate) type SubagentWrapUpSignal = Arc<AtomicBool>;
 
+/// A task `task_spawn` created during the current turn, queued for an immediate
+/// start once the tool round that spawned it has finished.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InlineStartRequest {
+    pub(crate) session_id: String,
+    pub(crate) owner_pid: u64,
+    pub(crate) pid: u64,
+}
+
 /// Snapshot of the live runtime that a sub-agent dispatch needs.
 ///
 /// Shared runtime handles and an `App` prototype let dispatch prepare a child
@@ -306,6 +315,11 @@ pub(crate) struct DriverContext {
     /// Opt-in persistence restores previously observed revisions for the same session and owner.
     pub(crate) agent_team_task_status_cursor:
         std::sync::Mutex<FastMap<String, (String, String, u64, u64)>>,
+    /// Tasks `task_spawn` created in the current turn, waiting for the tool
+    /// round to finish so they can start without another model round trip.
+    /// Interior mutability: `task_spawn` runs inside a synchronous tool call
+    /// that only holds a shared snapshot of this context.
+    pub(crate) inline_start_queue: std::sync::Mutex<Vec<InlineStartRequest>>,
 }
 
 impl DriverContext {
@@ -324,6 +338,7 @@ impl DriverContext {
             agent_team_task_status_cursor: std::sync::Mutex::new(
                 crate::ai::tools::task_tools::initial_agent_team_task_status_cursor(app),
             ),
+            inline_start_queue: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -341,8 +356,56 @@ impl DriverContext {
             agent_manifests,
             active_skill_names: Arc::new(std::sync::RwLock::new(Vec::new())),
             agent_team_task_status_cursor: std::sync::Mutex::new(FastMap::default()),
+            inline_start_queue: std::sync::Mutex::new(Vec::new()),
         })
     }
+}
+
+/// Queue a freshly spawned task for an immediate start at the end of the tool
+/// round that spawned it. The request is bound to the spawning turn's session
+/// and process. No-op outside a driver turn, where the regular dispatcher starts
+/// the task instead.
+pub(crate) fn queue_inline_start(pid: u64) {
+    let Some(context) = try_current() else {
+        return;
+    };
+    let Some(owner_pid) = super::TASK_PID.try_with(|pid| *pid).ok().flatten() else {
+        return;
+    };
+    let session_id = current_session_id_or_empty();
+    let _ = context.inline_start_queue.lock().map(|mut queue| {
+        queue.push(InlineStartRequest {
+            session_id,
+            owner_pid,
+            pid,
+        })
+    });
+}
+
+/// Take every task queued for an immediate start in the current turn.
+pub(crate) fn take_inline_start_requests() -> Vec<InlineStartRequest> {
+    try_current()
+        .and_then(|context| {
+            context
+                .inline_start_queue
+                .lock()
+                .ok()
+                .map(|mut queue| std::mem::take(&mut *queue))
+        })
+        .unwrap_or_default()
+}
+
+/// Put back the requests a drain could not serve, ahead of anything queued
+/// later, so a following tool round of the same turn can start them.
+pub(crate) fn requeue_inline_starts(requests: Vec<InlineStartRequest>) {
+    if requests.is_empty() {
+        return;
+    }
+    let _ = try_current().and_then(|context| {
+        context.inline_start_queue.lock().ok().map(|mut queue| {
+            queue.splice(0..0, requests);
+        })
+    });
 }
 
 /// Record the active skills in the current driver context; no-op when

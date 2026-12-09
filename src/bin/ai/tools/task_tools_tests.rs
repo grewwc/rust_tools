@@ -1768,6 +1768,7 @@ fn task_wait_formats_empty_subagent_result_explicitly() {
         last_progress_persisted_at: None,
         cancel_stream: Arc::new(AtomicBool::new(false)),
         started_at: Instant::now(),
+        dispatched_at: Some(Instant::now()),
     };
     let result = StoredTaskResult {
         status: "failed".to_string(),
@@ -1918,6 +1919,7 @@ fn task_wait_rejects_foreign_session_task_ids() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
     insert_task_entry_for_test(
@@ -1940,6 +1942,7 @@ fn task_wait_rejects_foreign_session_task_ids() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -2220,6 +2223,7 @@ fn task_status_and_outstanding_anchor_filter_same_session_sibling_owner_tasks() 
                 last_progress_persisted_at: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
             },
         );
     }
@@ -2307,6 +2311,7 @@ fn task_cancel_refuses_same_session_foreign_owner_task() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -2476,6 +2481,7 @@ fn task_wait_wall_clock_budget_waker_returns_budget_elapsed_without_tick_timeout
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
     let parked = crate::ai::driver::runtime_ctx::TURN_IDENTITY
@@ -3031,6 +3037,7 @@ fn task_status_collects_completed_results_and_cleans_up_resources() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
     set_task_reasoning_effort(&task_id, Some("high".to_string()));
@@ -3216,6 +3223,7 @@ fn task_wait_any_returns_ready_result_without_waiting_for_pending_task() {
                 last_progress_persisted_at: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
             },
         );
     }
@@ -3298,6 +3306,7 @@ fn task_status_cleans_up_terminated_task_without_result() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -3395,6 +3404,7 @@ fn task_status_reuses_persisted_terminal_evidence_after_channel_loss() {
                 last_progress_persisted_at: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
             },
         );
 
@@ -3571,6 +3581,7 @@ async fn task_cancel_aborts_worker_and_leaves_result_collectable_via_task_wait()
             last_progress_persisted_at: None,
             cancel_stream: cancel_stream.clone(),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -3668,6 +3679,7 @@ async fn discarding_session_tasks_aborts_workers_and_releases_results() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -3747,6 +3759,9 @@ async fn wall_clock_reaper_aborts_worker_and_leaves_timeout_result_collectable()
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now() - SUBAGENT_WALL_CLOCK_TIMEOUT - Duration::from_secs(1),
+            dispatched_at: Some(
+                Instant::now() - SUBAGENT_WALL_CLOCK_TIMEOUT - Duration::from_secs(1),
+            ),
         },
     );
 
@@ -3833,6 +3848,9 @@ async fn task_wait_wall_clock_timeout_aborts_worker_before_publishing_result() {
             last_progress_persisted_at: None,
             cancel_stream: cancel_stream.clone(),
             started_at: Instant::now() - SUBAGENT_WALL_CLOCK_TIMEOUT - Duration::from_secs(1),
+            dispatched_at: Some(
+                Instant::now() - SUBAGENT_WALL_CLOCK_TIMEOUT - Duration::from_secs(1),
+            ),
         },
     );
 
@@ -3998,6 +4016,7 @@ fn task_entry_can_be_looked_up_by_pid() {
                 last_progress_persisted_at: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
             },
         );
     }
@@ -4110,6 +4129,7 @@ fn subagent_progress_update_never_wakes_parked_parent() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -4218,6 +4238,7 @@ fn wake_expired_task_waits_reaps_orphaned_state_when_owner_gone() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -4308,6 +4329,7 @@ fn side_note_target_validation_accepts_stopped_subagent() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -4406,6 +4428,7 @@ fn side_note_target_resolves_child_history_file() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -4481,6 +4504,7 @@ fn side_note_target_queues_external_backend_for_continuation() {
             last_progress_persisted_at: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -4696,6 +4720,7 @@ fn task_wait_any_after_budget_reports_ready_and_pending() {
                     last_progress_persisted_at: None,
                     cancel_stream: Arc::new(AtomicBool::new(false)),
                     started_at: Instant::now(),
+                    dispatched_at: Some(Instant::now()),
                 },
             );
         }
@@ -4821,6 +4846,7 @@ impl ParentCheckpointTask {
                 last_progress_persisted_at: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
             },
         );
         let slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();

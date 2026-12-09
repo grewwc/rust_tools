@@ -295,6 +295,11 @@ pub fn ocr_pdf_to_markdown(
     ocr_pdf_to_markdown_pages(path, langs, None)
 }
 
+/// Extract PDF pages as Markdown, one `## Page <n>` section per page. Native text
+/// wins: a page with a non-empty text layer is emitted as-is and never OCR'd. Only
+/// pages without text are OCR'd from their embedded images. Pages with no text and
+/// no images, and images whose OCR fails or returns whitespace, are skipped
+/// silently, so the result may be empty.
 pub fn ocr_pdf_to_markdown_pages(
     path: impl AsRef<Path>,
     langs: &[&str],

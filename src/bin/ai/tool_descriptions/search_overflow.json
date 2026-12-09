@@ -63,13 +63,13 @@
       "cursor": {
         "type": "string",
         "maxLength": 256,
-        "description": "Use 'start' to request JSON pages: output holds the legacy excerpts, has_more reports remaining matches or text truncation, and next_cursor is present only when continuation can advance. Pass the opaque next_cursor unchanged. It binds normalized query, order, match, kind, scope, file_pattern, context_lines, is_regex, case_sensitive and max_results, plus every filtered candidate file version and content, including zero-hit files. Changed parameters or archives error without a partial page. Omitted or empty cursor keeps the existing plain-text result. Each page remains bounded by max_results and the excerpt output limit."
+        "description": "Use 'start' to request JSON pages: output holds the legacy excerpts, has_more reports remaining matches or text truncation, and next_cursor is present only when continuation can advance. Pass the opaque next_cursor unchanged. It binds the normalized parameters and the searched files' versions and content, so changed parameters or archives error without a partial page. Omitted or empty cursor keeps the existing plain-text result. Each page remains bounded by max_results and the excerpt output limit."
       },
       "view": {
         "type": "string",
         "enum": ["excerpts", "files"],
         "default": "excerpts",
-        "description": "Default excerpts: verbatim lines with markers. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five ranked 1-based read_file offsets in ascending order), with no excerpts or markers; every matching file is listed in one call, so max_results and context_lines are ignored and cursor is rejected with an error."
+        "description": "Default excerpts: verbatim lines with markers. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five 1-based read_file line offsets); every matching file is listed in one call, so max_results and context_lines are ignored and cursor is rejected with an error."
       }
     },
     "required": [
