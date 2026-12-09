@@ -246,6 +246,9 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
             had_error,
         }
     };
+    // Tasks this round spawned start now, so the subagent runs while the next
+    // model request is prepared instead of waiting for `task_wait`.
+    crate::ai::driver::background_dispatch::start_inline_spawned_tasks(app);
     let premise_guidance = critical_premises::bind_round(final_gate_state, &mut exec_result);
     *turn_had_tool_error |= exec_result.had_error;
     // The apply_patch stale-target ledger must be updated after results settle and before

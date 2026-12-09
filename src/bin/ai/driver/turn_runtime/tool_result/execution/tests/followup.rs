@@ -216,6 +216,7 @@ fn final_response_under_no_tool_wrap_up_finishes_despite_outstanding_task() {
             abort_handle: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -345,6 +346,7 @@ fn final_response_with_outstanding_task_reopens_when_tools_available() {
             abort_handle: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 
@@ -469,6 +471,7 @@ fn final_response_at_iteration_ceiling_finishes_despite_outstanding_task() {
             abort_handle: None,
             cancel_stream: Arc::new(AtomicBool::new(false)),
             started_at: Instant::now(),
+            dispatched_at: Some(Instant::now()),
         },
     );
 

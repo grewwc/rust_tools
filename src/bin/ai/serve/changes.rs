@@ -13,7 +13,7 @@ use std::{
             process::CommandExt,
         },
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime},
@@ -87,6 +87,7 @@ pub(super) fn routes(app: Router<ServeState>) -> Router<ServeState> {
         .route("/sessions/{id}/changes/scopes", get(changes_scopes))
         .route("/sessions/{id}/changes/stage", post(stage_changes))
         .route("/sessions/{id}/changes/unstage", post(unstage_changes))
+        .route("/sessions/{id}/changes/revert", post(revert_changes))
         .route("/sessions/{id}/changes/sync", post(sync_changes))
         .route("/sessions/{id}/changes/branch", post(switch_branch))
         .route("/sessions/{id}/changes/{file_id}", get(file_change))
@@ -199,6 +200,7 @@ struct IndexUpdate {
     paths: Option<Vec<String>>,
 }
 
+#[derive(Clone, Copy)]
 enum IndexKey {
     Id,
     Path,
@@ -208,6 +210,7 @@ enum IndexKey {
 enum IndexOperation {
     Stage,
     Unstage,
+    Revert,
 }
 
 enum ChangesRequest {
@@ -539,6 +542,15 @@ async fn unstage_changes(
     body: ParsedJson<IndexUpdate>,
 ) -> Response {
     changes(state, headers, id, IndexOperation::Unstage.request(body)).await
+}
+
+async fn revert_changes(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+    RoutePath(id): RoutePath<String>,
+    body: ParsedJson<IndexUpdate>,
+) -> Response {
+    changes(state, headers, id, IndexOperation::Revert.request(body)).await
 }
 
 async fn sync_changes(
@@ -3614,44 +3626,64 @@ fn update_index(
     let snapshot = Snapshot::read(scope, &layout, session_id, probe)?;
     snapshot.require_revision(Some(&input.revision))?;
     let (list, visible) = snapshot.list(true);
-    let side = match operation {
-        IndexOperation::Stage => DiffSide::Worktree,
-        IndexOperation::Unstage => DiffSide::Staged,
-    };
-    let targets = index_targets(&list.files, &visible, requested, key, side)?;
-    if targets.is_empty() {
-        verify_scope()?;
-        return Ok(Json(list).into_response());
-    }
     // Bind every path to the pinned checkout, not the browsed directory's
     // name when Git eventually starts resolving pathspecs.
     let prefix = scope
         .cwd
         .strip_prefix(&layout.root)
         .map_err(|_| Failure::Cwd)?;
-    let paths: FastMap<_, _> = targets
-        .into_iter()
-        .map(|(path, kind)| (prefix.join(path), kind))
-        .collect();
-    snapshot.verify_index_targets(&paths)?;
+    let (paths, revert) = match operation {
+        IndexOperation::Revert => {
+            let plan = revert_targets(&list.files, &visible, requested, key, prefix)?;
+            (plan.paths, Some((plan.restore, plan.delete)))
+        }
+        IndexOperation::Stage | IndexOperation::Unstage => {
+            let side = match operation {
+                IndexOperation::Stage => DiffSide::Worktree,
+                IndexOperation::Unstage => DiffSide::Staged,
+                IndexOperation::Revert => unreachable!(),
+            };
+            let targets = index_targets(&list.files, &visible, requested, key, side)?;
+            if targets.is_empty() {
+                verify_scope()?;
+                return Ok(Json(list).into_response());
+            }
+            let paths: FastMap<_, _> = targets
+                .into_iter()
+                .map(|(path, kind)| (prefix.join(path), kind))
+                .collect();
+            snapshot.verify_index_targets(&paths)?;
+            (paths, None)
+        }
+    };
     let has_head = !snapshot.repo.head.is_empty();
-    let pathspecs: Vec<_> = paths
-        .keys()
-        .map(|path| exact_index_pathspec(path))
-        .collect();
+    let pathspecs: Vec<_> = match &revert {
+        Some((restore, _)) => restore
+            .iter()
+            .map(|path| exact_index_pathspec(path))
+            .collect(),
+        None => paths
+            .keys()
+            .map(|path| exact_index_pathspec(path))
+            .collect(),
+    };
     drop(snapshot);
 
-    let verify_write = || {
-        // Inspect exact paths from the same root Git will use. A missing path
-        // is valid only if it was already missing in the selected snapshot.
-        for (path, expected) in &paths {
-            if Scope::inspect_at(&layout.root_directory, path)?.kind() != *expected {
-                return Err(Failure::Stale);
+    if let Some((restore, delete)) = revert {
+        revert_worktree(git, &layout, &paths, &restore, &delete, &verify_scope)?;
+    } else {
+        let verify_write = || {
+            // Inspect exact paths from the same root Git will use. A missing
+            // path is valid only if it was already missing in the snapshot.
+            for (path, expected) in &paths {
+                if Scope::inspect_at(&layout.root_directory, path)?.kind() != *expected {
+                    return Err(Failure::Stale);
+                }
             }
-        }
-        verify_scope()
-    };
-    operation.run(git, &layout, has_head, &pathspecs, verify_write)?;
+            verify_scope()
+        };
+        operation.run(git, &layout, has_head, &pathspecs, verify_write)?;
+    }
     let refresh = || -> Result<Response> {
         let snapshot = Snapshot::read(scope, &layout, session_id, git.limited(TIME_LIMIT))?;
         let response = snapshot.respond(None)?;
@@ -3670,28 +3702,7 @@ fn index_targets<'a>(
 ) -> Result<FastMap<&'a Path, Kind>> {
     let mut targets = FastMap::default();
     for value in requested {
-        // Legacy paths must be exact UTF-8 names, not aliases for raw paths.
-        // Reject even an exact match when the display name is ambiguous.
-        if matches!(key, IndexKey::Path)
-            && rows
-                .iter()
-                .filter(|row| row.path == *value)
-                .nth(1)
-                .is_some()
-        {
-            return Err(Failure::UnknownChangesPath);
-        }
-        let mut matching = visible.iter().zip(rows).filter_map(|((entry, _), row)| {
-            let matches = match key {
-                IndexKey::Id => row.id == *value,
-                IndexKey::Path => entry.path.as_os_str() == OsStr::new(value),
-            };
-            matches.then_some(*entry)
-        });
-        let entry = matching.next().ok_or(Failure::UnknownChangesPath)?;
-        if matching.next().is_some() {
-            return Err(Failure::UnknownChangesPath);
-        }
+        let entry = matching_entry(rows, visible, value, key)?;
         let status = entry.status(side);
         let destination =
             (status.is_some() || entry.unmerged).then_some((entry.path.as_path(), entry.kind));
@@ -3710,6 +3721,186 @@ fn index_targets<'a>(
         }
     }
     Ok(targets)
+}
+
+fn matching_entry<'a>(
+    rows: &[FileRow],
+    visible: &[(&'a Entry, SideStats)],
+    value: &str,
+    key: IndexKey,
+) -> Result<&'a Entry> {
+    // Legacy paths must be exact UTF-8 names, not aliases for raw paths.
+    // Reject even an exact match when the display name is ambiguous.
+    if matches!(key, IndexKey::Path)
+        && rows
+            .iter()
+            .filter(|row| row.path == *value)
+            .nth(1)
+            .is_some()
+    {
+        return Err(Failure::UnknownChangesPath);
+    }
+    let mut matching = visible.iter().zip(rows).filter_map(|((entry, _), row)| {
+        let matches = match key {
+            IndexKey::Id => row.id == *value,
+            IndexKey::Path => entry.path.as_os_str() == OsStr::new(value),
+        };
+        matches.then_some(*entry)
+    });
+    let entry = matching.next().ok_or(Failure::UnknownChangesPath)?;
+    if matching.next().is_some() {
+        return Err(Failure::UnknownChangesPath);
+    }
+    Ok(entry)
+}
+
+struct RevertPlan {
+    /// Expected pre-write kind for every path the operation touches.
+    paths: FastMap<PathBuf, Kind>,
+    restore: Vec<PathBuf>,
+    delete: Vec<PathBuf>,
+}
+
+impl RevertPlan {
+    fn add(&mut self, path: PathBuf, kind: Kind, delete: bool) -> Result<()> {
+        if let Some(prior) = self.paths.insert(path.clone(), kind) {
+            return if prior == kind {
+                Ok(())
+            } else {
+                Err(Failure::Stale)
+            };
+        }
+        if delete {
+            self.delete.push(path);
+        } else {
+            self.restore.push(path);
+        }
+        Ok(())
+    }
+}
+
+fn revert_targets(
+    rows: &[FileRow],
+    visible: &[(&Entry, SideStats)],
+    requested: &[String],
+    key: IndexKey,
+    prefix: &Path,
+) -> Result<RevertPlan> {
+    let mut plan = RevertPlan {
+        paths: FastMap::default(),
+        restore: Vec::new(),
+        delete: Vec::new(),
+    };
+    for value in requested {
+        let entry = matching_entry(rows, visible, value, key)?;
+        let status = entry
+            .status(DiffSide::Worktree)
+            .filter(|_| !entry.unmerged)
+            .ok_or(Failure::UnknownChangesPath)?;
+        let source = (status == "R")
+            .then(|| entry.source.as_ref().ok_or(Failure::UnknownChangesPath))
+            .transpose()?;
+        // An untracked path has no index entry to restore, so discard it by
+        // deleting the file. A worktree rename also moves the index path, so
+        // the new name is untracked while the old name needs restoring.
+        let delete = entry.untracked || (entry.index.is_none() && source.is_some());
+        if delete {
+            plan.add(prefix.join(&entry.path), entry.kind, true)?;
+        }
+        if let Some(source) = source.filter(|_| entry.index.is_none()) {
+            plan.add(prefix.join(&source.path), source.kind, false)?;
+        }
+        if !delete {
+            if entry.index.is_some() {
+                plan.add(prefix.join(&entry.path), entry.kind, false)?;
+            } else {
+                return Err(Failure::UnknownChangesPath);
+            }
+        }
+    }
+    Ok(plan)
+}
+
+fn revert_worktree(
+    git: Git,
+    layout: &RepoLayout,
+    expected: &FastMap<PathBuf, Kind>,
+    restore: &[PathBuf],
+    delete: &[PathBuf],
+    verify_scope: impl Fn() -> Result<()>,
+) -> Result<()> {
+    if !restore.is_empty() {
+        let pathspecs: Vec<_> = restore
+            .iter()
+            .map(|path| exact_index_pathspec(path))
+            .collect();
+        let verify_write = || {
+            for (path, expected) in expected {
+                if Scope::inspect_at(&layout.root_directory, path)?.kind() != *expected {
+                    return Err(Failure::Stale);
+                }
+            }
+            verify_scope()
+        };
+        let output = run_git_paths(
+            git,
+            layout,
+            &["restore", "--worktree"],
+            &pathspecs,
+            &verify_write,
+        )?;
+        let output = if output.code() == Some(1)
+            && output
+                .data
+                .bytes
+                .starts_with(b"git: 'restore' is not a git command.")
+        {
+            run_git_paths(git, layout, &["checkout"], &pathspecs, &verify_write)?
+        } else {
+            output
+        };
+        match output.code() {
+            Some(0) => {}
+            Some(_) => return Err(Failure::ChangesUpdateFailed(git_failure_message(output))),
+            None => return Err(Failure::ChangesUpdateOutcomeUnknown),
+        }
+    }
+    for path in delete {
+        let expected = expected.get(path).copied().ok_or(Failure::Stale)?;
+        if Scope::inspect_at(&layout.root_directory, path)?.kind() != expected {
+            return Err(Failure::Stale);
+        }
+        verify_scope()?;
+        unlink_at(&layout.root_directory, path).map_err(|error| {
+            Failure::ChangesUpdateFailed(format!("could not delete {}: {error}", path.display()))
+        })?;
+    }
+    Ok(())
+}
+
+fn unlink_at(root: &File, path: &Path) -> io::Result<()> {
+    let mut directory = root.try_clone()?;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let name = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if parts.peek().is_some() {
+            directory = open_at(&directory, &name, libc::O_DIRECTORY)?;
+        } else {
+            // SAFETY: the pinned directory stays live for the call and the
+            // NUL-terminated name refers to the final path component.
+            let result = unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) };
+            return if result == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            };
+        }
+    }
+    Err(io::Error::from(io::ErrorKind::InvalidInput))
 }
 
 fn exact_index_pathspec(path: &Path) -> Vec<u8> {
@@ -3735,25 +3926,7 @@ impl IndexOperation {
         pathspecs: &[Vec<u8>],
         verify_write: impl Fn() -> Result<()>,
     ) -> Result<()> {
-        let run = |args: &[&str]| {
-            let mut command = layout.live_root_command(git);
-            command
-                .arg("--no-literal-pathspecs")
-                .args(args)
-                .arg("--")
-                .args(pathspecs.iter().map(|path| OsStr::from_bytes(path)));
-            verify_write()?;
-            git.run_write(&mut command, |error| match error.kind() {
-                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
-                    Failure::Unavailable(Unavailable::Git)
-                }
-                _ => Failure::ChangesUpdateFailed(format!("could not start Git: {error}")),
-            })
-            .map_err(|error| match error {
-                Failure::Unavailable(_) | Failure::ChangesUpdateFailed(_) => error,
-                _ => Failure::ChangesUpdateOutcomeUnknown,
-            })
-        };
+        let run = |args: &[&str]| run_git_paths(git, layout, args, pathspecs, &verify_write);
         let output = match self {
             Self::Stage => run(&["add", "-A", "--no-ignore-errors"])?,
             // Without an explicit HEAD, path-limited reset uses the empty tree
@@ -3772,6 +3945,7 @@ impl IndexOperation {
                     output
                 }
             }
+            Self::Revert => unreachable!(),
         };
         match output.code() {
             Some(0) => Ok(()),
@@ -3779,6 +3953,32 @@ impl IndexOperation {
             None => Err(Failure::ChangesUpdateOutcomeUnknown),
         }
     }
+}
+
+fn run_git_paths(
+    git: Git,
+    layout: &RepoLayout,
+    args: &[&str],
+    pathspecs: &[Vec<u8>],
+    verify_write: impl Fn() -> Result<()>,
+) -> Result<GitOutput> {
+    let mut command = layout.live_root_command(git);
+    command
+        .arg("--no-literal-pathspecs")
+        .args(args)
+        .arg("--")
+        .args(pathspecs.iter().map(|path| OsStr::from_bytes(path)));
+    verify_write()?;
+    git.run_write(&mut command, |error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+            Failure::Unavailable(Unavailable::Git)
+        }
+        _ => Failure::ChangesUpdateFailed(format!("could not start Git: {error}")),
+    })
+    .map_err(|error| match error {
+        Failure::Unavailable(_) | Failure::ChangesUpdateFailed(_) => error,
+        _ => Failure::ChangesUpdateOutcomeUnknown,
+    })
 }
 
 struct SyncTarget {

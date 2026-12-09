@@ -1808,10 +1808,16 @@ button:active:not(:disabled) { filter:brightness(.96); }
   display:flex; align-items:center; gap:6px; margin:0; padding:7px 14px 0;
   color:var(--dim); font-size:12px; font-weight:600;
 }
-.changes-stage-head, .changes-stage-row {
+.changes-stage-head {
   position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center;
+  gap:4px 6px; padding:4px 11px 0;
 }
-.changes-stage-head { gap:4px 6px; padding:4px 11px 0; }
+/* Rows keep file, revert, and index action on one line: each action owns a
+   trailing track sized to its content instead of stretching the row. */
+.changes-stage-row {
+  position:relative; display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center;
+  gap:3px 4px;
+}
 .changes-stage-head h4 { padding:0; }
 .changes-stage-toggle > .changes-count { min-inline-size:24px; text-align:center; }
 .changes-stage-head .changes-stage-limit { grid-column:1 / -1; margin:0; font-size:11px; }
@@ -1824,7 +1830,6 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-stage-arrow { flex:none; display:grid; place-items:center; width:12px; height:12px; color:var(--fg); }
 .changes-stage-arrow::before { content:""; width:0; height:0; border-top:5px solid transparent; border-bottom:5px solid transparent; border-left:8px solid currentColor; }
 .changes-stage-toggle[aria-expanded="true"] .changes-stage-arrow::before { transform:rotate(90deg); }
-.changes-stage-row { gap:3px; }
 .changes-stage-row .changes-file { gap:5px; padding-inline:4px; }
 /* Share the leading badge or count slot without moving labels or losing touch and Tab targets. */
 .changes-stage-check {
@@ -1841,6 +1846,20 @@ button:active:not(:disabled) { filter:brightness(.96); }
 .changes-stage-row:focus-within, .changes-stage-head:focus-within { --changes-stage-pick:1; }
 .changes-stage-row .changes-badge, .changes-stage-head .changes-count { opacity:calc(1 - var(--changes-stage-pick, 0)); }
 .changes-stage-action { min-height:30px; padding:0 6px; border-radius:6px; font-size:12px; white-space:nowrap; }
+.changes-stage-row > .changes-stage-action {
+  min-width:0; min-height:26px; padding:0 9px; border:1px solid var(--line-2); border-radius:999px;
+  background:transparent; color:var(--acc-soft); font-size:11px;
+}
+.changes-stage-row > .changes-stage-action:not(:disabled):hover,
+.changes-stage-row > .changes-stage-action:focus-visible {
+  border-color:var(--acc-soft); background:var(--surface-2); color:var(--fg);
+}
+.changes-stage-row > .changes-stage-revert {
+  min-width:26px; min-height:26px; padding:0; border:1px solid transparent; border-radius:999px;
+  background:transparent; color:var(--dim); font-size:15px; line-height:1;
+}
+.changes-stage-row > .changes-stage-revert:not(:disabled):hover,
+.changes-stage-row > .changes-stage-revert:focus-visible { background:var(--surface-2); color:var(--err); }
 @media (any-hover:hover) {
   .changes-stage-row:hover, .changes-stage-head:hover { --changes-stage-pick:1; }
 }
@@ -1964,6 +1983,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   .changes-refresh-label { display:none; }
   .changes-sync-label { display:none; }
   .changes-stage-action, .changes-stage-toggle, #changes-directory-nav .changes-control { min-height:36px; }
+  .changes-stage-row > .changes-stage-action, .changes-stage-row > .changes-stage-revert { min-height:32px; }
   #changes-body { grid-template-columns:minmax(0,1fr); }
   #changes-listpane { border-right:0; }
   #changes-scope, #changes-scope-search, #changes-scope-options button, #changes-compare { min-height:44px; font-size:16px; }
@@ -1991,10 +2011,10 @@ button:active:not(:disabled) { filter:brightness(.96); }
   background:color-mix(in srgb, var(--changes-side) 16%, transparent);
   color:var(--changes-side); font-size:11px; font-weight:700;
 }
-#changes-file-groups > .changes-file-group[data-side] .changes-stage-action {
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-head .changes-stage-action {
   border-color:var(--changes-side); background:var(--surface-2); color:var(--fg); font-weight:600;
 }
-#changes-file-groups > .changes-file-group[data-side] .changes-stage-action:not(:disabled):hover {
+#changes-file-groups > .changes-file-group[data-side] .changes-stage-head .changes-stage-action:not(:disabled):hover {
   background:var(--changes-side); color:var(--bg);
 }
 </style>
@@ -4004,8 +4024,22 @@ function renderChangesFileRows(view, files, target) {
       check.className = "changes-stage-check";
       check.title = statusLabel;
       check.setAttribute("aria-label", `Select ${group.section} file: ${file.path}`);
+      // A checkbox has no native range gesture, so a Shift-held click records
+      // the intent and the committed `change` event applies the range. The
+      // range cannot be applied while the click default is still pending: the
+      // browser settles the box after the handler, which would undo a
+      // selection written there.
+      check.onclick = (event) => {
+        view.shiftStageClick = event.shiftKey ? { side: file.side, key: changesStageSelectionKey(file) } : null;
+      };
       check.onchange = () => {
+        const pending = view.shiftStageClick;
+        view.shiftStageClick = null;
         if (!currentChangesView(view) || !changesStageReady(view) || !rows.has(file)) return;
+        if (pending?.side === file.side && pending?.key === changesStageSelectionKey(file)) {
+          extendChangesStageRange(view, file, check.checked);
+          return;
+        }
         setChangesStageRowSelection(view, file, check.checked);
       };
       action.type = "button";
@@ -4013,9 +4047,23 @@ function renderChangesFileRows(view, files, target) {
       action.textContent = group.label;
       action.setAttribute("aria-label", `${group.label} ${file.path}`);
       action.onclick = () => submitChangesStage(view, file.side, file);
-      rows.set(file, { row, check, action });
+      const revert = file.side === "worktree" ? document.createElement("button") : null;
+      if (revert) {
+        const deleting = file.untracked === true;
+        revert.type = "button";
+        revert.className = "changes-control changes-stage-revert";
+        revert.title = deleting ? "Delete untracked file" : "Discard unstaged changes";
+        revert.setAttribute("aria-label", `${deleting ? "Delete" : "Revert"} ${file.path}`);
+        // Text glyphs: dynamic SVG markup is not allowed to pass through
+        // innerHTML in this panel, and it must stay plain text.
+        revert.textContent = deleting ? "\u{1F5D1}" : "\u21BA";
+        revert.onclick = () => submitChangesRevert(view, file);
+      }
+      rows.set(file, { row, check, action, revert });
       item.className = "changes-stage-row";
-      item.append(check, row, action);
+      item.append(check, row);
+      if (revert) item.appendChild(revert);
+      item.appendChild(action);
     } else {
       row.onclick = () => selectChangesFile(view, file);
       item.appendChild(row);
@@ -4041,6 +4089,22 @@ function setChangesStageRowSelection(view, file, checked) {
   view.stageAnchor = { side: file.side, key };
   syncChangesStageControls(view);
 }
+// Shift-select sets every row between the anchor and the clicked row, both
+// included, to the state the clicked row just took.
+function extendChangesStageRange(view, file, checked) {
+  const { rows, selected } = view.stageGroups.get(file.side), anchor = view.stageAnchor;
+  const keys = [...rows.keys()].map(changesStageSelectionKey);
+  const start = anchor?.side === file.side ? keys.indexOf(anchor.key) : -1;
+  const end = keys.indexOf(changesStageSelectionKey(file));
+  if (start < 0 || end < 0) {
+    if (start < 0) clearChangesStageSelection(view, file.side);
+    setChangesStageRowSelection(view, file, checked);
+    return;
+  }
+  selected.clear();
+  if (checked) for (const key of keys.slice(Math.min(start, end), Math.max(start, end) + 1)) selected.add(key);
+  syncChangesStageControls(view);
+}
 function activateChangesStageRow(view, file, { shiftKey, metaKey, ctrlKey }) {
   if (!currentChangesView(view) || changesHistoryPending) return;
   const toggle = metaKey || ctrlKey;
@@ -4052,14 +4116,8 @@ function activateChangesStageRow(view, file, { shiftKey, metaKey, ctrlKey }) {
   const { rows, selected } = view.stageGroups.get(file.side), anchor = view.stageAnchor;
   if (!rows.has(file)) return;
   if (shiftKey && anchor?.side === file.side) {
-    const keys = [...rows.keys()].map(changesStageSelectionKey);
-    const start = keys.indexOf(anchor.key), end = keys.indexOf(changesStageSelectionKey(file));
-    if (start >= 0) {
-      selected.clear();
-      for (const key of keys.slice(Math.min(start, end), Math.max(start, end) + 1)) selected.add(key);
-      syncChangesStageControls(view);
-      return;
-    }
+    extendChangesStageRange(view, file, true);
+    return;
   }
   if (!shiftKey && toggle) return setChangesStageRowSelection(view, file, !selected.has(changesStageSelectionKey(file)));
   clearChangesStageSelection(view);
@@ -4081,10 +4139,11 @@ function syncChangesStageControls(view) {
     apply.setAttribute("aria-label", `${label} selected ${section} files (${count} selected)`);
     changesText("changes-" + section + "-selection-limit", overLimit
       ? `Select at most ${CHANGES_STAGE_BATCH_LIMIT} files at once. ${count} selected.` : "");
-    for (const [file, { row, check, action }] of rows) {
+    for (const [file, { row, check, action, revert }] of rows) {
       check.checked = selected.has(changesStageSelectionKey(file));
       row.dataset.stageSelected = String(check.checked);
       check.disabled = action.disabled = !ready;
+      if (revert) revert.disabled = !ready;
     }
   }
 }
@@ -4104,23 +4163,36 @@ function setChangesStageNotice(text, error = false) {
 function changesStageScope(view) {
   return view.scope?.current === false ? view.scope.id : null;
 }
-async function submitChangesStage(view, side, file = null) {
+async function submitChangesStage(view, side, file = null, overrideAction = null) {
   if (!currentChangesView(view) || !changesStageReady(view)) return;
-  const { action } = changesStageGroups.get(side), { selected, rows } = view.stageGroups.get(side);
+  const group = changesStageGroups.get(side);
+  if (!group) return;
+  const action = overrideAction || group.action, { selected, rows } = view.stageGroups.get(side);
   if (file && !rows.has(file)) return;
-  const targets = file ? [file] : [...rows.keys()].filter((row) => selected.has(changesStageSelectionKey(row)));
-  if (!targets.length || targets.length > CHANGES_STAGE_BATCH_LIMIT) return;
+  // A row action inside a multi-row selection applies to the whole selection,
+  // matching the group's batch button; a row outside the selection stays a
+  // single-file action so one row remains addressable without clearing first.
+  const targets = file
+    ? (selected.has(changesStageSelectionKey(file)) && selected.size > 1
+      ? [...rows.keys()].filter((row) => selected.has(changesStageSelectionKey(row)))
+      : [file])
+    : [...rows.keys()].filter((row) => selected.has(changesStageSelectionKey(row)));
+  if (!targets.length) return;
+  if (targets.length > CHANGES_STAGE_BATCH_LIMIT) {
+    setChangesStageNotice(`${group.label} at most ${CHANGES_STAGE_BATCH_LIMIT} files at once.`, true);
+    return;
+  }
   const ids = targets.map((row) => row.id);
 
   const snapshot = view.list, scope = view.scope?.id, dir = view.dir, scopeKey = changesStageScope(view);
   const scopePath = activeChangesScope(view)?.path;
   changesStageBusy = true;
   cancelChangesCommitPreparation(view);
-  if (document.activeElement?.closest(".changes-stage-action, .changes-stage-check")) {
+  if (document.activeElement?.closest(".changes-stage-action, .changes-stage-revert, .changes-stage-check")) {
     $("changes-refresh").focus({ preventScroll: true });
   }
   const staging = action === "stage";
-  setChangesStageNotice(staging ? "Staging files…" : "Unstaging files…");
+  setChangesStageNotice(action === "revert" ? "Reverting files…" : staging ? "Staging files…" : "Unstaging files…");
   syncChangesWriteControls(view);
   let inventory, failure;
   try {
@@ -4143,13 +4215,17 @@ async function submitChangesStage(view, side, file = null) {
     (!scopePath || !activePath || scopePath === activePath);
   const conflict = failure?.status === 409;
   const stale = conflict && (!failure.code || failure.code === "changes_stale" || failure.code === "stale_revision");
+  // A revert applies rows one by one, so a server or transport failure can land
+  // after some rows were already discarded; the old list is then wrong even
+  // though the request never returned an inventory.
+  const partialRevert = !inventory && action === "revert" && (!failure?.status || failure.status >= 500);
   if (active === view) {
     if (sameTarget && !inventory) {
       setChangesStageNotice(stale ? "The working tree changed. Review the file list before retrying."
         : `Could not ${action} files. ${failure?.message || "Request failed."}`, !stale);
     } else setChangesStageNotice("");
   }
-  if (sameTarget && (inventory || conflict)) {
+  if (sameTarget && (inventory || conflict || partialRevert)) {
     if (inventory) clearChangesStageSelection(active, side);
     if (inventory && active === view && active.list === snapshot) {
       abortChangesRequest(active);
@@ -4159,6 +4235,44 @@ async function submitChangesStage(view, side, file = null) {
     return loadChanges(active, !!active.scopesRequest);
   }
   syncChangesWriteControls(active);
+}
+function submitChangesRevert(view, file) {
+  if (!currentChangesView(view) || !changesStageReady(view)) return;
+  // Only a row currently in the worktree group can be reverted; a staged row
+  // has its own Unstage action and must not be discarded from here.
+  const group = view.stageGroups.get("worktree");
+  const rows = group?.rows;
+  if (!rows?.has(file)) return;
+  // Reverting a row inside a multi-row selection applies to the whole
+  // selection, matching the batch Add/Unstage buttons; a click on a row
+  // outside the selection stays a single-file action.
+  const selected = group.selected, key = changesStageSelectionKey(file);
+  const batch = selected.has(key) && selected.size > 1
+    ? [...rows.keys()].filter((row) => selected.has(changesStageSelectionKey(row)))
+    : [file];
+  if (!batch.length) return;
+  if (batch.length > CHANGES_STAGE_BATCH_LIMIT) {
+    setChangesStageNotice(`Revert at most ${CHANGES_STAGE_BATCH_LIMIT} files at once.`, true);
+    return;
+  }
+  if (!window.confirm(changesRevertQuestion(batch))) return;
+  // A batch request targets every selected row of the side; the single-file
+  // path passes the clicked row so the server resolves exactly one path.
+  return submitChangesStage(view, "worktree", batch.length === 1 ? file : null, "revert");
+}
+function changesRevertQuestion(files) {
+  if (files.length === 1) {
+    const file = files[0];
+    return file.untracked === true
+      ? `Delete untracked file ${file.path}? This cannot be undone.`
+      : `Discard unstaged changes to ${file.path}? This cannot be undone.`;
+  }
+  const deletes = files.filter((file) => file.untracked === true).length;
+  const discards = files.length - deletes;
+  const parts = [];
+  if (deletes) parts.push(`delete ${deletes} untracked file${deletes === 1 ? "" : "s"}`);
+  if (discards) parts.push(`discard unstaged changes to ${discards} tracked file${discards === 1 ? "" : "s"}`);
+  return `Revert ${files.length} selected files? This will ${parts.join(" and ")}. This cannot be undone.`;
 }
 function renderChangesSelection(view) {
   for (const [file, row] of view.rows) row.setAttribute("aria-current", String(view.file === file));
@@ -6595,8 +6709,8 @@ function renderMarkdown(src, allowPreviews) {
     if (pipes[pipes.length - 1] === source.length - 1) cells.pop();
     return cells;
   };
-  const lightTableAt = (index) => {
-    if (!lightTables || index + 1 >= lines.length) return null;
+  const pipeTableAt = (index) => {
+    if (!lines[index + 1]?.includes("|")) return null;
     // Keep ambiguous framed blocks intact instead of inferring a new header
     // partway through one. The existing explicit delimiter branch still owns
     // its legacy grammar at those positions.
@@ -6604,15 +6718,15 @@ function renderMarkdown(src, allowPreviews) {
     const header = pipeCells(lines[index]), delimiter = pipeCells(lines[index + 1]);
     if (!header?.length || !delimiter || delimiter.length !== header.length
       || !delimiter.every((cell) => /^:?-{3,}:?$/.test(cell))) return null;
-    const align = delimiter.map((cell) => cell.startsWith(":")
-      ? (cell.endsWith(":") ? "center" : "left") : (cell.endsWith(":") ? "right" : ""));
+    const align = lightTables ? delimiter.map((cell) => cell.startsWith(":")
+      ? (cell.endsWith(":") ? "center" : "left") : (cell.endsWith(":") ? "right" : "")) : [];
     const rows = [];
     let end = index + 2;
     for (; end < lines.length; end++) {
       const row = pipeCells(lines[end]);
       if (!row || /^\s*(?:`{3,}|~{3,}|>|[-*+]\s|\d{1,3}[.)]\s|#{1,6}\s)/.test(lines[end])) break;
-      // GFM keeps the header's column count for short and overfull body rows.
-      rows.push(Array.from({ length: header.length }, (_, column) => row[column] || ""));
+      // Desktop light keeps the header's column count for short and overfull rows.
+      rows.push(lightTables ? Array.from({ length: header.length }, (_, column) => row[column] || "") : row);
     }
     return { header, rows, align, end };
   };
@@ -6728,7 +6842,7 @@ function renderMarkdown(src, allowPreviews) {
       out.push("<blockquote>" + quoted.map(inline).join("<br>") + "</blockquote>");
       continue;
     }
-    const table = lightTableAt(i);
+    const table = pipeTableAt(i);
     const inferred = table || implicitTableAt(i);
     if (inferred || (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|[\s:|-]+\|\s*$/.test(lines[i + 1]))) {
       flushText();
@@ -6738,7 +6852,7 @@ function renderMarkdown(src, allowPreviews) {
         rows = inferred.rows;
         i = inferred.end;
       } else {
-        const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+        const cells = (line) => pipeCells(line) ?? [line.trim()];
         ths = cells(line);
         i += 2; // the delimiter row is markup, not content
         rows = [];
@@ -6799,7 +6913,7 @@ function renderMarkdown(src, allowPreviews) {
           i = closed ? end : end - 1;
           continue;
         }
-        if (lightTableAt(i) || (compactEdges && implicitTableAt(i))) break;
+        if ((lightTables && pipeTableAt(i)) || (compactEdges && implicitTableAt(i))) break;
         run.push(inline(cont[2]));
       }
       flushRun();
@@ -8616,6 +8730,19 @@ function formatElapsed(ms) {
   if (hours) return hours + ":" + String(minutes).padStart(2, "0") + ":" + seconds;
   return minutes + ":" + seconds;
 }
+// The Processing strip measures the running turn, which may predate this page.
+// Remember the newest user input per session so a reattached stream can count
+// from the input that opened the turn instead of from its own mount time.
+const userInputStarts = new Map();
+function noteUserInputStart(sid, ms) {
+  if (!sid || typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return;
+  const known = userInputStarts.get(sid);
+  if (known === undefined || ms > known) userInputStarts.set(sid, ms);
+}
+function userInputStartOf(sid) {
+  const ms = sid ? userInputStarts.get(sid) : undefined;
+  return typeof ms === "number" && Number.isFinite(ms) ? ms : null;
+}
 function baseNameOf(p) {
   const parts = String(p).split("/");
   return parts[parts.length - 1] || String(p);
@@ -9607,7 +9734,23 @@ function executionGroupsFor(parent, stored = false) {
   const generation = parent._transcriptGeneration || 0;
   if (parent._executionGroups?.generation === generation) return parent._executionGroups;
   let slots = [], wrappers = [], folds = new Map(), lastPlan = [];
+  // Original positions of cards this view borrowed into a group outside it.
+  // They outlive a restore, so a replaced group can never strand a card in a
+  // detached body: every borrowed card comes home before the next build.
+  const homes = new Map();
+  let continuation = null;
   const current = () => generation === (parent._transcriptGeneration || 0);
+  const within = (node) => {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === parent) return true;
+    return false;
+  };
+  const recordHome = (node) => {
+    if (homes.has(node)) return homes.get(node);
+    const home = { owner: node.parentNode, before: node.nextElementSibling };
+    homes.set(node, home);
+    slots.push({ node, ...home });
+    return home;
+  };
   const restore = () => {
     if (!current()) return;
     if (stored && folds.size && typeof foldOpenState !== "undefined") {
@@ -9628,19 +9771,83 @@ function executionGroupsFor(parent, stored = false) {
       }
       return null;
     };
-    for (const { node, owner, before } of slots.slice().reverse()) owner.insertBefore(node, refIn(before, owner));
-    for (const fold of folds.values()) fold.box.remove();
+    for (const slot of slots.slice().reverse()) {
+      const home = within(slot.owner) ? slot : homes.get(slot.node);
+      const owner = home && within(home.owner) ? home.owner : parent;
+      owner.insertBefore(slot.node, refIn(home?.owner === owner ? home.before : null, owner));
+      slot.node._seamHome = null;
+      // The card is home again, so the next sync must consider it for folding;
+      // leaving it marked borrowed made visit() skip it forever.
+      slot.node._seamBorrowed = false;
+    }
+    if (continuation) {
+      // Borrowed cards leave the shared group before it can be rebuilt, so the
+      // header reflects the history cards that remain.
+      const { box, body } = continuation;
+      continuation = null;
+      const summary = box.querySelector("summary");
+      if (summary) summary.textContent = "Completed execution · " + body.children.length;
+    }
+    for (const fold of folds.values()) {
+      // A group may hold cards borrowed from a recovered turn. Send them home
+      // before the group goes away, so a replacement cannot drop them.
+      for (const node of Array.from(fold.body?.children || [])) {
+        node._seamHome?.();
+        node._seamBorrowed = false;
+      }
+      fold.box.remove();
+    }
     for (const wrapper of wrappers) wrapper.classList.remove("execution-empty");
     slots = []; wrappers = []; lastPlan = [];
   };
+  // A recovered turn is mounted after canonical history, so the turn's
+  // persisted prefix can end in a completed execution group outside `parent`.
+  // Continue that group instead of opening a second one at the reload seam.
+  // Re-resolve it on every sync; a rebuilt prefix must never be addressed
+  // through a stale node.
+  const groupTarget = (box) => {
+    const body = box.querySelector(".execution-items");
+    return body?.children.length ? { box, body } : null;
+  };
+  const continuationTarget = () => {
+    if (stored || !parent.classList?.contains("recovered")) return null;
+    let previous = parent.previousElementSibling;
+    while (previous) {
+      // Hidden replay rows and wrappers whose only card a group swallowed are
+      // not turn boundaries. A task row's group can sit inside its wrapper,
+      // because the first folded record keeps its own parent.
+      if (previous.hidden || previous.classList.contains("execution-empty")) {
+        previous = previous.previousElementSibling;
+        continue;
+      }
+      if (previous.classList.contains("execution-group")) return groupTarget(previous);
+      const nested = previous.classList.contains("turn") ? previous.querySelector(".execution-group") : null;
+      return nested ? groupTarget(nested) : null;
+    }
+    return null;
+  };
   const sync = (latestProgress = null) => {
     if (!current()) return;
+    const target = continuationTarget();
+    const priorTarget = continuation?.box || null;
+    let carried = null;
+    if (!stored && continuation) {
+      if (target && target.box === continuation.box && target.body === continuation.body
+        && continuation.nodes.every((node) => node.parentNode === target.body)) carried = continuation;
+      // A history reload restores its own slots and removes the old group while
+      // borrowed cards are still inside it. Re-home them before reading the
+      // box so this sync can rebuild and merge into the replacement group.
+      else restore();
+    }
     const units = [];
+    // Borrowed cards stay logically at the start of the recovered turn even
+    // though they currently sit in the shared group outside this box.
+    if (carried) units.push(...carried.nodes);
     const visit = (owner) => {
       for (const node of Array.from(owner.children)) {
         // Hidden replay answers stay mounted for history reconciliation, but
         // they are not transcript separators; fold across them.
-        if (node.hidden) continue;
+        if (node.hidden || node._seamBorrowed) continue;
         if (node.classList.contains("execution-group")) {
           visit(node.querySelector(".execution-items"));
         } else if (node.classList.contains("turn") && (!stored || node.dataset.canonicalKey !== undefined)) {
@@ -9687,7 +9894,11 @@ function executionGroupsFor(parent, stored = false) {
       && (grouped(node) || !expanded(node))
       && (node._taskResult?.busy !== true || node._executionSettled === "true");
     const plan = units.map((node) => ({ node, fold: eligible(node) }));
-    if (plan.length === lastPlan.length && plan.every((item, i) => item.node === lastPlan[i].node && item.fold === lastPlan[i].fold)) return;
+    if (plan.length === lastPlan.length && plan.every((item, i) => item.node === lastPlan[i].node && item.fold === lastPlan[i].fold)
+      && (target?.box || null) === priorTarget) {
+      if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
+      return;
+    }
     // Eligibility is a property of the tree before restore() re-homes grouped
     // records, so the rebuild must follow this plan rather than re-test the DOM.
     const folding = new Set(units.filter((node, i) => plan[i].fold));
@@ -9735,49 +9946,142 @@ function executionGroupsFor(parent, stored = false) {
     };
     collectWrappers(parent);
     const used = new Map();
-    let fold = null;
+    let fold = null, continued = null, continuedNodes = [];
     for (const node of units) {
       if (!folding.has(node)) { fold = null; continue; }
       if (!fold) {
-        const inner = node.querySelector("details");
-        const key = "execution:" + (stored ? sessionId + "\n" : "") + (inner?.dataset.foldKey || node.dataset.canonicalKey);
-        fold = folds.get(key);
-        if (!fold) {
-          fold = addFold("Completed execution", "", parent, stored ? null : key);
-          fold.box.classList.add("execution-group");
-          fold.body.className = "turn execution-items";
-          const { box, body } = fold;
-          const details = box.querySelector("details");
-          // Only the outer padding and gaps belong to this shortcut. Inner
-          // cards keep their own disclosures, controls and text selection.
-          box.addEventListener("dblclick", (event) => {
-            if (!details.open || (event.target !== box && event.target !== details && event.target !== body)) return;
-            event.preventDefault();
-            event.stopPropagation();
-            details.open = false;
-          });
-          if (stored && typeof bindStoredFold === "function") bindStoredFold(details, key);
+        // Only a run that starts at the very beginning of the recovered turn
+        // continues the preceding group; any answer, pending card or other
+        // record before it is a real separator.
+        const external = target && node === units[0] ? target : null;
+        if (external) {
+          fold = external;
+          continued = external;
+        } else {
+          const inner = node.querySelector("details");
+          const key = "execution:" + (stored ? sessionId + "\n" : "") + (inner?.dataset.foldKey || node.dataset.canonicalKey);
+          fold = folds.get(key);
+          if (!fold) {
+            fold = addFold("Completed execution", "", parent, stored ? null : key);
+            fold.box.classList.add("execution-group");
+            fold.body.className = "turn execution-items";
+            const { box, body } = fold;
+            const details = box.querySelector("details");
+            // Only the outer padding and gaps belong to this shortcut. Inner
+            // cards keep their own disclosures, controls and text selection.
+            box.addEventListener("dblclick", (event) => {
+              if (!details.open || (event.target !== box && event.target !== details && event.target !== body)) return;
+              event.preventDefault();
+              event.stopPropagation();
+              details.open = false;
+            });
+            if (stored && typeof bindStoredFold === "function") bindStoredFold(details, key);
+          }
+          used.set(key, fold);
+          node.parentNode.insertBefore(fold.box, node);
         }
-        used.set(key, fold);
-        node.parentNode.insertBefore(fold.box, node);
       }
-      slots.push({ node, owner: node.parentNode, before: node.nextElementSibling });
+      // A carried card already sits in the shared group, whose body is not a
+      // home. Remember its place in this view from the first borrow instead.
+      const home = within(node.parentNode) ? recordHome(node) : homes.get(node);
+      if (home) slots.push({ node, ...home });
+      node._seamBorrowed = fold === continued;
+      if (fold === continued) continuedNodes.push(node);
       fold.body.appendChild(node);
     }
     for (const fold of used.values()) fold.box.querySelector("summary").textContent = "Completed execution · " + fold.body.children.length;
+    if (continued) continued.box.querySelector("summary").textContent = "Completed execution · " + continued.body.children.length;
+    continuation = continued ? { box: continued.box, body: continued.body, nodes: continuedNodes } : null;
     folds = used;
     for (const wrapper of wrappers) if (!wrapper.children.length) wrapper.classList.add("execution-empty");
     lastPlan = plan;
     if (selected) selection.setBaseAndExtent(selected.anchorNode, selected.anchorOffset, selected.focusNode, selected.focusOffset);
     // Compensate a real collapse in the same paint. Repeated progress updates
     // leave the tree and scroll position untouched, including open disclosures.
+    if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
     if (!mounted) return;
     if (following) followOutput(true, root);
     else if (anchor) {
       root.scrollTop = top + (anchorBox(anchor).getBoundingClientRect?.().top ?? anchorTop) - anchorTop;
     } else root.scrollTop = top;
   };
-  return parent._executionGroups = { restore, sync, generation };
+  // `adopt` keeps a stored tail record's original place before a seam merge
+  // moves it, and `borrow` marks cards this view folded so the stored group
+  // can hand them back before it is rebuilt.
+  const adopt = (nodes) => { for (const node of nodes) recordHome(node); };
+  const borrow = (nodes) => nodes.forEach((node, i) => {
+    const home = homes.get(node) || { owner: parent, before: nodes[i + 1] || null };
+    homes.set(node, home);
+    if (!slots.some((slot) => slot.node === node)) slots.push({ node, ...home });
+    node._seamBorrowed = true;
+    node._seamHome = restore;
+  });
+  return parent._executionGroups = { restore, sync, adopt, borrow, generation };
+}
+// The stored pass and a recovered turn fold in separate DOM scopes, so a
+// reload can leave one completed run split in two. Once both scopes have
+// folded, absorb the stored tail that used to be the newest record into the
+// transcript group, then move the turn's own group into that same body. Runs
+// at the end of every execution sync, so no caller needs its own merge.
+function coalesceExecutionSeam(scope) {
+  const recoveredView = scope?.classList?.contains("recovered") ? scope : null;
+  const root = recoveredView?.parentNode || $("msgs");
+  const box = recoveredView || (root?.lastElementChild?.classList?.contains("recovered") ? root.lastElementChild : null);
+  if (!box || box.parentNode !== root) return;
+  const stored = executionGroupsFor(root, true);
+  const recovered = executionGroupsFor(box);
+  const groupOf = (node) => node?.classList?.contains("execution-group") ? node : null;
+  const bodyOf = (group) => group?.querySelector(".execution-items") || null;
+  const expanded = (node) => {
+    for (const details of node.querySelectorAll?.("details") || []) if (details.open) return true;
+    return false;
+  };
+  const settled = (node) => node._executionState === "completed"
+    && node._executionRunning !== "true"
+    && !node.classList.contains("pending")
+    && !node.hidden
+    && !expanded(node)
+    && (node._taskResult?.busy !== true || node._executionSettled === "true");
+  // Walk back over the stored tail: only completed records may join. Any other
+  // visible row (answer, pending card, running or expanded record) is a real
+  // turn boundary that ends the seam.
+  const tail = [];
+  let cursor = box.previousElementSibling, storedGroup = null;
+  while (cursor) {
+    if (cursor.hidden || cursor.classList.contains("execution-empty")) {
+      cursor = cursor.previousElementSibling;
+      continue;
+    }
+    const direct = groupOf(cursor);
+    if (direct) {
+      if (bodyOf(direct)?.children.length) { storedGroup = direct; break; }
+    }
+    const nested = cursor.classList.contains("turn") ? groupOf(cursor.querySelector(".execution-group")) : null;
+    if (nested) {
+      if (bodyOf(nested)?.children.length) { storedGroup = nested; break; }
+    }
+    if (!settled(cursor)) return;
+    tail.unshift(cursor);
+    cursor = cursor.previousElementSibling;
+  }
+  if (!storedGroup) return;
+  let recoveredGroup = null;
+  for (const child of box.children) {
+    recoveredGroup = groupOf(child) || (child.classList.contains("turn") ? groupOf(child.querySelector(".execution-group")) : null);
+    if (recoveredGroup) break;
+  }
+  const items = bodyOf(recoveredGroup), storedBody = bodyOf(storedGroup);
+  if (!items || !storedBody) return;
+  // Remember the places before moving: the stored pass owns the absorbed tail,
+  // the recovered pass owns the cards it folded, and both restore() paths must
+  // be able to put them back before this group is replaced.
+  stored.adopt(tail);
+  const moved = Array.from(items.children);
+  recovered.borrow(moved);
+  for (const node of tail) storedBody.appendChild(node);
+  for (const node of moved) storedBody.appendChild(node);
+  recoveredGroup.remove();
+  storedGroup.querySelector("summary").textContent = "Completed execution · " + storedBody.children.length;
 }
 function completeExecution(fold, parent) {
   fold.box.dataset.executionState = fold.box._executionState = "completed";
@@ -14615,7 +14919,14 @@ function attachLiveBox() {
   const displayed = displayedExecutionState();
   removeTranscriptPlaceholder(root);
   root.appendChild(box);
+  // A recovered turn can be detached while history rebuilds the prefix group,
+  // which takes its borrowed cards down with the old group. Put them back in
+  // the box before remounting producers, then re-resolve the seam now that the
+  // box follows the rebuilt history again.
+  const recovered = box.classList?.contains("recovered") ? executionGroupsFor(box) : null;
+  recovered?.restore();
   restoreDisplayedSources(box);
+  recovered?.sync();
   const next = displayedExecutionState();
   if (displayed.sessionId !== sessionId || displayed.base !== executionBase()
       || displayed.taskBusy !== next.taskBusy || displayed.taskStates.size !== next.taskStates.size
@@ -15211,6 +15522,10 @@ function attachUserRewind(d, text, activate) {
 }
 function addUserBubble(text, index, parent, timeSource = null) {
   const sideNote = timeSource && sideNoteInfo(timeSource);
+  if (timeSource && !sideNote && typeof noteUserInputStart === "function" && typeof sessionId === "string"
+    && !isRuntimeSyntheticUser(timeSource)) {
+    noteUserInputStart(sessionId, messageTimestampOf(timeSource));
+  }
   const d = addMsg("user", sideNote ? sideNoteText(timeSource) : text,
     sideNote ? "user side-note" : "user rewindable", parent, timeSource);
   d.dataset.historyIndex = String(index);
@@ -15242,6 +15557,7 @@ function findUserHistoryIndex(messages, histTotal, prompt, minIndex) {
   return null;
 }
 function addLiveUserBubble(text, prompt, targetSession, minIndex) {
+  if (typeof noteUserInputStart === "function") noteUserInputStart(targetSession, Date.now());
   const d = addMsg("user", text, "user rewindable");
   return attachUserRewind(d, text, async () => {
     try {
@@ -15338,6 +15654,10 @@ async function rewindTo(index, preview, targetSession = sessionId) {
   const short = preview.length > 80 ? preview.slice(0, 79) + "…" : preview;
   if (!(await askRewind(short))) return;
   if (targetBase !== executionBase()) return;
+  // The server stops any turn still running for this session before it
+  // truncates, so the response can trail the click; keep the status line
+  // showing the request instead of leaving the button apparently dead.
+  note("正在撤回…", { visible: true });
   try {
     const res = await (await api("/sessions/" + targetSession + "/rewind", {
       method: "POST", body: JSON.stringify({ message_index: index }),
@@ -15673,7 +15993,15 @@ function recoveredProgressView(sid = sessionId) {
   const answerBubbles = [bubble];
   const outputRate = createOutputRateCounter();
   const thinkingRates = createThinkingRateRecorder(sid, () => paintPhase());
-  const clockStart = Date.now();
+  // This view attaches to a turn that may already be running, so the elapsed
+  // clock counts from the user input that opened it. The anchor can arrive with
+  // the history render after this view mounts, so read it on every paint
+  // instead of freezing mount time.
+  const attachedAt = Date.now();
+  const turnStartedAt = () => {
+    const input = typeof userInputStartOf === "function" ? userInputStartOf(sid) : null;
+    return input === null ? attachedAt : Math.min(input, attachedAt);
+  };
   let think = null;
   let thinking = "";
   let answer = "";
@@ -15784,7 +16112,7 @@ function recoveredProgressView(sid = sessionId) {
     const rate = tokenRate || (measured ? "output " + measured : "") || lastOutputRate;
     const counts = statusRateText((isPhoneLayout() && think && thinkRate ? "reasoning " + thinkRate : rate)
       || (outputRate.counts() ? "output " + outputRate.counts() : ""));
-    phaseBubble.textContent = activity.label() + (counts ? " · " + counts : "") + " · " + formatElapsed(Date.now() - clockStart);
+    phaseBubble.textContent = activity.label() + (counts ? " · " + counts : "") + " · " + formatElapsed(Date.now() - turnStartedAt());
   };
   // The retained tail arrives as a burst, and a markdown paint per delta would
   // render the whole answer once per event. State still updates per event in

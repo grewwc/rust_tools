@@ -56,11 +56,20 @@ pub(super) fn current_task_parent_progress(os: &mut dyn Kernel, task_id: &str) -
     // never acquire the kernel mutex again. The progress registry only supplies a cloned slot;
     // its lock is released before the slot consumes the checkpoint revision for this response.
     let slot = task_progress_slot(task_id)?;
-    let pending = with_task_entry(task_id, |entry| (entry.pid, entry.result_channel_id))
-        .is_some_and(|(pid, channel)| {
-            read_task_result(os, channel, false).is_ok_and(|result| result.is_none())
-                && is_task_pending(os, pid).unwrap_or(false)
-        });
+    let (pid, channel, undispatched) = with_task_entry(task_id, |entry| {
+        (
+            entry.pid,
+            entry.result_channel_id,
+            entry.dispatched_at.is_none(),
+        )
+    })?;
+    // A task that has not been dispatched has no progress to report; its fresh
+    // `starting` slot must not read as a running task that has gone quiet.
+    if undispatched {
+        return None;
+    }
+    let pending = read_task_result(os, channel, false).is_ok_and(|result| result.is_none())
+        && is_task_pending(os, pid).unwrap_or(false);
     let snapshot =
         crate::ai::driver::runtime_ctx::take_subagent_parent_progress_snapshot(&slot, pending)?;
     let value = snapshot.display();
@@ -277,6 +286,7 @@ mod tests {
                 abort_handle: None,
                 cancel_stream: Arc::new(AtomicBool::new(false)),
                 started_at: Instant::now(),
+                dispatched_at: Some(Instant::now()),
                 last_progress_notification_at: None,
                 last_progress_persisted_at: None,
             },

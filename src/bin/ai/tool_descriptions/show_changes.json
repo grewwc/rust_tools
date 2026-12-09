@@ -1,6 +1,6 @@
 {
   "name": "show_changes",
-  "description": "Summarize recorded session mutations or use `mode=history` for a paged timeline. `changed_files` counts mutation groups; `changed_paths` also lists Git inventory paths when enabled. Only `path` filters Git inventory. Time, sequence, turn, and task filters apply only to mutation records and suppress the Git diff fallback. Git inventory describes the current workspace, not evidence within a time window. Command checks cover the recorded command scope, not semantic correctness; use `verification_details` for provenance and evidence locators.",
+  "description": "Summarize recorded session mutations or use `mode=history` for a paged timeline. `changed_files` counts mutation groups; `changed_paths` also lists Git inventory paths when enabled. Time, sequence, turn, and task filters apply only to mutation records. Git inventory describes the current workspace, not evidence within a time window. Command checks cover the recorded command scope, not semantic correctness; use `verification_details` for provenance and evidence locators.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -72,7 +72,7 @@
       },
       "verification_details": {
         "type": "boolean",
-        "description": "Include whole latest command observations with revision coverage, status, origin/poll call IDs and evidence locators (default false). Defaults to 8 checks and 8192 bytes per page; checks_page reports shown/total counts and the next page."
+        "description": "Include whole latest command observations with revision coverage, status, origin/poll call IDs and evidence locators (default false). checks_page reports shown/total counts and the next page."
       },
       "verification_offset": {
         "type": "integer",

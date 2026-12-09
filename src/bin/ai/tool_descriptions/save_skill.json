@@ -56,7 +56,7 @@
       },
       "file_name": {
         "type": "string",
-        "description": "Optional output filename for simple single-file mode (forces .skill suffix, sanitized). In package mode this field is IGNORED — directory name is derived from `name` via safe_skill_dir_name; do not rely on file_name to name the package directory."
+        "description": "Optional output filename for simple single-file mode (forces .skill suffix, sanitized). In package mode this field is ignored; the directory name is derived from `name`."
       },
       "overwrite": {
         "type": "boolean",

@@ -305,6 +305,10 @@ pub(crate) struct AsyncTaskEntry {
     pub(crate) cancel_stream: Arc<AtomicBool>,
     /// Start instant used for elapsed-time reporting and the subagent wall-clock cap.
     pub(crate) started_at: Instant,
+    /// When a runner first began executing this task. `None` means the task is
+    /// still queued: it has no runner and no progress, so status displays must
+    /// not present it as a running task that stopped making progress.
+    pub(crate) dispatched_at: Option<Instant>,
     pub(crate) last_progress_notification_at: Option<Instant>,
     pub(crate) last_progress_persisted_at: Option<Instant>,
 }

@@ -102,6 +102,174 @@ fn find_matching_shell_paren(command: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
+/// Whether the `{` at `open_idx` is a standalone shell word that opens a
+/// command group. `${VAR}`, brace expansions such as `{1..3}`, and the `{}`
+/// placeholder are not command groups.
+fn brace_starts_command_group(command: &str, open_idx: usize) -> bool {
+    let bytes = command.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return false;
+    }
+    let opens_word = open_idx == 0
+        || bytes[open_idx - 1].is_ascii_whitespace()
+        || matches!(bytes[open_idx - 1], b';' | b'|' | b'&' | b'(');
+    opens_word
+        && bytes
+            .get(open_idx + 1)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b';')
+}
+
+/// Whether the `}` at `close_idx` is a standalone shell word that can close a
+/// command group rather than part of an expansion or a placeholder.
+fn brace_is_standalone_close(command: &str, close_idx: usize) -> bool {
+    let bytes = command.as_bytes();
+    if bytes.get(close_idx) != Some(&b'}') {
+        return false;
+    }
+    let starts_word = close_idx == 0
+        || bytes[close_idx - 1].is_ascii_whitespace()
+        || matches!(bytes[close_idx - 1], b';' | b'|' | b'&' | b'(');
+    let ends_word = match bytes.get(close_idx + 1) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || matches!(b, b';' | b')' | b'|' | b'&' | b'>' | b'<'),
+    };
+    starts_word && ends_word
+}
+
+/// Skip a `${...}` parameter expansion starting at `open_brace`, returning the
+/// index just past its closing brace. Nested `${...}` forms and quoted spans
+/// are skipped so their braces cannot close the expansion early.
+fn skip_shell_parameter_expansion(bytes: &[u8], open_brace: usize) -> Option<usize> {
+    if bytes.get(open_brace) != Some(&b'{') {
+        return None;
+    }
+    let mut depth = 1_u32;
+    let mut i = open_brace + 1;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            } else if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Find the standalone `}` that closes the command group opened at `open_idx`.
+/// Quoted spans, backslash escapes, backtick spans, `${...}` expansions, and
+/// non-standalone braces such as `{}` / `{1..3}` are skipped; nested command
+/// groups increase the depth.
+fn find_matching_shell_brace(command: &str, open_idx: usize) -> Option<usize> {
+    let bytes = command.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+
+    let mut depth = 1_u32;
+    let mut i = open_idx + 1;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            i = skip_shell_parameter_expansion(bytes, i + 1)?;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'`' => in_backtick = true,
+            b'{' if brace_starts_command_group(command, i) => depth += 1,
+            b'}' if brace_is_standalone_close(command, i) => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Find the closing backtick matching the opening backtick at `open_idx`.
 /// Inside a backtick span a backslash escapes the next character (`` \` `` is
 /// a literal backtick), so escaped backticks do not close the span.
@@ -710,12 +878,12 @@ pub(crate) fn validate_no_injection_surface(command: &str) -> Result<(), String>
             i = close + 1;
             continue;
         }
-        // Unquoted `(` / `)` / `{` / `}` open a subshell or command grouping
-        // (e.g. `(rm -rf /tmp)`, `{ rm -rf /tmp; }`), bypassing segment-blacklist
-        // validation.
-        // `$(` / `$((` / `<(` / `>(` are handled separately above; block bare
-        // `(` / `)` / `{` / `}` here.
-        // But the `(` / `)` inside arithmetic expansion `$(( ... ))` are just
+        // Unquoted `(` / `{` open a subshell or command group. Validate the full
+        // inner command recursively, the same trust model as process
+        // substitution, so safe grouping works while `(rm ...)` / `{ rm ...; }`
+        // keep hitting the segment rules.
+        // `$(` / `$((` / `<(` / `>(` are handled separately above.
+        // The `(` / `)` inside arithmetic expansion `$(( ... ))` are just
         // grouping parens and `))` closes the expansion — neither forms a
         // subshell; in `\$(` the `$` is escaped as a literal and the leftover `(`
         // is only a bash syntax error, which likewise executes no subshell — allow
@@ -744,9 +912,54 @@ pub(crate) fn validate_no_injection_surface(command: &str) -> Result<(), String>
                 i += 1;
                 continue;
             }
-            return Err(
-                "unquoted shell metacharacters `(` `)` `{` `}` start a subshell or command group and bypass command validation; run the command directly instead".to_string(),
-            );
+            match b {
+                b'(' => {
+                    let close = find_matching_shell_paren(command, i)
+                        .ok_or_else(|| "unterminated subshell `(...)`".to_string())?;
+                    let inner = command[i + 1..close].trim();
+                    if inner.is_empty() {
+                        return Err("empty subshell `()` has no command to validate".to_string());
+                    }
+                    validate_execute_command(inner)
+                        .map_err(|reason| format!("unsafe subshell command group: {reason}"))?;
+                    i = close + 1;
+                    continue;
+                }
+                b')' => {
+                    return Err(
+                        "unmatched `)` closes no subshell; run the command directly instead"
+                            .to_string(),
+                    );
+                }
+                b'{' if brace_starts_command_group(command, i) => {
+                    let close = find_matching_shell_brace(command, i)
+                        .ok_or_else(|| "unterminated command group `{ ...; }`".to_string())?;
+                    let inner = command[i + 1..close].trim();
+                    if inner.is_empty() {
+                        return Err(
+                            "empty command group `{ }` has no command to validate".to_string()
+                        );
+                    }
+                    validate_execute_command(inner)
+                        .map_err(|reason| format!("unsafe brace command group: {reason}"))?;
+                    i = close + 1;
+                    continue;
+                }
+                b'{' => {
+                    return Err(
+                        "unquoted brace expansion is not allowed; quote the braces or run the \
+                         expanded command directly"
+                            .to_string(),
+                    );
+                }
+                b'}' => {
+                    return Err(
+                        "unmatched `}` closes no command group; run the command directly instead"
+                            .to_string(),
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
         if !in_double && b == b'\n' && !pending_heredocs.is_empty() {
             i += 1;

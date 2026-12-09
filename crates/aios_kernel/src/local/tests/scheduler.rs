@@ -594,3 +594,203 @@ fn channel_ref_holders_dedupe_by_name() {
     assert_eq!(entry.ref_holders.len(), 1);
     assert_eq!(entry.ref_holders[0].0, "beta");
 }
+
+fn spawn_ready_child(os: &mut LocalOS, root: u64, name: &str) -> u64 {
+    os.spawn(
+        Some(root),
+        name.to_string(),
+        "g".to_string(),
+        10,
+        8,
+        None,
+        None,
+    )
+    .unwrap()
+}
+
+fn queued_pids(os: &LocalOS) -> Vec<u64> {
+    os.ready_queue.iter().map(|(pid, _)| *pid).collect()
+}
+
+#[test]
+fn take_ready_process_starts_one_background_process_without_touching_current_pid() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let first = spawn_ready_child(&mut os, root, "first");
+    let target = spawn_ready_child(&mut os, root, "target");
+    let last = spawn_ready_child(&mut os, root, "last");
+    // A pending yield request belongs to the running foreground turn and must survive the take.
+    os.request_yield();
+
+    // The driver reaches the kernel as a trait object.
+    let taken = (&mut os as &mut dyn crate::kernel::Kernel)
+        .take_ready_process(target)
+        .expect("target is a ready background process");
+
+    assert_eq!(taken.pid, target);
+    assert_eq!(taken.state, ProcessState::Running);
+    assert_eq!(os.get_process(target).unwrap().state, ProcessState::Running);
+    assert!(!os.ready_set.contains(&target));
+    assert_eq!(queued_pids(&os), vec![first, last]);
+    assert_eq!(os.get_process(first).unwrap().state, ProcessState::Ready);
+    assert_eq!(os.get_process(last).unwrap().state, ProcessState::Ready);
+    assert_eq!(os.ready_count(), 2);
+    assert_eq!(os.current_pid, Some(root));
+    assert!(os.yield_requested);
+}
+
+#[test]
+fn take_ready_process_rejects_unknown_pid_and_keeps_ready_set() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let child = spawn_ready_child(&mut os, root, "child");
+    let unknown_pid = os.next_pid;
+
+    assert!(os.take_ready_process(unknown_pid).is_none());
+
+    assert_eq!(os.ready_count(), 1);
+    assert!(os.ready_set.contains(&child));
+    assert_eq!(queued_pids(&os), vec![child]);
+    assert_eq!(os.get_process(child).unwrap().state, ProcessState::Ready);
+    assert_eq!(os.current_pid, Some(root));
+}
+
+#[test]
+fn take_ready_process_rejects_foreground_and_leaves_it_ready() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let event = EventId::new(1);
+    os.wait_on_events(vec![event], WaitPolicy::Any, None)
+        .unwrap();
+    assert_eq!(os.notify_events_completed(&[event]), vec![root]);
+    assert_eq!(os.get_process(root).unwrap().state, ProcessState::Ready);
+    assert!(os.ready_set.contains(&root));
+
+    assert!(os.take_ready_process(root).is_none());
+
+    assert_eq!(os.get_process(root).unwrap().state, ProcessState::Ready);
+    assert!(os.ready_set.contains(&root));
+    assert_eq!(queued_pids(&os), vec![root]);
+    assert_eq!(os.ready_count(), 1);
+    assert!(os.current_pid.is_none());
+    // The woken foreground still goes through its dedicated pop.
+    assert_eq!(os.pop_foreground_ready().unwrap().pid, root);
+}
+
+/// A ready marker can outlive a concurrent park of the same process; such a pid is not takeable
+/// and the marker is left for the regular pops to sort out.
+#[test]
+fn take_ready_process_leaves_non_ready_set_member_untouched() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let child = spawn_ready_child(&mut os, root, "child");
+    os.processes.get_mut(&child).unwrap().state = ProcessState::Waiting {
+        reason: WaitReason::ProcessExit { on_pid: root },
+    };
+
+    assert!(os.take_ready_process(child).is_none());
+
+    assert!(os.ready_set.contains(&child));
+    assert_eq!(queued_pids(&os), vec![child]);
+    assert_eq!(os.ready_count(), 1);
+    assert!(matches!(
+        os.get_process(child).unwrap().state,
+        ProcessState::Waiting { .. }
+    ));
+}
+
+#[test]
+fn take_ready_process_skips_stale_ready_queue_entries() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let dead_head = spawn_ready_child(&mut os, root, "dead_head");
+    os.terminate_pid(dead_head, "done".to_string());
+    let live = spawn_ready_child(&mut os, root, "live");
+    let dead_tail = spawn_ready_child(&mut os, root, "dead_tail");
+    os.terminate_pid(dead_tail, "done".to_string());
+    // Terminated pids keep their queue slot as tombstones.
+    assert_eq!(queued_pids(&os), vec![dead_head, live, dead_tail]);
+    assert_eq!(os.ready_count(), 1);
+
+    assert!(os.take_ready_process(dead_head).is_none());
+    assert!(os.take_ready_process(dead_tail).is_none());
+    let taken = os.take_ready_process(live).expect("live is ready");
+
+    assert_eq!(taken.pid, live);
+    assert_eq!(taken.state, ProcessState::Running);
+    assert_eq!(os.ready_count(), 0);
+    // The leftover tombstones are still skipped by the regular pop.
+    assert!(os.pop_ready().is_none());
+    assert!(os.ready_queue.is_empty());
+}
+
+#[test]
+fn take_ready_process_drops_ready_marker_without_process_entry() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let ghost = 1_000;
+    os.ready_set.insert(ghost);
+    os.ready_queue.push_back((ghost, 10));
+    let live = spawn_ready_child(&mut os, root, "live");
+    assert_eq!(os.ready_count(), 2);
+
+    assert!(os.take_ready_process(ghost).is_none());
+
+    assert!(!os.ready_set.contains(&ghost));
+    assert_eq!(os.ready_count(), 1);
+    let taken = os.take_ready_process(live).expect("live is ready");
+    assert_eq!(taken.pid, live);
+    assert_eq!(os.current_pid, Some(root));
+}
+
+#[test]
+fn take_ready_process_twice_returns_none_the_second_time() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let child = spawn_ready_child(&mut os, root, "child");
+
+    let taken = os.take_ready_process(child).expect("child is ready");
+    assert_eq!(taken.state, ProcessState::Running);
+
+    // The pid left the ready set, so a repeated take is a plain miss.
+    assert!(os.take_ready_process(child).is_none());
+    assert_eq!(os.get_process(child).unwrap().state, ProcessState::Running);
+    assert_eq!(os.ready_count(), 0);
+    assert_eq!(os.current_pid, Some(root));
+
+    // The taken process re-enters scheduling through the regular requeue path.
+    os.set_current_pid(Some(child));
+    assert!(os.requeue_current());
+    assert_eq!(queued_pids(&os), vec![child]);
+    assert_eq!(os.pop_ready().map(|proc| proc.pid), Some(child));
+}
+
+#[test]
+fn take_ready_process_keeps_pop_all_ready_working_for_the_rest() {
+    let mut os = LocalOS::new();
+    let root = os.begin_foreground("fg".to_string(), "g".to_string(), 10, 8, None);
+    let first = spawn_ready_child(&mut os, root, "first");
+    let taken = spawn_ready_child(&mut os, root, "taken");
+    let second = spawn_ready_child(&mut os, root, "second");
+
+    assert_eq!(
+        os.take_ready_process(taken).map(|proc| proc.pid),
+        Some(taken)
+    );
+
+    let popped = os.pop_all_ready(8);
+    assert_eq!(
+        popped.iter().map(|proc| proc.pid).collect::<Vec<_>>(),
+        vec![first, second]
+    );
+    assert!(
+        popped
+            .iter()
+            .all(|proc| proc.state == ProcessState::Running)
+    );
+    assert_eq!(os.get_process(taken).unwrap().state, ProcessState::Running);
+    assert_eq!(os.ready_count(), 0);
+    // pop_all_ready still owns current_pid for the batch it starts.
+    assert_eq!(os.current_pid, Some(first));
+    assert!(os.pop_all_ready(8).is_empty());
+}

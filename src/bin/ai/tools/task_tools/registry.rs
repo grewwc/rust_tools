@@ -95,6 +95,22 @@ pub(crate) fn set_task_abort_handle(task_id: &str, abort_handle: tokio::task::Ab
     true
 }
 
+/// Record that a runner began executing the task. Called immediately before the
+/// task is spawned; a task that failed earlier keeps `dispatched_at` unset.
+pub(crate) fn mark_task_dispatched(task_id: Option<&str>, pid: u64) {
+    let mut registry = lock_task_registry();
+    let entry = match task_id {
+        Some(task_id) => registry.get_mut(&task_id.to_string()),
+        None => registry
+            .iter_mut()
+            .map(|(_task_id, entry)| entry)
+            .find(|entry| entry.pid == pid),
+    };
+    if let Some(entry) = entry {
+        entry.dispatched_at.get_or_insert_with(Instant::now);
+    }
+}
+
 /// Record a subagent's effective effort display label. Kernel children resolve
 /// it at preparation; external backends record their dispatched effort. `None`
 /// leaves an external backend's default unknown.

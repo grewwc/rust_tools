@@ -171,6 +171,26 @@ test("desktop light GFM table cells protect code, escapes and math and reuse inl
   assert.doesNotMatch(render("a | b\n--- | ---\n<script>alert(1)</script> | c"), /<script>/);
 });
 
+for (const [width, theme] of [[390, "light"], [1280, "dark"]]) {
+  test(`GFM tables keep inline pipes in their cells at ${width}px ${theme}`, () => {
+    const { render } = pipeTableHarness(width, theme);
+    const command = "(ss … \\|\\| netstat …) \\| grep";
+    const row = "`" + command + "` | 允许（`policy_read_only_shapes_remain_allowed`）";
+    for (const lines of [
+      ["| 原命令 | 现在 |", "|---|---|", "| " + row + " |", "| `a|b` | left\\|right |"],
+      ["原命令 | 现在", "--- | ---", row, "`a|b` | left\\|right"],
+    ]) {
+      const output = render(lines.join("\n"));
+      const rows = [...output.matchAll(/<tr>(.*?)<\/tr>/g)].map(([, cells]) => cells);
+      assert.equal(rows.length, 3);
+      assert.equal([...rows[0].matchAll(/<th\b/g)].length, 2);
+      for (const cells of rows.slice(1)) assert.equal([...cells.matchAll(/<td\b/g)].length, 2);
+      assert.equal(rows[1], `<td><code>${command}</code></td><td>允许（<code>policy_read_only_shapes_remain_allowed</code>）</td>`);
+      assert.equal(rows[2], "<td><code>a|b</code></td><td>left|right</td>");
+    }
+  });
+}
+
 test("desktop light GFM tables leave fences opaque and bound rows and list continuations", () => {
   const { render } = pipeTableHarness();
   const source = "commit | conclusion\n--- | ---\n`84acfe1` | merged";
@@ -204,8 +224,8 @@ test("table fixes preserve protected theme renderer bytes for the regression cor
       const h = pipeTableHarness(width, theme);
       const outputs = sources.map(source => h.context.renderMarkdown(source, false));
       assert.equal(createHash("sha256").update(JSON.stringify(outputs)).digest("hex"), width <= 700
-        ? "1ccbabc2e1e7d8b6d8770bcf521979b2a304d382590eac7154d8f13c70a6865c"
-        : "e91169d2ca21d94f2b2a8cf714d883416ada28aa50393fc67c3d010e3a1a71b3", width + "px " + theme);
+        ? "0844442570b2416c82d3876f1b2ba89cad909398669921528041910a3ed7193c"
+        : "1db4a921b1b556ccc91c118f442c81925b8b4dde69bdde4e89d2393c189e1d4f", width + "px " + theme);
     }
   }
 });

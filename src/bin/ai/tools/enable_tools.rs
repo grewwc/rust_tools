@@ -1147,10 +1147,10 @@ mod tests {
         let enabled =
             execute_enable_tools(&json!({"operation": "enable", "tools": ["knowledge"]})).unwrap();
         assert!(
-            enabled.contains("Expanded group shortcut(s): knowledge (7 tools)"),
+            enabled.contains("Expanded group shortcut(s): knowledge (8 tools)"),
             "{enabled}"
         );
-        assert!(enabled.contains("Enabled 7 tool(s)"), "{enabled}");
+        assert!(enabled.contains("Enabled 8 tool(s)"), "{enabled}");
         for name in [
             "knowledge_search",
             "knowledge_save",

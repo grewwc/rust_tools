@@ -21,6 +21,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 /// so servers truncate here at 24K and append a hint.
 pub const CAP_CHARS: usize = 24_000;
 
+/// Advice [`cap_text`] appends when output is cut. Domain-neutral on purpose: it
+/// must stay valid for every server that shares [`cap_text`].
+const DEFAULT_CAP_HINT: &str =
+    "narrow the request (smaller selector/range) or write the full result to a file instead";
+
 /// JSON-RPC error carrier.
 pub struct JsonRpcErr {
     pub code: i32,
@@ -49,13 +54,21 @@ pub fn text_content(text: impl Into<String>) -> Value {
 /// split) and append a hint line when the input was cut. The hint wording stays
 /// domain-neutral so every server (browser, spreadsheet, ...) can reuse it.
 pub fn cap_text(s: &str) -> String {
+    cap_text_with_hint(s, DEFAULT_CAP_HINT)
+}
+
+/// [`cap_text`] with the advice replaced by a caller-supplied `hint`, for servers
+/// whose default advice would mislead the model (e.g. a server exposing no tool
+/// to write files must not say "write the full result to a file"). The limit, the
+/// char-boundary cut, and the `[... truncated: output exceeded N chars; ...]`
+/// envelope are those of [`cap_text`]; the hint is appended only when the input
+/// was actually cut.
+pub fn cap_text_with_hint(s: &str, hint: &str) -> String {
     let Some((end, _)) = s.char_indices().nth(CAP_CHARS) else {
         return s.to_string();
     };
     let truncated = &s[..end];
-    format!(
-        "{truncated}\n\n[... truncated: output exceeded {CAP_CHARS} chars; narrow the request (smaller selector/range) or write the full result to a file instead ...]"
-    )
+    format!("{truncated}\n\n[... truncated: output exceeded {CAP_CHARS} chars; {hint} ...]")
 }
 
 /// Write one successful JSON-RPC response line and flush.
@@ -212,4 +225,57 @@ pub async fn run<S: McpServer>(mut server: S) {
     // Both EOF and read-error exits land here; servers without a session use the
     // default no-op shutdown.
     server.shutdown().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CAP_CHARS, DEFAULT_CAP_HINT, cap_text, cap_text_with_hint};
+
+    /// Sample caller advice shaped like the one a file-parser server without a
+    /// write tool would pass.
+    const PAGE_RANGE_HINT: &str =
+        "request a page range or a single page with the `pages` argument instead of all pages";
+
+    /// Multi-byte input whose length in chars is `CAP_CHARS + 5`.
+    fn over_cap_input() -> String {
+        "aé界🦀".chars().cycle().take(CAP_CHARS + 5).collect()
+    }
+
+    #[test]
+    fn cap_text_keeps_default_hint() {
+        let out = cap_text(&over_cap_input());
+        assert!(out.contains("write the full result to a file instead"));
+        assert!(out.ends_with(" ...]"));
+    }
+
+    #[test]
+    fn cap_text_with_hint_swaps_in_caller_advice() {
+        let input = over_cap_input();
+        let out = cap_text_with_hint(&input, PAGE_RANGE_HINT);
+        let cut: String = input.chars().take(CAP_CHARS).collect();
+        assert!(
+            out.starts_with(&cut),
+            "prefix must be the first CAP_CHARS chars"
+        );
+        assert!(out.contains(PAGE_RANGE_HINT));
+        assert!(!out.contains("write the full result to a file"));
+        assert!(out.ends_with(&format!("{PAGE_RANGE_HINT} ...]")));
+    }
+
+    #[test]
+    fn cap_text_with_hint_keeps_default_envelope() {
+        let input = over_cap_input();
+        assert_eq!(
+            cap_text_with_hint(&input, DEFAULT_CAP_HINT),
+            cap_text(&input)
+        );
+    }
+
+    #[test]
+    fn cap_text_with_hint_leaves_short_input_untouched() {
+        for char_count in [0, CAP_CHARS - 1, CAP_CHARS] {
+            let input: String = "aé界🦀".chars().cycle().take(char_count).collect();
+            assert_eq!(cap_text_with_hint(&input, PAGE_RANGE_HINT), input);
+        }
+    }
 }

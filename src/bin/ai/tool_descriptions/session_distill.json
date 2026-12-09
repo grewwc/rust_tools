@@ -24,6 +24,7 @@
     ]
   },
   "groups": [
+    "builtin",
     "knowledge"
   ]
 }

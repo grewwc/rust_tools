@@ -24,6 +24,7 @@ mod exec;
 mod git;
 mod lexer;
 mod osascript;
+mod policy;
 mod substitute;
 mod traecli;
 mod wrapper;
@@ -39,6 +40,7 @@ pub(crate) use lexer::{
     ShellJoin, effective_command_tokens, split_unquoted_command_segments, split_unquoted_segments,
     tokenize_shell_words,
 };
+pub(crate) use policy::command_prefix_is_read_only;
 pub(crate) use substitute::{
     SafeShellSubstitutionKind, safe_shell_substitutions, validate_no_injection_surface,
 };
@@ -1507,6 +1509,84 @@ mod search_scope_tests {
         // paths; they must not be rejected as escaping globs.
         allowed("rg --glob /etc/*.conf pattern src");
         allowed("grep -rn --include /usr/*.h pattern src");
+    }
+
+    // ---- policy table: option-sensitive readers ----
+
+    #[test]
+    fn policy_read_only_shapes_remain_allowed() {
+        // Descriptor duplication and grouping do not turn a reader into a writer.
+        allowed("(ss -tpn 2>/dev/null || netstat -tpn 2>/dev/null) | grep -q ':22 '");
+        // Read-only programs may inspect paths outside the writable roots.
+        allowed(r#"awk '{print FILENAME": "$0}' /proc/1234/task/*/wchan"#);
+        allowed("ls $HOME/.cargo/registry/cache/*/*.crate");
+        // An assignment value is not a checked argument position, but a raw
+        // assignment substitution stays blocked here: `$NAME` could carry the
+        // value into a program position (`cmd=$(printf rm); $cmd ...`), and
+        // `date` can emit arbitrary text through its format argument. The
+        // execution layer materializes the safe whole-word form before this
+        // audit runs; see
+        // `execute_command_allows_substitution_after_read_only_prefix`.
+        blocked("D=now; START=$(date -d '+7 days' +%s); echo $START");
+    }
+
+    #[test]
+    fn policy_find_mutating_primaries_are_blocked() {
+        blocked("find / -delete");
+        blocked("find / -exec rm -rf {} +");
+    }
+
+    #[test]
+    fn policy_git_output_option_is_blocked() {
+        blocked("git log --output=/etc/policy-git-output");
+    }
+
+    #[test]
+    fn policy_yq_inplace_write_is_blocked() {
+        blocked("yq -i '.a=1' /etc/policy-yq-inplace");
+    }
+
+    #[test]
+    fn policy_plain_find_outside_cwd_is_allowed() {
+        // Plain `find` only reads; its roots follow the read policy even
+        // outside the writable roots.
+        allowed("find /proc/1234/task -maxdepth 2 -name 'wchan*'");
+    }
+
+    #[test]
+    fn policy_sed_inplace_outside_cwd_is_blocked() {
+        blocked("sed -i 's/a/b/' /etc/policy-sed-inplace");
+    }
+
+    #[test]
+    fn policy_sort_output_inside_cwd_is_allowed() {
+        allowed("sort -o policy-sorted.txt policy-input.txt");
+    }
+
+    #[test]
+    fn policy_sort_output_outside_cwd_is_blocked() {
+        blocked("sort -o /tmp/policy-sort-outside.txt policy-input.txt");
+        blocked("sort --output /tmp/policy-sort-outside.txt policy-input.txt");
+    }
+
+    #[test]
+    fn policy_git_output_outside_cwd_is_blocked() {
+        blocked("git log --output=/etc/policy-git-output");
+    }
+
+    #[test]
+    fn policy_yq_inplace_outside_cwd_is_blocked() {
+        blocked("yq -i '.a=1' /etc/policy-yq-inplace");
+    }
+
+    #[test]
+    fn policy_other_session_asset_reads_stay_blocked() {
+        let err =
+            blocked("ls /tmp/policy-assets/.history_file.sessions/other-session.assets/data/*");
+        assert!(
+            err.contains("another session's asset storage"),
+            "got: {err}"
+        );
     }
 }
 

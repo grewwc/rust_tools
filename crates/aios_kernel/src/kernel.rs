@@ -300,6 +300,7 @@ pub trait Syscall {
 ///   - begin_foreground(): Create foreground process for interactive input
 ///   - pop_ready(): Get next ready process (scheduling)
 ///   - pop_all_ready(): Get all ready processes (batch scheduling)
+///   - take_ready_process(): Take one specific ready background process (targeted start)
 ///   - requeue_current(): Put current process back in ready queue (round-robin)
 pub trait KernelInternal {
     fn begin_foreground(
@@ -314,6 +315,12 @@ pub trait KernelInternal {
     fn pop_ready(&mut self) -> Option<Process>;
     /// Pop multiple ready processes in batch (for concurrent execution).
     fn pop_all_ready(&mut self, max: usize) -> Vec<Process>;
+    /// Take one specific ready background process out of the ready queue and set it to
+    /// `Running`, leaving `current_pid`, the yield flag and every other process untouched.
+    /// Returns `None` without side effects unless `pid` is a non-foreground `Ready` process
+    /// that is currently in the ready set; a ready-set marker without a process entry is
+    /// dropped from the set.
+    fn take_ready_process(&mut self, pid: u64) -> Option<Process>;
     /// Set the PID of the currently executing process.
     fn set_current_pid(&mut self, pid: Option<u64>);
     /// Terminate the currently executing process (set state to Terminated with

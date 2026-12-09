@@ -1384,6 +1384,78 @@ async fn changes_navigation_stages_only_child_paths_and_binds_revisions() {
 }
 
 #[tokio::test]
+async fn changes_revert_discards_worktree_changes_and_untracked_files() {
+    let fixture = Fixture::new();
+    fixture.file("tracked.txt", "base\n");
+    fixture.file("deleted.txt", "keep\n");
+    fixture.commit();
+    fixture.file("tracked.txt", "changed\n");
+    fs::remove_file(fixture.repo.join("deleted.txt")).unwrap();
+    fixture.file("loose.txt", "throwaway\n");
+    fixture.session("one", fixture.repo.clone());
+    let (inventory, _) = fixture.list("one").await;
+    assert_eq!(rows(&inventory).len(), 3, "{inventory}");
+    assert_eq!(row(&inventory, "tracked.txt")["worktree_status"], "M");
+    assert_eq!(row(&inventory, "deleted.txt")["worktree_status"], "D");
+    assert_eq!(row(&inventory, "loose.txt")["untracked"], true);
+
+    let reverted = fixture
+        .update_index(
+            "revert",
+            &inventory,
+            &["tracked.txt", "deleted.txt", "loose.txt"],
+        )
+        .await;
+    assert!(rows(&reverted).is_empty(), "{reverted}");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("tracked.txt")).unwrap(),
+        "base\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("deleted.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(!fixture.repo.join("loose.txt").exists());
+    assert_ne!(reverted["revision"], inventory["revision"]);
+
+    // A staged row is not a worktree change; revert must not discard it.
+    fixture.file("added.txt", "staged\n");
+    fixture.git(&["add", "--", "added.txt"]);
+    let (staged, _) = fixture.list("one").await;
+    let id = row(&staged, "added.txt")["id"].as_str().unwrap();
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/revert",
+            true,
+            Some(serde_json::json!({
+                "revision": staged["revision"], "ids": [id],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["code"], "unknown_changes_path");
+    assert_eq!(
+        fs::read_to_string(fixture.repo.join("added.txt")).unwrap(),
+        "staged\n"
+    );
+
+    // Stale revisions are rejected before any worktree write.
+    let (status, body, _) = fixture
+        .request(
+            "POST",
+            "/sessions/one/changes/revert",
+            true,
+            Some(serde_json::json!({
+                "revision": inventory["revision"], "paths": ["tracked.txt"],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "changes_stale");
+}
+
+#[tokio::test]
 async fn changes_navigation_does_not_retarget_stage_after_directory_rename() {
     const REAL_PATH: &str = "A_SERVE_CHANGES_RENAME_REAL_PATH";
     if std::env::var_os(REAL_PATH).is_none() {

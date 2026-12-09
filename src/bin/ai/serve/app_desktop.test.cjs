@@ -79,6 +79,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
       hidden: false, disabled: false, value: "", title: "", scrollTop: 0,
       get lastElementChild() { return el.children.at(-1) || null; },
       get nextElementSibling() { return el.parentNode?.children[el.parentNode.children.indexOf(el) + 1] || null; },
+      get previousElementSibling() { return el.parentNode?.children[el.parentNode.children.indexOf(el) - 1] || null; },
       get className() { return [...classes].join(" "); },
       set className(value) { classes.clear(); value.split(/\s+/).filter(Boolean).forEach((name) => classes.add(name)); },
       classList: {
@@ -1694,6 +1695,40 @@ for (const width of [390, 1280]) test(`execution merge regression: closing a sto
   assert.equal(original[3].parentNode, root, "the assistant body remains a boundary");
   groups.restore();
   assert.deepEqual(root.children, original, "restore retains all original row identities and positions");
+});
+
+test("recovered seam restore keeps borrowed cards eligible for the next sync", () => {
+  const h = sessionFoldHarness(1280), root = h.elements.msgs;
+  const completedCard = (parent, key) => {
+    const fold = h.context.addFold("read_file", key + " output", parent, key);
+    fold.box.dataset.executionState = fold.box._executionState = "completed";
+    fold.box.dataset.running = fold.box._executionRunning = "false";
+    return fold.box;
+  };
+  // Two history cards followed by a recovered turn whose two older cards may
+  // continue the stored group; the newest card stays outside by the latest rule.
+  const h1 = completedCard(root, "seam:h1"), h2 = completedCard(root, "seam:h2");
+  const recovered = h.document.createElement("div");
+  recovered.className = "turn recovered";
+  root.appendChild(recovered);
+  const r1 = completedCard(recovered, "seam:r1"), r2 = completedCard(recovered, "seam:r2"), r3 = completedCard(recovered, "seam:r3");
+  h.context.executionGroupsFor(root, true).sync();
+  const recoveredGroups = h.context.executionGroupsFor(recovered);
+  recoveredGroups.restore();
+  recoveredGroups.sync();
+  const headers = () => root.querySelectorAll(".execution-group").map((group) => group.querySelector("summary").textContent);
+  assert.deepEqual(headers(), ["Completed execution · 4"]);
+  assert.deepEqual(Array.from(root.querySelector(".execution-items").children), [h1, h2, r1, r2]);
+  // Re-attaching a recovered view restores its borrowed cards, then syncs again.
+  // A borrowed flag left set makes visit() skip those cards, collapsing the
+  // group and stranding them outside it.
+  h.context.executionGroupsFor(root, true).sync();
+  recoveredGroups.restore();
+  recoveredGroups.sync();
+  assert.deepEqual(headers(), ["Completed execution · 4"], "the group neither collapses nor duplicates");
+  assert.deepEqual(Array.from(root.querySelector(".execution-items").children), [h1, h2, r1, r2]);
+  assert.equal(r3.parentNode, recovered, "the newest card stays outside the continued group");
+  assert.equal(recovered.querySelector(".execution-group"), null, "no stranded replacement group remains");
 });
 
 for (const width of [701, 1280]) test("execution merge regression: repeated historical reasoning keeps separate turn groups at " + width + "px", async () => {

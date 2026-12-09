@@ -131,9 +131,11 @@ fn execute_inner_shell_command(inner: &str, cwd: Option<&str>) -> Result<String,
 /// still rejected.
 ///
 /// A substitution that follows a command separator (`;`, `|`, `&&`, `||`) is
-/// rejected before any side effect: eager evaluation would run it before the
-/// shell decides whether the earlier segment even runs, so
-/// `echo fresh > f && cat "$(cat f)"` must not read `f` early.
+/// materialized only when `command_prefix_is_read_only` proves every segment
+/// before it is side-effect free. With a mutating prefix, eager evaluation
+/// would run the substitution before the shell decides whether the earlier
+/// segment even runs, so `echo fresh > f && cat "$(cat f)"` must not read `f`
+/// early.
 ///
 /// A simple `NAME=$(...)` assignment becomes `NAME='<literal>'`, and bindable
 /// `$NAME` / `${NAME}` word references expand to that literal, so a value that
@@ -146,10 +148,10 @@ fn materialize_safe_shell_substitutions(
     if substitutions.is_empty() {
         return Ok(command.to_string());
     }
-    if substitutions
-        .iter()
-        .any(|substitution| substitution.after_command_separator)
-    {
+    if substitutions.iter().any(|substitution| {
+        substitution.after_command_separator
+            && !super::audit::command_prefix_is_read_only(command, substitution.start)
+    }) {
         return Err(
             "command substitution in a chained command requires deferred evaluation; \
              run each segment as a separate command"
@@ -2036,6 +2038,23 @@ mod tests {
         assert!(!created, "blocked chain created its source");
         let err = result.unwrap_err();
         assert!(err.contains("chained command"), "err: {err}");
+    }
+
+    #[test]
+    fn execute_command_allows_substitution_after_read_only_prefix() {
+        // Every earlier segment is read-only, so eager evaluation cannot
+        // observe a skipped side effect; the assignment substitution is
+        // materialized instead of rejected as a chained command.
+        let output = execute_command(&json!({
+            "command": "D=now; START=$(date -d '+7 days' +%s); echo $START",
+            "pty": false,
+            "timeout": 5,
+        }))
+        .unwrap();
+        assert!(
+            output.trim().parse::<u64>().is_ok(),
+            "expected epoch seconds, got: {output}"
+        );
     }
 
     #[test]

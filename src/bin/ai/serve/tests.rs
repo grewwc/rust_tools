@@ -4273,6 +4273,142 @@ async fn rewind_removes_anchor_and_everything_after_it() {
     assert_eq!(rest[1].role, "assistant");
 }
 
+/// A rewind deletes the running turn's input and output, so it has to stop
+/// that turn instead of queueing behind the session lock for the whole model
+/// round: otherwise the click looks dead until the turn finishes on its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_stops_the_running_turn_before_truncating() {
+    use axum::{
+        Json,
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    use std::os::unix::process::ExitStatusExt;
+
+    let state = lifecycle_test_state();
+    seed_rewind_session(&state, "s1", &["user", "assistant", "user", "assistant"]);
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn sleep");
+    state
+        .active_turns
+        .lock()
+        .expect("lock registry")
+        .insert("s1".to_string(), child.id());
+
+    // Stand in for the running turn: hold the session lock until its child exits.
+    let lock = super::session_lock(&state, "s1").await;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let holder = tokio::spawn(async move {
+        let guard = lock.lock().await;
+        let _ = ready_tx.send(());
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("join reap")
+            .expect("reap sleep");
+        drop(guard);
+        status
+    });
+    ready_rx.await.expect("turn holds the session lock");
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::rewind_history(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("s1".to_string()),
+            Json(super::RewindReq { message_index: 2 }),
+        ),
+    )
+    .await
+    .expect("rewind must not wait for the turn to finish on its own")
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        holder.await.expect("join turn holder").signal(),
+        Some(libc::SIGINT)
+    );
+    assert_eq!(
+        super::SessionStore::new(state.history_file.as_path())
+            .read_all_messages("s1")
+            .expect("read back")
+            .len(),
+        2
+    );
+}
+
+/// `post_turn_sse` takes the session lock before the child is registered as
+/// active, so a rewind that lands in that window has no pid to signal yet. It
+/// has to retry until the registration appears instead of yielding to a plain
+/// lock wait that would look dead for the whole turn.
+#[cfg(unix)]
+#[tokio::test]
+async fn rewind_retries_until_the_turn_child_is_registered() {
+    use axum::{
+        Json,
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+    use std::os::unix::process::ExitStatusExt;
+
+    let state = lifecycle_test_state();
+    seed_rewind_session(&state, "s1", &["user", "assistant", "user", "assistant"]);
+    let lock = super::session_lock(&state, "s1").await;
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+    let holder_state = state.clone();
+    let holder = tokio::spawn(async move {
+        let guard = lock.lock().await;
+        let _ = held_tx.send(());
+        // Mirror the spawn window: the lock is held before the child exists.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        holder_state
+            .active_turns
+            .lock()
+            .expect("lock registry")
+            .insert("s1".to_string(), child.id());
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("join reap")
+            .expect("reap sleep");
+        drop(guard);
+        status
+    });
+    held_rx.await.expect("turn holds the session lock");
+
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        super::rewind_history(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("s1".to_string()),
+            Json(super::RewindReq { message_index: 2 }),
+        ),
+    )
+    .await
+    .expect("rewind must retry until the child can be signalled")
+    .into_response();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        holder.await.expect("join turn holder").signal(),
+        Some(libc::SIGINT)
+    );
+    assert_eq!(
+        super::SessionStore::new(state.history_file.as_path())
+            .read_all_messages("s1")
+            .expect("read back")
+            .len(),
+        2
+    );
+}
+
 #[tokio::test]
 async fn rewind_rejects_non_user_out_of_range_and_missing() {
     use axum::{
