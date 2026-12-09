@@ -11,6 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 const LOCAL_STATE: &str = "Local State";
+const AUTH_PROFILE_FILES: [&str; 5] = [
+    "Preferences",
+    "Cookies",
+    "Cookies-journal",
+    "Network/Cookies",
+    "Network/Cookies-journal",
+];
 const ATTEMPTS: usize = 3;
 const RETRY_DELAY: Duration = Duration::from_millis(15);
 const SQLITE_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -20,6 +27,7 @@ pub(super) struct SyncOptions {
     pub(super) destination: PathBuf,
     pub(super) from: Option<PathBuf>,
     pub(super) profile: Option<String>,
+    pub(super) auth_only: bool,
     pub(super) force: bool,
     pub(super) keychain: Keychain,
 }
@@ -50,7 +58,10 @@ pub(super) fn sync(options: SyncOptions) -> Result<(), String> {
     let state_copy = copy_files(&source, staging.path(), &state_files)
         .map_err(|e| copy_error(&source.join(LOCAL_STATE), e))?;
     if state_copy[0].is_none() {
-        return Err("Chrome source Local State must be a regular file".to_string());
+        return Err(format!(
+            "required Chrome auth source {:?} (Local State) is missing or not a regular file",
+            source.join(LOCAL_STATE)
+        ));
     }
     stats.record(state_copy);
     let state: Value = serde_json::from_reader(
@@ -77,7 +88,11 @@ pub(super) fn sync(options: SyncOptions) -> Result<(), String> {
     let dest_profile = staging.path().join(&chosen.directory);
     profile::private_directory(&dest_profile, false)
         .map_err(|e| format!("cannot create selected profile in staging: {e}"))?;
-    copy_tree(&profile_dir, &dest_profile, false, &mut stats)?;
+    if options.auth_only {
+        copy_auth_profile(&profile_dir, &dest_profile, &mut stats)?;
+    } else {
+        copy_tree(&profile_dir, &dest_profile, false, &mut stats)?;
+    }
     profile::write_marker(
         staging.path(),
         &chosen.directory,
@@ -96,11 +111,16 @@ pub(super) fn sync(options: SyncOptions) -> Result<(), String> {
     }
 
     println!(
-        "Source: {:?}\nProfile: {:?} ({:?})\nDestination: {:?}\nCopied: {} files, {} bytes\nKeychain: {}",
+        "Source: {:?}\nProfile: {:?} ({:?})\nDestination: {:?}\nScope: {}\nCopied: {} files, {} bytes\nKeychain: {}",
         source,
         chosen.name,
         chosen.directory,
         dest,
+        if options.auth_only {
+            "auth-only"
+        } else {
+            "filtered profile"
+        },
         stats.files,
         stats.bytes,
         options.keychain.as_str()
@@ -156,7 +176,7 @@ fn resolve_source(from: Option<&Path>) -> Result<(PathBuf, Option<String>), Stri
         None => profile::default_browser_roots()
             .into_iter()
             .find(|path| path.join(LOCAL_STATE).is_file())
-            .ok_or("no default Chrome, Chromium, or Edge profile was found; specify --from")?,
+            .ok_or("no default Chrome, Chromium, or Edge profile with Local State was found; specify --from")?,
     };
     let path = path
         .canonicalize()
@@ -175,7 +195,9 @@ fn resolve_source(from: Option<&Path>) -> Result<(PathBuf, Option<String>), Stri
             .ok_or("Chrome source profile name must be valid Unicode")?;
         return Ok((parent.to_path_buf(), Some(directory.to_string())));
     }
-    Err("Chrome source must be a user-data root containing Local State or a profile directory directly inside it".to_string())
+    Err(format!(
+        "Chrome source at {path:?} is missing Local State; specify a user-data root containing Local State or a profile directory directly inside it"
+    ))
 }
 
 #[derive(Debug)]
@@ -414,6 +436,37 @@ fn directory_names(path: &Path) -> io::Result<Vec<OsString>> {
         .collect::<io::Result<Vec<_>>>()?;
     names.sort_unstable();
     Ok(names)
+}
+
+fn copy_auth_profile(source: &Path, dest: &Path, stats: &mut CopyStats) -> Result<(), String> {
+    let names = AUTH_PROFILE_FILES.map(OsString::from);
+    for name in &names {
+        let path = source.join(name);
+        if FileVersion::at(&path)
+            .map_err(|e| copy_error(&path, e))?
+            .is_some()
+            && let Some(parent) = Path::new(name)
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+        {
+            profile::private_directory(&dest.join(parent), true)
+                .map_err(|e| copy_error(&path, e))?;
+        }
+    }
+    // Keep all selected auth files in the same version-checked copy group.
+    let copies = copy_files(source, dest, &names).map_err(|e| copy_error(source, e))?;
+    let has_cookies = names.iter().zip(&copies).any(|(name, copied)| {
+        matches!(name.to_str(), Some("Cookies" | "Network/Cookies")) && copied.is_some()
+    });
+    if !has_cookies {
+        return Err(format!(
+            "required Chrome auth source Cookies is missing or not a regular file; expected {:?} or {:?}",
+            source.join("Cookies"),
+            source.join("Network/Cookies")
+        ));
+    }
+    stats.record(copies);
+    Ok(())
 }
 
 fn copy_tree(
@@ -839,6 +892,7 @@ mod tests {
             destination: destination.to_path_buf(),
             from: Some(source.to_path_buf()),
             profile: None,
+            auth_only: false,
             force,
             keychain: Keychain::Mock,
         }
@@ -968,6 +1022,189 @@ mod tests {
         ] {
             assert!(skip(OsStr::new(name), false).is_none(), "{name}");
         }
+    }
+
+    #[test]
+    fn browser_fixes_auth_only_copies_allowlist_and_preserves_full_copy() {
+        let workspace = TestDir::new();
+        let source = fixture(&workspace.0);
+        let selected = source.join("Profile 1");
+        let auth_files = [
+            ("Preferences", "preferences"),
+            ("Cookies", "legacy cookies"),
+            ("Cookies-journal", "legacy journal"),
+            ("Network/Cookies", "network cookies"),
+            ("Network/Cookies-journal", "network journal"),
+        ];
+        let broader_files = [
+            ("Cookies-wal", "legacy wal"),
+            ("Cookies-shm", "legacy shm"),
+            ("Network/Cookies-wal", "network wal"),
+            ("Network/Cookies-shm", "network shm"),
+            ("Network/Network Persistent State", "network state"),
+            ("Account Web Data", "account data"),
+            ("Local Storage/fixture", "local storage"),
+            ("Session Storage/fixture", "session storage"),
+            ("IndexedDB/fixture", "indexed data"),
+            ("Sync Data/fixture", "sync data"),
+            ("Extensions/fixture", "extension data"),
+        ];
+        let excluded_files = [
+            ("Login Data", "saved passwords"),
+            ("Web Data", "autofill"),
+            ("History", "history"),
+            ("Bookmarks", "bookmarks"),
+            ("Cache/fixture", "cache"),
+        ];
+        for (name, data) in auth_files
+            .into_iter()
+            .chain(broader_files)
+            .chain(excluded_files)
+        {
+            let path = selected.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, data).unwrap();
+        }
+        fs::write(source.join("Default/Cookies"), "other profile").unwrap();
+        fs::write(source.join("other root data"), "not selected").unwrap();
+        for auth_only in [true, false] {
+            let dest = workspace.0.join(if auth_only { "auth" } else { "full" });
+            let mut sync_options = options(&source, &dest, false);
+            sync_options.auth_only = auth_only;
+            sync(sync_options).unwrap();
+            assert_eq!(
+                fs::read(dest.join(LOCAL_STATE)).unwrap(),
+                fs::read(source.join(LOCAL_STATE)).unwrap()
+            );
+            assert_eq!(
+                directory_names(&dest).unwrap(),
+                [profile::MARKER, LOCAL_STATE, "Profile 1"].map(OsString::from)
+            );
+            let copied = dest.join("Profile 1");
+            for (name, data) in auth_files {
+                assert_eq!(fs::read_to_string(copied.join(name)).unwrap(), data);
+            }
+            if auth_only {
+                assert_eq!(
+                    directory_names(&copied).unwrap(),
+                    ["Cookies", "Cookies-journal", "Network", "Preferences"].map(OsString::from)
+                );
+                assert_eq!(
+                    directory_names(&copied.join("Network")).unwrap(),
+                    ["Cookies", "Cookies-journal"].map(OsString::from)
+                );
+            }
+            for (name, data) in broader_files {
+                if auth_only {
+                    assert!(!copied.join(name).exists(), "{name}");
+                } else {
+                    assert_eq!(fs::read_to_string(copied.join(name)).unwrap(), data);
+                }
+            }
+            for (name, _) in excluded_files {
+                assert!(!copied.join(name).exists(), "{name}");
+            }
+            let marker = profile::read_marker(&dest).unwrap().unwrap();
+            assert_eq!(marker.directory.as_deref(), Some("Profile 1"));
+            assert_eq!(marker.keychain, Keychain::Mock);
+        }
+    }
+
+    #[test]
+    fn browser_fixes_auth_only_accepts_either_cookie_location() {
+        let workspace = TestDir::new();
+        for (scenario, location) in [("legacy", "Cookies"), ("modern", "Network/Cookies")] {
+            let root = workspace.0.join(scenario);
+            let source = fixture(&root);
+            let cookie = source.join("Profile 1").join(location);
+            fs::create_dir_all(cookie.parent().unwrap()).unwrap();
+            fs::write(&cookie, "cookie database").unwrap();
+            let dest = root.join("dedicated");
+            let mut sync_options = options(&source, &dest, false);
+            sync_options.auth_only = true;
+            sync(sync_options).unwrap();
+            assert_eq!(
+                fs::read_to_string(dest.join("Profile 1").join(location)).unwrap(),
+                "cookie database"
+            );
+            assert!(!dest.join("Profile 1/Preferences").exists());
+            assert!(
+                !dest
+                    .join("Profile 1")
+                    .join(format!("{location}-journal"))
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
+    fn browser_fixes_auth_only_missing_sources_preserve_destination() {
+        let workspace = TestDir::new();
+        let source = fixture(&workspace.0);
+        let dest = workspace.0.join("dedicated");
+        profile::private_directory(&dest, false).unwrap();
+        profile::write_marker(&dest, "Default", Keychain::Mock, "fixture").unwrap();
+        fs::write(dest.join("old"), "keep this login").unwrap();
+        let old_marker = fs::read(dest.join(profile::MARKER)).unwrap();
+        let state = fs::read(source.join(LOCAL_STATE)).unwrap();
+        let mut sync_options = options(&source, &dest, true);
+        sync_options.auth_only = true;
+        fs::remove_file(source.join(LOCAL_STATE)).unwrap();
+        let error = sync(sync_options).unwrap_err();
+        assert!(
+            error.contains("Local State") && error.contains("missing"),
+            "{error}"
+        );
+        fs::write(source.join(LOCAL_STATE), state).unwrap();
+        for regular_directory in [false, true] {
+            if regular_directory {
+                fs::create_dir(source.join("Profile 1/Cookies")).unwrap();
+            }
+            let mut sync_options = options(&source, &dest, true);
+            sync_options.auth_only = true;
+            let error = sync(sync_options).unwrap_err();
+            assert!(
+                error.contains("auth source Cookies") && error.contains("missing"),
+                "{error}"
+            );
+            assert!(error.contains("Network/Cookies"), "{error}");
+            assert_eq!(
+                fs::read_to_string(dest.join("old")).unwrap(),
+                "keep this login"
+            );
+            assert_eq!(fs::read(dest.join(profile::MARKER)).unwrap(), old_marker);
+        }
+        assert!(!fs::read_dir(&workspace.0).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".mcp-browser-stage-")
+        }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_fixes_auth_only_rejects_redirected_cookie_sources() {
+        let workspace = TestDir::new();
+        let source = fixture(&workspace.0);
+        let outside = workspace.0.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("Cookies"), "outside cookie database").unwrap();
+        std::os::unix::fs::symlink(&outside, source.join("Profile 1/Network")).unwrap();
+        let dest = workspace.0.join("dedicated");
+        let mut sync_options = options(&source, &dest, false);
+        sync_options.auth_only = true;
+        let error = sync(sync_options).unwrap_err();
+        assert!(
+            error.contains("cannot copy Chrome profile entry"),
+            "{error}"
+        );
+        assert!(!dest.exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("Cookies")).unwrap(),
+            "outside cookie database"
+        );
     }
 
     #[test]

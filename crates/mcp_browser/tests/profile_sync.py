@@ -38,6 +38,8 @@ class FixturePage(BaseHTTPRequestHandler):
 
 
 class ProfileSync(unittest.TestCase):
+    TOOL_COUNT = 17
+
     def setUp(self):
         workspace_bin = Path(__file__).resolve().parents[3] / "target/debug/mcp_browser"
         self.binary = os.environ.get("MCP_BROWSER_TEST_BIN", str(workspace_bin))
@@ -137,7 +139,7 @@ class ProfileSync(unittest.TestCase):
         # EOF exercises the same graceful shutdown hook used by a normal stdio session.
         replies, stderr = self.stdio(profile, commands)
         self.assertEqual([reply["id"] for reply in replies], [1, 2, 3, 4])
-        self.assertEqual(len(replies[1]["result"]["tools"]), 16, stderr)
+        self.assertEqual(len(replies[1]["result"]["tools"]), self.TOOL_COUNT, stderr)
         for reply in replies:
             self.assertIn("result", reply, reply)
         return json.loads(replies[3]["result"]["content"][0]["text"])
@@ -174,7 +176,7 @@ class ProfileSync(unittest.TestCase):
                 reply = navigate()
                 self.assertIn(reason, reply.get("error", {}).get("message", ""), reply)
 
-            self.assertEqual(len(rpc("tools/list")["result"]["tools"]), 16)
+            self.assertEqual(len(rpc("tools/list")["result"]["tools"]), self.TOOL_COUNT)
             # Make each change after the server has finished its read-only preflight.
             moved = self.root / "original-profile"
             selected.rename(moved)
@@ -318,7 +320,7 @@ class ProfileSync(unittest.TestCase):
             {"method": "tools/call", "id": 2, "params": {
                 "name": "navigate", "arguments": {"url": "about:blank"}}},
         ])
-        self.assertEqual(len(replies[0]["result"]["tools"]), 16, stderr)
+        self.assertEqual(len(replies[0]["result"]["tools"]), self.TOOL_COUNT, stderr)
         self.assertIn("result", replies[1], replies[1])
         runtime = Path(self.env["TMPDIR"])
         self.assertEqual(list(runtime.glob("mcp_browser-profile-*")), [])
@@ -353,7 +355,7 @@ class ProfileSync(unittest.TestCase):
         cookie.unlink()
 
         replies, stderr = self.stdio(alias, commands)
-        self.assertEqual(len(replies[0]["result"]["tools"]), 16, stderr)
+        self.assertEqual(len(replies[0]["result"]["tools"]), self.TOOL_COUNT, stderr)
         self.assertEqual((source / "Local State").read_text(encoding="utf-8"), "{}")
 
     @unittest.skipUnless(os.name == "posix", "Unix hard links and shell test executable")
@@ -398,7 +400,7 @@ class ProfileSync(unittest.TestCase):
                 self.assertEqual(entry.stat().st_nlink, 1)
 
         replies, stderr = self.stdio(dest, [tools])
-        self.assertEqual(len(replies[0]["result"]["tools"]), 16, stderr)
+        self.assertEqual(len(replies[0]["result"]["tools"]), self.TOOL_COUNT, stderr)
         self.assertFalse(started.exists())
         self.assertEqual(outside.read_text(encoding="utf-8"), "{}")
 

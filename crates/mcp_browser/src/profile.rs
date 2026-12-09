@@ -87,6 +87,7 @@ pub(super) fn explicit_data_dir() -> Option<PathBuf> {
 pub(super) enum ProfileUse {
     Serve,
     Login,
+    Imported,
 }
 
 pub(super) struct DedicatedProfile {
@@ -136,16 +137,21 @@ impl DedicatedProfile {
     fn resolve_settings(
         marker: Option<ProfileSettings>,
         usage: ProfileUse,
+        with_env: impl FnOnce(ProfileSettings) -> Result<ProfileSettings, String>,
     ) -> Result<ProfileSettings, String> {
-        let settings = marker.unwrap_or_default();
+        let settings = match usage {
+            ProfileUse::Imported => marker
+                .ok_or("the imported Chrome profile has no MCP marker; run import_login again")?,
+            ProfileUse::Serve | ProfileUse::Login => marker.unwrap_or_default(),
+        };
         match usage {
-            ProfileUse::Serve => settings.with_env(),
-            ProfileUse::Login => Ok(settings),
+            ProfileUse::Serve => with_env(settings),
+            ProfileUse::Login | ProfileUse::Imported => Ok(settings),
         }
     }
 
     pub(super) fn settings(self, usage: ProfileUse) -> Result<ProfileSettings, String> {
-        let settings = Self::resolve_settings(self.marker, usage)?;
+        let settings = Self::resolve_settings(self.marker, usage, ProfileSettings::with_env)?;
         if let Some(selected) = validate_chrome_profile_paths(
             &self.path,
             settings.directory.as_deref().unwrap_or("Default"),
@@ -169,7 +175,7 @@ impl DedicatedProfile {
             );
         }
         let unmarked = checked.marker.is_none();
-        let settings = Self::resolve_settings(checked.marker, usage)?;
+        let settings = Self::resolve_settings(checked.marker, usage, ProfileSettings::with_env)?;
         let directory = settings.directory.as_deref().unwrap_or("Default");
         let _ = validate_chrome_profile_paths(&path, directory)?;
         if unmarked {
@@ -184,6 +190,7 @@ impl DedicatedProfile {
             let source = match usage {
                 ProfileUse::Serve => "mcp_browser (stdio)",
                 ProfileUse::Login => "mcp_browser --login",
+                ProfileUse::Imported => "mcp_browser import_login",
             };
             write_marker(&path, directory, settings.keychain, source)?;
         } else {
@@ -735,7 +742,11 @@ impl ProfileLease {
     }
 
     pub(super) fn remove_unreserved_scratch_lock(&self, dir: &Path) {
-        if self.file.metadata().is_ok_and(|metadata| metadata.len() == 0) {
+        if self
+            .file
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() == 0)
+        {
             self.remove_scratch_lock(dir);
         }
     }
@@ -1100,6 +1111,41 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn browser_fixes_imported_settings_ignore_profile_env_overrides() {
+        let marker = || {
+            Some(ProfileSettings {
+                directory: Some("Profile 2".to_string()),
+                keychain: Keychain::Native,
+            })
+        };
+        let overrides =
+            |settings: ProfileSettings| settings.with_overrides(Some("Override"), Some("mock"));
+        let imported =
+            DedicatedProfile::resolve_settings(marker(), ProfileUse::Imported, overrides).unwrap();
+        assert_eq!(imported.directory.as_deref(), Some("Profile 2"));
+        assert_eq!(imported.keychain, Keychain::Native);
+        let served =
+            DedicatedProfile::resolve_settings(marker(), ProfileUse::Serve, overrides).unwrap();
+        assert_eq!(served.directory.as_deref(), Some("Override"));
+        assert_eq!(served.keychain, Keychain::Mock);
+
+        let imported = DedicatedProfile::resolve_settings(marker(), ProfileUse::Imported, |_| {
+            panic!("imported settings must not read even invalid environment overrides")
+        })
+        .unwrap();
+        assert_eq!(imported.directory.as_deref(), Some("Profile 2"));
+        assert!(
+            DedicatedProfile::resolve_settings(
+                None,
+                ProfileUse::Imported,
+                ProfileSettings::with_env
+            )
+            .unwrap_err()
+            .contains("no MCP marker")
+        );
+    }
+
+    #[test]
     fn malformed_marker_cannot_be_overridden() {
         let dir = TestDir::new();
         let path = dir.0.join(MARKER);
@@ -1162,17 +1208,25 @@ pub(super) mod tests {
         }
         .with_env()
         .unwrap();
-        let nested = root.join(settings.directory.as_deref().unwrap()).join("Network");
+        let nested = root
+            .join(settings.directory.as_deref().unwrap())
+            .join("Network");
         private_directory(&nested, true).unwrap();
         fs::write(nested.join("Cookies"), "synthetic data").unwrap();
         fs::write(root.join("Local State"), "{}").unwrap();
         write_marker(&root, "Default", Keychain::Mock, "fixture").unwrap();
 
         PROFILE_TREE_SCANS.set(0);
-        let preflight = DedicatedProfile::inspect(&root).unwrap().settings(usage).unwrap();
+        let preflight = DedicatedProfile::inspect(&root)
+            .unwrap()
+            .settings(usage)
+            .unwrap();
         assert_eq!(PROFILE_TREE_SCANS.get(), 1);
         // The selected directory already exists, so mkdir must take the AlreadyExists path.
-        let (prepared, _leases, settings) = DedicatedProfile::inspect(&root).unwrap().prepare(usage).unwrap();
+        let (prepared, _leases, settings) = DedicatedProfile::inspect(&root)
+            .unwrap()
+            .prepare(usage)
+            .unwrap();
         assert_eq!(prepared, root);
         assert_eq!(settings, preflight);
         assert_eq!(PROFILE_TREE_SCANS.get(), 2);
@@ -1200,7 +1254,12 @@ pub(super) mod tests {
         let pending = DedicatedProfile::inspect(&root).unwrap();
         let marker = root.join(MARKER);
         fs::write(&marker, "not JSON").unwrap();
-        assert!(pending.prepare(ProfileUse::Login).unwrap_err().contains("invalid JSON"));
+        assert!(
+            pending
+                .prepare(ProfileUse::Login)
+                .unwrap_err()
+                .contains("invalid JSON")
+        );
         assert_eq!(fs::read_to_string(marker).unwrap(), "not JSON");
         assert!(!root.join("Default").exists());
     }
@@ -1282,7 +1341,11 @@ pub(super) mod tests {
         private_directory(&scratch, false).unwrap();
         let lease = lease_profile(&scratch, true).unwrap().unwrap();
         // These are the two steps of a competing lease acquisition, with GC in between.
-        let pending = OpenOptions::new().read(true).write(true).open(&lock).unwrap();
+        let pending = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .unwrap();
         lease.remove_scratch_lock(&scratch);
         assert!(lock.is_file());
         fs::remove_dir(&scratch).unwrap();

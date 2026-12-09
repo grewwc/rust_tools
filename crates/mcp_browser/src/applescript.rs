@@ -991,6 +991,11 @@ pub async fn handle_tools_call(
             .await?;
             Ok(text_content(&summary))
         }
+        "import_login" => Err(JsonRpcErr::new(
+            -32000,
+            "import_login is not supported in AppleScript mode; use the isolated CDP driver",
+            None,
+        )),
         "snapshot" => Err(JsonRpcErr::new(
             -32000,
             "snapshot is not supported in AppleScript mode; use the isolated CDP driver",

@@ -133,12 +133,17 @@ pub(crate) fn wait_script(selector: &str, condition: &str) -> String {
 pub(crate) enum WaitTarget {
     Selector { selector: String, condition: String },
     Url(String),
+    Text(String),
 }
 
 pub(crate) fn parse_wait_target(args: &Value) -> Result<WaitTarget, JsonRpcErr> {
-    if args.get("selector").is_some() == args.get("url").is_some() {
+    let target_count = ["selector", "url", "text"]
+        .iter()
+        .filter(|key| args.get(**key).is_some())
+        .count();
+    if target_count != 1 {
         return Err(invalid(
-            "wait_for requires exactly one of 'selector' or 'url'",
+            "wait_for requires exactly one of 'selector', 'url', or 'text'",
         ));
     }
     if args.get("url").is_some() {
@@ -148,6 +153,14 @@ pub(crate) fn parse_wait_target(args: &Value) -> Result<WaitTarget, JsonRpcErr> 
             ));
         }
         return Ok(WaitTarget::Url(require_str(args, "url")?));
+    }
+    if args.get("text").is_some() {
+        if args.get("condition").is_some() {
+            return Err(invalid(
+                "'condition' applies only to selector waits; text waits use substring matching",
+            ));
+        }
+        return Ok(WaitTarget::Text(require_str(args, "text")?));
     }
     Ok(WaitTarget::Selector {
         selector: require_str(args, "selector")?,
@@ -163,6 +176,10 @@ impl WaitTarget {
                 condition,
             } => wait_script(selector, condition),
             Self::Url(url) => format!("location.href === {}", json!(url)),
+            Self::Text(text) => format!(
+                "(() => {{ const body = document.body; const haystack = body ? (body.innerText || '') : ''; return haystack.includes({}); }})()",
+                json!(text)
+            ),
         };
         format!(
             "(() => {{ const matched = {predicate}; return {{matched,current_url:location.href}}; }})()"
@@ -176,6 +193,7 @@ impl WaitTarget {
                 condition,
             } => format!("condition '{condition}' for '{selector}'"),
             Self::Url(url) => format!("exact URL '{url}'"),
+            Self::Text(text) => format!("text containing {text:?}"),
         }
     }
 }
@@ -449,6 +467,33 @@ mod tests {
             json!({"url":url,"condition":"present"}),
             json!({"url":true}),
             json!({"url":" "}),
+        ] {
+            assert_eq!(call("wait_for", args).unwrap_err().code, -32602);
+        }
+    }
+
+    #[test]
+    fn browser_fixes_text_wait_matches_body_text() {
+        let target = parse_wait_target(&json!({"text":"风险信息"})).ok().unwrap();
+        assert_eq!(target, WaitTarget::Text("风险信息".into()));
+        let script = target.script();
+        assert!(script.contains("document.body"));
+        assert!(script.contains(&format!("includes({})", json!("风险信息"))));
+        assert!(script.contains("current_url:location.href"));
+        assert!(
+            call(
+                "wait_for",
+                json!({"text":"Risk Information","timeout_ms":1000})
+            )
+            .is_ok()
+        );
+        for args in [
+            json!({"text":"x","selector":"#x"}),
+            json!({"text":"x","url":"https://example.com"}),
+            json!({"text":"x","condition":"visible"}),
+            json!({"text":""}),
+            json!({"text":"   "}),
+            json!({"text":false}),
         ] {
             assert_eq!(call("wait_for", args).unwrap_err().code, -32602);
         }

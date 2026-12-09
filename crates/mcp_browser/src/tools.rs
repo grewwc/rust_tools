@@ -3,7 +3,10 @@
 //! All tools return text via `content[0].text` (the host reads only this slot).
 //! Every CDP operation is wrapped in `with_timeout`; a timeout returns a clean error free of transport trigger words.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use chromiumoxide::cdp::browser_protocol::page::CaptureScreenshotFormat;
 use chromiumoxide::page::{Page, ScreenshotParams};
@@ -95,7 +98,7 @@ pub fn tools_list_result() -> Value {
             },
             {
                 "name": "wait_for",
-                "description": "Wait for exactly one target: selector with present (default), visible, or absent condition; or url with exact-string equality to location.href, including query and fragment. Returns observed current_url. condition applies only to selector waits. Bounded by timeout_ms and the server operation cap.",
+                "description": "Wait for exactly one target: selector with present (default), visible, or absent condition; url with exact-string equality to location.href, including query and fragment; or text with exact substring matching of document.body.innerText, useful after navigation while a single-page app is still rendering. Returns observed current_url. condition applies only to selector waits. Bounded by timeout_ms and the server operation cap.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -164,6 +167,22 @@ pub fn tools_list_result() -> Value {
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
+                "name": "import_login",
+                "description": "Import cookie-based login into a dedicated MCP browser profile, then relaunch the controlled session with the copied profile directory and keychain. By default (auth_only=true), copy only root Local State and the selected profile's Preferences, Cookies, Cookies-journal, Network/Cookies and Network/Cookies-journal when present; Local State and a Cookies database at either location are required. With auth_only=false, copy the broader filtered profile, including local/session storage, IndexedDB, Sync Data, extensions and other non-excluded profile data. Requires explicit user consent (confirm=true) for the chosen copy scope. Only available in CDP self-launch mode; rejected when attached via MCP_BROWSER_WS_URL. Destination defaults to MCP_BROWSER_USER_DATA_DIR; otherwise pass destination. Close the browser first if it is using the destination. Existing destinations require force=true to replace. The source Chrome may stay open. Returns the sync summary and confirms the new session launch. Set MCP_BROWSER_USER_DATA_DIR to the destination in the server env to keep the profile across process restarts.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "confirm": { "type": "boolean", "description": "Must be true; confirms explicit user consent to copy root Local State and the selected profile's Preferences, Cookies, Cookies-journal, Network/Cookies and Network/Cookies-journal when present by default; auth_only=false instead copies the broader filtered profile, including site storage, Sync Data and extensions" },
+                        "destination": { "type": "string", "description": "Dedicated persistent profile directory to import into; defaults to MCP_BROWSER_USER_DATA_DIR" },
+                        "from": { "type": "string", "description": "Chrome user-data root or a profile subdirectory to copy from; auto-detect when omitted" },
+                        "profile": { "type": "string", "description": "Source Chrome profile display name or directory; defaults to Default. The copied directory is also used for the new session, ignoring server profile directory and keychain overrides" },
+                        "auth_only": { "type": "boolean", "description": "Copy only Local State, Preferences, Cookies, Cookies-journal, Network/Cookies and Network/Cookies-journal when present; false copies the broader filtered profile, including site storage, Sync Data and extensions", "default": true },
+                        "force": { "type": "boolean", "description": "Replace an existing idle destination after the copy succeeds", "default": false }
+                    },
+                    "required": ["confirm"]
+                }
+            },
+            {
                 "name": "close_browser",
                 "description": "Close the browser session: CDP self-launch quits the controlled Chrome; attached CDP and AppleScript close only owned tabs and never quit your own Chrome.",
                 "inputSchema": { "type": "object", "properties": {} }
@@ -184,9 +203,11 @@ pub fn tools_list_result() -> Value {
             schema["oneOf"] = json!([{"required":["selector"]},{"required":["ref"]}]);
         }
         if name == "wait_for" {
-            schema["properties"]["url"] = json!({"type":"string","description":"Exact current URL to wait for, including query and fragment; mutually exclusive with selector"});
+            schema["properties"]["url"] = json!({"type":"string","description":"Exact current URL to wait for, including query and fragment; mutually exclusive with selector and text"});
+            schema["properties"]["text"] = json!({"type":"string","description":"Exact substring of document.body.innerText to wait for, including CJK; mutually exclusive with selector and url"});
             schema["required"] = json!([]);
-            schema["oneOf"] = json!([{"required":["selector"]},{"required":["url"]}]);
+            schema["oneOf"] =
+                json!([{"required":["selector"]},{"required":["url"]},{"required":["text"]}]);
             schema["properties"]["condition"] =
                 json!({"type":"string","enum":["present","visible","absent"],"default":"present"});
             schema["properties"]["timeout_ms"]["minimum"] = json!(1);
@@ -237,6 +258,7 @@ pub async fn handle_tools_call(
         "switch_tab" => tool_switch_tab(session, &args).await,
         "close_tab" => tool_close_tab(session, &args).await,
         "snapshot" => tool_snapshot(session, &args, deadline).await,
+        "import_login" => tool_import_login(session, &args, deadline).await,
         "close_browser" => tool_close_browser(session).await,
         _ => Err(JsonRpcErr::new(
             -32601,
@@ -875,6 +897,229 @@ async fn tool_close_browser(session: &mut Option<BrowserSession>) -> Result<Valu
     }
 }
 
+struct ImportLoginOptions {
+    destination: PathBuf,
+    from: Option<String>,
+    profile: String,
+    auth_only: bool,
+    force: bool,
+}
+
+const IMPORT_LAUNCH_RESERVE: Duration = Duration::from_secs(5);
+const IMPORT_RETURN_RESERVE: Duration = Duration::from_millis(100);
+const IMPORT_MIN_SYNC_BUDGET: Duration = Duration::from_secs(1);
+
+struct ImportLoginBudget {
+    sync: Duration,
+    restart_reserve: Duration,
+}
+
+fn import_login_budget(remaining: Duration, _has_session: bool) -> Option<ImportLoginBudget> {
+    let restart_reserve = IMPORT_LAUNCH_RESERVE + IMPORT_RETURN_RESERVE;
+    let sync = remaining.checked_sub(restart_reserve)?;
+    (sync >= IMPORT_MIN_SYNC_BUDGET).then_some(ImportLoginBudget {
+        sync,
+        restart_reserve,
+    })
+}
+
+fn import_login_options(args: &Value) -> Result<ImportLoginOptions, JsonRpcErr> {
+    if args["confirm"].as_bool() != Some(true) {
+        return Err(JsonRpcErr::new(
+            -32602,
+            "import_login requires confirm=true; by default it copies only root Local State and the selected profile's Preferences, Cookies, Cookies-journal, Network/Cookies and Network/Cookies-journal when present; auth_only=false copies the broader filtered profile, including local/session storage, IndexedDB, Sync Data, extensions and other non-excluded profile data",
+            None,
+        ));
+    }
+    let destination = opt_str(args, "destination")
+        .filter(|text| !text.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(crate::profile::explicit_data_dir)
+        .ok_or_else(|| {
+            JsonRpcErr::new(
+                -32602,
+                "import_login needs destination or MCP_BROWSER_USER_DATA_DIR",
+                None,
+            )
+        })?;
+    let destination = crate::profile::resolve_directory(&destination)
+        .map_err(|e| JsonRpcErr::new(-32602, &format!("invalid destination: {e}"), None))?;
+    Ok(ImportLoginOptions {
+        destination,
+        from: opt_str(args, "from").filter(|text| !text.trim().is_empty()),
+        profile: opt_str(args, "profile")
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| "Default".to_string()),
+        auth_only: args["auth_only"].as_bool().unwrap_or(true),
+        force: args["force"].as_bool().unwrap_or(false),
+    })
+}
+
+fn profile_sync_command(exe: &Path, options: &ImportLoginOptions) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg("--sync-profile")
+        .arg("--profile-dir")
+        .arg(&options.destination)
+        .arg("--profile")
+        .arg(&options.profile);
+    if let Some(from) = &options.from {
+        command.arg("--from").arg(from);
+    }
+    if options.auth_only {
+        command.arg("--auth-only");
+    }
+    if options.force {
+        command.arg("--force");
+    }
+    command.kill_on_drop(true);
+    command
+}
+
+async fn run_profile_sync(
+    options: &ImportLoginOptions,
+    budget: Duration,
+) -> Result<String, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the mcp_browser executable: {e}"))?;
+    let mut command = profile_sync_command(&exe, options);
+    let output = tokio::time::timeout(budget, command.output())
+        .await
+        .map_err(|_| format!("profile sync exceeded the {} ms budget", budget.as_millis()))?
+        .map_err(|e| format!("cannot run profile sync: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success() {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(format!("profile sync failed ({}): {detail}", output.status));
+    }
+    let mut report = String::new();
+    if !stdout.trim().is_empty() {
+        report.push_str(stdout.trim());
+    }
+    if !stderr.trim().is_empty() {
+        if !report.is_empty() {
+            report.push('\n');
+        }
+        report.push_str("Warnings:\n");
+        report.push_str(stderr.trim());
+    }
+    Ok(report)
+}
+
+async fn tool_import_login(
+    session: &mut Option<BrowserSession>,
+    args: &Value,
+    deadline: Instant,
+) -> Result<Value, JsonRpcErr> {
+    if crate::browser::configured_ws_url().is_some()
+        || session
+            .as_ref()
+            .is_some_and(|current| current.data_dir().is_none())
+    {
+        return Err(JsonRpcErr::new(
+            -32000,
+            "import_login is unavailable while attached via MCP_BROWSER_WS_URL; unset it and use a self-launched session",
+            None,
+        ));
+    }
+    let options = import_login_options(args)?;
+    if session
+        .as_ref()
+        .and_then(BrowserSession::data_dir)
+        .is_some_and(|active| active == options.destination)
+    {
+        return Err(JsonRpcErr::new(
+            -32000,
+            "import_login cannot copy into the active browser session's data directory; close the browser first with close_browser, then retry the import",
+            None,
+        ));
+    }
+    let budget = import_login_budget(
+        deadline.saturating_duration_since(Instant::now()),
+        session.is_some(),
+    )
+    .ok_or_else(|| {
+        JsonRpcErr::new(
+            -32001,
+            "import_login has too little time left to sync the profile and restart the browser before the call deadline; the current session was kept",
+            None,
+        )
+    })?;
+    let report = run_profile_sync(&options, budget.sync).await.map_err(|e| {
+        JsonRpcErr::new(
+            -32000,
+            &format!("profile import failed: {e}; the current browser session was kept"),
+            None,
+        )
+    })?;
+    if deadline.saturating_duration_since(Instant::now()) < budget.restart_reserve {
+        return Err(JsonRpcErr::new(
+            -32001,
+            &format!(
+                "profile was imported to {}, but there is too little time left to restart the browser before the call deadline; the current session was kept",
+                options.destination.display()
+            ),
+            None,
+        ));
+    }
+    let previous = session.take();
+    let restart_deadline = deadline
+        .checked_sub(IMPORT_RETURN_RESERVE)
+        .unwrap_or_else(Instant::now);
+    let new_session = match BrowserSession::launch_at_until(
+        options.destination.clone(),
+        restart_deadline,
+    )
+    .await
+    {
+        Ok(new_session) => new_session,
+        Err(e) => {
+            *session = previous;
+            return Err(JsonRpcErr::new(
+                -32000,
+                &format!(
+                    "profile was imported to {}, but the browser session could not start: {e}. The current browser session was kept.",
+                    options.destination.display()
+                ),
+                None,
+            ));
+        }
+    };
+    crate::browser::set_preferred_data_dir(options.destination.clone());
+    *session = Some(new_session);
+    if let Some(current) = previous {
+        current.shutdown().await.map_err(|e| {
+            JsonRpcErr::new(
+                -32000,
+                &format!(
+                    "profile was imported to {}, but the previous browser session could not be closed: {e}. The new browser session is active.",
+                    options.destination.display()
+                ),
+                None,
+            )
+        })?;
+    }
+    let report = report.trim();
+    let report = if report.chars().count() > 4_000 {
+        let mut shortened: String = report.chars().take(4_000).collect();
+        shortened.push_str("\n[truncated]");
+        shortened
+    } else {
+        report.to_string()
+    };
+    Ok(text_content(&format!(
+        "Imported a Chrome profile into {}.\n{}\nRestarted the MCP browser session with the imported profile; the current page is about:blank. Set {} to this directory in ~/.config/mcp.json for persistence across server restarts.",
+        options.destination.display(),
+        report,
+        crate::profile::DATA_DIR_ENV
+    )))
+}
+
 async fn post_action_state(s: &BrowserSession) -> String {
     match s
         .page
@@ -991,4 +1236,145 @@ async fn tool_close_tab(
     })
     .await?;
     Ok(text_content(output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn browser_fixes_import_login_requires_confirmation_and_destination() {
+        let err = import_login_options(&json!({})).err().unwrap();
+        assert_eq!(err.code, -32602);
+        for scope in [
+            "Local State",
+            "Preferences",
+            "Cookies",
+            "Cookies-journal",
+            "Network/Cookies",
+            "Network/Cookies-journal",
+            "auth_only=false",
+            "broader filtered profile",
+        ] {
+            assert!(err.message.contains(scope), "{}", err.message);
+        }
+        let err = import_login_options(&json!({ "confirm": false }))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, -32602);
+        let err = import_login_options(&json!({ "confirm": true, "destination": "" }))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, -32602);
+        let err = import_login_options(&json!({ "confirm": true, "destination": "  " }))
+            .err()
+            .unwrap();
+        assert_eq!(err.code, -32602);
+    }
+
+    #[test]
+    fn browser_fixes_import_login_normalizes_optional_strings() {
+        let options = import_login_options(&json!({
+            "confirm": true,
+            "destination": "/tmp/mcp-browser-import-test",
+            "from": " ",
+            "profile": "",
+            "force": false
+        }))
+        .ok()
+        .unwrap();
+        assert!(options.from.is_none());
+        assert_eq!(options.profile, "Default");
+        assert!(options.auth_only);
+        assert!(!options.force);
+    }
+
+    #[test]
+    fn browser_fixes_import_login_scope_and_force_defaults() {
+        let mut args = json!({
+            "confirm": true,
+            "destination": "/tmp/mcp-browser-import-test",
+        });
+        let options = import_login_options(&args).ok().unwrap();
+        assert!(options.auth_only);
+        assert!(!options.force);
+        assert_eq!(options.profile, "Default");
+        let command = profile_sync_command(Path::new("mcp_browser"), &options);
+        let argv: Vec<_> = command.as_std().get_args().collect();
+        assert!(argv.contains(&std::ffi::OsStr::new("--auth-only")));
+        assert!(!argv.contains(&std::ffi::OsStr::new("--force")));
+        args["auth_only"] = json!(false);
+        args["force"] = json!(true);
+        args["profile"] = json!("Profile 2");
+        let options = import_login_options(&args).ok().unwrap();
+        assert!(!options.auth_only);
+        assert!(options.force);
+        assert_eq!(options.profile, "Profile 2");
+        let command = profile_sync_command(Path::new("mcp_browser"), &options);
+        let argv: Vec<_> = command.as_std().get_args().collect();
+        assert!(!argv.contains(&std::ffi::OsStr::new("--auth-only")));
+        assert!(argv.contains(&std::ffi::OsStr::new("--force")));
+
+        let schema = tools_list_result();
+        let tool = schema["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "import_login")
+            .unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["auth_only"]["default"],
+            true
+        );
+        assert_eq!(
+            tool["inputSchema"]["properties"]["auth_only"]["type"],
+            "boolean"
+        );
+        assert_eq!(tool["inputSchema"]["properties"]["force"]["default"], false);
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .contains("auth_only=false")
+        );
+    }
+
+    #[test]
+    fn browser_fixes_import_login_budget_reserves_launch() {
+        let remaining = Duration::from_secs(25);
+        let idle = import_login_budget(remaining, false).unwrap();
+        let active = import_login_budget(remaining, true).unwrap();
+        assert!(idle.restart_reserve >= IMPORT_LAUNCH_RESERVE);
+        assert_eq!(active.restart_reserve, idle.restart_reserve);
+        assert_eq!(idle.sync + idle.restart_reserve, remaining);
+        assert_eq!(active.sync + active.restart_reserve, remaining);
+        assert_eq!(active.sync, idle.sync);
+        assert!(active.sync >= Duration::from_secs(19));
+        assert_eq!(
+            active.restart_reserve,
+            IMPORT_LAUNCH_RESERVE + IMPORT_RETURN_RESERVE
+        );
+
+        for has_session in [false, true] {
+            let reserve = import_login_budget(remaining, has_session)
+                .unwrap()
+                .restart_reserve;
+            assert!(import_login_budget(Duration::ZERO, has_session).is_none());
+            assert!(import_login_budget(reserve, has_session).is_none());
+            assert!(
+                import_login_budget(
+                    reserve + IMPORT_MIN_SYNC_BUDGET - Duration::from_nanos(1),
+                    has_session
+                )
+                .is_none()
+            );
+            assert_eq!(
+                import_login_budget(reserve + IMPORT_MIN_SYNC_BUDGET, has_session)
+                    .unwrap()
+                    .sync,
+                IMPORT_MIN_SYNC_BUDGET
+            );
+        }
+    }
 }

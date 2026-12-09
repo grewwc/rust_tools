@@ -11,12 +11,16 @@ const HELP: &str = "Usage:
   mcp_browser --login --help          Log in using a separate Chrome window";
 
 const SYNC_HELP: &str = "Usage: mcp_browser --sync-profile [--profile-dir DIR] [--from DIR]
-           [--profile NAME_OR_DIRECTORY] [--force] [--keychain native|mock]
+           [--profile NAME_OR_DIRECTORY] [--auth-only] [--force] [--keychain native|mock]
 
 Copy one Chrome profile and its Local State, without taking control of the source browser.
+By default, copy the broader filtered profile, including site storage, Sync Data and extensions.
   --profile-dir DIR             Dedicated destination (or MCP_BROWSER_USER_DATA_DIR)
   --from DIR                    User-data root or its profile subdirectory (auto-detect by default)
   --profile NAME_OR_DIRECTORY   Source display name or directory (direct path, last_used, or Default)
+  --auth-only                   Copy only Local State and the selected profile's Preferences,
+                                Cookies, Cookies-journal, Network/Cookies and Network/Cookies-journal
+                                when present; Local State and a Cookies database are required
   --force                       Replace an existing idle destination after copying succeeds
   --keychain native|mock        Keychain for future launches (default: native)";
 
@@ -58,6 +62,7 @@ pub(super) fn parse(
     let mut from = None;
     let mut source_profile = None;
     let mut keychain = None;
+    let mut auth_only = false;
     let mut force = false;
     let mut url = None;
     while let Some(arg) = args.next() {
@@ -86,6 +91,7 @@ pub(super) fn parse(
             }
             Some("--from") if sync && from.is_none() => from = Some(PathBuf::from(value()?)),
             Some("--profile") if sync && source_profile.is_none() => source_profile = Some(text()?),
+            Some("--auth-only") if sync && !auth_only => auth_only = true,
             Some("--force") if sync && !force => force = true,
             Some("--keychain") if sync && keychain.is_none() => {
                 keychain =
@@ -103,6 +109,7 @@ pub(super) fn parse(
             destination,
             from,
             profile: source_profile,
+            auth_only,
             force,
             keychain: keychain.unwrap_or(Keychain::Native),
         })
@@ -198,6 +205,7 @@ mod tests {
                 destination: "agent".into(),
                 from: Some("source".into()),
                 profile: Some("Team work".into()),
+                auth_only: false,
                 force: true,
                 keychain: Keychain::Mock,
             })
@@ -212,6 +220,28 @@ mod tests {
             &["--sync-profile", "--force", "--force"],
         ] {
             assert!(command(invalid, None).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn browser_fixes_cli_auth_only_is_explicit_and_sync_only() {
+        let Command::Sync(defaults) = command(&["--sync-profile"], Some("agent")).unwrap() else {
+            panic!("not sync")
+        };
+        assert!(!defaults.auth_only);
+        assert!(!defaults.force);
+        let Command::Sync(options) =
+            command(&["--sync-profile", "--auth-only"], Some("agent")).unwrap()
+        else {
+            panic!("not sync")
+        };
+        assert!(options.auth_only);
+        assert!(!options.force);
+        for invalid in [
+            &["--login", "--auth-only"][..],
+            &["--sync-profile", "--auth-only", "--auth-only"],
+        ] {
+            assert!(command(invalid, Some("agent")).is_err(), "{invalid:?}");
         }
     }
 }

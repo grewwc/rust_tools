@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::time::Duration;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 const TEMP_PROFILE_MARKER: &str = ".mcp_browser_temp_profile";
 
@@ -518,9 +519,12 @@ struct LocalProfile {
 }
 
 impl LocalProfile {
-    fn for_server(explicit: Option<PathBuf>) -> Result<(Self, ProfileSettings), String> {
+    fn for_server(
+        explicit: Option<PathBuf>,
+        usage: ProfileUse,
+    ) -> Result<(Self, ProfileSettings), String> {
         if let Some(path) = explicit {
-            return Self::persistent(DedicatedProfile::inspect(&path)?, ProfileUse::Serve);
+            return Self::persistent(DedicatedProfile::inspect(&path)?, usage);
         }
         let settings = ProfileSettings::default().with_env()?;
         let base = profile::resolve_directory(&std::env::temp_dir())?;
@@ -713,6 +717,30 @@ pub(super) async fn login(destination: &Path, url: &str) -> Result<(), String> {
     result
 }
 
+/// A profile imported during this server process. It takes precedence over
+/// `MCP_BROWSER_USER_DATA_DIR` so a closed session relaunches with the same
+/// profile and marker settings, ignoring server profile overrides. It resets
+/// when the process exits.
+static PREFERRED_DATA_DIR: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
+
+fn preferred_profile() -> (Option<PathBuf>, ProfileUse) {
+    match PREFERRED_DATA_DIR
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        Some(dir) => (Some(dir), ProfileUse::Imported),
+        None => (profile::explicit_data_dir(), ProfileUse::Serve),
+    }
+}
+
+/// Remember a profile for later lazy launches in this server process.
+pub(crate) fn set_preferred_data_dir(dir: PathBuf) {
+    *PREFERRED_DATA_DIR
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
+}
+
 impl BrowserSession {
     /// Lazily launch a controlled Chrome and open a blank page.
     ///
@@ -724,28 +752,50 @@ impl BrowserSession {
     ///   cleaned up, and sharing it across processes causes conflicts. When unset, each
     ///   process gets a unique temp dir that is removed on exit.
     ///
-    /// The whole launch is bounded by the per-operation cap ([`op_timeout_ms`]):
-    /// callers invoke it outside `with_timeout` (tools.rs wraps only the per-tool
-    /// work), so without this outer bound a hung launch could outlive the host's
-    /// request_timeout_ms and get the subprocess killed mid-launch.
+    /// The whole launch is bounded by the per-operation cap ([`op_timeout_ms`])
+    /// and by the enclosing call deadline when used by an import operation.
     pub async fn launch() -> Result<Self, String> {
-        let cap_ms = op_timeout_ms();
-        match tokio::time::timeout(
-            std::time::Duration::from_millis(cap_ms),
-            Self::launch_inner(),
+        let (data_dir, usage) = preferred_profile();
+        Self::launch_until(
+            data_dir,
+            usage,
+            Instant::now() + Duration::from_millis(op_timeout_ms()),
         )
         .await
-        {
+    }
+
+    /// Launch the imported marker's directory and keychain without server
+    /// profile overrides, within the remaining call deadline.
+    pub(crate) async fn launch_at_until(
+        data_dir: PathBuf,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        Self::launch_until(Some(data_dir), ProfileUse::Imported, deadline).await
+    }
+
+    async fn launch_until(
+        data_dir: Option<PathBuf>,
+        usage: ProfileUse,
+        deadline: Instant,
+    ) -> Result<Self, String> {
+        let budget = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(op_timeout_ms()));
+        if budget.is_zero() {
+            return Err("browser session launch has no time left before the call deadline".into());
+        }
+        match tokio::time::timeout(budget, Self::launch_inner(data_dir, usage)).await {
             Ok(Ok(session)) => Ok(session),
             Ok(Err(e)) => Err(e),
             Err(_) => Err(format!(
-                "browser session launch exceeded the {cap_ms} ms server operation cap"
+                "browser session launch exceeded its {} ms budget within the server operation cap",
+                budget.as_millis()
             )),
         }
     }
 
-    /// The actual launch work, bounded by [`launch`]'s per-operation cap.
-    async fn launch_inner() -> Result<Self, String> {
+    /// The actual launch work, bounded by the remaining launch budget.
+    async fn launch_inner(data_dir: Option<PathBuf>, usage: ProfileUse) -> Result<Self, String> {
         let (mut browser, handler, local_profile, attach_guard) =
             if let Some(ws) = configured_ws_url() {
                 let ws = resolve_ws_url(&ws)
@@ -764,7 +814,7 @@ impl BrowserSession {
                 (browser, handler, None, Some(guard))
             } else {
                 let chrome = configured_chrome_executable()?;
-                let (local, settings) = LocalProfile::for_server(profile::explicit_data_dir())?;
+                let (local, settings) = LocalProfile::for_server(data_dir, usage)?;
                 let config = chrome_config(
                     &chrome,
                     &local.data_dir,
@@ -809,6 +859,12 @@ impl BrowserSession {
 
     pub(crate) fn may_close_tab(&self, id: &str) -> bool {
         self.local_profile.is_some() || self.owned_pages.iter().any(|owned| owned == id)
+    }
+
+    pub(crate) fn data_dir(&self) -> Option<&Path> {
+        self.local_profile
+            .as_ref()
+            .map(|local| local.data_dir.as_path())
     }
 
     /// Close the session and stop the Handler polling task. Best-effort.
@@ -973,7 +1029,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_websocket_does_not_select_attach() {
+    fn browser_fixes_blank_websocket_does_not_select_attach() {
         for ws in [None, Some(""), Some(" \t\r\n")] {
             assert_eq!(nonempty_ws_url(ws), None);
             assert_eq!(DriverMode::parse(None, ws), DriverMode::Cdp);
@@ -1080,14 +1136,20 @@ mod tests {
         // The other delayed GC reaches the PID recheck only after acquiring that lock.
         gc_owned_temp_profile(&scratch, pid, |candidate| {
             assert_eq!(candidate, pid);
-            assert!(matches!(creator.try_lock(), Err(fs::TryLockError::WouldBlock)));
+            assert!(matches!(
+                creator.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
             creator_lost.set(true);
             true
         });
         assert!(creator_lost.get());
         drop(creator);
         assert!(!scratch.exists());
-        assert!(!lock.exists(), "an orphan lock remains after its creator lost try_lock");
+        assert!(
+            !lock.exists(),
+            "an orphan lock remains after its creator lost try_lock"
+        );
     }
 
     #[test]
