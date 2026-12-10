@@ -918,9 +918,30 @@ pub(super) fn recent_tool_group_message_indices(
     messages: &[Message],
     keep_recent_groups: usize,
 ) -> FxHashSet<usize> {
-    recent_tool_result_groups(messages, keep_recent_groups)
+    recent_tool_group_message_indices_from(messages.iter(), keep_recent_groups)
+}
+
+/// Borrowing variant of [`recent_tool_group_message_indices`] for callers that
+/// hold messages in a container other than a plain slice.
+pub(super) fn recent_tool_group_message_indices_from<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    keep_recent_groups: usize,
+) -> FxHashSet<usize> {
+    recent_tool_result_groups_from(messages, keep_recent_groups)
         .into_iter()
         .flatten()
+        .collect()
+}
+
+/// Indices of every message in the most recent `keep_recent_groups` groups:
+/// the assistant anchor that carries the narration plus its tool results.
+pub(super) fn recent_tool_group_member_indices_from<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    keep_recent_groups: usize,
+) -> FxHashSet<usize> {
+    recent_tool_groups_with_anchors(messages, keep_recent_groups)
+        .into_iter()
+        .flat_map(|(anchor, results)| std::iter::once(anchor).chain(results))
         .collect()
 }
 
@@ -930,11 +951,31 @@ pub(super) fn recent_tool_result_groups(
     messages: &[Message],
     keep_recent_groups: usize,
 ) -> Vec<Vec<usize>> {
+    recent_tool_result_groups_from(messages.iter(), keep_recent_groups)
+}
+
+fn recent_tool_result_groups_from<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    keep_recent_groups: usize,
+) -> Vec<Vec<usize>> {
+    recent_tool_groups_with_anchors(messages, keep_recent_groups)
+        .into_iter()
+        .map(|(_, results)| results)
+        .collect()
+}
+
+/// Most recent tool groups as `(assistant anchor index, tool result indices)`,
+/// newest last, preserving group boundaries even for partial batches.
+fn recent_tool_groups_with_anchors<'a>(
+    messages: impl IntoIterator<Item = &'a Message>,
+    keep_recent_groups: usize,
+) -> Vec<(usize, Vec<usize>)> {
     if keep_recent_groups == 0 {
         return Vec::new();
     }
+    let messages: Vec<&Message> = messages.into_iter().collect();
 
-    let mut groups = Vec::<Vec<usize>>::new();
+    let mut groups = Vec::<(usize, Vec<usize>)>::new();
     for (anchor, assistant) in messages.iter().enumerate() {
         if assistant.role != "assistant" {
             continue;
@@ -962,7 +1003,7 @@ pub(super) fn recent_tool_result_groups(
             }
         }
         if !result_indices.is_empty() {
-            groups.push(result_indices);
+            groups.push((anchor, result_indices));
         }
     }
 

@@ -41,7 +41,7 @@ mod tool_overflow;
 
 pub(in crate::ai) use prune_authorization::PruneAuthorization;
 use recent_dialogue::RecentDialogue;
-use text_utils::{keep_ends_by_chars, truncate_to_chars};
+use text_utils::{keep_ends_by_chars, truncate_head_tail_marked};
 #[cfg(test)]
 use tool_groups::{FOLDED_TOOL_GROUP_ARCHIVE_DIR, fold_early_tool_groups};
 use tool_groups::{

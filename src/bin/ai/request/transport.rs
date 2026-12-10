@@ -157,6 +157,14 @@ fn maybe_emit_responses_reasoning_replay_diagnostic(
     if stats.tool_call_groups == 0 || stats.missing_groups == 0 {
         return;
     }
+    // A missing group is a tool round whose reasoning the model will not see
+    // again: either the provider sent none, or the replay state was dropped
+    // (endpoint/model mismatch, disabled replay). Report it so a degraded
+    // multi-turn exchange is observable instead of silent.
+    super::emit_request_diagnostic(format_args!(
+        "[Info] reasoning replay: {} of {} tool-call groups in this turn have no replayed reasoning (model `{}`)",
+        stats.missing_groups, stats.tool_call_groups, model
+    ));
 }
 
 /// Hedged send with TPM preflight.

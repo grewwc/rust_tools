@@ -158,10 +158,29 @@ const TOOL_ROUND_CHECKPOINT_MULTIPLIERS: [usize; 3] = [1, 2, 4];
 /// reasoning makes the turn appear dead and can multiply the provider's full silence allowance.
 const MAX_STREAM_ERROR_RETRIES: usize = 4;
 const MAX_RETRYABLE_STREAM_ATTEMPT_SECS: u64 = 60;
+/// Spaced recovery rounds after the fast stream-error ladder is exhausted. Load-related stream
+/// drops usually clear within tens of seconds, so back-to-back resends land inside the fault
+/// window; a bounded number of backed-off rounds recovers the turn without letting a dead
+/// provider hang it forever. The budget is per turn, not per ladder: a later outage in the same
+/// turn reuses the remaining rounds.
+const MAX_STREAM_RECOVERY_ROUNDS: usize = 3;
+const STREAM_RECOVERY_BACKOFF_BASE_SECS: u64 = 5;
+const STREAM_RECOVERY_BACKOFF_MAX_SECS: u64 = 45;
 
 fn should_retry_stream_error(consecutive_failures: usize, attempt_elapsed: Duration) -> bool {
     consecutive_failures <= MAX_STREAM_ERROR_RETRIES
         && attempt_elapsed <= Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS)
+}
+
+/// Exponential backoff between stream recovery rounds: 5s, 10s, 20s, 40s, then capped at
+/// [`STREAM_RECOVERY_BACKOFF_MAX_SECS`].
+fn stream_recovery_backoff(round: usize) -> Duration {
+    let shift = round.saturating_sub(1).min(4) as u32;
+    Duration::from_secs(
+        STREAM_RECOVERY_BACKOFF_BASE_SECS
+            .saturating_mul(1u64 << shift)
+            .min(STREAM_RECOVERY_BACKOFF_MAX_SECS),
+    )
 }
 /// Retry cap for consecutive truncation-like failures: output cap hit, incomplete response,
 /// or malformed tool-call JSON. stream_error uses its own separate cap and does not count
@@ -348,6 +367,8 @@ struct TurnRetryState {
     consecutive_empty_responses: usize,
     consecutive_truncations: usize,
     consecutive_stream_errors: usize,
+    /// Spaced recovery rounds consumed after the fast stream-error ladder was exhausted.
+    stream_recovery_rounds: usize,
     consecutive_provider_control_leaks: usize,
     /// Consecutive degenerate-repetition stops (reasoning/content loop) in this turn. Separate
     /// budget from consecutive_truncations: the effort ladder cannot fix content-triggered loops,
@@ -369,6 +390,7 @@ impl TurnRetryState {
             consecutive_empty_responses: 0,
             consecutive_truncations: 0,
             consecutive_stream_errors: 0,
+            stream_recovery_rounds: 0,
             consecutive_provider_control_leaks: 0,
             consecutive_degenerate_repetitions: 0,
             consecutive_corrupted_reasoning: 0,
@@ -3459,29 +3481,63 @@ async fn run_turn_body_round(
                         retry.consecutive_stream_errors,
                         stream_attempt_elapsed,
                     ) {
-                        // stderr is not forwarded in serve mode (only tailed for
-                        // error detail), so print through the note line: the daemon
-                        // forwards child stdout as progress events to the frontend.
+                        if retry.stream_recovery_rounds >= MAX_STREAM_RECOVERY_ROUNDS {
+                            // stderr is not forwarded in serve mode (only tailed for
+                            // error detail), so print through the note line: the daemon
+                            // forwards child stdout as progress events to the frontend.
+                            crate::ai::driver::print::print_tool_note_line(
+                                "stream",
+                                &format!(
+                                    "response-stream read interrupted after {:.1}s (consecutive #{}); giving up automatic retry",
+                                    stream_attempt_elapsed.as_secs_f32(),
+                                    retry.consecutive_stream_errors,
+                                ),
+                            );
+                            output.assistant_text =
+                                "[Response stream stalled too long or was interrupted repeatedly. Please retry later or switch models]"
+                                    .to_string();
+                            break 'turn Ok(None);
+                        }
+                        // The fast ladder is exhausted (too many consecutive drops, or one
+                        // attempt already spent too long reasoning). Load spikes outlast
+                        // back-to-back resends, so wait and restart the ladder instead of
+                        // ending the turn; the per-turn recovery budget bounds this.
+                        retry.stream_recovery_rounds += 1;
+                        let backoff = stream_recovery_backoff(retry.stream_recovery_rounds);
                         crate::ai::driver::print::print_tool_note_line(
                             "stream",
                             &format!(
-                                "response-stream read interrupted after {:.1}s (consecutive #{}); giving up automatic retry",
+                                "response-stream read interrupted after {:.1}s (consecutive #{}); recovery round {}/{} after {}s backoff…",
                                 stream_attempt_elapsed.as_secs_f32(),
                                 retry.consecutive_stream_errors,
+                                retry.stream_recovery_rounds,
+                                MAX_STREAM_RECOVERY_ROUNDS,
+                                backoff.as_secs(),
                             ),
                         );
-                        output.assistant_text =
-                            "[Response stream stalled too long or was interrupted repeatedly. Please retry later or switch models]"
-                                .to_string();
-                        break 'turn Ok(None);
+                        if crate::ai::request::sleep_with_cancel(app, backoff).await {
+                            // User interrupted (Ctrl+C) or shut down during the backoff:
+                            // end through the mid-stream cancel path, which flushes this
+                            // turn's rounds and marks last_turn_interrupted.
+                            let outcome = finish_interrupted_turn(
+                                app,
+                                one_shot_mode,
+                                &turn_messages,
+                                &mut persisted_turn_messages,
+                                should_quit,
+                            );
+                            break 'turn Ok(Some(outcome));
+                        }
+                        retry.consecutive_stream_errors = 0;
+                    } else {
+                        crate::ai::driver::print::print_tool_note_line(
+                            "stream",
+                            &format!(
+                                "response-stream read interrupted promptly (consecutive #{}); auto-retrying, stopping after {MAX_STREAM_ERROR_RETRIES} retries…",
+                                retry.consecutive_stream_errors
+                            ),
+                        );
                     }
-                    crate::ai::driver::print::print_tool_note_line(
-                        "stream",
-                        &format!(
-                            "response-stream read interrupted promptly (consecutive #{}); auto-retrying, stopping after {MAX_STREAM_ERROR_RETRIES} retries…",
-                            retry.consecutive_stream_errors
-                        ),
-                    );
                 } else {
                     // Real truncation: the model hit the output cap or produced half-cut tool JSON.
                     retry.consecutive_stream_errors = 0;
@@ -3719,6 +3775,7 @@ async fn run_turn_body_round(
                 }
             } else {
                 retry.consecutive_truncations = 0;
+                retry.consecutive_stream_errors = 0;
                 retry.consecutive_provider_control_leaks = 0;
                 retry.consecutive_corrupted_reasoning = 0;
                 // Not a truncation: restore the max_tokens downgraded due to zero output.

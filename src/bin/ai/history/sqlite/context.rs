@@ -54,21 +54,18 @@ fn read_projected_canonical_messages_after_id(
         ))
     })?;
 
-    let mut messages = Vec::new();
+    // Task reports are canonical display metadata, never model context.
+    let mut rows_out = Vec::new();
     for row in rows {
         let (mut message, source_model) = row?;
-        // Task reports are canonical display metadata, never model context.
         if crate::ai::tools::task_tools::TaskReport::is_message_metadata(&message) {
             message.reasoning_content = None;
         }
-        messages.push(match source_model.as_deref() {
-            Some(model) => {
-                compress::sanitize_message_for_persisted_history_for_model(model, &message)
-            }
-            None => compress::sanitize_message_for_persisted_history(&message),
-        });
+        rows_out.push((message, source_model));
     }
-    Ok(messages)
+    // One pass over the whole tail so the most recent tool groups keep their
+    // narration while older ones stay tightly capped.
+    Ok(compress::sanitize_projected_canonical_rows(rows_out))
 }
 
 /// Append the canonical messages that survive a truncation but lie past the

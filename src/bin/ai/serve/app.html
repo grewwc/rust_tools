@@ -176,9 +176,18 @@ button, select, input, textarea { font:inherit; color:var(--fg); background:var(
 button { padding:7px 12px; background:var(--surface); cursor:pointer; touch-action:manipulation; }
 button:disabled { opacity:.5; cursor:default; }
 button.primary { background:var(--acc); border-color:var(--acc); color:var(--on-acc); }
-/* While a turn runs the same button becomes the stop button; the stop state
-   reuses --err the way .primary reuses --acc, and leaves the idle look alone. */
-button.stop { background:var(--err); border-color:var(--err); color:var(--on-acc); }
+/* While a turn runs the same button becomes the stop button. The square is
+   drawn in CSS instead of the ⏹ character: emoji fonts render that glyph at
+   different sizes and baselines per platform, which is what made the phone
+   button look off. An outlined error ring reads the same in every theme. */
+button.stop {
+  display:grid; place-items:center; font-size:0;
+  background:var(--surface); border:1.5px solid var(--err); color:var(--err);
+}
+button.stop::after { content:""; width:11px; height:11px; border-radius:3px; background:currentColor; }
+/* #send carries an id-level font-size on both layouts, which would otherwise
+   win over button.stop and print the glyph next to the square. */
+#send.stop { font-size:0; }
 #views { flex:1; display:flex; min-height:0; position:relative; }
 #sessions { width:min(78vw,300px); border-right:1px solid var(--line); background:var(--panel); display:none; flex-direction:column; }
 #sessions.open { display:flex; }
@@ -1593,6 +1602,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   }
   #sidenote svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; }
   #send { grid-area:send; justify-self:end; box-shadow:0 4px 14px var(--acc-shadow); }
+  #send.stop { box-shadow:none; }
   #conn.open { flex-wrap:wrap; }
   #conn.open input { flex:1 1 100%; padding:10px 8px; }
   #conn.open #save { flex:1; min-height:44px; }
@@ -1637,6 +1647,14 @@ button:active:not(:disabled) { filter:brightness(.96); }
   .rewind-confirm-cancel:focus-visible, .rewind-confirm-ok:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
 }
   .reply-reference { margin-top:8px; padding:8px 12px; border-left:3px solid var(--dim); font-size:12px; color:var(--dim); }
+  /* Inside a user bubble the surrounding surface is the bubble itself, so
+     --dim would sit on its dark fill in the dark and warm themes. Inherit the
+     bubble foreground and let the left rule follow it. */
+  .msg.user .reply-reference {
+    border-left-color:currentColor; color:inherit;
+    background:rgba(255,255,255,.08); border-radius:0 8px 8px 0;
+  }
+  .msg.user .reply-reference summary { cursor:pointer; }
   .reply-reference pre { white-space:pre-wrap; max-height:240px; overflow:auto; }
 </style>
 <style id="changes-style">
@@ -8734,10 +8752,17 @@ function formatElapsed(ms) {
 // Remember the newest user input per session so a reattached stream can count
 // from the input that opened the turn instead of from its own mount time.
 const userInputStarts = new Map();
+// A running turn's first attach time per session. Reconnects rebuild the
+// progress view, so keeping this by session stops the elapsed clock from
+// restarting; a newer user input supersedes it.
+const turnAttachStarts = new Map();
 function noteUserInputStart(sid, ms) {
   if (!sid || typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return;
   const known = userInputStarts.get(sid);
-  if (known === undefined || ms > known) userInputStarts.set(sid, ms);
+  if (known === undefined || ms > known) {
+    userInputStarts.set(sid, ms);
+    turnAttachStarts.delete(sid);
+  }
 }
 function userInputStartOf(sid) {
   const ms = sid ? userInputStarts.get(sid) : undefined;
@@ -14661,6 +14686,19 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
         .map((part) => part.text.trim()).filter(Boolean).join("\n\n");
     } catch { return ""; }
   }
+  // The elapsed clock counts from the user input that opened the running turn.
+  // Note it from the whole fetched page: the row window below can hide that
+  // input in a long tool-heavy turn, and a missing anchor restarts the clock
+  // whenever the live progress view reattaches.
+  if (typeof noteUserInputStart === "function" && typeof sessionId === "string") {
+    for (let i = msgs.length - 1; i >= 0; i--) {
+      const m = msgs[i];
+      if (m?.role !== "user" || isRuntimeSyntheticUser(m)) continue;
+      if (typeof sideNoteInfo === "function" && sideNoteInfo(m)) continue;
+      noteUserInputStart(sessionId, messageTimestampOf(m));
+      break;
+    }
+  }
   // A broad window keeps the user's own prompts on screen: one turn writes dozens
   // of tool rows, so 200 rows can cover only a handful of prompts. The phone stays
   // narrower because every row costs memory there.
@@ -15996,8 +16034,13 @@ function recoveredProgressView(sid = sessionId) {
   // This view attaches to a turn that may already be running, so the elapsed
   // clock counts from the user input that opened it. The anchor can arrive with
   // the history render after this view mounts, so read it on every paint
-  // instead of freezing mount time.
-  const attachedAt = Date.now();
+  // instead of freezing mount time. Without an anchor, keep the first attach
+  // time of this turn: reconnects must not restart the clock.
+  let attachedAt = turnAttachStarts.get(sid);
+  if (attachedAt === undefined) {
+    attachedAt = Date.now();
+    turnAttachStarts.set(sid, attachedAt);
+  }
   const turnStartedAt = () => {
     const input = typeof userInputStartOf === "function" ? userInputStartOf(sid) : null;
     return input === null ? attachedAt : Math.min(input, attachedAt);
@@ -16605,6 +16648,7 @@ async function attachEvents({ replaceOverdue = false } = {}) {
     if (eventAbort === controller) { eventAbort = null; eventActive = false; eventSession = ""; syncStopButton(); }
     const fresh = turnRunning && Date.now() - turnRunningAt < SESSION_RUNNING_TTL_MS;
     if (!owned) return;
+    if (finished) turnAttachStarts.delete(sid);
     if (!finished && (timedOut || !controller.signal.aborted)) eventFailures++;
     if (!finished && fresh && !turns.has(sid) && eventFailures < 5 && (timedOut || !controller.signal.aborted)) {
       ensureConfirmPoll(); // fallback while the event stream is down

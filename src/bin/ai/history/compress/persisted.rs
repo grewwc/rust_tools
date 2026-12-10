@@ -604,6 +604,12 @@ fn compress_messages_for_context_full(
 /// 720 chars is the same order of magnitude as the post-fold checkpoint cap.
 pub(in crate::ai) const PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS: usize = 720;
 
+/// Char cap for narration on the most recent tool groups
+/// (`KEEP_RECENT_TOOL_GROUPS`). These rounds are what the model is actively
+/// continuing from, so their narration keeps enough room to stay usable while
+/// an absolute ceiling still bounds a runaway single message.
+pub(in crate::ai) const PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_RECENT_MAX_CHARS: usize = 6_000;
+
 /// exact-replay continuation state exists only in the rebuildable context
 /// projection. The payload carries the originating model, so switching models
 /// never mistakes another provider's hidden state for the current model's resume
@@ -761,12 +767,25 @@ fn sanitize_owned_message_for_persisted_history(
     mut sanitized: Message,
     replay_source_model: Option<&str>,
 ) -> Message {
+    sanitize_owned_message_with_narration_cap(
+        &mut sanitized,
+        replay_source_model,
+        PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS,
+    );
+    sanitized
+}
+
+fn sanitize_owned_message_with_narration_cap(
+    sanitized: &mut Message,
+    replay_source_model: Option<&str>,
+    narration_cap_chars: usize,
+) {
     // Derived assistant provenance lives in the reasoning field but must
     // survive projection rebuilds. Only request normalization clears it.
     if sanitized.role != "assistant"
         || crate::ai::history::is_runtime_derived_assistant_message(&sanitized)
     {
-        return sanitized;
+        return;
     }
 
     // Preserve bounded narration and protocol continuation state across turns:
@@ -784,13 +803,8 @@ fn sanitize_owned_message_for_persisted_history(
     {
         let capped = match &sanitized.content {
             Value::Null => String::new(),
-            Value::String(text) => {
-                truncate_to_chars(text, PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS)
-            }
-            other => truncate_to_chars(
-                &value_to_string(other),
-                PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS,
-            ),
+            Value::String(text) => truncate_head_tail_marked(text, narration_cap_chars),
+            other => truncate_head_tail_marked(&value_to_string(other), narration_cap_chars),
         };
         sanitized.content = Value::String(capped);
     }
@@ -816,7 +830,43 @@ fn sanitize_owned_message_for_persisted_history(
     {
         sanitized.reasoning_content = None;
     }
-    sanitized
+}
+
+/// Rows read back from canonical history, each with its recorded source model.
+/// Sanitized with the recent-window narration policy: the tail tool groups keep
+/// their narration up to the recent cap, older ones the tight cap.
+pub(in crate::ai) fn sanitize_projected_canonical_rows(
+    rows: Vec<(Message, Option<String>)>,
+) -> Vec<Message> {
+    // Borrowing pass: the protected window is computed without cloning the
+    // row bodies (tool results can be large). Members include the assistant
+    // anchor, which is the message carrying the narration.
+    let protected = super::tool_groups::recent_tool_group_member_indices_from(
+        rows.iter().map(|(message, _)| message),
+        super::KEEP_RECENT_TOOL_GROUPS,
+    );
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, (mut message, source_model))| {
+            let replay_source_model = source_model
+                .as_deref()
+                .filter(|model| crate::ai::models::reasoning_content_replay_enabled(model));
+            sanitize_owned_message_with_narration_cap(
+                &mut message,
+                replay_source_model,
+                narration_cap_for(&protected, index),
+            );
+            message
+        })
+        .collect()
+}
+
+fn narration_cap_for(protected: &rustc_hash::FxHashSet<usize>, index: usize) -> usize {
+    if protected.contains(&index) {
+        PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_RECENT_MAX_CHARS
+    } else {
+        PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS
+    }
 }
 
 pub(in crate::ai) fn sanitize_message_for_persisted_history(message: &Message) -> Message {
@@ -834,6 +884,67 @@ pub(in crate::ai) fn sanitize_message_for_persisted_history_for_model(
     let replay_source_model =
         crate::ai::models::reasoning_content_replay_enabled(model).then_some(model);
     sanitize_message_for_persisted_history_inner(message, replay_source_model)
+}
+
+/// Model-facing sanitize with an explicit narration cap.
+///
+/// The in-memory request projection keeps recent tool-group narration at the
+/// wide cap and tightens it later, once the group leaves the recent window
+/// ([`tighten_narration_outside_recent_window`]); the persisted copy always
+/// uses the tight cap.
+pub(in crate::ai) fn sanitize_message_for_persisted_history_for_model_with_narration_cap(
+    model: &str,
+    message: &Message,
+    narration_cap_chars: usize,
+) -> Message {
+    let replay_source_model =
+        crate::ai::models::reasoning_content_replay_enabled(model).then_some(model);
+    let mut sanitized = message.clone();
+    sanitize_owned_message_with_narration_cap(
+        &mut sanitized,
+        replay_source_model,
+        narration_cap_chars,
+    );
+    sanitized
+}
+
+/// Tighten the narration of the newest tool group that has left the recent
+/// window.
+///
+/// In-memory projections keep the most recent groups at the wide cap; as new
+/// rounds append, exactly one group leaves the window per round. Capping just
+/// that group is O(window), and every group is tightened at most once, so old
+/// narration converges to the persisted cap without re-walking the turn.
+pub(in crate::ai) fn tighten_narration_outside_recent_window(messages: &mut [Message]) {
+    let mut remaining_recent = super::KEEP_RECENT_TOOL_GROUPS;
+    let leaving = (0..messages.len()).rev().find(|&index| {
+        let message = &messages[index];
+        if message.role != "assistant"
+            || message
+                .tool_calls
+                .as_ref()
+                .is_none_or(|tool_calls| tool_calls.is_empty())
+        {
+            return false;
+        }
+        if remaining_recent > 0 {
+            remaining_recent -= 1;
+            return false;
+        }
+        true
+    });
+    let Some(index) = leaving else {
+        return;
+    };
+    let message = &mut messages[index];
+    if let Value::String(text) = &message.content
+        && text.chars().count() > PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS
+    {
+        message.content = Value::String(truncate_head_tail_marked(
+            text,
+            PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS,
+        ));
+    }
 }
 
 pub(in crate::ai) fn sanitize_persisted_history_messages(messages: Vec<Message>) -> Vec<Message> {
@@ -1072,11 +1183,16 @@ mod tests {
             sanitize_message_for_persisted_history_inner(&assistant, Some("already-tagged"));
         let sanitized = sanitize_persisted_history_messages(vec![assistant]);
         assert_eq!(sanitized, vec![expected]);
+        // Capped narration keeps both ends and marks the elision, so the model
+        // can tell it was cut and still sees its latest conclusion.
+        let capped_narration = sanitized[0].content.as_str().unwrap();
         assert_eq!(
-            sanitized[0].content.as_str().unwrap().chars().count(),
-            PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS + 1
+            capped_narration.chars().count(),
+            PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS
         );
-        assert!(sanitized[0].content.as_str().unwrap().ends_with('\u{2026}'));
+        assert!(capped_narration.contains("[truncated "));
+        assert!(capped_narration.starts_with("narration 支付 "));
+        assert!(capped_narration.ends_with("narration 支付 "));
         assert_eq!(
             sanitized[0].tool_calls.as_ref().unwrap()[0]
                 .function
@@ -1088,6 +1204,78 @@ mod tests {
             sanitized[0].reasoning_content.as_ref().unwrap().as_ptr(),
             replay_pointer
         );
+    }
+
+    #[test]
+    fn recent_tool_group_narration_keeps_its_full_window() {
+        // One group more than the protected window: the newest group keeps its
+        // narration while the oldest is still capped tightly.
+        let mut messages = Vec::new();
+        for group in 0..=super::super::KEEP_RECENT_TOOL_GROUPS {
+            let call_id = format!("call-{group}");
+            let mut assistant =
+                message("assistant", &format!("group {group}: {}", "n".repeat(2_000)));
+            assistant.tool_calls = Some(vec![ToolCall {
+                id: call_id.clone(),
+                tool_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "execute_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]);
+            messages.push(assistant);
+            let mut result = message("tool", "ok");
+            result.tool_call_id = Some(call_id);
+            messages.push(result);
+        }
+        let sanitized = sanitize_projected_canonical_rows(
+            messages.into_iter().map(|message| (message, None)).collect(),
+        );
+        let newest = sanitized[sanitized.len() - 2].content.as_str().unwrap();
+        assert!(newest.chars().count() > PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS);
+        let oldest = sanitized[0].content.as_str().unwrap();
+        assert_eq!(
+            oldest.chars().count(),
+            PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS
+        );
+    }
+
+    #[test]
+    fn tighten_caps_only_the_group_leaving_the_recent_window() {
+        let total_groups = super::super::KEEP_RECENT_TOOL_GROUPS + 1;
+        let mut messages = Vec::new();
+        let mut full_narration = Vec::new();
+        for group in 0..total_groups {
+            let call_id = format!("call-{group}");
+            let narration = format!("group {group}: {}", "n".repeat(2_000));
+            full_narration.push(narration.chars().count());
+            let mut assistant = message("assistant", &narration);
+            assistant.tool_calls = Some(vec![ToolCall {
+                id: call_id.clone(),
+                tool_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "execute_command".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]);
+            messages.push(assistant);
+            let mut result = message("tool", "ok");
+            result.tool_call_id = Some(call_id);
+            messages.push(result);
+            // Mimic the append path: tighten after every completed round.
+            tighten_narration_outside_recent_window(&mut messages);
+        }
+        let narration_len =
+            |message: &Message| message.content.as_str().map_or(0, |text| text.chars().count());
+        // The first group left the window when the last group appended.
+        assert_eq!(
+            narration_len(&messages[0]),
+            PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS
+        );
+        // Everything still inside the window keeps its full narration.
+        for group in 1..total_groups {
+            assert_eq!(narration_len(&messages[group * 2]), full_narration[group]);
+        }
     }
 
     #[test]

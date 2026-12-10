@@ -978,8 +978,16 @@ pub(super) fn append_tool_result_messages_for_model(
     // Cap tool-call narration at a nearby sentence boundary and mark the
     // truncation so later rounds can distinguish it from the full text.
     const TOOL_CALL_NARRATION_MAX_CHARS: usize = 800;
-    let narration = if stream_assistant_text.chars().count() > TOOL_CALL_NARRATION_MAX_CHARS {
-        smart_truncate_to_sentence(stream_assistant_text, TOOL_CALL_NARRATION_MAX_CHARS)
+    let replay_enabled = crate::ai::models::reasoning_content_replay_enabled(source_model);
+    // Replay models keep the recent tool-group window intact in memory; the
+    // tight cap is applied to a group once it leaves that window.
+    let narration_cap = if replay_enabled {
+        crate::ai::history::compress::PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_RECENT_MAX_CHARS
+    } else {
+        TOOL_CALL_NARRATION_MAX_CHARS
+    };
+    let narration = if stream_assistant_text.chars().count() > narration_cap {
+        smart_truncate_to_sentence(stream_assistant_text, narration_cap)
     } else {
         stream_assistant_text.to_string()
     };
@@ -1005,15 +1013,17 @@ pub(super) fn append_tool_result_messages_for_model(
         tool_call_id: None,
         reasoning_content: raw_assistant.reasoning_content.clone(),
     };
-    let projected_assistant =
-        crate::ai::history::compress::sanitize_message_for_persisted_history_for_model(
-            source_model,
-            &assistant_msg,
-        );
-    if crate::ai::models::reasoning_content_replay_enabled(source_model) {
+    if replay_enabled {
+        let projected_assistant = crate::ai::history::compress::
+            sanitize_message_for_persisted_history_for_model_with_narration_cap(
+                source_model,
+                &assistant_msg,
+                crate::ai::history::compress::PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_RECENT_MAX_CHARS,
+            );
         // exact-replay 模型的内存历史也携带内部标记，避免 mid-turn 压缩把较早工具轮的
         // continuation state 当作普通 reasoning 裁掉；发送请求时会在投影副本中解码。
         messages.push(projected_assistant);
+        crate::ai::history::compress::tighten_narration_outside_recent_window(messages);
     } else {
         // `assistant_msg` is not used after this push, so move it instead of cloning.
         messages.push(assistant_msg);

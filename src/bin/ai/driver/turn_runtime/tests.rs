@@ -69,6 +69,19 @@ fn stream_error_retry_policy_rejects_slow_or_repeated_failures() {
 }
 
 #[test]
+fn stream_recovery_backoff_is_spaced_and_bounded() {
+    assert_eq!(stream_recovery_backoff(1), Duration::from_secs(5));
+    assert_eq!(stream_recovery_backoff(2), Duration::from_secs(10));
+    assert_eq!(stream_recovery_backoff(3), Duration::from_secs(20));
+    assert_eq!(stream_recovery_backoff(4), Duration::from_secs(40));
+    assert_eq!(stream_recovery_backoff(5), Duration::from_secs(45));
+    assert_eq!(
+        stream_recovery_backoff(usize::MAX),
+        Duration::from_secs(STREAM_RECOVERY_BACKOFF_MAX_SECS)
+    );
+}
+
+#[test]
 fn record_turn_tool_uses_only_reads_the_current_turn() {
     let user = crate::ai::history::Message {
         role: "user".to_string(),

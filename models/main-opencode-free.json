@@ -10,6 +10,7 @@
   "tools_default_enabled": true,
   "enable_thinking": true,
   "default_reasoning_effort": "max",
+  "reasoning_encrypted_replay": true,
   "subagent_priority": 80,
   "context_window_tokens": 4194304,
   "max_output_tokens": 1048576,
