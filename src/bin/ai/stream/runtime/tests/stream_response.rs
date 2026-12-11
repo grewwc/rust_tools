@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn responses_plaintext_reasoning_captures_done_items_without_visible_text() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai::driver::signal::clear_request_interrupt();
+    for adapter in [provider::opencode_adapter(), provider::openai_adapter()] {
+        for named_events in [true, false] {
+            let mut app = test_app();
+            let markers = StreamMarkers::new();
+            let mut state = StreamProcessingState::new();
+            let mut history = String::new();
+            let full = serde_json::json!({
+                "type":"reasoning", "id":"rs_plaintext", "status":"completed",
+                "summary":[], "content":[{"type":"reasoning_text", "text":"Keep the chosen tag."}]
+            });
+            for (event, item) in [
+                (
+                    "response.output_item.added",
+                    serde_json::json!({
+                        "type":"reasoning", "id":"rs_plaintext", "status":"in_progress",
+                        "summary":[], "content":[{"type":"reasoning_text", "text":"Keep"}]
+                    }),
+                ),
+                ("response.output_item.done", full.clone()),
+                ("response.output_item.done", full.clone()),
+            ] {
+                process_stream_payload(
+                    &mut app,
+                    &mut history,
+                    &markers,
+                    &mut state,
+                    adapter,
+                    named_events.then_some(event),
+                    &serde_json::json!({"type":event, "output_index":0, "item":item}).to_string(),
+                )
+                .unwrap();
+                if event == "response.output_item.added" {
+                    assert!(state.content.reasoning_items.is_empty());
+                    assert!(state.content.thinking_open);
+                }
+            }
+            let call = serde_json::json!({
+                "type":"function_call", "id":"fc_plaintext", "call_id":"call_plaintext",
+                "name":"read_fixture", "arguments":"{}", "status":"completed"
+            });
+            for (event, payload) in [
+                (
+                    "response.output_item.done",
+                    serde_json::json!({"output_index":1, "item":call.clone()}),
+                ),
+                (
+                    "response.completed",
+                    serde_json::json!({"response":{"status":"completed", "output":[full.clone(), call]}}),
+                ),
+            ] {
+                let mut payload = payload;
+                payload["type"] = serde_json::json!(event);
+                process_stream_payload(
+                    &mut app,
+                    &mut history,
+                    &markers,
+                    &mut state,
+                    adapter,
+                    named_events.then_some(event),
+                    &payload.to_string(),
+                )
+                .unwrap();
+            }
+            assert!(!state.content.thinking_open);
+            assert_eq!(state.content.open_output_items, 0);
+            assert!(state.content.response_server_text.is_empty());
+            let result = finalize_stream_response(&mut app, &mut history, &markers, state).unwrap();
+            assert_eq!(result.outcome, StreamOutcome::ToolCall);
+            assert_eq!(result.reasoning_items, vec![full]);
+            assert_eq!(result.tool_calls.len(), 1);
+            assert!(result.assistant_text.is_empty());
+        }
+    }
+}
+
+#[test]
 fn plain_completed_stream_returns_full_encrypted_reasoning_items() {
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()

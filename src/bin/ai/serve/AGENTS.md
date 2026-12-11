@@ -56,6 +56,21 @@ HTTP/SSE surface lives in `mod.rs`.
    directory. If that identity cannot be verified, or the cwd is missing or
    relative, restart uses the caller's cwd.
 
+## Front-end test contract
+
+`app.html` is the client; the `app_*.test.cjs` files beside it pin its CSS
+contracts (including hashed bytes of the shared token blocks and desktop
+media query), the vm slices they evaluate, and rendered behavior. Any change to
+markup, a token block, a CSS rule, or script structure updates every owning test
+in the same change: a stale pin or a slice that no longer carries a needed
+definition is a test failure, not acceptable drift. Shared token edits reach
+several files at once, so run the touched files directly
+(`node --test src/bin/ai/serve/<name>.test.cjs`) and rerun the whole
+`src/bin/ai/serve/*.test.cjs` set before claiming the change is done. When a
+pin is deliberately replaced, state the new contract in the test; never delete,
+skip, or weaken an assertion to make a run green — fix the harness slice or the
+product rule instead.
+
 ## Restart verification
 
 After a deferred restart, inspect the serve log and `a --serve-status` for the

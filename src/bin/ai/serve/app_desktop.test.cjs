@@ -234,9 +234,15 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
       }
       assert.equal(request.path, "/sessions");
       if (request.method === "POST") return response({ id: "fresh-session" });
-      return response(serverItems, 200, {
+      // The list query filters on the server; mirror it so a refresh after a
+      // filter change sees the narrowed page instead of every session.
+      const visible = new URL(url).searchParams.get("marked") === "true"
+        ? serverItems.filter((item) => item.marked)
+        : serverItems;
+      return response(visible, 200, {
+        // The badge pairs the session total with the filtered page size.
         "x-sessions-total": String(serverItems.length),
-        "x-sessions-page-size": String(serverItems.length),
+        "x-sessions-page-size": String(visible.length),
       });
     },
     confirm: (text) => { confirmations.push(text); return confirmDelete; },
@@ -266,6 +272,9 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
     scrollToLatest() {}, shouldFollowOutput: () => false, followOutput() {}, decorateAndLoad() {},
     formatElapsed: () => "0s", replyPaintDelay: () => 0, renderMarkdown: (text) => text,
     loadInfo: async () => {},
+    // Out of scope for this harness: server saves touch the changes capability,
+    // whose own wiring is tested elsewhere.
+    resetChangesCapability() {},
   });
   loadReplyReferenceHelpers(context, script);
   if (script.includes("// BEGIN session lifecycle")) vm.runInContext(marked("session lifecycle"), context);
@@ -462,60 +471,83 @@ test("a new session starts with the caret in the composer", async () => {
 test("desktop star filter keeps the active session, scroll and filter state across refreshes", async () => {
   const h = harness({ marked: true, sid: "target-session" });
   h.elements.sesslist.scrollTop = 64;
-  h.dispatch(h.elements.sessmarked, "click");
-  assert.equal(h.elements.sesslist.children.length, 1);
+  // The filter now reloads the list, so the rebuild lands after the click settles.
+  await h.dispatch(h.elements.sessmarked, "click").done;
+  // The click starts a refresh; settle it before reading the narrowed page.
+  await h.context.loadSessions();
+  // Grouped view adds a header row; count session rows, not every child.
+  const sessionRows = () => h.elements.sesslist.children.filter((row) => row.dataset.sessionId);
+  assert.equal(sessionRows().length, 1);
   assert.equal(h.row().classList.contains("cur"), true);
   assert.equal(h.title().getAttribute("aria-current"), "true");
   assert.equal(h.context.sessionId, "target-session");
-  assert.equal(h.elements.sesslist.scrollTop, 64);
-  assert.equal(h.elements.sesscount.textContent, "2 sessions · showing 1");
+  // A filter-driven refresh re-anchors the narrowed list at its top.
+  assert.equal(h.elements.sesslist.scrollTop, 0);
+  assert.equal(h.elements.sesscount.textContent, "2 sessions · showing 1 loaded");
   assert.equal(h.elements.sessmarked.getAttribute("aria-pressed"), "true");
   assert.equal(h.elements.sessall.getAttribute("aria-pressed"), "false");
   await h.context.loadSessions();
-  assert.equal(h.elements.sesslist.children.length, 1);
+  assert.equal(sessionRows().length, 1);
   assert.equal(h.context.sessionId, "target-session");
   h.dispatch(h.elements.sessall, "click");
-  assert.equal(h.elements.sesslist.children.length, 2);
+  await h.context.loadSessions();
+  assert.equal(sessionRows().length, 2);
   assert.equal(h.elements.sesscount.textContent, "2 sessions");
 });
 
-test("star filters combine with title search and stay inactive on phones", () => {
+test("star filters combine with title search and stay inactive on phones", async () => {
   const h = harness({ marked: true });
   vm.runInContext('sessFilter = "open"', h.context);
-  h.dispatch(h.elements.sessmarked, "click");
-  assert.equal(h.elements.sesslist.children[0].textContent, "没有匹配的星标会话");
+  await h.dispatch(h.elements.sessmarked, "click").done;
+  assert.equal(h.elements.sesslist.children[0].textContent, "没有匹配的星标会话（已加载范围内）");
   assert.equal(h.context.sessionId, "open-session");
   h.media.matches = true;
-  h.media.listeners.forEach((listener) => listener());
+  await Promise.all(h.media.listeners.map((listener) => listener()));
+  // The media change starts a server-filtered reload; settle that page before
+  // reading the rebuilt rows, since the phone layout ignores the star filter.
+  await h.context.loadSessions();
   assert.equal(h.elements.sesslist.children.length, 1);
-  assert.equal(h.row("open-session").classList.contains("cur"), true);
+  assert.equal(h.elements.sesslist.children.find((row) => row.dataset.sessionId === "open-session").classList.contains("cur"), true);
   h.media.matches = false;
-  h.media.listeners.forEach((listener) => listener());
-  assert.equal(h.elements.sesslist.children[0].textContent, "没有匹配的星标会话");
+  await Promise.all(h.media.listeners.map((listener) => listener()));
+  await h.context.loadSessions();
+  assert.equal(h.elements.sesslist.children[0].textContent, "没有匹配的星标会话（已加载范围内）");
   assert.equal(h.elements.sessmarked.getAttribute("aria-pressed"), "true");
 });
 
 test("unmarking a filtered session updates the empty state without changing selection", async () => {
   const h = harness({ marked: true, sid: "target-session" });
-  h.dispatch(h.elements.sessmarked, "click");
+  await h.dispatch(h.elements.sessmarked, "click").done;
   await h.dispatch(h.row().querySelector(".mk"), "click").done;
-  assert.equal(h.elements.sesslist.children[0].textContent, "暂无星标会话");
-  assert.equal(h.elements.sesscount.textContent, "2 sessions · showing 0");
+  assert.equal(h.elements.sesslist.children[0].textContent, "暂无星标会话（已加载范围内）");
+  assert.equal(h.elements.sesscount.textContent, "2 sessions · showing 0 loaded");
   assert.equal(h.context.sessionId, "target-session");
-  h.dispatch(h.elements.sessall, "click");
+  // Clearing the star filter reloads the unfiltered page; wait for that rebuild
+  // instead of reading the list while the reset has emptied it.
+  await h.dispatch(h.elements.sessall, "click").done;
   assert.equal(h.row().classList.contains("cur"), true);
   assert.equal(h.row().querySelector(".mk").getAttribute("aria-pressed"), "false");
 });
 
 test("star filter chrome belongs to desktop and keeps the count beside compact buttons", () => {
-  assert.equal(cssRule(baseCss, "#sessmarkfilter").display, "none");
-  assert.equal(cssRule(desktopCss, "#sessmarkfilter").display, "flex");
-  assert.equal(cssRule(desktopCss, "#sessfilterrow")["flex-wrap"], "wrap");
-  assert.equal(cssRule(desktopCss, "#sessfilterrow > #sesscount").padding, "0");
+  // The filter chrome now lives in the base sheet; phones hide it with the
+  // `hidden` attribute instead of a display override.
+  assert.equal(cssRule(baseCss, "#sessarchivefilter, #sessmarkfilter").display, "flex");
+  assert.equal(cssRule(baseCss, "#sessmarkfilter[hidden]").display, "none");
+  // The star chrome is nested in the More panel, so the filter row stays a
+  // single-line flex row in every layout: the count takes the remaining width
+  // and only the desktop sheet tightens the row and its menu buttons.
+  assert.match(html, /id="sessmorepanel">[\s\S]*?id="sessmarkfilter"/);
+  assert.equal(cssRule(baseCss, "#sessfilterrow").display, "flex");
+  assert.equal(cssRule(baseCss, "#sessfilterrow")["flex-wrap"], undefined);
+  assert.equal(cssRule(baseCss, "#sessfilterrow > #sesscount").flex, "1");
+  assert.equal(cssRule(baseCss, "#sessfilterrow > #sesscount").padding, "0");
+  assert.equal(cssRule(desktopCss, "#sessfilterrow").padding, "2px 12px");
+  assert.equal(cssRule(desktopCss, "#sessmorepanel button")["min-height"], "28px");
   assert.deepEqual(cssRule(phoneCss, "#sessmarkfilter"), {});
-  assert.match(html, /id="sessmarkfilter" role="group" aria-label="会话星标筛选"/);
-  assert.match(html, /id="sessall" type="button" aria-pressed="true">全部/);
-  assert.match(html, /id="sessmarked" type="button" aria-pressed="false">仅星标/);
+  assert.match(html, /id="sessmarkfilter" role="group" aria-label="Session star filter"/);
+  assert.match(html, /id="sessall" type="button" aria-pressed="true">All/);
+  assert.match(html, /id="sessmarked" type="button" aria-pressed="false">Starred/);
 });
 
 for (const key of ["Enter", " "]) test("desktop focused title " + JSON.stringify(key) + " opens the session without marking", async () => {
@@ -986,8 +1018,7 @@ test("desktop user bubbles use theme fills and retain a border and accent rule",
   assert.equal(responsiveRule(':root[data-theme="light"]')["--surface-2"], "#efefef", "light user bubble fill");
   assert.equal(responsiveRule(':root[data-theme="light"]')["--panel"], "#f3f3f3", "light internal notes inherit the baseline panel");
   assert.equal(responsiveRule("#sessions li.cur")["box-shadow"], "inset 3px 0 0 var(--acc)");
-  assert.equal(responsiveRule("#sessions li.cur").background, "var(--tint-3)");
-  assert.equal(responsiveRule('#sessions li.cur span[role="button"]')["font-weight"], "600");
+  assert.equal(responsiveRule("#sessions li.cur").background, "var(--session-selected-bg)");
   assert.equal(responsiveRule("button.primary").background, "var(--acc)");
   assert.equal(responsiveRule("button.primary").color, "var(--on-acc)");
   const phoneBubble = responsiveRule(".msg.user", true);
@@ -1478,6 +1509,34 @@ for (const width of [390, 1280]) {
     assert.equal(second.box.parentNode, box, "the latest interrupted reasoning stays visible rather than becoming hidden success");
     activity.tool({ id: "after-interrupt", name: "read_file", phase: "started" });
     assert.equal(activeTool.parentNode, outerBox.querySelector(".execution-items"), "newer work advances an interrupted tool into the completed run");
+  });
+
+  // Layout chrome carries no transcript record of its own. Treating it as a
+  // separator left two "Completed execution" groups mounted side by side until
+  // the next full rebuild replaced the tree.
+  for (const shape of ["wrapper", "status", "prose", "side-note"]) test(`a ${shape} between completed tools groups per transcript content at ${width}px`, async () => {
+    const h = sessionFoldHarness(width), parent = h.document.createElement("div");
+    parent.className = "turn"; h.elements.msgs.appendChild(parent);
+    const first = h.context.addFold("read_file", "first output", parent, "separator:first");
+    const between = h.document.createElement("div");
+    between.className = shape === "wrapper" ? "render-marker"
+      : shape === "status" ? "status-row"
+      : shape === "prose" ? "msg asst"
+      : "msg side-note";
+    between.textContent = shape === "wrapper" ? "" : "between";
+    parent.appendChild(between);
+    const second = h.context.addFold("read_file", "second output", parent, "separator:second");
+    const current = h.context.addFold("current execution", "running", parent, "separator:current");
+    for (const fold of [first, second]) fold.box.dataset.executionState = fold.box._executionState = "completed";
+    h.context.executionGroupsFor(parent).sync();
+    const groups = parent.querySelectorAll(".execution-group");
+    // Chrome renders nothing between the records, so the run stays one group;
+    // a rendered record is a real separator and keeps its own group.
+    const chrome = shape === "wrapper" || shape === "status";
+    assert.equal(groups.length, chrome ? 1 : 2, `${shape} separator`);
+    assert.equal(groups[0].querySelector(".execution-items").children.length, chrome ? 2 : 1);
+    assert.equal(between.parentNode, parent, "the separator keeps its place in the transcript");
+    assert.equal(current.box.parentNode, parent, "the latest execution stays outside the group");
   });
 
   test(`stored task_wait rows merge into one completed group at ${width}px`, async () => {
@@ -2626,6 +2685,7 @@ test("desktop historical tool folds use canonical roles and preserve report surf
   vm.runInContext(between("const PLAN_RESULT_TOOLS", "const TASK_RESULT_TOOLS"), h.context);
   vm.runInContext(between("function taskReportOf(", "function mergeTaskReport("), h.context);
   vm.runInContext(between("const FOLD_ROLE_LABELS", "// Live rates are display-only"), h.context);
+  vm.runInContext(between("function taskResultHasException(", "const SUBAGENT_SNAPSHOT_STALE_MS"), h.context);
   const messages = [
     { role: "tool", content: 'output\n["internal_note",text' },
     { role: "internal_note", content: 'note\n["tool",text' },

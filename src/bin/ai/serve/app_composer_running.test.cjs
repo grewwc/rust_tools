@@ -223,6 +223,9 @@ test("idle confirmation cadence discovers a turn on the first two-second tick", 
 
 test("confirmation samples update the session badge without waiting for the bulk poll", async () => {
   const h = sendHarness(), c = h.c;
+  // Stream attachment is a separate concern: a running sample would otherwise
+  // leave its reconnect timer behind after the case ends.
+  c.attachEvents = () => {};
   loadConfirm(c);
   c.lastItems = c.lastItems.map((item) => ({ ...item, activity: "idle" }));
   c.renderSessionList(c.lastItems);

@@ -58,8 +58,14 @@ struct LogState {
     origin_order: FastMap<String, usize>,
     /// Ordered starts preserve latest-check selection across delayed old polls.
     command_checks: FastMap<(String, String), BTreeMap<usize, ReminderCheck>>,
-    latest_check_counts: FastMap<u64, ReminderCheckCounts>,
-    latest_check_total: usize,
+    /// Bucketed by turn so a reminder never reports another turn's checks.
+    latest_check_counts: FastMap<(Option<usize>, u64), ReminderCheckCounts>,
+    latest_check_total: FastMap<Option<usize>, usize>,
+    /// Mutations per turn decide whether the current turn has unchecked work.
+    mutations_by_turn: FastMap<Option<usize>, u64>,
+    /// Highest turn id that recorded a check or mutation. A scheduled resume
+    /// continues the parked turn under a fresh id, so it reads this one's state.
+    latest_record_turn: Option<usize>,
     #[cfg(test)]
     recovered_records: usize,
     #[cfg(test)]
@@ -72,6 +78,7 @@ struct LogState {
 struct ReminderCheck {
     revision: u64,
     pending: bool,
+    turn_id: Option<usize>,
 }
 
 #[derive(Default)]
@@ -170,6 +177,7 @@ impl LogState {
         };
         if kind.is_check() {
             if let Ok(check) = serde_json::from_slice::<CheckObservation>(line) {
+                self.observe_turn(check.turn_id);
                 let next_order = self.origin_order.len();
                 let order = *self
                     .origin_order
@@ -188,6 +196,7 @@ impl LogState {
                     Some(ReminderCheck {
                         revision: check.covers_revision,
                         pending: check.status != CheckStatus::Success || check.reported_failure,
+                        turn_id: check.turn_id,
                     }),
                 );
                 if let Some(session) = &check.command_session_id {
@@ -196,8 +205,16 @@ impl LogState {
                 self.origins
                     .insert(check.originating_command_call_id.clone(), check);
             }
-        } else if serde_json::from_slice::<MutationEntry>(line).is_ok() {
+        } else if let Ok(entry) = serde_json::from_slice::<MutationEntry>(line) {
             self.mutations += 1;
+            self.observe_turn(entry.turn_id);
+            *self.mutations_by_turn.entry(entry.turn_id).or_default() += 1;
+        }
+    }
+
+    fn observe_turn(&mut self, turn_id: Option<usize>) {
+        if let Some(id) = turn_id {
+            self.latest_record_turn = Some(self.latest_record_turn.map_or(id, |seen| seen.max(id)));
         }
     }
 
@@ -219,34 +236,75 @@ impl LogState {
             self.command_checks.remove(&key);
         }
         if let Some(previous) = previous {
-            self.latest_check_total -= 1;
+            let total = self
+                .latest_check_total
+                .get_mut(&previous.turn_id)
+                .expect("latest check total tracks its turn");
+            *total -= 1;
+            let empty = *total == 0;
+            if empty {
+                self.latest_check_total.remove(&previous.turn_id);
+            }
             let counts = self
                 .latest_check_counts
-                .get_mut(&previous.revision)
-                .unwrap();
+                .get_mut(&(previous.turn_id, previous.revision))
+                .expect("latest check counts track their turn and revision");
             counts.total -= 1;
             counts.pending -= usize::from(previous.pending);
-            if counts.total == 0 {
-                self.latest_check_counts.remove(&previous.revision);
+            let empty = counts.total == 0;
+            if empty {
+                self.latest_check_counts
+                    .remove(&(previous.turn_id, previous.revision));
             }
         }
         if let Some(latest) = latest {
-            self.latest_check_total += 1;
-            let counts = self.latest_check_counts.entry(latest.revision).or_default();
+            *self.latest_check_total.entry(latest.turn_id).or_default() += 1;
+            let counts = self
+                .latest_check_counts
+                .entry((latest.turn_id, latest.revision))
+                .or_default();
             counts.total += 1;
             counts.pending += usize::from(latest.pending);
         }
     }
 
-    fn reminder_summary(&self) -> VerificationReminderSummary {
-        let current = self.latest_check_counts.get(&self.mutations);
-        let stale_checks = self.latest_check_total - current.map_or(0, |counts| counts.total);
+    /// A resume turn inherits the parked turn's counters until it records a check
+    /// or a mutation of its own; from then on its own state is authoritative.
+    fn carried_turn(&self, turn_id: Option<usize>) -> Option<usize> {
+        let Some(id) = turn_id else {
+            return None;
+        };
+        if self.latest_check_total.contains_key(&turn_id)
+            || self.mutations_by_turn.contains_key(&turn_id)
+        {
+            return turn_id;
+        }
+        match self.latest_record_turn {
+            Some(previous) if previous < id => Some(previous),
+            _ => turn_id,
+        }
+    }
+
+    fn reminder_summary(
+        &self,
+        turn_id: Option<usize>,
+        carry_previous_turn: bool,
+    ) -> VerificationReminderSummary {
+        let turn_id = if carry_previous_turn {
+            self.carried_turn(turn_id)
+        } else {
+            turn_id
+        };
+        let total = self.latest_check_total.get(&turn_id).copied().unwrap_or(0);
+        let current = self.latest_check_counts.get(&(turn_id, self.mutations));
+        let stale_checks = total - current.map_or(0, |counts| counts.total);
+        let turn_mutations = self.mutations_by_turn.get(&turn_id).copied().unwrap_or(0);
         VerificationReminderSummary {
             revision: self.mutations,
             stale_checks,
             gaps: stale_checks
                 + current.map_or(0, |counts| counts.pending)
-                + usize::from(self.mutations > 0 && self.latest_check_total == 0),
+                + usize::from(turn_mutations > 0 && total == 0),
         }
     }
 
@@ -799,13 +857,30 @@ pub(crate) fn read_checks() -> Vec<CheckObservation> {
 
 /// Recover newly completed lines under the shared lock and return cached counts.
 pub(crate) fn verification_reminder_summary() -> VerificationReminderSummary {
+    let turn_id = crate::ai::driver::runtime_ctx::TURN_IDENTITY
+        .try_with(|(_, id)| *id)
+        .ok();
+    // A scheduler resume runs under a fresh turn id; the parked turn's pending
+    // checks must still reach it, so the summary carries them across.
+    let carry_previous_turn = crate::ai::driver::runtime_ctx::is_resume_turn();
     log_path()
-        .map(|path| verification_reminder_summary_at(&path))
+        .map(|path| verification_reminder_summary_for_turn_at(&path, turn_id, carry_previous_turn))
         .unwrap_or_default()
 }
 
+fn verification_reminder_summary_for_turn_at(
+    path: &Path,
+    turn_id: Option<usize>,
+    carry_previous_turn: bool,
+) -> VerificationReminderSummary {
+    with_log_reader(path, |state| state.reminder_summary(turn_id, carry_previous_turn))
+        .unwrap_or_default()
+}
+
+/// Fixtures record checks without a turn identity, so the default turn is `None`.
+#[cfg(test)]
 fn verification_reminder_summary_at(path: &Path) -> VerificationReminderSummary {
-    with_log_reader(path, LogState::reminder_summary).unwrap_or_default()
+    verification_reminder_summary_for_turn_at(path, None, false)
 }
 
 #[cfg(test)]
@@ -1572,6 +1647,69 @@ mod tests {
     }
 
     #[test]
+    fn resume_turn_carries_the_parked_turn_verification_state() {
+        let fixture = ObservationFixture::new();
+        let path = fixture.path();
+        fixture.mutate("parked-write", "/project/parked.rs");
+        fixture.observe(
+            "parked-check",
+            "execute_command",
+            json!({"command":"cargo check"}),
+            "Finished dev target(s)",
+        );
+        fixture.mutate("parked-write-2", "/project/parked.rs");
+        // Move the parked run's records under its turn id; the resume allocates a new one.
+        let parked = std::fs::read_to_string(&path).unwrap();
+        let mut relocated = String::new();
+        for line in parked.lines() {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            record["turn_id"] = json!(7);
+            relocated.push_str(&serde_json::to_string(&record).unwrap());
+            relocated.push('\n');
+        }
+        std::fs::write(&path, relocated).unwrap();
+        let summary = |turn: usize, carry: bool| {
+            with_log_reader(&path, |state| state.reminder_summary(Some(turn), carry)).unwrap()
+        };
+        assert_eq!(
+            summary(8, false),
+            VerificationReminderSummary {
+                revision: 2,
+                stale_checks: 0,
+                gaps: 0,
+            }
+        );
+        // The check predates the parked run's last mutation, so the resume inherits it.
+        assert_eq!(
+            summary(8, true),
+            VerificationReminderSummary {
+                revision: 2,
+                stale_checks: 1,
+                gaps: 1,
+            }
+        );
+        // Once the resumed turn records its own covering check, its state is used.
+        let mut check = read_checks_at(&path)
+            .into_iter()
+            .find(|check| check.status == CheckStatus::Success)
+            .unwrap();
+        check.turn_id = Some(8);
+        check.covers_revision = 2;
+        check.originating_command_call_id = "resume-check".into();
+        let mut line = serde_json::to_vec(&check).unwrap();
+        line.push(b'\n');
+        external_append(&path, &line);
+        assert_eq!(
+            summary(8, true),
+            VerificationReminderSummary {
+                revision: 2,
+                stale_checks: 0,
+                gaps: 0,
+            }
+        );
+    }
+
+    #[test]
     fn mutation_observation_reminder_recovers_complete_tails_and_replaced_logs() {
         let fixture = ObservationFixture::new();
         let path = fixture.path();
@@ -2292,6 +2430,35 @@ accept connections); prefer starting the work with `yield_time_ms` and polling i
         assert_eq!(
             verification_summary(1, &checks, true)["verification"]["checks"][0]["observation"]["evidence_locator"],
             "tool_call_id:check-id"
+        );
+    }
+
+    #[test]
+    fn mutation_observation_reminder_scopes_counts_to_current_turn() {
+        let fixture = ObservationFixture::new();
+        let path = fixture.path();
+        crate::ai::driver::runtime_ctx::TURN_IDENTITY.sync_scope(
+            ("source-label".into(), 1),
+            || fixture.mutate("write-id", "/project/a.rs"),
+        );
+        // The write belongs to turn 1 and has no check yet.
+        assert_eq!(
+            verification_reminder_summary_for_turn_at(&path, Some(1), false),
+            VerificationReminderSummary {
+                revision: 1,
+                stale_checks: 0,
+                gaps: 1,
+            }
+        );
+        // A later user turn inherits none of turn 1's unchecked work; only a
+        // scheduler resume of the parked turn carries it forward.
+        assert_eq!(
+            verification_reminder_summary_for_turn_at(&path, Some(2), false),
+            VerificationReminderSummary {
+                revision: 1,
+                stale_checks: 0,
+                gaps: 0,
+            }
         );
     }
 

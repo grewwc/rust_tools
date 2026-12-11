@@ -247,6 +247,48 @@ fn inline_execute_command_cd_dir_rejects_newlines_and_shell_comments() {
 }
 
 #[test]
+fn final_citation_base_dirs_include_existing_paths_named_in_commands() {
+    let root = std::env::temp_dir().join(format!(
+        "final-citation-command-paths-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let repository = root.join("dataagent_be");
+    let source = repository.join("aida/core/session_state_store.py");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, "line\n".repeat(46)).unwrap();
+
+    // The file is only inspected through a shell command, never through
+    // `read_file`, so the command line is the only observed path.
+    let messages = vec![assistant_tool_call_message(test_tool_call(
+        "call_command",
+        "execute_command",
+        serde_json::json!({
+            "command": format!("cd {} && sed -n '1,40p' aida/core/session_state_store.py", repository.display())
+        }),
+    ))];
+    let base_dirs = final_citation_base_dirs(&messages, Some(&root));
+    assert!(base_dirs.contains(&repository.join("aida/core")));
+    assert!(
+        unvalidated_final_response_citations_with_bases(
+            "See session_state_store.py:46.",
+            &base_dirs
+        )
+        .is_empty()
+    );
+
+    // Nonexistent tokens (typos, globs) never invent a resolution root.
+    let messages = vec![assistant_tool_call_message(test_tool_call(
+        "call_command",
+        "execute_command",
+        serde_json::json!({ "command": "cat aida/core/missing_file.py *.rs" }),
+    ))];
+    let base_dirs = final_citation_base_dirs(&messages, Some(&repository));
+    assert!(!base_dirs.contains(&repository.join("aida/core")));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn final_response_citation_gate_reopens_once_then_warns_for_an_invalid_line() {
     let root = std::env::temp_dir().join(format!(
         "final-citation-gate-{}",

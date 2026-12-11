@@ -7,6 +7,120 @@ use crate::ai::provider::ApiProvider;
 use serde_json::Value;
 
 #[test]
+fn responses_plaintext_reasoning_survives_persistence_and_replays_before_tools() {
+    use super::super::builder::build_request_body_from_parts_with_replay_owners;
+    use super::super::reasoning::{
+        SplicedReplayKeys, normalize_reasoning_content_replay_for_model,
+        reconstruct_encrypted_reasoning_items_for_model_recorded,
+    };
+    use crate::ai::history::compress::{
+        encode_encrypted_reasoning_replay_state, sanitize_message_for_persisted_history_for_model,
+    };
+    use crate::ai::types::{FunctionCall, ToolCall};
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let model = &crate::ai::model_names::all()
+        .iter()
+        .find(|entry| {
+            entry.reasoning_encrypted_replay
+                && entry.request_protocol == Some(RequestProtocolDialect::Responses)
+                && !crate::ai::models::reasoning_content_replay_enabled(&entry.key)
+        })
+        .expect("registry must contain a Responses replay model")
+        .key;
+    let endpoint = "https://plaintext-replay.test/v1/responses";
+    let identity = crate::ai::models::endpoint_resource_identity(endpoint);
+    let item = |id: &str| {
+        json!({
+            "type":"reasoning", "id":id, "status":"completed", "summary":[],
+            "content":[{"type":"reasoning_text", "text":"Keep the chosen tag."}]
+        })
+    };
+    let first = item("rs_plaintext_final");
+    let tool = item("rs_plaintext_tool");
+    let assistant = |item: &Value, tool_calls| Message {
+        role: "assistant".to_string(),
+        content: json!("checkpoint"),
+        tool_calls,
+        tool_call_id: None,
+        reasoning_content: Some(encode_encrypted_reasoning_replay_state(
+            model,
+            identity.as_deref(),
+            std::slice::from_ref(item),
+        )),
+    };
+    let messages = vec![
+        assistant(&first, None),
+        assistant(
+            &tool,
+            Some(vec![ToolCall {
+                id: "call_plaintext".to_string(),
+                tool_type: "function".to_string(),
+                function: FunctionCall {
+                    name: "read_fixture".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            }]),
+        ),
+        Message {
+            role: "tool".to_string(),
+            content: json!("634"),
+            tool_calls: None,
+            tool_call_id: Some("call_plaintext".to_string()),
+            reasoning_content: None,
+        },
+    ];
+    let persisted = messages
+        .iter()
+        .map(|message| sanitize_message_for_persisted_history_for_model(model, message))
+        .collect::<Vec<_>>();
+    let mut restored: Vec<Message> =
+        serde_json::from_slice(&serde_json::to_vec(&persisted).unwrap()).unwrap();
+    let mut spliced = SplicedReplayKeys::default();
+    let items = reconstruct_encrypted_reasoning_items_for_model_recorded(
+        model,
+        endpoint,
+        "plaintext-replay",
+        std::path::Path::new(""),
+        &restored,
+        &Default::default(),
+        &mut spliced,
+    );
+    assert_eq!(
+        items.len(),
+        2,
+        "both owners must rebuild without live state"
+    );
+    normalize_reasoning_content_replay_for_model(model, &mut restored);
+    let request = build_request_body_from_parts_with_replay_owners(
+        &RequestModelInputs::resolve_with_endpoint(model, endpoint),
+        &restored,
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(&items),
+        Some(spliced.message_owners()),
+    );
+    let body = build_responses_request_body(&request);
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 6);
+    assert_eq!(input[0], first);
+    assert_eq!(input[1]["content"][0]["text"], "checkpoint");
+    assert_eq!(input[2], tool);
+    assert_eq!(input[3]["content"][0]["text"], "checkpoint");
+    assert_eq!(input[4]["type"], "function_call");
+    assert_eq!(input[5]["type"], "function_call_output");
+    assert!(input[0].get("encrypted_content").is_none());
+    assert!(input[2].get("encrypted_content").is_none());
+}
+
+#[test]
 fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_owner() {
     use super::super::builder::{
         build_request_body_from_parts_with_replay_owners, measure_request_prompt,

@@ -1425,7 +1425,9 @@ fn resolve_path_arg(arg: &str, base_dir: &std::path::Path) -> Result<std::path::
     Ok(normalize_path(&resolved))
 }
 
-/// Reject glob patterns whose literal prefix escapes the allowed search roots.
+/// Reject glob patterns whose literal prefix escapes the segment's path scope:
+/// read-only segments may scan anywhere readable, while writers stay inside the
+/// writable roots.
 fn validate_glob_scope(
     program: &str,
     raw_command_tokens: &[ShellWord],
@@ -1487,15 +1489,13 @@ fn scope_violation_message(path: &str, scope: PathScope) -> String {
              use explicit paths inside the current directory (or add the directory \
              to ai.sandbox.allowed_roots)"
         ),
-        PathScope::Read => format!(
-            "path '{path}' belongs to another session's asset storage and cannot be read \
-             from commands; use the session tools to inspect session history"
-        ),
+        PathScope::Read => format!("path '{path}' is not readable from commands"),
     }
 }
 
-/// Confine `find` search roots to the allowed roots and reject bare-name
-/// searches that cannot resolve under those roots.
+/// Validate `find` search roots against the segment's path scope: read-only
+/// roots are unrestricted, while writers stay inside the writable roots.
+/// Bare-name searches that cannot resolve under those roots are rejected.
 fn validate_find_scope(
     command_tokens: &[String],
     raw_command_tokens: &[String],
@@ -1532,10 +1532,9 @@ fn validate_find_scope(
                      only search inside the current directory (or add the root to \
                      ai.sandbox.allowed_roots)"
                 ),
-                PathScope::Read => format!(
-                    "find search root '{raw_root}' belongs to another session's asset \
-                     storage and cannot be read from commands; use the session tools"
-                ),
+                PathScope::Read => {
+                    format!("find search root '{raw_root}' is not readable from commands")
+                }
             });
         }
         resolved_roots.push(resolved);
@@ -1626,9 +1625,9 @@ fn grep_value_options(program: &str) -> &'static [&'static str] {
     }
 }
 
-/// Confine recursive search paths (`grep -r`, `rg`, `ag`, `ack`) to the scope
-/// selected by the command's capability. Non-recursive `grep file` single-file
-/// reads stay unrestricted.
+/// Validate recursive search paths (`grep -r`, `rg`, `ag`, `ack`) against the
+/// scope selected by the command's capability. Non-recursive `grep file`
+/// single-file reads stay unrestricted.
 fn validate_grep_scope(
     program: &str,
     command_tokens: &[String],
@@ -1705,10 +1704,9 @@ fn validate_grep_scope(
                      only search inside the current directory (or add the root to \
                      ai.sandbox.allowed_roots)"
                 ),
-                PathScope::Read => format!(
-                    "`{program}` search path '{raw_path}' belongs to another session's asset \
-                     storage and cannot be read from commands; use the session tools"
-                ),
+                PathScope::Read => {
+                    format!("`{program}` search path '{raw_path}' is not readable from commands")
+                }
             });
         }
     }

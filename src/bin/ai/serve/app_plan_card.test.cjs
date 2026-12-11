@@ -122,6 +122,23 @@ function delta(steps, changed, summary = "Review the change") {
     + progress(steps.length, counts) + (failed.length ? "Failed steps:\n" + failed.map(headline).join("") : "")
     + (remaining.length ? "Remaining steps:\n" + remaining.map(headline).join("") : "Remaining steps: none.\n");
 }
+function metadataLine(entries) { return "Plan metadata (caller-reported): " + JSON.stringify(entries) + "\n"; }
+function updateSnapshot(steps, updates, { prefix = true, metadata = [] } = {}) {
+  const counts = Object.fromEntries(["done", "running", "failed", "skipped"].map((status) => [status, steps.filter((step) => step.status === status).length]));
+  const terminal = steps.filter((step) => ["done", "skipped"].includes(step.status)
+    && (updates.some((update) => update.step === step.step) || metadata.some((entry) => entry.step === step.step && entry.verification?.gap?.trim())));
+  const failed = steps.filter((step) => step.status === "failed"), remaining = steps.filter((step) => ["pending", "running"].includes(step.status));
+  return "Plan: Review the change\n" + (prefix ? "Batch update: " + updates.length + " steps.\n" : "")
+    + terminal.map(headline).join("") + progress(steps.length, counts)
+    + (failed.length ? "Failed steps:\n" + failed.map(headline).join("") : "")
+    + (remaining.length ? "Remaining steps:\n" + remaining.map(headline).join("") : "Remaining steps: none.\n")
+    + (metadata.length ? metadataLine(metadata) : "");
+}
+function assertFallback(card, output) {
+  assert.equal(card.dataset.state, "attention");
+  assert.equal(card.querySelector(".plan-count"), null); assert.equal(card.querySelector(".plan-progress"), null);
+  assert.equal(card.querySelectorAll(".plan-step").length, 0); assertRaw(card, output, true);
+}
 function assertRaw(card, output, open = false) {
   const details = card.parentNode.querySelector(".plan-raw");
   assert.equal(details.querySelector("summary").textContent, "Raw");
@@ -131,6 +148,123 @@ function assertRaw(card, output, open = false) {
 
 for (const phone of [false, true]) for (const mode of ["live", "replay", "history"]) {
   const label = mode + " phone=" + phone;
+  test("batch updates keep each target once, exact counts and caller-reported metadata, " + label, () => {
+    const steps = [row(1, "Read", "done"), row(2, "Check", "failed"), row(3, "Inspect", "running"), row(4, "Report"), row(5, "Optional", "skipped")];
+    const updates = [steps[2], steps[0], steps[1], steps[4]].map(({ step, status }) => ({ step, status }));
+    const metadata = [
+      { step: 1, acceptance: "Source read", verification: { status: "verified", evidence: "Inspected source" } },
+      { step: 2, verification: { status: "partial", gap: "Test failed" } },
+      { step: 3, verification: { status: "unverified" } },
+      { step: 5, verification: { status: "not_applicable", gap: "Not executed" } },
+    ];
+    for (const prefix of [true, false]) {
+      const h = harness({ phone }), output = updateSnapshot(steps, updates, { prefix, metadata });
+      const card = h.emit(mode, "plan_update", { updates }, output), rows = card.querySelectorAll(".plan-step");
+      assert.equal(card.querySelector(".plan-title").textContent, "Plan batch update");
+      assert.equal(card.dataset.state, "failed"); assert.equal(card.querySelector(".plan-count").textContent, "1/5");
+      assert.equal(card.querySelector(".plan-counts").textContent, "1 done · 1 running · 1 failed · 1 skipped");
+      assert.equal(card.querySelector(".plan-hero").dataset.step, "3");
+      assert.deepEqual(rows.map((line) => line.dataset.step), ["3", "1", "2", "5", "4"]);
+      for (const entry of metadata) {
+        const line = rows.find((line) => line.dataset.step === String(entry.step));
+        assert.equal(line.querySelector(".plan-step-verification").textContent, "Verification (caller-reported): " + entry.verification.status);
+        assert.equal(line.querySelector(".plan-step-verification").dataset.state, undefined, "verification must not acquire execution-success styling");
+      }
+      assert.equal(rows.find((line) => line.dataset.step === "1").querySelector(".plan-step-acceptance").textContent, "Acceptance (caller-reported): Source read");
+      assert.equal(card.querySelector(".plan-hint").textContent, "Execution status is separate from caller-reported verification.");
+      assertRaw(card, output);
+    }
+  });
+  test("one-element batch preserves legacy single-step results without synthesizing metadata, " + label, () => {
+    const changed = row(1, "Read", "done", { note: "Finished" }), steps = [changed, row(2, "Report")];
+    const args = { step: 1, status: "done", note: "Finished", verification: { status: "verified", evidence: "Only arguments" } };
+    const single = harness({ phone }).emit(mode, "plan_update", args, delta(steps, changed));
+    const batch = harness({ phone }).emit(mode, "plan_update", { updates: [args] }, updateSnapshot(steps, [args]));
+    for (const card of [single, batch]) {
+      assert.equal(card.dataset.state, "pending"); assert.equal(card.querySelector(".plan-count").textContent, "1/2");
+      assert.equal(card.querySelector(".plan-hero").dataset.step, "1");
+      assert.equal(card.querySelector(".plan-step-note").textContent, "Finished");
+      assert.equal(card.querySelector(".plan-step-metadata"), null, "arguments alone cannot establish returned verification");
+      assert.deepEqual(card.querySelectorAll(".plan-step").map((line) => line.dataset.step), ["1", "2"]);
+    }
+  });
+  test("completed and skipped verification gaps remain visible after all execution ends, " + label, () => {
+    const steps = [row(1, "Earlier completion", "done"), row(2, "Skipped check", "skipped"), row(3, "Finish", "done")];
+    const updates = [{ step: 3, status: "done" }], metadata = [
+      { step: 1, verification: { status: "partial", gap: "Original symptom not reproduced" } },
+      { step: 2, verification: { status: "not_applicable", gap: "Requires user confirmation" } },
+      { step: 3, verification: { status: "verified", evidence: "Named local test passed" } },
+    ];
+    for (const batch of [false, true]) {
+      const h = harness({ phone }), output = updateSnapshot(steps, updates, { prefix: batch, metadata });
+      const card = h.emit(mode, "plan_update", batch ? { updates } : updates[0], output);
+      assert.equal(card.dataset.state, "done"); assert.equal(card.querySelector(".plan-count").textContent, "2/3");
+      assert.deepEqual(card.querySelectorAll(".plan-step").map((line) => line.dataset.step), ["3", "1", "2"]);
+      assert.deepEqual(card.querySelectorAll(".plan-step-gap").map((line) => line.textContent), [
+        "Verification gap (caller-reported): Original symptom not reproduced", "Verification gap (caller-reported): Requires user confirmation",
+      ]);
+      assert.equal(card.querySelector(".plan-message").textContent, "No remaining steps.");
+      assert.ok(card.querySelector(".plan-hint").textContent.includes("separate")); assertRaw(card, output);
+    }
+  });
+  test("update metadata preserves colliding note suffixes, " + label, async (t) => {
+    for (const batch of [false, true]) for (const field of ["acceptance", "evidence", "gap"]) {
+      await t.test((batch ? "batch" : "single") + " " + field, () => {
+        const changed = row(1, "Read", "done", { note: "checked" });
+        const companion = row(2, "Report", batch ? "running" : "pending", { note: batch ? "still checking" : "" });
+        const updates = (batch ? [changed, companion] : [changed]).map(({ step, status, note }) => ({ step, status, note }));
+        const value = 'Observed (done, note: checked)\n"quoted" \\ <img src=x onerror=alert(1)>';
+        const entry = field === "acceptance" ? { step: 1, acceptance: value }
+          : { step: 1, verification: { status: "partial", [field]: value } };
+        const output = updateSnapshot([changed, companion], updates, { prefix: batch, metadata: [entry] });
+        const h = harness({ phone }), card = h.emit(mode, "plan_update", batch ? { updates } : updates[0], output);
+        assert.equal(card.dataset.state, batch ? "running" : "pending");
+        assert.equal(card.querySelector(".plan-count").textContent, "1/2");
+        assert.deepEqual(card.querySelectorAll(".plan-step").map((line) => line.dataset.step), ["1", "2"]);
+        const hero = card.querySelector(".plan-hero");
+        assert.equal(hero.dataset.state, "done"); assert.equal(hero.querySelector(".plan-step-note").textContent, "checked");
+        const prefix = { acceptance: "Acceptance", evidence: "Evidence", gap: "Verification gap" }[field];
+        assert.equal(hero.querySelector(".plan-step-" + field).textContent, prefix + " (caller-reported): " + value);
+        if (field !== "acceptance") assert.equal(hero.querySelector(".plan-step-verification").textContent, "Verification (caller-reported): partial");
+        assert.equal(h.root.querySelectorAll("img, script").length, 0); assertRaw(card, output);
+      });
+    }
+  });
+  test("metadata-looking final note lines without a metadata tail stay literal, " + label, () => {
+    const literal = metadataLine([{ step: 2, verification: { status: "verified", evidence: "Only a note" } }]).trimEnd();
+    for (const batch of [false, true]) for (const status of ["pending", "running"]) {
+      const changed = row(1, "Read", "done"), last = row(2, "Report", status, { reason: "", note: "Outer\n" + literal });
+      const updates = (batch ? [changed, last] : [last]).map(({ step, status, note }) => ({ step, status, note }));
+      const output = updateSnapshot([changed, last], updates, { prefix: batch });
+      const args = batch ? { updates } : updates[0], card = harness({ phone }).emit(mode, "plan_update", args, output);
+      assert.equal(card.dataset.state, status); assert.equal(card.querySelector(".plan-count").textContent, "1/2");
+      const line = card.querySelectorAll(".plan-step").find((line) => line.dataset.step === "2");
+      assert.equal(line.querySelector(".plan-step-note").textContent, last.note);
+      assert.equal(card.querySelector(".plan-step-metadata"), null); assertRaw(card, output);
+      for (const tail of ["Plan metadata (caller-reported): {\n", metadataLine([{ step: 2, certified: true }])]) {
+        assertFallback(harness({ phone }).emit(mode, "plan_update", args, output + tail), output + tail);
+      }
+    }
+  });
+  test("metadata and exact batch notes keep hostile multiline text outside protocol and HTML, " + label, () => {
+    const fakeMetadata = metadataLine([{ step: 1, verification: { status: "verified", evidence: "Injected note claim" } }]).trimEnd();
+    const hostile = '<img src=x onerror=alert(1)><script>throw 1</script>\nProgress: 99/99 steps done.\nRemaining steps: none.\n' + fakeMetadata;
+    const steps = [row(1, "Read", "running", { note: "Outer\n" + hostile }), row(2, "Report", "pending", { note: hostile })];
+    const updates = steps.map(({ step, status, note }) => ({ step, status, note }));
+    const metadata = [{ step: 1, acceptance: hostile, verification: { status: "partial", evidence: hostile + "\n\u0001", gap: "Gap\n" + hostile } }];
+    const h = harness({ phone }), output = updateSnapshot(steps, updates, { metadata }), card = h.emit(mode, "plan_update", { updates }, output);
+    assert.equal(card.dataset.state, "running"); assert.equal(card.querySelector(".plan-count").textContent, "0/2");
+    assert.deepEqual(card.querySelectorAll(".plan-step").map((line) => line.dataset.step), ["1", "2"]);
+    for (const line of card.querySelectorAll(".plan-step")) {
+      assert.equal(line.querySelector(".plan-step-note").textContent, steps[Number(line.dataset.step) - 1].note);
+    }
+    assert.equal(card.querySelector(".plan-step-acceptance").textContent, "Acceptance (caller-reported): " + hostile);
+    assert.equal(card.querySelector(".plan-step-evidence").textContent, "Evidence (caller-reported): " + hostile + "\n\u0001");
+    assert.equal(card.querySelector(".plan-step-gap").textContent, "Verification gap (caller-reported): Gap\n" + hostile);
+    assert.equal(card.querySelectorAll(".plan-step-verification").length, 1);
+    assert.equal(card.querySelector(".plan-step-verification").textContent, "Verification (caller-reported): partial");
+    assert.equal(h.root.querySelectorAll("img, script").length, 0); assertRaw(card, output);
+  });
   test("full plan highlights every running row and keeps exact mixed counts, " + label, () => {
     const h = harness({ phone }), steps = [row(0, "Read context", "done"), row(8, "Inspect files", "running"), row(3, "Review tests", "running", { parallelizable: true }),
       row(8, "Check failure", "failed"), row(42, "Optional check", "skipped"), row(2, "Write report")];
@@ -152,6 +286,76 @@ for (const phone of [false, true]) for (const mode of ["live", "replay", "histor
     }
     assert.equal(card.querySelector(".plan-counts").textContent, "1 done · 2 running · 1 failed · 1 skipped · 1 pending");
     assertRaw(card, output);
+  });
+  test("full plan metadata matches exact acceptance while control-looking prose stays literal, " + label, () => {
+    const literal = metadataLine([{ step: 2, acceptance: "Literal, not metadata" }]).trimEnd();
+    const acceptance = '<svg onload=alert(1)>Acceptance</svg>\nStep 8. [none] literal\n' + literal;
+    const steps = [row(1, "Inspect\n" + literal, "running", { acceptance, reason: "Why\n" + literal, note: "Note\n" + literal }), row(2, "Finish")];
+    const metadata = [{ step: 1, acceptance, verification: { status: "unverified", gap: "No runtime test\n" + literal } }];
+    const h = harness({ phone }), output = fullPlan(steps) + metadataLine(metadata), card = h.emit(mode, "plan", inputOf(steps), output);
+    assert.equal(card.dataset.state, "running"); assert.equal(card.querySelector(".plan-count").textContent, "0/2");
+    assert.equal(card.querySelectorAll(".plan-step").length, 2);
+    assert.equal(card.querySelector(".plan-step-action").textContent, steps[0].action);
+    assert.equal(card.querySelector(".plan-step-note").textContent, steps[0].note);
+    assert.equal(card.querySelector(".plan-step-reason").textContent, "Reason: " + steps[0].reason);
+    assert.equal(card.querySelector(".plan-step-acceptance").textContent, "Acceptance (caller-reported): " + acceptance);
+    assert.equal(card.querySelector(".plan-step-gap").textContent, "Verification gap (caller-reported): No runtime test\n" + literal);
+    assert.equal(h.root.querySelectorAll("svg, img, script").length, 0); assertRaw(card, output);
+    const legacyOutput = fullPlan(steps), legacy = harness({ phone }).emit(mode, "plan", inputOf(steps), legacyOutput);
+    assert.equal(legacy.querySelector(".plan-step-metadata"), null, "a legacy result must not invent an acceptance confirmation");
+    assert.equal(legacy.querySelector(".plan-count").textContent, "0/2"); assertRaw(legacy, legacyOutput);
+  });
+  test("invalid, duplicate and mixed-shape batch targets stay raw without speculative status, " + label, () => {
+    const steps = [row(1, "Read", "done")], valid = [{ step: 1, status: "done" }], output = updateSnapshot(steps, valid);
+    const invalidArgs = [
+      { updates: [] }, { updates: null }, { updates: {} }, { updates: [null] },
+      { updates: [valid[0], valid[0]] }, { updates: [{ step: -1, status: "done" }] },
+      { updates: [{ step: Number.MAX_SAFE_INTEGER + 1, status: "done" }] }, { updates: [{ step: "1", status: "done" }] },
+      { updates: [{ step: 9, status: "done" }] }, { updates: [{ step: 1, status: "certified" }] },
+      { updates: [{ step: 1, status: "done", note: 7 }] },
+      { updates: [{ step: 1, status: "done", verification: { status: "verified", certified: true } }] },
+      ...["step", "status", "note", "verification"].map((key) => ({ updates: valid, [key]: { step: 1, status: "done", note: "", verification: { status: "verified" } }[key] })),
+      { updates: Array.from({ length: 21 }, (_, index) => ({ step: index + 1, status: "done" })) },
+    ];
+    for (const args of invalidArgs) assertFallback(harness({ phone }).emit(mode, "plan_update", args, output), output);
+    for (const badOutput of [
+      output.replace("Batch update: 1", "Batch update: 2"),
+      output.replace("Progress: 1/1", "Progress: 2/1"),
+      output.replace("Progress:", headline(steps[0]) + "Progress:"),
+    ]) assertFallback(harness({ phone }).emit(mode, "plan_update", { updates: valid }, badOutput), badOutput);
+    assertFallback(harness({ phone }).emit(mode, "plan_update", valid[0], output), output);
+  });
+  test("malformed, duplicate and unmatched metadata never creates rich progress or certified claims, " + label, () => {
+    const changed = row(1, "Read", "done"), args = { updates: [{ step: 1, status: "done" }] }, output = updateSnapshot([changed], args.updates);
+    const invalidMetadata = ["{", "[]", "{}", "[null]", JSON.stringify([{ step: -1 }]), JSON.stringify([{ step: 9 }]),
+      JSON.stringify([{ step: 1 }, { step: 1 }]), JSON.stringify([{ step: 1, acceptance: 7 }]),
+      JSON.stringify([{ step: 1, verification: { status: "certified" } }]),
+      JSON.stringify([{ step: 1, verification: { status: "verified", certified: true } }]),
+      JSON.stringify([{ step: 1, verification: { status: "verified", evidence: 7 } }]),
+      JSON.stringify([{ step: 1, verification: [] }]), JSON.stringify([{ step: 1, certified: true }]),
+    ];
+    for (const value of invalidMetadata) {
+      const badOutput = output + "Plan metadata (caller-reported): " + value + "\n";
+      assertFallback(harness({ phone }).emit(mode, "plan_update", args, badOutput), badOutput);
+    }
+    const line = metadataLine([{ step: 1, verification: { status: "verified" } }]);
+    for (const badOutput of [output + line + line, output.replace("Progress:", line + "Progress:")]) {
+      assertFallback(harness({ phone }).emit(mode, "plan_update", args, badOutput), badOutput);
+    }
+    const omitted = updateSnapshot([changed, row(2, "Omitted completion", "done")], args.updates)
+      + metadataLine([{ step: 2, verification: { status: "verified" } }]);
+    assertFallback(harness({ phone }).emit(mode, "plan_update", args, omitted), omitted);
+  });
+  test("plan metadata rejects mismatched acceptance, ambiguous targets and malformed footer boundaries, " + label, () => {
+    const steps = [row(1, "Read", "pending", { acceptance: "Expected acceptance" })], output = fullPlan(steps);
+    for (const suffix of [metadataLine([{ step: 1, acceptance: "Different acceptance" }]),
+      metadataLine([{ step: 9, acceptance: "Expected acceptance" }]), "Plan metadata (caller-reported): {\n", "Plan metadata (caller-reported):\n",
+      metadataLine([{ step: 1, acceptance: "Expected acceptance" }]).repeat(2)]) {
+      assertFallback(harness({ phone }).emit(mode, "plan", inputOf(steps), output + suffix), output + suffix);
+    }
+    const duplicate = [steps[0], row(1, "Duplicate legacy number", "pending", { acceptance: "Expected acceptance" })];
+    const ambiguous = fullPlan(duplicate) + metadataLine([{ step: 1, acceptance: "Expected acceptance" }]);
+    assertFallback(harness({ phone }).emit(mode, "plan", inputOf(duplicate), ambiguous), ambiguous);
   });
   test("all-pending full plan uses array length and keeps status-looking action prose, " + label, () => {
     const h = harness({ phone }), steps = [row(9, "Read the file (running)"), row(9, "A second step"), row(0, "Finish")];
@@ -352,6 +556,26 @@ test("malformed plan arguments and unknown progress labels produce safe raw fall
   }
   const result = h.context.projectPlanTool({ function: { name: "plan_update", arguments: "{}" } }, "Progress: 0/2 steps done, 2 pending.\nRemaining steps: none.");
   assert.equal(result.counts, null); assert.equal(result.fallback, true);
+});
+test("null optional plan-update fields are treated as omitted", () => {
+  const h = harness(), steps = [row(1, "Read", "done"), row(2, "Report")], changed = steps[0];
+  const single = h.emit("live", "plan_update",
+    { updates: null, step: 1, status: "done", note: null, verification: null },
+    delta(steps, changed));
+  assert.equal(single.dataset.state, "pending");
+  assert.equal(single.querySelector(".plan-title").textContent, "Plan update");
+  assert.equal(single.querySelector(".plan-hero").dataset.step, "1");
+  assert.equal(single.querySelector(".plan-count").textContent, "1/2");
+  assert.equal(single.querySelector(".plan-step-verification"), null);
+
+  const updates = [{ step: 1, status: "done", note: null, verification: null }];
+  const batch = h.emit("live", "plan_update",
+    { updates, step: null, status: null, note: null, verification: null },
+    updateSnapshot(steps, updates));
+  assert.equal(batch.dataset.state, "pending");
+  assert.equal(batch.querySelector(".plan-title").textContent, "Plan batch update");
+  assert.equal(batch.querySelector(".plan-hero").dataset.step, "1");
+  assert.equal(batch.querySelector(".plan-count").textContent, "1/2");
 });
 test("explicitly capped history never claims a complete total", () => {
   const h = harness(), steps = [row(1, "Done", "done")];

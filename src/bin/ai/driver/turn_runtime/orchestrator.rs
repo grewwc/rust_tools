@@ -3143,7 +3143,14 @@ async fn run_turn_body_round(
                 if force_final_response {
                     let mut partial = partial;
                     if partial.assistant_text.trim().is_empty() {
-                        partial.assistant_text = SUBAGENT_REQUEST_BUDGET_EMPTY_RESULT.to_string();
+                        // A cut-short audit may still have published AUDIT_CHECKPOINT
+                        // records. Republish them as explicitly unverified partial
+                        // evidence instead of discarding the whole run.
+                        partial.assistant_text = crate::ai::driver::audit_recovery::request_budget_recovery_text(
+                            app.current_agent.as_str(),
+                            &messages,
+                        )
+                        .unwrap_or_else(|| SUBAGENT_REQUEST_BUDGET_EMPTY_RESULT.to_string());
                     }
                     IterationExecution::FinalResponse(partial)
                 } else {

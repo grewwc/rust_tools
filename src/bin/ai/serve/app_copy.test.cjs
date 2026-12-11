@@ -158,6 +158,10 @@ function harness({ clipboard, fallback = true, phone = false } = {}) {
   vm.runInContext(between("function insertPromptText(", "// --- native phone actions"), context);
   vm.runInContext(between("function addMsg(", "// --- server-side media"), context);
   vm.runInContext(between("const RATE_STORAGE =", "function addFold("), context);
+  // History rows and the replay view call these page-level helpers, so load
+  // their real definitions instead of reimplementing them in the harness.
+  vm.runInContext(between("function isRuntimeSyntheticUser(", "// History is the only durable trace"), context);
+  vm.runInContext(between("const userInputStarts =", "function baseNameOf("), context);
   return {
     context, document, msgs, prompt, copied, areas, focusCalls,
     answer: (text, parent = msgs) => context.addMsgMd(text, parent),
@@ -175,7 +179,9 @@ function streamHarness(options) {
     finished: false, turnError: false, finishFollow: false, confirmPollSeq: 0, stopStaleFollow() {},
   });
   vm.runInContext(between("function handleReplayEvent(", "function showEventWarning("), h.context);
-  vm.runInContext(between('  let bubble = addMsgMd("", box);', "  let turnStarted = false;"), h.context);
+  // Declarations and live view of the page's sendMessage body. The slice ends
+  // before the HTTP block so evaluating it only mounts the initial turn view.
+  vm.runInContext(between('  let bubble = addMsgMd("", box);', "  // END live event view"), h.context);
   const dispatch = between('        if (kind === "done") {', '      if (finished) break;').replace(/\s*}\s*$/, "");
   const completion = between("    flushPaint(); // flush the tail before final decoration or stale recovery", "    if (!finished && !turnError) {");
   return {

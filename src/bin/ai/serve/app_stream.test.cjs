@@ -176,6 +176,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
       get innerHTML() { return markup; },
       set innerHTML(value) { clearChildren(); markup = String(value); text = ""; },
       get lastElementChild() { return item.children.at(-1) || null; },
+      get previousElementSibling() { return item.parentNode?.children[item.parentNode.children.indexOf(item) - 1] || null; },
       get nextElementSibling() { return item.parentNode?.children[item.parentNode.children.indexOf(item) + 1] || null; },
       appendChild(child) { child.remove(); item.children.push(child); child.parentNode = item; return child; },
       insertBefore(child, before) {
@@ -387,6 +388,7 @@ function replayHarness(options) {
         markup = String(value);
       },
       get lastElementChild() { return this.children.at(-1) || null; },
+      get previousElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) - 1] || null; },
       get nextElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] || null; },
       appendChild(child) { child.remove(); this.children.push(child); child.parentNode = this; return child; },
       insertBefore(child, before) {
@@ -692,6 +694,87 @@ function retainedHistoryHarness(messages, options = {}) {
       return found;
     },
   };
+}
+
+for (const phone of [false, true]) for (const live of [false, true]) {
+  test(`thinking seam folds the canonical tail as the next phase arrives (phone=${phone}, live=${live})`, async () => {
+    const calls = Array.from({ length: 17 }, (_, i) => ({
+      id: "tool-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+    }));
+    const messages = [
+      { role: "user", content: "review the comments" },
+      { role: "assistant", content: "", tool_calls: calls },
+      ...calls.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+      { role: "assistant", content: "", reasoning_content: "first finished thought" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const group = h.root.querySelector(".execution-group");
+    assert.equal(group.querySelector("summary").textContent, "Completed execution · 17");
+    const first = executionRecords(h.root).find((card) => card.querySelector(".prog")?.textContent === "first finished thought");
+    assert.ok(first);
+    const view = c.recoveredProgressView("s");
+    view.box.className = live ? "turn" : "recovered";
+    h.root.appendChild(view.box);
+    const emit = (kind, value = {}) => c.handleReplayEvent("s", kind, JSON.stringify(value), view);
+    emit("thinking_start");
+    emit("thinking", { text: "second finished thought" });
+    emit("thinking_done", { status: "completed" });
+    emit("thinking_start");
+    const second = executionRecords(view.box).find((card) => card.dataset.thinkingPhase === "true");
+    assert.ok(second);
+    assert.equal(first.parentNode, group.querySelector(".execution-items"), "the persisted old thought joins the existing group without waiting for another tool or answer");
+    assert.equal(second.parentNode, view.box, "the latest finished card remains outside while the next model is waiting");
+    assert.equal(group.querySelector("summary").textContent, "Completed execution · 18");
+    emit("thinking", { text: "current thought" });
+    assert.equal(second.parentNode, group.querySelector(".execution-items"));
+    assert.equal(group.querySelector("summary").textContent, "Completed execution · 19");
+    assert.equal(executionRecords(h.root).length, 20, "moving cards must not duplicate or drop them");
+    assert.equal(view.box.lastElementChild.classList.contains("pending"), true, "the activity status remains at the end");
+    if (live) c.turns.set("s", { box: view.box });
+    else { c.eventSession = "s"; c.recoveredView = view; }
+    await c.loadHistory();
+    assert.equal(executionRecords(h.root).length, 20, "a history refresh restores borrowed cards before remounting the feed");
+    assert.equal(h.root.querySelector(".execution-group").querySelector("summary").textContent, "Completed execution · 19");
+    assert.equal(second.parentNode, h.root.querySelector(".execution-items"));
+    view.remove();
+  });
+}
+
+for (const phone of [false, true]) for (const live of [false, true]) {
+  for (const boundary of ["empty", "user", "expanded", "interrupted", "cancelled", "truncated", "frame_loss"]) {
+    test(`thinking seam preserves its ${boundary} boundary (phone=${phone}, live=${live})`, async () => {
+      const calls = [0, 1].map((i) => ({ id: "tool-" + i, type: "function", function: { name: "read_file", arguments: "{}" } }));
+      const h = retainedHistoryHarness([
+        { role: "user", content: "review" },
+        { role: "assistant", content: "", tool_calls: calls },
+        ...calls.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+        { role: "assistant", content: "", reasoning_content: "previous thought" },
+      ], { phone }), c = h.c;
+      await c.loadHistory();
+      const group = h.root.querySelector(".execution-group"), body = group.querySelector(".execution-items");
+      const previous = executionRecords(h.root).find((card) => card.querySelector(".prog")?.textContent === "previous thought");
+      const view = c.recoveredProgressView("s");
+      view.box.className = live ? "turn" : "recovered";
+      if (boundary === "user") {
+        const user = c.document.createElement("div"); user.className = "msg user"; user.textContent = "new turn";
+        h.root.appendChild(user);
+      } else if (boundary === "expanded") previous.querySelector("details").open = true;
+      else if (boundary !== "empty") c.markThinkingOutcome({ box: previous }, boundary);
+      h.root.appendChild(view.box);
+      if (boundary === "empty") c.executionGroupsFor(view.box).sync();
+      else c.handleReplayEvent("s", "thinking", JSON.stringify({ text: "current thought" }), view);
+      assert.notEqual(previous.parentNode, body, "empty views, new users, expanded cards and unsuccessful reasoning must not be swallowed");
+      assert.equal(group.querySelector("summary").textContent, "Completed execution · 2");
+      if (boundary === "empty") c.handleReplayEvent("s", "thinking", JSON.stringify({ text: "current thought" }), view);
+      else if (boundary === "expanded") { previous.querySelector("details").open = false; c.executionGroupsFor(h.root, true).sync(); }
+      if (boundary === "empty" || boundary === "expanded") {
+        assert.equal(previous.parentNode, body, "the settled tail merges when real progress arrives or the reader collapses it");
+        assert.equal(group.querySelector("summary").textContent, "Completed execution · 3");
+      }
+      view.remove();
+    });
+  }
 }
 
 function sessionIsolationHarness(messages, phone) {
@@ -2757,6 +2840,37 @@ function encryptedHistoryReasoning(summary = []) {
 }
 
 for (const phone of [false, true]) {
+  test(`history reasoning display restores plaintext replay content after reload (phone=${phone})`, () => {
+    const h = coldHistoryHarness("{}", { phone }), counted = [];
+    const marker = encryptedHistoryPrefix + JSON.stringify({
+      model: "synthetic-responses-model", endpoint: "non-secret-resource",
+      items: [
+        {
+          type: "reasoning", id: "rs_plaintext",
+          content: [
+            { type: "reasoning_text", text: " Keep the chosen tag. " },
+            { type: "reasoning_text", text: "Continue after the tool." },
+            { type: "output_text", text: "wrong content type" },
+            { type: "reasoning_text", text: 42 },
+          ],
+          summary: [{ type: "summary_text", text: "duplicate summary" }],
+        },
+        { type: "reasoning", content: [{ type: "reasoning_text", text: " " }],
+          summary: [{ type: "summary_text", text: "Fallback summary." }] },
+        { type: "message", content: [{ type: "reasoning_text", text: "wrong item type" }] },
+      ],
+    });
+    const payload = JSON.stringify([{ role: "assistant", content: "saved answer", reasoning_content: marker }]);
+    const thought = "Keep the chosen tag.\n\nContinue after the tool.\n\nFallback summary.";
+    const estimate = h.context.estimateTextTokens;
+    h.context.estimateTextTokens = (text) => { counted.push(text); return estimate(text); };
+    h.mount(payload);
+    assert.equal(h.root.querySelector(".prog").textContent, thought);
+    assert.deepEqual(counted, [thought]);
+    assert.doesNotMatch(h.root.textContent, /wrong content|wrong item|duplicate summary|aios:|non-secret-resource/);
+    assert.equal(vm.runInContext("JSON.stringify(coldMessages)", h.context), payload);
+  });
+
   test(`history reasoning display preserves ordinary plaintext and canonical bytes (phone=${phone})`, () => {
     const h = coldHistoryHarness("{}", { phone });
     const payload = JSON.stringify([{ role: "assistant", content: "saved answer", reasoning_content: "\n readable thought \n" }]);
@@ -4612,6 +4726,122 @@ test("a finished thinking card restores its known completion after phase binding
     "the settled card joins the completed run instead of splitting it");
 });
 
+for (const phone of [false, true]) test(`completed tools merge in the event that finishes them without a paint (phone=${phone})`, () => {
+  const h = streamHarness({ phone });
+  for (let i = 0; i < 6; i++) {
+    h.emit("tool", { id: "instant-" + i, name: "read_file", phase: "started", arguments: "{}" }, { paint: false });
+    h.emit("tool", { id: "instant-" + i, name: "read_file", phase: "finished", ok: true, output: "source " + i }, { paint: false });
+    const cards = executionRecords(h.box);
+    assert.equal(cards.length, i + 1);
+    assert.equal(cards.filter((card) => !card.parentNode.classList?.contains("execution-items")).length, 1,
+      "all older finished tools merge before any paint, timer, next event or history refresh");
+  }
+  assert.deepEqual(Array.from(h.box.querySelectorAll(".execution-group"), (group) => group.querySelector("summary").textContent),
+    ["Completed execution · 5"]);
+});
+
+for (const phone of [false, true]) for (const live of [false, true]) {
+  test(`completed tools merge across a retained history seam without another event (phone=${phone}, live=${live})`, async () => {
+    const calls = Array.from({ length: 5 }, (_, i) => ({
+      id: "stored-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+    }));
+    const messages = [
+      { role: "user", content: "review the comments" },
+      { role: "assistant", content: "", tool_calls: calls },
+      ...calls.map((call) => ({ role: "tool", tool_call_id: call.id, content: "source" })),
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const view = c.recoveredProgressView("s");
+    view.box.className = live ? "turn" : "recovered";
+    h.root.appendChild(view.box);
+    if (live) c.turns.set("s", { box: view.box });
+    else { c.eventSession = "s"; c.recoveredView = view; }
+    for (let i = 0; i < 6; i++) {
+      const event = { id: "fresh-" + i, name: "read_file", phase: "finished", arguments: "{}", output: "source " + i, ok: true };
+      for (const [kind, value] of structuredFixtureEvents("tool", event)) {
+        c.handleReplayEvent("s", kind, JSON.stringify(value), view);
+      }
+      const cards = executionRecords(h.root);
+      assert.equal(cards.length, calls.length + i + 1, "no completed record is lost");
+      assert.equal(cards.filter((card) => !card.parentNode.classList.contains("execution-items")).length, 1,
+        "the finished event alone must merge every older completed card");
+      await c.loadHistory();
+      assert.equal(executionRecords(h.root).filter((card) => !card.parentNode.classList.contains("execution-items")).length, 1,
+        "history refresh cannot expose previously merged cards");
+    }
+    const laterInput = c.document.createElement("div");
+    laterInput.className = "msg user";
+    laterInput.textContent = "a later request";
+    h.root.appendChild(laterInput);
+    c.attachLiveBox();
+    assert.ok(h.root.children.indexOf(view.box) < h.root.children.indexOf(laterInput),
+      "reattaching an already mounted older turn cannot move it below a later input");
+    view.remove();
+  });
+}
+
+for (const phone of [false, true]) for (const replay of [false, true]) {
+  test(`mixed completed tools and thinking leave only the newest card outside (phone=${phone}, replay=${replay})`, () => {
+    const h = replay ? replayHarness({ phone, realThinking: true }) : streamHarness({ phone, realThinking: true });
+    const root = replay ? h.view.box : h.box;
+    for (let i = 0; i < 14; i++) {
+      h.emit("tool", { id: "read-" + i, name: "read_file", phase: "started", arguments: "{}" });
+      h.emit("tool", { id: "read-" + i, name: "read_file", phase: "finished", ok: true, output: "source " + i });
+    }
+    h.emit("thinking", { text: "checking the sources" });
+    h.emit("thinking_done", { status: "completed" });
+    const cards = executionRecords(root);
+    assert.equal(cards.length, 15, "folding preserves every original card");
+    const ungrouped = cards.filter((card) => !String(card.parentNode.className || "").split(/\s+/).includes("execution-items"));
+    assert.equal(ungrouped.length, 1, "tools and thinking share one latest-card boundary");
+    assert.equal(ungrouped[0].dataset.thinkingPhase, "true");
+    assert.deepEqual(Array.from(root.querySelectorAll(".execution-group"), (group) => group.querySelector("summary").textContent),
+      ["Completed execution · 14"]);
+  });
+}
+
+for (const phone of [false, true]) test(`a single recovered thinking card advances the stored execution tail (phone=${phone})`, async () => {
+  const messages = [{ role: "user", content: "repair the findings" }];
+  for (let i = 0; i < 14; i++) {
+    messages.push({ role: "assistant", content: "", tool_calls: [{ id: "stored-" + i, function: { name: "read_file", arguments: "{}" } }] });
+    messages.push({ role: "tool", tool_call_id: "stored-" + i, content: "source " + i, ok: true });
+  }
+  const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+  await c.loadHistory();
+  const original = executionRecords(h.root);
+  const pending = c.attachEvents();
+  await h.settle();
+  try {
+    await h.frame('event: thinking\ndata: {"text":"checking the sources"}\n\n');
+    await h.frame('event: thinking_done\ndata: {"status":"completed"}\n\n');
+    const cards = executionRecords(h.root);
+    assert.equal(cards.length, 15);
+    const ungrouped = cards.filter((card) => !card.parentNode.classList.contains("execution-items"));
+    assert.equal(ungrouped.length, 1, "the stored tail must not retain a second latest card at the recovery seam: "
+      + JSON.stringify(Array.from(h.root.children, (node) => ({ cls: node.className, state: node._executionState,
+        children: Array.from(node.children || [], (child) => ({ cls: child.className, state: child._executionState, hidden: child.hidden })) }))));
+    assert.equal(ungrouped[0].dataset.thinkingPhase, "true");
+    assert.ok(original.every((card) => cards.includes(card)), "recovery preserves the canonical card nodes");
+    await c.loadHistory();
+    const refreshed = executionRecords(h.root);
+    assert.equal(refreshed.filter((card) => !card.parentNode.classList.contains("execution-items")).length, 1,
+      "an identical history refresh cannot reopen the older stored tail");
+    // History can arrive after the replay has already advanced to thinking.
+    messages.push({ role: "assistant", content: "", tool_calls: [{ id: "late-stored", function: { name: "read_file", arguments: "{}" } }] });
+    messages.push({ role: "tool", tool_call_id: "late-stored", content: "delayed source", ok: true });
+    await c.loadHistory();
+    const appended = executionRecords(h.root);
+    assert.equal(appended.length, 16, "a delayed history append preserves both stored and recovered cards");
+    assert.ok(original.every((card) => appended.includes(card)), "delayed refreshes retain the original canonical nodes");
+    assert.equal(appended.filter((card) => !card.parentNode.classList.contains("execution-items")).length, 1,
+      "a late persisted tool cannot reopen an older tail beside the recovered thinking");
+  } finally {
+    await h.frame("event: done\ndata: {}\n\n");
+    await pending;
+  }
+});
+
 test("hidden replay answers do not split completed execution groups", () => {
   const h = streamHarness();
   for (let i = 1; i <= 8; i++) {
@@ -4632,4 +4862,81 @@ test("hidden replay answers do not split completed execution groups", () => {
   const groups = h.box.querySelectorAll(".execution-group");
   assert.deepEqual(Array.from(groups, (group) => group.querySelector("summary").textContent),
     ["Completed execution · 15"]);
+});
+
+for (const phone of [false, true]) {
+  test(`a group stranded behind a newer reply returns to its run position (phone=${phone})`, async () => {
+    const call = { id: "t1", type: "function", function: { name: "read_file", arguments: "{}" } };
+    const messages = [
+      { role: "user", content: "first" },
+      { role: "assistant", content: "", tool_calls: [call] },
+      { role: "tool", tool_call_id: "t1", content: "ok" },
+      { role: "assistant", content: "answer after the tools" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const group = h.root.querySelector(".execution-group");
+    assert.ok(group, "the completed card must be grouped");
+    const cards = Array.from(group.querySelector(".execution-items").children);
+    assert.ok(cards.length, "the group holds cards");
+    // The harness builds rows without canonical indices, so give every card one
+    // and keep the run contiguous; only the relative order is under test.
+    cards.forEach((card, i) => { card.dataset.canonicalIndex = String(10 + i); });
+    const minIndex = Math.min(...cards.map((card) => Number(card.dataset.canonicalIndex)));
+    const reply = c.document.createElement("div");
+    reply.className = "msg asst md";
+    reply.dataset.canonicalIndex = String(minIndex + 1);
+    reply.dataset.canonicalIdentity = "later-reply";
+    reply.textContent = "answer after the tools";
+    h.root.appendChild(reply);
+    h.root.appendChild(group);
+    const offset = () => Array.from(h.root.children).indexOf(group) - Array.from(h.root.children).indexOf(reply);
+    assert.ok(offset() > 0, "the reproduction must strand the group behind the reply");
+    c.executionGroupsFor(h.root).sync();
+    assert.ok(offset() < 0, "one sync re-anchors the stranded group without a reload");
+    const anchored = Array.from(h.root.children).indexOf(group);
+    c.executionGroupsFor(h.root).sync();
+    assert.equal(Array.from(h.root.children).indexOf(group), anchored, "a re-anchored group stays put");
+    assert.equal(group.querySelector("summary").textContent, "Completed execution · " + cards.length, "cards stay in the group");
+  });
+}
+
+test("a detached turn reattaches at its own position and settles older blocks", () => {
+  const h = attachmentHarness(), c = h.c, root = c.$("msgs");
+  const row = (index) => {
+    const node = c.document.createElement("div");
+    node.dataset.canonicalIndex = String(index);
+    return node;
+  };
+  root.appendChild(row(1));
+  const box = row(10);
+  root.appendChild(box);
+  root.appendChild(row(20));
+  // History rebuilding the prefix takes the streaming turn out of the transcript.
+  box.remove();
+  const synced = [];
+  Object.assign(c, {
+    sessionId: "s", eventSession: "s", recoveredView: null, staleBox: null,
+    turns: new Map([["s", { box }]]),
+    ensureTranscriptOwner() {},
+    shouldFollowOutput: () => true,
+    attachPendingInputs() {},
+    executionGroupsFor(node) { synced.push(node); return { restore() {}, sync() {} }; },
+    displayedExecutionState: () => ({
+      sessionId: "s", base: c.executionBase(), taskBusy: false, taskStates: new Map(),
+    }),
+    removeTranscriptPlaceholder() {},
+    restoreDisplayedSources() {},
+    followOutput() {},
+    armHistoryFollow() {},
+    syncStopButton() {},
+  });
+  const start = script.indexOf("function attachLiveBox(");
+  vm.runInContext(script.slice(start, script.indexOf("\nfunction ", start)), c);
+  c.attachLiveBox();
+  const kids = Array.from(root.children);
+  assert.equal(kids.indexOf(box), 1,
+    "the detached turn returns between its own rows instead of after a later user row");
+  assert.deepEqual(synced.map((node) => (node === root ? "root" : "box")), ["root", "box", "root"],
+    "mounting the newest block settles the older blocks without waiting for another event");
 });

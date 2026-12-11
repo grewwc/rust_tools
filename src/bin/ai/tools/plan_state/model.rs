@@ -1,15 +1,11 @@
-//! plan 状态模型：纯数据层（无 I/O、无渲染）。
-//!
-//! `StepStatus` / `PlanStepState` / `StepTransition` / `PlanState` 只描述状态与状态转换
-//! （build / apply_update / 计数）；持久化见 `store`，文本渲染见 `render`。
+//! Pure plan data and transitions; persistence and rendering live in sibling modules.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// 终态被改写为其他状态时返回提示文案；pending/running 之间的双向调整与
-/// pending→skipped 放弃属于合法流，不提示。
+/// Warn only when replacing a terminal status; ordinary progress and skips remain valid.
 fn transition_warning(step: u64, from: StepStatus, to: StepStatus) -> Option<String> {
     if from != to && from.is_terminal() {
         Some(format!(
@@ -22,7 +18,7 @@ fn transition_warning(step: u64, from: StepStatus, to: StepStatus) -> Option<Str
     }
 }
 
-/// plan 步骤状态。serde 使用小写字符串，与 `plan_update` 的 `status` 参数一致。
+/// Step status uses the same lowercase strings as the `plan_update` parameter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum StepStatus {
@@ -48,7 +44,7 @@ impl StepStatus {
         })
     }
 
-    /// 状态名的短字符串（与 plan_update 参数一致，用于变更提示文案）。
+    /// Status label used in transition warnings and tool parameters.
     fn name(self) -> &'static str {
         match self {
             Self::Pending => "pending",
@@ -67,7 +63,34 @@ impl StepStatus {
     }
 }
 
-/// 单个步骤的持久化状态。
+/// Caller-reported verification, not independently checked evidence or a completion gate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PlanVerification {
+    pub(crate) status: VerificationStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) gap: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum VerificationStatus {
+    Unverified,
+    Partial,
+    Verified,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PlanUpdate {
+    pub(crate) step: u64,
+    pub(crate) status: StepStatus,
+    pub(crate) note: Option<String>,
+    pub(crate) verification: Option<PlanVerification>,
+}
+
+/// Persisted state of one step. Optional metadata keeps schema-v1 files compatible.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PlanStepState {
     pub(crate) step: u64,
@@ -82,13 +105,26 @@ pub(crate) struct PlanStepState {
     pub(crate) parallelizable: bool,
     #[serde(default)]
     pub(crate) status: StepStatus,
-    /// `plan_update` 附带的可选说明（失败原因、跳过理由等）。
+    /// Optional update note, such as a failure reason or skip rationale.
     #[serde(default)]
     pub(crate) note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) acceptance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verification: Option<PlanVerification>,
 }
 
-/// `plan_update` 一次状态变更的元信息；`warning` 在覆盖既有终态时给出提示（见
-/// `transition_warning`），由 `execute_plan_update` 追加到结果回显中，不持久化。
+impl PlanStepState {
+    pub(crate) fn explicit_gap(&self) -> Option<&str> {
+        self.verification
+            .as_ref()?
+            .gap
+            .as_deref()
+            .filter(|gap| !gap.trim().is_empty())
+    }
+}
+
+/// Transition metadata; warnings are echoed by the tool and are not persisted.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StepTransition {
     pub(crate) from: StepStatus,
@@ -96,7 +132,7 @@ pub(crate) struct StepTransition {
     pub(crate) warning: Option<String>,
 }
 
-/// 会话内当前活跃计划的完整状态。
+/// Complete state of the session's active plan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct PlanState {
     pub(crate) schema_version: u32,
@@ -110,8 +146,8 @@ pub(crate) struct PlanState {
 }
 
 impl PlanState {
-    /// 由 `plan` 工具原始参数与可选的上一个状态构建；按全字段一致匹配保留既有步骤
-    /// 状态，任一字段有变（动作/工具/理由/执行属性）都视为新步骤（回退 pending）。
+    /// Carry status, notes and verification only when the complete step specification,
+    /// including acceptance, matches. Changed specifications start pending.
     pub(crate) fn build(
         summary: &str,
         raw_steps: &[Value],
@@ -127,11 +163,13 @@ impl PlanState {
                             && s.action == spec.action
                             && s.tool == spec.tool
                             && s.reason == spec.reason
+                            && s.acceptance == spec.acceptance
                             && s.delegate == spec.delegate
                             && s.parallelizable == spec.parallelizable
                     }) {
                         spec.status = carried.status;
                         spec.note = carried.note.clone();
+                        spec.verification = carried.verification.clone();
                     }
                     spec
                 })
@@ -158,16 +196,25 @@ impl PlanState {
         })
     }
 
-    /// 更新指定步骤的状态；步骤不存在时返回错误且不改动任何状态。
-    ///
-    /// 状态转移保持宽松：合法流包括 failed→running 重试、done→running 返工、
-    /// running→pending 撤回、pending→skipped 放弃；仅当新状态覆盖既有终态
-    /// （done/failed/skipped）时，返回值的 `warning` 携带一次提示，由调用方决定呈现。
+    /// Update one step without mutation on a missing target. Reopening terminal
+    /// statuses is allowed and reports a warning for the caller to display.
     pub(crate) fn apply_update(
         &mut self,
         step: u64,
         status: StepStatus,
         note: Option<String>,
+    ) -> Result<StepTransition, String> {
+        self.apply_update_with_verification(step, status, note, None)
+    }
+
+    /// Same-status edits preserve omitted verification; a status change invalidates it.
+    /// Notes always replace the previous note, including omission clearing it.
+    pub(crate) fn apply_update_with_verification(
+        &mut self,
+        step: u64,
+        status: StepStatus,
+        note: Option<String>,
+        verification: Option<PlanVerification>,
     ) -> Result<StepTransition, String> {
         let target = self
             .steps
@@ -175,6 +222,9 @@ impl PlanState {
             .find(|s| s.step == step)
             .ok_or_else(|| format!("Step {step} not found in the active plan."))?;
         let from = target.status;
+        if verification.is_some() || from != status {
+            target.verification = verification;
+        }
         target.status = status;
         target.note = note;
         self.updated_at_ms = now_ms();
@@ -213,7 +263,7 @@ impl PlanState {
             .count()
     }
 
-    /// 是否存在非 pending 步骤（决定是否渲染进度行）。
+    /// Whether a progress line should be rendered.
     pub(crate) fn has_progress(&self) -> bool {
         self.steps.iter().any(|s| s.status != StepStatus::Pending)
     }
@@ -231,11 +281,20 @@ fn parse_step_specs(raw_steps: &[Value]) -> Result<Vec<PlanStepState>, String> {
             .get("action")
             .and_then(|v| v.as_str())
             .ok_or("Each step must have an 'action' string field.")?;
+        let acceptance = step_obj
+            .get("acceptance")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or("Step 'acceptance' must be a string.")
+            })
+            .transpose()?;
         let reason = step_obj
             .get("reason")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        // 与 plan_tools 的 execute_plan 保持一致：tool 缺省时渲染为 "unspecified"。
+        // Match the plan tool's default label for omitted tools.
         let tool = step_obj
             .get("tool")
             .and_then(|v| v.as_str())
@@ -257,6 +316,8 @@ fn parse_step_specs(raw_steps: &[Value]) -> Result<Vec<PlanStepState>, String> {
             parallelizable,
             status: StepStatus::Pending,
             note: None,
+            acceptance,
+            verification: None,
         });
     }
     Ok(out)
@@ -278,6 +339,92 @@ mod tests {
         assert_eq!(StepStatus::parse("done"), Some(StepStatus::Done));
         assert_eq!(StepStatus::parse("pending"), Some(StepStatus::Pending));
         assert_eq!(StepStatus::parse("bogus"), None);
+    }
+
+    #[test]
+    fn legacy_v1_defaults_optional_metadata_without_changing_status_or_note() {
+        let state: PlanState = serde_json::from_value(serde_json::json!({
+            "schema_version": 1, "summary": "Legacy", "updated_at_ms": 123,
+            "steps": [{"step": 7, "action": "Inspect", "status": "failed", "note": "blocked"}]
+        }))
+        .unwrap();
+        assert_eq!(state.schema_version, 1);
+        assert_eq!(state.turn_id, 0);
+        assert_eq!(state.steps[0].status, StepStatus::Failed);
+        assert_eq!(state.steps[0].note.as_deref(), Some("blocked"));
+        assert_eq!(state.steps[0].acceptance, None);
+        assert_eq!(state.steps[0].verification, None);
+        assert!(state.has_unsettled_steps());
+    }
+
+    #[test]
+    fn acceptance_and_full_spec_control_carryover_and_verification_invalidation() {
+        let raw = serde_json::json!([{
+            "step": 1, "action": "Verify", "reason": "Check output", "tool": "execute_command",
+            "delegate": false, "parallelizable": true, "acceptance": "Named test passes"
+        }]);
+        let mut state = PlanState::build("Original", raw.as_array().unwrap(), None).unwrap();
+        let verification = PlanVerification {
+            status: VerificationStatus::Partial,
+            evidence: Some("test result".into()),
+            gap: Some("live runtime not checked".into()),
+        };
+        state
+            .apply_update_with_verification(
+                1,
+                StepStatus::Done,
+                Some("checked".into()),
+                Some(verification.clone()),
+            )
+            .unwrap();
+        // Caller-reported gaps do not reopen a terminal step or certify its evidence.
+        assert!(!state.has_unsettled_steps());
+        let rebuilt =
+            PlanState::build("New summary", raw.as_array().unwrap(), Some(&state)).unwrap();
+        assert_eq!(rebuilt.steps, state.steps);
+        for (field, replacement) in [
+            ("acceptance", serde_json::json!("Other criterion")),
+            ("action", serde_json::json!("Other action")),
+            ("reason", serde_json::json!("Other reason")),
+            ("tool", serde_json::json!("other_tool")),
+            ("delegate", serde_json::json!(true)),
+            ("parallelizable", serde_json::json!(false)),
+            ("step", serde_json::json!(2)),
+        ] {
+            let mut changed = raw.clone();
+            changed[0][field] = replacement;
+            let reset =
+                PlanState::build("Changed", changed.as_array().unwrap(), Some(&state)).unwrap();
+            assert_eq!(reset.steps[0].status, StepStatus::Pending, "{field}");
+            assert_eq!(reset.steps[0].note, None, "{field}");
+            assert_eq!(reset.steps[0].verification, None, "{field}");
+        }
+        let mut removed = raw.clone();
+        removed[0].as_object_mut().unwrap().remove("acceptance");
+        assert_eq!(
+            PlanState::build("Changed", removed.as_array().unwrap(), Some(&state))
+                .unwrap()
+                .steps[0]
+                .status,
+            StepStatus::Pending
+        );
+        let mut invalid = raw.clone();
+        invalid[0]["acceptance"] = serde_json::json!(false);
+        assert!(PlanState::build("Bad", invalid.as_array().unwrap(), Some(&state)).is_err());
+        state.apply_update(1, StepStatus::Done, None).unwrap();
+        assert_eq!(state.steps[0].note, None);
+        assert_eq!(state.steps[0].verification, Some(verification));
+        state.apply_update(1, StepStatus::Running, None).unwrap();
+        assert_eq!(state.steps[0].verification, None);
+        let replacement = PlanVerification {
+            status: VerificationStatus::Unverified,
+            evidence: None,
+            gap: None,
+        };
+        state
+            .apply_update_with_verification(1, StepStatus::Skipped, None, Some(replacement.clone()))
+            .unwrap();
+        assert_eq!(state.steps[0].verification, Some(replacement));
     }
 
     #[test]

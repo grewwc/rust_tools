@@ -939,8 +939,8 @@ test("phone session hold targets its own row and scrolling cancels it", () => {
   const deleted = [];
   const document = { activeElement: null };
   const elements = Object.fromEntries([
-    "sessionactions", "sessionactionstitle", "sessionactioncopy", "sessionactionarchive", "sessionactiongroup", "sessionactiondelete",
-    "sessionactioncancel", "sessionactionsscrim", "sessionactionspanel",
+    "sessionactions", "sessionactionstitle", "sessionactioncopy", "sessionactionarchive", "sessionactiongroup", "sessionactionrename", "sessionactiondelete",
+    "sessionactioncancel", "sessionactionsscrim", "sessionactionspanel", "sessionactionmeta",
   ].map((id) => [id, { hidden: true, textContent: "", focus() { document.activeElement = this; } }]));
   const media = { matches: true };
   const context = vm.createContext({
@@ -949,8 +949,11 @@ test("phone session hold targets its own row and scrolling cancels it", () => {
     Date: { now: () => now },
     setTimeout: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, ms, at: now + ms }); return id; },
     clearTimeout: (id) => { cleared.push(id); timers.delete(id); },
+    // Page-level `const` the actions panel reads while naming the sheet title.
+    PAGE_ID: "ui-math-test",
     sessionTitle: (s) => s.summary,
     toggleSessionMark: () => assert.fail("holding must not mark a session"),
+    sessionListItem: () => null,
     deleteSession: (id) => deleted.push(id),
   });
   vm.runInContext(script.slice(start, end), context);
@@ -1544,6 +1547,9 @@ function mountPaintFeed(context) {
   const liveEntry = {}, base = context.executionBase(), sid = context.sessionId;
   context.owner = { base, sid, turn: context.executionState(sid, base).turn, liveEntry };
   context.updateExecutionModel({ kind: "live", entry: liveEntry }, sid, base);
+  // The paint body updates thinking summaries; the harness evaluates only the
+  // renderer slice, so bring the real summary writer into the same context.
+  vm.runInContext(script.slice(script.indexOf("function setThinkingSummary("), script.indexOf("function markThinkingOutcome(")), context);
 }
 
 test("the real streaming paint leaves the formulas for the final render", async () => {
@@ -1557,6 +1563,7 @@ test("the real streaming paint leaves the formulas for the final render", async 
   Object.assign(h.context, {
     bubble, raw: "$x", paintTimer: null, sid: "s", sessionId: "s",
     activityDirty: false,
+    box: {}, phaseBubble: { parentNode: null },
     answerDirty: true, progressDirty: false, thinkingDirty: false, thinkingDoneDirty: false,
     mainRate: () => "",
     shouldFollowOutput: () => true, followOutput() {},
@@ -1600,7 +1607,7 @@ test("stream paint batches answer, thinking and progress into one follow pass", 
   const summary = { set textContent(value) { summaryWrites.push(value); } };
   const think = {
     body: { set textContent(value) { thinkingWrites++; assert.equal(value, "reasoning"); } },
-    box: { querySelector: () => summary },
+    box: { dataset: {}, querySelector: () => summary },
   };
   const bubble = {
     classList: { remove() {} },
@@ -1608,11 +1615,16 @@ test("stream paint batches answer, thinking and progress into one follow pass", 
     querySelector: () => null,
     querySelectorAll: () => nodeList(),
   };
+  let phaseMoves = 0;
+  const phaseBubble = { parentNode: null };
+  const box = { lastElementChild: {}, appendChild(node) { phaseMoves++; box.lastElementChild = node; } };
+  phaseBubble.parentNode = box;
   Object.assign(h.context, {
     answerDirty: true, progressDirty: true, thinkingDirty: true, thinkingDoneDirty: true, thinkRate: "", mainRate: () => "",
     activityDirty: false,
     expandProgress: true, prog: {}, progDetails: { open: false, dataset: {} }, renderProgress: () => { progressWrites++; },
     think, thinkRaw: "reasoning", bubble, raw: "answer", paintTimer: 1,
+    box, phaseBubble,
     sid: "s", sessionId: "s",
     shouldFollowOutput: () => { followChecks++; return true; },
     followOutput: (follow) => { follows++; assert.equal(follow, true); },
@@ -1625,14 +1637,17 @@ test("stream paint batches answer, thinking and progress into one follow pass", 
     { followChecks, follows, progressWrites, thinkingWrites, answerWrites },
     { followChecks: 1, follows: 1, progressWrites: 1, thinkingWrites: 1, answerWrites: 1 },
   );
-  assert.deepEqual(summaryWrites, ["thinking…", "thinking"]);
+  // One write per paint: the terminal title comes from markThinkingOutcome in
+  // the thinking_done handler, which this slice does not evaluate.
+  assert.deepEqual(summaryWrites, ["thinking…"]);
   assert.equal(h.context.progDetails.open, true);
   runPaint();
   assert.deepEqual(
     { followChecks, follows, progressWrites, thinkingWrites, answerWrites },
     { followChecks: 1, follows: 1, progressWrites: 1, thinkingWrites: 1, answerWrites: 1 },
   );
-  assert.deepEqual(summaryWrites, ["thinking…", "thinking"]);
+  assert.equal(phaseMoves, 1, "the phase line is re-pinned once and stays last");
+  assert.deepEqual(summaryWrites, ["thinking…"]);
 });
 
 test("separate thinking phases create separate folds", () => {
@@ -1652,6 +1667,8 @@ test("separate thinking phases create separate folds", () => {
   };
   const reply = { parentNode: parent };
   const context = vm.createContext({
+    // The seam lookup is inert here: this case only drives the fold's paint.
+    $: () => undefined,
     addFold(title, text, host) {
       creations++;
       assert.equal(title, "thinking…");
@@ -1687,7 +1704,7 @@ test("delta blocks defer layout work to the coalesced paint", () => {
   assert.match(liveView, /subagents\(payload, decoded\)[\s\S]*?activity.subagents\(payload, decoded\)/);
   assert.match(blockDispatch, /dispatchExecutionEvent\(kind, payload, liveView, "live"\)/);
   assert.match(script, /const setPhase = [\s\S]*?activityDirty = true;[\s\S]*?schedulePaint\(\)/);
-  assert.match(liveView, /endThinking\(newRound\) \{ closeThinkingPhase\(newRound\); \}/);
+  assert.match(liveView, /endThinking\(newRound, outcome\) \{ closeThinkingPhase\(newRound, outcome\); \}/);
 });
 
 test("progress cannot split an active thinking phase", () => {
@@ -1905,11 +1922,18 @@ function historyHarness({
     },
     // A swallowed render error would otherwise show up as an empty transcript.
     addMsg(kind, text) { if (kind === "err") throw new Error(String(text)); },
+    // Page-level `let` declared outside the evaluated slice.
+    canonicalHistoryTotal: 0,
   });
   const start = script.indexOf("async function loadHistory(");
   const end = script.indexOf("// Historical user inputs", start);
   vm.runInContext(historyRetrySrc, context);
   vm.runInContext(script.slice(start, end), context);
+  // History rows resolve side-note metadata through the page helper.
+  vm.runInContext(script.slice(
+    script.indexOf("function isRuntimeSyntheticUser("),
+    script.indexOf("// History is the only durable trace"),
+  ), context);
   vm.runInContext(script.slice(script.indexOf("function attachLiveBox("), script.indexOf("// A turn the user has left")), context);
   return {
     context, root, rows, resolveResponse,
@@ -2106,7 +2130,9 @@ for (const prefix of ["old", "different"]) test(`history refresh retains the act
   const old = { key: "old" }, live = { key: "recovered" };
   const h = historyHarness({ existingKeys: [prefix], existingNodes: [old, live] });
   h.context.eventSession = "s";
-  h.context.recoveredView = { box: live };
+  // The mounted view owns row reconciliation; this case only pins that the
+  // refresh neither retires nor duplicates the recovered node.
+  h.context.recoveredView = { box: live, reconcileHistory() {} };
   let retiredLive = false;
   h.context.revokePreviews = (node) => { retiredLive ||= node === live || !!node.children?.includes(live); };
   await h.context.loadHistory({ messages: [], histTotal: 2 });
@@ -2195,6 +2221,7 @@ test("image reread followups stay internal without losing real prompts or canoni
     ["function historyRowsOf(", "function attachLiveBox("],
     ["function questionRowsOf(", "async function openQuestionPanel("],
     ["function findUserHistoryIndex(", "function addLiveUserBubble("],
+    ["function taskResultHasException(", "const SUBAGENT_SNAPSHOT_STALE_MS"],
   ];
   for (const [start, end] of chunks) vm.runInContext(script.slice(script.indexOf(start), script.indexOf(end)), h.context);
   Object.assign(h.context, {
@@ -2325,6 +2352,64 @@ test("unmatched pending user rows precede trailing canonical answers", () => {
   context.turns.set("s", { box });
   context.attachLiveBox();
   assert.deepEqual(root.children, [canonicalUser, pendingUser, secondPending, answer, box], "pending prompts keep their input order");
+});
+
+test("the pending input anchor is the newest mounted row, not the last child", () => {
+  const root = { children: [
+    { dataset: { canonicalIdentity: "a", canonicalIndex: "4" } },
+    { dataset: { canonicalIdentity: "b", canonicalIndex: "9" } },
+    // A late refresh appended an older row after a newer one.
+    { dataset: { canonicalIdentity: "c", canonicalIndex: "2" } },
+  ] };
+  const context = vm.createContext({ $: () => root });
+  vm.runInContext(script.slice(script.indexOf("function pendingInputAnchor("), script.indexOf("async function send(")), context);
+  const anchor = context.pendingInputAnchor(root);
+  assert.equal(anchor.afterHistoryKey, "b");
+  assert.equal(anchor.afterHistoryIndex, 9);
+});
+
+test("a pending input whose key no longer matches stays before its own turn's rows", () => {
+  const root = {
+    children: [], scrollTop: 0, scrollHeight: 10,
+    querySelectorAll() { return []; },
+    get lastElementChild() { return this.children[this.children.length - 1] || null; },
+    insertBefore(node, anchor) {
+      const oldIndex = this.children.indexOf(node);
+      if (oldIndex >= 0) this.children.splice(oldIndex, 1);
+      const index = anchor === null ? this.children.length : this.children.indexOf(anchor);
+      assert.ok(index >= 0, "the insertion anchor must be a child");
+      this.children.splice(index, 0, node);
+      return node;
+    },
+    appendChild(node) { return this.insertBefore(node, null); },
+  };
+  const row = (key, user = false, index) => ({
+    key,
+    dataset: index === undefined ? {} : { canonicalIndex: String(index), canonicalKey: key },
+    classList: { contains: (name) => user && name === "user-msg-row" },
+    get previousElementSibling() { return root.children[root.children.indexOf(this) - 1] || null; },
+  });
+  const oldPrompt = row("old prompt", true, 0), answer = row("own answer", false, 2);
+  const pendingUser = row("pending user", true), box = row("live box");
+  root.children = [oldPrompt, answer];
+  const context = vm.createContext({
+    sessionId: "s", staleBox: null, turns: new Map([["s", { box }]]),
+    eventSession: "", recoveredView: null,
+    $: () => root, armHistoryFollow() {},
+    // The key was computed from a history window that has since shifted, so
+    // the anchor row is gone from the mounted rows under its old key.
+    pendingUserInputs: new Map([["s", [{ row: pendingUser, prompt: "next prompt", minIndex: 1, beforeKey: "gone", afterHistoryIndex: 0 }]]]),
+    shouldFollowOutput: () => true, followOutput() {},
+  });
+  const start = script.indexOf("function attachLiveBox(");
+  const end = script.indexOf("// A turn the user has left", start);
+  vm.runInContext(script.slice(start, end), context);
+  context.attachLiveBox();
+  assert.deepEqual(root.children, [oldPrompt, pendingUser, answer, box]);
+
+  root.children = [oldPrompt];
+  context.attachLiveBox();
+  assert.deepEqual(root.children, [oldPrompt, pendingUser, box], "with no later rows the prompt appends");
 });
 
 function indexedHistoryHarness(options = {}) {

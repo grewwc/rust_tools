@@ -13,12 +13,15 @@ pub(in crate::ai::driver::turn_runtime) const AUDIT_EVIDENCE_UNVERIFIED_NOTE: &s
 pub(in crate::ai::driver::turn_runtime) const AUDIT_EVIDENCE_WARNING: &str = "[Runtime warning] Audit findings without a complete, current-turn evidence chain were withheld rather than published as verified.";
 pub(in crate::ai::driver::turn_runtime) const AUDIT_EVIDENCE_PARSE_WARNING: &str = "[Runtime warning] The audit draft did not follow the structured evidence protocol; nothing in the draft above is a verified finding.";
 
-const MAX_AUDIT_REPORT_BYTES: usize = 64 * 1024;
-const MAX_AUDIT_FINDINGS: usize = 32;
-const MAX_AUDIT_EVIDENCE_PER_KIND: usize = 16;
-const MAX_AUDIT_EVIDENCE_LINES: u64 = 256;
-const MAX_AUDIT_TEXT_BYTES: usize = 8 * 1024;
-const MAX_AUDIT_LIST_ITEMS: usize = 64;
+// The limits bound the single final report so a thorough audit still finishes
+// inside one model-request budget. A report that needs more room belongs in
+// several scoped audits, not one oversized payload.
+const MAX_AUDIT_REPORT_BYTES: usize = 32 * 1024;
+const MAX_AUDIT_FINDINGS: usize = 16;
+const MAX_AUDIT_EVIDENCE_PER_KIND: usize = 8;
+const MAX_AUDIT_EVIDENCE_LINES: u64 = 128;
+const MAX_AUDIT_TEXT_BYTES: usize = 4 * 1024;
+const MAX_AUDIT_LIST_ITEMS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::ai::driver::turn_runtime) enum AuditEvidenceGateAction {

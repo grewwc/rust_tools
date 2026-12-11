@@ -10,6 +10,9 @@ mod state;
 mod think_demux;
 mod wire_log;
 
+const CONTEXT_CHECKPOINT_OPEN: &str = "<context_checkpoint>";
+const CONTEXT_CHECKPOINT_CLOSE: &str = "</context_checkpoint>";
+
 /// Terminal projection for text that never went through the streaming path: a
 /// machine-checked `<audit_report>` envelope is replaced by the same notice the
 /// stream projection shows, while canonical history keeps the original bytes.
@@ -29,7 +32,23 @@ pub(crate) fn hide_audit_report(text: &str) -> String {
 /// read" computation (dedup candidates, failure echoes) projects through here.
 /// Canonical history keeps the original bytes.
 pub(crate) fn project_visible_body(text: &str) -> String {
-    hide_audit_report(&crate::ai::request::strip_digest_blocks(text))
+    strip_context_checkpoint_blocks(&hide_audit_report(
+        &crate::ai::request::strip_digest_blocks(text),
+    ))
+}
+
+/// A `context_checkpoint` block belongs inside `<meta:self_note>`, where the
+/// stream strips it and saves its body as a hidden note. Models occasionally
+/// write the block straight into the body; it is a memo, not an answer, so the
+/// displayed transcript drops it. Canonical history keeps the original bytes.
+pub(crate) fn strip_context_checkpoint_blocks(text: &str) -> String {
+    let mut filter = state::HiddenRegionTerminalFilter::strip(
+        CONTEXT_CHECKPOINT_OPEN,
+        CONTEXT_CHECKPOINT_CLOSE,
+    );
+    let mut out = filter.push(text);
+    out.push_str(&filter.flush());
+    out
 }
 
 pub(super) use render::markdown::MarkdownStreamRenderer;
@@ -87,4 +106,30 @@ pub(super) fn line_looks_like_table_preview(line: &str) -> bool {
 
 fn render_math_tex_to_unicode(s: &str) -> String {
     render::math::render_math_tex_to_unicode(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{project_visible_body, strip_context_checkpoint_blocks};
+
+    #[test]
+    fn bare_context_checkpoint_blocks_are_not_visible_body() {
+        let checkpoint =
+            "<context_checkpoint>\nsummary: Located the gate.\nNext: relax it.\n</context_checkpoint>";
+        assert_eq!(strip_context_checkpoint_blocks(checkpoint), "");
+        let body = format!("{checkpoint}\n\nDone.");
+        assert_eq!(strip_context_checkpoint_blocks(&body), "\n\nDone.");
+        assert_eq!(project_visible_body(&body), "\n\nDone.");
+    }
+
+    #[test]
+    fn unclosed_context_checkpoint_is_restored() {
+        let text = "Done.\n<context_checkpoint>\nsummary: still streaming";
+        // Like the digest filter, an unclosed region drops only its marker and
+        // keeps the staged body so narration never vanishes mid-stream.
+        assert_eq!(
+            strip_context_checkpoint_blocks(text),
+            "Done.\n\nsummary: still streaming"
+        );
+    }
 }

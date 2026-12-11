@@ -234,8 +234,9 @@ for (const phone of [false, true]) for (const mode of ["live", "replay", "histor
     ];
     h.emit(mode, "raw statuses", "task_status", { task_report: report(tasks) });
     const blocks = taskCard(h).querySelectorAll(".task-block");
-    assert.deepEqual(blocks.map((block) => block.dataset.state), ["running", "neutral", "failed", "neutral"]);
-    assert.deepEqual(blocks.map((block) => block.querySelector(".task-status").dataset.state), ["running", "neutral", "failed", "neutral"]);
+    // A cancelled task carries its own state instead of folding into neutral.
+    assert.deepEqual(blocks.map((block) => block.dataset.state), ["running", "cancelled", "failed", "neutral"]);
+    assert.deepEqual(blocks.map((block) => block.querySelector(".task-status").dataset.state), ["running", "cancelled", "failed", "neutral"]);
     assert.ok(blocks[0].querySelector(".task-status").textContent.startsWith(tasks[0].status));
     assert.equal(blocks[1].querySelector(".task-status").textContent, "cancelled 29s");
     assert.equal(blocks[2].querySelector(".task-error").textContent, "Failure reason: Backend timeout");

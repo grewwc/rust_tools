@@ -530,9 +530,7 @@ struct UserTitleScripts {
 
 /// The first user input is the only title source: later turns and the
 /// assistant's answer must not change the title.
-fn first_session_title_user_text(
-    messages: &[crate::ai::history::Message],
-) -> Option<String> {
+fn first_session_title_user_text(messages: &[crate::ai::history::Message]) -> Option<String> {
     messages.iter().find_map(|message| {
         if message.role != "user" || is_runtime_synthetic_user_message(message) {
             return None;
@@ -949,6 +947,23 @@ mod session_title_tests {
     }
 
     #[test]
+    fn session_title_transcript_keeps_question_after_session_reference() {
+        let first = "看看这个会话：a61322b7-e2c4-4704-8947-38014f57acf0\n\
+这个会话的最后一个问题，我没有引用任何内容，为什么模型的回答看起来我引用了？是agent runtime的问题吗？";
+        let messages = vec![
+            title_user_message(first),
+            title_user_message("改为讨论 Redis 连接"),
+        ];
+
+        let transcript =
+            compact_session_title_transcript(&session_title_first_user_lines(&messages));
+
+        assert_eq!(transcript, format!("user: {first}"));
+        assert!(transcript.contains("为什么模型的回答看起来我引用了"));
+        assert!(!transcript.contains("Redis"));
+    }
+
+    #[test]
     fn title_transcript_strips_terminal_resume_echo() {
         // The terminal's resume-selection prompt echoed into the first user
         // message must not reach the title model.
@@ -1126,7 +1141,13 @@ pub(crate) async fn generate_session_title_with_context(
     // carries only the first user message, so no per-request language label
     // can misname a French or Japanese conversation.
     let system_prompt = include_str!("prompts/session_title.md");
-    let user_prompt = format!("User's first message:\n\n{transcript}\n\nGenerate the title:");
+    // End with a complete output instruction instead of a colon cue: "Generate
+    // the title:" invites a labeled completion ("Chinese title: ..."). The
+    // system prompt owns the output contract; the user turn supplies only the
+    // source message.
+    let user_prompt = format!(
+        "User's first message:\n\n{transcript}\n\nWrite the title. Output only the title text, nothing else."
+    );
 
     let control_model = control_model_for_aux_tasks_from(ctx.config, current_model);
     let title_model = control_model;

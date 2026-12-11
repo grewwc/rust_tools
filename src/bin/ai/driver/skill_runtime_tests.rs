@@ -1191,7 +1191,7 @@ fn session_context_prompt_mentions_id_tools_and_read_only_rule() {
             && !rendered.contains("<id>.sqlite")
             && !rendered.contains("sessions root")
             && !rendered.contains("sqlite3"),
-        "session_context must carry the id, the standard session tools and the read-only rule, and must not advertise the raw storage layout (which invites direct sqlite reads); got:\n{rendered}"
+        "session_context must carry the id, the standard session tools and the read-only rule, and must not advertise the raw storage layout; got:\n{rendered}"
     );
 }
 

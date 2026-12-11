@@ -21,13 +21,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
-use rust_tools::commonw::FastMap;
+use rust_tools::commonw::{FastMap, FastSet};
 use serde_json::Value;
 
 use crate::ai::driver::side_note::assets_dir_for_history;
 use crate::ai::types::App;
 
-use super::model::{PlanState, StepStatus, StepTransition};
+use super::model::{PlanState, PlanUpdate, StepStatus, StepTransition};
 
 pub(crate) const PLAN_STATE_FILE_NAME: &str = "plan-state.json";
 
@@ -183,6 +183,11 @@ fn cached_entry_count() -> usize {
 }
 
 pub(crate) fn load_plan_state(app: &App) -> Result<Option<PlanState>, String> {
+    load_plan_state_with_cache(app, true)
+}
+
+/// Validation reads do not even touch cache bookkeeping on rejected updates.
+fn load_plan_state_with_cache(app: &App, use_cache: bool) -> Result<Option<PlanState>, String> {
     let path = plan_state_path(app);
     // Stamp before reading: the cached stamp is then never newer than the content
     // it describes, so a writer racing the read surfaces as a stamp mismatch on the
@@ -190,12 +195,15 @@ pub(crate) fn load_plan_state(app: &App) -> Result<Option<PlanState>, String> {
     let stamp = match std::fs::metadata(&path) {
         Ok(metadata) => FileStamp::of(&metadata),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            cache_remove(&path);
+            if use_cache {
+                cache_remove(&path);
+            }
             return Ok(None);
         }
         Err(e) => return Err(format!("read plan state {}: {e}", path.display())),
     };
-    if let Some(stamp) = stamp
+    if use_cache
+        && let Some(stamp) = stamp
         && let Some(state) = cache_get(&path, stamp)
     {
         return Ok(Some(state));
@@ -204,7 +212,9 @@ pub(crate) fn load_plan_state(app: &App) -> Result<Option<PlanState>, String> {
         Ok(bytes) => bytes,
         // Removed between the stat and the read: still "no plan".
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            cache_remove(&path);
+            if use_cache {
+                cache_remove(&path);
+            }
             return Ok(None);
         }
         Err(e) => return Err(format!("read plan state {}: {e}", path.display())),
@@ -213,11 +223,13 @@ pub(crate) fn load_plan_state(app: &App) -> Result<Option<PlanState>, String> {
     let state = match serde_json::from_slice::<PlanState>(&bytes) {
         Ok(state) => state,
         Err(e) => {
-            cache_remove(&path);
+            if use_cache {
+                cache_remove(&path);
+            }
             return Err(format!("plan state {} is corrupt: {e}", path.display()));
         }
     };
-    if let Some(stamp) = stamp {
+    if use_cache && let Some(stamp) = stamp {
         cache_insert(path, stamp, state.clone());
     }
     Ok(Some(state))
@@ -310,10 +322,37 @@ pub(crate) fn update_plan_step(
     status: StepStatus,
     note: Option<String>,
 ) -> Result<(PlanState, StepTransition), String> {
+    let (state, mut transitions) = update_plan_steps(
+        app,
+        &[PlanUpdate {
+            step,
+            status,
+            note,
+            verification: None,
+        }],
+    )?;
+    Ok((state, transitions.remove(0)))
+}
+
+/// One validated candidate and one write under the existing in-process lock.
+/// Other processes still follow the existing last-writer-wins contract.
+pub(crate) fn update_plan_steps(
+    app: &App,
+    updates: &[PlanUpdate],
+) -> Result<(PlanState, Vec<StepTransition>), String> {
+    if updates.is_empty() || updates.len() > 20 {
+        return Err("'updates' must contain 1..20 items.".into());
+    }
+    let mut seen = FastSet::default();
+    for update in updates {
+        if !seen.insert(update.step) {
+            return Err(format!("Duplicate step {} in updates.", update.step));
+        }
+    }
     let _guard = PLAN_LOCK
         .lock()
         .map_err(|_| "plan-state lock poisoned".to_string())?;
-    let mut state = match load_plan_state(app)? {
+    let mut state = match load_plan_state_with_cache(app, false)? {
         Some(state) => state,
         None => {
             return Err(
@@ -322,24 +361,37 @@ pub(crate) fn update_plan_step(
             )
         }
     };
-    let transition = match state.apply_update(step, status, note) {
-        Ok(transition) => transition,
-        // The plan-creation turns may be folded away by context compression, so a bare
-        // "Step N not found" would leave the model guessing step numbers from memory.
-        // Attach the full rendered plan plus read-only inspection guidance to make
-        // the error self-healing. The pointer must NOT suggest calling `plan` to "view":
-        // `plan` only creates/replaces the plan and requires `steps`, so a view call
-        // would either fail or silently replace the plan.
-        Err(msg) => {
+    // Check every target before mutating the candidate; error recovery shows the
+    // original plan, not a partially applied batch.
+    for update in updates {
+        if !state.steps.iter().any(|step| step.step == update.step) {
+            // The plan-creation turns may be folded away by context compression, so a bare
+            // "Step N not found" would leave the model guessing step numbers from memory.
+            // Attach the full rendered plan plus read-only inspection guidance to make
+            // the error self-healing. The pointer must NOT suggest calling `plan` to "view":
+            // `plan` only creates/replaces the plan and requires `steps`, so a view call
+            // would either fail or silently replace the plan.
+            let msg = format!("Step {} not found in the active plan.", update.step);
             return Err(format!(
                 "{msg}\nCurrent plan:\n{}Plan state persists in the session assets (plan-state.json) and survives context compression; use `plan_read` to inspect the stored plan without changing it. `plan` only creates or replaces the plan — use `plan_update` for status changes.\n",
                 state.render()
             ));
         }
-    };
+    }
+    let transitions = updates
+        .iter()
+        .map(|update| {
+            state.apply_update_with_verification(
+                update.step,
+                update.status,
+                update.note.clone(),
+                update.verification.clone(),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     stamp_current_turn(&mut state);
     save_plan_state(app, &state)?;
-    Ok((state, transition))
+    Ok((state, transitions))
 }
 
 #[cfg(test)]
@@ -449,6 +501,103 @@ mod tests {
         let err = update_plan_step(&app, 1, StepStatus::Done, None).unwrap_err();
         assert!(err.contains("No active plan"), "{err}");
         assert!(err.contains("Call `plan`"), "{err}");
+    }
+
+    #[test]
+    fn plan_batch_rejections_leave_disk_stamp_cache_and_turn_untouched() {
+        let (app, _guard) = test_app();
+        three_step_plan(&app);
+        let path = plan_state_path(&app);
+        let bytes = std::fs::read(&path).unwrap();
+        let stamp = FileStamp::of(&std::fs::metadata(&path).unwrap());
+        let cache = cached_plan_state(&app);
+        let update = |step| PlanUpdate {
+            step,
+            status: StepStatus::Done,
+            note: None,
+            verification: None,
+        };
+        let cases = [
+            vec![],
+            vec![update(1); 21],
+            vec![update(1), update(1)],
+            vec![update(1), update(99)],
+            vec![update(99), update(1)],
+        ];
+        for updates in cases {
+            crate::ai::driver::runtime_ctx::TURN_IDENTITY.sync_scope(
+                (app.session_id.clone(), 42),
+                || {
+                    let err = update_plan_steps(&app, &updates).unwrap_err();
+                    if updates.iter().any(|update| update.step == 99) {
+                        assert!(err.contains("Current plan:"), "{err}");
+                        assert!(err.contains("Step 1. [read_file] Read\n"), "{err}");
+                        assert!(err.contains("plan_read"), "{err}");
+                    }
+                },
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(FileStamp::of(&std::fs::metadata(&path).unwrap()), stamp);
+            assert_eq!(cached_plan_state(&app), cache);
+        }
+        // Parameter failures also stop before any validation read or save.
+        for args in super::super::tests::malformed_updates() {
+            assert!(super::super::parse_updates(&args).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert_eq!(cached_plan_state(&app), cache);
+        }
+    }
+
+    #[test]
+    fn plan_batch_persists_once_and_reloads_notes_metadata_and_turn() {
+        let (app, _guard) = test_app();
+        three_step_plan(&app);
+        let path = plan_state_path(&app);
+        let before = TMP_SEQ.load(Ordering::Relaxed);
+        let args = serde_json::json!({"updates": [
+            {"step": 1, "status": "done", "note": " located ", "verification": {"status": "partial", "evidence": "file.rs:1", "gap": "runtime pending"}},
+            {"step": 2, "status": "running", "note": "editing"}
+        ]});
+        let (updates, _) = super::super::parse_updates(&args).unwrap();
+        let (state, transitions) = crate::ai::driver::runtime_ctx::TURN_IDENTITY
+            .sync_scope((app.session_id.clone(), 9), || {
+                update_plan_steps(&app, &updates).unwrap()
+            });
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(state.turn_id, 9);
+        assert_eq!(state.steps[0].note.as_deref(), Some("located"));
+        assert_eq!(state.steps[1].status, StepStatus::Running);
+        assert_eq!(state.steps[2].status, StepStatus::Pending);
+        // Other tests may save concurrently; file content and cache identify this save.
+        assert!(TMP_SEQ.load(Ordering::Relaxed) > before);
+        let persisted: PlanState = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(persisted, state);
+        cache_remove(&path);
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state.clone()));
+        let verification = state.steps[0].verification.clone();
+        for note in [None, Some(Value::Null), Some(serde_json::json!(""))] {
+            let mut args = serde_json::json!({"updates": [{"step": 1, "status": "done"}]});
+            if let Some(note) = note {
+                args["updates"][0]["note"] = note;
+            }
+            let (updates, _) = super::super::parse_updates(&args).unwrap();
+            let (state, _) = update_plan_steps(&app, &updates).unwrap();
+            assert_eq!(state.steps[0].note, None);
+            assert_eq!(state.steps[0].verification, verification);
+        }
+        let (state, _) = update_plan_steps(
+            &app,
+            &[PlanUpdate {
+                step: 1,
+                status: StepStatus::Running,
+                note: None,
+                verification: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(state.steps[0].verification, None);
+        cache_remove(&path);
+        assert_eq!(load_plan_state(&app).unwrap(), Some(state));
     }
 
     #[test]

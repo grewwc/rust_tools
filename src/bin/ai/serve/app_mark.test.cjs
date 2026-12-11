@@ -762,9 +762,15 @@ for (const phone of [false, true]) test((phone ? "phone" : "desktop") + " switch
 
 test("session-list re-renders preserve the reader's rail scroll position", () => {
   const h = harness({ items: longSessions() }), rail = h.elements.sesslist;
+  const mounted = rail.children[0];
+  h.context.renderSessionList(h.context.lastItems);
+  assert.equal(rail.children[0], mounted, "an unchanged snapshot must reuse the mounted rows");
   for (const errText of [undefined, "sessions refresh failed"]) {
     const rows = rail.children;
     rail.scrollTop = 1600;
+    // An identical snapshot keeps the mounted rows, so flip one field to make
+    // the rebuild path (and its scroll restore) what this regression exercises.
+    h.context.lastItems[0].marked = !h.context.lastItems[0].marked;
     h.context.renderSessionList(h.context.lastItems, errText);
     assert.notEqual(rail.children, rows, "the regression must exercise a list rebuild");
     assert.equal(rail.scrollTop, 1600);
@@ -1448,8 +1454,9 @@ for (const phone of [false, true]) test("group padding and title toggle once whi
   assert.match(phoneCSS, /#sessions \.session-group-status \{ gap:2px; \}/);
   assert.match(phoneCSS, /#sessions \.session-group-badge \{[^}]*font-size:9px; line-height:14px;/);
   assert.match(css, /#sessions li\.session-group-head \{[^}]*border:0; border-radius:0; background:transparent; box-shadow:none;/);
-  assert.match(css, /@media \(hover:hover\) and \(pointer:fine\) \{\s*#sessions \.session-group-new, #sessions \.session-group-menu \{ opacity:0; pointer-events:none; \}/);
-  assert.match(css, /#sessions \.session-group-head:focus-within \.session-group-new, #sessions \.session-group-head:focus-within \.session-group-menu \{ opacity:1; pointer-events:auto; \}/);
+  // Idle group actions take no width; hover, focus-within, or focus-visible restores them.
+  assert.match(css, /@media \(hover:hover\) and \(pointer:fine\) \{\s*#sessions \.session-group-new, #sessions \.session-group-menu \{[^}]*width:0;[^}]*opacity:0; pointer-events:none;/);
+  assert.match(css, /#sessions \.session-group-head:focus-within \.session-group-new, #sessions \.session-group-head:focus-within \.session-group-menu[\s\S]*?opacity:1; pointer-events:auto;/);
   assert.match(css, /#sessions \.session-group-new \{[^}]*min-width:44px;[^}]*font-size:11px;/);
   assert.match(css, /#sessions li\.session-more button \{[^}]*min-height:44px;[^}]*border:0; background:transparent;/);
 });

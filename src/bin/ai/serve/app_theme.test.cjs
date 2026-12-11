@@ -669,8 +669,8 @@ test("desktop themes share a lightly inset content width and light top separator
   }
   assert.equal(
     ruleValues(desktop, "#msgs").padding,
-    "18px 40px 56px",
-    "the left reading gutter stays put; only the right one widens to clear the scrollbar"
+    "18px 40px 24px",
+    "the left reading gutter stays put, the right one widens to clear the scrollbar, and the bottom band only separates the last row from the composer"
   );
   assert.equal(ruleValues(narrow, "#ovrwrap")["grid-template-columns"], "repeat(3,minmax(0,1fr))", "narrow desktop keeps shrinkable picker columns");
 });
@@ -897,7 +897,7 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "efbbbc8a2e89c18b4a9ffca6a7409dad6867616a823fff694c78f88e87f5ce8b",
+    "aa4c1ac277b9e81024c97a96199e0fcca21e3f06d814e6973949fd6c4290c604",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -907,7 +907,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "efbbbc8a2e89c18b4a9ffca6a7409dad6867616a823fff694c78f88e87f5ce8b",
+    "aa4c1ac277b9e81024c97a96199e0fcca21e3f06d814e6973949fd6c4290c604",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1065,15 +1065,14 @@ const restoredLightDeclarations = {
     "line-height": "1.4"
   },
   "#sessions li.cur": {
-    "background": "var(--tint-3)",
+    "background": "var(--session-selected-bg)",
     "box-shadow": "inset 3px 0 0 var(--acc)"
   },
   "#sessions li.cur:hover": {
-    "background": "var(--tint-3)",
+    "background": "var(--session-selected-bg)",
     "box-shadow": "inset 3px 0 0 var(--acc)"
   },
   "#sessions li:hover": {
-    "background-color": "var(--surface-hover)",
     "background": "var(--surface-2)"
   },
   ".modelrow:hover": {
@@ -1181,18 +1180,25 @@ test("desktop light session selection and hover restore neutral fills and readab
   const palette = { ...tokenValues(tokenBlock(PALETTES.light)), ...tokenValues(tokenBlock(PALETTES.light, desktopMediaQueries()[0].body)) };
   assert.equal(palette["--tint-3"], "rgba(46,46,46,.14)");
   assert.equal(palette["--surface-2"], "#efefef");
+  // Every palette carries its own selection fill; the light one must stay a pale
+  // surface that the row title and metadata still read against.
+  assert.equal(palette["--session-selected-bg"], "#cceee6");
+  assert.equal(palette["--session-selected-edge"], "#527b70");
+  for (const [label, token, floor] of [["title", "--fg", 7], ["metadata", "--dim", 4.5]]) {
+    assert.ok(contrast(palette[token], palette["--session-selected-bg"]) >= floor,
+      "selected row " + label + " contrast");
+  }
   for (const color of ["#f3f3f3", "#efefef", "#d7d7d7"]) {
     assert.ok(contrast(palette["--fg"], color) >= 7, "session title contrast on " + color);
     assert.ok(contrast(palette["--dim"], color) >= 7, "metadata contrast on " + color);
   }
-  assert.equal(ruleValues(style, '#sessions li.cur span[role="button"]')["font-weight"], "600");
 });
 
 test("desktop near-white changes preserve dark and warm token blocks byte for byte", () => {
   const sources = { shared: style.slice(0, style.indexOf("@media (min-width:701px)")), desktop: desktopMediaQueries()[0].body };
   const hashes = {
-    shared_dark: "12c8183613f4dce5fb703d9de5f6a6274c0ee0049d5db5f323ae239f06cc08ff",
-    shared_warm: "98d6aa190c66db657bf77a71021b2aaeec46da2b2a857fb9fe342f0b8b923a54",
+    shared_dark: "3eab95ce22939ed05f11dbf972ea07ca69b885a292103755b22895f056fb105b",
+    shared_warm: "88725eb6740f88924b518544017efb05707ca1016ffa0138c5b103680a84c3c6",
     desktop_dark: "8c298e38bc187003be269b1394f42f24d1c608a579c3b005c16be2d88c25f592",
     desktop_warm: "2d255eafaeedb07824714821d8454aa1fc03dce573baccd04ba7f305c765ed84",
   };
@@ -1211,7 +1217,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "e970112fa6754e69975638c185d3e4871cea57b54cd905575d0368f1b3f77adc",
+    "b2bf642ada4bf868cb08639964f2db1c8c6a9178dca8a0fe1b854eb4616105eb",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

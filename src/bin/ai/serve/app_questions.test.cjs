@@ -409,6 +409,19 @@ test("image side notes render guidance and image placeholders without exposing t
   assert.equal(h.scrolls[0].node.dataset.question, "[image]");
 });
 
+test("image-first side notes strip the transport envelope as well", async () => {
+  // Persisted content pushes image parts before the text part, so in real
+  // history the envelope follows the placeholder instead of leading.
+  const message = sideNote("");
+  message.content = [{ type: "image_url", image_url: { url: "(redacted)" } }, { type: "text", text: message.content }];
+  const h = harness({ messages: [message] });
+  await h.open();
+  assert.equal(h.links().length, 1);
+  assert.equal(h.links()[0].children[1].textContent, "[image]");
+  await h.tap(0);
+  assert.equal(h.scrolls[0].node.dataset.question, "[image]");
+});
+
 test("mixed navigation can page back through more than one hundred committed entries", async () => {
   const h = harness({ messages: Array.from({ length: 121 }, (_, i) => i % 2 ? sideNote("guidance " + i) : user("question " + i)) });
   await h.open();

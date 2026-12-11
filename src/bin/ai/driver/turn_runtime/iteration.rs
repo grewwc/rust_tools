@@ -1446,7 +1446,6 @@ async fn apply_request_budget(
         tools_enabled,
     )
     .await;
-    let mut verification_compacted = report.changed && report.projection_committed();
     let post_chars = crate::ai::history::messages_total_chars_pub(messages);
     attempt.finish(
         &app.session_id,
@@ -1502,7 +1501,6 @@ async fn apply_request_budget(
         .await;
         let effective = summary.effective;
         let inserted = summary.summary_inserted;
-        verification_compacted |= inserted;
         let model_called = summary.model_called;
         let candidate_history = summary.messages;
 
@@ -1617,7 +1615,6 @@ async fn apply_request_budget(
         .await;
         let effective = summary.effective;
         let inserted = summary.summary_inserted;
-        verification_compacted |= inserted;
         let model_called = summary.model_called;
         let mut candidate = summary.messages;
         active_plan.restore(&mut candidate);
@@ -1642,7 +1639,7 @@ async fn apply_request_budget(
     if report.projection_committed() {
         *persistable_context = None;
     }
-    if super::prepare::refresh_verification_reminder(app, messages, verification_compacted) {
+    if super::prepare::refresh_verification_reminder(app, messages) {
         budget = request::preview_request_budget(app, model, messages, true, tools_enabled).await;
     }
     budget
@@ -1710,7 +1707,7 @@ async fn request_model_response(
     // request about to be sent. Reclaim rewrites history mid-prefix, so it
     // runs only under token pressure (see `RECLAIM_PRESSURE_TOKENS`); the
     // model has no housekeeping protocol to follow either way.
-    super::prepare::refresh_verification_reminder(app, messages, false);
+    super::prepare::refresh_verification_reminder(app, messages);
     context_budget::ensure_active_plan(app, messages);
     let (before_budget, prepared_projection) =
         reclaim_tool_evidence_under_pressure(app, next_model, messages, !force_final_response)

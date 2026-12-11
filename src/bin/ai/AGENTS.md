@@ -29,15 +29,15 @@ Runtime-wide contracts for the `a` binary, applying to `src/bin/ai/**`.
 
 Sessions are the persistence unit; IDs are opaque names, not necessarily UUIDs,
 and the session layout is independent of cwd. The model may inspect session data
-only read-only and only through the `session` tools
-(`session_list` / `session_read` / `session_search`, loaded via `enable_tools`)
-or exact runtime-listed archive/overflow paths; `/sessions` owns lifecycle.
-Other on-disk session storage (sqlite and `.assets` files such as
-plan-state.json or side-note/checkpoint files) is not a sanctioned read path —
-`session` or dedicated tools reach it, and `history.sessions/` at the repo root
-is gitignored test data, not the store. Capability-first: a question that names
-a session id must be answered with the `session` tools — never by probing the
-filesystem or sqlite. A top-level turn referencing a UUID-shaped session id
+read-only through the `session` tools (`session_list` / `session_read` /
+`session_search`, loaded via `enable_tools`), exact runtime-listed
+archive/overflow paths, or read-only shell commands over the session store.
+`execute_command` therefore reaches another session's `.assets` files and
+database; mutating commands stay governed by the writable-root policy, and
+`/sessions` owns lifecycle. `history.sessions/` at the repo root is gitignored
+test data, not the store. Capability-first: a question that names a session id
+starts with the `session` tools; use shell reads when those tools do not expose
+the needed data. A top-level turn referencing a UUID-shaped session id
 auto-loads the `session` tools (`session_id_referenced` in
 `driver/skill_runtime.rs`); vaguer session/history references get guidance only.
 Session guidance follows the driver's prompt-residency contract.

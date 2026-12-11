@@ -61,6 +61,7 @@
   color-scheme: dark;
   --bg:#101719; --panel:#192225; --line:#303e42; --fg:#e4edef; --dim:#a0b1b5;
   --acc:#8bd5ca; --ok:#8dd5a0; --err:#ffb4ab; --mark:#f2c66d;
+  --stop:#ad574e; --on-stop:#fdf1ee;
   --session-running-fg:#a5d6ad; --session-running-bg:#36523c; --session-running-edge:#80ad89;
   --session-waiting-fg:#e9ca8e; --session-waiting-bg:#594b31; --session-waiting-edge:#bea370;
   --session-selected-bg:#2d403d; --session-selected-edge:#6b9d92;
@@ -81,6 +82,7 @@
   color-scheme: light;
   --bg:#f2f0ee; --panel:#faf9f7; --line:#e3dfdb; --fg:#202d2b; --dim:#586b66;
   --acc:#246b60; --ok:#286b3d; --err:#b53e36; --mark:#9a6b12;
+  --stop:#99463f; --on-stop:#fff5f2;
   --session-running-fg:#30633f; --session-running-bg:#dce9df; --session-running-edge:#5b7963;
   --session-waiting-fg:#795515; --session-waiting-bg:#f1e5cf; --session-waiting-edge:#896e3e;
   --session-selected-bg:#cceee6; --session-selected-edge:#527b70;
@@ -102,6 +104,7 @@
   color-scheme: light;
   --bg:#eee7da; --panel:#f7f0e4; --line:#ddd1bc; --fg:#34362d; --dim:#68695a;
   --acc:#35695d; --ok:#456b36; --err:#a83e2f; --mark:#926313;
+  --stop:#9f4e40; --on-stop:#fff6f1;
   --session-running-fg:#435f36; --session-running-bg:#e1e6d5; --session-running-edge:#637453;
   --session-waiting-fg:#76561e; --session-waiting-bg:#ebe2ce; --session-waiting-edge:#837044;
   --session-selected-bg:#f7e7c0; --session-selected-edge:#836137; --session-selected-fg:#4b351d;
@@ -179,12 +182,18 @@ button.primary { background:var(--acc); border-color:var(--acc); color:var(--on-
 /* While a turn runs the same button becomes the stop button. The square is
    drawn in CSS instead of the ⏹ character: emoji fonts render that glyph at
    different sizes and baselines per platform, which is what made the phone
-   button look off. An outlined error ring reads the same in every theme. */
+   button look off. The zero-size glyph text is still a grid item, so the
+   square is taken out of the grid flow and centered on the button box; left
+   in flow it sat a few pixels below the center. The fill stays red, at a
+   saturation that reads as a stop without the glare of the error token. */
 button.stop {
-  display:grid; place-items:center; font-size:0;
-  background:var(--surface); border:1.5px solid var(--err); color:var(--err);
+  position:relative; display:grid; place-items:center; font-size:0;
+  background:var(--stop); border-color:var(--stop); color:var(--on-stop);
 }
-button.stop::after { content:""; width:11px; height:11px; border-radius:3px; background:currentColor; }
+button.stop::after {
+  content:""; position:absolute; inset:0; margin:auto;
+  width:11px; height:11px; border-radius:2px; background:currentColor;
+}
 /* #send carries an id-level font-size on both layouts, which would otherwise
    win over button.stop and print the glyph next to the square. */
 #send.stop { font-size:0; }
@@ -1326,7 +1335,11 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #msgwrap, #ovrwrap, #sidequeue, #composer { width:96%; max-width:1280px; align-self:center; }
   /* Keep the left reading gutter fixed; the right one carries the scrollbar,
      so it takes a slightly wider step to keep text off the track. */
-  #msgs { padding:18px 40px 56px; gap:10px; }
+  /* The transcript ends just above the composer. The old 56px bottom band left a
+     dead strip under the live status row, so the pending pill floated well above
+     the input. The scroll-to-bottom button floats over content by design on
+     desktop and no longer reserves a clear lane. */
+  #msgs { padding:18px 40px 24px; gap:10px; }
   .turn { gap:8px; }
   .msg { max-width:100%; padding:8px 12px; font-size:17px; line-height:1.65; }
   /* Thinking, tool folds and task rows are reading surfaces too; keep them
@@ -1434,6 +1447,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #img { grid-area:image; background:transparent; border-color:transparent; color:var(--dim); }
   #img:hover:not(:disabled), #img:focus-visible { background:var(--surface-2); color:var(--fg); }
   #send { grid-area:send; }
+  #send.stop::after { width:12px; height:12px; border-radius:2px; }
   #sidenote.show {
     grid-area:sidenote; display:inline-flex; align-items:center; justify-content:center;
     height:36px; padding:0 8px; gap:4px; border-color:var(--acc-line-soft);
@@ -1603,6 +1617,8 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #sidenote svg { width:15px; height:15px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; }
   #send { grid-area:send; justify-self:end; box-shadow:0 4px 14px var(--acc-shadow); }
   #send.stop { box-shadow:none; }
+  /* The phone button is the largest one, so the stop square scales with it. */
+  #send.stop::after { width:14px; height:14px; border-radius:3px; }
   #conn.open { flex-wrap:wrap; }
   #conn.open input { flex:1 1 100%; padding:10px 8px; }
   #conn.open #save { flex:1; min-height:44px; }
@@ -7842,9 +7858,11 @@ function sideNoteInfo(message) {
   return { from: match[1] };
 }
 function sideNoteText(message) {
-  return textOf(message.content, true).replace(
-    /^\[side-note from=.*? ts=\d+\] Live guidance \(side-note\) from [^\n]*\r?\n\r?\n/, ""
-  ).trim();
+  // An image part can precede the envelope as its own `[image: ...]`
+  // placeholder line; keep the placeholder and strip only the envelope.
+  return textOf(message.content, true)
+    .replace(/^([\s\S]*?)\[side-note from=.*? ts=\d+\] Live guidance \(side-note\) from [^\n]*\r?\n\r?\n/, "$1")
+    .trim();
 }
 // History is the only durable trace of a turn that died with the server. Tool
 // rows may trail the user message, so look back past them; a synthetic image
@@ -8820,7 +8838,8 @@ function planCountsMatch(rows, counts) {
 function planStepInputOf(args) {
   if (!Array.isArray(args.steps) || !args.steps.length || args.steps.length > 20) return null;
   if (args.steps.some((step) => !step || !Number.isSafeInteger(step.step) || step.step < 0 || typeof step.action !== "string"
-    || (step.tool !== undefined && typeof step.tool !== "string") || (step.reason !== undefined && typeof step.reason !== "string"))) return null;
+    || (step.tool !== undefined && typeof step.tool !== "string") || (step.reason !== undefined && typeof step.reason !== "string")
+    || (step.acceptance !== undefined && typeof step.acceptance !== "string"))) return null;
   return args.steps.map((step) => ({ ...step, tool: step.tool ?? "unspecified", reason: step.reason || "" }));
 }
 // Exact argument prose establishes boundaries even when actions and reasons
@@ -8866,9 +8885,12 @@ function exactPlanStepsOf(body, steps) {
 function loosePlanStepsOf(body, args = {}) {
   const token = "\u0000plan-note\u0000";
   if (body.includes(token)) return null;
-  const note = typeof args.note === "string" ? args.note.trim() : "";
-  const knownSuffix = PLAN_STEP_STATES.includes(args.status) ? planSuffixOf(args.status, note) : "";
-  if (note && knownSuffix) body = body.split(knownSuffix).join(planSuffixOf(args.status, token));
+  const updates = Array.isArray(args.updates) ? args.updates : [args];
+  const notes = updates.map((update, index) => ({ ...update, text: typeof update.note === "string" ? update.note.trim() : "", token: token + index + "\u0000" }));
+  for (const update of [...notes].sort((a, b) => b.text.length - a.text.length)) {
+    const suffix = update.text && PLAN_STEP_STATES.includes(update.status) ? planSuffixOf(update.status, update.text) : "";
+    if (suffix) body = body.split(suffix).join(planSuffixOf(update.status, update.token));
+  }
   const rows = [];
   let current = null;
   for (const line of body.split("\n")) {
@@ -8878,17 +8900,18 @@ function loosePlanStepsOf(body, args = {}) {
       const step = Number(head[1]);
       if (!Number.isSafeInteger(step)) return null;
       let action = head[3], state;
+      const update = notes.find((update) => update.step === step);
       const suffix = / \((running|done|failed|skipped)(?:, note: (.*))?\)$/.exec(action);
       // Reject unfinished annotations before their continuations can become
       // reason fields. Exact argument-backed notes were protected above.
       if (!suffix && / \((?:running|done|failed|skipped)(?:, note:.*)?$/.test(action)) return null;
-      if (step === args.step && PLAN_STEP_STATES.includes(args.status) && typeof args.note === "string") {
-        const suffix = planSuffixOf(args.status, note ? token : "");
+      if (update && PLAN_STEP_STATES.includes(update.status) && typeof update.note === "string") {
+        const suffix = planSuffixOf(update.status, update.text ? update.token : "");
         if (suffix && !action.endsWith(suffix)) return null;
         if (suffix) action = action.slice(0, -suffix.length);
-        state = { status: args.status, note };
+        state = { status: update.status, note: update.text };
       } else {
-        state = suffix ? { status: suffix[1], note: suffix[2] === token ? note : suffix[2] || "" } : { status: "pending", note: "" };
+        state = suffix ? { status: suffix[1], note: notes.find((update) => update.token === suffix[2])?.text ?? suffix[2] ?? "" } : { status: "pending", note: "" };
         if (suffix) action = action.slice(0, suffix.index);
       }
       current = { step, tool: head[2], action, reason: "", ...state };
@@ -8909,20 +8932,35 @@ function projectPlanTool(call, output, options = {}) {
   const name = call?.function?.name;
   if (!PLAN_RESULT_TOOLS.has(name)) return null;
   const args = toolArgsOf(call), input = planStepInputOf(args);
+  const batch = name === "plan_update" && Object.prototype.hasOwnProperty.call(args, "updates") && args.updates != null;
+  const updates = batch ? args.updates : [args];
   const raw = typeof output === "string" ? output : "";
   const truncated = options.outputTruncated === true || options.argumentsTruncated === true || options.historyCapped === true;
-  const result = { title: name === "plan" ? "Plan" : "Plan update", summary: "", state: "attention", counts: null,
+  const result = { title: name === "plan" ? "Plan" : batch ? "Plan batch update" : "Plan update", summary: "", state: "attention", counts: null,
     steps: [], failed: [], remaining: [], hero: null, warnings: [], message: "", truncated, fallback: false };
   const fallback = (message, state = "attention") => ({ ...result, state, counts: null, steps: [], failed: [], remaining: [], hero: null,
     noneRemaining: false, fallback: true, message });
   if (options.interrupted) return fallback("Plan tool " + options.interrupted + ".");
+  const validVerification = (value) => value && typeof value === "object" && !Array.isArray(value)
+    && ["unverified", "partial", "verified", "not_applicable"].includes(value.status)
+    && Object.keys(value).every((key) => ["status", "evidence", "gap"].includes(key))
+    && ["evidence", "gap"].every((key) => value[key] == null || typeof value[key] === "string");
+  if (batch && (!Array.isArray(updates) || !updates.length || updates.length > 20
+    || ["step", "status", "note", "verification"].some((key) => Object.prototype.hasOwnProperty.call(args, key) && args[key] != null)
+    || updates.some((update) => !update || !Number.isSafeInteger(update.step) || update.step < 0 || !PLAN_STEP_STATES.includes(update.status)
+      || (update.note != null && typeof update.note !== "string") || (update.verification != null && !validVerification(update.verification)))
+    || new Set(updates.map((update) => update.step)).size !== updates.length)) return fallback("Plan batch arguments could not be read reliably.");
+  if (!batch && name === "plan_update" && args.verification != null && !validVerification(args.verification)) {
+    return fallback("Plan verification arguments could not be read reliably.");
+  }
   if (options.started) {
     result.state = "preparing";
     result.summary = typeof args.summary === "string" ? args.summary : "";
     if (name === "plan" && input) {
       result.steps = input.map((step) => ({ ...step, status: "pending", note: "" }));
       if (!truncated) result.counts = { total: input.length, done: 0, running: 0, failed: 0, skipped: 0, pending: input.length };
-    } else result.message = Number.isSafeInteger(args.step) ? "Updating step " + args.step + " · waiting for the result." : "Waiting for the plan result.";
+    } else result.message = batch ? "Updating " + updates.length + " steps · waiting for the result."
+      : Number.isSafeInteger(args.step) ? "Updating step " + args.step + " · waiting for the result." : "Waiting for the plan result.";
     return result;
   }
   if (/^(?:Error:|Step \d+ not found in the active plan\.|No active plan in this session)/.test(raw.trimStart()) || options.ok === false) {
@@ -8930,6 +8968,41 @@ function projectPlanTool(call, output, options = {}) {
   }
   try {
     let body = raw.trim();
+    const token = "\u0000update-note\u0000";
+    if (body.includes(token)) return fallback("Plan details are available in Raw.");
+    const protectedNotes = name === "plan_update" ? updates.map((update, index) => ({ ...update,
+      text: typeof update.note === "string" ? update.note.trim() : "", token: token + index + "\u0000" })) : [];
+    const restoreNotes = (text) => {
+      for (const update of protectedNotes) text = text.split(update.token).join(update.text);
+      return text;
+    };
+    let metadata = [];
+    const metadataPrefix = "Plan metadata (caller-reported): ";
+    const readMetadata = (line) => {
+      metadata = JSON.parse(line.slice(metadataPrefix.length));
+      if (!Array.isArray(metadata) || !metadata.length || metadata.length > 20
+        || metadata.some((entry) => !entry || !Number.isSafeInteger(entry.step) || entry.step < 0
+          || Object.keys(entry).some((key) => !["step", "acceptance", "verification"].includes(key))
+          || (entry.acceptance != null && typeof entry.acceptance !== "string")
+          || (entry.verification != null && !validVerification(entry.verification)))
+        || new Set(metadata.map((entry) => entry.step)).size !== metadata.length) throw new Error("invalid metadata");
+    };
+    // Keep the JSON tail outside prose rewriting so note suffixes inside
+    // metadata strings cannot acquire literal placeholder characters.
+    if (name === "plan_update") {
+      const line = body.slice(body.lastIndexOf("\n") + 1);
+      // A metadata-looking final line can still belong to a complete note
+      // annotation rather than a JSON tail, including legacy results.
+      const endsInNote = protectedNotes.some((update) => update.text && PLAN_STEP_STATES.includes(update.status)
+        && body.endsWith(planSuffixOf(update.status, update.text)));
+      if (line.startsWith(metadataPrefix) && !endsInNote) { readMetadata(line); body = body.slice(0, body.length - line.length).trimEnd(); }
+    }
+    // Protect complete argument-backed notes before prose protocol boundaries
+    // can be mistaken for lines inside a note.
+    for (const update of [...protectedNotes].sort((a, b) => b.text.length - a.text.length)) {
+      const suffix = update.text && PLAN_STEP_STATES.includes(update.status) ? planSuffixOf(update.status, update.text) : "";
+      if (suffix) body = body.split(suffix).join(planSuffixOf(update.status, update.token));
+    }
     while (body.startsWith("Warning:")) {
       const end = body.indexOf("\n");
       if (end < 0) return fallback(body);
@@ -8940,7 +9013,7 @@ function projectPlanTool(call, output, options = {}) {
       if (!body.startsWith(prefix)) return fallback("Plan prose could not be matched to its arguments.");
       result.summary = args.summary; body = body.slice(prefix.length).trimStart();
     } else if (body.startsWith("Plan: ")) {
-      const end = /\n(?=(?:[ \t]*(?:\|\|[ \t]*)?Step \d+\.|Progress:))/.exec(body);
+      const end = /\n(?=(?:[ \t]*(?:\|\|[ \t]*)?Step \d+\.|Progress:|Batch update:))/.exec(body);
       if (!end) return fallback("Plan details are available in Raw.");
       result.summary = body.slice(6, end.index); body = body.slice(end.index + 1);
     }
@@ -8949,6 +9022,13 @@ function projectPlanTool(call, output, options = {}) {
       if (!footer) return fallback("Plan details are available in Raw.");
       const total = Number(footer[1]);
       const trailing = body.slice(footer.index);
+      const trailingLines = trailing.trim().split("\n");
+      const metadataLines = trailingLines.filter((line) => line.startsWith(metadataPrefix));
+      if (metadataLines.length > 1) return fallback("Plan metadata could not be read reliably.");
+      if (trailingLines.slice(2).some((line) => line.trim() && !line.startsWith("Warning:") && !line.startsWith(metadataPrefix))) {
+        return fallback("Plan footer could not be read reliably.");
+      }
+      if (metadataLines.length) readMetadata(metadataLines[0]);
       result.warnings.push(...trailing.split("\n").filter((line) => line.startsWith("Warning:")));
       body = body.slice(0, footer.index);
       if (body.startsWith("Progress:")) {
@@ -8968,12 +9048,12 @@ function projectPlanTool(call, output, options = {}) {
       } else if (result.counts.total !== total || !planCountsMatch(rows, result.counts)) return fallback("Plan counts do not match the listed steps.");
       result.counts.pending = rows.filter((row) => row.status === "pending").length;
     } else {
-      // Protect an exact update note before locating structural group markers.
-      const token = "\u0000update-note\u0000";
-      if (body.includes(token)) return fallback("Plan details are available in Raw.");
-      const note = typeof args.note === "string" ? args.note.trim() : "";
-      const suffix = note && PLAN_STEP_STATES.includes(args.status) ? planSuffixOf(args.status, note) : "";
-      if (suffix) body = body.split(suffix).join(planSuffixOf(args.status, token));
+      if (body.startsWith("Batch update:")) {
+        const prefix = "Batch update: " + updates.length + " steps.\n";
+        if (!batch) return fallback("Plan batch details could not be matched to its arguments.");
+        if (!body.startsWith(prefix)) return fallback("Plan batch details could not be matched to its arguments.");
+        body = body.slice(prefix.length);
+      }
       const progress = [...body.matchAll(/^Progress: [^\n]*$/gm)];
       if (progress.length !== 1 || !(result.counts = planProgressOf(progress[0][0]))) return fallback("Plan progress could not be read reliably.");
       const before = body.slice(0, progress[0].index);
@@ -8983,9 +9063,13 @@ function projectPlanTool(call, output, options = {}) {
         || markers.filter((match) => match[1] === "Failed steps:").length > 1 || after.slice(0, markers[0].index).trim()) {
         return fallback("Plan groups could not be read reliably.");
       }
-      const parse = (text) => loosePlanStepsOf(text.split(token).join(note), args);
+      const parse = (text) => loosePlanStepsOf(restoreNotes(text), args);
       const changed = parse(before);
-      if (!changed || changed.length > 1 || changed.some((row) => !["done", "skipped"].includes(row.status) || !result.counts[row.status])) {
+      if (!changed || changed.some((row) => !["done", "skipped"].includes(row.status) || !result.counts[row.status])
+        || ["done", "skipped"].some((status) => changed.filter((row) => row.status === status).length > result.counts[status])
+        || changed.some((row) => !updates.some((update) => update.step === row.step && update.status === row.status)
+          && !metadata.some((entry) => entry.step === row.step && typeof entry.verification?.gap === "string" && entry.verification.gap.trim()))
+        || (!batch && !Number.isSafeInteger(args.step) && changed.length > 1)) {
         return fallback("Plan update details are available in Raw.");
       }
       for (const [index, marker] of markers.entries()) {
@@ -9001,14 +9085,30 @@ function projectPlanTool(call, output, options = {}) {
         return fallback("Plan counts do not match the listed steps.");
       }
       const rows = [...changed, ...result.failed, ...result.remaining];
-      if (Number.isSafeInteger(args.step) && PLAN_STEP_STATES.includes(args.status)) {
-        const matches = rows.filter((row) => row.step === args.step);
-        if (matches.length !== 1 || matches[0].status !== args.status) return fallback("The changed step could not be identified reliably.");
-        result.hero = matches[0];
-      } else result.hero = changed[0] || null;
+      if (new Set(rows.map((row) => row.step)).size !== rows.length) return fallback("Plan step boundaries could not be read reliably.");
+      const heroes = [];
+      for (const update of updates) if (Number.isSafeInteger(update.step) && PLAN_STEP_STATES.includes(update.status)) {
+        const matches = rows.filter((row) => row.step === update.step);
+        if (matches.length !== 1 || matches[0].status !== update.status) return fallback("The changed step could not be identified reliably.");
+        heroes.push(matches[0]);
+      }
+      result.hero = heroes[0] || changed[0] || null;
+      result.steps = [...heroes.slice(1), ...changed.filter((row) => !heroes.includes(row) && row !== result.hero)];
       result.failed = result.failed.filter((row) => row !== result.hero);
       result.remaining = result.remaining.filter((row) => row !== result.hero);
+      result.failed = result.failed.filter((row) => !result.steps.includes(row));
+      result.remaining = result.remaining.filter((row) => !result.steps.includes(row));
     }
+    const rows = [result.hero, ...result.steps, ...result.failed, ...result.remaining].filter(Boolean);
+    for (const entry of metadata) {
+      const matches = rows.filter((row) => row.step === entry.step);
+      if (matches.length !== 1) return fallback("Plan metadata could not be matched to a step.");
+      const spec = input?.find((step) => step.step === entry.step);
+      if (name === "plan" && spec && (spec.acceptance ?? null) !== (entry.acceptance ?? null)) return fallback("Plan acceptance could not be matched to its arguments.");
+      Object.assign(matches[0], { acceptance: entry.acceptance, verification: entry.verification });
+    }
+    result.summary = restoreNotes(result.summary);
+    result.warnings = result.warnings.map(restoreNotes);
     const counts = result.counts;
     result.state = counts.failed ? "failed" : counts.running ? "running" : result.warnings.length ? "attention"
       : counts.done + counts.skipped === counts.total ? "done" : "pending";
@@ -9080,7 +9180,19 @@ function renderPlanToolResult(fold, result) {
     node("div", "plan-step-action", row.action, content);
     if (row.note) node("div", "plan-step-note", row.note, content);
     if (row.reason && ["running", "failed"].includes(row.status)) node("div", "plan-step-reason", "Reason: " + row.reason, content);
+    if (row.acceptance || row.verification) {
+      const metadata = node("div", "plan-step-metadata plan-step-note", undefined, content);
+      if (row.acceptance) node("div", "plan-step-acceptance", "Acceptance (caller-reported): " + row.acceptance, metadata);
+      if (row.verification) {
+        node("div", "plan-step-verification", "Verification (caller-reported): " + row.verification.status, metadata);
+        if (row.verification.evidence) node("div", "plan-step-evidence", "Evidence (caller-reported): " + row.verification.evidence, metadata);
+        if (row.verification.gap) node("div", "plan-step-gap", "Verification gap (caller-reported): " + row.verification.gap, metadata);
+      }
+    }
   };
+  if ([result.hero, ...result.steps, ...result.failed, ...result.remaining].some((row) => row?.verification)) {
+    node("div", "plan-hint", "Execution status is separate from caller-reported verification.", card);
+  }
   if (result.hero) step(result.hero, card, true);
   for (const warning of result.warnings) node("div", "plan-warning", warning, card);
   for (const row of result.steps) step(row, card);
@@ -9755,6 +9867,28 @@ function executionFoldKey(parent, key, scope = parent._executionFoldScope) {
 
 // Group original cards, never copies or history records. Restoring their exact
 // slots keeps canonical row reconciliation and live insertion anchors intact.
+// Every card carries its canonical index, so a group belongs ahead of the first
+// sibling that sits later in the same run. A continued group can absorb cards
+// from another scope after a newer reply was appended behind it; re-anchoring
+// moves only the box, never the cards or their order.
+function anchorExecutionGroups(scope) {
+  const runIndex = (node) => {
+    const own = Number(node.dataset?.canonicalIndex);
+    if (Number.isFinite(own)) return own;
+    if (!node.querySelectorAll) return null;
+    const found = Array.from(node.querySelectorAll("[data-canonical-index]"))
+      .map((child) => Number(child.dataset.canonicalIndex))
+      .filter((value) => Number.isFinite(value));
+    return found.length ? Math.min(...found) : null;
+  };
+  const items = Array.from(scope.children || []).map((node) => ({ node, min: runIndex(node) }));
+  for (const item of items) {
+    if (!item.node.classList?.contains("execution-group") || item.min === null) continue;
+    const later = items.find((entry) => entry.node !== item.node && entry.min !== null && entry.min > item.min);
+    if (later && item.node.nextElementSibling !== later.node) scope.insertBefore(item.node, later.node);
+  }
+  for (const item of items) if (item.node.children?.length) anchorExecutionGroups(item.node);
+}
 function executionGroupsFor(parent, stored = false) {
   const generation = parent._transcriptGeneration || 0;
   if (parent._executionGroups?.generation === generation) return parent._executionGroups;
@@ -9835,7 +9969,8 @@ function executionGroupsFor(parent, stored = false) {
     return body?.children.length ? { box, body } : null;
   };
   const continuationTarget = () => {
-    if (stored || !parent.classList?.contains("recovered")) return null;
+    const live = parent.classList?.contains("turn") && !parent.dataset?.canonicalKey;
+    if (stored || (!parent.classList?.contains("recovered") && !live)) return null;
     let previous = parent.previousElementSibling;
     while (previous) {
       // Hidden replay rows and wrappers whose only card a group swallowed are
@@ -9851,7 +9986,8 @@ function executionGroupsFor(parent, stored = false) {
     }
     return null;
   };
-  const sync = (latestProgress = null) => {
+    const sync = (latestProgress = null) => {
+      if (typeof diagRecordLayout === "function") diagRecordLayout("pre-sync");
     if (!current()) return;
     const target = continuationTarget();
     const priorTarget = continuation?.box || null;
@@ -9868,6 +10004,14 @@ function executionGroupsFor(parent, stored = false) {
     // Borrowed cards stay logically at the start of the recovered turn even
     // though they currently sit in the shared group outside this box.
     if (carried) units.push(...carried.nodes);
+    // A fold run ends at a rendered record, never at layout chrome. A status row
+    // or a wrapper renders nothing of its own, so treating it as a separator
+    // left two adjacent "Completed execution" groups mounted side by side until
+    // the next full rebuild replaced the tree.
+    const records = (node) => node.dataset?.canonicalIdentity !== undefined
+      || node.classList.contains("msg") || node.classList.contains("side-note")
+      || node.classList.contains("pending") || node.classList.contains("question-link")
+      || node._executionState !== undefined || node.dataset?.executionState !== undefined;
     const visit = (owner) => {
       for (const node of Array.from(owner.children)) {
         // Hidden replay answers stay mounted for history reconciliation, but
@@ -9877,7 +10021,15 @@ function executionGroupsFor(parent, stored = false) {
           visit(node.querySelector(".execution-items"));
         } else if (node.classList.contains("turn") && (!stored || node.dataset.canonicalKey !== undefined)) {
           visit(node);
-        } else units.push(node);
+        } else if (node.classList.contains("turn")) {
+          // A turn this view does not fold through still separates runs, but an
+          // emptied wrapper holds nothing and renders nothing.
+          if (node.children.length) units.push(node);
+        } else if (records(node)) {
+          units.push(node);
+        } else if (node.children.length) {
+          visit(node);
+        }
       }
     };
     visit(parent);
@@ -9922,6 +10074,7 @@ function executionGroupsFor(parent, stored = false) {
     if (plan.length === lastPlan.length && plan.every((item, i) => item.node === lastPlan[i].node && item.fold === lastPlan[i].fold)
       && (target?.box || null) === priorTarget) {
       if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
+      anchorExecutionGroups(parent);
       return;
     }
     // Eligibility is a property of the tree before restore() re-homes grouped
@@ -10020,6 +10173,7 @@ function executionGroupsFor(parent, stored = false) {
     folds = used;
     for (const wrapper of wrappers) if (!wrapper.children.length) wrapper.classList.add("execution-empty");
     lastPlan = plan;
+    anchorExecutionGroups(parent);
     if (selected) selection.setBaseAndExtent(selected.anchorNode, selected.anchorOffset, selected.focusNode, selected.focusOffset);
     // Compensate a real collapse in the same paint. Repeated progress updates
     // leave the tree and scroll position untouched, including open disclosures.
@@ -10049,9 +10203,13 @@ function executionGroupsFor(parent, stored = false) {
 // transcript group, then move the turn's own group into that same body. Runs
 // at the end of every execution sync, so no caller needs its own merge.
 function coalesceExecutionSeam(scope) {
-  const recoveredView = scope?.classList?.contains("recovered") ? scope : null;
-  const root = recoveredView?.parentNode || $("msgs");
-  const box = recoveredView || (root?.lastElementChild?.classList?.contains("recovered") ? root.lastElementChild : null);
+  // History refreshes can leave either a recovered feed or the original live
+  // turn after the canonical rows. Both must share one latest-card boundary.
+  const transient = (node) => node?.classList?.contains("recovered")
+    || (node?.classList?.contains("turn") && !node.dataset?.canonicalKey);
+  const view = transient(scope) ? scope : null;
+  const root = view?.parentNode || $("msgs");
+  const box = view || (transient(root?.lastElementChild) ? root.lastElementChild : null);
   if (!box || box.parentNode !== root) return;
   const stored = executionGroupsFor(root, true);
   const recovered = executionGroupsFor(box);
@@ -10085,8 +10243,13 @@ function coalesceExecutionSeam(scope) {
     if (nested) {
       if (bodyOf(nested)?.children.length) { storedGroup = nested; break; }
     }
-    if (!settled(cursor)) return;
-    tail.unshift(cursor);
+    // A canonical assistant reasoning row wraps its card in a turn. Only a
+    // single settled card can cross the seam; prose or errors remain barriers.
+    const cards = cursor.classList.contains("turn")
+      ? Array.from(cursor.children).filter((node) => !node.hidden && !node.classList.contains("execution-empty"))
+      : [cursor];
+    if (cards.length !== 1 || !settled(cards[0])) return;
+    tail.unshift(cards[0]);
     cursor = cursor.previousElementSibling;
   }
   if (!storedGroup) return;
@@ -10096,16 +10259,26 @@ function coalesceExecutionSeam(scope) {
     if (recoveredGroup) break;
   }
   const items = bodyOf(recoveredGroup), storedBody = bodyOf(storedGroup);
-  if (!items || !storedBody) return;
+  if (!storedBody) return;
+  // Even one new card advances the execution tail. Waiting for this view to
+  // have its own group leaves the last stored card exposed beside its newer
+  // recovered counterpart after a reconnect. An empty/status-only view does
+  // not advance the tail.
+  if (!items && !Array.from(box.children).some((node) => !node.hidden
+      && !node.classList.contains("pending") && !node.classList.contains("execution-empty"))) return;
   // Remember the places before moving: the stored pass owns the absorbed tail,
   // the recovered pass owns the cards it folded, and both restore() paths must
   // be able to put them back before this group is replaced.
   stored.adopt(tail);
-  const moved = Array.from(items.children);
+  const moved = Array.from(items?.children || []);
   recovered.borrow(moved);
-  for (const node of tail) storedBody.appendChild(node);
+  for (const node of tail) {
+    const home = node.parentNode;
+    storedBody.appendChild(node);
+    if (home?.classList?.contains("turn") && !home.children.length) home.classList.add("execution-empty");
+  }
   for (const node of moved) storedBody.appendChild(node);
-  recoveredGroup.remove();
+  recoveredGroup?.remove();
   storedGroup.querySelector("summary").textContent = "Completed execution · " + storedBody.children.length;
 }
 function completeExecution(fold, parent) {
@@ -10417,6 +10590,12 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
       phase = reason;
       waiting = false;
       groups.sync();
+      // Records flattened out of a turn live at the transcript root; syncing
+      // only this box would leave those runs ungrouped until the next history
+      // load, which is the multi-header intermediate state.
+      if (typeof executionGroupsFor === "function" && typeof $ === "function" && $("msgs")) {
+        executionGroupsFor($("msgs"), true).sync();
+      }
     },
     remove() { closed = true; updateExecutionModel({ kind: "remove", owner }); },
   };
@@ -13906,20 +14085,20 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
   }
   if ($("sessmarkfilter")) $("sessmarkfilter").hidden = isPhoneLayout();
   const ul = $("sesslist");
-  const scrollTop = preserveScroll && ul.children.length ? ul.scrollTop : 0;
-  syncSessionActivityItems(items);
-  sessionActivityRows.clear();
-  sessionGroupHeaders.clear();
-  ul.textContent = "";
   const entries = [];
+  // Group headers show page loading and retry state that entries alone do not
+  // carry, so the reuse key records it whenever the grouped branch runs.
+  let groupPagesKey = null;
   if (q || !grouped) entries.push(...shown.map((s) => ({ s })));
   else if (shown.length || (!markedOnly && !sessArchivedOnly)) {
+    groupPagesKey = [];
     const buckets = new Map([...orderedSessionGroups().filter(sessionGroupVisible).map((group) => [group.id, { group, items: [] }]), [null, { group: null, items: [] }]]);
     for (const s of shown) buckets.get(sessionGroupId(s))?.items.push(s);
     const assignedGroups = new Set(Object.values(sessionGroupAssignments));
     for (const [groupId, bucket] of buckets) {
       const page = sessionGroupPages.get(sessionGroupPageKey(groupId));
       const pageBusy = !!page && (page.loading || !!page.error);
+      groupPagesKey.push([groupId, pageBusy, !!page?.error]);
       // Assignments prove a group has sessions even when they are all older
       // than the loaded global window, so keep its header discoverable and
       // let the header's pager fetch them.
@@ -13930,6 +14109,23 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
       if (!markedOnly && !sessArchivedOnly && sessionGroupPageRevealed(groupId)) entries.push({ pageControl: true, groupId });
     }
   }
+  // Rows, group headers, pager controls and empty states are all rebuilt from
+  // these entries on every refresh, so an unchanged snapshot can keep the
+  // mounted list. Activity badges repaint through their own poll path.
+  const renderKey = JSON.stringify([entries, groupPagesKey, q, markedOnly, searchResults, sessionsSearching, sessionsHasMore, sessionsTotal, sessionId, errText || "", isPhoneLayout(), grouped, sessionArchiveFilter()]);
+  if (ul._renderKey === renderKey) {
+    const total = sessionListTotal(globalItems, sessionsTotal);
+    $("sesscount").textContent = (searchResults || markedOnly) && sessionsSearching && sessionsTotal === null
+      ? "searching sessions…" : sessionListCountText(q, shown, globalItems, total, markedOnly, searchResults);
+    $("sesscount").title = $("sesscount").textContent;
+    if (followNewest) ul.scrollTop = 0;
+    return;
+  }
+  const scrollTop = preserveScroll && ul.children.length ? ul.scrollTop : 0;
+  syncSessionActivityItems(items);
+  sessionActivityRows.clear();
+  sessionGroupHeaders.clear();
+  ul.textContent = "";
   for (const entry of entries) {
     if (entry.pageControl) { appendSessionGroupPageControl(ul, entry.groupId); continue; }
     if (!entry.s) { appendSessionGroupHeader(ul, entry.group, entry.items); continue; }
@@ -14116,6 +14312,7 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
   $("sesscount").title = $("sesscount").textContent;
   if (followNewest) ul.scrollTop = 0;
   else ul.scrollTop = scrollTop;
+  ul._renderKey = renderKey;
 }
 function selectSessionListItem(s) {
   const picked = s.id !== sessionId;
@@ -14676,13 +14873,18 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     const persisted = typeof value === "string" ? value.trim() : "";
     if (!persisted || persisted.startsWith("runtime-origin:")) return "";
     if (!persisted.startsWith(encryptedReplayPrefix)) return persisted;
-    // Replay state stays on the canonical message. Only typed plaintext
-    // summaries belong in the history fold and its token/rate metadata.
+    // Replay state stays on the canonical message. Typed plaintext reasoning
+    // or summaries belong in the history fold and its token/rate metadata.
     try {
       const payload = JSON.parse(persisted.slice(encryptedReplayPrefix.length));
       if (!Array.isArray(payload?.items)) return "";
-      return payload.items.flatMap((item) => item?.type === "reasoning" && Array.isArray(item.summary) ? item.summary : [])
-        .filter((part) => part?.type === "summary_text" && typeof part.text === "string")
+      return payload.items.flatMap((item) => {
+        if (item?.type !== "reasoning") return [];
+        const plaintext = (Array.isArray(item.content) ? item.content : [])
+          .filter((part) => part?.type === "reasoning_text" && typeof part.text === "string" && part.text.trim());
+        return plaintext.length ? plaintext : Array.isArray(item.summary) ? item.summary : [];
+      })
+        .filter((part) => (part?.type === "reasoning_text" || part?.type === "summary_text") && typeof part.text === "string")
         .map((part) => part.text.trim()).filter(Boolean).join("\n\n");
     } catch { return ""; }
   }
@@ -14956,15 +15158,37 @@ function attachLiveBox() {
   if (box === staleBox) return;
   const displayed = displayedExecutionState();
   removeTranscriptPlaceholder(root);
-  root.appendChild(box);
-  // A recovered turn can be detached while history rebuilds the prefix group,
+  // A mounted turn already has its transcript position. Moving it to the end
+  // on each refresh would put its older output below a later user input.
+  if (box.parentNode !== root) {
+    // A detached turn box keeps its transcript position: insert it before the
+    // first index-bearing node that comes after it. Appending instead would put
+    // this turn's cards under a later user input. Nodes without a canonical
+    // index (pending rows) are not order anchors.
+    const indexOf = (node) => {
+      const own = node?.dataset?.canonicalIndex ?? node?.firstElementChild?.dataset?.canonicalIndex;
+      return own != null && own !== "" ? Number(own) : null;
+    };
+    const own = indexOf(box);
+    const next = own === null || !Number.isFinite(own) ? null : [...root.children].find((node) => {
+      if (node === box) return false;
+      const index = indexOf(node);
+      return index !== null && Number.isFinite(index) && index > own;
+    });
+    if (next) root.insertBefore(box, next); else root.appendChild(box);
+  }
+  // A live or recovered turn can be detached while history rebuilds the prefix group,
   // which takes its borrowed cards down with the old group. Put them back in
   // the box before remounting producers, then re-resolve the seam now that the
   // box follows the rebuilt history again.
-  const recovered = box.classList?.contains("recovered") ? executionGroupsFor(box) : null;
-  recovered?.restore();
+  const liveGroups = executionGroupsFor(box);
+  liveGroups.restore();
   restoreDisplayedSources(box);
-  recovered?.sync();
+  liveGroups.sync();
+  // A newly mounted turn is this transcript's newest block. Folding it here
+  // settles every older block on the notification that a new block arrived,
+  // instead of waiting for the next unrelated event to re-sync the transcript.
+  executionGroupsFor(root, true).sync();
   const next = displayedExecutionState();
   if (displayed.sessionId !== sessionId || displayed.base !== executionBase()
       || displayed.taskBusy !== next.taskBusy || displayed.taskStates.size !== next.taskStates.size
@@ -14978,9 +15202,40 @@ function attachPendingInputs(root) {
   if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).restore();
   // Each refresh resolves the owning turn before the DOM rows are reconciled.
   const rows = new Map(Array.from(root.children).map((node) => [node.dataset?.canonicalKey, node]));
+  const rowIndex = (node) => [node, ...(node.querySelectorAll?.("[data-canonical-index]") || [])]
+    .map((entry) => Number(entry.dataset?.canonicalIndex))
+    .filter((index) => Number.isFinite(index))
+    .reduce((min, index) => Math.min(min, index), Infinity);
   for (const input of pending) {
     const anchor = input.beforeKey ? rows.get(input.beforeKey) : null;
-    root.insertBefore(input.row, anchor || null);
+    // A completed execution folds its rows into one group, so the anchor row
+    // is no longer a direct child. Appending would surface later output above
+    // this input; park it after the group that swallowed the anchor instead.
+    let buried = null;
+    if (!anchor && input.beforeKey) {
+      buried = Array.from(root.querySelectorAll("[data-canonical-key]"))
+        .find((node) => node.dataset.canonicalKey === input.beforeKey) || null;
+      while (buried && buried.parentNode !== root) buried = buried.parentNode;
+    }
+    // Keys can miss after a rewrite or a window shift while the rows are still
+    // mounted. The previous turn's last row bounds this input: everything
+    // after it belongs to the input's own turn and must follow the row.
+    let before = null;
+    if (!anchor && !buried && Number.isFinite(input.afterHistoryIndex)) {
+      const boundary = input.afterHistoryIndex + 1;
+      before = Array.from(root.children)
+        .find((node) => {
+          const index = rowIndex(node);
+          return node !== input.row && Number.isFinite(index) && index >= boundary;
+        }) || null;
+    }
+    // attachLiveBox re-appends the live box right after this pass. A pending
+    // input predates every row that box renders (it is the request that
+    // started the turn), so keep it explicitly before the box: parking it
+    // after the box would be undone by the append and could move it ahead of
+    // rows that followed the box.
+    const liveBox = turns.get(sessionId)?.box || (eventSession === sessionId ? recoveredView?.box : null);
+    root.insertBefore(input.row, anchor || (buried === liveBox ? buried : buried?.nextSibling) || before || null);
   }
 }
 // `/skills <name>...` (also `:skills`, `/skill`) in the composer is a runtime
@@ -17521,9 +17776,17 @@ function* dispatchComposerCommands() {
 }
 function pendingInputAnchor(root) {
   if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).restore();
-  const previous = Array.from(root.children).findLast((node) => node.dataset?.canonicalIdentity);
+  // The newest mounted row is the one with the highest canonical index, not
+  // necessarily the last child: a late history refresh can append an older row
+  // after a newer one, and a submission boundary taken from that child would
+  // sit behind rows that predate the input.
+  let previous = null, previousIndex = -Infinity;
+  for (const node of root.children) {
+    const index = Number(node.dataset?.canonicalIndex);
+    if (node.dataset?.canonicalIdentity && index >= previousIndex) { previous = node; previousIndex = index; }
+  }
   if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).sync();
-  return { afterHistoryKey: previous?.dataset.canonicalIdentity || "", afterHistoryIndex: Number(previous?.dataset.canonicalIndex) };
+  return { afterHistoryKey: previous?.dataset.canonicalIdentity || "", afterHistoryIndex: previous ? previousIndex : NaN };
 }
 async function send() {
   if (!canSend()) { syncStopButton(); return; }
@@ -17678,6 +17941,9 @@ async function send() {
     if (executionState(sid, sendBase).liveEntry !== liveEntry) { clearInterval(phaseTimer); return; }
     refreshThinkingRate();
     phaseBubble.textContent = phaseLine();
+    // The status line is the turn's tail marker, not a fixed footer: cards and
+    // groups are inserted around it, so re-pin it on every tick.
+    if (phaseBubble.parentNode === box && box.lastElementChild !== phaseBubble) box.appendChild(phaseBubble);
   }, 1000);
   let activityDirty = true;
   const setPhase = (label, waiting = false) => {
@@ -17761,6 +18027,8 @@ async function send() {
         bubble.parentNode._executionGroups.sync();
       }
     }
+    // Keep the status line after everything the turn inserts around it.
+    if (phaseBubble.parentNode === box && box.lastElementChild !== phaseBubble) box.appendChild(phaseBubble);
     if (sid === sessionId) followOutput(follow);
   };
   const schedulePaint = () => { if (paintTimer === null) paintTimer = setTimeout(paint, replyPaintDelay(raw.length)); };
@@ -18633,6 +18901,122 @@ function registerAppServiceWorker() {
     console.warn("service worker registration failed", error);
   });
 }
+// `?diag=1` renders a read-only counters panel for renderer-stability
+// investigations that cannot keep DevTools attached. It never touches the
+// transcript or the credential, and it is inert without the query flag.
+function diagDomDepth(root) {
+  let max = 0;
+  const stack = [[root, 1]];
+  while (stack.length) {
+    const [node, depth] = stack.pop();
+    if (depth > max) max = depth;
+    const children = node.children || [];
+    for (let index = children.length - 1; index >= 0; index--) stack.push([children[index], depth + 1]);
+  }
+  return max;
+}
+function diagLocalStorageBytes() {
+  let bytes = 0;
+  try {
+    for (let index = 0; index < localStorage.length; index++) {
+      const key = localStorage.key(index) || "";
+      bytes += key.length + (localStorage.getItem(key) || "").length;
+    }
+  } catch { return "blocked"; }
+  return String(bytes);
+}
+function diagReport() {
+  const msgs = $("msgs");
+  const heap = performance.memory
+    ? (performance.memory.usedJSHeapSize / 1048576).toFixed(1) + " / " +
+      (performance.memory.jsHeapSizeLimit / 1048576).toFixed(1) + " MB"
+    : "n/a";
+  let pixels = 0;
+  for (const image of Array.from(document.images || [])) pixels += (image.naturalWidth || 0) * (image.naturalHeight || 0);
+  return [
+    "elements: " + document.querySelectorAll("*").length,
+    "msgs: " + (msgs ? msgs.children.length + " children / " + msgs.querySelectorAll("*").length + " elements" : "n/a"),
+    "depth: " + (msgs ? diagDomDepth(msgs) : "n/a") + " (document " + diagDomDepth(document.documentElement) + ")",
+    "heap: " + heap,
+    "images: " + (document.images ? document.images.length : 0) + " / " + (pixels / 1e6).toFixed(1) + " MPx decoded",
+    "history: " + (typeof historyKeys !== "undefined" ? historyKeys.length : "n/a") +
+      " mounted for " + (historySession || "none"),
+    "turns: " + (typeof turns !== "undefined" ? turns.size : "n/a"),
+    "localStorage: " + diagLocalStorageBytes() + " bytes",
+    "layout history:\n" + ((window.__renderDiagLayouts || []).join("\n") || "none"),
+  ].join("\n");
+}
+// A merged execution run looks identical whether it merged on the first paint
+// or seconds later, so the counters alone cannot show the intermediate state.
+// `?diag=1` keeps the last distinct transcript layouts, recorded before each
+// fold pass mutates them.
+function diagLayoutText() {
+  const root = $("msgs");
+  if (!root) return "";
+  // Canonical indices let a dump tell a legitimately ordered "answer, then the
+  // next turn's cards" from a group that landed past records it should precede.
+  const span = (node) => {
+    const values = Array.from(node.querySelectorAll?.("[data-canonical-index]") || [])
+      .map((child) => Number(child.dataset.canonicalIndex))
+      .filter((value) => Number.isFinite(value));
+    return values.length ? Math.min(...values) + "-" + Math.max(...values) : "";
+  };
+  const own = (node) => Number.isFinite(Number(node.dataset?.canonicalIndex)) ? "#" + node.dataset.canonicalIndex : "";
+  const mark = (node) => {
+    const cls = node.classList || {};
+    if (node.hidden) return "h";
+    if (cls.contains("execution-group")) {
+      const range = span(node);
+      return "G" + (node.querySelector(".execution-items")?.children.length || 0) + (range ? "@" + range : "");
+    }
+    if (cls.contains("turn")) return "T[" + Array.from(node.children || []).map(mark).join(",") + "]";
+    if (cls.contains("side-note")) return "SN";
+    if (cls.contains("msg")) return (cls.contains("user") ? "U" : "A") + own(node);
+    if (cls.contains("pending")) return "?";
+    const state = node._executionState || node.dataset?.executionState;
+    if (state) return "*" + String(state).slice(0, 2);
+    // A run separator that renders as nothing is invisible in the transcript but
+    // still resets the fold, so a dump must name it instead of dropping it.
+    const first = String(node.className || "").split(/\s+/)[0];
+    return "X" + (first ? "." + first : node.tagName || "?");
+  };
+  const text = Array.from(root.children || []).map(mark).filter(Boolean).join(" ");
+  return text.length > 1200 ? text.slice(0, 1200) + "…" : text;
+}
+function diagRecordLayout(label) {
+  if (typeof window === "undefined" || !window.__renderDiag) return;
+  const text = diagLayoutText();
+  if (!text || text === window.__renderDiagLast) return;
+  window.__renderDiagLast = text;
+  const list = window.__renderDiagLayouts = window.__renderDiagLayouts || [];
+  list.push(label + " " + text);
+  if (list.length > 10) list.shift();
+}
+function startRenderDiagnostics() {
+  if (typeof document === "undefined") return;
+  window.__renderDiag = true;
+  const panel = document.createElement("div");
+  panel.id = "diagpanel";
+  panel.style.cssText = "position:fixed;top:8px;right:8px;z-index:99999;max-width:46vw;max-height:60vh;overflow:auto;"
+    + "margin:0;padding:8px 10px;border:1px solid #444;border-radius:6px;background:#fff;color:#111;"
+    + "font:12px/1.45 ui-monospace,monospace;white-space:pre-wrap;box-shadow:0 2px 12px rgba(0,0,0,.25);";
+  const report = document.createElement("pre");
+  report.style.cssText = "margin:0;white-space:pre-wrap;";
+  const copy = document.createElement("button");
+  copy.type = "button";
+  copy.textContent = "copy";
+  copy.style.cssText = "margin-top:6px;font:12px ui-monospace,monospace;";
+  copy.onclick = () => {
+    const text = report.textContent || "";
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).catch(() => {});
+  };
+  panel.appendChild(report);
+  panel.appendChild(copy);
+  document.body.appendChild(panel);
+  const paint = () => { report.textContent = diagReport(); };
+  paint();
+  setInterval(paint, 5000);
+}
 async function boot() {
   registerAppServiceWorker();
   wire();
@@ -18656,6 +19040,7 @@ async function boot() {
   // own reads can still succeed without waiting for metadata to arrive.
   await resumeSync();
 }
+if (typeof location !== "undefined" && /(?:^|[?&])diag=1(?:&|$)/.test(location.search || "")) startRenderDiagnostics();
 boot();
 </script>
 </body>

@@ -20,8 +20,9 @@ pub(crate) fn execute_send_side_note(args: &Value) -> Result<String, String> {
     if note.is_empty() {
         return Err("note/content must not be empty".into());
     }
-    if note.chars().count() > 8_000 {
-        return Err("side-note exceeds 8000 characters (single note limit)".into());
+    let limit = crate::ai::driver::side_note::MAX_SIDE_NOTE_CHARS;
+    if note.chars().count() > limit {
+        return Err(format!("side-note exceeds {limit} characters (single note limit)").into());
     }
     let target = args
         .get("task_id")

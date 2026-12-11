@@ -4,8 +4,9 @@ use crate::ai::{
     history::{
         Message, SessionTitle, SessionTitleOrigin, compact_session_history_at_boundary_with_app,
         compact_session_history_with_app, extract_first_sentence, is_low_quality_session_title,
-        is_question_session_title, is_runtime_synthetic_user_message,
-        normalize_generated_session_title, summarize_first_prompt, value_to_string,
+        is_question_session_title, is_runtime_synthetic_user_message, is_session_locator_only,
+        legacy_session_summary, normalize_generated_session_title, summarize_first_prompt,
+        value_to_string,
     },
     types::App,
 };
@@ -214,8 +215,9 @@ fn terminal_final_text_to_render(
         return None;
     }
     // This fallback bypasses the streaming projection, so a machine-checked audit
-    // envelope must be hidden here as well; canonical history keeps the original.
-    let mut visible_text = crate::ai::stream::hide_audit_report(terminal_text);
+    // envelope and a bare `context_checkpoint` memo must be hidden here as well;
+    // canonical history keeps the original.
+    let mut visible_text = crate::ai::stream::project_visible_body(terminal_text);
     if let Some(warning) = user_visible_suffix
         .map(str::trim)
         .filter(|text| text.starts_with("[Runtime warning]"))
@@ -234,10 +236,16 @@ fn serve_final_text_to_commit(
 ) -> Option<String> {
     let base = terminal_final_text_to_render(final_assistant_text, false, None)?;
     let base = base.trim();
+    // The suffix can be the raw recorded body echoed back for deduplication, so it
+    // projects through the same filter as the body before the prefix test: a raw
+    // suffix either wins the test and republishes the memo/audit envelope the body
+    // hid, or fails it and prints the answer a second time.
     let suffix = user_visible_suffix
         .map(str::trim)
+        .map(crate::ai::stream::project_visible_body)
+        .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty());
-    let visible = match (base.is_empty(), suffix) {
+    let visible = match (base.is_empty(), suffix.as_deref()) {
         (true, Some(suffix)) => suffix.to_string(),
         (true, None) => return None,
         (false, Some(suffix)) if suffix.starts_with(base) => suffix.to_string(),
@@ -746,7 +754,7 @@ fn legacy_fallback_session_title(messages: &[Message]) -> String {
         .iter()
         .filter(|message| message.role == "user" && !is_runtime_synthetic_user_message(message))
         .map(|message| value_to_string(&message.content))
-        .map(|text| normalize_generated_session_title(&summarize_first_prompt(&text).text))
+        .map(|text| normalize_generated_session_title(&legacy_session_summary(&text)))
         .find(|title| !title.is_empty())
         .unwrap_or_default()
 }
@@ -758,8 +766,8 @@ fn legacy_fallback_session_title(messages: &[Message]) -> String {
 /// gate. Such an echo is never stored: a later statement prompt names the
 /// topic instead, otherwise the assistant's answer does, and a session with
 /// neither gets a neutral label that stays eligible for a model upgrade.
-/// Only the question rule applies here; the fallback is not held to the
-/// model-title quality bar, so a long prompt keeps its truncated summary.
+/// Questions and locator-only fragments are excluded. The fallback is not held
+/// to the full model-title quality bar, so long prompts keep truncated summaries.
 fn fallback_session_title(messages: &[Message]) -> String {
     let mut question_only = false;
     for message in messages {
@@ -768,7 +776,7 @@ fn fallback_session_title(messages: &[Message]) -> String {
         }
         let summary = summarize_first_prompt(&value_to_string(&message.content));
         let title = normalize_generated_session_title(&summary.text);
-        if title.is_empty() {
+        if title.is_empty() || is_session_locator_only(&title) {
             continue;
         }
         // A question is the user's wording, not a topic label. The summary
@@ -804,7 +812,7 @@ fn answer_session_title(messages: &[Message]) -> Option<String> {
             let (sentence, terminator) = extract_first_sentence(&text);
             let title = normalize_generated_session_title(&sentence);
             let is_question = matches!(terminator, Some('?' | '？'));
-            (!title.is_empty() && !is_question).then_some(title)
+            (!title.is_empty() && !is_question && !is_session_locator_only(&title)).then_some(title)
         })
 }
 
@@ -1072,8 +1080,18 @@ pub(super) async fn maybe_generate_session_title(app: &App, run_in_background: b
         return;
     }
     let store = session_title_store(&app.config.history_file);
-    // A restored session that already has a model title need not decode the whole canonical history just to check for a title.
-    if store.has_generated_title(&app.session_id) {
+    // Authoritative titles need no history decode. Low-quality model titles
+    // remain eligible for retry, just as in the daemon's title-generation path.
+    if store
+        .read_session_title_with_origin(&app.session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|title| {
+            title.origin == SessionTitleOrigin::User
+                || (title.origin == SessionTitleOrigin::Model
+                    && !is_low_quality_session_title(&title.text))
+        })
+    {
         return;
     }
     if matches!(title_seed, SessionTitleSeed::Legacy(_))
@@ -2114,6 +2132,29 @@ mod tests {
     }
 
     #[test]
+    fn serve_commit_projects_the_body_echo_suffix() {
+        // A context checkpoint is model-only and never reaches the screen. When the
+        // recorded body comes back as the dedup suffix, the commit must not let the
+        // memo back in, and it must not print the answer a second time.
+        let checkpoint = "<context_checkpoint>internal memo</context_checkpoint>";
+        for body in [
+            format!("final answer\n\n{checkpoint}"),
+            format!("{checkpoint}\n\nfinal answer"),
+        ] {
+            let committed = serve_final_text_to_commit(&body, Some(&body)).unwrap();
+            assert_eq!(committed, "final answer");
+            assert!(!committed.contains("context_checkpoint"));
+        }
+        // A user-visible warning appended to the recorded body survives exactly once.
+        let warning = "[Runtime warning] verify the claim";
+        let body = format!("final answer\n\n{warning}");
+        assert_eq!(
+            serve_final_text_to_commit(&body, Some(&body)),
+            Some(body.clone())
+        );
+    }
+
+    #[test]
     fn critical_premises_no_pending_is_exact_noop() {
         let original = "  unchanged body \n";
         for recorded in [false, true] {
@@ -2894,6 +2935,63 @@ mod tests {
         assert!(!should_write_fallback_session_title(
             Some(&long_user_title),
             fallback
+        ));
+    }
+
+    #[test]
+    fn session_title_locator_fragments_retry_without_overwriting_user_titles() {
+        let locator = "这个会话：a61322b7-e2c4-4704-8947-38014f57acf0";
+        let prompt = format!(
+            "看看{locator}\n这个会话的最后一个问题，我没有引用任何内容，为什么模型的回答看起来我引用了？是agent runtime的问题吗？"
+        );
+        let mut messages = vec![title_dialogue_message("user", &prompt)];
+        assert_eq!(legacy_fallback_session_title(&messages), locator);
+        assert_eq!(fallback_session_title(&messages), UNTITLED_SESSION_TITLE);
+        messages.push(title_dialogue_message(
+            "assistant",
+            "排查用户提问的引用误判",
+        ));
+        assert_eq!(fallback_session_title(&messages), "排查用户提问的引用误判");
+        assert!(fallback_session_title(&[title_dialogue_message("user", locator)]).is_empty());
+
+        let question_and_locator_answer = vec![
+            title_dialogue_message("user", "为什么模型会误判引用？"),
+            title_dialogue_message("assistant", locator),
+        ];
+        assert_eq!(
+            fallback_session_title(&question_and_locator_answer),
+            UNTITLED_SESSION_TITLE
+        );
+        for origin in [
+            SessionTitleOrigin::Legacy,
+            SessionTitleOrigin::Fallback,
+            SessionTitleOrigin::Model,
+            SessionTitleOrigin::User,
+        ] {
+            let title = SessionTitle {
+                text: locator.to_string(),
+                origin,
+            };
+            assert_eq!(
+                should_generate_model_session_title(Some(&title), locator),
+                origin != SessionTitleOrigin::User
+            );
+            assert_eq!(
+                should_write_fallback_session_title(Some(&title), locator),
+                origin != SessionTitleOrigin::User
+            );
+        }
+        let qualified = SessionTitle {
+            text: "排查模型对用户提问的引用误判".to_string(),
+            origin: SessionTitleOrigin::Model,
+        };
+        assert!(!should_generate_model_session_title(
+            Some(&qualified),
+            locator
+        ));
+        assert!(!should_write_fallback_session_title(
+            Some(&qualified),
+            locator
         ));
     }
 

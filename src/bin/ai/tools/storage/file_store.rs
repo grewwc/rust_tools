@@ -655,39 +655,14 @@ fn blocked_overflow_read_reason(path: &Path) -> Option<String> {
 
 /// Read-side authorization for command path arguments.
 ///
-/// Read tools normally accept any path except another session's `read_file`
-/// overflow artifact. Commands additionally stay out of every other session's
-/// asset storage under `.history_file.sessions/<id>.assets`: the read policy is
-/// not a licence to inspect session state the session tools own.
-pub(crate) fn path_read_allowed(path: &Path) -> bool {
-    if blocked_overflow_read_reason(path).is_some() {
-        return false;
-    }
-    let Some(owner) = session_asset_owner(path) else {
-        return true;
-    };
-    let current_owner = current_session_assets_dir().and_then(|assets_dir| {
-        let name = assets_dir.file_name()?.to_str()?;
-        Some(name.strip_suffix(".assets").unwrap_or(name).to_string())
-    });
-    current_owner.as_deref() == Some(owner)
-}
-
-/// Session id owning a path under `.history_file.sessions/<id>[.assets]/...`.
-fn session_asset_owner(path: &Path) -> Option<&str> {
-    let components: Vec<&str> = path
-        .components()
-        .filter_map(|component| match component {
-            std::path::Component::Normal(name) => name.to_str(),
-            _ => None,
-        })
-        .collect();
-    components.windows(2).find_map(|pair| {
-        if pair[0] != ".history_file.sessions" {
-            return None;
-        }
-        Some(pair[1].strip_suffix(".assets").unwrap_or(pair[1]))
-    })
+/// Read-only command segments may inspect any readable path, including another
+/// session's persisted state under the session store (assets, archives, and
+/// database files), so cross-session inspection is available from commands.
+/// Writing and lifecycle operations stay under the writable-root policy, and
+/// `read_file` keeps its stricter per-session artifact rule in
+/// `validate_read_access`.
+pub(crate) fn path_read_allowed(_path: &Path) -> bool {
+    true
 }
 
 fn blocked_overflow_read_reason_for_assets(
@@ -927,9 +902,9 @@ mod tests {
     use super::{
         FileStore, blocked_overflow_read_reason_for_assets, config_extra_sensitive_substrings,
         is_bare_file_name, is_read_file_overflow_artifact, is_session_overflow_asset_path,
-        overflow_artifact_tool_name, path_within_allowed_roots, path_within_roots,
-        remove_partial_create_file, session_asset_for_alias, session_overflow_asset_for_bare_name,
-        temp_registry,
+        overflow_artifact_tool_name, path_read_allowed, path_within_allowed_roots,
+        path_within_roots, remove_partial_create_file, session_asset_for_alias,
+        session_overflow_asset_for_bare_name, temp_registry,
     };
     use crate::ai::path_utils::normalize_lexical;
     use crate::ai::test_support::ENV_LOCK;
@@ -1405,6 +1380,20 @@ mod tests {
                 .validate_read_access()
                 .is_err()
         );
+    }
+
+    #[test]
+    fn command_read_policy_allows_other_session_storage() {
+        // `execute_command` read-only segments may inspect another session's
+        // assets, archives, and database; the write policy is a separate gate.
+        let other_artifact = Path::new(
+            "/sessions/other.assets/tool-overflow-compressed/20260722T101112Z-read_file-def456.txt",
+        );
+        assert!(path_read_allowed(other_artifact));
+        assert!(path_read_allowed(Path::new("/sessions/other.sqlite")));
+        assert!(path_read_allowed(Path::new(
+            "/sessions/checkpoints/other/plan-state.json"
+        )));
     }
 
     #[test]

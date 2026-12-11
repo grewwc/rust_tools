@@ -667,6 +667,23 @@ function phase4Dom(spec) {
         this.children.push(child); child.parentNode = this;
         return child;
       },
+      // addUserCopy queries its own subtree before creating the copy controls.
+      querySelector(selector) {
+        const matches = (element) => selector.startsWith("[")
+          ? Object.hasOwn(element.attrs, selector.slice(1, -1))
+          : selector.startsWith(".")
+            ? element.className.split(/\s+/).includes(selector.slice(1))
+            : false;
+        const search = (element) => {
+          for (const child of element.children) {
+            if (matches(child)) return child;
+            const found = search(child);
+            if (found) return found;
+          }
+          return null;
+        };
+        return search(this);
+      },
       setAttribute(key, value) { record("attribute", id, key, value); this.attrs[key] = String(value); },
       removeAttribute(key) { record("remove-attribute", id, key); delete this.attrs[key]; },
       scrollIntoView(options) { record("scroll", id, options); },
@@ -756,12 +773,25 @@ function phase4MessagePrefix(spec) {
   if (spec.role === "user") effects.push(["dataset", "created-1", "question", String(spec.text)]);
   return effects;
 }
+// createPlainMessageNode also builds the user copy controls (addUserCopy),
+// so a user message creates four nodes before the caller mounts the row.
+function phase4UserCopyEffects() {
+  return [
+    ["create", "div"], ["class", "created-2", "message-actions"],
+    ["append", "created-1", "created-2"],
+    ["create", "span"], ["class", "created-3", "answer-copy-status"],
+    ["attribute", "created-3", "role", "status"], ["attribute", "created-3", "aria-live", "polite"],
+    ["create", "button"], ["class", "created-4", "answer-copy"],
+    ["attribute", "created-4", "data-copy-user", ""], ["attribute", "created-4", "aria-label", "复制"],
+    ["append", "created-2", "created-3"], ["append", "created-2", "created-4"],
+  ];
+}
 for (const item of phase4MessageCases) for (const parent of ["global", "explicit"]) {
   test("Phase 4 plain message characterization: " + item.name + " / " + parent, () => {
     const spec = { ...item, parent, follow: false };
     const observed = phase4PlainMessageObservation(phase4Html, spec);
     const expected = phase4MessagePrefix(spec);
-    assert.equal(observed.created.length, 1);
+    assert.equal(observed.created.length, spec.role === "user" && !spec.error ? 4 : 1);
     const row = observed.created[0];
     assert.equal(row.className, "msg " + spec.cls);
     assert.deepEqual(row.dataset, spec.role === "user"
@@ -774,7 +804,9 @@ for (const item of phase4MessageCases) for (const parent of ["global", "explicit
       assert.equal(observed.parent.children.length, 0);
     } else {
       const destination = parent === "explicit" ? "parent" : "root";
-      expected.push(["html", "created-1", spec.markup], ["append", destination, "created-1"]);
+      expected.push(["html", "created-1", spec.markup]);
+      if (spec.role === "user") expected.push(...phase4UserCopyEffects());
+      expected.push(["append", destination, "created-1"]);
       if (parent !== "explicit") expected.push(["follow-output", false, "root"], ["questions"]);
       assert.deepEqual(observed.outcome, { type: "return", node: "created-1" });
       assert.equal(row.innerHTML, spec.markup);

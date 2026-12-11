@@ -1,6 +1,6 @@
 {
   "name": "plan_read",
-  "description": "Inspect the stored plan, including every step's status, note, and reason, without changing state or making an older plan binding. Use `plan_update` for status changes and `plan` only to create or replace a plan.",
+  "description": "Inspect the full stored plan, including every step's status, note, reason, acceptance and caller-reported verification/evidence/gap, even for done/skipped steps. Metadata is not independently certified and does not change completion gates. This is read-only and does not make an older plan binding. Updates are compact; use plan_update for single/batch changes and plan only to create or replace a plan.",
   "parameters": {
     "type": "object",
     "properties": {},

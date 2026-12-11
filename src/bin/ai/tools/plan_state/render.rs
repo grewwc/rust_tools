@@ -1,6 +1,6 @@
 //! plan rendering: decoupled from the state model / persistence. `PlanState::render` is the
 //! full-plan entry point used by `plan`; `plan_update` returns a delta through
-//! `PlanState::render_update_delta`, and working checkpoints store their single full copy
+//! `PlanState::render_updates_delta`, and working checkpoints store their single full copy
 //! through `PlanState::render_recovery_snapshot`, also used by `plan_read`. The delegation/parallel orchestration
 //! hints live in `delegation_guidance`, separate from structural rendering.
 //! `render_active_context` is a bounded projection of persisted state for request context.
@@ -80,6 +80,52 @@ impl PlanState {
         } else {
             "State: no running, pending, or failed steps.\n"
         });
+        // Gaps do not affect the status gate. Index them before ordinary prose
+        // so done/skipped gaps survive bounded projection as well.
+        let gaps = self
+            .steps
+            .iter()
+            .filter(|step| step.explicit_gap().is_some())
+            .collect::<Vec<_>>();
+        if !gaps.is_empty() {
+            output.push_str("Caller-reported gap index (not independently verified):");
+            for step in &gaps {
+                output.push_str(&format!(
+                    " {}={};",
+                    step.step,
+                    active_context_status(step.status)
+                ));
+            }
+            output.push('\n');
+            // Reserve a complete identity/label for each gap before sharing the
+            // remaining space among excerpts. The recovery footer covers budgets
+            // too small even for the index, without silently dropping closed gaps.
+            let prefixes = gaps
+                .iter()
+                .map(|step| {
+                    format!(
+                        "Step {} [{}] gap: ",
+                        step.step,
+                        active_context_status(step.status)
+                    )
+                })
+                .collect::<Vec<_>>();
+            let prefix_chars = prefixes
+                .iter()
+                .map(|prefix| prefix.chars().count() + 1)
+                .sum::<usize>();
+            let share = max_chars
+                .saturating_sub(output.chars().count() + recovery_chars + prefix_chars)
+                / gaps.len();
+            for (step, prefix) in gaps.into_iter().zip(prefixes) {
+                output.push_str(&prefix);
+                output.push_str(&active_context_excerpt(
+                    step.explicit_gap().unwrap(),
+                    share.min(160),
+                ));
+                output.push('\n');
+            }
+        }
         output.push_str(&format!(
             "Plan: {}\n",
             active_context_excerpt(&self.summary, 320)
@@ -113,6 +159,22 @@ impl PlanState {
                 if let Some(note) = step.note.as_deref().filter(|s| !s.is_empty()) {
                     output.push_str(&format!("  Note: {}\n", active_context_excerpt(note, 200)));
                 }
+                if let Some(acceptance) = &step.acceptance {
+                    output.push_str(&format!(
+                        "  Acceptance: {}\n",
+                        active_context_excerpt(acceptance, 160)
+                    ));
+                }
+                if let Some(verification) = &step.verification {
+                    output.push_str(&format!(
+                        "  Caller-reported verification: {}\n",
+                        active_context_excerpt(
+                            &serde_json::to_string(verification)
+                                .expect("serializable verification"),
+                            320
+                        )
+                    ));
+                }
                 if !step.reason.is_empty() {
                     output.push_str(&format!(
                         "  Reason: {}\n",
@@ -142,7 +204,7 @@ impl PlanState {
         bounded
     }
 
-    /// Full plan output for `plan`; updates use render_update_delta.
+    /// Full plan output for `plan`; updates use render_updates_delta.
     ///
     /// `compact_plan_update_echo` in `mod.rs` extracts step/progress lines from
     /// this format. Keep its matching logic and
@@ -190,16 +252,18 @@ impl PlanState {
             serial_delegated,
         ));
         formatted.push('\n');
+        formatted.push_str(&render_metadata(self.steps.iter()));
         formatted
     }
 
-    /// Model-facing result of one `plan_update`.
+    /// Previous reason-heavy format, retained only as a quantitative test fixture.
     ///
     /// Include progress, pending/running and failed steps with their reasons, and
     /// the changed step when it became done/skipped. Each step appears once, so the
     /// delta remains useful when earlier tool output leaves the context.
     /// Failed steps remain outstanding; older done/skipped steps and plan-time
     /// orchestration guidance are omitted.
+    #[cfg(test)]
     pub(crate) fn render_update_delta(&self, step: u64) -> String {
         let mut formatted = String::new();
         if !self.summary.is_empty() {
@@ -245,8 +309,61 @@ impl PlanState {
         formatted
     }
 
-    /// Single full copy of the plan for recovery checkpoints: the progress line followed by
-    /// every step with its live status and reason.
+    /// Compact updates omit repeated reasons, but retain every failure and explicit gap.
+    pub(crate) fn render_updates_delta(
+        &self,
+        updates: &[super::model::PlanUpdate],
+        batch: bool,
+    ) -> String {
+        let mut formatted = String::new();
+        if !self.summary.is_empty() {
+            formatted.push_str(&format!("Plan: {}\n", self.summary));
+        }
+        if batch {
+            formatted.push_str(&format!("Batch update: {} steps.\n", updates.len()));
+        }
+        for step in self.steps.iter().filter(|step| {
+            matches!(step.status, StepStatus::Done | StepStatus::Skipped)
+                && (updates.iter().any(|update| update.step == step.step)
+                    || step.explicit_gap().is_some())
+        }) {
+            formatted.push_str(&render_step_headline(step));
+        }
+        formatted.push_str(&format!("Progress: {}\n", self.progress_line()));
+        let failed = self
+            .steps
+            .iter()
+            .filter(|step| step.status == StepStatus::Failed)
+            .collect::<Vec<_>>();
+        if !failed.is_empty() {
+            formatted.push_str("Failed steps:\n");
+            for step in failed {
+                formatted.push_str(&render_step_headline(step));
+            }
+        }
+        let remaining = self
+            .steps
+            .iter()
+            .filter(|step| !step.status.is_terminal())
+            .collect::<Vec<_>>();
+        if remaining.is_empty() {
+            formatted.push_str("Remaining steps: none.\n");
+        } else {
+            formatted.push_str("Remaining steps:\n");
+            for step in remaining {
+                formatted.push_str(&render_step_headline(step));
+            }
+        }
+        formatted.push_str(&render_metadata(self.steps.iter().filter(|step| {
+            !matches!(step.status, StepStatus::Done | StepStatus::Skipped)
+                || updates.iter().any(|update| update.step == step.step)
+                || step.explicit_gap().is_some()
+        })));
+        formatted
+    }
+
+    /// Single full copy for recovery: progress and every step's status, note, reason,
+    /// acceptance and caller-reported verification, including closed gaps.
     ///
     /// Checkpoints store this instead of keeping a step list *and* a second copy of the
     /// `plan` tool output, which described the same steps twice.
@@ -257,6 +374,7 @@ impl PlanState {
         }
         formatted.push_str(&format!("Progress: {}\n", self.progress_line()));
         formatted.push_str(&self.render_step_lines());
+        formatted.push_str(&render_metadata(self.steps.iter()));
         formatted
     }
 
@@ -274,6 +392,22 @@ impl PlanState {
             self.failed_count(),
             self.skipped_count(),
             self.steps.len(),
+        )
+    }
+}
+
+/// JSON escapes keep metadata on one delimited line; its prose cannot become a
+/// progress, group or step boundary in the surrounding text protocol.
+fn render_metadata<'a>(steps: impl IntoIterator<Item = &'a PlanStepState>) -> String {
+    let metadata = steps.into_iter().filter(|step| step.acceptance.is_some() || step.verification.is_some())
+        .map(|step| serde_json::json!({"step": step.step, "acceptance": step.acceptance, "verification": step.verification}))
+        .collect::<Vec<_>>();
+    if metadata.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Plan metadata (caller-reported): {}\n",
+            serde_json::to_string(&metadata).expect("serializable plan metadata")
         )
     }
 }
@@ -519,6 +653,87 @@ mod tests {
         assert!(utf8.contains('計'));
         assert!(utf8.len() > utf8.chars().count());
         assert_eq!(active_context_excerpt("界🙂é", 2), "界…");
+    }
+
+    #[test]
+    fn active_context_closed_unicode_gaps_keep_identity_or_recovery_and_full_metadata() {
+        use super::super::model::{PlanVerification, VerificationStatus};
+
+        let raw = (1..=20)
+            .map(|step| {
+                serde_json::json!({
+                    "step": step, "action": format!("Inspect {step}: {}", "界🙂".repeat(200)),
+                    "reason": "Check preserved evidence", "tool": "read_file",
+                    "acceptance": format!("Criterion {step}: {}", "é".repeat(200))
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut state = PlanState::build("Unicode gap recovery", &raw, None).unwrap();
+        for (step, status) in [(1, StepStatus::Done), (2, StepStatus::Skipped)] {
+            state
+                .apply_update_with_verification(
+                    step,
+                    status,
+                    None,
+                    Some(PlanVerification {
+                        status: VerificationStatus::Partial,
+                        evidence: Some(format!("source-{step}.rs:9 {}", "証拠🙂".repeat(200))),
+                        gap: Some(format!("Gap {step}: {}", "未確認🙂".repeat(200))),
+                    }),
+                )
+                .unwrap();
+        }
+        let before = state.clone();
+        let minimum =
+            ACTIVE_CONTEXT_HEADER.chars().count() + ACTIVE_CONTEXT_RECOVERY.chars().count();
+        for budget in (0..=512).chain([4_096]) {
+            let out = state.render_active_context(budget);
+            assert!(out.chars().count() <= budget, "budget={budget}");
+            if budget < minimum {
+                assert!(out.is_empty(), "budget={budget}");
+                continue;
+            }
+            assert!(out.starts_with(ACTIVE_CONTEXT_HEADER), "budget={budget}");
+            for (step, status) in [(1, "done"), (2, "skipped")] {
+                let identity = format!("Step {step} [{status}] gap: Gap {step}:");
+                assert!(
+                    (out.contains("Caller-reported gap index (not independently verified):")
+                        && out.contains(&identity))
+                        || out.ends_with(ACTIVE_CONTEXT_RECOVERY),
+                    "missing closed gap identity/provenance or recovery at budget={budget}: {out}"
+                );
+            }
+        }
+        let out = state.render_active_context(4_096);
+        assert_eq!(out.chars().count(), 4_096);
+        assert!(out.contains("1=done; 2=skipped;"), "{out}");
+        assert!(out.contains("Step 1 [done] gap: Gap 1: 未確認🙂"), "{out}");
+        assert!(
+            out.contains("Step 2 [skipped] gap: Gap 2: 未確認🙂"),
+            "{out}"
+        );
+        assert!(out.ends_with(ACTIVE_CONTEXT_RECOVERY));
+        assert!(out.len() > out.chars().count());
+        for full in [state.render(), state.render_recovery_snapshot()] {
+            let metadata: serde_json::Value = serde_json::from_str(
+                full.lines()
+                    .find_map(|line| line.strip_prefix("Plan metadata (caller-reported): "))
+                    .unwrap(),
+            )
+            .unwrap();
+            for step in &state.steps[..2] {
+                let entry = metadata
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["step"] == step.step)
+                    .unwrap();
+                assert_eq!(entry["acceptance"], serde_json::json!(step.acceptance));
+                assert_eq!(entry["verification"], serde_json::json!(step.verification));
+                assert!(full.contains(&format!("Step {}. [read_file]", step.step)));
+            }
+        }
+        assert_eq!(state, before, "projections must not alter stored metadata");
     }
 
     #[test]

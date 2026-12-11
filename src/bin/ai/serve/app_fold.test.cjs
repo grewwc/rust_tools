@@ -39,6 +39,7 @@ function harness({ width = 1280 } = {}) {
   // first occurrence after the transcript lines.
   const wireStart = script.indexOf('$("msgs").addEventListener("click", handlePreviewClick);');
   vm.runInContext("function handlePreviewClick() {}\nfunction scheduleJumpButtonUpdate() {}\n" +
+    "function initTranscriptSelectionBoundary() {}\n" +
     script.slice(wireStart, script.indexOf('$("jumpbottom")', wireStart)), context);
   return {
     clock,

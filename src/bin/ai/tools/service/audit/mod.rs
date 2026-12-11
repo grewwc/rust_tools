@@ -1580,13 +1580,23 @@ mod search_scope_tests {
     }
 
     #[test]
-    fn policy_other_session_asset_reads_stay_blocked() {
-        let err =
-            blocked("ls /tmp/policy-assets/.history_file.sessions/other-session.assets/data/*");
-        assert!(
-            err.contains("another session's asset storage"),
-            "got: {err}"
+    fn policy_other_session_asset_reads_are_allowed() {
+        // Read-only commands may inspect another session's persisted data,
+        // including archives and recursive searches over its assets.
+        allowed("ls /tmp/policy-assets/.history_file.sessions/other-session.assets/data/*");
+        allowed("rg -n pattern /tmp/policy-assets/.history_file.sessions/other-session.assets");
+        allowed(
+            "find /tmp/policy-assets/.history_file.sessions/other-session.assets \
+             -maxdepth 2 -type f",
         );
+    }
+
+    #[test]
+    fn policy_other_session_writes_stay_blocked() {
+        let err = blocked(
+            "sed -i 's/a/b/' /tmp/policy-assets/.history_file.sessions/other-session.assets/data/note.txt",
+        );
+        assert!(err.contains("outside"), "got: {err}");
     }
 }
 

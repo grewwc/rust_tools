@@ -406,7 +406,9 @@ test("temporary Open fetches the group's own first and second pages without chan
   run(h, "resetTemporarySessionGroups(); renderSessionList(lastItems)");
   assert.equal(h.row("group-24"), undefined);
   assert.deepEqual(globalState(h), before);
-  assert.match(html, /\$\("refresh"\)\.onclick = async \(\) => \{ resetTemporarySessionGroups\(\);/);
+  // Refresh now routes through resumeSync(true), which resets temporary group pages.
+  assert.match(html, /\$\("refresh"\)\.onclick = \(\) => resumeSync\(true\);/);
+  assert.match(html, /if \(refresh\) resetTemporarySessionGroups\(\);/);
 });
 
 test("visible group paging loads older group rows without moving the global cursor", async () => {

@@ -1,7 +1,7 @@
 {
   "name": "plan",
   "description": "Create or replace a plan for a complex task. The plan is stored durably and survives context compression. Use `plan_read` to inspect it without changes and `plan_update` for status changes and call `plan` again only when the task shape changes. Skip simple one-step work.",
-  "first_use_guidance": "Guidance for later plan operations in this turn:\n- Keep step statuses current with `plan_update` as you work; replace the plan only when the task shape changes.\n- Treat the plan as a living roadmap: when findings, changed requirements, or a dead end reshape the task, call `plan` again instead of drifting; the latest plan is preserved in full as the task anchor while older versions may be summarized.",
+  "first_use_guidance": "Guidance for later plan operations in this turn:\n- Keep step statuses current with `plan_update`; batch natural handoffs in one updates array rather than separate maintenance calls. Treat the plan as a living roadmap: call `plan` again only when findings, changed requirements, or a dead end reshape the task, instead of drifting.\n- Use optional acceptance to state concrete success criteria. When relevant, record observed evidence or explicit gaps in caller-reported verification; this metadata is not independently certified and does not change completion gates. Do not create busywork just to populate it.\n- Updates are compact; `plan_read` retains full reasons, acceptance, verification and gaps, including done/skipped steps; the latest plan is preserved in full as the task anchor while older versions may be summarized.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -22,6 +22,10 @@
             "reason": {
               "type": "string",
               "description": "Why this step is needed and what it should achieve."
+            },
+            "acceptance": {
+              "type": "string",
+              "description": "Optional concrete observable success criterion; unchanged specs preserve status and caller-reported verification, changed acceptance resets them."
             },
             "tool": {
               "type": "string",

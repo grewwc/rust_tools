@@ -2019,7 +2019,7 @@ impl PromptSummary {
 /// Handles JSON content (e.g. image data), extracting key information into a
 /// summarizing title. Unlike a plain truncation, this function:
 /// 1. skips runtime commands and strips agent prefixes (e.g. "a ")
-/// 2. extracts the first sentence (up to a sentence-ending mark or newline)
+/// 2. skips leading session-locator lines, then extracts the first sentence
 /// 3. strips common filler prefixes (e.g. "帮我", "请", "我想")
 /// 4. caps the result at a reasonable length
 pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
@@ -2029,6 +2029,19 @@ pub(in crate::ai) fn generate_session_summary(first_prompt: &str) -> String {
 /// [`generate_session_summary`] together with whether the prompt's first
 /// sentence was a question.
 pub(in crate::ai) fn summarize_first_prompt(first_prompt: &str) -> PromptSummary {
+    summarize_first_prompt_with_locator_policy(first_prompt, true)
+}
+
+/// Preserve the historical fallback basis used to identify provenance-less
+/// titles. New intent selection must not change which old titles can upgrade.
+pub(in crate::ai) fn legacy_session_summary(first_prompt: &str) -> String {
+    summarize_first_prompt_with_locator_policy(first_prompt, false).text
+}
+
+fn summarize_first_prompt_with_locator_policy(
+    first_prompt: &str,
+    skip_locator_lines: bool,
+) -> PromptSummary {
     let text = first_prompt.trim();
     if text.is_empty() {
         return PromptSummary::plain("(空会话)");
@@ -2061,12 +2074,20 @@ pub(in crate::ai) fn summarize_first_prompt(first_prompt: &str) -> PromptSummary
         if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(msg) {
             let (parts, has_image) = extract_from_json_array(&arr);
             for part in parts {
+                let part = if skip_locator_lines {
+                    strip_leading_session_locator_lines(&part)
+                } else {
+                    &part
+                };
+                if part.trim().is_empty() {
+                    continue;
+                }
                 if is_command_only_user_text(&part) {
                     continue;
                 }
                 has_non_command_text = true;
                 first_terminator.get_or_insert(None);
-                all_text_parts.push(part);
+                all_text_parts.push(part.to_string());
             }
             if has_image {
                 has_any_image = true;
@@ -2079,6 +2100,11 @@ pub(in crate::ai) fn summarize_first_prompt(first_prompt: &str) -> PromptSummary
                 match item_type {
                     "text" => {
                         if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+                            let t = if skip_locator_lines {
+                                strip_leading_session_locator_lines(t)
+                            } else {
+                                t
+                            };
                             let cleaned = t.trim();
                             if !cleaned.is_empty() && !is_command_only_user_text(cleaned) {
                                 has_non_command_text = true;
@@ -2100,9 +2126,17 @@ pub(in crate::ai) fn summarize_first_prompt(first_prompt: &str) -> PromptSummary
             if is_command_only_user_text(msg) {
                 continue;
             }
-            has_non_command_text = true;
             // Strip the agent prefix (e.g. "a ", "a:").
             let msg = strip_agent_prefix(msg);
+            let msg = if skip_locator_lines {
+                strip_leading_session_locator_lines(msg)
+            } else {
+                msg
+            };
+            if skip_locator_lines && msg.trim().is_empty() {
+                continue;
+            }
+            has_non_command_text = true;
             // Extract the first sentence (up to a sentence-ending mark or
             // newline)
             let (first_sentence, terminator) = extract_first_sentence(msg);
@@ -2131,6 +2165,56 @@ pub(in crate::ai) fn summarize_first_prompt(first_prompt: &str) -> PromptSummary
     PromptSummary {
         text: truncate_summary(&cleaned, MAX_SESSION_TITLE_CHARS),
         is_question: matches!(first_terminator, Some(Some('?' | '？'))),
+    }
+}
+
+/// Recognize a locator without a topic, not identifiers embedded in a request.
+/// Opaque IDs require an explicit session-reference shell; bare technical
+/// tokens (error codes, commit hashes, file names) are not locators.
+pub(in crate::ai) fn is_session_locator_only(text: &str) -> bool {
+    let text = strip_agent_prefix(text.trim());
+    let text = strip_request_filler_prefixes(text).0.trim();
+    let text = text.trim_end_matches(['。', '.', '!', '！', '?', '？']);
+    fn unquote(text: &str) -> &str {
+        text.trim().trim_matches(['`', '"', '\'']).trim()
+    }
+    let bare = unquote(text);
+    if bare.len() == 36 && uuid::Uuid::parse_str(bare).is_ok() {
+        return true;
+    }
+    let Some((label, id)) = text.split_once([':', '：']) else {
+        return false;
+    };
+    let label = label.trim().to_ascii_lowercase();
+    matches!(
+        label.as_str(),
+        "这个会话"
+            | "该会话"
+            | "会话"
+            | "会话id"
+            | "会话 id"
+            | "session"
+            | "this session"
+            | "session id"
+            | "session_id"
+            | "sessionid"
+            | "conversation"
+            | "conversation id"
+            | "look at this session"
+            | "check this session"
+    ) && SessionStore::validate_session_id(unquote(id)).is_ok()
+}
+
+/// Keep all remaining user bytes, including meaningful IDs and later lines.
+/// Only leading, standalone locator lines can be omitted from title material.
+fn strip_leading_session_locator_lines(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        let (line, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+        if !is_session_locator_only(line) {
+            return trimmed;
+        }
+        text = rest;
     }
 }
 
@@ -2341,6 +2425,7 @@ pub(in crate::ai) fn is_low_quality_session_title(title: &str) -> bool {
         || trimmed.contains('\r')
         || is_preserved_content_message(trimmed)
         || is_question_session_title(trimmed)
+        || is_session_locator_only(trimmed)
     {
         return true;
     }
@@ -2625,6 +2710,60 @@ mod tests {
             PromptSummary::plain("who are you ?")
         );
         assert!(is_low_quality_session_title("who are you ?"));
+    }
+
+    #[test]
+    fn session_title_summary_uses_intent_after_locator_lines() {
+        let locator = "看看这个会话：a61322b7-e2c4-4704-8947-38014f57acf0";
+        let intent = "这个会话的最后一个问题，我没有引用任何内容，为什么模型的回答看起来我引用了？是agent runtime的问题吗？";
+        let prompt = format!("{locator}\n{intent}");
+        let expected = summarize_first_prompt(intent);
+        assert!(expected.is_question);
+        assert_eq!(summarize_first_prompt(&prompt), expected);
+        assert_eq!(generate_session_summary(&prompt), expected.text);
+        assert_eq!(
+            super::legacy_session_summary(&prompt),
+            "这个会话：a61322b7-e2c4-4704-8947-38014f57acf0"
+        );
+
+        let json = serde_json::json!([{"type": "text", "text": prompt}]).to_string();
+        assert_eq!(generate_session_summary(&json), intent);
+        let object = serde_json::json!({"type": "text", "text": prompt}).to_string();
+        assert_eq!(generate_session_summary(&object), intent);
+        let parts = serde_json::json!([
+            {"type": "text", "text": locator},
+            {"type": "text", "text": "修复引用误判"}
+        ])
+        .to_string();
+        assert_eq!(generate_session_summary(&parts), "修复引用误判");
+        assert!(generate_session_summary(locator).is_empty());
+        assert_eq!(
+            generate_session_summary("session_id: worker_42\n\n修复引用误判"),
+            "修复引用误判"
+        );
+    }
+
+    #[test]
+    fn session_title_locator_quality_keeps_meaningful_identifiers() {
+        for title in [
+            "a61322b7-e2c4-4704-8947-38014f57acf0",
+            "这个会话：a61322b7-e2c4-4704-8947-38014f57acf0",
+            "Session: `worker_42`",
+            "session_id: worker_42",
+        ] {
+            assert!(is_low_quality_session_title(title), "{title}");
+        }
+        for title in [
+            "排查会话 a61322b7-e2c4-4704-8947-38014f57acf0 的引用误判",
+            "会话：a61322b7-e2c4-4704-8947-38014f57acf0 的引用误判",
+            "a.rs 的 title 生成问题",
+            "v2.0 的 E0425 错误",
+            "commit: deadbeef",
+            "worker_42",
+        ] {
+            assert!(!is_low_quality_session_title(title), "{title}");
+            assert_eq!(generate_session_summary(title), title);
+        }
     }
 
     #[test]

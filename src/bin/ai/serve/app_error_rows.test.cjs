@@ -114,8 +114,11 @@ function harness({ realApi = false, phone = false } = {}) {
   });
   loadReplyReferenceHelpers(context, script);
   for (const [start, end] of [
+    ["const LIVE_STALL_MS", "// A turn can stop and ask"],
+    ["const REPLAY_TAIL_EVENTS", "// Guards one send"],
     ["// BEGIN execution model", "// END execution model"],
     ["const esc =", "// --- markdown"],
+    ["function isRuntimeSyntheticUser(", "// History is the only durable trace"],
     ["function addMsg(", "// --- server-side media"],
     ["function histKey(", "// A session the server reports"],
     ["function attachLiveBox(", "// A turn the user has left"],
@@ -127,6 +130,8 @@ function harness({ realApi = false, phone = false } = {}) {
   }
   if (realApi) vm.runInContext(source("async function api(", "const esc ="), context);
   Object.assign(context, {
+    // Copy-button decoration is not part of these transcript/error-row assertions.
+    addUserCopy() {},
     renderMarkdown: vm.runInContext("esc", context),
     historyEndsUnanswered: (rows) => rows.at(-1)?.role === "user",
     addUserBubble: (text, index, parent) => context.addMsg("user", text, "user", parent),

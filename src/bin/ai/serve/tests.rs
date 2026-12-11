@@ -7242,6 +7242,44 @@ fn serve_history_strips_image_digest_blocks_from_assistant_content() {
     assert_eq!(user["content"], digest, "only assistant prose is projected");
 }
 
+/// A bare `<context_checkpoint>` memo is internal protocol text. The transcript
+/// projection drops it from assistant prose (the live committed body does the
+/// same), and `serve_done_metadata` still matches the committed answer to its
+/// canonical conclusion. Canonical storage keeps the original bytes.
+#[test]
+fn serve_history_strips_bare_context_checkpoint_blocks() {
+    let stored = |role: &str, body: &str, id: i64| crate::ai::history::StoredMessage {
+        message: crate::ai::history::Message {
+            role: role.into(),
+            content: serde_json::json!(body),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        },
+        message_id: id,
+        created_at: None,
+    };
+    let checkpoint =
+        "<context_checkpoint>\nsummary: Located the gate.\nNext: relax it.\n</context_checkpoint>";
+    let answer = format!("{checkpoint}\n\n已修好。");
+    let served = super::history::serve_stored_history_message(&stored("assistant", &answer, 9))
+        .expect("assistant history serializes");
+    assert_eq!(served["content"], "\n\n已修好。");
+    let checkpoint_only =
+        super::history::serve_stored_history_message(&stored("assistant", checkpoint, 11))
+            .expect("checkpoint-only assistant history serializes");
+    assert_eq!(checkpoint_only["content"], "");
+    let user = super::history::serve_stored_history_message(&stored("user", checkpoint, 12))
+        .expect("user history serializes");
+    assert_eq!(user["content"], checkpoint, "only assistant prose is projected");
+    let messages = vec![
+        stored("user", "question", 1),
+        stored("assistant", &answer, 9),
+    ];
+    let done = super::history::serve_done_metadata(&messages, Some("已修好。"));
+    assert_eq!(done["message_id"], 9);
+}
+
 /// Backpressure detaches a client permanently without delaying publication;
 /// even a client that later frees a slot cannot hold the turn open again.
 #[tokio::test]

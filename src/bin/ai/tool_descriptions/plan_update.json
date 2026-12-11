@@ -1,6 +1,6 @@
 {
   "name": "plan_update",
-  "description": "Update the status of one step in the active plan created by `plan` (running before starting, done when finished, failed/skipped when not completable). Returns the aggregate progress, the remaining steps, and any failed step with its reason (failures stay visible in later updates so the work can be retried or re-planned); statuses persist per session.",
+  "description": "Update one step or a batch of 1..20 distinct steps in the stored plan. Use exactly one single step/status input OR updates array. Batch natural handoffs instead of making separate maintenance calls. Returns compact transitions, one aggregate Progress, remaining actions, all failures and explicit verification gaps; use plan_read for full reasons and metadata. Verification is CALLER-REPORTED, not independently certified, and never changes completion gates. Record evidenced completion or unresolved gaps when relevant, not busywork.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -21,13 +21,48 @@
       },
       "note": {
         "type": "string",
-        "description": "Optional short note (e.g. failure reason or skip rationale); echoed in the step status, e.g. `(failed, note: ...)`."
+        "description": "Optional note (failure reason or skip rationale). Replaces the old note; omission clears it."
+      },
+      "verification": {
+        "$ref": "#/$defs/verification"
+      },
+      "updates": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 20,
+        "description": "Atomic batch within the existing process-local update lock; invalid items reject the whole batch. Do not combine with single step/status/note/verification fields.",
+        "items": { "$ref": "#/$defs/update" }
       }
     },
-    "required": [
-      "step",
-      "status"
-    ]
+    "oneOf": [
+      { "required": ["step", "status"], "not": { "required": ["updates"] } },
+      { "required": ["updates"], "not": { "anyOf": [
+        { "required": ["step"] }, { "required": ["status"] },
+        { "required": ["note"] }, { "required": ["verification"] }
+      ] } }
+    ],
+    "$defs": {
+      "verification": {
+        "type": "object",
+        "description": "CALLER-REPORTED metadata. Omission preserves it for same-status updates; a status change clears it unless replaced. No evidence format or mandatory evidence claim is imposed.",
+        "properties": {
+          "status": { "type": "string", "enum": ["unverified", "partial", "verified", "not_applicable"] },
+          "evidence": { "type": "string", "description": "Observed result or evidence locator; report only what was actually checked." },
+          "gap": { "type": "string", "description": "Explicit unresolved limitation, preserved even for done/skipped steps." }
+        },
+        "required": ["status"]
+      },
+      "update": {
+        "type": "object",
+        "properties": {
+          "step": { "type": "integer" },
+          "status": { "type": "string", "enum": ["pending", "running", "done", "failed", "skipped"] },
+          "note": { "type": "string", "description": "Replaces the old note; omission clears it." },
+          "verification": { "$ref": "#/$defs/verification" }
+        },
+        "required": ["step", "status"]
+      }
+    }
   },
   "groups": [
     "builtin",

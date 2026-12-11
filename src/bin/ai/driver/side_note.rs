@@ -279,6 +279,11 @@ fn sanitize_task_id(id: &str) -> String {
 ///
 /// `from` should be "user" or the lead agent's task_id / "lead".
 /// `target`: None means foreground; Some(task_id) means a specific subagent.
+/// Upper bound on one side-note's characters. A note is replayed into every
+/// following request of the turn, so the limit is context safety, not storage:
+/// the JSONL file itself would accept far more.
+pub const MAX_SIDE_NOTE_CHARS: usize = 32_000;
+
 pub fn push_side_note(
     history_file: &Path,
     content: &str,
@@ -289,8 +294,10 @@ pub fn push_side_note(
     if trimmed.is_empty() {
         return Err("side-note content is empty".to_string());
     }
-    if trimmed.chars().count() > 8000 {
-        return Err("side-note exceeds 8000 characters (single note limit)".to_string());
+    if trimmed.chars().count() > MAX_SIDE_NOTE_CHARS {
+        return Err(format!(
+            "side-note exceeds {MAX_SIDE_NOTE_CHARS} characters (single note limit)"
+        ));
     }
     let file = side_note_file(history_file, target);
     if let Some(parent) = file.parent() {

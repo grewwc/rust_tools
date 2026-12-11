@@ -74,7 +74,8 @@ pub(in crate::ai) use sessions::{
     SessionTitleOrigin, with_sessions_lifecycle_lock,
 };
 pub(in crate::ai) use sessions::{
-    extract_first_sentence, is_question_session_title, summarize_first_prompt,
+    extract_first_sentence, is_question_session_title, is_session_locator_only,
+    legacy_session_summary, summarize_first_prompt,
 };
 pub(in crate::ai) use sessions::{is_command_only_user_text, is_slash_command_text};
 #[allow(unused_imports)]

@@ -4531,7 +4531,10 @@ fn side_note_target_queues_external_backend_for_continuation() {
                     )
                 };
                 assert!(send(" ").unwrap_err().contains("empty"));
-                assert!(send(&"x".repeat(8001)).unwrap_err().contains("8000"));
+                let limit = crate::ai::driver::side_note::MAX_SIDE_NOTE_CHARS;
+                let oversized = send(&"x".repeat(limit + 1)).unwrap_err();
+                assert!(oversized.contains(&limit.to_string()), "{oversized}");
+                assert!(oversized.contains("single note limit"), "{oversized}");
                 let output = send("Keep the parser behavior.").unwrap();
                 assert!(output.contains("backend_continue_from"), "{output}");
                 assert!(output.contains("does not interrupt"), "{output}");

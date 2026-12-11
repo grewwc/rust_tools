@@ -44,7 +44,9 @@ test("the secondary chrome keeps the Regular weight", () => {
 });
 
 test("the reading surface tracks slightly and code keeps its own metrics", () => {
-  const msg = style.match(/\.msg\s*\{([^}]*)\}/);
+  // The copy-decoration rule also targets `.msg`; the reading metrics live in
+  // the layout rule that declares the bubble box.
+  const msg = [...style.matchAll(/\.msg\s*\{([^}]*)\}/g)].find((rule) => /max-width:/.test(rule[1]));
   assert.ok(msg, "the message bubble rule is missing");
   assert.match(msg[1], /letter-spacing:\s*\.01em/, "the reading surface has no tracking");
   assert.match(

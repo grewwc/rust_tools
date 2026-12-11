@@ -90,9 +90,12 @@ pub(super) fn parse_stream_payload(
                             // the adapter's loose parse, and the open/closed state must reach the stream
                             // layer even when the payload itself is a non-replayable stub.
                             ParsedStreamPayload::ReasoningItem { .. } => return parsed,
+                            // A function_call item is already decoded here; the adapter's loose parse
+                            // only understands chat-completions chunks and would drop the nested call.
+                            ParsedStreamPayload::Chunk(_)
+                            | ParsedStreamPayload::SnapshotChunk(_) => return parsed,
                             // Other ignored items (e.g. a message) must fall back to the adapter's
                             // loose parse so a message `.done` is not swallowed as an ignored chunk.
-                            ParsedStreamPayload::Ignore => {}
                             _ => {}
                         }
                     }
@@ -136,23 +139,25 @@ fn parse_sse_event_payload(event_type: &str, payload: &str) -> Option<ParsedStre
     if let Some(err_msg) = value.get("error").and_then(extract_error_message) {
         return Some(ParsedStreamPayload::Error(err_msg));
     }
-/// Concatenate every string at `output[].content[].text` in a Responses terminal
-/// payload for reconciliation with streamed output.
-fn extract_response_server_text(response: &serde_json::Value) -> String {
-    let mut out = String::new();
-    if let Some(items) = response.get("output").and_then(|o| o.as_array()) {
-        for item in items {
-            if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
-                for part in parts {
-                    if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                        out.push_str(text);
+    /// Concatenate visible output text for reconciliation with streamed output.
+    fn extract_response_server_text(response: &serde_json::Value) -> String {
+        let mut out = String::new();
+        if let Some(items) = response.get("output").and_then(|o| o.as_array()) {
+            for item in items {
+                if item.get("type").and_then(serde_json::Value::as_str) == Some("reasoning") {
+                    continue;
+                }
+                if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
+                    for part in parts {
+                        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                            out.push_str(text);
+                        }
                     }
                 }
             }
         }
+        out
     }
-    out
-}
 
     if event_type.eq_ignore_ascii_case("response.completed") {
         // Some gateways report the terminal state inside this event instead of emitting a
@@ -334,9 +339,9 @@ fn parse_output_item_event(
         .to_ascii_lowercase();
 
     if item_type == "reasoning" {
-        // Keep nonempty encrypted_content from done items for same-turn replay.
-        // Added items must pass a byte-length heuristic to avoid replaying short
-        // placeholders.
+        // Completed reasoning content can be replayed in plaintext too.
+        // Encrypted added items retain the existing placeholder heuristic;
+        // plaintext must wait for the authoritative done item.
         let encrypted_len = item
             .get("encrypted_content")
             .and_then(serde_json::Value::as_str)
@@ -344,8 +349,21 @@ fn parse_output_item_event(
             .unwrap_or(0);
         const REASONING_ENCRYPTED_ADDED_MIN_LEN: usize = 256;
         let is_done_event = event_type.eq_ignore_ascii_case("response.output_item.done");
-        let is_real = encrypted_len > 0
-            && (is_done_event || encrypted_len >= REASONING_ENCRYPTED_ADDED_MIN_LEN);
+        let has_plaintext = item
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(serde_json::Value::as_str) == Some("reasoning_text")
+                        && part
+                            .get("text")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|text| !text.is_empty())
+                })
+            });
+        let is_real = (encrypted_len > 0
+            && (is_done_event || encrypted_len >= REASONING_ENCRYPTED_ADDED_MIN_LEN))
+            || (is_done_event && has_plaintext);
         // The event name is the primary open/close signal; a terminal item status closes the item
         // too, so a provider that reports the final state on an `.added` line still resolves.
         let terminal_status = item

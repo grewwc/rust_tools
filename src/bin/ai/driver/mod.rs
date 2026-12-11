@@ -45,6 +45,7 @@ use crate::ai::{
 use crate::commonw::configw;
 
 mod agent_routing;
+mod audit_recovery;
 mod auto_talk;
 mod background_dispatch;
 pub mod commands;

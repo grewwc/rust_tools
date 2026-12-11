@@ -791,7 +791,7 @@ pub(super) async fn prepare_turn(
         )));
     }
 
-    refresh_verification_reminder(app, &mut messages, false);
+    refresh_verification_reminder(app, &mut messages);
 
     let max_iterations = app
         .agent_context
@@ -834,14 +834,12 @@ fn verification_reminder_text(
     pending_tasks: usize,
     task_gaps: usize,
     resume: bool,
-    compacted: bool,
 ) -> Option<String> {
-    if (revision == 0 && pending_tasks == 0) || !(resume || compacted || gaps > 0 || task_gaps > 0)
-    {
+    if (revision == 0 && pending_tasks == 0) || !(resume || gaps > 0 || task_gaps > 0) {
         return None;
     }
     let mut text = format!(
-        "{VERIFICATION_REMINDER_PREFIX}\nVerification pending for revision {revision}: {stale} stale check(s), {gaps} command gap(s). Inspect show_changes before relying on earlier results."
+        "{VERIFICATION_REMINDER_PREFIX}\nVerification pending in this turn for revision {revision}: {stale} stale check(s), {gaps} command gap(s). Inspect show_changes before relying on earlier results."
     );
     if pending_tasks > 0 {
         let recovery_hint = full_delivered_evidence_hint(EvidenceRecoveryFormat::Compact);
@@ -853,7 +851,6 @@ fn verification_reminder_text(
 pub(super) fn refresh_verification_reminder(
     app: &App,
     messages: &mut Vec<Message>,
-    compacted: bool,
 ) -> bool {
     use crate::ai::tools::storage::mutation_log;
     let summary = mutation_log::verification_reminder_summary();
@@ -881,10 +878,6 @@ pub(super) fn refresh_verification_reminder(
                 .is_some_and(|verification| !verification.assessment().gaps.is_empty())
         })
         .count();
-    let compacted = compacted
-        || messages
-            .iter()
-            .any(crate::ai::history::compress::is_context_compaction_state);
     let text = verification_reminder_text(
         summary.revision,
         summary.stale_checks,
@@ -892,7 +885,6 @@ pub(super) fn refresh_verification_reminder(
         pending.len(),
         task_gaps,
         crate::ai::driver::runtime_ctx::is_resume_turn(),
-        compacted,
     );
     let previous = messages
         .iter()
@@ -936,21 +928,20 @@ mod tests {
     #[test]
     fn verification_reminder_requires_work_and_recovery_or_current_gaps() {
         use super::verification_reminder_text as reminder;
-        for (resume, compacted) in [(false, false), (true, false), (false, true), (true, true)] {
-            assert!(reminder(0, 0, 0, 0, 0, resume, compacted).is_none());
+        for resume in [false, true] {
+            assert!(reminder(0, 0, 0, 0, 0, resume).is_none());
         }
-        assert!(reminder(2, 0, 0, 0, 0, false, false).is_none());
-        assert!(reminder(2, 0, 0, 0, 0, true, false).is_some());
-        assert!(reminder(2, 0, 0, 0, 0, false, true).is_some());
+        assert!(reminder(2, 0, 0, 0, 0, false).is_none());
+        assert!(reminder(2, 0, 0, 0, 0, true).is_some());
         for gaps in [1, 2, 3] {
-            assert!(reminder(2, 0, gaps, 0, 0, false, false).is_some());
+            assert!(reminder(2, 0, gaps, 0, 0, false).is_some());
         }
-        let stale = reminder(2, 1, 1, 0, 0, false, false).unwrap();
+        let stale = reminder(2, 1, 1, 0, 0, false).unwrap();
         assert!(stale.contains("revision 2: 1 stale check(s)"));
         assert!(stale.contains("show_changes"));
-        assert!(reminder(0, 0, 0, 1, 0, false, false).is_none());
-        assert!(reminder(0, 0, 0, 1, 0, true, false).is_some());
-        let task_gap = reminder(0, 0, 0, 1, 1, false, false).unwrap();
+        assert!(reminder(0, 0, 0, 1, 0, false).is_none());
+        assert!(reminder(0, 0, 0, 1, 0, true).is_some());
+        let task_gap = reminder(0, 0, 0, 1, 1, false).unwrap();
         assert!(task_gap.contains("1 unintegrated task result(s), 1 report gap(s)"));
         assert!(
             task_gap
@@ -1069,19 +1060,21 @@ mod tests {
                         runtime_ctx::DRIVER_CTX.sync_scope(context, || {
                             let mut messages = Vec::new();
                             assert_eq!(
-                                super::refresh_verification_reminder(&app, &mut messages, false),
+                                super::refresh_verification_reminder(&app, &mut messages),
                                 expected_gaps > 0,
                                 "{kind}, optimizations={enabled}"
                             );
-                            super::refresh_verification_reminder(&app, &mut messages, true);
-                            assert_eq!(messages.len(), 1);
-                            let text = messages[0].content.as_str().unwrap();
-                            assert!(text.contains(&format!(
-                                "1 unintegrated task result(s), {expected_gaps} report gap(s)"
-                            )));
-                            assert!(text.contains("task_evidence_read(source=\"delivered\", view=\"raw\", exact task_id)"));
-                            assert!(text.contains("omitting fields/max_chars/cursor"));
-                            assert!(!text.contains("fields=["));
+                            if let Some(message) = messages.first() {
+                                let text = message.content.as_str().unwrap();
+                                assert!(text.contains(&format!(
+                                    "1 unintegrated task result(s), {expected_gaps} report gap(s)"
+                                )));
+                                assert!(text.contains("task_evidence_read(source=\"delivered\", view=\"raw\", exact task_id)"));
+                                assert!(text.contains("omitting fields/max_chars/cursor"));
+                                assert!(!text.contains("fields=["));
+                            } else {
+                                assert_eq!(expected_gaps, 0);
+                            }
                             let delivered = execute_task_evidence_read(&serde_json::json!({
                                 "task_id": kind, "source": "delivered", "view": "raw",
                             }))
@@ -1144,28 +1137,16 @@ mod tests {
                     &TurnQuestionOrigin::User,
                 );
                 let mut messages = vec![quoted.clone()];
-                assert!(!super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
+                assert!(!super::refresh_verification_reminder(&app, &mut messages));
                 mutation_log::with_tool_call("write", || {
                     mutation_log::record(&root.join("a.rs"), "write", None, Some("a"))
                 });
-                assert!(super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
+                assert!(super::refresh_verification_reminder(&app, &mut messages));
                 assert_eq!(messages.len(), 2);
                 assert_eq!(messages[0], quoted);
                 let path = mutation_log::log_path().unwrap();
                 for _ in 0..8 {
-                    assert!(!super::refresh_verification_reminder(
-                        &app,
-                        &mut messages,
-                        false
-                    ));
+                    assert!(!super::refresh_verification_reminder(&app, &mut messages));
                     assert_eq!(mutation_log::recovered_records_at(&path), 1);
                     assert_eq!(mutation_log::full_reads_at(&path), 0);
                 }
@@ -1181,25 +1162,12 @@ mod tests {
                     "Finished dev target(s)",
                 );
                 let evidence = std::fs::read(mutation_log::log_path().unwrap()).unwrap();
-                assert!(super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
+                assert!(super::refresh_verification_reminder(&app, &mut messages));
                 assert_eq!(messages, vec![quoted.clone()]);
                 assert_eq!(mutation_log::recovered_records_at(&path), 3);
                 crate::ai::history::compress::upsert_context_compaction_state(&mut messages);
-                assert!(super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
-                assert_eq!(messages.len(), 3);
-                assert!(!super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
+                assert!(!super::refresh_verification_reminder(&app, &mut messages));
+                assert_eq!(messages.len(), 2);
                 assert_eq!(
                     std::fs::read(mutation_log::log_path().unwrap()).unwrap(),
                     evidence
@@ -1220,11 +1188,7 @@ mod tests {
                 let mut mutation = serde_json::to_value(&mutation_log::read_all()[0]).unwrap();
                 mutation["seq"] = serde_json::json!(2);
                 append(mutation);
-                assert!(super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
+                assert!(super::refresh_verification_reminder(&app, &mut messages));
                 let reminder = messages
                     .iter()
                     .find(|message| super::is_verification_reminder(message))
@@ -1242,30 +1206,12 @@ mod tests {
                 check["covers_revision"] = serde_json::json!(2);
                 check["originating_command_call_id"] = serde_json::json!("recheck");
                 append(check);
-                assert!(super::refresh_verification_reminder(
-                    &app,
-                    &mut messages,
-                    false
-                ));
-                let reminder = messages
-                    .iter()
-                    .find(|message| super::is_verification_reminder(message))
-                    .unwrap();
-                assert!(
-                    reminder
-                        .content
-                        .as_str()
-                        .unwrap()
-                        .contains("revision 2: 0 stale check(s), 0 command gap(s)")
-                );
+                assert!(super::refresh_verification_reminder(&app, &mut messages));
+                assert!(!messages.iter().any(super::is_verification_reminder));
                 let evidence = std::fs::read(&path).unwrap();
                 let full_reads = mutation_log::full_reads_at(&path);
                 for _ in 0..8 {
-                    assert!(!super::refresh_verification_reminder(
-                        &app,
-                        &mut messages,
-                        false
-                    ));
+                    assert!(!super::refresh_verification_reminder(&app, &mut messages));
                     assert_eq!(mutation_log::recovered_records_at(&path), 5);
                     assert_eq!(mutation_log::full_reads_at(&path), full_reads);
                 }

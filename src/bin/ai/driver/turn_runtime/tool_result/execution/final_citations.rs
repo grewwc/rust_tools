@@ -389,7 +389,8 @@ fn inline_execute_command_cd_dir(command: &str, base: Option<&Path>) -> Option<P
 /// often cite a basename after reading an absolute file path or running a command from a
 /// subdirectory; validating only against the process cwd incorrectly rejects those citations.
 /// No recursive search is performed: every extra root must come from an explicit tool path,
-/// cwd, or a conservatively parsed leading `cd <path> && ...` command prefix.
+/// cwd, a conservatively parsed leading `cd <path> && ...` command prefix, or an existing
+/// path named in an `execute_command` command line.
 pub(in crate::ai::driver::turn_runtime) fn final_citation_base_dirs(
     messages: &[Message],
     effective_cwd: Option<&Path>,
@@ -424,15 +425,21 @@ pub(in crate::ai::driver::turn_runtime) fn final_citation_base_dirs(
                 push_citation_base_dir(&mut base_dirs, cwd.clone());
             }
             if tool_call.function.name == "execute_command" {
-                let command_cwd =
-                    crate::ai::tools::service::execute_command_arg(&args).and_then(|command| {
-                        inline_execute_command_cd_dir(
-                            command,
-                            tool_cwd.as_deref().or(effective_cwd),
-                        )
-                    });
-                if let Some(command_cwd) = command_cwd {
-                    push_citation_base_dir(&mut base_dirs, command_cwd);
+                if let Some(command) = crate::ai::tools::service::execute_command_arg(&args) {
+                    let command_cwd = inline_execute_command_cd_dir(
+                        command,
+                        tool_cwd.as_deref().or(effective_cwd),
+                    );
+                    if let Some(command_cwd) = &command_cwd {
+                        push_citation_base_dir(&mut base_dirs, command_cwd.clone());
+                    }
+                    let command_base = command_cwd
+                        .as_deref()
+                        .or(tool_cwd.as_deref())
+                        .or(effective_cwd);
+                    for base in command_path_base_dirs(command, command_base) {
+                        push_citation_base_dir(&mut base_dirs, base);
+                    }
                 }
             }
             for raw_path in ["file_path", "path"]
@@ -457,6 +464,56 @@ pub(in crate::ai::driver::turn_runtime) fn final_citation_base_dirs(
         }
     }
     base_dirs
+}
+
+/// Explicit path tokens named in an `execute_command` command line and existing
+/// relative to that command's own cwd. Models routinely cite a file they only
+/// inspected through a command (`sed`, `grep`, `cat`), so its directory is an
+/// observed citation root even when no `read_file` call named it. Only existing
+/// paths count: globs, shell expansions, option tokens, and typos stay unknown
+/// instead of inventing a root.
+fn command_path_base_dirs(command: &str, cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    let Some(cwd) = cwd else {
+        return bases;
+    };
+    // A command line is model-generated and unbounded; cap the probing so a
+    // pathological command cannot turn one final gate into thousands of stats.
+    for token in command.split_whitespace().take(512) {
+        let token = token.trim_matches(|character: char| {
+            matches!(
+                character,
+                '\'' | '"' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+            )
+        });
+        if token.is_empty()
+            || token.starts_with('-')
+            || token.chars().any(|character| {
+                matches!(
+                    character,
+                    '$' | '`' | '*' | '?' | '=' | '|' | '&' | '<' | '>' | '~' | '!'
+                )
+            })
+        {
+            continue;
+        }
+        let path = Path::new(token);
+        let resolved = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        match std::fs::metadata(&resolved) {
+            Ok(metadata) if metadata.is_dir() => push_citation_base_dir(&mut bases, resolved),
+            Ok(_) => {
+                if let Some(parent) = resolved.parent() {
+                    push_citation_base_dir(&mut bases, parent.to_path_buf());
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    bases
 }
 
 /// Missing paths and absent lines yield `Some(false)`. Other I/O failures and size limits
@@ -583,7 +640,7 @@ pub(in crate::ai::driver::turn_runtime) fn final_response_citation_gate_action(
     let suffix = (omitted > 0).then(|| format!(" and {omitted} more"));
     let note = format!(
         "{FINAL_CITATION_RETRY_MARKER}\n\
-         The draft final response contains file/line citations that could not be validated locally: {listed}{}.\n\
+         Your own draft final response (not the user's message) contains file/line citations that could not be validated locally: {listed}{}.\n\
          This is not a final answer. Recheck the cited paths and line numbers using existing evidence or focused reads, then give a corrected answer.\n\
          Do not retain, invent, or replace a citation unless the path and line are supported by observed evidence.",
         suffix.as_deref().unwrap_or_default(),
