@@ -31,6 +31,7 @@ pub use command_tools::validate_execute_command;
 
 pub(crate) use patch_tools::{
     PATCH_TEXT_BLOCK_START, apply_patch_target_paths_from_args, apply_patch_target_paths_from_patch,
+    split_unified_diff_by_file,
 };
 #[cfg(test)]
 pub(crate) use registry::common::ToolReplayRegistration;

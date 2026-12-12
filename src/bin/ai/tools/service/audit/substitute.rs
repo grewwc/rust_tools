@@ -2,6 +2,7 @@ use super::lexer::{
     HereDocSpec, effective_command_tokens, matches_heredoc_terminator, parse_heredoc_at,
     validate_and_skip_heredoc_bodies,
 };
+use super::policy::{CommandCapability, command_capability};
 use super::validate_execute_command;
 pub(crate) use crate::ai::path_utils::normalize_lexical as normalize_path;
 
@@ -1074,6 +1075,182 @@ fn is_literal_seq_substitution(inner: &str) -> bool {
     (1..=3).contains(&count)
 }
 
+/// Programs whose arguments the audit treats as pure data: they never
+/// interpret an argument as a program to run, a path to write, or code to
+/// re-interpret. Embedded quoted substitutions are relaxed only for these.
+const PURE_DATA_PROGRAMS: &[&str] = &["echo", "printf", "seq", "date"];
+
+/// Start of the double-quoted region containing the marker at `marker_at`
+/// (the index just past its opening quote), or `None` when the marker is not
+/// inside double quotes. The scan skips escapes, variable references, and
+/// nested substitutions, so a quote inside a substitution body cannot leak
+/// into the enclosing quote state; an undecidable prefix is reported as not
+/// quoted (fail closed).
+fn double_quoted_region_start(command: &str, marker_at: usize) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    let mut region_start = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_comment = false;
+    let mut escaped = false;
+    while i < marker_at {
+        let b = bytes[i];
+        if in_comment {
+            // A comment runs to the end of the line; `\` + newline continues
+            // it, since the shell splices continuations before comments.
+            if b == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                in_comment = false;
+            }
+            i += 1;
+            continue;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match b {
+                b'\\' => escaped = true,
+                b'"' => in_double = false,
+                b'`' => {
+                    let Some(close) = find_matching_backtick(command, i) else {
+                        return None;
+                    };
+                    i = close + 1;
+                    continue;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    if bytes.get(i + 2) == Some(&b'(') {
+                        let Some(end) = skip_arithmetic_expansion(command, i) else {
+                            return None;
+                        };
+                        i = end;
+                    } else {
+                        let Some(close) = find_matching_shell_paren(command, i + 1) else {
+                            return None;
+                        };
+                        i = close + 1;
+                    }
+                    continue;
+                }
+                b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                    let Some(end) = skip_variable_reference(command, i) else {
+                        return None;
+                    };
+                    i = end;
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'\'' => in_single = true,
+            b'"' => {
+                in_double = true;
+                region_start = i + 1;
+            }
+            b'`' => {
+                let Some(close) = find_matching_backtick(command, i) else {
+                    return None;
+                };
+                i = close + 1;
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                if bytes.get(i + 2) == Some(&b'(') {
+                    let Some(end) = skip_arithmetic_expansion(command, i) else {
+                        return None;
+                    };
+                    i = end;
+                } else {
+                    let Some(close) = find_matching_shell_paren(command, i + 1) else {
+                        return None;
+                    };
+                    i = close + 1;
+                }
+                continue;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                let Some(end) = skip_variable_reference(command, i) else {
+                    return None;
+                };
+                i = end;
+                continue;
+            }
+            // ANSI-C quoting (`$'...'`) lets backslashes escape quotes, which
+            // the plain single-quote state would misread; fail closed.
+            b'$' if bytes.get(i + 1) == Some(&b'\'') => return None,
+            // `#` starts a comment only at a word boundary; quote state must
+            // not leak across it (e.g. `echo # "` leaves no open quote).
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'(' | b')'
+                ) =>
+            {
+                in_comment = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    in_double.then_some(region_start)
+}
+
+/// Whether the word starting at `word_start` is the target of a redirection
+/// (`>`, `>>`, `2>`, `>&`, `>|`, `<`, `<<<`). A substitution there would hide
+/// a write path or file descriptor from the path-scope checks, so the
+/// embedded relaxation must not apply.
+fn word_follows_redirection(bytes: &[u8], word_start: usize) -> bool {
+    let mut i = word_start;
+    loop {
+        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
+            i -= 1;
+        }
+        // `\` + newline is spliced before parsing, so the operator can sit
+        // one continuation earlier than a raw backward scan sees it.
+        if i > 0 && bytes[i - 1] == b'\\' {
+            i -= 1;
+            continue;
+        }
+        break;
+    }
+    i > 0 && matches!(bytes[i - 1], b'<' | b'>' | b'&' | b'|')
+}
+
+/// Literal prefix between a double-quote region start and the marker, with
+/// line continuations (`\` + newline) spliced out: the shell removes them
+/// before parsing, so `"\` newline `-s$(...)"` is really the option `-s...`.
+fn effective_word_prefix(command: &str, region_start: usize, marker_at: usize) -> String {
+    let prefix = &command[region_start..marker_at];
+    let mut effective = String::with_capacity(prefix.len());
+    let mut chars = prefix.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && chars.peek() == Some(&'\n') {
+            chars.next();
+            continue;
+        }
+        effective.push(c);
+    }
+    effective
+}
+
 /// Reject a single active substitution (`$(...)` or backtick) whose runtime
 /// output could reach a position the audit semantically checks (the program
 /// name, a `git` subcommand, an interpreter `-c` flag, a path or glob subject
@@ -1084,11 +1261,14 @@ fn is_literal_seq_substitution(inner: &str) -> bool {
 /// `for cmd in $(printf rm); do $cmd -rf target; done` and
 /// `cmd=$(printf rm); $cmd -rf target` split into individually innocent
 /// segments while the shell executes the banned program. This guard does not
-/// track shell variables, so only two positions pass: a complete loop-list word
-/// running `seq` with one to three literal integer bounds, or a complete
+/// track shell variables, so only these positions pass: a complete loop-list
+/// word running `seq` with one to three literal integer bounds; a complete
 /// double-quoted word `"$(...)"` / `` "`...`" `` in an argument of a pure-data
-/// program (`echo`/`printf`/`seq`/`date`). Other shapes may be materialized earlier
-/// by `materialize_safe_shell_substitutions` in `service/command.rs`; remaining
+/// program (`echo`/`printf`/`seq`/`date`); or an embedded substitution inside a
+/// double-quoted argument word of such a program when its inner command is
+/// read-only and the word cannot be an option or a redirection target. Other
+/// shapes may be materialized earlier by
+/// `materialize_safe_shell_substitutions` in `service/command.rs`; remaining
 /// raw forms are rejected here.
 pub(crate) fn check_substitution_at(
     command: &str,
@@ -1177,13 +1357,31 @@ pub(crate) fn check_substitution_at(
             }
         }
     }
-    // Pure-data programs whose arguments the audit never inspects — but only
-    // for the materializable whole-word form. An unquoted or partial-word
-    // substitution would execute its inner command raw (e.g. `echo $(git
-    // commit ...)` runs the commit without the confirmation gate) or let the
-    // output split into extra words.
-    if quoted_exact && matches!(eff_program, "echo" | "printf" | "seq" | "date") {
+    // Pure-data programs whose arguments the audit never inspects. An
+    // unquoted substitution would let the output split into extra words and
+    // would run its inner command raw (e.g. `echo $(git commit ...)` runs the
+    // commit without the confirmation gate), so only these shapes pass:
+    // - a materializable whole quoted word;
+    // - an embedded substitution inside a double-quoted word, where quotes
+    //   suppress splitting and the guards keep the word from becoming an
+    //   option (`-` prefix), an assignment-like token (`=`), or a redirection
+    //   target (hidden write path). The inner command must be read-only:
+    //   read-only commands never require a confirmation gate, so running one
+    //   raw cannot mutate state or skip a prompt a top-level invocation would
+    //   have shown.
+    if quoted_exact && PURE_DATA_PROGRAMS.contains(&eff_program) {
         return Ok(());
+    }
+    if PURE_DATA_PROGRAMS.contains(&eff_program)
+        && !word_follows_redirection(bytes, word_start)
+        && command_capability(inner) == CommandCapability::ReadOnly
+    {
+        if let Some(region_start) = double_quoted_region_start(command, marker_at) {
+            let prefix = effective_word_prefix(command, region_start, marker_at);
+            if !prefix.is_empty() && !prefix.starts_with('-') && !prefix.contains('=') {
+                return Ok(());
+            }
+        }
     }
     Err(format!(
         "{label} may not generate an argument for `{program}`: its runtime output cannot \

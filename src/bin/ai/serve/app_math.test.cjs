@@ -1969,7 +1969,8 @@ test("a phone switch resets the scroll baseline before following the tail", asyn
 });
 
 test("stale history appends canonical progress without replacing its prefix", async () => {
-  const old = { key: "mounted-old" };
+  // Mounted canonical rows carry the key the append-only window matches on.
+  const old = { key: "mounted-old", dataset: { canonicalKey: "old" } };
   const liveUser = { key: "temporary-user" };
   const staleBox = { key: "temporary-live-box" };
   const h = historyHarness({ existingKeys: ["old"], existingNodes: [old, liveUser, staleBox] });
@@ -2052,7 +2053,7 @@ test("an in-flight input never claims an older identical message", async () => {
 });
 
 test("history retains image nodes and URLs across repeated progress and normal refresh", async () => {
-  const old = { key: "mounted-old" };
+  const old = { key: "mounted-old", dataset: { canonicalKey: "old" } };
   const h = historyHarness({ existingKeys: ["old"], existingNodes: [old] });
   h.context.previewUrls.set(old, "blob:old-preview");
   await h.context.loadHistory({ messages: [], histTotal: 2, appendOnly: true });
@@ -2067,13 +2068,28 @@ test("history retains image nodes and URLs across repeated progress and normal r
 });
 
 test("a sliding history window retires only rows that left the window", async () => {
-  const first = { key: "first" }, image = { key: "image" };
+  const first = { key: "first", dataset: { canonicalKey: "first" } };
+  const image = { key: "image", dataset: { canonicalKey: "image" } };
   const h = historyHarness({ existingKeys: ["first", "image"], existingNodes: [first, image] });
   h.rows.splice(0, h.rows.length, { key: "image" }, { key: "new" });
   await h.context.loadHistory({ messages: [], histTotal: 201, appendOnly: true });
   assert.equal(h.clears(), 0);
   assert.equal(h.root.children[0], image);
   assert.deepEqual(h.retired, [first]);
+});
+
+test("append-only progress keeps a group that owns a retained row", async () => {
+  // An execution group or turn wrapper is one child owning many rows, so a
+  // child count cannot stand in for the retained window. The stale child sits
+  // before the group: retiring by position would detach rows still on screen.
+  const stale = { key: "stale" };
+  const grouped = { children: [{ key: "first", dataset: { canonicalKey: "first" }, children: [] }] };
+  const h = historyHarness({ existingKeys: ["first"], existingNodes: [stale, grouped] });
+  h.rows.splice(0, h.rows.length, { key: "first" }, { key: "new" });
+  await h.context.loadHistory({ messages: [], histTotal: 2, appendOnly: true });
+  assert.equal(h.clears(), 0, "the grouped prefix is not rebuilt");
+  assert.equal(h.root.children[0], grouped, "the group stays mounted at its own position");
+  assert.deepEqual(h.retired, [stale], "only the child owning no retained row is retired");
 });
 
 test("a changed canonical row rebuilds safely without retiring a running box", async () => {
@@ -2885,7 +2901,7 @@ test("a sidebar pick lands on the newest turn after its history loads", () => {
 });
 
 test("same-session history refresh preserves a phone reader's position", async () => {
-  const old = { key: "mounted-old" };
+  const old = { key: "mounted-old", dataset: { canonicalKey: "old" } };
   const h = historyHarness({ existingKeys: ["old"], existingNodes: [old], follow: false });
   h.root.scrollTop = 37;
   await h.context.loadHistory({ messages: [], histTotal: 2, appendOnly: false });
@@ -3049,4 +3065,15 @@ test("prompt paste gives same-named clipboard images distinct upload names", asy
     '[{"filename":"image.png","data_base64":"b25l"},'
     + '{"filename":"image-2.png","data_base64":"dHdv"},'
     + '{"filename":"IMAGE-3.PNG","data_base64":"dGhyZWU="}]');
+});
+
+test("an out-of-order transcript rebuilds instead of trusting mounted keys", async () => {
+  // Both canonical rows are mounted, so a membership-only fast path calls this
+  // window unchanged and leaves the older reply under the newer one forever.
+  const newer = { key: "mounted-new", dataset: { canonicalKey: "new", canonicalIndex: "1" } };
+  const older = { key: "mounted-old", dataset: { canonicalKey: "old", canonicalIndex: "0" } };
+  const h = historyHarness({ existingKeys: ["old", "new"], existingNodes: [newer, older] });
+  await h.context.loadHistory();
+  assert.equal(h.clears(), 1);
+  assert.deepEqual(renderedKeys(h.root), ["old", "new"]);
 });

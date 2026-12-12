@@ -41,6 +41,9 @@ pub(in crate::ai::driver::turn_runtime) struct FinalGateState {
     // Earlier audit stages have separate canonical message buffers. Keep their IDs
     // reserved even after their observation bodies leave the bounded evidence cache.
     pub(super) critical_prior_tool_call_ids: rust_tools::commonw::FastSet<String>,
+    // Bounded per-turn record of confirmed mutations and post-mutation commands.
+    // Injected into the live request projection only; never persisted.
+    pub(super) evidence_ledger: super::evidence_ledger::TurnEvidenceLedger,
 }
 
 impl FinalGateState {
