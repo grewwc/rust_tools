@@ -892,12 +892,12 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The snapshot includes the shared attachment summary and the intentional
 // paragraph-sized KaTeX rule with automatic overflow on both axes, plus the
 // mobile warm user timestamp color, token-based plan/task cards, and the
-// opaque sidebar running badges and rails.
+// opaque sidebar running badges and rails, and the compact Manage groups rows.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "aa4c1ac277b9e81024c97a96199e0fcca21e3f06d814e6973949fd6c4290c604",
+    "1eb79e47672c5201c8cf4d2af2ce92ae1f8596df04450209c84540fa9b37149f",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -907,7 +907,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "aa4c1ac277b9e81024c97a96199e0fcca21e3f06d814e6973949fd6c4290c604",
+    "1eb79e47672c5201c8cf4d2af2ce92ae1f8596df04450209c84540fa9b37149f",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1217,7 +1217,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "b2bf642ada4bf868cb08639964f2db1c8c6a9178dca8a0fe1b854eb4616105eb",
+    "37c9f0bec58532dc50a2bdd0128ade581c5e03e68d01fb4745b806eeefd77007",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

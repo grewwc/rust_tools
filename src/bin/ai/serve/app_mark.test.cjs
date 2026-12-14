@@ -1354,12 +1354,17 @@ for (const phone of [false, true]) test("session menu opens actions with one pre
   assert.deepEqual(h.requests, []);
 });
 
-test("empty groups stay available through Manage groups without occupying list rows", async () => {
+test("empty groups stay in the sidebar and remain available through Manage groups", async () => {
   const groups = [{ id: "empty", name: "Empty group", order: 0, pinned: false }];
   const h = harness({ groups });
   await h.context.loadSessionGroups();
   h.context.renderSessionList(h.context.lastItems);
-  assertUnassignedGroup(h.elements.sesslist, 2);
+  // A just-created group has no sessions yet, but its header is the only way
+  // to notice it in the sidebar; Manage groups is a secondary entry point.
+  const heads = h.elements.sesslist.querySelectorAll(".session-group-head");
+  assert.deepEqual(heads.map((head) => head.querySelector(".session-group-name").textContent), ["Empty group", "Unassigned"]);
+  assert.equal(heads[0].querySelector(".session-group-more").hidden, true, "an empty group offers no pager");
+  assert.equal(heads[0].querySelector(".session-group-toggle").getAttribute("aria-expanded"), "false");
   h.elements.sessmore.open = true;
   await h.dispatch(h.elements.sessiongroupmanage, "click").done;
   assert.equal(h.elements.sessmore.open, false);

@@ -132,7 +132,11 @@ test("Unassigned offers direct creation even with no unassigned sessions", async
   assert.equal(head.querySelector(".session-group-name").textContent, "Unassigned");
   assert.equal(head.querySelector(".session-group-new").title, "New session in Unassigned");
   h.context.renderSessionList([]);
-  assert.equal(h.elements.sesslist.querySelector(".session-group-new").title, "New session in Unassigned");
+  const emptyHeads = h.elements.sesslist.querySelectorAll(".session-group-head");
+  assert.equal(emptyHeads.length, 2);
+  assert.equal(emptyHeads[0].querySelector(".session-group-name").textContent, "Work");
+  assert.equal(emptyHeads[1].querySelector(".session-group-name").textContent, "Unassigned");
+  assert.equal(emptyHeads[1].querySelector(".session-group-new").title, "New session in Unassigned");
 });
 
 test("creation leaves filtered views so the new session's destination is reachable", async () => {

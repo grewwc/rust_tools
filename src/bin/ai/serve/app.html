@@ -360,8 +360,13 @@ button.stop::after {
 #sessiongroupbody .session-group-filters { display:flex; gap:6px; }
 #sessiongroupbody .session-group-filters button { flex:1; text-align:center; }
 #sessiongroupbody .session-group-filters button[aria-pressed="true"] { color:var(--acc); border-color:var(--acc); }
-#sessiongroupbody .session-group-manager-row { display:flex; flex-wrap:wrap; gap:6px; padding:6px 0; border-bottom:1px solid var(--line); }
-#sessiongroupbody .session-group-manager-name { width:100%; overflow-wrap:anywhere; }
+#sessiongroupbody .session-group-manager-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 0; border-bottom:1px solid var(--line); }
+/* One group is one row: the name takes the remaining width and its actions
+   stay small beside it, so a repeated "Hide from sidebar" button is never
+   mistaken for another group entry. */
+#sessiongroupbody .session-group-manager-name { flex:1 1 120px; width:auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#sessiongroupbody .session-group-manager-row > button:not(.session-group-manager-name) { flex:0 0 auto; min-height:30px; padding:2px 8px; font-size:11px; text-align:center; white-space:nowrap; }
+#sessiongroupbody .session-group-manager-activity { flex:1 1 100%; color:var(--dim); font-size:11px; }
 #sessiongrouperror { color:var(--err); font-size:12px; overflow-wrap:anywhere; }
 #scrim { display:none; }
 /* The override wrapper is transparent by default; the width queries below
@@ -13213,7 +13218,9 @@ function appendSessionGroupHeader(ul, group, items) {
   more.textContent = "More";
   more.setAttribute("aria-label", "Load more sessions in " + (group?.name || "Unassigned"));
   if (group && !group.hidden) {
-    more.hidden = false;
+    // An empty group without assignments has no sessions to page through yet;
+    // the pager entry unhides this once a loaded page exists.
+    more.hidden = !items.length && !Object.values(sessionGroupAssignments).includes(group.id);
     more.onclick = (event) => {
       event.stopPropagation();
       // A group whose sessions are all older than the global window starts
@@ -14107,10 +14114,17 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
       // than the loaded global window, so keep its header discoverable and
       // let the header's pager fetch them.
       const assignedHeader = groupId !== null && !markedOnly && !sessArchivedOnly && assignedGroups.has(groupId);
-      if (!bucket.items.length && !pageBusy && !assignedHeader && (groupId !== null || markedOnly || sessArchivedOnly) && !sessionGroupTemporaryOpen.has(sessionGroupTemporaryKey(groupId))) continue;
+      // The unfiltered view keeps every visible group header, including a
+      // just-created group that has no sessions yet; hiding it makes the new
+      // group look lost until something is assigned to it. Starred/Archived
+      // views still drop empty groups so those filters list only matching work.
+      if (!bucket.items.length && !pageBusy && !assignedHeader && (markedOnly || sessArchivedOnly) && !sessionGroupTemporaryOpen.has(sessionGroupTemporaryKey(groupId))) continue;
       entries.push(bucket);
       for (const s of bucket.items) entries.push({ s, groupId });
-      if (!markedOnly && !sessArchivedOnly && sessionGroupPageRevealed(groupId)) entries.push({ pageControl: true, groupId });
+      // A group with no loaded rows, no page and no assignment has nothing to
+      // page through; its header stays compact instead of offering "More".
+      const emptyKnownGroup = groupId !== null && !bucket.items.length && !page && !assignedHeader;
+      if (!markedOnly && !sessArchivedOnly && sessionGroupPageRevealed(groupId) && !emptyKnownGroup) entries.push({ pageControl: true, groupId });
     }
   }
   // Rows, group headers, pager controls and empty states are all rebuilt from

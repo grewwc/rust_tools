@@ -250,7 +250,7 @@ test("formula overflow and paragraph typography apply across every theme", () =>
 
 test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and desktop themes", () => {
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
-  assert.equal(Buffer.byteLength(css), 116738);
+  assert.equal(Buffer.byteLength(css), 117313);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "9aee1b80f0536d27989ae5b13fbe1f5c63ce073297944395292b2fe592dac653");
+    "391d1400fb0a7a31e1a18dadd061d30d885d6c8cc12ccaf96db3c579494ee10f");
 });
