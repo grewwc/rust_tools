@@ -1,9 +1,6 @@
 {
-  "key": "longcat-2.5-free",
-  "aliases": [
-    "iceman"
-  ],
-  "name": "longcat-2.5-free",
+  "key": "muse-ember-1.1-free",
+  "name": "muse-ember-1.1-free",
   "adapter": "opencode",
   "quality_tier": "standard",
   "is_vl": true,
@@ -12,8 +9,8 @@
   "enable_thinking": true,
   "default_reasoning_effort": "max",
   "subagent_priority": 80,
-  "context_window_tokens": 262144,
-  "max_output_tokens": 131072,
+  "context_window_tokens": 1048576,
+  "max_output_tokens": 270000,
   "endpoint": "https://opencode.ai/inference/go/openai/v1/chat/completions",
-  "_comment": "OpenCode Go model (https://opencode.ai/docs/go/): free for a limited time with unlimited usage on both Go and Go Plus (id iceman-contributor-free, released 2026-10-24, stealth model). Text-only input, not VL. Contributor model: prompts and completions are used to improve the model (training: Yes, retention: Not ZDR) - enable only if that is acceptable, same class as the Muse Spark contributor entries. Limits per models.dev: 256K context, 128K output."
+  "_comment": "OpenCode Go model (https://opencode.ai/docs/console/go): Muse Ember 1.1 Free (id muse-ember-1.1-free), free for a limited time. Per models.dev (https://models.dev, fetched 2026-12-14): Meta's efficient reasoning model for high-volume agent work; 1M-token context, 270K output cap, reasoning effort minimal/low/medium/high/xhigh/max, tool calling, and text/image/video/PDF input. The same model is also listed under the OpenCode (Zen) provider; this entry targets the Go gateway."
 }

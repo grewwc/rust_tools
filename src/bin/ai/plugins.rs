@@ -7,6 +7,7 @@
 // so enabling, disabling, updating, or removing a plugin is a filesystem
 // operation rather than a copy into user-owned directories.
 
+use std::cmp::Ordering;
 use std::fs;
 use std::io;
 use std::os::unix::process::CommandExt;
@@ -14,13 +15,16 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ai::config_schema::AiConfig;
 use crate::commonw::{configw, utils::expanduser};
 
 const DEFAULT_PLUGINS_DIR: &str = "~/.config/rust_tools/plugins";
 const DISABLED_MARKER: &str = ".disabled";
+/// Install provenance stored beside a plugin's payload. `update` re-fetches
+/// from this source, so it must survive the copy that installs the plugin.
+const INSTALL_METADATA: &str = ".rust_tools-install.json";
 const INSTALL_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".cache"];
 /// Upper bound on `git clone` during install so an unreachable host cannot
 /// hold the session indefinitely.
@@ -143,7 +147,10 @@ impl InstalledPlugin {
 }
 
 pub(super) fn installed_plugins() -> Vec<InstalledPlugin> {
-    let root = plugins_dir();
+    installed_plugins_in(&plugins_dir())
+}
+
+fn installed_plugins_in(root: &Path) -> Vec<InstalledPlugin> {
     let Ok(entries) = fs::read_dir(&root) else {
         return Vec::new();
     };
@@ -501,6 +508,16 @@ pub(super) fn find_command(name: &str) -> Option<PluginCommand> {
 /// directory. The component directories are copied into the plugin store and
 /// then loaded in place by the normal registries.
 pub(super) fn install(source: &str, requested_plugin: Option<&str>) -> Result<String, String> {
+    install_into(&plugins_dir(), source, requested_plugin)
+}
+
+/// Installs into an explicit plugin store root. `source` is recorded verbatim
+/// in the install metadata so `update` can re-fetch from the same origin.
+fn install_into(
+    root: &Path,
+    source: &str,
+    requested_plugin: Option<&str>,
+) -> Result<String, String> {
     let source = source.trim();
     if source.is_empty() {
         return Err("missing plugin source".to_string());
@@ -513,7 +530,7 @@ pub(super) fn install(source: &str, requested_plugin: Option<&str>) -> Result<St
         (PathBuf::from(expanded), false)
     };
 
-    let result = install_from_path(&source_path, requested_plugin);
+    let result = install_from_path(root, &source_path, requested_plugin, source);
 
     if cloned {
         let _ = fs::remove_dir_all(&source_path);
@@ -521,7 +538,12 @@ pub(super) fn install(source: &str, requested_plugin: Option<&str>) -> Result<St
     result
 }
 
-fn install_from_path(source_path: &Path, requested_plugin: Option<&str>) -> Result<String, String> {
+fn install_from_path(
+    root: &Path,
+    source_path: &Path,
+    requested_plugin: Option<&str>,
+    source_label: &str,
+) -> Result<String, String> {
     if !source_path.exists() {
         return Err(format!(
             "plugin source not found: {}",
@@ -531,7 +553,7 @@ fn install_from_path(source_path: &Path, requested_plugin: Option<&str>) -> Resu
     let (name, payload) = resolve_install_source(source_path, requested_plugin)?;
     validate_plugin_name(&name)?;
 
-    let root = ensure_plugins_dir().map_err(|error| format!("create plugin dir: {error}"))?;
+    fs::create_dir_all(root).map_err(|error| format!("create plugin dir: {error}"))?;
     let destination = root.join(&name);
     if destination.exists() {
         return Err(format!(
@@ -553,6 +575,16 @@ fn install_from_path(source_path: &Path, requested_plugin: Option<&str>) -> Resu
             staging.display()
         )
     })?;
+
+    let metadata = InstallMetadata {
+        source: source_label.to_string(),
+        plugin: name.clone(),
+        version: source_plugin_version(source_path, &name, &payload),
+    };
+    if let Err(error) = write_install_metadata(&staging, &metadata) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
 
     if let Err(error) = fs::rename(&staging, &destination) {
         let _ = fs::remove_dir_all(&staging);
@@ -905,6 +937,227 @@ fn existing_plugin_dir(name: &str) -> Result<PathBuf, String> {
     Ok(directory)
 }
 
+/// Install provenance persisted with the plugin payload. `version` is what the
+/// source advertised at install time: payload manifests can be absent (a
+/// marketplace may point at a bare skill collection), so the recorded value is
+/// the only stable baseline for later update checks.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct InstallMetadata {
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    plugin: String,
+    #[serde(default)]
+    version: String,
+}
+
+fn read_install_metadata(root: &Path) -> Option<InstallMetadata> {
+    let content = fs::read_to_string(root.join(INSTALL_METADATA)).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn write_install_metadata(root: &Path, metadata: &InstallMetadata) -> Result<(), String> {
+    let path = root.join(INSTALL_METADATA);
+    let content = serde_json::to_string_pretty(metadata)
+        .map_err(|error| format!("serialize install metadata: {error}"))?;
+    fs::write(&path, content).map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+/// Version advertised by the install source for `name`. A marketplace entry is
+/// authoritative when present; otherwise the payload manifest is read. Both
+/// may be absent, in which case `0.0.0` keeps the comparison well-defined.
+fn source_plugin_version(source_path: &Path, name: &str, payload: &Path) -> String {
+    let marketplace_version = fs::read_to_string(source_path.join(".claude-plugin/marketplace.json"))
+        .ok()
+        .and_then(|content| serde_json::from_str::<Marketplace>(&content).ok())
+        .and_then(|marketplace| {
+            marketplace
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.name == name)
+                .map(|plugin| plugin.version)
+        })
+        .map(|version| version.trim().to_string())
+        .filter(|version| !version.is_empty());
+    marketplace_version.unwrap_or_else(|| {
+        read_manifest(payload)
+            .ok()
+            .flatten()
+            .map(|manifest| manifest.version.trim().to_string())
+            .filter(|version| !version.is_empty())
+            .unwrap_or_else(|| "0.0.0".to_string())
+    })
+}
+
+/// Numeric-aware dotted comparison: `0.10.0` is newer than `0.9.0`, and a
+/// missing segment sorts before a present one.
+fn compare_versions(left: &str, right: &str) -> Ordering {
+    let mut left = left.split('.');
+    let mut right = right.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(left), Some(right)) => {
+                let ordering = match (left.parse::<u64>(), right.parse::<u64>()) {
+                    (Ok(left), Ok(right)) => left.cmp(&right),
+                    _ => left.cmp(right),
+                };
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+        }
+    }
+}
+
+/// Updates one installed plugin from its recorded install source. Only a
+/// strictly newer source version replaces the copy, and the enabled/disabled
+/// state survives the swap.
+pub(super) fn update(name: &str) -> Result<String, String> {
+    update_into(&plugins_dir(), name)
+}
+
+fn update_into(root: &Path, name: &str) -> Result<String, String> {
+    validate_plugin_name(name)?;
+    let destination = root.join(name);
+    if !destination.is_dir() {
+        return Err(format!("plugin `{name}` is not installed"));
+    }
+    let metadata = read_install_metadata(&destination)
+        .filter(|metadata| !metadata.source.trim().is_empty())
+        .ok_or_else(|| {
+            format!(
+                "plugin `{name}` has no recorded install source; reinstall it with /plugin install <source>"
+            )
+        })?;
+    let installed = load_plugin_dir(&destination, name)?
+        .ok_or_else(|| format!("plugin `{name}` at {} is not loadable", destination.display()))?;
+
+    let (source_path, cloned) = if is_git_source(&metadata.source) {
+        (clone_to_temp(&metadata.source)?, true)
+    } else {
+        (
+            PathBuf::from(expanduser(&metadata.source).to_string()),
+            false,
+        )
+    };
+    let result = update_from_path(root, name, &installed, &metadata, &source_path);
+    if cloned {
+        let _ = fs::remove_dir_all(&source_path);
+    }
+    result
+}
+
+fn update_from_path(
+    root: &Path,
+    name: &str,
+    installed: &InstalledPlugin,
+    metadata: &InstallMetadata,
+    source_path: &Path,
+) -> Result<String, String> {
+    if !source_path.exists() {
+        return Err(format!(
+            "plugin source not found: {} (recorded from {})",
+            source_path.display(),
+            metadata.source
+        ));
+    }
+    let requested = (!metadata.plugin.is_empty()).then_some(metadata.plugin.as_str());
+    let (resolved_name, payload) = resolve_install_source(source_path, requested)?;
+    if resolved_name != name {
+        return Err(format!(
+            "source `{}` now provides plugin `{resolved_name}`, not `{name}`",
+            metadata.source
+        ));
+    }
+
+    let source_version = source_plugin_version(source_path, &resolved_name, &payload);
+    let installed_version = if metadata.version.trim().is_empty() {
+        installed.version.clone()
+    } else {
+        metadata.version.clone()
+    };
+    match compare_versions(&source_version, &installed_version) {
+        Ordering::Greater => {}
+        Ordering::Equal => {
+            return Ok(format!(
+                "Plugin `{name}` is up to date ({installed_version})."
+            ))
+        }
+        Ordering::Less => {
+            return Ok(format!(
+                "Plugin `{name}` is up to date ({installed_version}; source has {source_version})."
+            ))
+        }
+    }
+
+    let destination = root.join(name);
+    let staging = root.join(format!(".update-{name}-{}", std::process::id()));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)
+            .map_err(|error| format!("remove stale staging dir {}: {error}", staging.display()))?;
+    }
+    copy_dir_recursive(&payload, &staging).map_err(|error| {
+        format!(
+            "copy plugin payload from {} to {}: {error}",
+            payload.display(),
+            staging.display()
+        )
+    })?;
+    let metadata = InstallMetadata {
+        source: metadata.source.clone(),
+        plugin: resolved_name,
+        version: source_version.clone(),
+    };
+    if let Err(error) = write_install_metadata(&staging, &metadata) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    let backup = root.join(format!(".backup-{name}-{}", std::process::id()));
+    if backup.exists() {
+        fs::remove_dir_all(&backup)
+            .map_err(|error| format!("remove stale backup dir {}: {error}", backup.display()))?;
+    }
+    fs::rename(&destination, &backup).map_err(|error| {
+        let _ = fs::remove_dir_all(&staging);
+        format!("stage plugin {} for update: {error}", destination.display())
+    })?;
+    if let Err(error) = fs::rename(&staging, &destination) {
+        let _ = fs::rename(&backup, &destination);
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "publish plugin to {}: {error}",
+            destination.display()
+        ));
+    }
+    if !installed.enabled {
+        let _ = fs::write(destination.join(DISABLED_MARKER), b"disabled\n");
+    }
+    let _ = fs::remove_dir_all(&backup);
+    Ok(format!(
+        "Updated plugin `{name}` {installed_version} -> {source_version}."
+    ))
+}
+
+/// Updates every installed plugin and returns one result per plugin, in name
+/// order. Failures stay per-plugin so one broken source does not stop the rest.
+pub(super) fn update_all() -> Vec<(String, Result<String, String>)> {
+    update_all_into(&plugins_dir())
+}
+
+fn update_all_into(root: &Path) -> Vec<(String, Result<String, String>)> {
+    installed_plugins_in(root)
+        .into_iter()
+        .map(|plugin| {
+            let result = update_into(root, &plugin.name);
+            (plugin.name, result)
+        })
+        .collect()
+}
+
 #[derive(Debug, Deserialize)]
 struct Marketplace {
     #[serde(default)]
@@ -915,6 +1168,8 @@ struct Marketplace {
 struct MarketplaceEntry {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    version: String,
     source: MarketplaceSource,
 }
 
@@ -1219,5 +1474,184 @@ mod tests {
 
         let _ = fs::remove_dir_all(repo);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    fn write_plugin_source(dir: &Path, name: &str, version: &str, body: &str) {
+        fs::create_dir_all(dir.join("skills/demo")).unwrap();
+        fs::write(
+            dir.join("skills/demo/SKILL.md"),
+            format!("---\nname: demo\n---\n{body}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("plugin.json"),
+            format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn install_records_source_and_update_reinstalls_a_newer_version() {
+        let root = temp_dir("update-root");
+        let source = temp_dir("update-source");
+        write_plugin_source(&source, "demo", "1.0.0", "first");
+
+        install_into(&root, &source.display().to_string(), None).unwrap();
+        let installed = root.join("demo");
+        let metadata = read_install_metadata(&installed).expect("install metadata");
+        assert_eq!(metadata.plugin, "demo");
+        assert_eq!(metadata.version, "1.0.0");
+
+        let unchanged = update_into(&root, "demo").unwrap();
+        assert!(unchanged.contains("up to date"), "{unchanged}");
+        assert!(
+            fs::read_to_string(installed.join("skills/demo/SKILL.md"))
+                .unwrap()
+                .contains("first")
+        );
+
+        write_plugin_source(&source, "demo", "1.1.0", "second");
+        assert_eq!(
+            update_into(&root, "demo").unwrap(),
+            "Updated plugin `demo` 1.0.0 -> 1.1.0."
+        );
+        assert!(
+            fs::read_to_string(installed.join("skills/demo/SKILL.md"))
+                .unwrap()
+                .contains("second")
+        );
+        assert_eq!(read_install_metadata(&installed).unwrap().version, "1.1.0");
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(source);
+    }
+
+    #[test]
+    fn update_preserves_the_disabled_marker() {
+        let root = temp_dir("update-disabled-root");
+        let source = temp_dir("update-disabled-source");
+        write_plugin_source(&source, "demo", "1.0.0", "first");
+        install_into(&root, &source.display().to_string(), None).unwrap();
+        fs::write(root.join("demo").join(DISABLED_MARKER), b"disabled\n").unwrap();
+
+        write_plugin_source(&source, "demo", "2.0.0", "second");
+        update_into(&root, "demo").unwrap();
+        assert!(root.join("demo").join(DISABLED_MARKER).is_file());
+        assert!(!load_plugin_dir(&root.join("demo"), "demo").unwrap().unwrap().enabled);
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(source);
+    }
+
+    #[test]
+    fn update_without_recorded_source_asks_for_reinstall() {
+        let root = temp_dir("update-no-source");
+        fs::create_dir_all(root.join("legacy/skills/demo")).unwrap();
+        fs::write(
+            root.join("legacy/plugin.json"),
+            r#"{"name":"legacy","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let error = update_into(&root, "legacy").unwrap_err();
+        assert!(error.contains("no recorded install source"), "{error}");
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn update_all_updates_each_plugin_and_keeps_failures_per_plugin() {
+        let root = temp_dir("update-all-root");
+        let alpha = temp_dir("update-all-alpha");
+        let beta = temp_dir("update-all-beta");
+        write_plugin_source(&alpha, "alpha", "1.0.0", "alpha-v1");
+        write_plugin_source(&beta, "beta", "1.0.0", "beta-v1");
+        install_into(&root, &alpha.display().to_string(), None).unwrap();
+        install_into(&root, &beta.display().to_string(), None).unwrap();
+        fs::create_dir_all(root.join("legacy/skills/demo")).unwrap();
+        fs::write(
+            root.join("legacy/plugin.json"),
+            r#"{"name":"legacy","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        write_plugin_source(&alpha, "alpha", "1.2.0", "alpha-v2");
+        let results = update_all_into(&root);
+        let names: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["alpha", "beta", "legacy"]);
+        assert_eq!(
+            results[0].1.as_ref().unwrap(),
+            "Updated plugin `alpha` 1.0.0 -> 1.2.0."
+        );
+        assert!(results[1].1.as_ref().unwrap().contains("up to date"));
+        assert!(
+            results[2]
+                .1
+                .as_ref()
+                .unwrap_err()
+                .contains("no recorded install source")
+        );
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(alpha);
+        let _ = fs::remove_dir_all(beta);
+    }
+
+    #[test]
+    fn update_re_resolves_the_recorded_marketplace_entry() {
+        let root = temp_dir("update-marketplace-root");
+        let source = temp_dir("update-marketplace-source");
+        fs::create_dir_all(source.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(source.join("skills/demo")).unwrap();
+        fs::write(
+            source.join("skills/demo/SKILL.md"),
+            "---\nname: demo\n---\nv1\n",
+        )
+        .unwrap();
+        fs::write(
+            source.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"name":"demo","source":"./skills","version":"1.0.0"}]}"#,
+        )
+        .unwrap();
+
+        install_into(&root, &source.display().to_string(), None).unwrap();
+        fs::write(
+            source.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"name":"demo","source":"./skills","version":"1.5.0"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            update_into(&root, "demo").unwrap(),
+            "Updated plugin `demo` 1.0.0 -> 1.5.0."
+        );
+
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(source);
+    }
+
+    #[test]
+    fn version_comparison_is_numeric_per_segment() {
+        assert_eq!(compare_versions("0.10.0", "0.9.0"), Ordering::Greater);
+        assert_eq!(compare_versions("1.0.0", "1.0.0"), Ordering::Equal);
+        assert_eq!(compare_versions("1.0", "1.0.1"), Ordering::Less);
+        assert_eq!(compare_versions("2.0.0", "10.0.0"), Ordering::Less);
+    }
+
+    #[test]
+    fn source_version_prefers_the_marketplace_entry() {
+        let root = temp_dir("marketplace-version");
+        fs::create_dir_all(root.join(".claude-plugin")).unwrap();
+        fs::create_dir_all(root.join("skills/demo")).unwrap();
+        fs::write(root.join("skills/demo/SKILL.md"), "---\nname: demo\n---\n").unwrap();
+        fs::write(
+            root.join(".claude-plugin/marketplace.json"),
+            r#"{"plugins":[{"name":"demo","source":"./skills","version":"3.2.1"}]}"#,
+        )
+        .unwrap();
+
+        let (name, payload) = resolve_install_source(&root, None).unwrap();
+        assert_eq!(source_plugin_version(&root, &name, &payload), "3.2.1");
+
+        let _ = fs::remove_dir_all(root);
     }
 }

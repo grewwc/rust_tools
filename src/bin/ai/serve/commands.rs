@@ -36,7 +36,7 @@ pub(crate) struct ServeCommand {
 /// group aligned with `plugin_subcommands` in `prompt/completion.rs` plus the
 /// `uninstall` alias the handler accepts.
 const PLUGIN_USAGE: &str =
-    "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
+    "[list|install|remove|uninstall|enable|disable|info|update|commands|help] [name]";
 
 /// Installed plugin names for the WebUI `/plugin remove|enable|disable|info`
 /// completion. `POST /plugins` executes the command itself; this only feeds the
@@ -444,6 +444,7 @@ mod tests {
                 "enable",
                 "disable",
                 "info",
+                "update",
                 "commands",
                 "help",
             ]

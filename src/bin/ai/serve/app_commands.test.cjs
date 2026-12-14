@@ -233,7 +233,7 @@ test("accepting preserves text after the command", async () => {
 test("phone /plu completes the plugin command as a first token only", async () => {
   // Mirrors `PLUGIN_USAGE` in `serve/commands.rs`; phone argument completion
   // stays reserved for `/skills`, so subcommands are a desktop feature.
-  const usage = "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
+  const usage = "[list|install|remove|uninstall|enable|disable|info|update|commands|help] [name]";
   const h = harness([...catalog,
     { name: "plugin", usage, description: "List, install, or manage plugins" },
   ]);

@@ -362,7 +362,7 @@ test("parameter sources never add commands outside GET /commands", async () => {
   h.type("/cd s"); await settle(); assert.equal(h.calls.length, 1);
 });
 // Mirrors `PLUGIN_USAGE` in `serve/commands.rs`.
-const pluginUsage = "[list|install|remove|uninstall|enable|disable|info|commands|help] [name]";
+const pluginUsage = "[list|install|remove|uninstall|enable|disable|info|update|commands|help] [name]";
 const pluginCatalog = [{ name: "plugin", usage: pluginUsage, description: "List, install, or manage plugins" }];
 const pluginCalls = (h) => h.calls.filter(([url]) => url === "/plugins").length;
 test("desktop /plu offers the plugin command from the catalog", async () => {
@@ -375,7 +375,7 @@ test("desktop /plu offers the plugin command from the catalog", async () => {
 });
 test("desktop /plugin offers every subcommand literal from the usage", async () => {
   const h = await ready({ catalog: pluginCatalog }); h.type("/plugin ");
-  assert.deepEqual(candidates(h), ["list", "install", "remove", "uninstall", "enable", "disable", "info", "commands", "help"]);
+  assert.deepEqual(candidates(h), ["list", "install", "remove", "uninstall", "enable", "disable", "info", "update", "commands", "help"]);
   assert.equal(candidates(h).includes("name"), false, "the metavar is never offered");
   h.type("/plugin un"); h.key("Tab"); assert.equal(h.prompt.value, "/plugin uninstall ");
   h.type("/plugin en"); h.key("Enter"); assert.equal(h.prompt.value, "/plugin enable ");
@@ -399,6 +399,12 @@ test("desktop /plugin name operations fetch installed plugins once and cycle the
   h.key("Tab"); assert.equal(h.prompt.value, "/plugin remove alpha ");
   h.key("Tab"); assert.equal(h.prompt.value, "/plugin remove beta-plugin ");
   assert.equal(pluginCalls(h), 1, "cycling reuses the fetched names");
+});
+test("desktop /plugin update offers all plus installed names", async () => {
+  const h = await ready({ catalog: pluginCatalog }); h.type("/plugin update ");
+  await settle();
+  assert.deepEqual(candidates(h), ["all", "alpha", "beta-plugin"]);
+  h.key("Tab"); assert.equal(h.prompt.value, "/plugin update all ");
 });
 test("desktop /plugin name operations fuzzy-match and stop after a typed name", async () => {
   const h = await ready({ catalog: pluginCatalog });

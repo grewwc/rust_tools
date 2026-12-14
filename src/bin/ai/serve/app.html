@@ -11975,9 +11975,9 @@ const DESKTOP_SKILL_NAME_COMMANDS = ["use", "pin", "unpin", "select", "switch"];
 const DESKTOP_SKILL_CLOSED_COMMANDS = ["list", "ls", "current", "cur", "help", "h", "--help"];
 // Web `/plugin` subcommands come from the catalog usage (`PLUGIN_USAGE` in
 // `serve/commands.rs`). Only these operations take an installed plugin name,
-// which `GET /plugins` supplies; `list`, `install`, `commands`, and `help`
-// own the rest of their line.
-const DESKTOP_PLUGIN_NAME_COMMANDS = ["remove", "uninstall", "enable", "disable", "info"];
+// which `GET /plugins` supplies; `update` also accepts the literal `all`.
+// `list`, `install`, `commands`, and `help` own the rest of their line.
+const DESKTOP_PLUGIN_NAME_COMMANDS = ["remove", "uninstall", "enable", "disable", "info", "update"];
 // Name-valued arguments use prefix + fuzzy ranking (terminal parity) and skip
 // names already consumed on the line, case-insensitively.
 function desktopNameCandidates(context, values) {
@@ -12190,7 +12190,9 @@ function desktopRemoteCommandCandidates(context, url) {
       const data = await (await api(url)).json();
       if (desktopCompletion.request !== request || desktopCompletion.epoch !== request.epoch
           || promptComposing || !desktopSnapshotCurrent(request)) return;
-      const list = context.kind === "directory" ? data.candidates : url === "/plugins" ? data.plugins : data.models;
+      const list = context.kind === "directory" ? data.candidates
+        : url === "/plugins" ? (Array.isArray(data.plugins) && context.args[0]?.toLowerCase() === "update" ? ["all", ...data.plugins] : data.plugins)
+        : data.models;
       const seen = new Set();
       request.candidates = (Array.isArray(list) ? list : []).filter((value) => {
         if (typeof value !== "string" || !value || /[\r\n]/.test(value) || seen.has(value)) return false;

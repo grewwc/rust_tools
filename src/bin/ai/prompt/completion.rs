@@ -899,7 +899,8 @@ impl CommandCompleter {
     /// parser also accepts `uninstall` for `remove`).
     fn plugin_subcommands() -> &'static [&'static str] {
         &[
-            "list", "install", "remove", "enable", "disable", "info", "commands", "help",
+            "list", "install", "remove", "enable", "disable", "info", "update", "commands",
+            "help",
         ]
     }
 
@@ -1535,6 +1536,16 @@ impl CommandCompleter {
                         ) && words.next().is_none() =>
                     {
                         Self::plugin_name_candidates(token)
+                    }
+                    // `/plugin update <TAB>`: `all` or an installed plugin name.
+                    Some("update") if words.next().is_none() => {
+                        let mut candidates = Self::plain_candidates(
+                            std::iter::once("all")
+                                .filter(|value| value.starts_with(token))
+                                .map(str::to_string),
+                        );
+                        candidates.extend(Self::plugin_name_candidates(token));
+                        candidates
                     }
                     _ => Vec::new(),
                 }
@@ -3481,7 +3492,8 @@ mod tests {
         assert_eq!(start, 8);
         let replacements: Vec<&str> = pairs.iter().map(|pair| pair.replacement.as_str()).collect();
         for sub in [
-            "list", "install", "remove", "enable", "disable", "info", "commands", "help",
+            "list", "install", "remove", "enable", "disable", "info", "update", "commands",
+            "help",
         ] {
             assert!(
                 replacements.contains(&sub),
@@ -3556,6 +3568,7 @@ mod tests {
             "/plugin remove ",
             "/plugin uninstall ",
             "/plugin info ",
+            "/plugin update ",
             ":plugin enable ",
         ] {
             let (start, candidates) = CommandCompleter::complete_for_line(line, line.len());
@@ -3567,6 +3580,14 @@ mod tests {
             assert!(replacements.contains(&"alpha"), "{line}: {replacements:?}");
             assert!(replacements.contains(&"beta"), "{line}: {replacements:?}");
         }
+
+        // `update` also accepts the literal `all`.
+        let (_, candidates) = CommandCompleter::complete_for_line("/plugin update ", 15);
+        let replacements: Vec<&str> = candidates
+            .iter()
+            .map(|candidate| candidate.replacement.as_str())
+            .collect();
+        assert!(replacements.contains(&"all"), "{replacements:?}");
 
         // Prefix filtering plus version/state display.
         let (_, candidates) = CommandCompleter::complete_for_line("/plugin info al", 15);

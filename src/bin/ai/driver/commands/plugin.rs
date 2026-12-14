@@ -99,6 +99,25 @@ pub fn plugin_command_output(arguments: &str) -> PluginCommandOutput {
             Some(name) => write_info(name, &mut out),
             None => line!(out, "Usage: /plugin info <name>"),
         },
+        "update" => match words.next() {
+            Some("all") => {
+                let results = plugins::update_all();
+                if results.is_empty() {
+                    line!(out, "No plugins installed.");
+                }
+                for (_, result) in results {
+                    match result {
+                        Ok(message) => line!(out, "{message}"),
+                        Err(error) => line!(err, "[plugin] {error}"),
+                    }
+                }
+            }
+            Some(name) => match plugins::update(name) {
+                Ok(message) => line!(out, "{message}"),
+                Err(error) => line!(err, "[plugin] {error}"),
+            },
+            None => line!(out, "Usage: /plugin update <all|name>"),
+        },
         "commands" => write_commands(&mut out),
         "help" => write_help(&mut out),
         other => {
@@ -241,6 +260,10 @@ fn write_help(out: &mut String) {
     line!(
         out,
         "  /plugin info <name>                 show plugin details"
+    );
+    line!(
+        out,
+        "  /plugin update <all|name>           update installed plugins from their source"
     );
     line!(
         out,
