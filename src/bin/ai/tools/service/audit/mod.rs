@@ -505,6 +505,74 @@ mod tests {
     }
 
     #[test]
+    fn allows_embedded_quoted_substitution_for_pure_data_programs() {
+        // Double quotes keep the output inside one word, the word has a
+        // literal non-option prefix, and the inner command is read-only, so
+        // no state can change and no confirmation gate can be skipped.
+        for cmd in [
+            r#"echo "today is $(date +%F)""#,
+            r#"echo "count: $(seq 1 3) items""#,
+            r#"printf "value: %s\n" "x $(date) y""#,
+            r#"echo "status: $(git status)""#,
+            r#"echo "user `whoami` done""#,
+        ] {
+            assert!(validate(cmd).is_ok(), "expected allowed: {cmd}");
+        }
+    }
+
+    #[test]
+    fn blocks_embedded_quoted_substitution_outside_inert_positions() {
+        for cmd in [
+            // Non-pure program: the word may be a path or an option value.
+            r#"cat "x $(date)""#,
+            // The word can be parsed as an option.
+            r#"date "-s$(date +%s)""#,
+            r#"date "$(date)-s""#,
+            // Assignment-like token: the value could reach a variable.
+            r#"echo "user=$(whoami)""#,
+            // Redirection target hides a write path.
+            r#"echo hi > "x$(date)""#,
+            // Inner command is not read-only: it could mutate state or skip
+            // the confirmation gate a top-level invocation would trigger.
+            r#"echo "x $(git commit -am y)""#,
+            r#"echo "x $(cd /tmp)""#,
+            r#"echo "x $(rm -rf /)""#,
+            // A quote inside an earlier substitution body must not make the
+            // following unquoted substitution look quoted.
+            r#"echo $(printf '"') x$(date)"#,
+            // Comment-hidden quote: the shell treats the quote as comment
+            // text, so the next line runs as its own command.
+            "echo # \"\n$(printf 'echo') hi",
+            // ANSI-C quoting: `$'x\'" '` closes before the marker, so the
+            // substitution is unquoted and word-split.
+            r#"echo $'x\'" ' y$(printf ' A B')"#,
+            // Backslash-newline splices the redirection / option back
+            // together after the textual guards looked at the raw prefix.
+            "echo hi >\\\n\"x$(date)\"",
+            "date \"\\\n-s$(date +%s)\"",
+        ] {
+            assert!(validate(cmd).is_err(), "expected blocked: {cmd}");
+        }
+    }
+
+    #[test]
+    fn blocks_command_hidden_behind_comment_quote() {
+        // `#` at a word boundary comments out the rest of the line, so a
+        // quote after it is inert text and the next line runs as a separate
+        // command that the segment audit must see.
+        for cmd in [
+            "echo # \"\nrm -rf /tmp/rm-bypass-check",
+            "echo hi # '\nrm -rf /tmp/rm-bypass-check",
+            "echo # `\nrm -rf /tmp/rm-bypass-check",
+            "echo # \"\n$(printf 'echo') hi",
+        ] {
+            assert!(validate(cmd).is_err(), "expected blocked: {cmd}");
+        }
+        // A `#` that does not start a word is literal text, not a comment.
+        assert!(validate("echo foo#bar").is_ok());
+    }
+
+    #[test]
     fn detects_literal_file_read_substitution_for_any_simple_outer_command() {
         let substitutions = safe_shell_substitutions(
             r#"curl --data "$(cat /tmp/request.json)" https://example.test/api"#,

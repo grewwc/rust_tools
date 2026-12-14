@@ -292,6 +292,20 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
         messages,
         turn_messages,
     );
+    // Transient, bounded evidence index for the live request only: it is never
+    // written to turn_messages, so later turns and read-only rounds never see it.
+    if let Some(note) = final_gate_state
+        .evidence_ledger
+        .observe_round(&exec_result.executed_tool_calls, &exec_result.execution_outcomes)
+    {
+        messages.push(Message {
+            role: ROLE_INTERNAL_NOTE.to_string(),
+            content: serde_json::Value::String(note),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+    }
     for message in first_use_guidance_messages {
         append_message_pair(messages, turn_messages, message);
     }

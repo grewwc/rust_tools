@@ -360,8 +360,13 @@ button.stop::after {
 #sessiongroupbody .session-group-filters { display:flex; gap:6px; }
 #sessiongroupbody .session-group-filters button { flex:1; text-align:center; }
 #sessiongroupbody .session-group-filters button[aria-pressed="true"] { color:var(--acc); border-color:var(--acc); }
-#sessiongroupbody .session-group-manager-row { display:flex; flex-wrap:wrap; gap:6px; padding:6px 0; border-bottom:1px solid var(--line); }
-#sessiongroupbody .session-group-manager-name { width:100%; overflow-wrap:anywhere; }
+#sessiongroupbody .session-group-manager-row { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:6px 0; border-bottom:1px solid var(--line); }
+/* One group is one row: the name takes the remaining width and its actions
+   stay small beside it, so a repeated "Hide from sidebar" button is never
+   mistaken for another group entry. */
+#sessiongroupbody .session-group-manager-name { flex:1 1 120px; width:auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#sessiongroupbody .session-group-manager-row > button:not(.session-group-manager-name) { flex:0 0 auto; min-height:30px; padding:2px 8px; font-size:11px; text-align:center; white-space:nowrap; }
+#sessiongroupbody .session-group-manager-activity { flex:1 1 100%; color:var(--dim); font-size:11px; }
 #sessiongrouperror { color:var(--err); font-size:12px; overflow-wrap:anywhere; }
 #scrim { display:none; }
 /* The override wrapper is transparent by default; the width queries below
@@ -10018,7 +10023,9 @@ function executionGroupsFor(parent, stored = false) {
         // they are not transcript separators; fold across them.
         if (node.hidden || node._seamBorrowed) continue;
         if (node.classList.contains("execution-group")) {
-          visit(node.querySelector(".execution-items"));
+          // A group without its items body would abort the whole fold sync.
+          const items = node.querySelector(".execution-items");
+          if (items) visit(items);
         } else if (node.classList.contains("turn") && (!stored || node.dataset.canonicalKey !== undefined)) {
           visit(node);
         } else if (node.classList.contains("turn")) {
@@ -10075,6 +10082,7 @@ function executionGroupsFor(parent, stored = false) {
       && (target?.box || null) === priorTarget) {
       if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
       anchorExecutionGroups(parent);
+      if (typeof diagRecordLayout === "function") diagRecordLayout("post-sync");
       return;
     }
     // Eligibility is a property of the tree before restore() re-homes grouped
@@ -10178,6 +10186,7 @@ function executionGroupsFor(parent, stored = false) {
     // Compensate a real collapse in the same paint. Repeated progress updates
     // leave the tree and scroll position untouched, including open disclosures.
     if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
+    if (typeof diagRecordLayout === "function") diagRecordLayout("post-sync");
     if (!mounted) return;
     if (following) followOutput(true, root);
     else if (anchor) {
@@ -13211,7 +13220,9 @@ function appendSessionGroupHeader(ul, group, items) {
   more.textContent = "More";
   more.setAttribute("aria-label", "Load more sessions in " + (group?.name || "Unassigned"));
   if (group && !group.hidden) {
-    more.hidden = false;
+    // An empty group without assignments has no sessions to page through yet;
+    // the pager entry unhides this once a loaded page exists.
+    more.hidden = !items.length && !Object.values(sessionGroupAssignments).includes(group.id);
     more.onclick = (event) => {
       event.stopPropagation();
       // A group whose sessions are all older than the global window starts
@@ -14105,10 +14116,17 @@ function renderSessionList(items, errText, { preserveScroll = true, followNewest
       // than the loaded global window, so keep its header discoverable and
       // let the header's pager fetch them.
       const assignedHeader = groupId !== null && !markedOnly && !sessArchivedOnly && assignedGroups.has(groupId);
-      if (!bucket.items.length && !pageBusy && !assignedHeader && (groupId !== null || markedOnly || sessArchivedOnly) && !sessionGroupTemporaryOpen.has(sessionGroupTemporaryKey(groupId))) continue;
+      // The unfiltered view keeps every visible group header, including a
+      // just-created group that has no sessions yet; hiding it makes the new
+      // group look lost until something is assigned to it. Starred/Archived
+      // views still drop empty groups so those filters list only matching work.
+      if (!bucket.items.length && !pageBusy && !assignedHeader && (markedOnly || sessArchivedOnly) && !sessionGroupTemporaryOpen.has(sessionGroupTemporaryKey(groupId))) continue;
       entries.push(bucket);
       for (const s of bucket.items) entries.push({ s, groupId });
-      if (!markedOnly && !sessArchivedOnly && sessionGroupPageRevealed(groupId)) entries.push({ pageControl: true, groupId });
+      // A group with no loaded rows, no page and no assignment has nothing to
+      // page through; its header stays compact instead of offering "More".
+      const emptyKnownGroup = groupId !== null && !bucket.items.length && !page && !assignedHeader;
+      if (!markedOnly && !sessArchivedOnly && sessionGroupPageRevealed(groupId) && !emptyKnownGroup) entries.push({ pageControl: true, groupId });
     }
   }
   // Rows, group headers, pager controls and empty states are all rebuilt from
@@ -15583,16 +15601,27 @@ async function loadHistory(prefetched, canCommit = () => true) {
       const retained = start < 0 ? 0 : Math.min(historyKeys.length - start, nextKeys.length);
       const protectedRows = new Set(pending.map((input) => input.row));
       const mounted = new Map();
+      // Membership is not correctness: a row that a stale group left under a
+      // later input is still mounted, so the fast path also requires ascending
+      // document order. Otherwise only a rebuild repairs that placement.
+      const windowKeys = new Set([...historyKeys, ...nextKeys]);
+      const documentOrder = [];
       const collect = (owner) => {
         for (const node of owner.children) {
-          if (node.dataset.canonicalKey !== undefined) mounted.set(node.dataset.canonicalKey, node);
+          if (node.dataset.canonicalKey !== undefined) {
+            mounted.set(node.dataset.canonicalKey, node);
+            const index = Number(node.dataset.canonicalIndex);
+            if (Number.isFinite(index) && windowKeys.has(node.dataset.canonicalKey)) documentOrder.push(index);
+          }
           // A group can carry later canonical rows inside an earlier row.
           collect(node);
         }
       };
+      const inOrder = () => documentOrder.every((index, i) => i === 0 || documentOrder[i - 1] <= index);
       collect(root);
       const unchanged = sameSession && start === 0 && nextKeys.length === historyKeys.length
-        && nextKeys.every((key, i) => key === historyKeys[i] && mounted.has(key));
+        && nextKeys.every((key, i) => key === historyKeys[i] && mounted.has(key))
+        && inOrder();
       let appendOnly = unchanged;
       if (unchanged) {
         for (const row of history.rows) {
@@ -15605,19 +15634,43 @@ async function loadHistory(prefetched, canCommit = () => true) {
         if (liveBox) protectedRows.add(liveBox);
         // Reconcile only the canonical prefix; pending rows may be interleaved with it.
         for (const row of protectedRows) row.remove();
-        appendOnly = retained > 0
-          && nextKeys.slice(0, retained).every((key, i) => key === historyKeys[start + i])
-          && root.children.length >= historyKeys.length;
+        // Retired rows must not keep satisfying the prefix check below.
+        mounted.clear();
+        documentOrder.length = 0;
+        collect(root);
+        appendOnly = retained > 0 && inOrder()
+          && nextKeys.slice(0, retained)
+            .every((key, i) => key === historyKeys[start + i] && mounted.has(key));
         const removeRow = (node) => {
           if (!protectedRows.has(node)) revokePreviews(node);
           removeDisplayedNode(node);
         };
         if (appendOnly) {
-          for (let i = 0; i < start; i++) removeRow(root.children[0]);
-          while (root.children.length > retained) removeRow(root.lastElementChild);
+          // Rows nest inside turn wrappers and execution groups, so one child
+          // can own many rows and a child count cannot bound the retained
+          // window. Keep every child that still owns a retained row (or holds
+          // the live box), and retire the rest from the tail so previews owned
+          // by rows that stay mounted are preserved.
+          const keep = new Set(nextKeys.slice(0, retained));
+          const ownsRetained = (node) => {
+            if (node.dataset?.canonicalKey !== undefined) return keep.has(node.dataset.canonicalKey);
+            if (liveBox && (node === liveBox || node.contains?.(liveBox))) return true;
+            for (const child of node.children || []) if (ownsRetained(child)) return true;
+            return false;
+          };
+          const children = Array.from(root.children);
+          for (let i = children.length - 1; i >= 0; i--) {
+            if (!ownsRetained(children[i])) removeRow(children[i]);
+          }
           for (let i = 0; i < retained; i++) {
-            root.children[i]._aserveRefreshRates?.();
-            root.children[i]._aserveRefreshExecution?.(history.rows[i]);
+            // Refresh by canonical key, like the unchanged branch above. A
+            // turn wrapper or hidden replay row is a child that owns no row,
+            // so reading root.children[i] would hand row i's execution state
+            // to a different card and leave the real one stale until a
+            // rebuild.
+            const node = mounted.get(history.rows[i].key);
+            node?._aserveRefreshRates?.();
+            node?._aserveRefreshExecution?.(history.rows[i]);
           }
           for (let i = retained; i < history.rows.length; i++) renderHistoryRow(history.rows[i], root);
         } else {
@@ -18973,7 +19026,13 @@ function diagLayoutText() {
     }
     if (cls.contains("turn")) return "T[" + Array.from(node.children || []).map(mark).join(",") + "]";
     if (cls.contains("side-note")) return "SN";
-    if (cls.contains("msg")) return (cls.contains("user") ? "U" : "A") + own(node);
+    if (cls.contains("msg")) {
+      const state = node._executionState || node.dataset?.executionState;
+      const running = node._executionRunning === "true" ? "run" : "";
+      const task = node._taskResult?.busy === true ? "task" : "";
+      const flags = [running, task].filter(Boolean).join("/");
+      return (cls.contains("user") ? "U" : "A") + own(node) + (state || flags ? ":" + [state, flags].filter(Boolean).join("/") : "");
+    }
     if (cls.contains("pending")) return "?";
     const state = node._executionState || node.dataset?.executionState;
     if (state) return "*" + String(state).slice(0, 2);
@@ -18985,14 +19044,34 @@ function diagLayoutText() {
   const text = Array.from(root.children || []).map(mark).filter(Boolean).join(" ");
   return text.length > 1200 ? text.slice(0, 1200) + "…" : text;
 }
+function diagAdjacentGroupCount() {
+  const root = $("msgs");
+  if (!root) return 0;
+  let count = 0;
+  const walk = (scope) => {
+    let previous = false;
+    for (const node of scope.children || []) {
+      const group = node.classList?.contains("execution-group") === true;
+      if (group && previous) count++;
+      previous = group;
+      if (node.children?.length) walk(node);
+    }
+  };
+  walk(root);
+  return count;
+}
 function diagRecordLayout(label) {
   if (typeof window === "undefined" || !window.__renderDiag) return;
   const text = diagLayoutText();
   if (!text || text === window.__renderDiagLast) return;
   window.__renderDiagLast = text;
+  // Two completed headers side by side are the intermediate state the fold
+  // must never leave behind, so a dump names that count instead of making the
+  // reader compare the whole tree by eye.
+  const adjacent = diagAdjacentGroupCount();
   const list = window.__renderDiagLayouts = window.__renderDiagLayouts || [];
-  list.push(label + " " + text);
-  if (list.length > 10) list.shift();
+  list.push(label + (adjacent ? " ADJ=" + adjacent : "") + " " + text);
+  if (list.length > 16) list.shift();
 }
 function startRenderDiagnostics() {
   if (typeof document === "undefined") return;

@@ -33,6 +33,7 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
     let mut in_single = false;
     let mut in_double = false;
     let mut escaped = false;
+    let mut in_comment = false;
     let mut pending_heredocs: Vec<HereDocSpec> = Vec::new();
 
     let push_current = |segments: &mut Vec<ShellSegment>, current: &mut String, join: ShellJoin| {
@@ -72,6 +73,22 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
             }
             i += 1;
             continue;
+        }
+        if in_comment {
+            // Comments are not executed, so their bytes are dropped instead
+            // of being carried into the segment: a quote inside a comment
+            // must not leak into the segment's quote state. A
+            // backslash-newline continues the comment onto the next line.
+            if b == b'\\' && bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if b != b'\n' {
+                i += 1;
+                continue;
+            }
+            // Fall through: the newline ends both the comment and the line.
+            in_comment = false;
         }
         match b {
             b'\'' => {
@@ -126,6 +143,17 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
                     i = skip_heredoc_bodies(command, i, &pending_heredocs);
                     pending_heredocs.clear();
                 }
+            }
+            // `#` starts a comment only at a word boundary; `foo#bar` is a
+            // literal word and `\#` is already handled by the escape arm.
+            b'#' if i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b';' | b'|' | b'&' | b'('
+                ) =>
+            {
+                in_comment = true;
+                i += 1;
             }
             _ => {
                 current.push(b as char);

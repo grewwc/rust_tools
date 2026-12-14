@@ -63,7 +63,9 @@ for (const phone of [false, true]) test("hidden groups leave default sidebar buc
   assert.equal(h.elements.sessiongrouphiddenactivity.hidden, false);
   assert.equal(run(h, "sessionGroups.find(group => group.id === 'visible').hidden"), false, "old group JSON defaults to visible");
   h.context.renderSessionList([]);
-  assert.deepEqual(groupNames(h), ["Unassigned"]);
+  // A visible group keeps its header even with no loaded sessions; the hidden
+  // groups stay out of the sidebar.
+  assert.deepEqual(groupNames(h), ["Work", "Unassigned"]);
 });
 
 test("hidden assignments stay out of Unassigned and preserve selected group context", async () => {
