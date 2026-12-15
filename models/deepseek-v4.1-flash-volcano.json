@@ -1,6 +1,6 @@
 {
   "key": "deepseek-v4.1-flash-volcano",
-  "name": "deepseek-v4.1-flash",
+  "name": "deepseek-v4.1-flash-1214",
   "endpoint": "https://ark.cn-beijing.volces.com/api/coding/v3/chat/completions",
   "api_key_config_key": "volcano.api_key",
   "quality_tier": "strong",
@@ -14,6 +14,6 @@
   "default_reasoning_effort": "max",
   "reasoning_effort_wire": "top_level",
   "subagent_priority": 80,
-  "context_window_tokens": 1024000,
+  "context_window_tokens": 1048576,
   "max_output_tokens": 393216
 }
