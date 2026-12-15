@@ -240,7 +240,10 @@ fn run_delete(archive: &Path, options: &Options, deadline: Instant) -> InternalO
             let file = old
                 .by_index_raw(index)
                 .map_err(|err| failure(format!("zip: cannot read archive entry: {err}")))?;
-            let name = file.name().to_string();
+            let name = file
+                .name()
+                .map_err(|err| failure(format!("zip: cannot read archive entry name: {err}")))?
+                .to_string();
             if options
                 .inputs
                 .iter()
@@ -620,7 +623,10 @@ fn write_archive(
                     archive.display()
                 ))
             })?;
-            if entries.contains_key(file.name()) {
+            let name = file
+                .name()
+                .map_err(|err| failure(format!("zip: cannot read archive entry name: {err}")))?;
+            if entries.contains_key(name.as_ref()) {
                 continue;
             }
             writer

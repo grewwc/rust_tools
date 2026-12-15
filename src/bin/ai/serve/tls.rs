@@ -612,7 +612,10 @@ impl TlsServer {
             .into());
         }
         let key = PrivateKeyDer::from_pem_file(Path::new(&tls.key))?;
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(
+            rust_tools::rustls_crypto_provider(),
+        )
+            .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
         let listener = TcpListener::bind(bind).await?;

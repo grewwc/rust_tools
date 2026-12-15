@@ -66,5 +66,24 @@ pub mod terminalw;
 /// `main()` and test fixtures. It is idempotent: `install_default()` returns
 /// `Err` only when a provider is already installed, which is ignored.
 pub fn ensure_rustls_provider() {
+    // rustls deprecates the ring provider (since 0.23.48) because ring has no
+    // post-quantum key exchange. The aws-lc-rs provider would pull large C code
+    // into release binaries, so ring remains the deliberate choice here.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
+/// The rustls crypto provider for this process.
+///
+/// Returns the provider installed by [`ensure_rustls_provider`], falling back
+/// to the ring provider when nothing has been installed yet (for example in
+/// tests that build TLS configs without a process entry point).
+pub fn rustls_crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
+        return provider.clone();
+    }
+    // See `ensure_rustls_provider` for why the deprecated ring provider is kept.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    provider
 }

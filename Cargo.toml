@@ -38,17 +38,17 @@ sha2 = "0.11.1"
 flate2 = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-jsonschema = { version = "0.61.2", default-features = false }
-rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
+jsonschema = { version = "0.66.0", default-features = false }
+rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
 uuid = { version = "1.29.2", features = ["v4"] }
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
 chrono = "0.4.45"
 ctrlc = "3.5.2"
 crossterm = "0.29"
 futures-util = "0.3.34"
 futures-executor = "0.3.34"
 inventory = "0.3.24"
-notify = "8.2"
+notify = "9.0.0"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29"] }
 bytes = "1.11.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "gzip", "json", "multipart", "query", "rustls-no-provider", "stream"] }
@@ -60,16 +60,15 @@ reqwest = { version = "0.13.5", default-features = false, features = ["blocking"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "native-tokio", "logging"] }
 rust_decimal = "1.42.1"
-rustyline = "18.0.1"
+rustyline = "19.0.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 axum = { version = "0.8", optional = true, default-features = false, features = ["json", "query", "http1", "tokio"] }
 hyper = { version = "1.12.0", optional = true, features = ["http1", "server"] }
 hyper-util = { version = "0.1", optional = true, features = ["service", "tokio"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
-tui-textarea = { package = "tui-textarea-2", version = "0.13.2", default-features = false, features = ["crossterm"] }
+tui-textarea = { package = "tui-textarea-2", version = "0.14.1", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2.3"
-lopdf = "0.47.0"
-time = { version = "0.3.55", default-features = false }
+lopdf = "0.48.0"
 rand = "0.10.4"
 dirs = "7"
 rust_tools_macros = { path = "crates/rust_tools_macros" }

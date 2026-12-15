@@ -243,7 +243,12 @@ fn list(
                 return failure(format!("unzip: cannot read entry {index}: {err}"));
             }
         };
-        let name = file.name().to_string();
+        let name = match file.name() {
+            Ok(name) => name.to_string(),
+            Err(err) => {
+                return failure(format!("unzip: cannot read entry name {index}: {err}"));
+            }
+        };
         if !selected(&name, options) {
             continue;
         }
@@ -287,7 +292,12 @@ fn test(
                 return failure(format!("unzip: cannot read entry {index}: {err}"));
             }
         };
-        let name = file.name().to_string();
+        let name = match file.name() {
+            Ok(name) => name.to_string(),
+            Err(err) => {
+                return failure(format!("unzip: cannot read entry name {index}: {err}"));
+            }
+        };
         if !selected(&name, options) {
             continue;
         }
@@ -331,7 +341,12 @@ fn pipe(
                 return failure(format!("unzip: cannot read entry {index}: {err}"));
             }
         };
-        let name = file.name().to_string();
+        let name = match file.name() {
+            Ok(name) => name.to_string(),
+            Err(err) => {
+                return failure(format!("unzip: cannot read entry name {index}: {err}"));
+            }
+        };
         if file.is_dir() || !selected(&name, options) {
             continue;
         }
@@ -413,7 +428,12 @@ fn extract(
                 return failure(format!("unzip: cannot read entry {index}: {err}"));
             }
         };
-        let name = file.name().to_string();
+        let name = match file.name() {
+            Ok(name) => name.to_string(),
+            Err(err) => {
+                return failure(format!("unzip: cannot read entry name {index}: {err}"));
+            }
+        };
         if !selected(&name, options) {
             continue;
         }

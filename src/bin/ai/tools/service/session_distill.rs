@@ -342,7 +342,8 @@ fn read_archive_messages(zip_path: &Path) -> Result<(String, Vec<Message>), Stri
         if entry.enclosed_name().is_none() {
             return Err("Unsafe archive entry rejected".into());
         }
-        if entry.name() == "session.sqlite" {
+        let name = entry.name().map_err(|e| e.to_string())?;
+        if name == "session.sqlite" {
             if entry.is_dir() || entry.size() > 512 * 1024 * 1024 {
                 return Err("Invalid or oversized session.sqlite".into());
             }

@@ -480,7 +480,14 @@ mod tests {
         let file = fs::File::open(&archive).unwrap();
         let mut archive = zip::ZipArchive::new(file).unwrap();
         let names: Vec<String> = (0..archive.len())
-            .map(|index| archive.by_index(index).unwrap().name().to_string())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         assert!(names.iter().any(|name| name == "src/a.txt"), "{names:?}");
         assert!(!names.iter().any(|name| name == "bundle.zip"), "{names:?}");

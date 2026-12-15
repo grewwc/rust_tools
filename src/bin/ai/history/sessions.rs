@@ -1666,7 +1666,10 @@ impl SessionStore {
                         let mut entry = archive
                             .by_index(i)
                             .map_err(|e| io::Error::other(e.to_string()))?;
-                        let name = entry.name().to_string();
+                        let name = entry
+                            .name()
+                            .map_err(|e| io::Error::other(e.to_string()))?
+                            .to_string();
                         if name == "manifest.json" || name == "session.sqlite" {
                             continue;
                         }
@@ -1772,7 +1775,10 @@ fn validate_archive_entries(archive: &mut zip::ZipArchive<File>) -> io::Result<(
         let entry = archive
             .by_index(index)
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .to_string();
         match name.as_str() {
             "session.sqlite" => {
                 if entry.is_dir() {
