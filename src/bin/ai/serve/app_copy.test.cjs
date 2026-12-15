@@ -638,6 +638,8 @@ test("user copy uses the assistant geometry and mobile chrome has explicit selec
   }
   assert.match(css, /input, textarea, \[contenteditable="true"\] \{[^}]*-webkit-user-select:text; user-select:text;/);
   assert.match(css, /\.msg \{[^}]*-webkit-user-select:text; user-select:text;/);
+  assert.match(css, /#sessmeta \{[^}]*-webkit-user-select:text; user-select:text;/,
+    "the session id stays selectable inside the non-selectable bar");
   assert.match(script, /initTranscriptSelectionBoundary\(\);/);
 });
 

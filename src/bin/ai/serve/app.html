@@ -394,6 +394,9 @@ header, #sessbar, #conn, #connstat, #ovrwrap, #sidequeue, #composer,
 }
 input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-select:text; }
 .msg { -webkit-user-select:text; user-select:text; }
+/* The session id is the one piece of bar metadata users copy out; keep it
+   selectable even though the surrounding chrome is not. */
+#sessmeta { -webkit-user-select:text; user-select:text; }
 .turn { display:flex; flex-direction:column; gap:8px; min-width:0; }
 .turn.execution-empty:empty { display:none; }
 .execution-group { flex-shrink:0; }
@@ -12615,14 +12618,24 @@ function renderSessionBar() {
   }
   if (!s) {
     $("sesstitle").textContent = sessionId ? "session " + sessionId.slice(0, 8) + "…" : "no session — tap ＋";
-    $("sessmeta").textContent = PAGE_ID;
+    setSessMeta(PAGE_ID);
     return;
   }
   $("sesstitle").textContent = (s.marked ? "★ " : "") + sessionTitle(s);
   let meta = s.id.slice(0, 8) + " · " + Math.max(1, Math.round(s.size_bytes / 1024)) + " KB";
   if (lastMsgCount != null) meta += " · " + lastMsgCount + " msgs";
   if (s.archived) meta += " · Archived";
-  $("sessmeta").textContent = meta + " · " + PAGE_ID;
+  setSessMeta(meta + " · " + PAGE_ID);
+}
+// A repaint replaces the bar's text node and collapses any selection the user
+// is holding, so keep the current text while a selection sits inside it.
+function setSessMeta(text) {
+  const el = $("sessmeta");
+  if (el.textContent === text) return;
+  const selection = window.getSelection?.();
+  if (selection && !selection.isCollapsed
+    && (el.contains?.(selection.anchorNode) || el.contains?.(selection.focusNode))) return;
+  el.textContent = text;
 }
 function sessionListItem(id) {
   const connection = currentSessionConnection();

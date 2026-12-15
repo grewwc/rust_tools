@@ -912,6 +912,21 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " sessio
   }
 });
 
+test("a repaint keeps the session meta text the user holds selected", () => {
+  const h = harness({ phone: false });
+  h.context.renderSessionBar();
+  const held = h.elements.sessmeta.textContent;
+  const anchor = { held: true };
+  h.elements.sessmeta.contains = (node) => node === anchor;
+  h.context.window.getSelection = () => ({ isCollapsed: false, anchorNode: anchor, focusNode: anchor });
+  h.context.lastMsgCount = 99;
+  h.context.renderSessionBar();
+  assert.equal(h.elements.sessmeta.textContent, held, "a held selection keeps the text it is anchored in");
+  h.context.window.getSelection = () => ({ isCollapsed: true, anchorNode: anchor, focusNode: anchor });
+  h.context.renderSessionBar();
+  assert.match(h.elements.sessmeta.textContent, /99 msgs/);
+});
+
 test("the mobile cwd wraps without ellipsis and scrolls only vertically", () => {
   const style = cssRule(phoneCss, "#sesscwd");
   assert.equal(style["white-space"], "pre-wrap");
