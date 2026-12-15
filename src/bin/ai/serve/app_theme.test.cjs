@@ -669,8 +669,8 @@ test("desktop themes share a lightly inset content width and light top separator
   }
   assert.equal(
     ruleValues(desktop, "#msgs").padding,
-    "18px 40px 24px",
-    "the left reading gutter stays put, the right one widens to clear the scrollbar, and the bottom band only separates the last row from the composer"
+    "18px 24px 24px",
+    "the transcript gutter matches the composer's 24px inset so the reading column starts closer to the sidebar, and the bottom band only separates the last row from the composer"
   );
   assert.equal(ruleValues(narrow, "#ovrwrap")["grid-template-columns"], "repeat(3,minmax(0,1fr))", "narrow desktop keeps shrinkable picker columns");
 });
@@ -1218,7 +1218,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "ef795309d52c798f70fe4946464efca0f41af4b5a1017bb6191d0d3fe591d1c7",
+    "69ea17bc7165e9d7f37cccaa4fb55ef4d3455c75353de74931f55a0f73f74fe2",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

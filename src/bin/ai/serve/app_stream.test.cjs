@@ -4842,6 +4842,50 @@ for (const phone of [false, true]) test(`a single recovered thinking card advanc
   }
 });
 
+for (const phone of [false, true]) {
+  test(`recovered replay before history merges on the first refresh (phone=${phone})`, async () => {
+    const calls = Array.from({ length: 27 }, (_, i) => ({
+      id: "stored-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+    }));
+    const messages = [
+      { role: "user", content: "review the comments" },
+      { role: "assistant", content: "", tool_calls: calls },
+      ...calls.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+      { role: "assistant", content: "", reasoning_content: "stored thought" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    c.eventSession = "s";
+    const view = c.recoveredProgressView("s");
+    c.recoveredView = view;
+    const emit = (kind, value = {}) => c.handleReplayEvent("s", kind, JSON.stringify(value), view);
+    emit("thinking_start");
+    emit("thinking", { text: "recovered thought one" });
+    emit("thinking_done", { status: "completed" });
+    emit("tool", { id: "run-1", name: "execute_command", phase: "started", arguments: "{}" });
+    emit("tool", { id: "run-1", name: "execute_command", phase: "finished", ok: true, output: "ok" });
+    emit("thinking_start");
+    emit("thinking", { text: "recovered thought two" });
+    emit("thinking_done", { status: "completed" });
+    emit("tool", { id: "run-2", name: "execute_command", phase: "started", arguments: "{}" });
+    await c.loadHistory();
+    const summaries = () => Array.from(h.root.querySelectorAll(".execution-group"),
+      (group) => group.querySelector("summary").textContent);
+    assert.deepEqual(summaries(), ["Completed execution · 31"],
+      "loadHistory must merge every completed recovered record into the stored group on its first refresh");
+    assert.equal(view.box.querySelectorAll(".execution-group").length, 0,
+      "the recovered box must not expose a second execution group");
+    const outside = executionRecords(view.box);
+    assert.equal(outside.length, 1, "only the running recovered tool remains outside the stored group");
+    assert.equal(outside[0].dataset.executionState, "running");
+    assert.equal(view.box.querySelectorAll(".pending").length, 1, "the recovered activity status stays in the box");
+    c.executionGroupsFor(h.root, true).sync();
+    assert.deepEqual(summaries(), ["Completed execution · 31"],
+      "a later root sync must not unmerge recovered completed records");
+    assert.equal(executionRecords(view.box).length, 1);
+    view.remove();
+  });
+}
+
 test("hidden replay answers do not split completed execution groups", () => {
   const h = streamHarness();
   for (let i = 1; i <= 8; i++) {

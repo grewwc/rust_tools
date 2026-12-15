@@ -1347,7 +1347,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
      dead strip under the live status row, so the pending pill floated well above
      the input. The scroll-to-bottom button floats over content by design on
      desktop and no longer reserves a clear lane. */
-  #msgs { padding:18px 40px 24px; gap:10px; }
+  #msgs { padding:18px 24px 24px; gap:10px; }
   .turn { gap:8px; }
   .msg { max-width:100%; padding:8px 12px; font-size:17px; line-height:1.65; }
   /* Thinking, tool folds and task rows are reading surfaces too; keep them
@@ -15182,34 +15182,36 @@ function attachLiveBox() {
   ensureTranscriptOwner(sessionId, executionBase(), root);
   const follow = shouldFollowOutput(root);
   attachPendingInputs(root);
-  if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).sync();
   const box = turns.get(sessionId)?.box || (eventSession === sessionId ? recoveredView?.box : null);
+  if (box && box !== staleBox) {
+    removeTranscriptPlaceholder(root);
+    // A mounted turn already has its transcript position. Moving it to the end
+    // on each refresh would put its older output below a later user input.
+    if (box.parentNode !== root) {
+      // A detached turn box keeps its transcript position: insert it before the
+      // first index-bearing node that comes after it. Appending instead would put
+      // this turn's cards under a later user input. Nodes without a canonical
+      // index (pending rows) are not order anchors.
+      const indexOf = (node) => {
+        const own = node?.dataset?.canonicalIndex ?? node?.firstElementChild?.dataset?.canonicalIndex;
+        return own != null && own !== "" ? Number(own) : null;
+      };
+      const own = indexOf(box);
+      const next = own === null || !Number.isFinite(own) ? null : [...root.children].find((node) => {
+        if (node === box) return false;
+        const index = indexOf(node);
+        return index !== null && Number.isFinite(index) && index > own;
+      });
+      if (next) root.insertBefore(box, next); else root.appendChild(box);
+    }
+  }
+  if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).sync();
   if (!box) { followOutput(follow, root); armHistoryFollow(); return; }
   // A failed feed is now represented by canonical history. reloadStale can
   // finish before send() removes this map entry, so do not re-attach its
   // retired live box beside the newly rendered reply.
   if (box === staleBox) return;
   const displayed = displayedExecutionState();
-  removeTranscriptPlaceholder(root);
-  // A mounted turn already has its transcript position. Moving it to the end
-  // on each refresh would put its older output below a later user input.
-  if (box.parentNode !== root) {
-    // A detached turn box keeps its transcript position: insert it before the
-    // first index-bearing node that comes after it. Appending instead would put
-    // this turn's cards under a later user input. Nodes without a canonical
-    // index (pending rows) are not order anchors.
-    const indexOf = (node) => {
-      const own = node?.dataset?.canonicalIndex ?? node?.firstElementChild?.dataset?.canonicalIndex;
-      return own != null && own !== "" ? Number(own) : null;
-    };
-    const own = indexOf(box);
-    const next = own === null || !Number.isFinite(own) ? null : [...root.children].find((node) => {
-      if (node === box) return false;
-      const index = indexOf(node);
-      return index !== null && Number.isFinite(index) && index > own;
-    });
-    if (next) root.insertBefore(box, next); else root.appendChild(box);
-  }
   // A live or recovered turn can be detached while history rebuilds the prefix group,
   // which takes its borrowed cards down with the old group. Put them back in
   // the box before remounting producers, then re-resolve the seam now that the

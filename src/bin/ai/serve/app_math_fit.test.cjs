@@ -254,5 +254,5 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // otherwise non-selectable bar.
   assert.equal(Buffer.byteLength(css), 117506);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "074e0da55d3e33c5dff05b4badf6e1c6472e38107e1df81ab799fb946020c11e");
+    "69b8b9b2aba3274742cffe5e67e3c8684ff6fcb59ef2bdacd4e61a68fcf57ca3");
 });
