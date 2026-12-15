@@ -163,6 +163,30 @@ mod tests {
     }
 
     #[test]
+    fn plan_schema_accepts_steps_without_explicit_step_numbers() {
+        let schema: Value = serde_json::from_str(include_str!("../tool_descriptions/plan.json"))
+            .expect("valid built-in plan schema");
+        let validator = jsonschema::validator_for(&schema).expect("compile plan schema");
+        assert!(validator.is_valid(&serde_json::json!({
+            "summary": "Omit redundant step numbers",
+            "steps": [
+                {"action": "Read file A", "tool": "read_file"},
+                {"action": "Patch file A", "tool": "apply_patch"}
+            ]
+        })));
+        let result = execute_plan(&serde_json::json!({
+            "summary": "Omit redundant step numbers",
+            "steps": [
+                {"action": "Read file A", "tool": "read_file"},
+                {"action": "Patch file A", "tool": "apply_patch"}
+            ]
+        }))
+        .unwrap();
+        assert!(result.contains("Step 1."), "{result}");
+        assert!(result.contains("Step 2."), "{result}");
+    }
+
+    #[test]
     fn test_plan_empty_steps() {
         let args = serde_json::json!({
             "steps": []

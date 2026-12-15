@@ -13,7 +13,7 @@
           "properties": {
             "step": {
               "type": "integer",
-              "description": "Step number (1-based)."
+              "description": "Optional 1-based step number (must be unique across steps); defaults to the 1-based array position when omitted."
             },
             "action": {
               "type": "string",
@@ -41,7 +41,6 @@
             }
           },
           "required": [
-            "step",
             "action"
           ]
         },

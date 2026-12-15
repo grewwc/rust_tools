@@ -90,7 +90,7 @@
 
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            stream_response(&mut app, &mut response, &mut current_history, None),
+            stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
         )
         .await
         .expect("stream_response should finish within the grace window")
@@ -186,35 +186,78 @@
     }
 
     #[test]
-    fn tool_args_open_at_starts_on_open_tool_call_and_resets_on_finish() {
+    fn tool_args_open_at_starts_on_open_tool_call_and_resets_on_progress_or_finish() {
         let app = crate::ai::middleware::test_util::test_app();
         let mut content = initial_stream_processing_state(&app).content;
+        let mut last_arg_bytes = 0usize;
+        let t0 = Instant::now();
 
         // No tool call open yet: the stall timer stays unset.
-        assert_eq!(update_tool_args_open_at(&content, None), None);
+        assert_eq!(
+            update_tool_args_open_at(&content, None, 0, &mut last_arg_bytes, t0),
+            None
+        );
 
         // A tool call opens: the timer starts at that moment.
         content
             .tool_calls_map
             .insert(0, ToolCallBuilder::default());
-        let open_at = update_tool_args_open_at(&content, None);
+        let open_at = update_tool_args_open_at(&content, None, 0, &mut last_arg_bytes, t0);
         assert!(open_at.is_some(), "timer must start when a tool call opens");
 
-        // While the call stays open the original timestamp is preserved.
-        assert_eq!(update_tool_args_open_at(&content, open_at), open_at);
+        // Without argument growth the original timestamp is preserved.
+        assert_eq!(
+            update_tool_args_open_at(&content, open_at, 0, &mut last_arg_bytes, t0),
+            open_at
+        );
+
+        // Growing arguments reset the window so a long write can continue.
+        content.tool_calls_map.insert(
+            0,
+            ToolCallBuilder {
+                arguments: "partial".to_string(),
+                ..Default::default()
+            },
+        );
+        let after_growth = update_tool_args_open_at(
+            &content,
+            open_at,
+            "partial".len(),
+            &mut last_arg_bytes,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(after_growth, Some(t0 + Duration::from_secs(1)));
 
         // Finish reason clears the timer even if the map is not empty yet.
         content.finish_reason_seen = true;
-        assert_eq!(update_tool_args_open_at(&content, open_at), None);
+        assert_eq!(
+            update_tool_args_open_at(
+                &content,
+                after_growth,
+                "partial".len(),
+                &mut last_arg_bytes,
+                t0
+            ),
+            None
+        );
 
         // Empty map also clears it.
         content.finish_reason_seen = false;
         content.tool_calls_map.clear();
-        assert_eq!(update_tool_args_open_at(&content, open_at), None);
+        assert_eq!(
+            update_tool_args_open_at(
+                &content,
+                after_growth,
+                "partial".len(),
+                &mut last_arg_bytes,
+                t0
+            ),
+            None
+        );
     }
 
     #[test]
-    fn tool_args_stall_detects_pathological_trickle_stream() {
+    fn tool_args_stall_detects_no_growth_window() {
         let timeout = Duration::from_secs(STREAM_TOOL_ARGS_STALL_TIMEOUT_SECS);
         let now = Instant::now();
 
@@ -232,15 +275,79 @@
             now,
             timeout
         ));
-        // At and beyond the boundary: stalled — this is the trickle-stream
-        // case where the idle timer never fires because every delta counts
-        // as meaningful progress.
+        // At and beyond the boundary: stalled — the open tool call produced
+        // no new argument bytes for the full window.
         assert!(tool_args_stream_stalled(Some(now - timeout), now, timeout));
         assert!(tool_args_stream_stalled(
             Some(now - timeout - Duration::from_secs(1)),
             now,
             timeout
         ));
+    }
+
+    #[test]
+    fn tool_args_absolute_timer_stays_sticky_while_arguments_grow() {
+        let app = crate::ai::middleware::test_util::test_app();
+        let mut content = initial_stream_processing_state(&app).content;
+        let t0 = Instant::now();
+
+        assert_eq!(
+            update_tool_args_absolute_open_at(&content, None, t0),
+            None
+        );
+        content
+            .tool_calls_map
+            .insert(0, ToolCallBuilder::default());
+        let opened = update_tool_args_absolute_open_at(&content, None, t0);
+        assert_eq!(opened, Some(t0));
+
+        // Argument growth does not reset the absolute start time.
+        content.tool_calls_map.insert(
+            0,
+            ToolCallBuilder {
+                arguments: "partial".to_string(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            update_tool_args_absolute_open_at(&content, opened, t0 + Duration::from_secs(1)),
+            opened
+        );
+
+        content.finish_reason_seen = true;
+        assert_eq!(
+            update_tool_args_absolute_open_at(&content, opened, t0 + Duration::from_secs(2)),
+            None
+        );
+    }
+
+    #[test]
+    fn deliverable_progress_ignores_reasoning_and_counts_visible_output() {
+        let app = crate::ai::middleware::test_util::test_app();
+        let mut state = initial_stream_processing_state(&app);
+
+        state.content.reasoning_text.push_str("hidden reasoning");
+        assert!(!note_deliverable_progress(&mut state, 0, 0));
+        assert!(!state.content.had_meaningful_progress);
+
+        state.content.assistant_text.push_str("visible body");
+        assert!(note_deliverable_progress(&mut state, 0, 0));
+        assert!(state.content.had_meaningful_progress);
+
+        let mut second = initial_stream_processing_state(&app);
+        second
+            .content
+            .tool_calls_map
+            .insert(0, ToolCallBuilder::default());
+        second.content.tool_calls_map.insert(
+            0,
+            ToolCallBuilder {
+                arguments: "partial".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(note_deliverable_progress(&mut second, 0, 0));
+        assert!(second.content.had_meaningful_progress);
     }
 
 /// Set the `COLUMNS` fallback for width-sensitive tests. Callers must hold

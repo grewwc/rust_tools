@@ -930,15 +930,55 @@ const SUBAGENT_MODEL_REQUEST_BUDGET: Duration = Duration::from_secs(5 * 60);
 /// A forced wrap-up request only synthesizes evidence already collected, so it gets
 /// a shorter budget instead of another full request window.
 const SUBAGENT_WRAP_UP_REQUEST_BUDGET: Duration = Duration::from_secs(90);
+/// Keep a 30-second margin between an audit request deadline and the foreground
+/// handoff marker it must finish before (the next request-budget reset or the
+/// parent's hard timeout).
+const AUDIT_HANDOFF_MARGIN: Duration = Duration::from_secs(30);
+
+/// Audit agents run one deep, max-reasoning review pass. Their request budgets are
+/// derived from the `/audit` hard timeout and wrap-up lead time so both the full and
+/// `--fast` modes always finish inside the foreground wait window instead of
+/// racing the parent's hard cutoff.
+fn audit_model_request_budget(force_final: bool, fast: bool) -> Duration {
+    use crate::ai::driver::commands::audit::{
+        AUDIT_SUBAGENT_HARD_TIMEOUT, AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
+        FAST_AUDIT_SUBAGENT_HARD_TIMEOUT, FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
+    };
+
+    let (hard_timeout, wrap_up_lead) = if fast {
+        (
+            FAST_AUDIT_SUBAGENT_HARD_TIMEOUT,
+            FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
+        )
+    } else {
+        (
+            AUDIT_SUBAGENT_HARD_TIMEOUT,
+            AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
+        )
+    };
+    if force_final {
+        wrap_up_lead.saturating_sub(AUDIT_HANDOFF_MARGIN)
+    } else {
+        hard_timeout.saturating_sub(wrap_up_lead)
+    }
+}
 
 /// Absolute deadline for the current model request, or `None` for foreground turns.
 ///
-/// `force_final` selects the shorter wrap-up budget. The deadline covers the whole
+/// `force_final` selects the shorter wrap-up budget; `agent_name` selects the
+/// audit-specific budgets (`audit` or `audit-fast`). The deadline covers the whole
 /// request (headers, retries, and streaming), not a single network attempt.
-pub(crate) fn subagent_model_request_deadline(force_final: bool) -> Option<Instant> {
+pub(crate) fn subagent_model_request_deadline(
+    force_final: bool,
+    agent_name: &str,
+) -> Option<Instant> {
     (current_subagent_depth() > 0).then(|| {
+        let audit_agent =
+            crate::ai::driver::turn_runtime::is_evidence_gated_audit_agent(agent_name);
         Instant::now()
-            + if force_final {
+            + if audit_agent {
+                audit_model_request_budget(force_final, agent_name == "audit-fast")
+            } else if force_final {
                 SUBAGENT_WRAP_UP_REQUEST_BUDGET
             } else {
                 SUBAGENT_MODEL_REQUEST_BUDGET
@@ -1063,19 +1103,65 @@ mod tests {
 
     #[test]
     fn model_request_deadline_is_subagent_only_and_shorter_for_wrap_up() {
-        assert!(subagent_model_request_deadline(false).is_none());
+        assert!(subagent_model_request_deadline(false, "build").is_none());
+        assert!(subagent_model_request_deadline(false, "audit").is_none());
 
-        let (normal, wrap_up) = SUBAGENT_DEPTH.sync_scope(1, || {
-            (
-                subagent_model_request_deadline(false),
-                subagent_model_request_deadline(true),
-            )
-        });
+        let before = Instant::now();
+        let (normal, wrap_up, audit_normal, audit_wrap_up, fast_normal, fast_wrap_up) =
+            SUBAGENT_DEPTH.sync_scope(1, || {
+                (
+                    subagent_model_request_deadline(false, "build"),
+                    subagent_model_request_deadline(true, "build"),
+                    subagent_model_request_deadline(false, "audit"),
+                    subagent_model_request_deadline(true, "audit"),
+                    subagent_model_request_deadline(false, "audit-fast"),
+                    subagent_model_request_deadline(true, "audit-fast"),
+                )
+            });
         let normal = normal.expect("subagent request should have a deadline");
         let wrap_up = wrap_up.expect("subagent wrap-up request should have a deadline");
+        let audit_normal = audit_normal.expect("audit request should have a deadline");
+        let audit_wrap_up = audit_wrap_up.expect("audit wrap-up request should have a deadline");
+        let fast_normal = fast_normal.expect("fast audit request should have a deadline");
+        let fast_wrap_up = fast_wrap_up.expect("fast audit wrap-up request should have a deadline");
 
         assert!(normal > wrap_up);
         assert!(wrap_up > Instant::now());
+        assert!(audit_normal > normal + Duration::from_secs(60));
+        assert!(audit_normal > audit_wrap_up);
+        assert!(audit_wrap_up > wrap_up + Duration::from_secs(60));
+
+        use crate::ai::driver::commands::audit::{
+            AUDIT_SUBAGENT_HARD_TIMEOUT, AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
+            FAST_AUDIT_SUBAGENT_HARD_TIMEOUT, FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
+        };
+        let budget_secs = |deadline: Instant| {
+            deadline.saturating_duration_since(before).as_secs()
+        };
+        assert_eq!(budget_secs(normal), SUBAGENT_MODEL_REQUEST_BUDGET.as_secs());
+        assert_eq!(budget_secs(wrap_up), SUBAGENT_WRAP_UP_REQUEST_BUDGET.as_secs());
+        // Audit budgets must fit inside the parent wait window and stop before the
+        // foreground wraps up or hard-cuts the child.
+        assert_eq!(
+            budget_secs(audit_normal),
+            (AUDIT_SUBAGENT_HARD_TIMEOUT - AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME).as_secs()
+        );
+        assert_eq!(
+            budget_secs(audit_wrap_up),
+            (AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME - AUDIT_HANDOFF_MARGIN).as_secs()
+        );
+        assert_eq!(
+            budget_secs(fast_normal),
+            (FAST_AUDIT_SUBAGENT_HARD_TIMEOUT - FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME).as_secs()
+        );
+        assert_eq!(
+            budget_secs(fast_wrap_up),
+            (FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME - AUDIT_HANDOFF_MARGIN).as_secs()
+        );
+        assert!(audit_wrap_up <= before + AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME);
+        assert!(fast_wrap_up <= before + FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME);
+        assert!(fast_normal <= before + FAST_AUDIT_SUBAGENT_HARD_TIMEOUT);
+        assert!(audit_normal <= before + AUDIT_SUBAGENT_HARD_TIMEOUT);
     }
 
     #[test]

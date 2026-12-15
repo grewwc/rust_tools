@@ -96,8 +96,16 @@ pub(super) async fn stream_response(
     response: &mut reqwest::Response,
     current_history: &mut String,
     terminal_dedupe_candidate: Option<&str>,
+    attempt_progress: &mut bool,
 ) -> Result<StreamResult, Box<dyn std::error::Error>> {
-    runtime::stream_response(app, response, current_history, terminal_dedupe_candidate).await
+    runtime::stream_response(
+        app,
+        response,
+        current_history,
+        terminal_dedupe_candidate,
+        attempt_progress,
+    )
+    .await
 }
 
 pub(super) fn line_looks_like_table_preview(line: &str) -> bool {

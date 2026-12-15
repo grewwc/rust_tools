@@ -597,7 +597,7 @@ async fn stream_response_returns_after_finish_reason_without_eof() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("stream_response should return after the configured finish_reason grace window")
@@ -661,7 +661,7 @@ async fn stream_response_marks_length_finish_reason_with_visible_text_as_truncat
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("stream_response should return after finish_reason grace window")
@@ -729,7 +729,7 @@ async fn stream_response_escalates_provider_incomplete_with_visible_text() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("stream_response should return after finish_reason grace window")
@@ -800,7 +800,7 @@ async fn stream_response_retries_unattributed_provider_incomplete() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("a declared stop must end at the grace window, not wait for the socket to close")
@@ -882,7 +882,7 @@ async fn stream_response_keeps_tool_call_delivered_before_provider_completed() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("a provider-declared completion must end the stream without waiting for the socket")
@@ -944,7 +944,7 @@ async fn stream_response_marks_reasoning_only_early_stop_as_truncated() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("stream_response should return promptly on reasoning-only early stop")
@@ -1007,7 +1007,7 @@ async fn stream_response_stops_corrupted_reasoning_before_visible_output() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("corrupted reasoning must stop the stream promptly")
@@ -1082,7 +1082,7 @@ async fn stream_response_keeps_reading_delayed_chunks_after_finish_reason() {
 
     let result = tokio::time::timeout(
         Duration::from_secs(2),
-        stream_response(&mut app, &mut response, &mut current_history, None),
+        stream_response(&mut app, &mut response, &mut current_history, None, &mut false),
     )
     .await
     .expect("stream_response should keep reading delayed chunks after finish_reason")

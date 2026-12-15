@@ -26,10 +26,15 @@ pub(super) const STREAM_IDLE_TIMEOUT_SECS: u64 = 45;
 /// single late delta. Without an open item, `STREAM_IDLE_TIMEOUT_SECS` still applies;
 /// byte limits and the tool-argument stall timer bound calls that never finish.
 pub(super) const STREAM_DECLARED_ITEM_TIMEOUT_SECS: u64 = 300;
-/// Absolute time limit for tool arguments that never finish, even while deltas
-/// keep the silence timer alive. Large artifacts can take time to generate, so
-/// `MAX_TOOL_ARG_BYTES` remains a separate growth bound.
+/// Maximum time without tool-argument growth while a tool call is open. Growing
+/// argument bytes reset the window so a large artifact that keeps streaming is not
+/// cut at a fixed duration; `STREAM_TOOL_ARGS_ABSOLUTE_TIMEOUT_SECS` bounds a
+/// pathological trickle and `MAX_TOOL_ARG_BYTES` remains the separate growth bound.
 pub(super) const STREAM_TOOL_ARGS_STALL_TIMEOUT_SECS: u64 = 180;
+/// Maximum total time a single tool-argument stream may stay open, even when its
+/// arguments keep growing steadily. Bounds a slow trickle that would otherwise
+/// stay under both the silence window and `MAX_TOOL_ARG_BYTES` for hours.
+pub(super) const STREAM_TOOL_ARGS_ABSOLUTE_TIMEOUT_SECS: u64 = 45 * 60;
 /// First-chunk timeout: the request was sent but the server never sends the first byte (queued, stuck gateway, ...).
 /// A stream that produced nothing yet gets this window: unlike a stall after work has been delivered, there is nothing
 /// to preserve, so the retry may start earlier than a post-progress stall. It is still wide enough for a gateway that

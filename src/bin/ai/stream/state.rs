@@ -467,6 +467,11 @@ pub(super) struct StreamContentState {
     /// Before finish_reason was received, the response stream made no valid progress for a sustained period and hit the idle timeout.
     /// This is a transport interruption; unconfirmed-incomplete tool calls must not be handed to the execution layer.
     pub(super) stream_idle_timed_out: bool,
+    /// This attempt delivered deliverable model output (visible text or growing tool-call
+    /// arguments) before it ended. Hidden reasoning keeps the idle watchdog alive but does
+    /// not set this flag; retry policy uses it to distinguish a productive long generation
+    /// from a dead connection without replaying long hidden reasoning indefinitely.
+    pub(super) had_meaningful_progress: bool,
     /// The exact value of the most recent non-empty `finish_reason` (e.g. `stop` / `length` / `tool_calls`).
     /// `length` means the server truncated due to the output limit — an earlier, more accurate truncation
     /// signal than "tool JSON parse failure", used to upgrade this turn's outcome to retryable `Truncated`.
@@ -599,6 +604,7 @@ impl StreamContentState {
             empty_choice_chunks: 0,
             finish_reason_seen: false,
             stream_idle_timed_out: false,
+            had_meaningful_progress: false,
             finish_reason_value: None,
             dropped_malformed_tool_call: false,
             response_completed: false,

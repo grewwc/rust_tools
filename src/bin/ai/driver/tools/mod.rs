@@ -497,7 +497,8 @@ fn validate_tool_call_args(
 }
 
 /// Shared fail-closed tail: an invalid instance lists up to three violations
-/// so the model can retry with corrected types.
+/// so the model can retry with corrected arguments. Retry classification uses
+/// the full validator error list so extra violations are not dropped.
 fn reject_invalid_tool_args(
     tool_call: &ToolCall,
     validator: &jsonschema::Validator,
@@ -506,8 +507,9 @@ fn reject_invalid_tool_args(
     if validator.is_valid(instance) {
         return Ok(());
     }
-    let details = validator
-        .iter_errors(instance)
+    let all_errors = validator.iter_errors(instance).collect::<Vec<_>>();
+    let details = all_errors
+        .iter()
         .take(3)
         .map(|err| {
             let path = err.instance_path().to_string();
@@ -519,12 +521,50 @@ fn reject_invalid_tool_args(
         })
         .collect::<Vec<_>>()
         .join("; ");
+    let retry_hint = if all_errors.iter().all(|err| {
+        matches!(
+            err.kind(),
+            jsonschema::error::ValidationErrorKind::Required { .. }
+        )
+    }) {
+        let mut missing = Vec::new();
+        for err in &all_errors {
+            if let jsonschema::error::ValidationErrorKind::Required { property } = err.kind() {
+                let name = property
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| property.to_string());
+                if !missing.contains(&name) {
+                    missing.push(name);
+                }
+            }
+        }
+        if missing.is_empty() {
+            "Add the missing required field(s) and retry.".to_string()
+        } else {
+            let fields = missing
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("Add the missing required field(s) {fields} and retry.")
+        }
+    } else if all_errors.iter().all(|err| {
+        matches!(
+            err.kind(),
+            jsonschema::error::ValidationErrorKind::Type { .. }
+        )
+    }) {
+        "Fix the argument types to match the tool schema and retry.".to_string()
+    } else {
+        "Fix the arguments to match the tool schema and retry.".to_string()
+    };
     Err(ToolResult {
         task_report: None,
         tool_call_id: tool_call.id.clone(),
         content: format!(
-            "Error: invalid arguments for '{}': {details}. Fix the types to match the tool schema and retry.",
-            tool_call.function.name
+            "Error: invalid arguments for '{}': {details}. {retry_hint}",
+            tool_call.function.name,
         ),
     })
 }

@@ -52,19 +52,38 @@ fn cmd_alias_raw_checkpoint_and_loop_analysis_matches_canonical() {
 }
 
 #[test]
-fn stream_error_retry_policy_rejects_slow_or_repeated_failures() {
-    assert!(should_retry_stream_error(1, Duration::from_secs(10)));
+fn stream_error_retry_policy_is_progress_aware_and_bounded() {
+    assert!(should_retry_stream_error(1, Duration::from_secs(10), false));
     assert!(should_retry_stream_error(
         MAX_STREAM_ERROR_RETRIES,
         Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS),
+        false,
     ));
     assert!(!should_retry_stream_error(
         MAX_STREAM_ERROR_RETRIES + 1,
         Duration::from_secs(10),
+        false,
     ));
     assert!(!should_retry_stream_error(
         1,
         Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS + 1),
+        false,
+    ));
+    // A long attempt that made meaningful progress stays on the fast ladder.
+    assert!(should_retry_stream_error(
+        1,
+        Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS + 1),
+        true,
+    ));
+    assert!(should_retry_stream_error(
+        MAX_STREAM_ERROR_RETRIES,
+        Duration::from_secs(10 * 60),
+        true,
+    ));
+    assert!(!should_retry_stream_error(
+        MAX_STREAM_ERROR_RETRIES + 1,
+        Duration::from_secs(10),
+        true,
     ));
 }
 
@@ -128,6 +147,7 @@ fn subagent_pre_timeout_wrap_up_note_requires_immediate_final_answer() {
         .expect("wrap-up note should be textual");
     assert!(note.contains("no-tool wrap-up mode"));
     assert!(note.contains("final answer"));
+    assert!(note.contains("<audit_report>"));
     assert!(!note.contains("`/audit`"));
 }
 
@@ -143,6 +163,7 @@ fn subagent_request_budget_wrap_up_note_requires_partial_conclusions() {
     assert!(note.contains("cut off by the runtime"));
     assert!(note.contains("no-tool wrap-up mode"));
     assert!(note.contains("verified conclusions"));
+    assert!(note.contains("<audit_report>"));
 }
 
 #[test]
@@ -3976,6 +3997,11 @@ fn target_rescan_helper_detects_from_top_reads() {
         "tail -n +1 /tmp/a.txt",
         "sed -n '1,40p' /tmp/a.txt",
         "sed -n 1,40p /tmp/a.txt",
+        "nl -ba /tmp/a.txt | sed -n '1,40p'",
+        "nl -ba /tmp/a.txt | sed -n 1,40p",
+        "nl -ba /tmp/a.txt | head -n 40",
+        "cat /tmp/a.txt | head -c 2400",
+        "cat /tmp/a.txt | tail -n +1",
     ] {
         assert!(
             command_reads_from_top(from_top),
@@ -3988,6 +4014,13 @@ fn target_rescan_helper_detects_from_top_reads() {
         "sed -n '40,80p' /tmp/a.txt",
         "grep -n pattern /tmp/a.txt",
         "ls /tmp",
+        "nl -ba /tmp/a.txt | sed -n '560,660p'",
+        "nl -ba /tmp/a.txt | sed -n 560,660p",
+        "nl -ba /tmp/a.txt | tail -c +2401",
+        "cat /tmp/a.txt | sed -n '40,80p'",
+        "cat /tmp/a.txt | tail -n +40",
+        "sed -n '1,100p' /tmp/a.txt | tail -n 20",
+        "cat /tmp/a.txt | sed -n '1,40p' | tail -n +20",
     ] {
         assert!(
             !command_reads_from_top(not_from_top),
@@ -4016,6 +4049,48 @@ fn target_rescan_helper_detects_from_top_reads() {
     let mut messages = Vec::new();
     pb_successful_read_round(&mut messages, "/tmp/a.txt", 100, "off-100", "body");
     assert!(extract_round_from_top_read_targets(&messages).is_empty());
+}
+
+#[test]
+fn target_rescan_ignores_piped_range_reads_in_one_round() {
+    use crate::ai::driver::turn_runtime::orchestrator::extract_round_from_top_read_targets;
+
+    // Two ranged reads of the same file in one round are not top rescans;
+    // counting each tool call as a full re-read caused an immediate hard stop.
+    let mut assistant =
+        pb_execute_command_msg("nl -ba /tmp/a.txt | sed -n '560,660p'", "range-1");
+    assistant
+        .tool_calls
+        .as_mut()
+        .expect("assistant tool calls")
+        .push(crate::ai::types::ToolCall {
+            id: "range-2".to_string(),
+            tool_type: "function".to_string(),
+            function: crate::ai::types::FunctionCall {
+                name: "execute_command".to_string(),
+                arguments: serde_json::json!({
+                    "command": "nl -ba /tmp/a.txt | sed -n '700,760p'"
+                })
+                .to_string(),
+            },
+        });
+    let mut messages = vec![
+        assistant,
+        pb_tool_result("range-1", "lines 560-660"),
+        pb_tool_result("range-2", "lines 700-760"),
+    ];
+    assert!(extract_round_from_top_read_targets(&messages).is_empty());
+
+    // A piped read that still starts at line 1 remains a from-top read.
+    messages.push(pb_execute_command_msg(
+        "nl -ba /tmp/a.txt | sed -n '1,40p'",
+        "top-1",
+    ));
+    messages.push(pb_tool_result("top-1", "lines 1-40"));
+    assert_eq!(
+        extract_round_from_top_read_targets(&messages),
+        vec!["/tmp/a.txt".to_string()]
+    );
 }
 
 #[test]

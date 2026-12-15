@@ -1,10 +1,20 @@
 use super::*;
-/// Track the argument stall window while collected tool calls remain and the
-/// response has no terminal status. Keep its original start time across deltas;
-/// clear it when the collection is empty or the response has a terminal status.
-pub(super) fn update_tool_args_open_at(
+
+/// Total argument bytes collected across the open tool calls.
+pub(super) fn total_tool_arg_bytes(content: &StreamContentState) -> usize {
+    content
+        .tool_calls_map
+        .iter()
+        .map(|(_index, builder)| builder.arguments.len())
+        .sum::<usize>()
+}
+
+/// Track when the open tool-argument stream first started, independent of growth.
+/// Cleared under the same terminal conditions as the growth window.
+pub(super) fn update_tool_args_absolute_open_at(
     state: &StreamContentState,
     open_at: Option<Instant>,
+    now: Instant,
 ) -> Option<Instant> {
     if state.finish_reason_seen
         || state.response_completed
@@ -13,11 +23,38 @@ pub(super) fn update_tool_args_open_at(
     {
         None
     } else {
-        Some(open_at.unwrap_or_else(Instant::now))
+        Some(open_at.unwrap_or(now))
     }
 }
 
-/// Whether an open tool call has been receiving arguments for at least `stall_timeout` without finishing.
+/// Track the argument progress window while collected tool calls remain and the
+/// response has no terminal status. Reset the timestamp whenever accumulated
+/// argument bytes grow so a large file write that keeps streaming is not cut at a
+/// fixed duration; clear it when the collection is empty or the response has a
+/// terminal status.
+pub(super) fn update_tool_args_open_at(
+    state: &StreamContentState,
+    open_at: Option<Instant>,
+    total_arg_bytes: usize,
+    last_arg_bytes: &mut usize,
+    now: Instant,
+) -> Option<Instant> {
+    if state.finish_reason_seen
+        || state.response_completed
+        || state.response_incomplete
+        || state.tool_calls_map.is_empty()
+    {
+        *last_arg_bytes = 0;
+        None
+    } else if open_at.is_none() || total_arg_bytes > *last_arg_bytes {
+        *last_arg_bytes = total_arg_bytes;
+        Some(now)
+    } else {
+        open_at
+    }
+}
+
+/// Whether an open tool call has gone at least `stall_timeout` without new arguments.
 pub(super) fn tool_args_stream_stalled(
     open_at: Option<Instant>,
     now: Instant,

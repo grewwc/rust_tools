@@ -396,27 +396,39 @@ pub(super) fn normalize_verify_output(text: &str) -> String {
         .join("\n")
 }
 
-/// 归一化重扫检测的目标路径：去掉 `./` 前缀后与目标提取共用同一归一路径。
+/// Normalize a rescan target path by stripping a leading `./` so target
+/// extraction and rescan accounting compare the same normalized form.
 pub(crate) fn normalize_rescan_path(path: &str) -> String {
     normalize_path_like_token(path.strip_prefix("./").unwrap_or(path))
 }
 
-/// 命令是否「从文件头开始读」（整体读取，或从第 1 行 / 第 1 字节开始的分页）。
+/// Whether a shell command's visible output starts at the beginning of the
+/// file: a full read or a page starting at line/byte 1. A pipeline stage that
+/// skips the start of the stream (for example
+/// `nl -ba file | sed -n '560,660p'`) makes this a windowed read instead.
 pub(super) fn command_reads_from_top(cmd: &str) -> bool {
     let cmd = cmd.trim_start();
+    if !command_starts_from_top(cmd) {
+        return false;
+    }
+    !pipeline_skips_stream_start(cmd)
+}
+
+/// Whether the leading command reads its file from the beginning.
+fn command_starts_from_top(cmd: &str) -> bool {
     for prefix in ["cat ", "head ", "less ", "more ", "view ", "nl "] {
         if cmd.starts_with(prefix) {
             return true;
         }
     }
-    // tail -c +1 / tail -n +1：从开头分页；tail -c +2401 等从中间开始，不算。
+    // tail -c +1 / tail -n +1 starts at the beginning; tail -c +2401 does not.
     if let Some(rest) = cmd.strip_prefix("tail ") {
         let mut tokens = rest.split_whitespace();
         if matches!(tokens.next(), Some("-c") | Some("-n")) && tokens.next() == Some("+1") {
             return true;
         }
     }
-    // sed -n '1,40p' / sed -n "1,40p" / sed -n 1,40p：从第 1 行开始。
+    // sed -n '1,40p' / sed -n "1,40p" / sed -n 1,40p starts at line 1.
     if let Some(rest) = cmd.strip_prefix("sed ") {
         if let Some(expr) = rest.trim_start().strip_prefix("-n ") {
             let expr = expr.trim_start();
@@ -430,15 +442,124 @@ pub(super) fn command_reads_from_top(cmd: &str) -> bool {
     false
 }
 
-/// 命令中第一个路径 token（用于确定「从头重读」的目标文件）。
+/// Split a command on unquoted single `|` pipeline operators. `||` stays in
+/// the same segment because it separates alternative commands, not pipeline
+/// stages.
+fn split_shell_pipeline(command: &str) -> Vec<&str> {
+    let mut stages = Vec::new();
+    let mut start = 0;
+    let mut chars = command.char_indices().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    while let Some((idx, ch)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '|' if !in_single && !in_double => {
+                if chars.peek().is_some_and(|(_, next)| *next == '|') {
+                    chars.next();
+                } else {
+                    stages.push(&command[start..idx]);
+                    start = idx + ch.len_utf8();
+                }
+            }
+            _ => {}
+        }
+    }
+    stages.push(&command[start..]);
+    stages
+}
+
+/// Whether a downstream pipeline stage drops the beginning of its input stream.
+fn pipeline_skips_stream_start(command: &str) -> bool {
+    split_shell_pipeline(command)
+        .iter()
+        .skip(1)
+        .any(|stage| pipeline_stage_skips_stream_start(stage))
+}
+
+fn pipeline_stage_skips_stream_start(stage: &str) -> bool {
+    let tokens = tokenize_shell_words_for_coarse(stage);
+    let Some(program) = tokens.first().map(String::as_str) else {
+        return false;
+    };
+    match program {
+        "sed" => sed_stage_skips_stream_start(&tokens),
+        "tail" => tail_stage_skips_stream_start(&tokens),
+        _ => false,
+    }
+}
+
+fn sed_stage_skips_stream_start(tokens: &[String]) -> bool {
+    let mut silent = false;
+    let mut expr = None;
+    let mut iter = tokens.iter().skip(1);
+    while let Some(token) = iter.next() {
+        match token.as_str() {
+            "-n" => silent = true,
+            "-e" | "--expression" => {
+                expr = iter.next().map(String::as_str);
+                break;
+            }
+            "--" => {
+                expr = iter.next().map(String::as_str);
+                break;
+            }
+            token if token.starts_with("--") => {}
+            token if token.starts_with('-') => {
+                if token[1..].contains('n') {
+                    silent = true;
+                }
+            }
+            _ => {
+                expr = Some(token.as_str());
+                break;
+            }
+        }
+    }
+    if !silent {
+        return false;
+    }
+    let Some(expr) = expr.map(str::trim_start) else {
+        return false;
+    };
+    !(expr.starts_with("1,") || expr.starts_with("1;"))
+}
+
+fn tail_stage_skips_stream_start(tokens: &[String]) -> bool {
+    let mut iter = tokens.iter().skip(1);
+    while let Some(token) = iter.next() {
+        let count = match token.as_str() {
+            "-n" | "-c" => iter.next().map(String::as_str),
+            _ if token.starts_with("-n") && token.len() > 2 => Some(&token[2..]),
+            _ if token.starts_with("-c") && token.len() > 2 => Some(&token[2..]),
+            _ if token.starts_with("--lines=") || token.starts_with("--bytes=") => {
+                token.split_once('=').map(|(_, value)| value)
+            }
+            _ => continue,
+        };
+        return count != Some("+1");
+    }
+    true
+}
+
+/// First path token in a command, used to identify the from-top read target.
 pub(super) fn first_path_token(cmd: &str) -> Option<String> {
     cmd.split_whitespace()
         .find(|token| looks_like_path_token(token) || token.contains('.'))
         .map(|token| token.trim_matches(['\'', '"', '`']).to_string())
 }
 
-/// 提取最近一轮「从文件头开始读」的目标路径：read_file 的 offset 缺省/0/1；
-/// execute_command 中 cat/head/less/more/view/nl/tail -c +1/sed -n 1, 等。
+/// Extract the from-top read targets of the latest round: `read_file` calls
+/// with omitted/0/1 offset, and `execute_command` calls whose output starts at
+/// the file top (`cat`/`head`/`less`/`more`/`view`/`nl`/`tail -c +1`/
+/// `sed -n 1,` and similar, excluding pipeline stages that skip the start).
 pub(super) fn extract_round_from_top_read_targets(
     messages: &[crate::ai::history::Message],
 ) -> Vec<String> {

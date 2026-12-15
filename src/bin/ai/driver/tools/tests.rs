@@ -1549,6 +1549,11 @@ fn schema_gate_rejects_wrong_typed_arguments_before_dispatch() {
         err.content.contains("invalid arguments for 'read_file'"),
         "{err:?}"
     );
+    assert!(
+        err.content
+            .contains("Fix the argument types to match the tool schema and retry."),
+        "{err:?}"
+    );
     // Correctly typed arguments still pass through.
     let typed = tool_call_with_args(
         "read_file",
@@ -1557,7 +1562,44 @@ fn schema_gate_rejects_wrong_typed_arguments_before_dispatch() {
     assert!(super::prepare_tool_call(&mcp, &typed, None).is_ok());
     // Missing required fields are rejected as well.
     let missing = tool_call_with_args("read_file", r#"{"offset": 500}"#);
-    assert!(super::prepare_tool_call(&mcp, &missing, None).is_err());
+    let missing_err = super::prepare_tool_call(&mcp, &missing, None)
+        .expect_err("missing required field must be rejected centrally");
+    assert!(
+        missing_err
+            .content
+            .contains("Add the missing required field(s) 'file_path' and retry."),
+        "{missing_err:?}"
+    );
+}
+
+#[test]
+fn schema_gate_reports_all_missing_required_fields_beyond_display_cap() {
+    let mcp = McpClient::new();
+    let missing = tool_call_with_args("critical_premises", "{}");
+    let err = super::prepare_tool_call(&mcp, &missing, None)
+        .expect_err("missing required fields must be rejected centrally");
+    assert!(
+        err.content.contains(
+            "Add the missing required field(s) 'id', 'proposition', 'impact', 'status' and retry."
+        ),
+        "{err:?}"
+    );
+
+    let mixed = tool_call_with_args("critical_premises", r#"{"proposition": 1}"#);
+    let mixed_err = super::prepare_tool_call(&mcp, &mixed, None)
+        .expect_err("mixed validation errors must be rejected centrally");
+    assert!(
+        mixed_err
+            .content
+            .contains("Fix the arguments to match the tool schema and retry."),
+        "{mixed_err:?}"
+    );
+    assert!(
+        !mixed_err
+            .content
+            .contains("Add the missing required field(s)"),
+        "{mixed_err:?}"
+    );
 }
 
 #[test]

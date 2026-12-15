@@ -1987,13 +1987,19 @@ async fn stream_model_response(
     _active_skill_name: Option<&str>,
     _iteration: usize,
     deadline: Option<Instant>,
+    attempt_progress: &mut bool,
 ) -> Result<StreamResult, String> {
     crate::ai::driver::runtime_ctx::publish_subagent_phase("streaming response");
     // The stream future borrows `app` and `current_history`; drop it before touching
     // either on the timeout path.
     let outcome = {
-        let stream =
-            stream::stream_response(app, response, current_history, terminal_dedupe_candidate);
+        let stream = stream::stream_response(
+            app,
+            response,
+            current_history,
+            terminal_dedupe_candidate,
+            attempt_progress,
+        );
         tokio::pin!(stream);
         match deadline {
             Some(_) => {
@@ -2122,7 +2128,10 @@ pub(super) async fn execute_turn_iteration(
     // wait, transport retries, and the stream. Foreground turns get None and keep
     // their existing unbounded-per-attempt behavior.
     let request_deadline =
-        crate::ai::driver::runtime_ctx::subagent_model_request_deadline(force_final_response);
+        crate::ai::driver::runtime_ctx::subagent_model_request_deadline(
+            force_final_response,
+            app.current_agent.as_str(),
+        );
 
     let shutdown = app.shutdown.clone();
     let cancel_stream = app.cancel_stream.clone();
@@ -2206,6 +2215,7 @@ pub(super) async fn execute_turn_iteration(
     const MAX_STREAM_RATE_LIMIT_RETRIES: usize = 5;
     let mut stream_attempt = 0usize;
     let mut rate_limit_attempts = 0usize;
+    let mut stream_attempt_had_progress = false;
     loop {
         if crate::ai::driver::runtime_ctx::terminal_output_enabled() {
             request::print_info(app, &actual_model);
@@ -2213,6 +2223,7 @@ pub(super) async fn execute_turn_iteration(
         // A stream can run for minutes, so the parent's wrap-up signal must be able to cut
         // it without waiting for the request budget. Cutting here preserves the text
         // accumulated so far and routes it through the same forced-wrap-up path.
+        let mut attempt_progress = false;
         let stream_outcome = tokio::select! {
             result = stream_model_response(
                 app,
@@ -2222,6 +2233,7 @@ pub(super) async fn execute_turn_iteration(
                 active_skill_name,
                 iteration,
                 request_deadline,
+                &mut attempt_progress,
             ) => result,
             _ = wait_for_subagent_wrap_up() => {
                 app.streaming
@@ -2229,8 +2241,14 @@ pub(super) async fn execute_turn_iteration(
                 Err(SUBAGENT_WRAP_UP_ERR.to_string())
             }
         };
+        stream_attempt_had_progress |= attempt_progress;
         match stream_outcome {
-            Ok(stream_result) => {
+            Ok(mut stream_result) => {
+                // Inner retries share one logical request round. If an earlier attempt
+                // delivered visible output and the final attempt ends with a stream
+                // error before producing anything, the turn-level retry policy still
+                // needs to see that this round made deliverable progress.
+                stream_result.had_meaningful_progress |= stream_attempt_had_progress;
                 // Wrap-up hook on the successful stream-parse path (on_after_stream → ParseStream.after).
                 app.fire_after_stream_hooks();
                 return finalize_stream_interaction(
@@ -2248,6 +2266,8 @@ pub(super) async fn execute_turn_iteration(
             }
             Err(err_msg) if err_msg == SUBAGENT_REQUEST_DEADLINE_ERR => {
                 return Ok(IterationExecution::RequestDeadlineExceeded(StreamResult {
+                    had_meaningful_progress: stream_attempt_had_progress
+                        || !current_history.trim().is_empty(),
                     assistant_text: std::mem::take(&mut current_history),
                     outcome: StreamOutcome::Truncated,
                     stream_error: true,
@@ -2256,6 +2276,8 @@ pub(super) async fn execute_turn_iteration(
             }
             Err(err_msg) if err_msg == SUBAGENT_WRAP_UP_ERR => {
                 return Ok(IterationExecution::RequestDeadlineExceeded(StreamResult {
+                    had_meaningful_progress: stream_attempt_had_progress
+                        || !current_history.trim().is_empty(),
                     assistant_text: std::mem::take(&mut current_history),
                     outcome: StreamOutcome::Truncated,
                     stream_error: true,
@@ -2301,6 +2323,7 @@ pub(super) async fn execute_turn_iteration(
                             );
                         }
                     }
+                    stream_attempt_had_progress |= !current_history.trim().is_empty();
                     current_history.clear();
                     app.streaming
                         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2352,6 +2375,8 @@ pub(super) async fn execute_turn_iteration(
                         } => result,
                         _ = wait_until_deadline(request_deadline) => {
                             return Ok(IterationExecution::RequestDeadlineExceeded(StreamResult {
+                                had_meaningful_progress: stream_attempt_had_progress
+                                    || !current_history.trim().is_empty(),
                                 assistant_text: std::mem::take(&mut current_history),
                                 outcome: StreamOutcome::Truncated,
                                 stream_error: true,
@@ -2436,6 +2461,8 @@ pub(super) async fn execute_turn_iteration(
                     skip_response_drain: true,
                     truncated_by_length: false,
                     stream_error: true,
+                    had_meaningful_progress: stream_attempt_had_progress
+                        || !current_history.trim().is_empty(),
                     dropped_malformed_tool_call: false,
                     response_incomplete: false,
                     finish_reason_value: None,

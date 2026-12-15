@@ -194,25 +194,31 @@ fn initial_stream_processing_state(app: &App) -> StreamProcessingState {
     state
 }
 
-/// Update the tool-argument stall timer: starts it when a tool call opens, resets it once no
-/// tool call is open or the provider already declared how the response ended. See
-/// `STREAM_TOOL_ARGS_STALL_TIMEOUT_SECS`.
-
-/// Whether an open tool call has been receiving arguments for at least `stall_timeout` without finishing.
-
-/// Track an open `function_call` output item from the Responses item events.
-///
-/// The provider declaring a tool call in progress means that call's arguments are being generated server-side, and
-/// this wire can deliver the whole payload as one late delta (a 20KB `write_file` argument) with no event in
-/// between, so that silence must not be read as a stalled connection. Reasoning items carry the same open/closed
-/// state in their own parse result, which also resolves an `.added` line whose item status is already terminal;
-/// only chunks can come from a `function_call` item here, so the two paths cannot double count.
+/// Mark the attempt as productive when visible text or tool-call arguments grew
+/// since `assistant_len_before` / `tool_arg_bytes_before`. Reasoning and provider
+/// lifecycle markers keep the idle watchdog alive but do not count as deliverable
+/// progress, so a long hidden-reasoning replay is not retried indefinitely.
+fn note_deliverable_progress(
+    state: &mut StreamProcessingState,
+    assistant_len_before: usize,
+    tool_arg_bytes_before: usize,
+) -> bool {
+    if state.content.assistant_text.len() > assistant_len_before
+        || total_tool_arg_bytes(&state.content) > tool_arg_bytes_before
+    {
+        state.content.had_meaningful_progress = true;
+        true
+    } else {
+        false
+    }
+}
 
 pub(super) async fn stream_response(
     app: &mut App,
     response: &mut reqwest::Response,
     current_history: &mut String,
     terminal_dedupe_candidate: Option<&str>,
+    attempt_progress: &mut bool,
 ) -> Result<StreamResult, Box<dyn std::error::Error>> {
     let mut markers = StreamMarkers::new();
     let mut state = initial_stream_processing_state(app);
@@ -248,6 +254,8 @@ pub(super) async fn stream_response(
     let mut last_meaningful_progress_at = Instant::now();
     let mut idle_timeout_secs = None;
     let mut tool_args_open_at = None;
+    let mut tool_args_absolute_open_at = None;
+    let mut last_tool_arg_bytes = 0usize;
     let mut tool_args_stalled = false;
 
     while !app.shutdown.load(std::sync::atomic::Ordering::Relaxed) {
@@ -255,18 +263,43 @@ pub(super) async fn stream_response(
             return Ok(result);
         }
 
-        // A tool call that stays open too long is a stalled stream even if the provider keeps
-        // trickling argument deltas (each delta refreshes the idle timer as meaningful progress).
-        // Bound the total time a tool call may stay open; on expiry fall through to the same
+        // A tool call that stops growing for too long is a stalled stream. Growing argument
+        // bytes reset the growth window, so a long file write that keeps delivering tokens is
+        // not cut at a fixed duration; a separate absolute bound still stops a pathological
+        // trickle that never reaches MAX_TOOL_ARG_BYTES. On expiry fall through to the same
         // truncation path as the idle timeout (drops the unconfirmed tool call and retries).
-        tool_args_open_at = update_tool_args_open_at(&state.content, tool_args_open_at);
-        if tool_args_stream_stalled(
+        let now = Instant::now();
+        let tool_arg_bytes = total_tool_arg_bytes(&state.content);
+        tool_args_open_at = update_tool_args_open_at(
+            &state.content,
             tool_args_open_at,
-            Instant::now(),
+            tool_arg_bytes,
+            &mut last_tool_arg_bytes,
+            now,
+        );
+        tool_args_absolute_open_at = update_tool_args_absolute_open_at(
+            &state.content,
+            tool_args_absolute_open_at,
+            now,
+        );
+        let tool_args_stall_timeout = if tool_args_stream_stalled(
+            tool_args_open_at,
+            now,
             Duration::from_secs(STREAM_TOOL_ARGS_STALL_TIMEOUT_SECS),
         ) {
+            Some(STREAM_TOOL_ARGS_STALL_TIMEOUT_SECS)
+        } else if tool_args_stream_stalled(
+            tool_args_absolute_open_at,
+            now,
+            Duration::from_secs(STREAM_TOOL_ARGS_ABSOLUTE_TIMEOUT_SECS),
+        ) {
+            Some(STREAM_TOOL_ARGS_ABSOLUTE_TIMEOUT_SECS)
+        } else {
+            None
+        };
+        if let Some(timeout_secs) = tool_args_stall_timeout {
             tool_args_stalled = true;
-            idle_timeout_secs = Some(STREAM_TOOL_ARGS_STALL_TIMEOUT_SECS);
+            idle_timeout_secs = Some(timeout_secs);
             break;
         }
 
@@ -302,6 +335,7 @@ pub(super) async fn stream_response(
         };
 
         let assistant_chars_before = state.content.assistant_text.len();
+        let tool_arg_bytes_before = total_tool_arg_bytes(&state.content);
         let step = match process_chunk_result(
             app,
             current_history,
@@ -322,6 +356,14 @@ pub(super) async fn stream_response(
                 return Err(err.into());
             }
         };
+
+        if note_deliverable_progress(
+            &mut state,
+            assistant_chars_before,
+            tool_arg_bytes_before,
+        ) {
+            *attempt_progress = true;
+        }
 
         match step {
             StreamChunkStep::Continue {
@@ -347,7 +389,15 @@ pub(super) async fn stream_response(
         }
     }
 
-    let tail = match process_pending_tail(app, current_history, &markers, &mut state, adapter).await
+    let tail = match process_pending_tail(
+        app,
+        current_history,
+        &markers,
+        &mut state,
+        adapter,
+        attempt_progress,
+    )
+    .await
     {
         Ok(tail) => tail,
         Err(err) => {
@@ -385,10 +435,12 @@ pub(super) async fn stream_response(
             let stdout = io::stdout();
             let mut out = stdout.lock();
             if tool_args_stalled {
-                let _ = crate::ai::stream::side_note_input::write_output_line(
-                    &mut out,
-                    &format!("  ⚠ 工具调用参数流超过 {timeout_secs} 秒未完成，按流中断处理…"),
-                );
+                let message = if timeout_secs == STREAM_TOOL_ARGS_ABSOLUTE_TIMEOUT_SECS {
+                    format!("  ⚠ 工具调用参数流超过 {timeout_secs} 秒总时限未完成，按流中断处理…")
+                } else {
+                    format!("  ⚠ 工具调用参数流连续 {timeout_secs} 秒无进展，按流中断处理…")
+                };
+                let _ = crate::ai::stream::side_note_input::write_output_line(&mut out, &message);
             } else {
                 let _ = crate::ai::stream::side_note_input::write_output_line(
                     &mut out,
@@ -549,6 +601,7 @@ fn cancelled_stream_result(state: &mut StreamProcessingState) -> StreamResult {
         skip_response_drain: true,
         truncated_by_length: false,
         stream_error: false,
+        had_meaningful_progress: state.content.had_meaningful_progress,
         dropped_malformed_tool_call: false,
         response_incomplete: false,
         finish_reason_value: None,
@@ -621,13 +674,20 @@ async fn process_pending_tail(
     markers: &StreamMarkers,
     state: &mut StreamProcessingState,
     adapter: &'static dyn ProviderAdapter,
+    attempt_progress: &mut bool,
 ) -> Result<Option<StreamResult>, Box<dyn std::error::Error>> {
     if state.framing.pending.is_empty() {
         // Even with pending empty, still check whether sse_event_data holds one last
         // unflushed event. Some providers don't send the final blank line (\n\n)
         // before closing the connection, which would drop the last SSE event.
         if !state.framing.sse_event_data.trim().is_empty() {
-            if flush_sse_event(app, current_history, markers, state, adapter)?.should_stop {
+            let assistant_len_before = state.content.assistant_text.len();
+            let tool_arg_bytes_before = total_tool_arg_bytes(&state.content);
+            let should_stop = flush_sse_event(app, current_history, markers, state, adapter)?.should_stop;
+            if note_deliverable_progress(state, assistant_len_before, tool_arg_bytes_before) {
+                *attempt_progress = true;
+            }
+            if should_stop {
                 let final_state = std::mem::replace(state, StreamProcessingState::new());
                 return Ok(Some(finalize_stream_response(
                     app,
@@ -643,10 +703,16 @@ async fn process_pending_tail(
     let Some(line) = framing::take_pending_tail(&mut state.framing) else {
         return Ok(None);
     };
+    let assistant_len_before = state.content.assistant_text.len();
+    let tool_arg_bytes_before = total_tool_arg_bytes(&state.content);
     if !line.is_empty() {
         let _ = process_stream_line(app, current_history, markers, state, adapter, &line)?;
     }
-    if flush_sse_event(app, current_history, markers, state, adapter)?.should_stop {
+    let should_stop = flush_sse_event(app, current_history, markers, state, adapter)?.should_stop;
+    if note_deliverable_progress(state, assistant_len_before, tool_arg_bytes_before) {
+        *attempt_progress = true;
+    }
+    if should_stop {
         let final_state = std::mem::replace(state, StreamProcessingState::new());
         return Ok(Some(finalize_stream_response(
             app,
@@ -958,6 +1024,7 @@ fn finalize_stream_response(
         skip_response_drain: true,
         truncated_by_length,
         stream_error,
+        had_meaningful_progress: state.content.had_meaningful_progress,
         dropped_malformed_tool_call: state.content.dropped_malformed_tool_call,
         response_incomplete: state.content.response_incomplete,
         finish_reason_value: state.content.finish_reason_value.clone(),
@@ -1103,6 +1170,7 @@ async fn handle_stream_decode_error<E: std::fmt::Display>(
 
     // Repeated read failures cut the response before its completion can be trusted.
     // Discard all unconfirmed calls and replay through the existing stream-error retry path.
+    let had_meaningful_progress = state.content.had_meaningful_progress;
     state.content.tool_calls_map.clear();
     let outcome = StreamOutcome::Truncated;
     thinking_finalizer.finish(crate::ai::background::ServeThinkingStatus::Truncated);
@@ -1135,6 +1203,7 @@ async fn handle_stream_decode_error<E: std::fmt::Display>(
         truncated_by_length: false,
         // Truncation caused by a stream read failure, not by over-long model output.
         stream_error: true,
+        had_meaningful_progress,
         dropped_malformed_tool_call: false,
         response_incomplete: false,
         finish_reason_value: state.content.finish_reason_value.clone(),

@@ -592,6 +592,11 @@ pub(super) struct StreamResult {
     /// pointless — the model did not output too much; the server dropped the
     /// stream. Upper layers should do a plain retry rather than shrink-and-rewrite.
     pub(super) stream_error: bool,
+    /// The attempt delivered deliverable model output (visible text or growing tool-call
+    /// arguments) before its stream was cut. Hidden reasoning alone does not set this flag;
+    /// retry policy keeps such productive long attempts on the automatic retry ladder
+    /// instead of treating them as prompt failures.
+    pub(super) had_meaningful_progress: bool,
     /// The provider declared the response incomplete (for example, a Responses
     /// `incomplete` event without a named reason). Such a response is not a
     /// completed generation even when `truncated_by_length` and `stream_error`

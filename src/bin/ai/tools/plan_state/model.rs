@@ -271,12 +271,20 @@ impl PlanState {
 
 fn parse_step_specs(raw_steps: &[Value]) -> Result<Vec<PlanStepState>, String> {
     let mut out = Vec::with_capacity(raw_steps.len());
-    for step in raw_steps {
+    let mut seen_steps = rust_tools::commonw::FastSet::default();
+    for (index, step) in raw_steps.iter().enumerate() {
         let step_obj = step.as_object().ok_or("Each step must be a JSON object.")?;
-        let step_num = step_obj
-            .get("step")
-            .and_then(|v| v.as_u64())
-            .ok_or("Each step must have an integer 'step' field.")?;
+        let step_num = match step_obj.get("step") {
+            Some(value) => value
+                .as_u64()
+                .ok_or("Each step must have an integer 'step' field.")?,
+            None => index as u64 + 1,
+        };
+        if !seen_steps.insert(step_num) {
+            return Err(format!(
+                "Duplicate plan step number {step_num}. Step numbers must be unique across steps."
+            ));
+        }
         let action = step_obj
             .get("action")
             .and_then(|v| v.as_str())
@@ -513,6 +521,47 @@ mod tests {
         // 同状态重复提交不提示。
         let t = state.apply_update(1, StepStatus::Done, None).unwrap();
         assert!(t.warning.is_none());
+    }
+
+    #[test]
+    fn omitted_step_defaults_to_array_position_and_invalid_explicit_step_is_rejected() {
+        let raw = serde_json::json!([
+            {"action": "Read file", "tool": "read_file"},
+            {"step": 5, "action": "Keep explicit number", "tool": "read_file"},
+            {"action": "Check result", "tool": "execute_command"}
+        ]);
+        let state = PlanState::build("Defaults", raw.as_array().unwrap(), None).unwrap();
+        assert_eq!(
+            state
+                .steps
+                .iter()
+                .map(|step| step.step)
+                .collect::<Vec<_>>(),
+            vec![1, 5, 3]
+        );
+
+        let invalid = serde_json::json!([{"step": "2", "action": "Bad"}]);
+        let err = PlanState::build("Bad", invalid.as_array().unwrap(), None).unwrap_err();
+        assert!(err.contains("integer 'step'"), "{err}");
+    }
+
+    #[test]
+    fn duplicate_step_numbers_are_rejected() {
+        let default_collision = serde_json::json!([
+            {"action": "Read file"},
+            {"step": 1, "action": "Collide with default"}
+        ]);
+        let err = PlanState::build("Duplicate", default_collision.as_array().unwrap(), None)
+            .unwrap_err();
+        assert!(err.contains("Duplicate plan step number 1"), "{err}");
+
+        let explicit_duplicate = serde_json::json!([
+            {"step": 2, "action": "First"},
+            {"step": 2, "action": "Second"}
+        ]);
+        let err = PlanState::build("Duplicate", explicit_duplicate.as_array().unwrap(), None)
+            .unwrap_err();
+        assert!(err.contains("Duplicate plan step number 2"), "{err}");
     }
 
     #[test]

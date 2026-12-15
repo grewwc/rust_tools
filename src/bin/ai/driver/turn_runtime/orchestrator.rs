@@ -154,8 +154,11 @@ const VOLATILE_ARG_KEYS: &[&str] = &["offset", "limit", "page", "cursor", "max_r
 /// accumulated round count is not reset by mutation.
 const TOOL_ROUND_CHECKPOINT: usize = 16;
 const TOOL_ROUND_CHECKPOINT_MULTIPLIERS: [usize; 3] = [1, 2, 4];
-/// Retry only prompt stream failures. Replaying a request that already spent minutes in hidden
-/// reasoning makes the turn appear dead and can multiply the provider's full silence allowance.
+/// Retry prompt stream failures, plus long attempts that already delivered meaningful model
+/// output. A productive attempt (visible text, reasoning, or tool-call arguments) stays on the
+/// fast ladder regardless of elapsed time; without progress, only prompt failures are retried
+/// so replaying minutes of hidden reasoning cannot multiply the provider's full silence
+/// allowance.
 const MAX_STREAM_ERROR_RETRIES: usize = 4;
 const MAX_RETRYABLE_STREAM_ATTEMPT_SECS: u64 = 60;
 /// Spaced recovery rounds after the fast stream-error ladder is exhausted. Load-related stream
@@ -167,9 +170,14 @@ const MAX_STREAM_RECOVERY_ROUNDS: usize = 3;
 const STREAM_RECOVERY_BACKOFF_BASE_SECS: u64 = 5;
 const STREAM_RECOVERY_BACKOFF_MAX_SECS: u64 = 45;
 
-fn should_retry_stream_error(consecutive_failures: usize, attempt_elapsed: Duration) -> bool {
+fn should_retry_stream_error(
+    consecutive_failures: usize,
+    attempt_elapsed: Duration,
+    had_meaningful_progress: bool,
+) -> bool {
     consecutive_failures <= MAX_STREAM_ERROR_RETRIES
-        && attempt_elapsed <= Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS)
+        && (had_meaningful_progress
+            || attempt_elapsed <= Duration::from_secs(MAX_RETRYABLE_STREAM_ATTEMPT_SECS))
 }
 
 /// Exponential backoff between stream recovery rounds: 5s, 10s, 20s, 40s, then capped at
@@ -3487,6 +3495,7 @@ async fn run_turn_body_round(
                     if !should_retry_stream_error(
                         retry.consecutive_stream_errors,
                         stream_attempt_elapsed,
+                        stream_result.had_meaningful_progress,
                     ) {
                         if retry.stream_recovery_rounds >= MAX_STREAM_RECOVERY_ROUNDS {
                             // stderr is not forwarded in serve mode (only tailed for
@@ -3506,7 +3515,7 @@ async fn run_turn_body_round(
                             break 'turn Ok(None);
                         }
                         // The fast ladder is exhausted (too many consecutive drops, or one
-                        // attempt already spent too long reasoning). Load spikes outlast
+                        // attempt already spent too long without producing any progress). Load spikes outlast
                         // back-to-back resends, so wait and restart the ladder instead of
                         // ending the turn; the per-turn recovery budget bounds this.
                         retry.stream_recovery_rounds += 1;
