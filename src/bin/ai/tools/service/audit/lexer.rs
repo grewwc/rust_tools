@@ -866,9 +866,9 @@ pub(crate) fn indirect_command_index(
 
 pub(crate) fn effective_command_tokens(segment: &str) -> Vec<String> {
     let tokens = tokenize_shell_words(segment);
-    // Env-assignment prefixes (`FOO=1 rm ...`) only have shell meaning when
-    // the command is shell-executed; a no-shell segment execs `FOO=1` as the
-    // literal program and fails, so it must not be skipped here.
+    // Leading env-assignment prefixes (`FOO=1 rm ...`) are shell syntax, so
+    // `command_requires_shell` routes them through the shell path and this
+    // resolver must skip the assignments exactly as the shell does.
     let shell_context = crate::cmd::run::command_requires_shell(segment);
     let Some(start) = command_word_index(&tokens, shell_context) else {
         return Vec::new();

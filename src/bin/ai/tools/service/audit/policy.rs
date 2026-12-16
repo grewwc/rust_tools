@@ -152,10 +152,8 @@ pub(crate) fn segment_capability(segment: &str) -> CommandCapability {
         return CommandCapability::ReadOnly;
     }
     // A segment made only of environment assignments runs no program and writes
-    // no path. `command_word_index` strips assignment prefixes only when it is
-    // told the command runs through a shell; a segment split out of a chain has
-    // no shell marker of its own, so classify the all-assignment shape here
-    // before the program lookup would read `NAME=value` as a program name.
+    // no path. Classify that shape independently of shell-context detection so
+    // it remains read-only without relying on how prefixes are routed.
     if tokens.iter().all(|token| is_env_assignment_word(token)) {
         return CommandCapability::ReadOnly;
     }

@@ -82,17 +82,46 @@ fn is_shell_boundary(byte: Option<u8>) -> bool {
     })
 }
 
+/// Returns whether the command starts with a POSIX environment assignment
+/// prefix (for example, `FOO=bar cmd`).
+///
+/// A leading `NAME=value` token is shell syntax that applies the assignment to
+/// the command's environment; it is not an executable program name. The same
+/// shape after the command word is an ordinary argument and needs no shell.
+fn starts_with_env_assignment(command: &str) -> bool {
+    let Some((name, _)) = command
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|word| word.split_once('='))
+    else {
+        return false;
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
 /// Determines whether a command must be executed through a shell.
 ///
 /// Only syntax that genuinely needs shell interpretation outside quotes is
 /// recognized, so literals inside double quotes such as `<` / `>` / `|` are not
 /// misclassified as requiring `sh -c`.
 ///
+/// A leading environment assignment prefix (`NAME=value cmd`) also requires a
+/// shell: the no-shell path would otherwise treat `NAME=value` as the program
+/// name and fail to spawn it with `ENOENT`.
+///
 /// Note: this function still conservatively treats single quotes, backslashes,
 /// and `$` (variable expansion) as requiring a shell, because the current
 /// `build_no_shell_command` only implements double-quote grouping and does not
 /// fully replicate shell escaping/quoting/variable-expansion semantics.
 fn should_use_shell(command: &str) -> bool {
+    if starts_with_env_assignment(command) {
+        return true;
+    }
     let bytes = command.as_bytes();
     let mut i = 0usize;
     let mut in_double = false;
@@ -1121,6 +1150,30 @@ mod tests {
     #[test]
     fn test_should_use_shell_does_not_treat_hash_in_word_as_comment() {
         assert!(!should_use_shell("printf %s foo#bar"));
+    }
+
+    #[test]
+    fn test_should_use_shell_routes_leading_env_assignment_to_shell() {
+        assert!(should_use_shell("FOO=1 echo hi"));
+        assert!(should_use_shell("A=1 B=2 printenv A"));
+        assert!(should_use_shell("FOO=bar"));
+        assert!(should_use_shell(r#"FOO="bar baz" printenv FOO"#));
+        assert!(!should_use_shell("echo FOO=1"));
+        assert!(!should_use_shell("env FOO=1 echo hi"));
+    }
+
+    #[test]
+    fn test_run_cmd_output_routes_leading_env_assignment_to_shell() {
+        #[cfg(unix)]
+        {
+            let output = run_cmd_output(
+                "RUST_TOOLS_ENV_PREFIX_TEST=ok printenv RUST_TOOLS_ENV_PREFIX_TEST",
+                RunCmdOptions::default(),
+            )
+            .unwrap();
+            assert!(output.status.success());
+            assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+        }
     }
 
     #[test]

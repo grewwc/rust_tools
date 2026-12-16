@@ -900,9 +900,10 @@ mod tests {
     }
 
     #[test]
-    fn leading_env_assignment_only_has_shell_meaning_when_shell_is_used() {
-        assert!(validate("FOO=1 rm -rf target").is_ok());
+    fn leading_env_assignment_routes_the_command_to_shell_audit() {
+        assert!(validate("FOO=1 rm -rf target").is_err());
         assert!(validate("FOO=1 rm -rf *.tmp").is_err());
+        assert!(validate("FOO=1 cargo test").is_ok());
     }
 
     #[test]
