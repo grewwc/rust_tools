@@ -74,10 +74,10 @@ pub(super) fn reasoning_effort_wire(model: &str) -> Option<model_names::Reasonin
     model_def(model).and_then(|m| m.reasoning_effort_wire)
 }
 
-/// 降低该模型的 reasoning effort 是否能实际缩短思考链。
+/// Whether lowering this model's reasoning effort actually shortens its thinking chain.
 ///
-/// 模型显式声明 wire 形状时，说明该字段是模型协议的一部分；否则回退到 provider
-/// thinking dialect 的默认能力判断。
+/// A registry-declared effort wire means the field is part of the model protocol;
+/// otherwise fall back to the provider thinking dialect's default capability.
 pub(super) fn reasoning_effort_reduces_thinking(model: &str) -> bool {
     let endpoint = endpoint_for_model(model, "");
     let request_model = request_model_name(model);
@@ -104,10 +104,11 @@ pub(super) fn reasoning_effort_reduces_thinking_from_parts(
     provider::reasoning_effort_reduces_thinking_for(adapter, request_model, endpoint)
 }
 
-/// 返回该模型是否声明了 `reasoning_effort` 与 `tools` 不兼容。
-/// 若为 true，请求层在携带 tools 时会自动省略 `reasoning_effort` 字段，
-/// 避免部分网关（如 bytedance modelhub）返回 400。
-/// 无 tools 的请求不受影响，仍正常发送 `reasoning_effort` 以保留 thinking。
+/// Whether this model declares `reasoning_effort` incompatible with `tools`.
+/// When true, the request layer omits `reasoning_effort` whenever tools are
+/// sent, avoiding 400 responses from gateways such as bytedance modelhub.
+/// Tool-less requests are unaffected and still send `reasoning_effort` so thinking
+/// remains enabled.
 pub(super) fn reasoning_effort_conflicts_with_tools(model: &str) -> bool {
     model_def(model)
         .map(|m| m.reasoning_effort_conflicts_with_tools)
@@ -128,34 +129,128 @@ pub(super) fn request_tpm_limit(model: &str) -> Option<u64> {
         .filter(|limit| *limit > 0)
 }
 
-/// 返回该模型当前生效的请求协议方言。
+/// Return the request protocol dialect currently in effect for this model.
 ///
-/// 优先使用模型注册表（models/）中显式声明的 `request_protocol`；未声明时按 endpoint
-/// 做兼容推断，以便历史配置在不改文件时也维持原有 wire 行为。
+/// Prefer the explicit `request_protocol` in the model registry (models/); when
+/// absent, infer it from the endpoint shape so legacy configs keep their wire
+/// behavior without edits.
 pub(super) fn request_protocol_dialect(model: &str, endpoint: &str) -> RequestProtocolDialect {
     model_def(model)
         .and_then(|m| m.request_protocol)
         .unwrap_or_else(|| RequestProtocolDialect::infer_from_endpoint(endpoint))
 }
 
-/// 该模型是否启用「加密推理项回放」（仅 `responses` 协议有意义）。
-/// 缺省关闭；开启后请求带 `include: ["reasoning.encrypted_content"]`，并在同
-/// turn 工具链中回放服务端返回的 reasoning item。
+/// Whether this model enables encrypted reasoning-item replay (meaningful only
+/// for the `responses` protocol). Off by default; when enabled, requests carry
+/// `include: ["reasoning.encrypted_content"]` and replay server-returned
+/// reasoning items across the same turn's tool chain.
 pub(super) fn reasoning_encrypted_replay_enabled(model: &str) -> bool {
     model_def(model)
         .map(|m| m.reasoning_encrypted_replay)
         .unwrap_or(false)
 }
 
-/// 该 Chat Completions 模型是否要求工具调用链原样回放 `reasoning_content`。
+/// Whether this Chat Completions model requires exact replay of
+/// `reasoning_content` for tool-call rounds and for completed answers on
+/// thinking+tools requests.
 pub(super) fn reasoning_content_replay_enabled(model: &str) -> bool {
     model_def(model)
         .map(|m| m.reasoning_content_replay)
         .unwrap_or(false)
 }
 
-/// 该模型的推理链是否内联在 `content` 通道里（预填 `<think>` 模板），需要流式层
-/// 用悬空的 `</think>` 把泄漏的推理拆回 reasoning。缺省关闭。
+/// How exact assistant reasoning may be replayed on a later request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ai) struct ReasoningReplayPolicy {
+    pub(in crate::ai) tool_call_replay: ToolCallReplayMode,
+    /// Replay source-tagged final-answer reasoning when the next request has
+    /// thinking enabled and carries tools.
+    pub(in crate::ai) answer_replay_with_thinking_and_tools: bool,
+    /// Echo an empty `reasoning_content` field on replay-eligible messages
+    /// that have no replayable reasoning text.
+    pub(in crate::ai) empty_reasoning_echo: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::ai) enum ToolCallReplayMode {
+    Disabled,
+    ThinkingWithTools,
+    Always,
+}
+
+impl ToolCallReplayMode {
+    pub(in crate::ai) fn enabled(self, thinking_with_tools: bool) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::ThinkingWithTools => thinking_with_tools,
+            Self::Always => true,
+        }
+    }
+}
+
+/// Resolve a model's reasoning replay contract from registry metadata plus
+/// dialect defaults. Chat Completions models declaring exact replay must keep
+/// completed-answer reasoning available too; otherwise the first tool-free
+/// answer silently drops the chain on the next request.
+#[cfg(test)]
+pub(in crate::ai) fn reasoning_replay_policy(model: &str, endpoint: &str) -> ReasoningReplayPolicy {
+    reasoning_replay_policy_for_request(model, &request_model_name(model), endpoint)
+}
+
+pub(in crate::ai) fn reasoning_replay_policy_for_request(
+    model: &str,
+    request_model: &str,
+    endpoint: &str,
+) -> ReasoningReplayPolicy {
+    let defaults = provider::thinking_dialect_for(model_adapter(model), request_model, endpoint)
+        .replay_defaults();
+    let chat_completions =
+        request_protocol_dialect(model, endpoint) == RequestProtocolDialect::ChatCompletions;
+    reasoning_replay_policy_from_parts(
+        reasoning_content_replay_enabled(model),
+        defaults,
+        chat_completions,
+    )
+}
+
+/// Pure policy assembly shared by model lookup and request-side test helpers.
+pub(in crate::ai) fn reasoning_replay_policy_from_parts(
+    exact_replay: bool,
+    defaults: provider::ThinkingReplayDefaults,
+    chat_completions: bool,
+) -> ReasoningReplayPolicy {
+    let tool_call_replay = match defaults.tool_call_replay {
+        provider::ToolCallReasoningReplay::RegistryOptIn => {
+            if exact_replay {
+                ToolCallReplayMode::Always
+            } else {
+                ToolCallReplayMode::Disabled
+            }
+        }
+        provider::ToolCallReasoningReplay::Always => ToolCallReplayMode::Always,
+        provider::ToolCallReasoningReplay::ThinkingWithTools => {
+            ToolCallReplayMode::ThinkingWithTools
+        }
+    };
+    ReasoningReplayPolicy {
+        tool_call_replay,
+        answer_replay_with_thinking_and_tools: chat_completions
+            && (exact_replay || defaults.answer_replay_with_thinking_and_tools),
+        empty_reasoning_echo: defaults.empty_reasoning_echo,
+    }
+}
+
+/// Whether this model can need the original reasoning from a completed answer
+/// when a later thinking request carries tools.
+#[cfg(test)]
+pub(super) fn supports_answer_reasoning_replay(model: &str) -> bool {
+    let endpoint = endpoint_for_model(model, "");
+    reasoning_replay_policy(model, &endpoint).answer_replay_with_thinking_and_tools
+}
+
+/// Whether this model inlines its reasoning chain in the `content` channel
+/// (prefilled `<think>` template), requiring the streaming layer to split leaked
+/// reasoning back out via a dangling `</think>`. Off by default.
 pub(super) fn reasoning_in_content_enabled(model: &str) -> bool {
     model_def(model)
         .map(|m| m.reasoning_in_content)
@@ -212,8 +307,9 @@ pub(super) fn endpoint_for_model(model: &str, global_fallback: &str) -> String {
     maybe_decrypt(default_endpoint_for_adapter(model_adapter(model)))
 }
 
-/// 如果值以 `enc:` 开头，自动解密；否则原样返回。
-/// 解密失败时打印警告并返回原始值（避免静默失败导致请求失败）。
+/// Decrypt automatically when the value starts with `enc:`; otherwise return it
+/// unchanged. On decryption failure, print a warning and return the raw value so
+/// the request does not fail silently.
 fn maybe_decrypt(value: &str) -> String {
     if !crate::commonw::secret::is_encrypted(value) {
         return value.to_string();
@@ -256,21 +352,64 @@ pub(super) fn endpoint_resource_identity(endpoint: &str) -> Option<String> {
         identity.push_str(&port.to_string());
     }
     identity.push_str(url.path().trim_end_matches('/'));
-    let mut hasher = Sha256::new();
-    hasher.update(identity.as_bytes());
-    let digest = hasher.finalize();
+    Some(sha256_fingerprint(&identity))
+}
+
+fn sha256_fingerprint(identity: &str) -> String {
+    let digest = Sha256::digest(identity);
     let mut fingerprint = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write as _;
         let _ = write!(fingerprint, "{byte:02x}");
     }
-    Some(fingerprint)
+    fingerprint
+}
+
+/// Bind plaintext replay to the upstream model and resource used on the wire.
+pub(in crate::ai) fn plaintext_reasoning_route(
+    request_model: &str,
+    endpoint: &str,
+) -> Option<String> {
+    if request_model.is_empty() {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(endpoint.trim()).ok()?;
+    url.host_str()?;
+    url.set_fragment(None);
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    // The query can select a deployment. Keep it in the digest while storing
+    // neither the request URL nor the upstream model name in history.
+    let mut identity = url.to_string();
+    identity.push('\0');
+    identity.push_str(request_model);
+    Some(sha256_fingerprint(&identity))
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::ai) struct PlaintextReasoningSource {
+    pub(in crate::ai) route: String,
+    pub(in crate::ai) policy: ReasoningReplayPolicy,
+}
+
+impl PlaintextReasoningSource {
+    #[cfg(test)]
+    pub(in crate::ai) fn from_request(
+        model: &str,
+        request_model: &str,
+        endpoint: &str,
+    ) -> Option<Self> {
+        Some(Self {
+            route: plaintext_reasoning_route(request_model, endpoint)?,
+            policy: reasoning_replay_policy_for_request(model, request_model, endpoint),
+        })
+    }
 }
 
 pub(super) fn api_key_for_model(model: &str, global_fallback: &str) -> String {
     let cfg = configw::get_all_config();
 
-    // 1. 字面量 api_key（模型注册表 models/ 直接写明，最高优先级）
+    // 1. Literal api_key (declared directly in the model registry models/; highest priority)
     if let Some(value) = model_def(model)
         .and_then(|m| m.api_key.as_deref())
         .map(str::trim)
@@ -279,7 +418,7 @@ pub(super) fn api_key_for_model(model: &str, global_fallback: &str) -> String {
         return maybe_decrypt(value);
     }
 
-    // 2. api_key_config_key（通过 configw 查找）
+    // 2. api_key_config_key (looked up through configw)
     if let Some(config_key) = model_def(model)
         .and_then(|m| m.api_key_config_key.as_deref())
         .map(|k| maybe_decrypt(k))
@@ -294,7 +433,7 @@ pub(super) fn api_key_for_model(model: &str, global_fallback: &str) -> String {
         return maybe_decrypt(&value);
     }
 
-    // 3. adapter 默认候选 key
+    // 3. Adapter's default candidate keys
     for key in default_api_key_config_candidates(model_adapter(model)) {
         if let Some(value) = cfg
             .get_opt(key)
@@ -305,7 +444,7 @@ pub(super) fn api_key_for_model(model: &str, global_fallback: &str) -> String {
         }
     }
 
-    // 4. 全局回退
+    // 4. Global fallback
     maybe_decrypt(global_fallback.trim())
 }
 
@@ -330,8 +469,9 @@ fn default_context_window_tokens_for_tier(tier: ModelQualityTier) -> usize {
     }
 }
 
-/// 返回模型上下文窗口（token）。
-/// 若模型注册表（models/）未声明，按质量档位给出保守默认值，供压缩预算动态估算使用。
+/// Return the model's context window in tokens. When the model registry
+/// (models/) does not declare one, use a conservative tier default for dynamic
+/// compaction budgeting.
 pub(super) fn context_window_tokens(model: &str) -> usize {
     if let Some(def) = model_def(model) {
         return def
@@ -506,7 +646,8 @@ pub(super) fn determine_vl_model(model: &str) -> String {
         return model_handle(def);
     }
 
-    // 用户指定了一个已知模型但不是 VL → 回退默认 VL，不要在 VL 池里强行模糊匹配
+    // The user named a known model that is not VL: fall back to the default VL
+    // model instead of fuzzily matching within the VL pool.
     if let Some(def) = model_names::find_by_identifier(&model)
         && !def.is_vl
     {
@@ -829,7 +970,7 @@ fn pick_subagent_model_excluding(
         return Some(model_handle(model));
     }
 
-    // fallback: 放宽 thinking 要求，只要求 tools 可用
+    // Fallback: relax the thinking requirement and only require tools.
     if require_thinking {
         let mut tools_only: Vec<&ModelDef> = model_names::all()
             .into_iter()

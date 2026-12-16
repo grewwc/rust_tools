@@ -529,6 +529,7 @@ impl ServeTurnMetadata {
         // completion; missing storage metadata is retried on a later frame.
         object.insert("user_message".into(), input.clone());
         event.data = payload.to_string();
+        event.user_message_id = input["message_id"].as_i64();
         self.input_reported = true;
     }
 
@@ -546,7 +547,9 @@ impl ServeTurnMetadata {
             .as_object()
             .is_some_and(|object| !object.is_empty())
         {
-            ServeSse::new("done", metadata.to_string())
+            let mut event = ServeSse::new("done", metadata.to_string());
+            event.user_message_id = metadata["user_message"]["message_id"].as_i64();
+            event
         } else {
             super::done_event()
         }

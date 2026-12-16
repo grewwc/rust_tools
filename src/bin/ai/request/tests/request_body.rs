@@ -496,11 +496,11 @@ fn dashscope_deepseek_uses_model_specific_reasoning_contract() {
         tool_call_id: None,
         reasoning_content: Some("需要先读取目标文件。".to_string()),
     };
-    let projected =
-        crate::ai::history::compress::sanitize_message_for_persisted_history_inner(
-            &assistant,
-            Some(REQUEST_MODEL),
-        );
+    let route = models::plaintext_reasoning_route(REQUEST_MODEL, ALIBABA_DEFAULT_ENDPOINT).unwrap();
+    let projected = crate::ai::history::compress::sanitize_message_for_persisted_history_inner(
+        &assistant,
+        (REQUEST_MODEL, &route),
+    );
     let mut projected_messages = vec![projected];
     super::super::reasoning::normalize_reasoning_content_replay_from_parts(
         REQUEST_MODEL,
@@ -508,6 +508,7 @@ fn dashscope_deepseek_uses_model_specific_reasoning_contract() {
         ApiProvider::Alibaba,
         REQUEST_MODEL,
         ALIBABA_DEFAULT_ENDPOINT,
+        true,
         &mut projected_messages,
     );
     assert_eq!(

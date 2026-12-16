@@ -1627,6 +1627,82 @@ async fn session_events_stream_honors_a_tail_cap() {
     );
 }
 
+#[tokio::test]
+async fn session_events_stream_reports_replay_user_message_id() {
+    use axum::body::to_bytes;
+
+    const HEADER: &str = "x-replay-user-message-id";
+    let state = lifecycle_test_state();
+    let id = "s-replay-owner";
+    seed_rewind_session(&state, id, &["user", "assistant"]);
+    let attach = |after, tail| {
+        stream_session_events(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.to_string()),
+            Query(EventsQuery {
+                after,
+                tail,
+                client: "test".to_string(),
+            }),
+        )
+    };
+    assert!(!attach(0, None).await.headers().contains_key(HEADER));
+
+    let store = SessionStore::new(&state.history_file);
+    let mut metadata = history::ServeTurnMetadata::new(store, id.into());
+    let log = state.events.begin(id);
+    let (client, _live) = mpsc::channel(8);
+    let tx = TurnEventSink::new(Arc::clone(&log), client);
+    tx.send(ServeSse::new("", "starting"));
+    assert!(!attach(0, None).await.headers().contains_key(HEADER));
+
+    seed_rewind_session(&state, id, &["user"]);
+    forward_live_event(
+        ServeLiveEvent::ThinkingStart,
+        &AtomicBool::new(false),
+        &tx,
+        &TurnSendTiming::default(),
+        std::time::Instant::now(),
+        None,
+        Some(&mut metadata),
+    );
+    let tool = r#"{"id":"read-1","name":"read_file","phase":"finished","output":"result"}"#;
+    tx.send(ServeSse::new("tool", tool));
+    let capped = attach(0, Some(1)).await;
+    assert_eq!(capped.headers()[HEADER], "3");
+
+    // Evict the decorated frame and leave a single metadata-free replay record.
+    tx.send(ServeSse::new("delta", "x".repeat(types::MAX_EVENT_BYTES)));
+    tx.send(ServeSse::new("tool", tool));
+    drop(tx);
+    let (backlog, _) = log.since(0);
+    assert_eq!(backlog.len(), 1);
+    assert_eq!(backlog[0].data, tool);
+
+    // Canonical history may already contain a newer prompt when replay starts.
+    seed_rewind_session(&state, id, &["assistant", "user"]);
+    let response = attach(0, None).await;
+    assert_eq!(response.headers()[HEADER], "3");
+    let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    assert!(text.contains("event: tool"), "{text}");
+    assert!(!text.contains("user_message"), "{text}");
+    assert!(
+        !attach(backlog[0].seq, None)
+            .await
+            .headers()
+            .contains_key(HEADER)
+    );
+
+    let next = state.events.begin(id);
+    next.publish("delta", "another turn");
+    next.finish();
+    assert!(!attach(0, None).await.headers().contains_key(HEADER));
+
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
 /// Reattach streams close with the turn stream's terminal marker so clients
 /// can distinguish completion from a dropped connection and avoid repeatedly
 /// rebuilding their progress view.
@@ -5194,6 +5270,7 @@ fn live_done_timestamps_match_persisted_final_answer_and_replay() {
     );
     let terminal = rx.try_recv().unwrap().unwrap();
     assert_eq!(terminal.kind, "done");
+    assert_eq!(terminal.user_message_id, Some(3));
     let payload: serde_json::Value = serde_json::from_str(&terminal.data).unwrap();
     assert_eq!(
         payload,

@@ -328,9 +328,9 @@ fn value_billable_counts(v: &Value) -> BillableCounts {
 /// "Billed char count" of a single message entering a model request — the single
 /// authoritative measure.
 ///
-/// Combine content, serialized tool calls, and reasoning so patches in arguments
-/// and thinking chains cannot bypass compression budgets. Images use the nominal
-/// [`IMAGE_BUDGET_CHARS`] cost rather than their persisted text length.
+/// Combine content, serialized tool calls, and reasoning. Deferred historical
+/// reasoning is charged only after it is decoded for an eligible request.
+/// Images use the nominal [`IMAGE_BUDGET_CHARS`] cost.
 pub(in crate::ai) fn message_billable_chars(m: &Message) -> usize {
     message_billable_counts(m).chars()
 }
@@ -355,6 +355,7 @@ pub(in crate::ai) fn message_billable_counts(m: &Message) -> BillableCounts {
     let reasoning = m
         .reasoning_content
         .as_deref()
+        .filter(|reasoning| m.role != "assistant" || !is_deferred_plaintext_reasoning(reasoning))
         .map(BillableCounts::text)
         .unwrap_or_default();
     content + tool_calls + reasoning

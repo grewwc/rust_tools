@@ -3,10 +3,11 @@
 //! Coordinates normalized request projections, prompt budgets, HTTP sends,
 //! retries, and provider authentication.
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use reqwest::Response;
+use reqwest::{Client, ClientBuilder, Response};
 use rust_tools::commonw;
 use serde_json::Value;
 
@@ -44,13 +45,23 @@ use super::prompt_feedback::PromptTokenFeedback;
 use super::reasoning::{
     SplicedReplayKeys, apply_thinking_force_off_effort, commit_dropped_replay_tiers,
     drop_next_rejected_replay_tier, model_effort_graded, model_thinking_off_capability,
-    normalize_reasoning_content_replay_for_model, prompt_cache_enabled_for_model,
+    normalize_reasoning_content_replay_for_request, prompt_cache_enabled_for_model,
     reasoning_replay_owners_for_messages, reconstruct_encrypted_reasoning_items_for_model_recorded,
     resolve_reasoning_effort, resolve_reasoning_wire_controls,
 };
 use super::thinking::resolve_thinking;
 use super::token_budget;
 use super::types::{RequestBody, StreamChunk, StreamUsage};
+
+pub(in crate::ai) fn model_http_client_builder() -> ClientBuilder {
+    Client::builder().connect_timeout(Duration::from_secs(10))
+}
+
+static REPLAY_HTTP_CLIENT: LazyLock<Result<Client, reqwest::Error>> = LazyLock::new(|| {
+    model_http_client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+});
 
 /// Concurrent requests (foreground turn + subagents) retry independently, and their `attempt N/M` counters
 /// interleave with no way to tell them apart. An aios scheduler pid is used as a scope tag binding each retry log to
@@ -293,6 +304,27 @@ async fn request_messages_with_key(
     // Serialized once into a shared, reference-counted buffer: every retry and
     // hedged send below clones a handle instead of copying the whole body.
     let http_body = Bytes::from(http_body);
+    // The replay route was checked before serialization. A redirect that
+    // preserves the POST body could forward it beyond that checked URL.
+    let carries_replay = request_body.messages.iter().any(|message| {
+        message.role == "assistant"
+            && message
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|text| !text.is_empty())
+    }) || request_body
+        .reasoning_items
+        .is_some_and(|items| !items.is_empty());
+    let client = if carries_replay {
+        REPLAY_HTTP_CLIENT.as_ref().map_err(|error| RequestError {
+            kind: RequestErrorKind::Network,
+            message: format!("failed to initialize reasoning replay transport: {error}"),
+            retry_after: None,
+        })?
+    } else {
+        &app.client
+    }
+    .clone();
     super::outcome_log::append_request_record(
         &app.session_id,
         model,
@@ -304,7 +336,6 @@ async fn request_messages_with_key(
         request_body,
     );
     for attempt in 1..=retry_policy.max_attempts {
-        let client = app.client.clone();
         let build_request = || {
             apply_request_auth(client.post(endpoint), endpoint, api_key, &app.session_id)
                 .header("Content-Type", "application/json")
@@ -538,21 +569,6 @@ fn preview_budget_from_core(
     } else {
         None
     };
-    let reasoning_effort = if core.reasoning_effort.is_some()
-        && tools_defs.is_some()
-        && models::reasoning_effort_conflicts_with_tools(model)
-    {
-        None
-    } else {
-        core.reasoning_effort
-    };
-    let reasoning_effort = apply_thinking_force_off_effort(
-        app.cli.thinking_disabled_override,
-        models::model_adapter(model),
-        model,
-        &core.endpoint,
-        reasoning_effort,
-    );
     // `build_request_body` resolves thinking/search wire controls against the
     // registry endpoint (`endpoint_for_model(model, "")`), while calibration
     // identity uses the request endpoint: mirror each call site exactly.
@@ -561,7 +577,7 @@ fn preview_budget_from_core(
         model,
         &wire_endpoint,
         core.enable_thinking,
-        reasoning_effort,
+        core.reasoning_effort,
     );
     let enable_search = resolve_wire_enable_search(
         model,
@@ -621,6 +637,7 @@ struct RequestProjection {
     tool_errors: rustc_hash::FxHashMap<String, bool>,
     includes_receipt_locators: bool,
     endpoint: String,
+    request_model: String,
 }
 
 /// Normalized wire projection shared by preview estimates and the send path,
@@ -636,6 +653,41 @@ struct ProjectionCore {
     spliced_replay_keys: SplicedReplayKeys,
     includes_receipt_locators: bool,
     endpoint: String,
+    request_model: String,
+}
+
+fn request_reasoning_effort(
+    app: &App,
+    model: &str,
+    endpoint: &str,
+    has_tools: bool,
+) -> Option<&'static str> {
+    // Some gateways reject requests that combine tools and reasoning_effort.
+    let effort = if has_tools && models::reasoning_effort_conflicts_with_tools(model) {
+        None
+    } else {
+        resolve_reasoning_effort(app, model).map(|effort| effort.as_str())
+    };
+    apply_thinking_force_off_effort(
+        app.cli.thinking_disabled_override,
+        models::model_adapter(model),
+        model,
+        endpoint,
+        effort,
+    )
+}
+
+fn thinking_enabled_for_replay(
+    enable_thinking: bool,
+    wire_effort: Option<&str>,
+    wire_reasoning: Option<&Value>,
+) -> bool {
+    enable_thinking
+        && wire_effort != Some("none")
+        && wire_reasoning
+            .and_then(|reasoning| reasoning.get("effort"))
+            .and_then(Value::as_str)
+            != Some("none")
 }
 
 /// Message normalization plus thinking/reasoning/endpoint resolution shared by
@@ -665,7 +717,7 @@ fn project_request_messages(
     messages: &[Message],
     tools_enabled: bool,
     receipt_locators: Option<String>,
-) -> (Vec<Message>, bool) {
+) -> (Vec<Message>, bool, bool) {
     let (mut normalized_messages, includes_receipt_locators) = if receipt_locators.is_some() {
         normalize_messages_for_model_with_receipts(model, messages, receipt_locators)
     } else {
@@ -683,8 +735,9 @@ fn project_request_messages(
     let request_tool_names = tools_enabled
         .then(|| request_tool_names_for_model(app, model))
         .unwrap_or_default();
+    let has_request_tools = !request_tool_names.is_empty();
     strip_unavailable_tool_hints_from_messages(&mut normalized_messages, &request_tool_names);
-    (normalized_messages, includes_receipt_locators)
+    (normalized_messages, includes_receipt_locators, has_request_tools)
 }
 
 async fn prepare_projection_core_with_thinking(
@@ -695,7 +748,7 @@ async fn prepare_projection_core_with_thinking(
     receipt_locators: Option<String>,
     thinking_resolver: impl std::ops::AsyncFnOnce(&[Message]) -> bool,
 ) -> ProjectionCore {
-    let (mut normalized_messages, includes_receipt_locators) =
+    let (mut normalized_messages, includes_receipt_locators, has_request_tools) =
         project_request_messages(app, model, messages, tools_enabled, receipt_locators);
     let thinking_start = Instant::now();
     // The raw source retains synthetic origins and internal-note roles;
@@ -715,7 +768,12 @@ async fn prepare_projection_core_with_thinking(
     // the backing resource that produced it, so decoding must compare against
     // the endpoint that will actually serve this request.
     let endpoint = endpoint_for_request_model(app, model);
-    // Encrypted reasoning side-channel rebuild: must run before `normalize_reasoning_content_replay_for_model`,
+    let request_model = models::request_model_name(model);
+    let reasoning_effort = request_reasoning_effort(app, model, &endpoint, has_request_tools);
+    let wire_endpoint = models::endpoint_for_model(model, "");
+    let (_, wire_effort, wire_reasoning) =
+        resolve_reasoning_wire_controls(model, &wire_endpoint, enable_thinking, reasoning_effort);
+    // Encrypted reasoning side-channel rebuild: must run before plaintext normalization,
     // because the latter strips the `reasoning_content` (our persisted encoded blob) for encrypted-replay models.
     // The in-memory side channel wins; persisted blobs fill historical gaps.
     // Capture message-position owners here as well, before clearing markers,
@@ -730,11 +788,14 @@ async fn prepare_projection_core_with_thinking(
         &app.turn_reasoning_items,
         &mut spliced_replay_keys,
     );
-    // Normalize replay for every request by dialect and model capability.
-    // Echo dialects retain provider text and required field shapes; exact replay
-    // is limited to same-model tool rounds. Other models strip hidden reasoning.
-    normalize_reasoning_content_replay_for_model(model, &mut normalized_messages);
-    let reasoning_effort = resolve_reasoning_effort(app, model).map(|e| e.as_str());
+    normalize_reasoning_content_replay_for_request(
+        model,
+        &request_model,
+        &endpoint,
+        has_request_tools
+            && thinking_enabled_for_replay(enable_thinking, wire_effort, wire_reasoning.as_ref()),
+        &mut normalized_messages,
+    );
     ProjectionCore {
         messages: normalized_messages,
         enable_thinking,
@@ -743,6 +804,7 @@ async fn prepare_projection_core_with_thinking(
         spliced_replay_keys,
         includes_receipt_locators,
         endpoint,
+        request_model,
     }
 }
 
@@ -757,8 +819,7 @@ async fn prepare_request_projection(
     request_projection_from_core(core, app, model, tools_enabled)
 }
 
-/// Send-path projection from a prepared core: adds the tool schema value and
-/// resolves the wire effort against it.
+/// Send-path projection from a prepared core: adds the tool schema value.
 fn request_projection_from_core(
     core: ProjectionCore,
     app: &App,
@@ -770,39 +831,12 @@ fn request_projection_from_core(
     } else {
         (None, None)
     };
-    // Some gateways (e.g. bytedance modelhub) reject /v1/chat/completions requests that carry
-    // `tools` + `reasoning_effort` together (returning 400). When the model declares
-    // `reasoning_effort_conflicts_with_tools` and this turn's request carries tools,
-    // reasoning_effort is omitted automatically to avoid the 400; requests without tools keep it to preserve thinking.
-    let reasoning_effort = if core.reasoning_effort.is_some()
-        && tools_value.is_some()
-        && models::reasoning_effort_conflicts_with_tools(model)
-    {
-        None
-    } else {
-        core.reasoning_effort
-    };
-    // Runtime force-off override (`thinking_disabled_override`, set by the reasoning-only
-    // recovery; truncation never disables thinking). For EffortNone dialects (OpenAI family /
-    // Responses) resolve_thinking=false emits nothing on the wire (NoThinkingDialect sends no
-    // thinking field) and the ladder's Low effort keeps thinking on, making the override a
-    // no-op; map it to `reasoning_effort: "none"`, the only value that actually disables
-    // thinking there. Switch-based dialects keep their effort (their off-switch is already
-    // driven by enable_thinking=false), as do Unsupported dialects (MiniMax, beam), whose
-    // gateways reject "none".
-    let reasoning_effort = apply_thinking_force_off_effort(
-        app.cli.thinking_disabled_override,
-        models::model_adapter(model),
-        model,
-        &core.endpoint,
-        reasoning_effort,
-    );
     RequestProjection {
         messages: core.messages,
         tools: tools_value,
         tool_choice,
         enable_thinking: core.enable_thinking,
-        reasoning_effort,
+        reasoning_effort: core.reasoning_effort,
         reasoning_items: core.reasoning_items,
         spliced_replay_keys: core.spliced_replay_keys,
         // Turn-scoped tool failure flags ride on the wire body only; previews
@@ -810,6 +844,7 @@ fn request_projection_from_core(
         tool_errors: app.turn_tool_errors.clone(),
         includes_receipt_locators: core.includes_receipt_locators,
         endpoint: core.endpoint,
+        request_model: core.request_model,
     }
 }
 
@@ -841,8 +876,12 @@ impl RequestProjection {
         stream: bool,
         previous: Option<&PromptTokenFeedback>,
     ) -> (RequestBody<'a>, PromptTokenFeedback, CurrentRequestBudget) {
+        // Use the upstream name checked during replay projection. The registry
+        // may have reloaded while this prepared request was waiting to send.
+        let mut model_inputs = RequestModelInputs::resolve(model);
+        model_inputs.request_model.clone_from(&self.request_model);
         let mut body = build_request_body_from_parts_with_replay_owners(
-            &RequestModelInputs::resolve(model),
+            &model_inputs,
             &self.messages,
             stream,
             self.enable_thinking,
@@ -887,16 +926,29 @@ impl RequestProjection {
 fn receipt_free_compaction_inputs(
     app: &App,
     model: &str,
+    endpoint: &str,
     messages: &[Message],
-    tools_enabled: bool,
+    enable_thinking: bool,
     wire: &RequestBody<'_>,
 ) -> (Vec<Message>, PromptCounts) {
-    let (mut clean, _) = project_request_messages(app, model, messages, tools_enabled, None);
+    let has_request_tools = wire.tools.is_some();
+    let (mut clean, _, _) = project_request_messages(app, model, messages, has_request_tools, None);
     // Use the same items and tools the accepted wire request carried, including
     // after replay repair. Rebuild only the position map for the bare messages;
     // no thinking resolution or model call is needed for this local projection.
     let owners = reasoning_replay_owners_for_messages(&clean);
-    normalize_reasoning_content_replay_for_model(model, &mut clean);
+    normalize_reasoning_content_replay_for_request(
+        model,
+        &wire.model,
+        endpoint,
+        has_request_tools
+            && thinking_enabled_for_replay(
+                enable_thinking,
+                wire.reasoning_effort,
+                wire.reasoning.as_ref(),
+            ),
+        &mut clean,
+    );
     let counts = measure_request_prompt(
         &clean,
         wire.tools.as_ref(),
@@ -965,6 +1017,8 @@ async fn send_projection_core(
     if receipt_locators.is_none()
         && let Some(prepared) = prepared
         && prepared.reusable_for(model, messages, tools_enabled)
+        && prepared.core.request_model == models::request_model_name(model)
+        && prepared.core.endpoint == endpoint_for_request_model(app, model)
     {
         return prepared.core.clone();
     }
@@ -1001,6 +1055,7 @@ async fn do_request_messages_with_tool_mode(
         tools_enabled,
     );
     let includes_receipt_locators = projection.includes_receipt_locators;
+    let enable_thinking = projection.enable_thinking;
     let endpoint = projection.endpoint.clone();
     maybe_emit_responses_reasoning_replay_diagnostic(
         model,
@@ -1029,6 +1084,8 @@ async fn do_request_messages_with_tool_mode(
     loop {
         let (mut request_body, mut prompt_feedback, budget) =
             projection.measure(app, model, stream, previous_prompt.as_ref());
+        let reasoning_policy =
+            models::reasoning_replay_policy_for_request(model, &request_body.model, &endpoint);
         prompt_feedback.record_prefix_reuse(previous_prompt.as_ref());
         let (result, failed_key_idx) = send_with_key_rotation(
             app,
@@ -1046,19 +1103,22 @@ async fn do_request_messages_with_tool_mode(
         )
         .await;
         let err = match result {
-            Ok(response) => {
+            Ok(mut response) => {
                 if includes_receipt_locators {
                     let (clean, counts) = receipt_free_compaction_inputs(
                         app,
                         model,
+                        &endpoint,
                         messages,
-                        tools_enabled,
+                        enable_thinking,
                         &request_body,
                     );
                     if let Some(feedback) = app.last_known_prompt_tokens.as_mut() {
                         feedback.prepare_clean_compaction_feedback(previous_prompt, &clean, counts);
                     }
                 }
+                let reasoning_route =
+                    models::plaintext_reasoning_route(&request_body.model, response.url().as_str());
                 commit_dropped_replay_tiers(
                     &app.session_id,
                     model,
@@ -1066,6 +1126,14 @@ async fn do_request_messages_with_tool_mode(
                     &app.session_history_file,
                     &projection.spliced_replay_keys,
                 );
+                if let Some(route) = reasoning_route {
+                    response
+                        .extensions_mut()
+                        .insert(models::PlaintextReasoningSource {
+                            route,
+                            policy: reasoning_policy,
+                        });
+                }
                 return Ok(response);
             }
             Err(err) if is_cross_resource_replay_rejection(&err) => err,
@@ -1352,6 +1420,1312 @@ mod budget_tests {
         app
     }
 
+    fn official_deepseek_model() -> &'static str {
+        crate::ai::model_names::all()
+            .into_iter()
+            .find(|entry| {
+                entry.adapter == crate::ai::provider::ApiProvider::Compatible
+                    && entry
+                        .endpoint
+                        .as_deref()
+                        .is_some_and(|endpoint| endpoint.contains("api.deepseek.com"))
+                    && entry.enable_thinking
+                    && entry.tools_default_enabled
+            })
+            .expect("registry must contain an official DeepSeek thinking model with tools")
+            .key
+            .as_str()
+    }
+
+    #[test]
+    fn deepseek_replay_omits_request_diagnostics_after_rebuild() {
+        use crate::ai::history::{
+            append_history_messages_for_model, build_context_history, build_message_arr,
+            request_error_detail, request_error_message,
+        };
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let model = official_deepseek_model();
+        let app = app();
+        let root =
+            std::env::temp_dir().join(format!("deepseek-diagnostic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let history_file = root.join("history.sqlite");
+        let placeholder = "[Request failed; please retry]";
+        let diagnostic = "provider error details for display";
+        append_history_messages_for_model(
+            &history_file,
+            &[
+                message("user", "First question"),
+                request_error_message(placeholder, diagnostic),
+                message("user", "Try again"),
+            ],
+            model,
+        )
+        .unwrap();
+        let canonical = build_message_arr(usize::MAX, &history_file).unwrap();
+        assert_eq!(request_error_detail(&canonical[1]), Some(diagnostic));
+        let messages =
+            build_context_history(0, &history_file, 32_000, 8, 2_000, None, None).unwrap();
+        let core = prepare_projection_core_with_thinking(
+            &app,
+            model,
+            &messages,
+            true,
+            None,
+            async |_: &[Message]| true,
+        )
+        .now_or_never()
+        .unwrap();
+        let mut projection = request_projection_from_core(core, &app, model, true);
+        let endpoint = projection.endpoint.clone();
+        let (mut body, _, _) = projection.measure(&app, model, false, None);
+        let wire = super::super::protocol::build_http_body_for_request(model, &endpoint, &mut body);
+        std::fs::remove_dir_all(root).unwrap();
+        let wire: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(wire["messages"][1]["content"], placeholder);
+        assert_eq!(wire["messages"][1]["reasoning_content"], "");
+    }
+
+    #[test]
+    fn deepseek_replay_requires_original_upstream_route_after_rebuild() {
+        use crate::ai::history::{
+            append_history_messages_for_model, append_history_with_reasoning_source_for_test,
+            build_context_history,
+        };
+        use crate::ai::request::reasoning::normalize_reasoning_content_replay_from_parts;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let model = official_deepseek_model();
+        let request_model = models::request_model_name(model);
+        let endpoint = models::endpoint_for_model(model, "");
+        let root = std::env::temp_dir().join(format!("deepseek-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let history_file = root.join("history.sqlite");
+        let mut answer = message("assistant", "First answer");
+        let reasoning = "Exact reasoning from the original upstream";
+        answer.reasoning_content = Some(reasoning.into());
+        append_history_with_reasoning_source_for_test(
+            &history_file,
+            &[message("user", "First question"), answer],
+            model,
+        )
+        .unwrap();
+        let mut legacy_answer = message("assistant", "Answer saved without route provenance");
+        legacy_answer.reasoning_content = Some("Unattributed historical reasoning".into());
+        append_history_messages_for_model(
+            &history_file,
+            &[message("user", "Legacy question"), legacy_answer],
+            model,
+        )
+        .unwrap();
+        let messages =
+            build_context_history(0, &history_file, 32_000, 8, 2_000, None, None).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let other_endpoint = "https://api.deepseek.com/alternate/chat/completions";
+        let query_routed_endpoint = format!("{endpoint}?deployment=replacement");
+        let other_request_model = format!("{request_model}-replacement");
+        for (upstream, endpoint, expected) in [
+            (request_model.as_str(), endpoint.as_str(), reasoning),
+            (other_request_model.as_str(), endpoint.as_str(), ""),
+            (request_model.as_str(), other_endpoint, ""),
+            (request_model.as_str(), query_routed_endpoint.as_str(), ""),
+        ] {
+            let mut projected = messages.clone();
+            normalize_reasoning_content_replay_from_parts(
+                model,
+                true,
+                crate::ai::provider::ApiProvider::Compatible,
+                upstream,
+                endpoint,
+                true,
+                &mut projected,
+            );
+            assert_eq!(
+                projected[1].reasoning_content.as_deref(),
+                Some(expected),
+                "route {upstream} at {endpoint}"
+            );
+            assert_eq!(projected[3].reasoning_content.as_deref(), Some(""));
+        }
+    }
+
+    fn reasoning_tool_round(content: &str, call_id: &str, reasoning: &str) -> [Message; 2] {
+        use crate::ai::types::{FunctionCall, ToolCall};
+
+        let mut assistant = message("assistant", content);
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: call_id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "budget_fixture".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        assistant.reasoning_content = Some(reasoning.into());
+        let mut result = message("tool", "Tool result");
+        result.tool_call_id = Some(call_id.into());
+        [assistant, result]
+    }
+
+    fn reasoning_history_app() -> App {
+        let root = std::env::temp_dir().join(format!("sqlite-reasoning-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = app();
+        app.cli.thinking_disabled_override = false;
+        app.session_history_file = root.join("history.sqlite");
+        app
+    }
+
+    fn seed_legacy_reasoning_history(app: &App, version: i32, rows: &[(&Message, &str)]) {
+        let conn = rusqlite::Connection::open(&app.session_history_file).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL, content TEXT NOT NULL,
+                tool_calls TEXT, tool_call_id TEXT, reasoning_content TEXT,
+                source_model TEXT, created_at INTEGER NOT NULL DEFAULT (unixepoch())
+             );",
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", version).unwrap();
+        if version >= 6 {
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN reasoning_source_route TEXT;
+                 CREATE TABLE meta (
+                    key TEXT PRIMARY KEY, value TEXT NOT NULL,
+                    created_at INTEGER NOT NULL DEFAULT (unixepoch())
+                 );
+                 CREATE TABLE context_messages (
+                    position INTEGER PRIMARY KEY, role TEXT NOT NULL, content TEXT NOT NULL,
+                    tool_calls TEXT, tool_call_id TEXT, reasoning_content TEXT
+                 );
+                 CREATE TABLE context_snapshot (
+                    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                    source_message_id INTEGER NOT NULL, source_generation INTEGER NOT NULL,
+                    projection_fingerprint TEXT NOT NULL, snapshot_revision INTEGER NOT NULL DEFAULT 1,
+                    compression_state TEXT
+                 );",
+            )
+            .unwrap();
+        }
+        if version >= 7 {
+            conn.execute_batch(
+                "ALTER TABLE messages ADD COLUMN legacy_tool_reasoning_replay INTEGER NOT NULL DEFAULT 0;",
+            ).unwrap();
+        }
+        for (row, model) in rows {
+            let calls = row
+                .tool_calls
+                .as_ref()
+                .map(|calls| serde_json::to_string(calls).unwrap());
+            conn.execute(
+                "INSERT INTO messages
+                 (role, content, tool_calls, tool_call_id, reasoning_content, source_model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    row.role,
+                    row.content.to_string(),
+                    calls,
+                    row.tool_call_id,
+                    row.reasoning_content,
+                    model,
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    fn rebuild_reasoning_history(app: &App) -> Vec<Message> {
+        let mut messages = crate::ai::history::build_context_history(
+            0,
+            &app.session_history_file,
+            32_000,
+            8,
+            2_000,
+            None,
+            None,
+        )
+        .unwrap();
+        messages.push(message("user", "Continue"));
+        messages
+    }
+
+    fn reasoning_wire(app: &App, model: &str, messages: &[Message]) -> Value {
+        let core = prepare_projection_core_with_thinking(
+            app,
+            model,
+            messages,
+            true,
+            None,
+            async |_: &[Message]| true,
+        )
+        .now_or_never()
+        .unwrap();
+        let mut projection = request_projection_from_core(core, app, model, true);
+        let endpoint = projection.endpoint.clone();
+        let (mut body, _, _) = projection.measure(app, model, false, None);
+        let wire = super::super::protocol::build_http_body_for_request(model, &endpoint, &mut body);
+        serde_json::from_slice(&wire).unwrap()
+    }
+
+    fn reasoning_wire_message<'a>(wire: &'a Value, content: &str) -> &'a Value {
+        wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["content"] == content)
+            .unwrap()
+    }
+
+    fn volcano_glm_replay_model() -> &'static crate::ai::model_names::ModelDef {
+        crate::ai::model_names::all()
+            .into_iter()
+            .find(|entry| {
+                entry.name.starts_with("glm")
+                    && entry.platform.as_deref() == Some("volcano")
+                    && entry.enable_thinking
+                    && entry.tools_default_enabled
+                    && entry.reasoning_content_replay
+                    && entry.reasoning_effort.is_some()
+                    && matches!(
+                        model_thinking_off_capability(&entry.key),
+                        ThinkingOffCapability::EffortNone
+                    )
+            })
+            .expect("registry must contain an effort-controlled Volcano GLM replay model")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn reasoning_audit_redirect_does_not_forward_historical_plaintext() {
+        use crate::ai::history::compress::encode_route_bound_reasoning;
+        use crate::ai::model_names::with_test_user_models;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        for status in [307, 308] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let endpoint = format!("{origin}/relay");
+            let server = tokio::spawn(async move {
+                let mut destination = "/upstream-a";
+                loop {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    let mut socket = BufReader::new(socket);
+                    let mut line = String::new();
+                    socket.read_line(&mut line).await.unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                    let mut body_len = 0;
+                    loop {
+                        line.clear();
+                        socket.read_line(&mut line).await.unwrap();
+                        if line == "\r\n" {
+                            break;
+                        }
+                        assert!(!line.is_empty(), "incomplete HTTP headers");
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            body_len = value.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; body_len];
+                    socket.read_exact(&mut body).await.unwrap();
+                    let headers = if path == "/relay" {
+                        let headers = format!(
+                            "HTTP/1.1 {status} Redirect\r\nLocation: {destination}\r\n\
+                             Content-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        destination = "/upstream-b";
+                        body.clear();
+                        headers
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                    };
+                    socket.write_all(headers.as_bytes()).await.unwrap();
+                    socket.write_all(&body).await.unwrap();
+                }
+            });
+
+            let model = "audit-redirect-model";
+            let definition = serde_json::from_value(json!({
+                "key": model,
+                "name": model,
+                "endpoint": endpoint,
+                "api_key": "fixture",
+                "enable_thinking": true,
+                "default_reasoning_effort": "medium",
+                "reasoning_content_replay": true,
+            }))
+            .unwrap();
+            // The registry fixture is scoped to the test thread and these sends.
+            let (source, forwarded, direct, previous_route) = tokio::task::block_in_place(|| {
+                with_test_user_models(vec![definition], || {
+                    tokio::runtime::Handle::current().block_on(async {
+                        let mut app = app();
+                        app.client = reqwest::Client::builder().no_proxy().build().unwrap();
+                        let question = message("user", "Use the tool");
+                        let first =
+                            do_request_messages(&mut app, model, &[question.clone()], false, None)
+                                .await
+                                .unwrap();
+                        assert_eq!(first.url().path(), "/upstream-a");
+                        let source = first
+                            .extensions()
+                            .get::<models::PlaintextReasoningSource>()
+                            .unwrap()
+                            .route
+                            .clone();
+                        let private = "Private upstream A reasoning";
+                        let [mut call, result] =
+                            reasoning_tool_round("Tool round", "call_relay", private);
+                        call.reasoning_content =
+                            Some(encode_route_bound_reasoning(model, &source, true, private));
+                        let mut messages = [question, call, result];
+                        let forwarded =
+                            do_request_messages(&mut app, model, &messages, false, None)
+                                .await
+                                .unwrap();
+                        assert_eq!(forwarded.url().path(), "/upstream-b");
+                        let forwarded = forwarded.text().await.unwrap();
+
+                        // An older row may still carry the relay digest. Its
+                        // continuation must stop at the first redirect.
+                        messages[1].reasoning_content = Some(encode_route_bound_reasoning(
+                            model,
+                            &models::plaintext_reasoning_route(model, &endpoint).unwrap(),
+                            true,
+                            private,
+                        ));
+                        let previous_route =
+                            do_request_messages(&mut app, model, &messages, false, None).await;
+
+                        let direct_endpoint = format!("{origin}/upstream-a");
+                        let direct =
+                            models::plaintext_reasoning_route(model, &direct_endpoint).unwrap();
+                        (source, forwarded, direct, previous_route)
+                    })
+                })
+            });
+            server.abort();
+            assert!(
+                !forwarded.contains("Private upstream A reasoning"),
+                "HTTP {status} forwarded historical reasoning"
+            );
+            assert_eq!(source, direct);
+            assert!(
+                matches!(previous_route, Err(RequestError { kind: RequestErrorKind::Status(code), .. }) if code.as_u16() == status)
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_audit_legacy_glm_and_opencode_routes_are_not_inferred() {
+        use crate::ai::history::build_message_arr;
+        use crate::ai::model_names::{self, with_test_user_models};
+        use crate::ai::provider::ApiProvider;
+        use crate::ai::request_protocol::RequestProtocolDialect;
+
+        with_test_user_models(Vec::new(), || {
+            let opencode = model_names::all()
+                .into_iter()
+                .find(|entry| {
+                    entry.adapter == ApiProvider::OpenCode
+                        && entry.reasoning_content_replay
+                        && entry.tools_default_enabled
+                        && models::request_protocol_dialect(
+                            &entry.key,
+                            &models::endpoint_for_model(&entry.key, ""),
+                        ) == RequestProtocolDialect::ChatCompletions
+                })
+                .expect("registry must contain a Chat Completions OpenCode replay model");
+            for def in [volcano_glm_replay_model(), opencode] {
+                let model = models::determine_model(&def.key);
+                let bundled_endpoint = models::endpoint_for_model(&model, "");
+                let mut override_def = def.clone();
+                let override_endpoint = "https://override.example/v1/chat/completions";
+                override_def.endpoint = Some(override_endpoint.into());
+                for version in [5, 6, 7] {
+                    let app = reasoning_history_app();
+                    let question = message("user", "First question");
+                    let private = "Tool reasoning from the former user endpoint";
+                    let [assistant, result] =
+                        reasoning_tool_round("Legacy round", "call_override", private);
+                    with_test_user_models(vec![override_def.clone()], || {
+                        let historical_model = models::determine_model(&def.key);
+                        assert_eq!(historical_model, model);
+                        assert_eq!(
+                            models::endpoint_for_model(&historical_model, ""),
+                            override_endpoint
+                        );
+                        seed_legacy_reasoning_history(
+                            &app,
+                            version,
+                            &[
+                                (&question, &historical_model),
+                                (&assistant, &historical_model),
+                                (&result, &historical_model),
+                            ],
+                        );
+                        if version == 7 {
+                            let conn =
+                                rusqlite::Connection::open(&app.session_history_file).unwrap();
+                            conn.execute(
+                                "UPDATE messages SET legacy_tool_reasoning_replay = 1 WHERE role = 'assistant'",
+                                [],
+                            ).unwrap();
+                        }
+                    });
+                    assert_eq!(models::endpoint_for_model(&model, ""), bundled_endpoint);
+                    let wire = reasoning_wire(&app, &model, &rebuild_reasoning_history(&app));
+                    let canonical =
+                        build_message_arr(usize::MAX, &app.session_history_file).unwrap();
+                    let legacy_flag = rusqlite::Connection::open(&app.session_history_file).unwrap()
+                        .query_row("SELECT legacy_tool_reasoning_replay FROM messages WHERE role = 'assistant'", [], |row| row.get::<_, bool>(0))
+                        .unwrap();
+                    std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+                    let round = reasoning_wire_message(&wire, "Legacy round");
+                    assert_eq!(round["tool_calls"][0]["id"], "call_override");
+                    assert_eq!(canonical[1], assistant);
+                    assert!(
+                        round["reasoning_content"]
+                            .as_str()
+                            .is_none_or(str::is_empty),
+                        "schema {version}, {model}: {round}"
+                    );
+                    assert!(!legacy_flag);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn reasoning_audit_effort_off_omits_volcano_glm_answer_replay() {
+        use crate::ai::history::append_history_with_reasoning_source_for_test;
+        use crate::ai::model_names::with_test_user_models;
+        use crate::ai::provider::ReasoningEffort;
+
+        with_test_user_models(Vec::new(), || {
+            let definition = volcano_glm_replay_model();
+            let model = &definition.key;
+            let mut app = reasoning_history_app();
+            let mut answer = message("assistant", "Prior final answer");
+            answer.reasoning_content = Some("Prior answer chain".into());
+            let [call, result] =
+                reasoning_tool_round("Prior tool round", "call_effort", "Prior tool chain");
+            append_history_with_reasoning_source_for_test(
+                &app.session_history_file,
+                &[
+                    message("user", "Initial tool question"),
+                    call,
+                    result,
+                    answer,
+                ],
+                model,
+            )
+            .unwrap();
+            let messages = rebuild_reasoning_history(&app);
+            app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
+            let on = reasoning_wire(&app, model, &messages);
+            app.cli.reasoning_effort_override = Some(None);
+            assert_eq!(
+                super::super::thinking::resolve_thinking_static(
+                    app.cli.thinking_disabled_override,
+                    app.cli.reasoning_effort_override,
+                    model_thinking_off_capability(model),
+                    false,
+                    models::enable_thinking(model),
+                    true,
+                    models::default_reasoning_effort(model),
+                ),
+                Some(true),
+            );
+            let off = reasoning_wire(&app, model, &messages);
+            let mut tools_conflict = definition.clone();
+            tools_conflict.reasoning_effort_conflicts_with_tools = true;
+            let implicit_thinking = with_test_user_models(vec![tools_conflict], || {
+                reasoning_wire(&app, model, &messages)
+            });
+            std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+            assert_eq!(on["reasoning_effort"], "high");
+            assert_eq!(off["reasoning_effort"], "none");
+            assert!(off["tools"].is_array());
+            assert_eq!(
+                reasoning_wire_message(&on, "Prior final answer")["reasoning_content"],
+                "Prior answer chain"
+            );
+            assert!(
+                reasoning_wire_message(&off, "Prior final answer")
+                    .get("reasoning_content")
+                    .is_none()
+            );
+            assert_eq!(
+                reasoning_wire_message(&off, "Prior tool round")["reasoning_content"],
+                "Prior tool chain"
+            );
+            assert!(implicit_thinking.get("reasoning_effort").is_none());
+            assert_eq!(
+                reasoning_wire_message(&implicit_thinking, "Prior final answer")["reasoning_content"],
+                "Prior answer chain"
+            );
+        });
+    }
+
+    #[test]
+    fn reasoning_audit_snapshot_survives_temporary_replay_disable() {
+        use crate::ai::history::{
+            append_history_with_reasoning_source_for_test,
+            build_context_history_with_snapshot_basis, build_message_arr,
+            persist_context_snapshot_from_basis, read_context_history_sqlite,
+        };
+        use crate::ai::model_names::with_test_user_models;
+
+        with_test_user_models(Vec::new(), || {
+            let definition = volcano_glm_replay_model();
+            let model = &definition.key;
+            let app = reasoning_history_app();
+            let [call, result] =
+                reasoning_tool_round("Saved tool round", "call_saved", "Saved chain");
+            let canonical = [message("user", "Save the round"), call, result];
+            append_history_with_reasoning_source_for_test(
+                &app.session_history_file,
+                &canonical,
+                model,
+            )
+            .unwrap();
+            let mut disabled = definition.clone();
+            disabled.reasoning_content_replay = false;
+            let basis = with_test_user_models(vec![disabled], || {
+                assert!(!models::reasoning_content_replay_enabled(model));
+                let (context, basis) = build_context_history_with_snapshot_basis(
+                    0,
+                    &app.session_history_file,
+                    32_000,
+                    8,
+                    2_000,
+                    None,
+                    None,
+                )
+                .unwrap();
+                let wire = reasoning_wire(&app, model, &rebuild_reasoning_history(&app));
+                assert!(
+                    reasoning_wire_message(&wire, "Saved tool round")
+                        .get("reasoning_content")
+                        .is_none()
+                );
+                let basis = basis.unwrap();
+                assert!(
+                    persist_context_snapshot_from_basis(
+                        &app.session_history_file,
+                        &context.messages,
+                        &basis,
+                    )
+                    .unwrap()
+                );
+                basis
+            });
+            assert!(models::reasoning_content_replay_enabled(model));
+            assert!(
+                read_context_history_sqlite(
+                    &app.session_history_file,
+                    &basis.projection_fingerprint
+                )
+                .unwrap()
+                .snapshot_is_current
+            );
+            let wire = reasoning_wire(&app, model, &rebuild_reasoning_history(&app));
+            assert_eq!(
+                build_message_arr(usize::MAX, &app.session_history_file).unwrap(),
+                canonical
+            );
+            std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+            assert_eq!(
+                reasoning_wire_message(&wire, "Saved tool round")["reasoning_content"],
+                "Saved chain"
+            );
+        });
+    }
+
+    #[test]
+    fn reasoning_audit_off_route_tool_replay_does_not_compact_visible_history() {
+        use crate::ai::history::{
+            append_history_with_reasoning_source_for_test, build_context_history_with_outcome,
+            messages_total_chars_pub,
+        };
+        use crate::ai::request_protocol::RequestProtocolDialect;
+
+        crate::ai::model_names::with_test_user_models(Vec::new(), || {
+            let source = &crate::ai::model_names::all()
+                .into_iter()
+                .find(|entry| {
+                    entry.name.contains("haiku")
+                        && entry.request_protocol == Some(RequestProtocolDialect::Messages)
+                        && entry.tools_default_enabled
+                })
+                .expect("registry must contain a Haiku Messages model with tools")
+                .key;
+            let destination = &volcano_glm_replay_model().key;
+            let app = reasoning_history_app();
+            let reasoning = "r".repeat(8_000);
+            let [call, result] = reasoning_tool_round("Haiku tool round", "call_haiku", &reasoning);
+            let mut messages = Vec::new();
+            for turn in 0..9 {
+                messages.push(message("user", &format!("Question {turn}")));
+                if turn == 0 {
+                    messages.extend([call.clone(), result.clone()]);
+                }
+                // Keep each user message below the independent user spill floor.
+                messages.push(message(
+                    "assistant",
+                    &format!("Answer {turn}: {}", "x".repeat(6_980)),
+                ));
+            }
+            append_history_with_reasoning_source_for_test(
+                &app.session_history_file,
+                &messages,
+                source,
+            )
+            .unwrap();
+            messages[1].reasoning_content = None;
+            let visible_chars = messages_total_chars_pub(&messages);
+            assert!((62_000..64_000).contains(&visible_chars), "{visible_chars}");
+            let assets = app.session_history_file.parent().unwrap().join("assets");
+            let context = build_context_history_with_outcome(
+                0,
+                &app.session_history_file,
+                64_000,
+                16,
+                2_000,
+                Some(assets),
+                None,
+            )
+            .unwrap();
+            let mut projected = context.messages.clone();
+            projected.push(message("user", "Continue"));
+            let wire = reasoning_wire(&app, destination, &projected);
+            let source_wire = reasoning_wire(&app, source, &projected);
+            std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+            assert_eq!(context.before_chars, visible_chars);
+            assert!(context.budget_met());
+            projected.pop();
+            projected[1].reasoning_content = None;
+            assert!(projected == messages, "visible dialogue and tool messages changed");
+            assert!(!wire.to_string().contains(&reasoning));
+            assert!(source_wire.to_string().contains(&reasoning));
+        });
+    }
+
+    #[test]
+    fn sqlite_reasoning_replay_does_not_infer_an_official_route() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let model = models::determine_model(official_deepseek_model());
+        let endpoint = models::endpoint_for_model(&model, "");
+        assert_eq!(endpoint, "https://api.deepseek.com/chat/completions");
+        let question = message("user", "First question");
+        // A schema-5 row from an endpoint override has the same model handle as
+        // one from the official route. The upgrade must preserve the ambiguity.
+        let private = "Reasoning from a custom endpoint";
+        let [assistant, result] = reasoning_tool_round("Legacy tool round", "call_legacy", private);
+        for version in [5, 6] {
+            let app = reasoning_history_app();
+            seed_legacy_reasoning_history(
+                &app,
+                version,
+                &[(&question, &model), (&assistant, &model), (&result, &model)],
+            );
+            if version == 6 {
+                let conn = rusqlite::Connection::open(&app.session_history_file).unwrap();
+                conn.execute(
+                    "UPDATE messages SET reasoning_source_route = 'legacy-official-deepseek'
+                     WHERE role = 'assistant'",
+                    [],
+                )
+                .unwrap();
+                let route = models::plaintext_reasoning_route(
+                    &models::request_model_name(&model),
+                    &endpoint,
+                )
+                .unwrap();
+                let inferred = crate::ai::history::compress::encode_route_bound_reasoning(
+                    &model, &route, true, private,
+                );
+                conn.execute(
+                    "INSERT INTO context_messages
+                     SELECT id, role, content, tool_calls, tool_call_id,
+                            CASE WHEN role = 'assistant' THEN ?1 END
+                     FROM messages",
+                    [inferred],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO context_snapshot
+                        (singleton, source_message_id, source_generation, projection_fingerprint)
+                     SELECT 1, MAX(id), 0, 'v51|max=32000|keep=8|summary=2000|assets='
+                     FROM messages",
+                    [],
+                )
+                .unwrap();
+            }
+            let messages = rebuild_reasoning_history(&app);
+            let wire = reasoning_wire(&app, &model, &messages);
+            let conn = rusqlite::Connection::open(&app.session_history_file).unwrap();
+            let canonical: (String, Option<String>) = conn
+                .query_row(
+                    "SELECT reasoning_content, reasoning_source_route FROM messages
+                     WHERE role = 'assistant'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            drop(conn);
+            std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+            let tool_round = reasoning_wire_message(&wire, "Legacy tool round");
+            assert_eq!(tool_round["tool_calls"][0]["id"], "call_legacy");
+            assert_eq!(tool_round["reasoning_content"], "", "schema {version}");
+            assert_eq!(canonical, (private.into(), None));
+        }
+    }
+
+    #[test]
+    fn sqlite_reasoning_replay_matches_recorded_registry_key_to_selected_handle() {
+        use crate::ai::history::append_history_with_reasoning_source_for_test;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let source_key = official_deepseek_model();
+        let model = models::determine_model(source_key);
+        assert_ne!(model, source_key);
+        let app = reasoning_history_app();
+        let reasoning = "Inspect the \"exact\" result before continuing.\nKeep this line.";
+        let [assistant, result] = reasoning_tool_round("Recorded tool round", "call_key", reasoning);
+        append_history_with_reasoning_source_for_test(
+            &app.session_history_file,
+            &[message("user", "First question"), assistant, result],
+            source_key,
+        )
+        .unwrap();
+        let messages = rebuild_reasoning_history(&app);
+        let wire = reasoning_wire(&app, &model, &messages);
+        std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+        let tool_round = reasoning_wire_message(&wire, "Recorded tool round");
+        assert_eq!(tool_round["tool_calls"][0]["id"], "call_key");
+        assert_eq!(tool_round["reasoning_content"], reasoning);
+    }
+
+    #[test]
+    fn sqlite_reasoning_replay_preserves_recorded_glm_and_opencode_tool_rounds() {
+        use crate::ai::history::{
+            append_history_messages_for_model, append_history_with_reasoning_source_for_test,
+        };
+        use crate::ai::provider::ApiProvider;
+        use crate::ai::request_protocol::RequestProtocolDialect;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let select_model = |need_opencode| {
+            let entry = crate::ai::model_names::all()
+                .into_iter()
+                .find(|entry| {
+                    entry.reasoning_content_replay
+                        && entry.tools_default_enabled
+                        && models::request_protocol_dialect(
+                            &entry.key,
+                            &models::endpoint_for_model(&entry.key, ""),
+                        ) == RequestProtocolDialect::ChatCompletions
+                        && if need_opencode {
+                            entry.adapter == ApiProvider::OpenCode
+                        } else {
+                            entry.name.starts_with("glm")
+                        }
+                })
+                .expect("registry must contain an exact tool replay model for each dialect");
+            models::determine_model(&entry.key)
+        };
+        let glm = select_model(false);
+        let opencode = select_model(true);
+        let [glm_call, glm_result] =
+            reasoning_tool_round("GLM tool round", "call_glm", "GLM chain");
+        let [opencode_call, opencode_result] =
+            reasoning_tool_round("OpenCode tool round", "call_opencode", "OpenCode chain");
+        let [orphan, _] =
+            reasoning_tool_round("Unmatched tool round", "call_orphan", "Orphan chain");
+
+        for version in [5, 6] {
+            let app = reasoning_history_app();
+            seed_legacy_reasoning_history(
+                &app,
+                version,
+                &[
+                    (&message("user", "First question"), &glm),
+                    (&glm_call, &glm),
+                    (&glm_result, &glm),
+                    (&orphan, &glm),
+                    (&message("user", "Second question"), &opencode),
+                    (&opencode_call, &opencode),
+                    (&opencode_result, &opencode),
+                ],
+            );
+            rebuild_reasoning_history(&app);
+            let [current_call, current_result] =
+                reasoning_tool_round("Current tool round", "call_current", "Unattributed chain");
+            append_history_messages_for_model(
+                &app.session_history_file,
+                &[
+                    message("user", "Third question"),
+                    current_call,
+                    current_result,
+                ],
+                &glm,
+            )
+            .unwrap();
+            for (model, narration, id, reasoning) in [
+                (
+                    &glm,
+                    "Recorded GLM round",
+                    "call_recorded_glm",
+                    "Recorded GLM chain",
+                ),
+                (
+                    &opencode,
+                    "Recorded OpenCode round",
+                    "call_recorded_opencode",
+                    "Recorded OpenCode chain",
+                ),
+            ] {
+                let [call, result] = reasoning_tool_round(narration, id, reasoning);
+                append_history_with_reasoning_source_for_test(
+                    &app.session_history_file,
+                    &[message("user", "Recorded question"), call, result],
+                    model,
+                )
+                .unwrap();
+            }
+            let mut messages = rebuild_reasoning_history(&app);
+            let glm_wire = reasoning_wire(&app, &glm, &messages);
+            let opencode_wire = reasoning_wire(&app, &opencode, &messages);
+            std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+            for (wire, own, other, expected) in [
+                (
+                    &glm_wire,
+                    "Recorded GLM round",
+                    "Recorded OpenCode round",
+                    "Recorded GLM chain",
+                ),
+                (
+                    &opencode_wire,
+                    "Recorded OpenCode round",
+                    "Recorded GLM round",
+                    "Recorded OpenCode chain",
+                ),
+            ] {
+                assert_eq!(
+                    reasoning_wire_message(wire, own)["reasoning_content"],
+                    expected,
+                    "schema {version}, {own}",
+                );
+                assert!(
+                    reasoning_wire_message(wire, other)["reasoning_content"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                );
+            }
+            for content in [
+                "GLM tool round",
+                "Unmatched tool round",
+                "Current tool round",
+            ] {
+                assert!(
+                    reasoning_wire_message(&glm_wire, content)["reasoning_content"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                );
+            }
+            let other_endpoint =
+                format!("{}?deployment=other", models::endpoint_for_model(&glm, ""));
+            normalize_reasoning_content_replay_for_request(
+                &glm,
+                &models::request_model_name(&glm),
+                &other_endpoint,
+                true,
+                &mut messages,
+            );
+            let changed_route = messages
+                .iter()
+                .find(|message| message.content == "Recorded GLM round")
+                .unwrap();
+            assert!(
+                changed_route
+                    .reasoning_content
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_reasoning_replay_preserves_recorded_messages_tool_thinking() {
+        use crate::ai::history::append_history_with_reasoning_source_for_test;
+        use crate::ai::request_protocol::RequestProtocolDialect;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let entry = crate::ai::model_names::all()
+            .into_iter()
+            .find(|entry| {
+                entry.request_protocol == Some(RequestProtocolDialect::Messages)
+                    && !entry.reasoning_content_replay
+                    && entry.tools_default_enabled
+            })
+            .expect("registry must contain a Messages model relying on dialect replay");
+        let model = models::determine_model(&entry.key);
+        let app = reasoning_history_app();
+        let reasoning = "Use the tool result to continue the answer.";
+        let [assistant, result] = reasoning_tool_round("Tool narration", "call_messages", reasoning);
+        let mut answer = message("assistant", "Final answer");
+        answer.reasoning_content = Some("Completed answer thinking".into());
+        append_history_with_reasoning_source_for_test(
+            &app.session_history_file,
+            &[message("user", "First question"), assistant, result, answer],
+            &model,
+        )
+        .unwrap();
+        let messages = rebuild_reasoning_history(&app);
+        let wire = reasoning_wire(&app, &model, &messages);
+        std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
+        let blocks = wire["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "assistant")
+            .flat_map(|message| message["content"].as_array().unwrap());
+        let thinking: Vec<_> = blocks
+            .clone()
+            .filter(|block| block["type"] == "thinking")
+            .collect();
+        assert_eq!(
+            thinking,
+            vec![&json!({"type": "thinking", "thinking": reasoning})]
+        );
+        assert!(blocks.clone().any(|block| {
+            block["id"] == "call_messages" && block["type"] == "tool_use"
+        }));
+        assert!(blocks.clone().any(|block| block["text"] == "Final answer"));
+    }
+
+    #[test]
+    fn tool_enabled_deepseek_replays_reasoning_after_history_rebuild() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let model = official_deepseek_model();
+        let mut app = app();
+        app.cli.thinking_disabled_override = false;
+        let root = std::env::temp_dir().join(format!("deepseek-replay-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        const REASONING: &str = "The first answer uses \"exact text\".\n保留这一行。";
+        let mut replayed = Vec::new();
+        for orphaned_call in [false, true] {
+            app.session_history_file = root.join(format!("{orphaned_call}.sqlite"));
+            let mut answer = message("assistant", "First answer");
+            answer.reasoning_content = Some(REASONING.to_owned());
+            if orphaned_call {
+                answer.tool_calls = Some(vec![crate::ai::types::ToolCall {
+                    id: "call_without_result".into(),
+                    tool_type: "function".into(),
+                    function: crate::ai::types::FunctionCall {
+                        name: "budget_fixture".into(),
+                        arguments: "{}".into(),
+                    },
+                }]);
+            }
+            crate::ai::history::append_history_with_reasoning_source_for_test(
+                &app.session_history_file,
+                &[message("user", "First question"), answer],
+                model,
+            )
+            .unwrap();
+            let (rebuilt, basis) = crate::ai::history::build_context_history_with_snapshot_basis(
+                0,
+                &app.session_history_file,
+                32_000,
+                8,
+                2_000,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(
+                crate::ai::history::persist_context_snapshot_from_basis(
+                    &app.session_history_file,
+                    &rebuilt.messages,
+                    &basis.expect("SQLite rebuild must have a snapshot basis"),
+                )
+                .unwrap()
+            );
+            let mut messages = crate::ai::history::build_context_history(
+                0,
+                &app.session_history_file,
+                32_000,
+                8,
+                2_000,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(messages, rebuilt.messages);
+            messages.push(message("user", "Follow-up question"));
+            for (enable_thinking, tools_enabled) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let core = prepare_projection_core_with_thinking(
+                    &app,
+                    model,
+                    &messages,
+                    tools_enabled,
+                    None,
+                    async |_: &[Message]| enable_thinking,
+                )
+                .now_or_never()
+                .expect("the fixture resolves thinking locally");
+                let mut projection = request_projection_from_core(core, &app, model, tools_enabled);
+                let endpoint = projection.endpoint.clone();
+                let (mut body, _, _) = projection.measure(&app, model, false, None);
+                let wire: Value =
+                    serde_json::from_slice(&super::super::protocol::build_http_body_for_request(
+                        model, &endpoint, &mut body,
+                    ))
+                    .unwrap();
+                let thinking = if enable_thinking {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                assert_eq!(wire["thinking"]["type"], thinking);
+                if tools_enabled {
+                    assert_eq!(wire["tools"][0]["function"]["name"], "budget_fixture");
+                } else {
+                    assert!(wire.get("tools").is_none());
+                }
+                let answer = &wire["messages"][1];
+                assert_eq!(answer["content"], "First answer");
+                assert!(answer.get("tool_calls").is_none());
+                if enable_thinking && tools_enabled {
+                    replayed.push(answer["reasoning_content"].clone());
+                } else {
+                    assert!(answer.get("reasoning_content").is_none());
+                }
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+        assert_eq!(replayed, vec![json!(REASONING), json!(REASONING)]);
+    }
+
+    #[test]
+    fn long_deepseek_answer_reasoning_preserves_visible_history() {
+        use crate::ai::history::{
+            append_history_with_reasoning_source_for_test, build_context_history_with_outcome,
+            messages_total_chars_pub,
+        };
+        use crate::ai::request_protocol::RequestProtocolDialect;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let deepseek = official_deepseek_model();
+        let anthropic = &crate::ai::model_names::all()
+            .iter()
+            .find(|entry| {
+                entry.request_protocol == Some(RequestProtocolDialect::Messages)
+                    && entry.enable_thinking
+                    && entry.tools_default_enabled
+            })
+            .expect("registry must contain a Messages thinking model with tools")
+            .key;
+        let mut app = app();
+        app.cli.thinking_disabled_override = false;
+        let root =
+            std::env::temp_dir().join(format!("deepseek-answer-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        app.session_history_file = root.join("history.sqlite");
+
+        let mut visible = Vec::new();
+        let question_details = "detail ".repeat(40);
+        let answer_details = "explanation ".repeat(50);
+        for turn in 0..5 {
+            visible.push(message("user", &format!("Question {turn} {question_details}")));
+            visible.push(message("assistant", &format!("Answer {turn} {answer_details}")));
+        }
+        let mut canonical = visible.clone();
+        let reasoning = "Exact hidden answer reasoning.\n".repeat(1_000);
+        canonical.last_mut().unwrap().reasoning_content = Some(reasoning.clone());
+        append_history_with_reasoning_source_for_test(
+            &app.session_history_file,
+            &canonical,
+            deepseek,
+        )
+        .unwrap();
+
+        let max_chars = 6_000;
+        let visible_chars = messages_total_chars_pub(&visible);
+        assert!(visible_chars < max_chars && reasoning.chars().count() > max_chars);
+        let rebuilt = build_context_history_with_outcome(
+            0,
+            &app.session_history_file,
+            max_chars,
+            8,
+            0,
+            Some(root.join("archives")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.before_chars, visible_chars);
+        assert_eq!(rebuilt.after_chars, visible_chars);
+        assert!(rebuilt.budget_met());
+
+        let message_text = |messages: &[Message]| {
+            messages
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut messages = rebuilt.messages;
+        assert_eq!(message_text(&messages), message_text(&visible));
+
+        let follow_up = message("user", "Follow-up question");
+        visible.push(follow_up.clone());
+        messages.push(follow_up);
+        let answer_index = visible.len() - 2;
+        for (model, tools_enabled, expected_reasoning) in [
+            (deepseek, false, None),
+            (anthropic.as_str(), true, None),
+            (deepseek, true, Some(reasoning.as_str())),
+        ] {
+            let core = prepare_projection_core_with_thinking(
+                &app,
+                model,
+                &messages,
+                tools_enabled,
+                None,
+                async |_: &[Message]| true,
+            )
+            .now_or_never()
+            .expect("the fixture resolves thinking locally");
+            let baseline = normalize_messages_for_model(model, &visible);
+            assert_eq!(message_text(&core.messages), message_text(&baseline));
+            assert_eq!(
+                core.messages[answer_index].reasoning_content.as_deref(),
+                expected_reasoning
+            );
+            assert_eq!(
+                super::super::builder::message_prompt_counts(&core.messages).chars(),
+                messages_total_chars_pub(&baseline)
+                    + expected_reasoning.unwrap_or_default().chars().count()
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deferred_deepseek_answer_reasoning_preserves_previous_answer_under_compaction() {
+        use crate::ai::history::{
+            append_history_with_reasoning_source_for_test, build_context_history_with_outcome,
+        };
+        use crate::ai::types::{FunctionCall, ToolCall};
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let model = official_deepseek_model();
+        let mut app = app();
+        app.cli.thinking_disabled_override = false;
+        let root = std::env::temp_dir().join(format!("deepseek-compact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        // The shorter tool narration can absorb the overage. Without dialogue
+        // protection, truncation instead chooses the larger visible answer.
+        let mut narration = message("assistant", &"Interim note. ".repeat(32));
+        narration.tool_calls = Some(vec![ToolCall {
+            id: "call_earlier".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "budget_fixture".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        let mut result = message("tool", "Tool result");
+        result.tool_call_id = Some("call_earlier".into());
+        let answer = "Final answer. ".repeat(43);
+        let reasoning = "Exact hidden answer reasoning.\n".repeat(165);
+        let mut previous = message("assistant", &answer);
+        previous.reasoning_content = Some(reasoning.clone());
+        let canonical = [
+            message("system", &"p".repeat(63_000)),
+            message("user", "Earlier question"),
+            narration,
+            result,
+            message("user", "Previous question"),
+            previous,
+            message("user", "Follow-up question"),
+        ];
+        let mut outcomes = Vec::new();
+        for orphaned_call in [false, true] {
+            let mut rows = canonical.clone();
+            if orphaned_call {
+                rows[5].tool_calls.clone_from(&canonical[2].tool_calls);
+            }
+            app.session_history_file = root.join(format!("{orphaned_call}.sqlite"));
+            append_history_with_reasoning_source_for_test(&app.session_history_file, &rows, model)
+                .unwrap();
+
+            let max_chars = 64_000;
+            let rebuilt = build_context_history_with_outcome(
+                0,
+                &app.session_history_file,
+                max_chars,
+                8,
+                0,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(rebuilt.before_chars > max_chars);
+            assert!(rebuilt.budget_met());
+            assert_eq!(rebuilt.messages[2].tool_calls, canonical[2].tool_calls);
+            assert_eq!(rebuilt.messages[3], canonical[3]);
+            let core = prepare_projection_core_with_thinking(
+                &app,
+                model,
+                &rebuilt.messages,
+                true,
+                None,
+                async |_: &[Message]| true,
+            )
+            .now_or_never()
+            .expect("the fixture resolves thinking locally");
+            let previous = &core.messages[core.messages.len() - 2];
+            assert_eq!(
+                previous.reasoning_content.as_deref(),
+                Some(reasoning.as_str())
+            );
+            assert_eq!(previous.content.as_str(), Some(answer.as_str()));
+            outcomes.push((rebuilt.before_chars, rebuilt.after_chars, rebuilt.messages));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn decision_receipt_locator_does_not_flip_compaction_or_summary_budget() {
         assert_decision_receipt_locator_budget_parity(true).await;
@@ -1452,9 +2826,17 @@ mod budget_tests {
                             .as_str()
                             .is_some_and(|text| text.contains(&receipt_id))
                     }));
+                    let enable_thinking = decorated.enable_thinking;
+                    let endpoint = decorated.endpoint.clone();
                     let (wire, mut wire_feedback, _) = decorated.measure(&app, &model, true, None);
-                    let (clean, counts) =
-                        receipt_free_compaction_inputs(&app, &model, &messages, true, &wire);
+                    let (clean, counts) = receipt_free_compaction_inputs(
+                        &app,
+                        &model,
+                        &endpoint,
+                        &messages,
+                        enable_thinking,
+                        &wire,
+                    );
                     wire_feedback.prepare_clean_compaction_feedback(
                         app.last_known_prompt_tokens.take(),
                         &clean,
@@ -1605,8 +2987,11 @@ mod budget_tests {
     ) {
         let mut decorated = prepare_request_projection(app, model, messages, true).await;
         assert!(decorated.includes_receipt_locators);
+        let enable_thinking = decorated.enable_thinking;
+        let endpoint = decorated.endpoint.clone();
         let (wire, mut feedback, _) = decorated.measure(app, model, true, None);
-        let (clean, counts) = receipt_free_compaction_inputs(app, model, messages, true, &wire);
+        let (clean, counts) =
+            receipt_free_compaction_inputs(app, model, &endpoint, messages, enable_thinking, &wire);
         assert!(wire.estimated_prompt_tokens > counts.lower_tokens());
         feedback.prepare_clean_compaction_feedback(
             app.last_known_prompt_tokens.take(),

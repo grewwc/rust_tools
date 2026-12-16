@@ -92,7 +92,7 @@ fn responses_plaintext_reasoning_survives_persistence_and_replays_before_tools()
         2,
         "both owners must rebuild without live state"
     );
-    normalize_reasoning_content_replay_for_model(model, &mut restored);
+    normalize_reasoning_content_replay_for_model(model, endpoint, false, &mut restored);
     let request = build_request_body_from_parts_with_replay_owners(
         &RequestModelInputs::resolve_with_endpoint(model, endpoint),
         &restored,
@@ -214,7 +214,12 @@ fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_
         "compressed-away".to_string(),
         Arc::new(vec![item("rs_unprojected")]),
     );
-    normalize_reasoning_content_replay_for_model(&model, &mut messages);
+    normalize_reasoning_content_replay_for_model(
+        &model,
+        &models::endpoint_for_model(&model, ""),
+        false,
+        &mut messages,
+    );
     assert!(
         messages
             .iter()

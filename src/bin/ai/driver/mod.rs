@@ -542,9 +542,7 @@ pub(in crate::ai) async fn run_with_cli(
     // cross-version state.
     session_store.recover_checkpoint_state(&session_id)?;
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()?;
+    let client = crate::ai::request::model_http_client_builder().build()?;
     // One-shot modes (e.g. `-n/-nd/-ne`) carry positional args, but later flows may
     // still fall back to interactive multiline input/editing; for example `-ne` opens a
     // pre-filled editor after matching an entry. So do not bind the prompt editor to

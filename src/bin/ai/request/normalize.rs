@@ -9,11 +9,12 @@
 
 use serde_json::Value;
 
-use crate::ai::history::compress::{QUERY_MEMORY_INDEX_PREFIX, render_incremental_summary_sources};
+use crate::ai::history::compress::render_incremental_summary_sources;
 use crate::ai::history::{
     Message, ROLE_SYSTEM, clear_runtime_message_metadata, is_code_inspection_memory_text,
-    is_internal_note_role, is_summary_note_text, is_system_like_role,
-    runtime_derived_assistant_message,
+    is_internal_note_role, is_query_memory_index_note,
+    is_request_checkpoint_marker as is_context_checkpoint_marker, is_summary_note_text,
+    is_system_like_role, runtime_derived_assistant_message,
 };
 use crate::ai::models;
 use crate::ai::tools::storage::mutation_log;
@@ -244,33 +245,6 @@ const MERGED_SINGLE_NOTE_MAX_CHARS: usize = 1_200;
 /// Persisted checkpoints all stay in canonical history; the request only projects the most
 /// recent few, so the markers themselves cannot grow without bound over long sessions.
 const REQUEST_CONTEXT_CHECKPOINT_LIMIT: usize = 8;
-
-/// The checkpoint marker is the short index the model uses to relocate the
-/// archived body text after compression; the writer is always
-/// `role=internal_note` (see `history::compress::is_context_checkpoint_marker`).
-/// The role check keeps user/tool/assistant text with the same prefix from
-/// being extracted into the checkpoint index. Only internal-note markers are
-/// collected, and they are projected as assistant-derived navigation context.
-fn is_context_checkpoint_marker(message: &Message) -> bool {
-    is_internal_note_role(&message.role)
-        && message
-            .content
-            .as_str()
-            .is_some_and(|text| text.trim_start().starts_with("[context_checkpoint "))
-}
-
-/// Runtime-generated hierarchical memory index note emitted by
-/// `context_memory::apply_query_aware_memory_projection`. It replaces many
-/// archived checkpoint markers with one compact path index whose `index=` JSON
-/// must stay byte-exact for the model to reach every omitted target, so
-/// normalize must never truncate it or re-frame it like a model-authored note.
-fn is_query_memory_index_note(message: &Message) -> bool {
-    is_internal_note_role(&message.role)
-        && message
-            .content
-            .as_str()
-            .is_some_and(|text| text.trim_start().starts_with(QUERY_MEMORY_INDEX_PREFIX))
-}
 
 /// Asset path carried by a projected checkpoint marker, if it has one.
 /// Markers without a path (`save_failed`, forged shapes) yield None and are
@@ -660,16 +634,6 @@ fn normalize_with_decision_receipts(
             .is_some_and(|next| next.role == "user")
     }
 
-    fn content_is_effectively_empty(content: &Value) -> bool {
-        match content {
-            Value::Null => true,
-            Value::String(s) => s.trim().is_empty(),
-            Value::Array(items) => items.is_empty(),
-            Value::Object(map) => map.is_empty(),
-            Value::Bool(_) | Value::Number(_) => false,
-        }
-    }
-
     /// Consuming variant: repairs the call in place so no per-call clone is
     /// needed by callers that already own the `ToolCall`.
     fn sanitize_tool_call_for_request(
@@ -694,17 +658,6 @@ fn normalize_with_decision_receipts(
             tool_call.tool_type = "function".to_string();
         }
         tool_call
-    }
-
-    fn has_valid_function_name(tool_call: &crate::ai::types::ToolCall) -> bool {
-        // `/v1/responses` strictly validates replayed function_call.name. History may come from
-        // interrupted streams or older versions; argument values mistaken for names must not cause a 400.
-        !tool_call.function.name.is_empty()
-            && tool_call
-                .function
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
     }
 
     /// OpenAI-compatible endpoints reject a request whose final message is an
@@ -932,7 +885,7 @@ fn normalize_with_decision_receipts(
             let raw_tool_calls = message.tool_calls.take().unwrap_or_default();
             let sanitized_tool_calls = raw_tool_calls
                 .into_iter()
-                .filter(|tool_call| has_valid_function_name(tool_call))
+                .filter(crate::ai::types::ToolCall::has_valid_replay_function_name)
                 .map(sanitize_tool_call_for_request)
                 .collect::<Vec<_>>();
 
@@ -961,7 +914,7 @@ fn normalize_with_decision_receipts(
 
             if matched_ids.is_empty() {
                 message.tool_calls = None;
-                if !content_is_effectively_empty(&message.content) {
+                if !message.content_is_effectively_empty() {
                     out.push(message);
                 }
                 let followed_by_user = consumed.peek().is_some_and(|next| next.role == "user");

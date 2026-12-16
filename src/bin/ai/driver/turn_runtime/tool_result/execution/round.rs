@@ -288,6 +288,10 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
         &cleaned_assistant_text,
         &tool_call_execution.stream_result.reasoning_text,
         &tool_call_execution.stream_result.reasoning_items,
+        tool_call_execution
+            .stream_result
+            .plaintext_reasoning_source
+            .as_ref(),
         &exec_result,
         messages,
         turn_messages,

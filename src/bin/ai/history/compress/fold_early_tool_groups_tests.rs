@@ -1492,7 +1492,7 @@ fn path_c_preserves_exact_replay_reasoning_verbatim() {
         .reasoning_content
         .clone()
         .expect("exact-replay reasoning should be encoded");
-    assert!(encoded.starts_with(PERSISTED_REASONING_REPLAY_PREFIX));
+    assert!(is_tool_reasoning_replay(&encoded));
 
     // The emergency per-field cap must not truncate marker+payload as ordinary reasoning.
     let mut per_field_capped = vec![assistant.clone(), tool_result("glm-call", "ok")];
@@ -1521,8 +1521,12 @@ fn path_c_preserves_exact_replay_reasoning_verbatim() {
         Some(encoded.as_str())
     );
 
-    // If exact replay alone exceeds the total budget, report failure to fit rather than create undecodable state.
-    let mut aggregate_capped = vec![assistant, tool_result("glm-call", "ok")];
+    // A live tool round still bills exact replay and cannot fit by truncating it.
+    let mut live_assistant = assistant;
+    let route = plaintext_reasoning_route_for_test(model).unwrap();
+    let encoded = encode_route_bound_reasoning(model, &route, true, &raw_reasoning);
+    live_assistant.reasoning_content = Some(encoded.clone());
+    let mut aggregate_capped = vec![live_assistant, tool_result("glm-call", "ok")];
     assert!(!emergency_cap_messages_to_fit(
         &mut aggregate_capped,
         160,

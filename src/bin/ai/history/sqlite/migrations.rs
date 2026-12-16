@@ -1,13 +1,13 @@
 use std::io;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 use super::connection::sqlite_error_kind;
 
 /// `PRAGMA user_version` value written after every table and column this module
 /// creates exists. Bump it whenever a change here adds or alters schema; an
 /// existing database then runs the migration once more.
-pub(super) const HISTORY_SCHEMA_VERSION: i32 = 5;
+pub(super) const HISTORY_SCHEMA_VERSION: i32 = 8;
 
 pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     // Several operations run per turn and each one opens (or reuses) a
@@ -19,6 +19,13 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     // build does not understand. Both replay the additive DDL so a partially
     // restored file still gets its tables back, at the price of not trusting a
     // marker that a manual edit could have left behind.
+    if history_schema_version(conn)? == HISTORY_SCHEMA_VERSION {
+        return Ok(());
+    }
+    // Recheck under the write lock before classifying pre-upgrade rows.
+    let migration = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
+        .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))?;
+    let conn = &migration;
     let version = history_schema_version(conn)?;
     if version == HISTORY_SCHEMA_VERSION {
         return Ok(());
@@ -32,6 +39,8 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
             tool_call_id TEXT,
             reasoning_content TEXT,
             source_model TEXT,
+            reasoning_source_route TEXT,
+            legacy_tool_reasoning_replay INTEGER NOT NULL DEFAULT 0,
             created_at INTEGER NOT NULL DEFAULT (unixepoch())
         );
         CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
@@ -99,6 +108,16 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     add_column_if_missing(conn, "messages", "tool_call_id", "TEXT")?;
     add_column_if_missing(conn, "messages", "reasoning_content", "TEXT")?;
     add_column_if_missing(conn, "messages", "source_model", "TEXT")?;
+    add_column_if_missing(conn, "messages", "reasoning_source_route", "TEXT")?;
+    add_column_if_missing(
+        conn,
+        "messages",
+        "legacy_tool_reasoning_replay",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    if version < 8 {
+        clear_inferred_reasoning_routes(conn)?;
+    }
     // An old snapshot cannot prove it matches the current projection policy; an
     // empty fingerprint lets the read path safely ignore it.
     add_column_if_missing(
@@ -123,12 +142,26 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
         conn.pragma_update(None, "user_version", HISTORY_SCHEMA_VERSION)
             .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))?;
     }
-    Ok(())
+    migration
+        .commit()
+        .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))
 }
 
 fn history_schema_version(conn: &Connection) -> Result<i32, io::Error> {
     conn.query_row("PRAGMA user_version", [], |row| row.get(0))
         .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))
+}
+
+fn clear_inferred_reasoning_routes(conn: &Connection) -> io::Result<()> {
+    // Model handles can refer to user-overridden endpoints. Keep canonical
+    // reasoning text and recorded route digests while clearing inferred routes.
+    conn.execute_batch(
+        "UPDATE messages SET legacy_tool_reasoning_replay = 0
+         WHERE legacy_tool_reasoning_replay <> 0;
+         UPDATE messages SET reasoning_source_route = NULL
+         WHERE reasoning_source_route = 'legacy-official-deepseek';",
+    )
+    .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))
 }
 
 /// Ring entries written before v2 kept their messages in

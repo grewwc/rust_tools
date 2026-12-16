@@ -2037,6 +2037,7 @@ async fn finalize_stream_interaction(
     should_quit: bool,
     _force_final_response: bool,
 ) -> Result<IterationExecution, Box<dyn std::error::Error>> {
+    stream_result.plaintext_reasoning_source = response.extensions_mut().remove();
     // Normalize legacy completion paths before either drain-timeout or normal outcome dispatch.
     if stream_result.outcome == StreamOutcome::Completed && stream_result.stream_error {
         stream_result.outcome = StreamOutcome::Truncated;
@@ -2457,6 +2458,7 @@ pub(super) async fn execute_turn_iteration(
                     assistant_text: String::new(),
                     hidden_meta: String::new(),
                     reasoning_text: String::new(),
+                    plaintext_reasoning_source: None,
                     reasoning_items: Vec::new(),
                     skip_response_drain: true,
                     truncated_by_length: false,

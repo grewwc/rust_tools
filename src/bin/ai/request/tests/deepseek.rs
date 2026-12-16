@@ -3,7 +3,7 @@ use super::super::reasoning::{
     normalize_reasoning_content_replay_from_parts, resolve_reasoning_wire_controls_from_parts,
 };
 use super::super::*;
-use crate::ai::provider::{ALIBABA_DEFAULT_ENDPOINT, OPENCODE_DEFAULT_ENDPOINT, ApiProvider};
+use crate::ai::provider::{ALIBABA_DEFAULT_ENDPOINT, ApiProvider, OPENCODE_DEFAULT_ENDPOINT};
 use serde_json::Value;
 
 /// Pre-resolved inputs keep wire assertions independent of registry renames.
@@ -97,37 +97,14 @@ fn deepseek_request_body_uses_thinking_object() {
     );
 
     let off = build_request_body_from_parts(
-        &inputs,
-        &messages,
-        false,
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &inputs, &messages, false, false, None, None, None, None, None, None, None,
     );
     let off = serde_json::to_value(&off).unwrap();
-    assert_eq!(
-        off.get("thinking"),
-        Some(&json!({ "type": "disabled" }))
-    );
+    assert_eq!(off.get("thinking"), Some(&json!({ "type": "disabled" })));
     assert!(off.get("enable_thinking").is_none());
 
     let on = build_request_body_from_parts(
-        &inputs,
-        &messages,
-        false,
-        true,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &inputs, &messages, false, true, None, None, None, None, None, None, None,
     );
     let on = serde_json::to_value(&on).unwrap();
     assert_eq!(on.get("thinking"), Some(&json!({ "type": "enabled" })));
@@ -149,17 +126,7 @@ fn non_deepseek_request_body_omits_thinking_object() {
     );
 
     let body = build_request_body_from_parts(
-        &inputs,
-        &messages,
-        true,
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
+        &inputs, &messages, true, false, None, None, None, None, None, None, None,
     );
     let body = serde_json::to_value(&body).unwrap();
     assert!(body.get("thinking").is_none());
@@ -174,11 +141,10 @@ fn non_deepseek_request_body_omits_thinking_object() {
 
 #[test]
 fn deepseek_tool_call_messages_echo_empty_reasoning_content() {
-    // The DeepSeek thinking dialect (OpenCode Zen / official api.deepseek.com)
-    // requires assistant tool-call messages to carry reasoning_content. When
-    // the message carries none, normalize fills an empty string.
+    // The official API consumes replay only with thinking and tools. OpenCode
+    // also expects the field on tool-call messages with thinking disabled.
     const TAG: &str = "synthetic-deepseek-v4";
-    let mut messages = vec![Message {
+    let assistant = Message {
         role: "assistant".to_string(),
         content: Value::String(String::new()),
         tool_calls: Some(vec![crate::ai::types::ToolCall {
@@ -191,17 +157,39 @@ fn deepseek_tool_call_messages_echo_empty_reasoning_content() {
         }]),
         tool_call_id: None,
         reasoning_content: None,
-    }];
-
-    normalize_reasoning_content_replay_from_parts(
-        TAG,
-        true,
-        ApiProvider::OpenCode,
-        TAG,
-        OPENCODE_DEFAULT_ENDPOINT,
-        &mut messages,
-    );
-    assert_eq!(messages[0].reasoning_content.as_deref(), Some(""));
+    };
+    for (adapter, endpoint, thinking_with_tools, expected) in [
+        (
+            ApiProvider::Compatible,
+            "https://api.deepseek.com/chat/completions",
+            true,
+            Some(""),
+        ),
+        (
+            ApiProvider::Compatible,
+            "https://api.deepseek.com/chat/completions",
+            false,
+            None,
+        ),
+        (
+            ApiProvider::OpenCode,
+            OPENCODE_DEFAULT_ENDPOINT,
+            true,
+            Some(""),
+        ),
+    ] {
+        let mut messages = [assistant.clone()];
+        normalize_reasoning_content_replay_from_parts(
+            TAG,
+            true,
+            adapter,
+            TAG,
+            endpoint,
+            thinking_with_tools,
+            &mut messages,
+        );
+        assert_eq!(messages[0].reasoning_content.as_deref(), expected);
+    }
 
     opencode_deepseek_entries_exist();
 }
@@ -234,14 +222,20 @@ fn opencode_deepseek_tool_call_messages_echo_even_without_thinking_gate() {
         ApiProvider::OpenCode,
         TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        false,
         &mut wire_messages,
     );
     assert_eq!(wire_messages[0].reasoning_content.as_deref(), Some(""));
 
-    let inputs = synthetic_inputs(TAG, OPENCODE_DEFAULT_ENDPOINT, ApiProvider::OpenCode, TOP_LEVEL);
+    let inputs = synthetic_inputs(
+        TAG,
+        OPENCODE_DEFAULT_ENDPOINT,
+        ApiProvider::OpenCode,
+        TOP_LEVEL,
+    );
     let body = build_request_body_from_parts(
         &inputs,
-        &messages,
+        &wire_messages,
         false,
         false,
         None,
@@ -253,6 +247,7 @@ fn opencode_deepseek_tool_call_messages_echo_even_without_thinking_gate() {
         None,
     );
     let body = serde_json::to_value(&body).unwrap();
+    assert_eq!(body["messages"][0]["reasoning_content"], "");
     assert_eq!(body.get("reasoning_effort"), Some(&json!("high")));
     let thinking = body.get("thinking");
     assert_eq!(
@@ -274,47 +269,50 @@ fn opencode_deepseek_tool_call_messages_echo_even_without_thinking_gate() {
 }
 
 #[test]
-fn deepseek_non_tool_call_assistant_messages_echo_reasoning_shape() {
-    // DeepSeek models served via gateways that require the reasoning_content
-    // field also expect the shape on plain assistant messages: normalize fills
-    // "" so the wire body keeps the echo contract for the whole turn, not just
-    // tool-call turns.
+fn deepseek_plain_answers_replay_same_model_reasoning_only_with_thinking_and_tools() {
     const TAG: &str = "synthetic-deepseek-v4";
-    let mut messages = vec![
-        Message {
-            role: "user".to_string(),
-            content: Value::String("hi".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        },
-        Message {
-            role: "assistant".to_string(),
-            content: Value::String("done".to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        },
-    ];
-
-    normalize_reasoning_content_replay_from_parts(
-        TAG,
-        true,
-        ApiProvider::OpenCode,
-        TAG,
-        OPENCODE_DEFAULT_ENDPOINT,
-        &mut messages,
-    );
-    assert_eq!(messages[1].reasoning_content.as_deref(), Some(""));
+    const REASONING: &str = "plain-answer provider reasoning";
+    let route = models::plaintext_reasoning_route(TAG, OPENCODE_DEFAULT_ENDPOINT).unwrap();
+    for thinking_with_tools in [true, false] {
+        for (source, expected) in [
+            (Some(TAG), thinking_with_tools.then_some(REASONING)),
+            (Some("foreign-model"), thinking_with_tools.then_some("")),
+            (None, thinking_with_tools.then_some("")),
+        ] {
+            let reasoning_content = Some(source.map_or_else(
+                || REASONING.to_string(),
+                |source| {
+                    crate::ai::history::compress::encode_route_bound_reasoning(
+                        source, &route, false, REASONING,
+                    )
+                },
+            ));
+            let mut messages = [Message {
+                reasoning_content,
+                ..Message::text("assistant", "done")
+            }];
+            normalize_reasoning_content_replay_from_parts(
+                TAG,
+                true,
+                ApiProvider::OpenCode,
+                TAG,
+                OPENCODE_DEFAULT_ENDPOINT,
+                thinking_with_tools,
+                &mut messages,
+            );
+            assert_eq!(messages[0].reasoning_content.as_deref(), expected);
+        }
+    }
 
     opencode_deepseek_entries_exist();
 }
 
 #[test]
-fn deepseek_flagged_model_replays_own_exact_blob_and_fills_missing_shape() {
-    // Declared exact replay decodes the model's own tagged blob. Missing or
-    // foreign state becomes the required empty echo shape, keeping internal
-    // markers out of the provider field.
+fn deepseek_flagged_model_replays_tool_call_reasoning_blob_and_fills_missing_shape() {
+    // DeepSeek requires the reasoning_content field shape on every assistant
+    // message. Tool-call rounds decode the model's own persisted reasoning blob
+    // back to provider text to preserve cross-tool continuity; missing and
+    // foreign reasoning state fall back to the empty echo shape.
     const TAG: &str = "synthetic-deepseek-v4";
     const FOREIGN_TAG: &str = "synthetic-glm";
     let tool_call = || Message {
@@ -333,7 +331,9 @@ fn deepseek_flagged_model_replays_own_exact_blob_and_fills_missing_shape() {
     };
 
     let reasoning = "需要先读取目标文件。".to_string();
-    let own_blob = crate::ai::history::compress::encode_reasoning_replay_state(TAG, &reasoning);
+    let route = models::plaintext_reasoning_route(TAG, OPENCODE_DEFAULT_ENDPOINT).unwrap();
+    let own_blob =
+        crate::ai::history::compress::encode_route_bound_reasoning(TAG, &route, true, &reasoning);
     let mut own = vec![Message {
         reasoning_content: Some(own_blob),
         ..tool_call()
@@ -344,11 +344,13 @@ fn deepseek_flagged_model_replays_own_exact_blob_and_fills_missing_shape() {
         ApiProvider::OpenCode,
         TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut own,
     );
-    // The flagged model decodes its own persisted blob back to the original
-    // provider reasoning text.
-    assert_eq!(own[0].reasoning_content, Some(reasoning));
+    assert_eq!(
+        own[0].reasoning_content.as_deref(),
+        Some(reasoning.as_str())
+    );
 
     let mut missing = vec![tool_call()];
     normalize_reasoning_content_replay_from_parts(
@@ -357,14 +359,19 @@ fn deepseek_flagged_model_replays_own_exact_blob_and_fills_missing_shape() {
         ApiProvider::OpenCode,
         TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut missing,
     );
     // No persisted continuation: fill the echo shape so the gateway accepts
     // the turn.
     assert_eq!(missing[0].reasoning_content.as_deref(), Some(""));
 
-    let foreign_blob =
-        crate::ai::history::compress::encode_reasoning_replay_state(FOREIGN_TAG, "foreign reasoning");
+    let foreign_blob = crate::ai::history::compress::encode_route_bound_reasoning(
+        FOREIGN_TAG,
+        &route,
+        true,
+        "foreign reasoning",
+    );
     let mut foreign = vec![Message {
         reasoning_content: Some(foreign_blob),
         ..tool_call()
@@ -375,6 +382,7 @@ fn deepseek_flagged_model_replays_own_exact_blob_and_fills_missing_shape() {
         ApiProvider::OpenCode,
         TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut foreign,
     );
     // Foreign (cross-model) blobs never leak verbatim: the echo field carries
@@ -418,11 +426,11 @@ fn reasoning_content_replay_is_exact_only_for_declared_models() {
 
     // The exact-replay model tags its tool-call reasoning with its own source
     // tag in the persisted projection.
-    let projected =
-        crate::ai::history::compress::sanitize_message_for_persisted_history_inner(
-            &assistant(),
-            Some(GLM_TAG),
-        );
+    let route = models::plaintext_reasoning_route(GLM_TAG, OPENCODE_DEFAULT_ENDPOINT).unwrap();
+    let projected = crate::ai::history::compress::sanitize_message_for_persisted_history_inner(
+        &assistant(),
+        (GLM_TAG, &route),
+    );
     assert_ne!(projected.reasoning_content, assistant().reasoning_content);
 
     // The declaring model decodes its own blob back to the original text.
@@ -433,6 +441,7 @@ fn reasoning_content_replay_is_exact_only_for_declared_models() {
         ApiProvider::OpenCode,
         GLM_TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut own,
     );
     assert_eq!(
@@ -449,6 +458,7 @@ fn reasoning_content_replay_is_exact_only_for_declared_models() {
         ApiProvider::OpenAi,
         GPT_TAG,
         OPENAI_ENDPOINT,
+        true,
         &mut stripped,
     );
     assert_eq!(stripped[0].reasoning_content, None);
@@ -462,13 +472,13 @@ fn reasoning_content_replay_is_exact_only_for_declared_models() {
         ApiProvider::OpenCode,
         GLM_TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut untagged,
     );
     assert_eq!(untagged[0].reasoning_content, None);
 
-    // A foreign exact-replay blob clears to the required empty echo shape;
-    // untagged reasoning passes through. Internal markers must not reach the
-    // provider's reasoning field.
+    // A foreign exact-replay blob clears to the required empty echo shape.
+    // Internal markers must not reach the provider's reasoning field.
     let mut switched_to_deepseek = vec![projected.clone()];
     normalize_reasoning_content_replay_from_parts(
         DEEPSEEK_TAG,
@@ -476,6 +486,7 @@ fn reasoning_content_replay_is_exact_only_for_declared_models() {
         ApiProvider::OpenCode,
         DEEPSEEK_TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut switched_to_deepseek,
     );
     assert_eq!(
@@ -490,12 +501,12 @@ fn reasoning_content_replay_is_exact_only_for_declared_models() {
         ApiProvider::OpenCode,
         DEEPSEEK_TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut deepseek_untagged,
     );
-    assert_eq!(
-        deepseek_untagged[0].reasoning_content,
-        Some("必须原样回放的 GLM 推理".to_string())
-    );
+    // An untagged trace has no producing model. Satisfy the wire shape with
+    // an empty field without passing the unknown text to DeepSeek.
+    assert_eq!(deepseek_untagged[0].reasoning_content.as_deref(), Some(""));
 
     // Registry coverage: the exact-replay class must still exist (the wire
     // shapes above pin what it resolves to).
@@ -524,13 +535,11 @@ fn encrypted_replay_blob_cleared_when_switching_to_shape_only_model() {
     const DEEPSEEK_TAG: &str = "synthetic-deepseek-v4";
     let items = vec![json!({"id": "rs_1"})];
     let blob = crate::ai::history::compress::encode_encrypted_reasoning_replay_state(
-        ORIGIN_TAG,
-        None,
-        &items,
+        ORIGIN_TAG, None, &items,
     );
-    assert!(blob.starts_with(
-        crate::ai::history::compress::PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX
-    ));
+    assert!(
+        blob.starts_with(crate::ai::history::compress::PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX)
+    );
 
     let tool_call = || Message {
         role: "assistant".to_string(),
@@ -554,6 +563,7 @@ fn encrypted_replay_blob_cleared_when_switching_to_shape_only_model() {
         ApiProvider::OpenCode,
         DEEPSEEK_TAG,
         OPENCODE_DEFAULT_ENDPOINT,
+        true,
         &mut switched,
     );
     assert_eq!(switched[0].reasoning_content.as_deref(), Some(""));
@@ -567,6 +577,7 @@ fn encrypted_replay_blob_cleared_when_switching_to_shape_only_model() {
         ApiProvider::OpenCode,
         ORIGIN_TAG,
         OPENCODE_RESPONSES_ENDPOINT,
+        true,
         &mut origin,
     );
     assert_eq!(origin[0].reasoning_content, None);
@@ -650,10 +661,7 @@ fn dashscope_aux_requests_disable_thinking_regardless_of_provider() {
         OPENCODE_DEFAULT_ENDPOINT,
         &mut deepseek,
     );
-    assert_eq!(
-        deepseek.get("thinking"),
-        Some(&json!({"type": "disabled"}))
-    );
+    assert_eq!(deepseek.get("thinking"), Some(&json!({"type": "disabled"})));
     assert!(deepseek.get("enable_thinking").is_none());
 
     // NoOffSwitchDialect members send no thinking fields because the adapter
@@ -753,5 +761,101 @@ fn alibaba_request_body_keeps_extension_flags() {
                     == Some(crate::ai::model_names::ReasoningEffortWire::TopLevel)
         }),
         "registry must contain an Alibaba entry declaring top_level effort wire"
+    );
+}
+
+#[test]
+fn exact_replay_chat_models_preserve_answer_reasoning_across_turns() {
+    let mut saw_dashscope_deepseek = false;
+    let mut saw_volcano = false;
+    let mut saw_glm = false;
+
+    for def in crate::ai::model_names::all() {
+        if !models::reasoning_content_replay_enabled(&def.key) {
+            continue;
+        }
+        let endpoint = models::endpoint_for_model(&def.key, "");
+        let policy = models::reasoning_replay_policy(&def.key, &endpoint);
+        assert!(
+            policy.answer_replay_with_thinking_and_tools,
+            "{} must replay completed-answer reasoning",
+            def.key
+        );
+
+        let reasoning = format!("answer reasoning for {}", def.key);
+        let answer = Message {
+            role: "assistant".to_string(),
+            content: Value::String("visible answer".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: Some(reasoning.clone()),
+        };
+        let projected =
+            crate::ai::history::compress::sanitize_message_for_persisted_history_for_model(
+                &def.key, &answer,
+            );
+        assert_ne!(
+            projected.reasoning_content.as_deref(),
+            answer.reasoning_content.as_deref(),
+            "{} answer reasoning must be source-tagged in the persisted projection",
+            def.key
+        );
+
+        let mut messages = vec![projected.clone()];
+        crate::ai::request::normalize_reasoning_content_replay_for_model(
+            &def.key,
+            &endpoint,
+            true,
+            &mut messages,
+        );
+        assert_eq!(
+            messages[0].reasoning_content.as_deref(),
+            Some(reasoning.as_str()),
+            "{} answer reasoning should replay when thinking+tools",
+            def.key
+        );
+
+        let mut without_tools = vec![projected];
+        crate::ai::request::normalize_reasoning_content_replay_for_model(
+            &def.key,
+            &endpoint,
+            false,
+            &mut without_tools,
+        );
+        assert_eq!(
+            without_tools[0].reasoning_content, None,
+            "{} answer reasoning must stay off without thinking+tools",
+            def.key
+        );
+
+        let name = def.name.to_ascii_lowercase();
+        saw_dashscope_deepseek |= def.adapter == ApiProvider::Alibaba && name.contains("deepseek");
+        saw_volcano |= endpoint.contains("volces.com");
+        saw_glm |= name.contains("glm");
+    }
+
+    assert!(
+        saw_dashscope_deepseek,
+        "registry must cover DashScope exact-replay DeepSeek"
+    );
+    assert!(
+        saw_volcano,
+        "registry must cover Volcano exact-replay models"
+    );
+    assert!(saw_glm, "registry must cover GLM exact-replay models");
+
+    let non_replay = crate::ai::model_names::all()
+        .into_iter()
+        .find(|def| {
+            def.adapter == ApiProvider::Alibaba
+                && !models::reasoning_content_replay_enabled(&def.key)
+        })
+        .expect("registry must contain a DashScope model without exact reasoning replay");
+    let endpoint = models::endpoint_for_model(&non_replay.key, "");
+    let policy = models::reasoning_replay_policy(&non_replay.key, &endpoint);
+    assert!(
+        !policy.answer_replay_with_thinking_and_tools && !policy.tool_call_replay.enabled(true),
+        "{} must not replay reasoning without an exact-replay declaration",
+        non_replay.key
     );
 }

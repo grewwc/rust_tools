@@ -378,6 +378,18 @@ pub(crate) struct ToolCall {
     pub(crate) function: FunctionCall,
 }
 
+impl ToolCall {
+    /// Function names from interrupted streams and older history may be invalid on replay.
+    pub(in crate::ai) fn has_valid_replay_function_name(&self) -> bool {
+        !self.function.name.is_empty()
+            && self
+                .function
+                .name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    }
+}
+
 /// The function invocation details within a `ToolCall`,
 /// containing the function name and a JSON-encoded argument string.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -577,6 +589,8 @@ pub(super) struct StreamResult {
     /// Raw reasoning_content emitted by the model in thinking mode,
     /// passed back to the backend on multi-turn requests as the server requires.
     pub(super) reasoning_text: String,
+    /// Upstream route of the accepted request that produced the plaintext reasoning.
+    pub(super) plaintext_reasoning_source: Option<super::models::PlaintextReasoningSource>,
     /// Full `reasoning` output items (including encrypted_content) captured from
     /// the Responses stream this turn. Replayed through the current-turn side
     /// channel and persisted as continuation markers when the model supports it.

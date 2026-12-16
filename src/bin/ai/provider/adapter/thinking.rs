@@ -54,7 +54,38 @@ pub(in crate::ai) enum ThinkingOffCapability {
     Unsupported,
 }
 
-/// Wire encoding dialect for the thinking switch. Zero-state singleton.
+/// Replay defaults imposed by a gateway's wire dialect when the model registry
+/// does not provide more specific metadata. Per-model replay eligibility is
+/// resolved in `models::reasoning_replay_policy`.
+#[derive(Default)]
+pub(in crate::ai) struct ThinkingReplayDefaults {
+    pub(in crate::ai) tool_call_replay: ToolCallReasoningReplay,
+    /// Replay completed-answer reasoning by default for this gateway family.
+    /// Model registry declarations can enable the same contract elsewhere.
+    pub(in crate::ai) answer_replay_with_thinking_and_tools: bool,
+    /// Echo an empty field on replay-eligible messages without reasoning text.
+    pub(in crate::ai) empty_reasoning_echo: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::ai) enum ToolCallReasoningReplay {
+    #[default]
+    RegistryOptIn,
+    Always,
+    ThinkingWithTools,
+}
+
+impl ToolCallReasoningReplay {
+    pub(in crate::ai) fn enabled(self, registry_opt_in: bool, thinking_with_tools: bool) -> bool {
+        match self {
+            Self::RegistryOptIn => registry_opt_in,
+            Self::Always => true,
+            Self::ThinkingWithTools => thinking_with_tools,
+        }
+    }
+}
+
+/// Wire encoding dialect for the thinking switch and reasoning replay.
 pub(in crate::ai) trait ThinkingDialect: Sync {
     /// Encodes the logical switch `enable` into request-body fields. An empty
     /// Map means this dialect sends no fields. The effort value is available
@@ -62,15 +93,8 @@ pub(in crate::ai) trait ThinkingDialect: Sync {
     /// `output_config.effort`.
     fn fields(&self, enable: bool, top_level_reasoning_effort: Option<&str>) -> Map<String, Value>;
 
-    /// Whether this dialect requires assistant tool-call messages to echo back
-    /// a `reasoning_content` field. DeepSeek thinking-mode validates the field
-    /// shape when continuing after a tool round (even when the gateway produced
-    /// no non-empty reasoning text). The Anthropic Messages dialect keeps the
-    /// previous thinking chain so the protocol layer can replay `thinking`
-    /// blocks on tool rounds. Without the echo the field is stripped before
-    /// the protocol layer builds the body.
-    fn requires_reasoning_content_echo(&self) -> bool {
-        false
+    fn replay_defaults(&self) -> ThinkingReplayDefaults {
+        ThinkingReplayDefaults::default()
     }
 
     /// Whether lowering `reasoning_effort` actually shortens the thinking chain
@@ -167,7 +191,9 @@ impl ThinkingDialect for EnableThinkingDialect {
 /// `reasoning_effort_wire` in the registry (bypassed in
 /// resolve_reasoning_wire_controls), and omitted for undeclared models where
 /// effort has no gradation (see [`ThinkingDialect::adapt_effort`]).
-pub(in crate::ai) struct DeepSeekThinkingDialect;
+pub(in crate::ai) struct DeepSeekThinkingDialect {
+    tool_call_replay: ToolCallReasoningReplay,
+}
 
 impl ThinkingDialect for DeepSeekThinkingDialect {
     fn fields(
@@ -181,8 +207,14 @@ impl ThinkingDialect for DeepSeekThinkingDialect {
         map
     }
 
-    fn requires_reasoning_content_echo(&self) -> bool {
-        true
+    fn replay_defaults(&self) -> ThinkingReplayDefaults {
+        // DeepSeek's thinking-mode contract requires the `reasoning_content`
+        // field shape on replayed assistant turns.
+        ThinkingReplayDefaults {
+            tool_call_replay: self.tool_call_replay,
+            answer_replay_with_thinking_and_tools: true,
+            empty_reasoning_echo: true,
+        }
     }
 
     fn reasoning_effort_reduces_thinking(&self) -> bool {
@@ -294,19 +326,28 @@ impl ThinkingDialect for AnthropicThinkingDialect {
         ThinkingOffCapability::RealSwitch
     }
 
-    fn requires_reasoning_content_echo(&self) -> bool {
+    fn replay_defaults(&self) -> ThinkingReplayDefaults {
         // Keep the previous turn's thinking text on assistant messages so the
         // Messages builder can replay `thinking` blocks ahead of `tool_use`
         // rounds, preserving reasoning continuity across tool hops. The zen
         // adaptive dialect accepts plain-text thinking blocks without the
         // strict API's `signature` field.
-        true
+        ThinkingReplayDefaults {
+            tool_call_replay: ToolCallReasoningReplay::Always,
+            ..Default::default()
+        }
     }
 }
 
 static ENABLE_THINKING: EnableThinkingDialect = EnableThinkingDialect;
 static ANTHROPIC_THINKING: AnthropicThinkingDialect = AnthropicThinkingDialect;
-static DEEPSEEK_THINKING: DeepSeekThinkingDialect = DeepSeekThinkingDialect;
+static DEEPSEEK_THINKING: DeepSeekThinkingDialect = DeepSeekThinkingDialect {
+    tool_call_replay: ToolCallReasoningReplay::ThinkingWithTools,
+};
+// OpenCode also expects a reasoning field on tool rounds with thinking disabled.
+static OPENCODE_DEEPSEEK_THINKING: DeepSeekThinkingDialect = DeepSeekThinkingDialect {
+    tool_call_replay: ToolCallReasoningReplay::Always,
+};
 static NO_THINKING: NoThinkingDialect = NoThinkingDialect;
 static NO_OFF_SWITCH_THINKING: NoOffSwitchDialect = NoOffSwitchDialect;
 
@@ -402,7 +443,7 @@ pub(in crate::ai) fn thinking_dialect_for(
         }
         ApiProvider::OpenCode => {
             if model.to_ascii_lowercase().contains("deepseek") {
-                &DEEPSEEK_THINKING
+                &OPENCODE_DEEPSEEK_THINKING
             } else if is_minimax_model(model) || is_beam_model(model) {
                 &NO_OFF_SWITCH_THINKING
             } else {

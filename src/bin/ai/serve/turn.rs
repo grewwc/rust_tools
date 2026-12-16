@@ -523,6 +523,9 @@ pub(crate) async fn stream_session_events(
         }
         None => query.after,
     };
+    let replay_user_message_id = log
+        .user_message_id()
+        .filter(|_| running || !backlog.is_empty());
     let stream = stream::unfold(
         AttachState {
             log,
@@ -563,9 +566,15 @@ pub(crate) async fn stream_session_events(
             }
         },
     );
-    Sse::new(stream)
+    let mut response = Sse::new(stream)
         .keep_alive(axum::response::sse::KeepAlive::default())
-        .into_response()
+        .into_response();
+    if let Some(id) = replay_user_message_id {
+        response
+            .headers_mut()
+            .insert("x-replay-user-message-id", HeaderValue::from(id));
+    }
+    response
 }
 
 pub(crate) async fn open_session(

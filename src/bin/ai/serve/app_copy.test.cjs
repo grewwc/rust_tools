@@ -149,7 +149,10 @@ function harness({ clipboard, fallback = true, phone = false } = {}) {
     shouldFollowOutput: () => false, followOutput() {}, updateQuestionButton() {}, decorateAndLoad() {},
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
     formatElapsed: () => "0:00",
-    createLiveActivity: () => ({ label: () => "Processing…", setPhase() {}, anchor() {}, finish() {}, tool() {}, subagents() {} }),
+    createLiveActivity: () => ({
+      label: () => "Processing…", setPhase() {}, anchor() {}, finish() {}, tool() {}, subagents() {},
+      reconcileSubagents: () => false,
+    }),
     ...(clipboard === undefined ? {} : { navigator: { clipboard } }),
   });
   vm.runInContext(between("// BEGIN execution model", "// END execution model"), context);

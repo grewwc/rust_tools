@@ -24,6 +24,8 @@ mod transport;
 mod types;
 mod wire_parse;
 
+pub(in crate::ai) use transport::model_http_client_builder;
+
 pub(crate) use aux::{
     AuxRequestContext, charge_llm_usage_to_kernel, generate_session_title_via_model,
     generate_session_title_with_context,
@@ -178,10 +180,11 @@ pub(in crate::ai) fn normalize_messages_for_request_for_test(
 use thinking::resolve_thinking;
 
 #[cfg(test)]
+pub(in crate::ai) use reasoning::normalize_reasoning_content_replay_for_model;
+#[cfg(test)]
 #[allow(unused_imports)]
 use reasoning::{
-    apply_prompt_cache_breakpoints, normalize_reasoning_content_replay_for_model,
-    prompt_cache_enabled_for_model, resolve_reasoning_wire_controls,
+    apply_prompt_cache_breakpoints, prompt_cache_enabled_for_model, resolve_reasoning_wire_controls,
 };
 
 #[cfg(test)]

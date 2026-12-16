@@ -218,9 +218,11 @@ pub struct ModelDef {
     /// models behave unchanged, and when a gateway does not pass through `encrypted_content` the replay degrades to no replay automatically.
     #[serde(default)]
     pub reasoning_encrypted_replay: bool,
-    /// Optional: whether a Chat Completions model requires subsequent tool-call requests to replay the assistant's
-    /// `reasoning_content` verbatim. This differs from protocols that only require the field to exist (it may be an empty string);
-    /// off by default so unrelated models neither accumulate nor leak hidden reasoning text.
+    /// Optional: whether a Chat Completions model requires exact replay of the assistant's
+    /// `reasoning_content` verbatim on subsequent requests: tool-call rounds, and completed
+    /// answers when the next request enables thinking with tools. This differs from protocols
+    /// that only require the field to exist (it may be an empty string); off by default so
+    /// unrelated models neither accumulate nor leak hidden reasoning text.
     #[serde(default)]
     pub reasoning_content_replay: bool,
     /// Optional: whether the model's reasoning chain is inlined in the `content` channel instead of a separate
@@ -346,6 +348,34 @@ fn empty_registry_state() -> &'static RegistryState {
 static REGISTRY: LazyLock<Mutex<&'static RegistryState>> =
     LazyLock::new(|| Mutex::new(empty_registry_state()));
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REGISTRY: std::cell::Cell<Option<&'static RegistryState>> = const { std::cell::Cell::new(None) };
+}
+
+/// Shadow bundled entries for one test thread without changing the process environment.
+#[cfg(test)]
+pub(super) fn with_test_user_models<T>(user_models: Vec<ModelDef>, f: impl FnOnce() -> T) -> T {
+    let base = registry_state().expect("load test model registry");
+    let state = Box::leak(Box::new(RegistryState {
+        user_by_key: build_user_key_index(&user_models),
+        user_by_name: build_user_name_index(&user_models),
+        builtin_models: base.builtin_models.clone(),
+        builtin_by_key: build_builtin_key_index(&base.builtin_models),
+        builtin_by_name: build_builtin_name_index(&base.builtin_models),
+        user_models,
+        stamp: None,
+    }));
+    struct Restore(Option<&'static RegistryState>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_REGISTRY.set(self.0);
+        }
+    }
+    let _restore = Restore(TEST_REGISTRY.replace(Some(state)));
+    f()
+}
+
 /// Reload stamps are the newest JSON-file modification times in each directory,
 /// or the legacy user file's time when its directory is absent. Computing the
 /// stamps scans the directories; unchanged stamps reuse the parsed registry.
@@ -395,6 +425,10 @@ fn user_registry_stamp() -> Option<SystemTime> {
 /// returned to the caller, so a transient edit neither poisons the cache nor
 /// aborts the process.
 fn registry_state() -> Result<&'static RegistryState, String> {
+    #[cfg(test)]
+    if let Some(state) = TEST_REGISTRY.get() {
+        return Ok(state);
+    }
     let stamp = registry_stamp();
     let mut registry = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if registry.stamp == stamp && stamp.is_some() {
@@ -831,6 +865,19 @@ fn find_key_in<'a>(state: &'a RegistryState, key: &str) -> Option<&'a ModelDef> 
         .builtin_by_key
         .get_ref(&key_lower)
         .map(|&i| &state.builtin_models[i])
+}
+
+/// Compare replay tags with the same key and handle index used by model selection.
+pub(super) fn same_replay_model(source: &str, request: &str) -> bool {
+    if source == request {
+        return !request.is_empty();
+    }
+    let Ok(state) = registry_state() else {
+        return false;
+    };
+    find_key_in(state, source)
+        .zip(find_key_in(state, request))
+        .is_some_and(|(source, request)| std::ptr::eq(source, request))
 }
 
 /// Name-index lookup inside one snapshot; user entries shadow builtin entries.

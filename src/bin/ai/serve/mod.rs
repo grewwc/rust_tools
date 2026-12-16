@@ -611,6 +611,9 @@ impl TurnEventSink {
 
     fn send(&self, event: ServeSse) {
         let mut client = self.0.client.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(id) = event.user_message_id {
+            self.0.log.record_user_message_id(id);
+        }
         self.0.log.publish(&event.kind, &event.data);
         if let Some(sender) = client.as_ref() {
             if sender.try_send(Ok(event)).is_err() {
@@ -1517,6 +1520,7 @@ impl ServeFrameDecoder {
 struct ServeSse {
     kind: String,
     data: String,
+    user_message_id: Option<i64>,
 }
 
 #[cfg(feature = "serve")]
@@ -1525,6 +1529,7 @@ impl ServeSse {
         Self {
             kind: kind.into(),
             data: data.into(),
+            user_message_id: None,
         }
     }
 

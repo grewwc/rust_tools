@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::super::{
+    history::compress::{decode_reasoning_replay_for_request, is_tool_reasoning_replay},
     history::{Message, is_code_inspection_memory_text, is_system_like_role},
     models,
     provider::{
@@ -116,97 +117,137 @@ pub(super) fn resolve_reasoning_wire_controls_from_parts<'a>(
     (thinking, top_level_reasoning_effort, nested_reasoning)
 }
 
-/// Normalize the assistant `reasoning_content` replay policy by model capability:
-/// - Echo dialects (DeepSeek and Anthropic Messages) keep the field on every
-///   replayed assistant message, including non-tool-call turns and empty
-///   reasoning. Same-model exact-replay markers decode to the original provider
-///   text; other persisted markers become an empty string, and missing fields
-///   are filled with an empty string. DeepSeek requires the field shape, while
-///   the Messages builder uses the text for tool-round thinking replay.
-/// - Models declaring exact replay (GLM) only replay the original provider text
-///   for tool-call rounds (by decoding the internal marker) to preserve
-///   cross-tool-call continuity; non-tool-call messages strip hidden reasoning.
-/// - All other models strip hidden reasoning entirely, avoiding cross-turn
-///   leakage and context bloat.
-pub(super) fn normalize_reasoning_content_replay_for_model(model: &str, messages: &mut [Message]) {
-    let exact_replay = models::reasoning_content_replay_enabled(model);
-    let adapter_kind = models::model_adapter(model);
-    let endpoint = models::endpoint_for_model(model, "");
-    let request_model = models::request_model_name(model);
-    normalize_reasoning_content_replay_from_parts(
+/// Project reasoning only when the destination dialect permits it and the state
+/// matches the recorded source route.
+pub(super) fn normalize_reasoning_content_replay_for_request(
+    model: &str,
+    request_model: &str,
+    endpoint: &str,
+    thinking_with_tools: bool,
+    messages: &mut [Message],
+) {
+    let thinking_with_tools = thinking_with_tools
+        && models::request_protocol_dialect(model, endpoint)
+            == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
+    let policy = models::reasoning_replay_policy_for_request(model, request_model, endpoint);
+    project_reasoning_content(
         model,
-        exact_replay,
-        adapter_kind,
-        &request_model,
-        &endpoint,
+        models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
+        policy,
+        thinking_with_tools,
         messages,
-    )
+    );
 }
 
-/// Registry-free core of [`normalize_reasoning_content_replay_for_model`].
-/// `model_tag` is opaque: it only tags persisted replay markers for
-/// same-model decode, never looks anything up — tests pass a synthetic tag.
+#[cfg(test)]
+pub(in crate::ai) fn normalize_reasoning_content_replay_for_model(
+    model: &str,
+    endpoint: &str,
+    thinking_with_tools: bool,
+    messages: &mut [Message],
+) {
+    normalize_reasoning_content_replay_for_request(
+        model,
+        &models::request_model_name(model),
+        endpoint,
+        thinking_with_tools,
+        messages,
+    );
+}
+
+/// `model_tag` matches the internal replay marker. `request_model` and
+/// `endpoint` resolve the wire dialect and upstream route.
 pub(super) fn normalize_reasoning_content_replay_from_parts(
     model_tag: &str,
     exact_replay: bool,
     adapter_kind: ApiProvider,
     request_model: &str,
     endpoint: &str,
+    thinking_with_tools: bool,
     messages: &mut [Message],
 ) {
-    let dialect = thinking_dialect_for(adapter_kind, request_model, endpoint);
-    let shape_only_replay = dialect.requires_reasoning_content_echo();
+    let defaults = thinking_dialect_for(adapter_kind, request_model, endpoint).replay_defaults();
+    let chat_completions =
+        crate::ai::request_protocol::RequestProtocolDialect::infer_from_endpoint(endpoint)
+            == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
+    let policy =
+        models::reasoning_replay_policy_from_parts(exact_replay, defaults, chat_completions);
+    project_reasoning_content(
+        model_tag,
+        models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
+        policy,
+        thinking_with_tools,
+        messages,
+    );
+}
+
+fn project_reasoning_content(
+    model_tag: &str,
+    route: Option<&str>,
+    policy: models::ReasoningReplayPolicy,
+    thinking_with_tools: bool,
+    messages: &mut [Message],
+) {
+    let replay_answers = thinking_with_tools && policy.answer_replay_with_thinking_and_tools;
+    let replay_tool_calls = policy.tool_call_replay.enabled(thinking_with_tools);
 
     for message in messages.iter_mut() {
         if message.role != "assistant" {
-            continue;
-        }
-        if shape_only_replay {
-            // The DeepSeek thinking-mode gateway validates that every replayed
-            // assistant message carries `reasoning_content` (see the function
-            // docs), and the Anthropic Messages dialect needs the thinking
-            // chain preserved for tool-round replay, so this branch covers all
-            // assistant messages, not only tool-call rounds. Persisted replay
-            // state (exact or encrypted markers) must never be sent verbatim to
-            // the provider: an own exact marker decodes back to the original
-            // text, and any other marker (cross-model / encrypted) is cleared
-            // to an empty string to keep only the field shape.
-            let current = message.reasoning_content.take();
-            message.reasoning_content = Some(match &current {
-                Some(reasoning)
-                    if crate::ai::history::compress::is_persisted_reasoning_replay(reasoning) =>
-                {
-                    crate::ai::history::compress::decode_reasoning_replay_for_model(
-                        model_tag, reasoning,
-                    )
-                    .unwrap_or_default()
-                }
-                Some(reasoning) => reasoning.clone(),
-                None => String::new(),
-            });
             continue;
         }
         let has_tool_calls = message
             .tool_calls
             .as_ref()
             .is_some_and(|tool_calls| !tool_calls.is_empty());
-        if exact_replay {
-            // Exact continuation state can only be produced by the same model;
-            // untagged content (e.g. pre-switch GPT reasoning) and other exact
-            // models' state must not be replayed across models.
-            if !has_tool_calls {
-                message.reasoning_content = None;
-            } else {
-                message.reasoning_content =
-                    message.reasoning_content.as_deref().and_then(|reasoning| {
-                        crate::ai::history::compress::decode_reasoning_replay_for_model(
-                            model_tag, reasoning,
-                        )
-                    });
-            }
-            continue;
-        }
-        message.reasoning_content = None;
+        let replay = if has_tool_calls {
+            replay_tool_calls
+        } else {
+            replay_answers
+        };
+        message.reasoning_content = message
+            .reasoning_content
+            .take()
+            .filter(|reasoning| replay && (has_tool_calls || !is_tool_reasoning_replay(reasoning)))
+            .and_then(|reasoning| decode_reasoning_replay_for_request(model_tag, route, &reasoning))
+            .or_else(|| (replay && policy.empty_reasoning_echo).then(String::new));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn answer_reasoning_echo_requires_replay_eligibility() {
+    use crate::ai::history::compress::encode_route_bound_reasoning;
+
+    let model = "synthetic-model";
+    let route = "synthetic-route";
+    let answer = Message {
+        reasoning_content: Some(encode_route_bound_reasoning(
+            model,
+            route,
+            false,
+            "original reasoning",
+        )),
+        ..Message::text("assistant", "Visible answer")
+    };
+    for (answer_replay, empty_echo, expected) in [
+        (true, false, Some("original reasoning")),
+        (true, true, Some("original reasoning")),
+        (false, false, None),
+        (false, true, None),
+    ] {
+        let mut messages = [answer.clone()];
+        project_reasoning_content(
+            model,
+            Some(route),
+            models::ReasoningReplayPolicy {
+                tool_call_replay: models::ToolCallReplayMode::Disabled,
+                answer_replay_with_thinking_and_tools: answer_replay,
+                empty_reasoning_echo: empty_echo,
+            },
+            true,
+            &mut messages,
+        );
+        assert_eq!(messages[0].reasoning_content.as_deref(), expected);
     }
 }
 

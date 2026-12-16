@@ -1082,18 +1082,18 @@ mod messages_body_tests {
 
     #[test]
     fn messages_body_thinking_replay_survives_request_normalization_for_anthropic_dialect() {
-        // Real-chain proof: the from_parts normalization strips
-        // `reasoning_content` for models that do not declare replay
-        // (reasoning.rs). The Anthropic Messages dialect opts into
-        // shape-preservation via `requires_reasoning_content_echo`, so a
-        // tool-call round's thinking text survives to the wire. Synthetic
-        // (OpenCode adapter, /v1/messages endpoint) inputs pin the dialect
-        // without depending on any registry key.
-        let mut messages = json_messages_to_request_messages(&[
+        use crate::ai::history::compress::encode_route_bound_reasoning;
+
+        const MODEL: &str = "synthetic-test-tag";
+        const REQUEST_MODEL: &str = "synthetic-messages-model";
+        const ENDPOINT: &str = "https://example.com/v1/messages";
+        const THINKING: &str = "the file is at src/lib.rs";
+        let route = models::plaintext_reasoning_route(REQUEST_MODEL, ENDPOINT).unwrap();
+        let messages = json_messages_to_request_messages(&[
             json!({
                 "role": "assistant",
                 "content": "let me check",
-                "reasoning_content": "the file is at src/lib.rs",
+                "reasoning_content": encode_route_bound_reasoning(MODEL, &route, true, THINKING),
                 "tool_calls": [{
                     "id": "call_1",
                     "type": "function",
@@ -1102,17 +1102,25 @@ mod messages_body_tests {
             }),
             json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
         ]);
-        crate::ai::request::reasoning::normalize_reasoning_content_replay_from_parts(
-            "synthetic-test-tag",
-            false,
-            ApiProvider::OpenCode,
-            "synthetic-messages-model",
-            "https://example.com/v1/messages",
-            &mut messages,
-        );
+        let project = |endpoint| {
+            let mut projected = messages.clone();
+            crate::ai::request::reasoning::normalize_reasoning_content_replay_from_parts(
+                MODEL,
+                false,
+                ApiProvider::OpenCode,
+                REQUEST_MODEL,
+                endpoint,
+                true,
+                &mut projected,
+            );
+            projected
+        };
+        let other_endpoint = project("https://other.example/v1/messages");
+        assert!(other_endpoint[0].reasoning_content.is_none());
+        let messages = project(ENDPOINT);
         assert_eq!(
             messages[0].reasoning_content.as_deref(),
-            Some("the file is at src/lib.rs"),
+            Some(THINKING),
             "tool-call round reasoning must survive the request-layer normalization"
         );
         // Registry coverage: the Messages-dialect class the synthetic inputs
@@ -1148,7 +1156,7 @@ mod messages_body_tests {
         let body = build_messages_request_body(&request);
         let blocks = body["messages"][0]["content"].as_array().expect("blocks");
         assert_eq!(blocks[0]["type"], "thinking");
-        assert_eq!(blocks[0]["thinking"], "the file is at src/lib.rs");
+        assert_eq!(blocks[0]["thinking"], THINKING);
     }
 
     #[test]

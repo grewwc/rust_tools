@@ -3133,6 +3133,7 @@ function unmountDisplayedSources(node) {
   for (const child of node.children || []) unmountDisplayedSources(child);
 }
 function removeDisplayedNode(node) {
+  node._executionGroups?.release?.();
   unmountDisplayedSources(node);
   node.remove();
 }
@@ -9890,10 +9891,12 @@ function anchorExecutionGroups(scope) {
     return found.length ? Math.min(...found) : null;
   };
   const items = Array.from(scope.children || []).map((node) => ({ node, min: runIndex(node) }));
-  for (const item of items) {
+  for (const [index, item] of items.entries()) {
     if (!item.node.classList?.contains("execution-group") || item.min === null) continue;
-    const later = items.find((entry) => entry.node !== item.node && entry.min !== null && entry.min > item.min);
-    if (later && item.node.nextElementSibling !== later.node) scope.insertBefore(item.node, later.node);
+    // Repair an inversion without pulling a correctly placed group past an
+    // unindexed prompt or other local row between the two canonical records.
+    const later = items.find((entry, position) => position < index && entry.min !== null && entry.min > item.min);
+    if (later) scope.insertBefore(item.node, later.node);
   }
   for (const item of items) if (item.node.children?.length) anchorExecutionGroups(item.node);
 }
@@ -9901,22 +9904,34 @@ function executionGroupsFor(parent, stored = false) {
   const generation = parent._transcriptGeneration || 0;
   if (parent._executionGroups?.generation === generation) return parent._executionGroups;
   let slots = [], wrappers = [], folds = new Map(), lastPlan = [];
-  // Original positions of cards this view borrowed into a group outside it.
-  // They outlive a restore, so a replaced group can never strand a card in a
-  // detached body: every borrowed card comes home before the next build.
-  const homes = new Map();
   let continuation = null;
   const current = () => generation === (parent._transcriptGeneration || 0);
-  const within = (node) => {
-    for (let cur = node; cur; cur = cur.parentNode) if (cur === parent) return true;
-    return false;
+  const childIn = (node, owner) => {
+    for (let child = node; child && child !== owner; child = child.parentNode) {
+      if (child.parentNode === owner) return child;
+    }
+    return null;
   };
-  const recordHome = (node) => {
-    if (homes.has(node)) return homes.get(node);
-    const home = { owner: node.parentNode, before: node.nextElementSibling };
-    homes.set(node, home);
-    slots.push({ node, ...home });
-    return home;
+  const hiddenRow = (node) => node.hidden || (node.classList.contains("execution-empty") && !node.children?.length);
+  const previousRow = (node) => {
+    let previous = node.previousElementSibling;
+    while (previous && hiddenRow(previous)) previous = previous.previousElementSibling;
+    return previous;
+  };
+  const hasTurnRecords = (node) => !!node._executionGroups?.continued?.()
+    || Array.from(node.children).some((child) => !hiddenRow(child) && !child.classList.contains("pending"));
+  const release = () => {
+    if (!continuation) return;
+    const { box, body, nodes } = continuation;
+    continuation = null;
+    for (const node of nodes) {
+      node.remove();
+      node._seamHome = null;
+    }
+    const borrowed = new Set(nodes);
+    slots = slots.filter(({ node }) => !borrowed.has(node));
+    lastPlan = [];
+    box.querySelector("summary").textContent = "Completed execution · " + body.children.length;
   };
   const restore = () => {
     if (!current()) return;
@@ -9927,25 +9942,15 @@ function executionGroupsFor(parent, stored = false) {
       }
       saveFoldOpenState();
     }
-    // A remembered sibling that a group has since swallowed is no longer a child
-    // of the owner. Falling back to `null` appended the record to the end of the
-    // transcript, so old records surfaced below newer rows; restore in front of the
-    // box that holds that sibling instead.
-    const refIn = (before, owner) => {
-      if (before?.parentNode === owner) return before;
-      for (let box = before?.parentNode; box && box !== owner; box = box.parentNode) {
-        if (box.classList?.contains("execution-group") && box.parentNode === owner) return box;
-      }
-      return null;
-    };
-    for (const slot of slots.slice().reverse()) {
-      const home = within(slot.owner) ? slot : homes.get(slot.node);
-      const owner = home && within(home.owner) ? home.owner : parent;
-      owner.insertBefore(slot.node, refIn(home?.owner === owner ? home.before : null, owner));
-      slot.node._seamHome = null;
-      // The card is home again, so the next sync must consider it for folding;
-      // leaving it marked borrowed made visit() skip it forever.
-      slot.node._seamBorrowed = false;
+    // Slots were captured as cards left their rows. Restore backward so a
+    // moved sibling comes home before an earlier card uses it as its anchor.
+    for (const { node, owner: home, before } of slots.slice().reverse()) {
+      const owner = home === parent || childIn(home, parent) ? home : parent;
+      // If the sibling has gone (for example, a replay turn just ended), the
+      // mounted group still marks the original run ahead of any newer input.
+      const ref = childIn(before, owner) || childIn(node, owner);
+      if (ref !== node) owner.insertBefore(node, ref);
+      node._seamHome = null;
     }
     if (continuation) {
       // Borrowed cards leave the shared group before it can be rebuilt, so the
@@ -9958,10 +9963,7 @@ function executionGroupsFor(parent, stored = false) {
     for (const fold of folds.values()) {
       // A group may hold cards borrowed from a recovered turn. Send them home
       // before the group goes away, so a replacement cannot drop them.
-      for (const node of Array.from(fold.body?.children || [])) {
-        node._seamHome?.();
-        node._seamBorrowed = false;
-      }
+      for (const node of Array.from(fold.body?.children || [])) node._seamHome?.();
       fold.box.remove();
     }
     for (const wrapper of wrappers) wrapper.classList.remove("execution-empty");
@@ -9972,46 +9974,30 @@ function executionGroupsFor(parent, stored = false) {
   // Continue that group instead of opening a second one at the reload seam.
   // Re-resolve it on every sync; a rebuilt prefix must never be addressed
   // through a stale node.
-  const groupTarget = (box) => {
-    const body = box.querySelector(".execution-items");
+  const adjacentGroup = () => {
+    let box = previousRow(parent);
+    // A stored group can sit inside a wrapper. Use its final visible row
+    // so a reply below the group still separates it from the live turn.
+    if (box?.classList.contains("turn") && box.dataset.canonicalKey !== undefined) {
+      box = Array.from(box.children).findLast((node) => !hiddenRow(node));
+    }
+    const body = box?.classList.contains("execution-group") ? box.querySelector(".execution-items") : null;
     return body?.children.length ? { box, body } : null;
   };
-  const continuationTarget = () => {
-    const live = parent.classList?.contains("turn") && !parent.dataset?.canonicalKey;
-    if (stored || (!parent.classList?.contains("recovered") && !live)) return null;
-    let previous = parent.previousElementSibling;
-    while (previous) {
-      // Hidden replay rows and wrappers whose only card a group swallowed are
-      // not turn boundaries. A task row's group can sit inside its wrapper,
-      // because the first folded record keeps its own parent.
-      if (previous.hidden || previous.classList.contains("execution-empty")) {
-        previous = previous.previousElementSibling;
-        continue;
-      }
-      if (previous.classList.contains("execution-group")) return groupTarget(previous);
-      const nested = previous.classList.contains("turn") ? previous.querySelector(".execution-group") : null;
-      return nested ? groupTarget(nested) : null;
-    }
-    return null;
-  };
-    const sync = (latestProgress = null) => {
-      if (typeof diagRecordLayout === "function") diagRecordLayout("pre-sync");
+  const sync = (latestProgress = null, syncOtherScope = true) => {
+    if (typeof diagRecordLayout === "function") diagRecordLayout("pre-sync");
     if (!current()) return;
-    const target = continuationTarget();
+    const root = $("msgs");
+    const live = !stored && parent.parentNode === root && (parent.classList.contains("recovered")
+      || (parent.classList.contains("turn") && parent.dataset.canonicalKey === undefined));
+    if (live && syncOtherScope) root._executionGroups?.refreshTurn?.(parent);
+    const target = live ? adjacentGroup() : null;
+    if (continuation && target?.box !== continuation.box) restore();
     const priorTarget = continuation?.box || null;
-    let carried = null;
-    if (!stored && continuation) {
-      if (target && target.box === continuation.box && target.body === continuation.body
-        && continuation.nodes.every((node) => node.parentNode === target.body)) carried = continuation;
-      // A history reload restores its own slots and removes the old group while
-      // borrowed cards are still inside it. Re-home them before reading the
-      // box so this sync can rebuild and merge into the replacement group.
-      else restore();
-    }
     const units = [];
     // Borrowed cards stay logically at the start of the recovered turn even
     // though they currently sit in the shared group outside this box.
-    if (carried) units.push(...carried.nodes);
+    if (continuation) units.push(...continuation.nodes);
     // A fold run ends at a rendered record, never at layout chrome. A status row
     // or a wrapper renders nothing of its own, so treating it as a separator
     // left two adjacent "Completed execution" groups mounted side by side until
@@ -10024,7 +10010,7 @@ function executionGroupsFor(parent, stored = false) {
       for (const node of Array.from(owner.children)) {
         // Hidden replay answers stay mounted for history reconciliation, but
         // they are not transcript separators; fold across them.
-        if (node.hidden || node._seamBorrowed) continue;
+        if (node.hidden || node._seamHome) continue;
         if (node.classList.contains("execution-group")) {
           // A group without its items body would abort the whole fold sync.
           const items = node.querySelector(".execution-items");
@@ -10033,8 +10019,8 @@ function executionGroupsFor(parent, stored = false) {
           visit(node);
         } else if (node.classList.contains("turn")) {
           // A turn this view does not fold through still separates runs, but an
-          // emptied wrapper holds nothing and renders nothing.
-          if (node.children.length) units.push(node);
+          // empty or status-only turn does not advance the latest boundary.
+          if (hasTurnRecords(node)) units.push(node);
         } else if (records(node)) {
           units.push(node);
         } else if (node.children.length) {
@@ -10071,20 +10057,24 @@ function executionGroupsFor(parent, stored = false) {
       return false;
     };
     const grouped = (node) => node.parentNode?.classList?.contains("execution-items") === true;
-    // Every settled record joins the run once newer progress arrives. The
-    // latest item stays outside, including a failed or interrupted one, so its
-    // state is not hidden as a completed success.
-    const eligible = (node) => node._executionState === "completed"
+    const settled = (node) => node._executionState === "completed"
       && node._executionRunning !== "true"
       && !node.classList.contains("pending")
-      && node !== latest
       && (grouped(node) || !expanded(node))
       && (node._taskResult?.busy !== true || node._executionSettled === "true");
-    const plan = units.map((node) => ({ node, fold: eligible(node) }));
+    const plan = units.map((node) => ({ node, fold: node !== latest && settled(node) }));
+    const syncTail = () => {
+      if (!syncOtherScope || !stored || parent !== root) return;
+      const tail = parent.lastElementChild;
+      if (tail?.classList?.contains("recovered")
+        || (tail?.classList?.contains("turn") && tail.dataset.canonicalKey === undefined)) {
+        tail._executionGroups?.sync(null, false);
+      }
+    };
     if (plan.length === lastPlan.length && plan.every((item, i) => item.node === lastPlan[i].node && item.fold === lastPlan[i].fold)
-      && (target?.box || null) === priorTarget) {
-      if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
+      && (plan[0]?.fold && target ? target.box : null) === priorTarget) {
       anchorExecutionGroups(parent);
+      syncTail();
       if (typeof diagRecordLayout === "function") diagRecordLayout("post-sync");
       return;
     }
@@ -10092,7 +10082,7 @@ function executionGroupsFor(parent, stored = false) {
     // records, so the rebuild must follow this plan rather than re-test the DOM.
     const folding = new Set(units.filter((node, i) => plan[i].fold));
 
-    const root = $("msgs"), top = root.scrollTop;
+    const top = root.scrollTop;
     let mounted = false;
     for (let owner = parent; owner; owner = owner.parentNode) if (owner === root) { mounted = true; break; }
     const following = mounted && typeof shouldFollowOutput === "function" && shouldFollowOutput(root);
@@ -10170,12 +10160,11 @@ function executionGroupsFor(parent, stored = false) {
           node.parentNode.insertBefore(fold.box, node);
         }
       }
-      // A carried card already sits in the shared group, whose body is not a
-      // home. Remember its place in this view from the first borrow instead.
-      const home = within(node.parentNode) ? recordHome(node) : homes.get(node);
-      if (home) slots.push({ node, ...home });
-      node._seamBorrowed = fold === continued;
-      if (fold === continued) continuedNodes.push(node);
+      slots.push({ node, owner: node.parentNode, before: node.nextElementSibling });
+      if (fold === continued) {
+        continuedNodes.push(node);
+        node._seamHome = restore;
+      }
       fold.body.appendChild(node);
     }
     for (const fold of used.values()) fold.box.querySelector("summary").textContent = "Completed execution · " + fold.body.children.length;
@@ -10188,7 +10177,7 @@ function executionGroupsFor(parent, stored = false) {
     if (selected) selection.setBaseAndExtent(selected.anchorNode, selected.anchorOffset, selected.focusNode, selected.focusOffset);
     // Compensate a real collapse in the same paint. Repeated progress updates
     // leave the tree and scroll position untouched, including open disclosures.
-    if (typeof coalesceExecutionSeam === "function") coalesceExecutionSeam(parent);
+    syncTail();
     if (typeof diagRecordLayout === "function") diagRecordLayout("post-sync");
     if (!mounted) return;
     if (following) followOutput(true, root);
@@ -10196,102 +10185,16 @@ function executionGroupsFor(parent, stored = false) {
       root.scrollTop = top + (anchorBox(anchor).getBoundingClientRect?.().top ?? anchorTop) - anchorTop;
     } else root.scrollTop = top;
   };
-  // `adopt` keeps a stored tail record's original place before a seam merge
-  // moves it, and `borrow` marks cards this view folded so the stored group
-  // can hand them back before it is rebuilt.
-  const adopt = (nodes) => { for (const node of nodes) recordHome(node); };
-  const borrow = (nodes) => nodes.forEach((node, i) => {
-    const home = homes.get(node) || { owner: parent, before: nodes[i + 1] || null };
-    homes.set(node, home);
-    if (!slots.some((slot) => slot.node === node)) slots.push({ node, ...home });
-    node._seamBorrowed = true;
-    node._seamHome = restore;
-  });
-  return parent._executionGroups = { restore, sync, adopt, borrow, generation };
-}
-// The stored pass and a recovered turn fold in separate DOM scopes, so a
-// reload can leave one completed run split in two. Once both scopes have
-// folded, absorb the stored tail that used to be the newest record into the
-// transcript group, then move the turn's own group into that same body. Runs
-// at the end of every execution sync, so no caller needs its own merge.
-function coalesceExecutionSeam(scope) {
-  // History refreshes can leave either a recovered feed or the original live
-  // turn after the canonical rows. Both must share one latest-card boundary.
-  const transient = (node) => node?.classList?.contains("recovered")
-    || (node?.classList?.contains("turn") && !node.dataset?.canonicalKey);
-  const view = transient(scope) ? scope : null;
-  const root = view?.parentNode || $("msgs");
-  const box = view || (transient(root?.lastElementChild) ? root.lastElementChild : null);
-  if (!box || box.parentNode !== root) return;
-  const stored = executionGroupsFor(root, true);
-  const recovered = executionGroupsFor(box);
-  const groupOf = (node) => node?.classList?.contains("execution-group") ? node : null;
-  const bodyOf = (group) => group?.querySelector(".execution-items") || null;
-  const expanded = (node) => {
-    for (const details of node.querySelectorAll?.("details") || []) if (details.open) return true;
-    return false;
+  // Settle the former latest history card when a view first displays a record
+  // next to it. Once the view is in the stored plan, live updates stay local.
+  const refreshTurn = (box) => {
+    if (stored && hasTurnRecords(box) && !lastPlan.some(({ node }) => node === box)) {
+      const last = lastPlan.at(-1)?.node;
+      // A live-only sync can advance the stored tail across no other row.
+      if (!last || previousRow(box) === childIn(last, parent)) sync(null, false);
+    }
   };
-  const settled = (node) => node._executionState === "completed"
-    && node._executionRunning !== "true"
-    && !node.classList.contains("pending")
-    && !node.hidden
-    && !expanded(node)
-    && (node._taskResult?.busy !== true || node._executionSettled === "true");
-  // Walk back over the stored tail: only completed records may join. Any other
-  // visible row (answer, pending card, running or expanded record) is a real
-  // turn boundary that ends the seam.
-  const tail = [];
-  let cursor = box.previousElementSibling, storedGroup = null;
-  while (cursor) {
-    if (cursor.hidden || cursor.classList.contains("execution-empty")) {
-      cursor = cursor.previousElementSibling;
-      continue;
-    }
-    const direct = groupOf(cursor);
-    if (direct) {
-      if (bodyOf(direct)?.children.length) { storedGroup = direct; break; }
-    }
-    const nested = cursor.classList.contains("turn") ? groupOf(cursor.querySelector(".execution-group")) : null;
-    if (nested) {
-      if (bodyOf(nested)?.children.length) { storedGroup = nested; break; }
-    }
-    // A canonical assistant reasoning row wraps its card in a turn. Only a
-    // single settled card can cross the seam; prose or errors remain barriers.
-    const cards = cursor.classList.contains("turn")
-      ? Array.from(cursor.children).filter((node) => !node.hidden && !node.classList.contains("execution-empty"))
-      : [cursor];
-    if (cards.length !== 1 || !settled(cards[0])) return;
-    tail.unshift(cards[0]);
-    cursor = cursor.previousElementSibling;
-  }
-  if (!storedGroup) return;
-  let recoveredGroup = null;
-  for (const child of box.children) {
-    recoveredGroup = groupOf(child) || (child.classList.contains("turn") ? groupOf(child.querySelector(".execution-group")) : null);
-    if (recoveredGroup) break;
-  }
-  const items = bodyOf(recoveredGroup), storedBody = bodyOf(storedGroup);
-  if (!storedBody) return;
-  // Even one new card advances the execution tail. Waiting for this view to
-  // have its own group leaves the last stored card exposed beside its newer
-  // recovered counterpart after a reconnect. An empty/status-only view does
-  // not advance the tail.
-  if (!items && !Array.from(box.children).some((node) => !node.hidden
-      && !node.classList.contains("pending") && !node.classList.contains("execution-empty"))) return;
-  // Remember the places before moving: the stored pass owns the absorbed tail,
-  // the recovered pass owns the cards it folded, and both restore() paths must
-  // be able to put them back before this group is replaced.
-  stored.adopt(tail);
-  const moved = Array.from(items?.children || []);
-  recovered.borrow(moved);
-  for (const node of tail) {
-    const home = node.parentNode;
-    storedBody.appendChild(node);
-    if (home?.classList?.contains("turn") && !home.children.length) home.classList.add("execution-empty");
-  }
-  for (const node of moved) storedBody.appendChild(node);
-  recoveredGroup?.remove();
-  storedGroup.querySelector("summary").textContent = "Completed execution · " + storedBody.children.length;
+  return parent._executionGroups = { restore, release, sync, generation, refreshTurn, continued: () => continuation !== null };
 }
 function completeExecution(fold, parent) {
   fold.box.dataset.executionState = fold.box._executionState = "completed";
@@ -10455,14 +10358,21 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
   let phase = "Connecting…";
   let waiting = false, closed = false, latestProgress = null;
   let subagents = null, subagentClock = null;
+  let deferredSubagents = null;
   // Tool/thinking cards insert before the *current* answer bubble. A turn can
   // hold several answer bubbles (prose, then tools, then more prose), so the
   // answer-segment owner moves this anchor whenever it seals a bubble.
   let anchor = before;
-  const insert = (title, key) => {
+  const insert = (title, key, position = anchor) => {
     const fold = addFold(title, "", parent, executionFoldKey(parent, key, scope));
-    parent.insertBefore(fold.box, anchor && anchor.parentNode === parent ? anchor : null);
+    parent.insertBefore(fold.box, position?.parentNode === parent ? position : null);
     return fold;
+  };
+  const restoreSubagents = () => {
+    if (!deferredSubagents) return;
+    parent.insertBefore(subagents.box, deferredSubagents);
+    deferredSubagents.remove();
+    deferredSubagents = null;
   };
   const showSubagents = (payload, after = null, afterSlot = null, decoded = null) => {
     if (!subagents && !payload) return;
@@ -10472,6 +10382,7 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
       subagents.box.dataset.executionState = subagents.box._executionState = "running";
       subagentClock = createSubagentClock(subagents, owner);
     }
+    restoreSubagents();
     const changed = subagentClock.set(payload, afterSlot, decoded);
     // Later producer reports settle earlier active snapshots by task identity.
     // Their raw fields and DOM nodes remain the original observations.
@@ -10523,7 +10434,7 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
       tool.fold.box.dataset.taskRawTool = "true";
       tool.fold.box.dataset.taskMerged = "true";
       renderTaskToolResult(tool.fold, taskResult);
-      showSubagents({ task_report: tool.task_report }, tool.fold.box, "tool:" + tool.id);
+      showSubagents({ task_report: tool.task_report }, tool.fold.box, "tool:" + tool.key);
     } else {
       delete tool.fold.box.dataset.taskRawTool;
       delete tool.fold.box.dataset.taskMerged;
@@ -10538,14 +10449,14 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
       if (waiting || !active.length) return phase;
       return "Running " + active.map((tool) => tool.name).join(", ") + "…";
     },
-    tool(event) {
+    tool(event, position, key = event?.id) {
       if (!event || !event.id || !event.name || !["started", "finished"].includes(event.phase)) return;
       latestProgress = null;
-      let tool = tools.get(event.id);
+      let tool = tools.get(key);
       if (!tool) {
-        tool = { id: event.id, fold: insert(event.name, "tool:" + (event.id || event.name + ":" + tools.size)), name: event.name };
+        tool = { key, fold: insert(event.name, "tool:" + key, position), name: event.name };
         tool.fold.box.classList.add("tool-activity");
-        tools.set(event.id, tool);
+        tools.set(key, tool);
       }
       if (typeof event.arguments === "string") tool.arguments = event.arguments;
       if (typeof event.output === "string") tool.output = event.output;
@@ -10556,11 +10467,43 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
       }
       tool.running = event.phase === "started";
       phase = "Processing…";
-      updateExecutionModel({ kind: "task", owner, slot: "tool:" + event.id,
+      updateExecutionModel({ kind: "task", owner, slot: "tool:" + key,
         summary: projectTaskReport(tool.task_report, false) });
       renderTool(tool);
       groups.sync(latestProgress);
       if (typeof syncStopButton === "function") syncStopButton();
+    },
+    reconcileTools(matches, retain) {
+      const duplicates = [...tools.values()].filter(matches);
+      if (!duplicates.length) return false;
+      // Return grouped cards to their slots before removal so a later restore
+      // cannot put the retired replay cards back into the transcript.
+      groups.restore();
+      for (const tool of duplicates) {
+        const { key, fold, task_report } = tool;
+        retain?.(tool);
+        tools.delete(key);
+        removeDisplayedNode(fold.box);
+        if (task_report) updateExecutionModel({ kind: "task", owner, slot: "tool:" + key, summary: null });
+      }
+      return true;
+    },
+    reconcileSubagents(stored) {
+      if (!subagents || (!stored.length && !deferredSubagents)) return false;
+      const summary = subagents.box._taskResult;
+      const duplicate = summary?.busy === false && summary.taskStates.length > 0
+        && stored.some((report) => JSON.stringify(report) === JSON.stringify(summary));
+      if (duplicate === Boolean(deferredSubagents)) return false;
+      groups.restore();
+      if (duplicate) {
+        // Keep the merged report and its slot for later progress or a history rewrite.
+        deferredSubagents = document.createElement("div");
+        deferredSubagents.hidden = true;
+        parent.insertBefore(deferredSubagents, subagents.box);
+        removeDisplayedNode(subagents.box);
+      } else restoreSubagents();
+      updateExecutionModel({ kind: "task", owner, slot: "subagents", summary: duplicate ? null : summary });
+      return true;
     },
     subagents(payload, decoded = null) {
       showSubagents(payload, null, null, decoded); groups.sync(latestProgress);
@@ -14939,22 +14882,30 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   // narrower because every row costs memory there.
   const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
   const shown = showAll ? msgs : msgs.slice(-Math.max(rowWindow, keepRows));
+  const firstShown = msgs.length - shown.length;
   const calls = new Map();
-  for (const m of msgs) for (const c of m.tool_calls || []) if (c && c.id) calls.set(c.id, c);
   const histBase = Math.max(0, (histTotal || msgs.length) - shown.length);
+  let roundIndex = null;
   const rows = [];
-  for (let i = 0; i < shown.length; i++) {
-    const message = shown[i];
+  for (const [i, message] of msgs.entries()) {
+    const historyIndex = histBase + i - firstShown;
+    // A new call batch or real prompt closes the previous tool round. Scan
+    // the fetched prefix too, since declarations can sit outside the UI window.
+    if (message.role === "assistant" && message.tool_calls?.length) {
+      calls.clear();
+      roundIndex = historyIndex;
+      for (const call of message.tool_calls) if (call?.id) calls.set(call.id, call);
+    } else if (message.role === "user" && !isRuntimeSyntheticUser(message)) {
+      calls.clear();
+      roundIndex = null;
+    }
     // Filter only the display rows, keeping canonical offsets and counts intact.
-    if (isRuntimeSyntheticUser(message) && !sideNoteInfo(message)) continue;
+    if (i < firstShown || (isRuntimeSyntheticUser(message) && !sideNoteInfo(message))) continue;
     const text = textOf(message.content, message.role === "user").trim();
     const reasoning = reasoningText(message.reasoning_content);
     if (!text && !reasoning && !(message.task_report && taskReportOf(message.task_report))) continue;
-    const identity = [
-      message.role || "", text, reasoning,
-      message.tool_call_id || "",
-      message.tool_call_id ? calls.get(message.tool_call_id) : null,
-    ];
+    const call = calls.get(message.tool_call_id) || null;
+    const identity = [message.role || "", text, reasoning, message.tool_call_id || "", call];
     if (message.task_report) identity.push(message.task_report);
     if (typeof message.request_error === "string") identity.push(message.request_error);
     if (Array.isArray(message.content)) identity.push(message.content.filter((part) => part?.type === "reference" && part.kind === "message"));
@@ -14963,9 +14914,11 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
       message,
       text,
       reasoning,
-      historyIndex: histBase + i,
-      call: message.tool_call_id ? calls.get(message.tool_call_id) : null,
-      key: JSON.stringify([histBase + i, ...identity, ...(message.created_at != null || message.timestamp != null
+      historyIndex,
+      call,
+      roundIndex,
+      key: JSON.stringify([historyIndex, ...identity, ...(message.tool_call_id ? [roundIndex] : []),
+        ...(message.created_at != null || message.timestamp != null
         ? [{ created_at: message.created_at, timestamp: message.timestamp }] : [])]),
       identity: JSON.stringify(identity),
     });
@@ -15033,7 +14986,6 @@ function renderHistoryRow(row, parent) {
   // adapter owns only its DOM slots, stored disclosures and displayed producer.
   const historyView = {
     user(snapshot) {
-      if (!sideNoteInfo(snapshot.message)) parent._historyUserMessageId = snapshot.message.message_id;
       addUserBubble(snapshot.text, snapshot.historyIndex, parent, snapshot.message);
     },
     assistant(snapshot) {
@@ -15042,10 +14994,10 @@ function renderHistoryRow(row, parent) {
       // together in one row across refreshes.
       const group = document.createElement("div");
       group.className = "turn";
-      if (snapshot.text) group._historyAssistant = {
-        messageId: m.message_id, toolCallIds: (m.tool_calls || []).map((call) => call.id),
-        text: snapshot.text, userMessageId: parent._historyUserMessageId,
-        sessionId, base: executionBase(),
+      group._historyAssistant = {
+        messageId: m.message_id, historyIndex: snapshot.historyIndex,
+        toolCallIds: (m.tool_calls || []).map((call) => call.id),
+        text: snapshot.text, reasoning: snapshot.reasoning, sessionId, base: executionBase(),
       };
       // A persisted assistant message without tool calls is the terminal answer
       // for the preceding task sequence. Old or truncated running task cards
@@ -15098,7 +15050,10 @@ function renderHistoryRow(row, parent) {
       const fold = addFold(snapshot.call ? callLabel(snapshot.call) : FOLD_ROLE_LABELS[m.role] || m.role, body, container);
       renderPlanToolResult(fold, planResult);
       if (m.role === "tool" || m.role === "internal_note") {
-        if (m.tool_call_id) fold.box._historyToolCall = { id: m.tool_call_id, sessionId, base: executionBase() };
+        if (m.tool_call_id) fold.box._historyToolCall = {
+          id: m.tool_call_id, messageId: m.message_id, output: raw, sessionId, base: executionBase(),
+          historyIndex: snapshot.historyIndex, roundIndex: snapshot.roundIndex, call: snapshot.call,
+        };
         executionBoxes.push(fold.box);
         fold.box.dataset.executionState = fold.box._executionState = "completed";
         fold.box.dataset.executionSettled = fold.box._executionSettled = String(snapshot.executionSettled === true);
@@ -15131,6 +15086,7 @@ function renderHistoryRow(row, parent) {
       // History reports are frozen observations. Their elapsed clocks do not run.
       const subagents = addFold(taskReportLabel(snapshot.subagentReport), "", container);
       const summary = projectTaskReport(snapshot.subagentReport);
+      subagents.box._historySubagents = { summary, messageId: snapshot.message.message_id, sessionId, base: executionBase() };
       observe(container, "subagents", summary);
       executionBoxes.push(subagents.box);
       subagents.box.dataset.subagents = "true";
@@ -15148,6 +15104,9 @@ function renderHistoryRow(row, parent) {
     data.canonicalIndex = String(row.historyIndex);
     data.canonicalKey = row.key;
     data.canonicalIdentity = row.identity;
+    if (row.message.role === "user" && !sideNoteInfo(row.message)) {
+      node._historyUserMessageId = row.message.message_id ?? null;
+    }
     // A final answer can settle an unchanged task row. Refresh presentation
     // state without rebuilding its original disclosure or attachment nodes.
     node._aserveRefreshExecution = (next) => {
@@ -15177,33 +15136,36 @@ function armHistoryFollow() {
 // transcript leaves that box out (clearing the container detaches it, while the
 // stream keeps updating the live node), so every exit of loadHistory re-attaches
 // it; a session with nothing to attach follows the turn from history instead.
-function attachLiveBox() {
+function attachLiveBox(historyCommitted = false) {
   const root = $("msgs");
   ensureTranscriptOwner(sessionId, executionBase(), root);
   const follow = shouldFollowOutput(root);
   attachPendingInputs(root);
-  const box = turns.get(sessionId)?.box || (eventSession === sessionId ? recoveredView?.box : null);
+  const live = turns.get(sessionId);
+  const recovery = eventSession === sessionId ? recoveredView : null;
+  const box = live?.box || recovery?.box;
   if (box && box !== staleBox) {
     removeTranscriptPlaceholder(root);
     // A mounted turn already has its transcript position. Moving it to the end
     // on each refresh would put its older output below a later user input.
     if (box.parentNode !== root) {
-      // A detached turn box keeps its transcript position: insert it before the
-      // first index-bearing node that comes after it. Appending instead would put
-      // this turn's cards under a later user input. Nodes without a canonical
-      // index (pending rows) are not order anchors.
+      // A detached original stream takes its position from its input. This
+      // still works when the box itself has never had a canonical index.
       const indexOf = (node) => {
-        const own = node?.dataset?.canonicalIndex ?? node?.firstElementChild?.dataset?.canonicalIndex;
+        const own = node?.dataset?.canonicalIndex ?? node?.firstElementChild?.dataset?.canonicalIndex
+          ?? node?.querySelector?.("[data-canonical-index]")?.dataset?.canonicalIndex;
         return own != null && own !== "" ? Number(own) : null;
       };
-      const own = indexOf(box);
-      const next = own === null || !Number.isFinite(own) ? null : [...root.children].find((node) => {
-        if (node === box) return false;
+      const input = live?.userInput;
+      const own = input?.historyIndex ?? indexOf(box);
+      const next = !Number.isFinite(own) ? null : Array.from(root.children).find((node) => {
         const index = indexOf(node);
         return index !== null && Number.isFinite(index) && index > own;
       });
-      if (next) root.insertBefore(box, next); else root.appendChild(box);
+      const optimistic = input?.historyIndex == null && input?.row?.parentNode === root ? input.row : null;
+      root.insertBefore(box, optimistic ? optimistic.nextElementSibling : next || null);
     }
+    if (historyCommitted && box === recovery?.box) recovery.reconcileHistory();
   }
   if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).sync();
   if (!box) { followOutput(follow, root); armHistoryFollow(); return; }
@@ -15241,6 +15203,7 @@ function attachPendingInputs(root) {
     .map((entry) => Number(entry.dataset?.canonicalIndex))
     .filter((index) => Number.isFinite(index))
     .reduce((min, index) => Math.min(min, index), Infinity);
+  const live = turns.get(sessionId);
   for (const input of pending) {
     const anchor = input.beforeKey ? rows.get(input.beforeKey) : null;
     // A completed execution folds its rows into one group, so the anchor row
@@ -15256,21 +15219,19 @@ function attachPendingInputs(root) {
     // mounted. The previous turn's last row bounds this input: everything
     // after it belongs to the input's own turn and must follow the row.
     let before = null;
-    if (!anchor && !buried && Number.isFinite(input.afterHistoryIndex)) {
-      const boundary = input.afterHistoryIndex + 1;
+    const boundary = input.displayIndex ?? (input.afterHistoryIndex + 1);
+    if (!anchor && !buried && Number.isFinite(boundary)) {
       before = Array.from(root.children)
         .find((node) => {
           const index = rowIndex(node);
           return node !== input.row && Number.isFinite(index) && index >= boundary;
         }) || null;
     }
-    // attachLiveBox re-appends the live box right after this pass. A pending
-    // input predates every row that box renders (it is the request that
-    // started the turn), so keep it explicitly before the box: parking it
-    // after the box would be undone by the append and could move it ahead of
-    // rows that followed the box.
-    const liveBox = turns.get(sessionId)?.box || (eventSession === sessionId ? recoveredView?.box : null);
-    root.insertBefore(input.row, anchor || (buried === liveBox ? buried : buried?.nextSibling) || before || null);
+    const liveBox = input === live?.userInput && live.box.parentNode === root ? live.box : null;
+    const next = anchor || (buried === liveBox ? buried : buried?.nextSibling) || before;
+    // A mounted stream is an upper bound on its own prompt's position.
+    const insertion = Array.from(root.children).find((node) => node === next || node === liveBox);
+    root.insertBefore(input.row, insertion || null);
   }
 }
 // `/skills <name>...` (also `:skills`, `/skill`) in the composer is a runtime
@@ -15319,7 +15280,7 @@ function pendingSubmissionFloor(input, history, total) {
 // A turn the user has left whose feed is gone: its box is retired here, and
 // that session picks the turn up from history when it is opened again.
 function dropBackgroundTurn(box, why) {
-  box.remove();
+  removeDisplayedNode(box);
   note("a turn in another session is no longer live (" + why + ") — open that session to follow it");
 }
 // BEGIN history retry
@@ -15575,8 +15536,8 @@ async function loadHistory(prefetched, canCommit = () => true) {
           revokePreviews(input.row);
         } else {
           input.minIndex = floor;
-          const displayFloor = submissionFloor ?? floor;
-          input.beforeKey = history.rows.find((row) => row.historyIndex >= displayFloor)?.key || null;
+          input.displayIndex = submissionFloor ?? floor;
+          input.beforeKey = history.rows.find((row) => row.historyIndex >= input.displayIndex)?.key || null;
           pending.push(input);
         }
       }
@@ -15647,6 +15608,10 @@ async function loadHistory(prefetched, canCommit = () => true) {
         if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).restore();
         const liveBox = turns.get(forSession)?.box || (eventSession === forSession ? recoveredView?.box : null);
         if (liveBox) protectedRows.add(liveBox);
+        // Terminal SSE errors have no canonical row. Keep their nodes through
+        // the commit and place them after the saved output of their own turn.
+        const replayErrors = Array.from(root.children).filter((row) => row._replayErrorPrompt);
+        for (const row of replayErrors) row.remove();
         // Reconcile only the canonical prefix; pending rows may be interleaved with it.
         for (const row of protectedRows) row.remove();
         // Retired rows must not keep satisfying the prefix check below.
@@ -15696,6 +15661,19 @@ async function loadHistory(prefetched, canCommit = () => true) {
           resetTranscript(forSession, base, root);
           for (const row of history.rows) renderHistoryRow(row, root);
         }
+        if (replayErrors.length) {
+          const prompts = Array.from(root.children).filter((row) => row._historyUserMessageId !== undefined);
+          for (const row of replayErrors) {
+            const prompt = row._replayErrorPrompt;
+            const owner = prompts.findIndex((node) => prompt.id != null ? node._historyUserMessageId === prompt.id
+              : prompt.key != null && node.dataset.canonicalKey === prompt.key);
+            if (owner >= 0) prompt.index = Number(prompts[owner].dataset.canonicalIndex);
+            else if (prompt.index >= (history.rows[0]?.historyIndex ?? 0)) continue; // The owning prompt was removed.
+            const next = owner >= 0 ? prompts[owner + 1] : prompts.find((node) => prompt.id != null
+              ? node._historyUserMessageId > prompt.id : Number(node.dataset.canonicalIndex) > prompt.index);
+            root.insertBefore(row, next ?? null);
+          }
+        }
       }
       updateExecutionModel({ kind: "history", summaries: historyExecutionOf(history.rows),
         replaceActivities: !sameSession || nextKeys.length !== historyKeys.length
@@ -15706,8 +15684,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
       syncStopButton();
       updateQuestionButton();
       if (typeof mountTranscriptScroll === "function") mountTranscriptScroll(forSession, follow, root);
-      attachLiveBox();
-      if (eventSession === forSession) recoveredView?.reconcileHistory(true);
+      attachLiveBox(true);
       if (!follow && !appendOnly) root.scrollTop = oldScrollTop;
       // A rebuilt transcript can clamp the old offset and queue a scroll event.
       // Compare that event with the new layout before following its live edge.
@@ -16372,44 +16349,361 @@ function recoveredProgressView(sid = sessionId) {
   };
   let think = null;
   let thinking = "";
+  let mayStartMidThinking = true;
   let answer = "";
-  let answerToolCallId = null;
-  const historyOwned = new Set();
-  const reconcileHistory = (allowText = false) => {
-    const unowned = answerBubbles.filter((candidate) => !candidate._replayHistoryOwned);
-    if (!unowned.some((candidate) => candidate._replayAnswerSource
-      || (allowText && candidate._replayAnswerText))) return;
-    const rows = Array.from($("msgs").querySelectorAll(".turn"));
-    const boxAt = rows.indexOf(box);
-    const owners = (boxAt < 0 ? [] : rows.slice(0, boxAt))
-      .map((node) => node._historyAssistant)
-      .filter((owner) => owner?.sessionId === sid && owner.base === base);
-    const siblings = Array.from(box.parentNode?.children || []);
-    let currentUserId = null;
-    for (let index = 0; index < siblings.indexOf(box); index++) {
-      if (siblings[index].dataset?.role === "user") currentUserId = siblings[index].dataset.messageId;
+  let answerToolSource = null;
+  let replayUserId = null;
+  const deferredTools = new Map();
+  let replayRound = { tools: new Map(), thinking: [], mayStartMidRound: true };
+  const replayRounds = [replayRound];
+  let nextToolRound = false;
+  const advanceReplayRound = () => {
+    nextToolRound = false;
+    if (!replayRound.tools.size) return;
+    replayRound = { tools: new Map(), thinking: [] };
+    replayRounds.push(replayRound);
+  };
+  const recordReplayTool = (event) => {
+    if (!event?.id || !event.name || !["started", "finished"].includes(event.phase)) return null;
+    let tool = replayRound.tools.get(event.id);
+    const started = event.phase === "started";
+    const reused = tool?.latest.phase === "finished" && (started || event.name !== tool.latest.name);
+    if (reused || (nextToolRound && (started || !tool))) {
+      // A new call can reuse an ID without a preceding thinking frame.
+      advanceReplayRound();
+      tool = null;
     }
-    const lastOwner = owners.at(-1);
+    if (!tool) {
+      tool = { key: JSON.stringify([replayRounds.length, event.id]) };
+      replayRound.tools.set(event.id, tool);
+    }
+    if (started) tool.started = event;
+    tool.latest = event;
+    return tool;
+  };
+  const promptIn = (row) => {
+    const input = row.matches(".msg.user") ? row : row.querySelector(".msg.user");
+    return input?.classList.contains("side-note") ? null : input;
+  };
+  const anchorToPrompt = () => {
+    const root = box.parentNode;
+    if (!root || replayUserId === null) return;
+    const rows = Array.from(root.children);
+    const owner = rows.findIndex((row) => row._historyUserMessageId === replayUserId);
+    // The next canonical prompt still bounds the replay if its owner was
+    // clipped. A mounted owner also lets us stop at a local pending prompt.
+    const next = rows.findIndex((row, index) => row._historyUserMessageId > replayUserId
+      || (owner >= 0 && index > owner && promptIn(row)));
+    const position = rows.indexOf(box);
+    if (position > owner && (next < 0 || position < next)) return;
+    root._executionGroups?.restore();
+    root.insertBefore(box, rows[next] ?? null);
+  };
+  const matchesToolPreview = (preview, full, truncated) => typeof preview === "string"
+    && (preview === full || (truncated === true && full.startsWith(preview)));
+  const matchedThought = (round, reasoning) => reasoning && (round.thinking.find((thought) => thought.text === reasoning)
+    || round.thinking.find((thought) => thought.mayStartMidThinking && reasoning.endsWith(thought.text)));
+  const matchesReplayTool = ({ latest, started }, stored) => {
+    const definition = stored.call?.function;
+    if (definition?.name && definition.name !== latest.name) return false;
+    const preview = started || latest;
+    if (typeof definition?.arguments === "string" && typeof preview.arguments === "string"
+      && !matchesToolPreview(preview.arguments, definition.arguments, preview.arguments_truncated)) return false;
+    // The driver assigns a fresh call UUID before dispatch. Its observer can
+    // publish a preview before the driver rewrites the result for history.
+    return latest.phase === "started" || matchesToolPreview(latest.output, stored.output, latest.output_truncated)
+      || (definition?.name === latest.name && /^call_[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/.test(latest.id));
+  };
+  const historyRoundsForFinishedReplay = (round, toolsById) => {
+    const tools = [...round.tools];
+    if (!tools.length || tools.some(([, tool]) => tool.latest.phase !== "finished")) return [];
+    const [[firstId, first], ...siblings] = tools;
+    return (toolsById.get(firstId) || []).filter((call) =>
+      call.roundIndex != null && call.call && matchesReplayTool(first, call)
+      && siblings.every(([id, tool]) => toolsById.get(id)?.some((sibling) =>
+        sibling.roundIndex === call.roundIndex && sibling.call && matchesReplayTool(tool, sibling))))
+      .map((call) => call.roundIndex);
+  };
+  const matchLeadingReplayTool = (round, tool, candidates, toolsById) => {
+    const pinned = candidates.findIndex((call) => call.historyIndex === tool.matchedHistoryIndex);
+    const anchorIndex = pinned < 0 ? candidates.length - 1 : pinned;
+    const anchor = candidates[anchorIndex];
+    if (!anchor) return null;
+    if (anchorIndex < 1 || anchor.roundIndex == null) {
+      tool.matchedHistoryIndex = anchor.historyIndex;
+      return anchor;
+    }
+
+    // Keep the anchor when history appends a compatible result. A sibling
+    // finish can move it back to a batch that accounts for more results.
+    const batchMatches = new Map();
+    for (const call of candidates.slice(0, anchorIndex + 1)) {
+      if (call.roundIndex != null) batchMatches.set(call.roundIndex, new Map([[call.id, call]]));
+    }
+    for (const [id, sibling] of round.tools) {
+      if (sibling === tool || sibling.latest.phase !== "finished") continue;
+      for (const call of toolsById.get(id) || []) {
+        const batch = batchMatches.get(call.roundIndex);
+        if (batch && !batch.has(id) && matchesReplayTool(sibling, call)) batch.set(id, call);
+      }
+    }
+    let matchIndex = anchorIndex;
+    for (let i = anchorIndex - 1; i >= 0; i--) {
+      const count = batchMatches.get(candidates[i].roundIndex)?.size ?? 0;
+      if (count > batchMatches.get(candidates[matchIndex].roundIndex).size) matchIndex = i;
+    }
+    const stored = candidates[matchIndex];
+    tool.matchedHistoryIndex = stored.historyIndex;
+
+    // A later round can claim the anchor if the earlier batch preserves all
+    // leading matches and the intervening replay results fit in order.
+    if (replayRounds.length < 2 || matchIndex < 1) return stored;
+    const followingRounds = replayRounds.slice(1);
+    const matched = [...batchMatches.get(stored.roundIndex)];
+    const finishedMatches = new Map();
+    return candidates.slice(0, matchIndex).findLast((candidate) => {
+      const batch = batchMatches.get(candidate.roundIndex);
+      if (!batch || !matched.every(([id]) => batch.has(id))) return false;
+      let floor = candidate.roundIndex;
+      let distinctIntermediate = false;
+      for (const following of followingRounds) {
+        const adjacent = floor === candidate.roundIndex;
+        const claimsAnchor = matched.some(([id, call]) => {
+          const next = following.tools.get(id);
+          if (!next || (!adjacent && next.latest.phase !== "finished") || !matchesReplayTool(next, call)) return false;
+          if (distinctIntermediate) return true;
+          const start = next.started;
+          const args = batch.get(id).call?.function?.arguments;
+          return typeof start?.arguments === "string" && typeof call.call?.function?.arguments === "string"
+            && typeof args === "string" && !matchesToolPreview(start.arguments, args, start.arguments_truncated);
+        });
+        if (claimsAnchor) return true;
+
+        let indices = finishedMatches.get(following);
+        if (!indices) {
+          indices = historyRoundsForFinishedReplay(following, toolsById);
+          finishedMatches.set(following, indices);
+        }
+        const intermediate = indices.find((index) => index > floor && index < stored.roundIndex);
+        if (intermediate === undefined) return false;
+        floor = intermediate;
+        // A sequence of identical rounds alone cannot establish a different anchor.
+        distinctIntermediate ||= !indices.includes(stored.roundIndex);
+      }
+      return false;
+    }) || stored;
+  };
+  const historyForTurn = () => {
+    const tools = [], owners = [], reports = [];
+    let promptId;
+    const sameTranscript = (record) => record?.sessionId === sid && record.base === base;
+    for (let row = box.previousElementSibling; row; row = row.previousElementSibling) {
+      const input = promptIn(row);
+      if (input) {
+        promptId = row._historyUserMessageId ?? Number(input.dataset.messageId);
+        break;
+      }
+      if (sameTranscript(row._historyAssistant)) owners.push(row._historyAssistant);
+      for (const node of [row, ...row.querySelectorAll(".msg")]) {
+        const call = node._historyToolCall;
+        if (sameTranscript(call)) tools.push(call);
+        if (sameTranscript(node._historySubagents)) reports.push(node._historySubagents);
+      }
+    }
+    const matchedTools = new Map(), matchedRounds = new Map();
+    const ownsCalls = replayUserId !== null;
+    if (ownsCalls && promptId !== undefined && promptId !== replayUserId) {
+      return { matchedTools, matchedRounds, owners: [], subagentReports: [], ownsCalls: false };
+    }
+    // A long turn's prompt can be outside the mounted history window.
+    const afterInput = (record) => !ownsCalls || promptId !== undefined || record.messageId > replayUserId;
+    const toolsById = new Map();
+    const scopedTools = tools.filter(afterInput).sort((a, b) => a.historyIndex - b.historyIndex);
+    const scopedOwners = owners.filter(afterInput).sort((a, b) => a.historyIndex - b.historyIndex);
+    for (const call of scopedTools) {
+      let candidates = toolsById.get(call.id);
+      if (!candidates) toolsById.set(call.id, candidates = []);
+      candidates.push(call);
+    }
+    // The retained stream can start mid-turn or omit model phase markers.
+    // Match each result in order and advance the floor at observed boundaries.
+    let previous = -Infinity;
+    for (const round of replayRounds) {
+      let newest = previous;
+      for (const [id, tool] of round.tools) {
+        const candidates = toolsById.get(id);
+        if (!candidates) continue;
+        const matches = (call) =>
+          (call.roundIndex == null || (call.roundIndex > previous && call.roundIndex >= newest))
+          && matchesReplayTool(tool, call);
+        const preferTail = round.mayStartMidRound && newest === -Infinity && tool.latest.phase === "finished";
+        let stored;
+        if (preferTail) {
+          const compatible = candidates.filter(matches);
+          // A clipped thinking phase can still identify its round when legacy
+          // calls reused the same ID, arguments and output.
+          const reasoningMatches = compatible.length > 1 && round.thinking.length
+            ? compatible.filter((call) => matchedThought(round,
+              scopedOwners.find((owner) => owner.historyIndex === call.roundIndex)?.reasoning)) : [];
+          stored = matchLeadingReplayTool(round, tool, reasoningMatches.length ? reasoningMatches : compatible, toolsById);
+        } else stored = candidates.find(matches);
+        if (!stored) continue;
+        matchedTools.set(tool.key, { tool, stored });
+        if (tool.latest.phase === "finished" && stored.roundIndex != null) {
+          if (!matchedRounds.has(round)) matchedRounds.set(round, stored.roundIndex);
+          newest = Math.max(newest, stored.roundIndex);
+        }
+      }
+      previous = newest;
+    }
+    const last = scopedOwners.at(-1);
+    const finalAnswer = last?.text && !last.toolCallIds.length
+      && last.historyIndex > (scopedTools.at(-1)?.historyIndex ?? -Infinity) ? last : null;
+    const subagentReports = reports.filter(afterInput).map((record) => record.summary);
+    return { matchedTools, matchedRounds, owners: scopedOwners, subagentReports, ownsCalls, finalAnswer };
+  };
+  const historyOwned = new Set();
+  const historyHidesAnswer = (node) => node._replayHistoryOwned || node._replayHistoryPending;
+  const renderSealedAnswer = (node, text) => {
+    node.hidden = false;
+    node.innerHTML = renderMarkdown(text, false);
+    decorateAndLoad(node);
+    addAnswerCopy(node, text);
+    if (node._messageTimeSource) setMessageTimestamp(node, node._messageTimeSource);
+  };
+  const reconcileAnswerHistory = (allowText = false, scope = null) => {
+    const unowned = answerBubbles.filter((candidate) => !candidate._replayHistoryOwned);
+    if (!unowned.some((candidate) => candidate._replayAnswerSource || candidate._replayHistoryPending
+      || (allowText && candidate._replayAnswerText))) return;
+    const { owners, ownsCalls, matchedTools } = scope || historyForTurn();
+    const lastOwner = owners.findLast((owner) => owner.text);
+    const claimed = new Set(historyOwned);
     // A committed reply may have no message ID yet and its final assistant row
-    // carries no tool calls. Match that persisted row by its displayed body, but
-    // only against the latest canonical answer before this recovery view: an
-    // older identical body belongs to an earlier turn.
+    // carries no tool calls. Compare its body within the scoped history.
     for (const candidate of unowned) {
       const source = candidate._replayAnswerSource;
       const text = String(candidate._replayAnswerText || "").trim();
-      let match = owners.find((owner) => (source?.messageId != null
+      const tool = source?.round?.tools.get(source.toolCallId);
+      const roundIndex = tool ? matchedTools.get(tool.key)?.stored.roundIndex : null;
+      const completedTool = roundIndex != null && tool.latest.phase === "finished";
+      let match = owners.find((owner) => owner.text && (source?.messageId != null
         ? owner.messageId === source.messageId
-        : source?.toolCallId ? owner.toolCallIds.includes(source.toolCallId) : false));
-      if (!match && allowText && text && lastOwner && !historyOwned.has(lastOwner)
-        && (!currentUserId || !lastOwner.userMessageId
-          || String(lastOwner.userMessageId) === currentUserId)
-        && String(lastOwner.text || "").trim() === text) match = lastOwner;
-      if (!match) continue;
-      historyOwned.add(match);
-      candidate._replayHistoryOwned = true;
-      candidate.hidden = true;
-      candidate.innerHTML = "";
+        : source?.toolCallId && owner.toolCallIds.includes(source.toolCallId)
+          && (!tool || owner.historyIndex === roundIndex)
+          && ((ownsCalls && completedTool) || owner.text === text)));
+      if (!match && (allowText || candidate._replayHistoryPending) && source?.messageId == null
+        && text && lastOwner && !claimed.has(lastOwner)
+        && (!tool || !lastOwner.toolCallIds.length) && lastOwner.text === text) match = lastOwner;
+      if (match) {
+        claimed.add(match);
+        candidate._replayHistoryOwned = source?.messageId != null || (ownsCalls && (!match.toolCallIds.length || completedTool));
+        candidate._replayHistoryPending = !candidate._replayHistoryOwned;
+        if (candidate._replayHistoryOwned) historyOwned.add(match);
+        candidate.hidden = true;
+        candidate.innerHTML = "";
+      } else if (candidate._replayHistoryPending) {
+        candidate._replayHistoryPending = false;
+        const body = candidate._replayAnswerText || "";
+        if (candidate.dataset.segmentSealed) renderSealedAnswer(candidate, body);
+        else {
+          candidate.hidden = !body;
+          candidate.innerHTML = renderMarkdown(body, false);
+        }
+      }
     }
+  };
+  const deferTool = (tool, before = phaseBubble) => {
+    if (deferredTools.has(tool.key)) return;
+    const position = document.createElement("div");
+    position.hidden = true;
+    box.insertBefore(position, before);
+    deferredTools.set(tool.key, { tool, position });
+  };
+  const restoreTool = ({ tool, position }) => {
+    executionGroupsFor(box).restore();
+    const before = position.nextElementSibling;
+    position.remove();
+    if (tool.started && tool.started !== tool.latest) activity.tool(tool.started, before, tool.key);
+    activity.tool(tool.latest, before, tool.key);
+  };
+  const reconcileThinkingHistory = ({ owners, matchedRounds, ownsCalls, finalAnswer }) => {
+    const changes = [];
+    for (const round of replayRounds) {
+      if (!round.thinking.length) continue;
+      const index = matchedRounds.get(round);
+      const owner = index == null
+        ? (round === replayRound && !round.tools.size ? finalAnswer : null)
+        : owners.find((row) => row.historyIndex === index);
+      // A later tool event can still identify the round that produced this thought.
+      const confirmed = ownsCalls && index != null;
+      const matched = matchedThought(round, owner?.reasoning);
+      for (const thought of round.thinking) {
+        if (thought.owned) continue;
+        const duplicate = thought === matched;
+        if (duplicate !== Boolean(thought.position) || (duplicate && confirmed)) {
+          changes.push([thought, duplicate, confirmed]);
+        }
+      }
+    }
+    if (!changes.length) return false;
+    // Re-home grouped folds before taking them out. A later prompt ID can
+    // disprove a provisional match, so keep each fold's original position.
+    executionGroupsFor(box).restore();
+    for (const [thought, duplicate, confirmed] of changes) {
+      if (duplicate && confirmed) {
+        (thought.position || thought.fold.box).remove();
+        thought.position = null;
+        thought.owned = true;
+      } else if (duplicate) {
+        thought.position = document.createElement("div");
+        thought.position.hidden = true;
+        box.insertBefore(thought.position, thought.fold.box);
+        thought.fold.box.remove();
+      } else {
+        box.insertBefore(thought.fold.box, thought.position);
+        thought.position.remove();
+        thought.position = null;
+      }
+    }
+    return true;
+  };
+  const reconcileExecutionHistory = (scope, tool = null) => {
+    const { matchedTools, ownsCalls } = scope;
+    const changed = matchedTools.size > 0 && activity.reconcileTools(({ key }) => matchedTools.has(key), ({ key, fold }) => {
+      deferTool(matchedTools.get(key).tool, fold.box);
+    });
+    if (tool) {
+      if (matchedTools.has(tool.key)) {
+        if (!ownsCalls || tool.latest.phase === "started") deferTool(tool);
+      } else if (!deferredTools.has(tool.key)) activity.tool(tool.latest, undefined, tool.key);
+    }
+    for (const [key, pending] of deferredTools) {
+      if (!matchedTools.has(key)) restoreTool(pending);
+      else if (ownsCalls && pending.tool.latest.phase === "finished") pending.position.remove();
+      else continue;
+      deferredTools.delete(key);
+    }
+    const subagentsChanged = activity.reconcileSubagents(scope.subagentReports);
+    if (reconcileThinkingHistory(scope) || changed || subagentsChanged) {
+      executionGroupsFor(box).sync();
+      box.parentNode?._executionGroups?.sync();
+    }
+  };
+  const reconcileHistory = () => {
+    anchorToPrompt();
+    const scope = historyForTurn();
+    reconcileAnswerHistory(true, scope);
+    reconcileExecutionHistory(scope);
+  };
+  const userMessage = (source) => {
+    const id = source?.message_id;
+    // Each attachment follows one turn, so its first confirmed ID is stable.
+    if (!Number.isSafeInteger(id) || id <= 0 || replayUserId !== null) return false;
+    replayUserId = id;
+    reconcileHistory();
+    box.parentNode?._executionGroups?.sync();
+    executionGroupsFor(box).sync();
+    return true;
   };
   let tokenRate = "", closed = false;
   let tokenRates = new Map();
@@ -16435,11 +16729,7 @@ function recoveredProgressView(sid = sessionId) {
       rememberRate("turn", sid, answer, lastOutputRate);
       if (!bubble._replayHistoryOwned) {
         bubble.dataset.segmentSealed = "1";
-        bubble.hidden = false;
-        bubble.innerHTML = renderMarkdown(answer, false);
-        decorateAndLoad(bubble);
-        addAnswerCopy(bubble, answer);
-        if (bubble._messageTimeSource) setMessageTimestamp(bubble, bubble._messageTimeSource);
+        if (!bubble._replayHistoryPending) renderSealedAnswer(bubble, answer);
       } else {
         bubble.remove();
         answerBubbles.pop();
@@ -16501,8 +16791,9 @@ function recoveredProgressView(sid = sessionId) {
   const paintAnswerBubble = () => {
     answerPaintTimer = null;
     if (closed || !bubble) return;
-    bubble.hidden = !answer || Boolean(bubble._replayHistoryOwned);
-    if (!bubble._replayHistoryOwned) bubble.innerHTML = renderMarkdown(answer, false);
+    const stored = historyHidesAnswer(bubble);
+    bubble.hidden = !answer || Boolean(stored);
+    if (!stored) bubble.innerHTML = renderMarkdown(answer, false);
     if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
       bubble.parentNode._executionGroups.sync();
     }
@@ -16516,14 +16807,18 @@ function recoveredProgressView(sid = sessionId) {
     if (bubble) {
       bubble._replayAnswerText = answer;
       if (timeSource && typeof timeSource === "object") bubble._messageTimeSource = { ...timeSource, source_session_id: sid };
-      reconcileHistory();
+      reconcileAnswerHistory();
     }
     activity.setPhase(answer ? "Responding…" : "Processing…");
     paintPhase();
     if (answerPaintTimer === null) answerPaintTimer = setTimeout(paintAnswerBubble, replyPaintDelay(answer.length));
   };
   const endThinking = (newRound = false, outcome = null) => {
-    if (newRound) answerToolCallId = null;
+    if (newRound) {
+      answerToolSource = null;
+      nextToolRound = true;
+      if (!replayRound.tools.size) replayRound.mayStartMidRound = false;
+    }
     const phaseStartedAt = newRound ? Date.now() : null;
     const status = outcome ? thinkingStatusOf(outcome) : "interrupted";
     if (!think && outcome && status !== "completed") think = createThinkingFold(box, phaseBubble);
@@ -16535,8 +16830,15 @@ function recoveredProgressView(sid = sessionId) {
       thinkingRates.observe(think, thinking, thinkRate, thinkStartedAt, Boolean(thinkRecordedRate), thinkRecordedTimed);
       thinkingRates.close(thinkRate);
       markThinkingOutcome(think, status);
+      let reconciled = false;
+      if (status === "completed" && thinking.trim()) {
+        replayRound.thinking.push({ fold: think, text: thinking.trim(), mayStartMidThinking });
+        reconciled = reconcileThinkingHistory(historyForTurn());
+      }
       executionGroupsFor(box).sync();
+      if (reconciled) box.parentNode?._executionGroups?.sync();
     }
+    mayStartMidThinking = false;
     think = null; thinking = ""; thinkRate = ""; thinkRecordedRate = ""; thinkRecordedTimed = false; thinkStartedAt = phaseStartedAt; thinkTokens = 0;
     if (newRound) thinkingRates.start();
   };
@@ -16544,12 +16846,18 @@ function recoveredProgressView(sid = sessionId) {
   paintPhase();
   return {
     box,
+    get userMessageId() { return replayUserId; },
     endThinking,
     sealAnswerSegment,
     reconcileHistory,
-    answerPending() { sealAnswerSegment(); answerToolCallId = null; },
+    userMessage,
+    answerPending() {
+      if (!think) mayStartMidThinking = false;
+      sealAnswerSegment(); answerToolSource = null; advanceReplayRound();
+    },
     thinkingText(text, rate = null) {
-      answerToolCallId = null;
+      answerToolSource = null;
+      advanceReplayRound();
       sealAnswerSegment();
       thinking += text;
       if (thinkStartedAt === null) thinkStartedAt = Date.now();
@@ -16565,7 +16873,7 @@ function recoveredProgressView(sid = sessionId) {
       paintPhase();
     },
     delta(text, timeSource = null) {
-      answerToolCallId = null;
+      answerToolSource = null;
       endThinking(); ensureAnswerBubble(timeSource);
       if (Number.isSafeInteger(timeSource?.message_id) && timeSource.message_id > 0) {
         bubble._replayHistoryOwned = false;
@@ -16575,14 +16883,13 @@ function recoveredProgressView(sid = sessionId) {
     },
     replace(text, timeSource = null) {
       endThinking(); ensureAnswerBubble(timeSource);
-      // Tool-round narration is committed after its tools finish. Their call
-      // IDs bind the body to its canonical assistant row when replace events
-      // have no message ID. A new model round clears the tool association.
+      // Tool-round narration is committed after its tools finish. The matched
+      // call round can identify the assistant row when replace has no message ID.
       bubble._replayHistoryOwned = false;
       bubble._replayAnswerSource = Number.isSafeInteger(timeSource?.message_id) && timeSource.message_id > 0
-        ? { messageId: timeSource.message_id } : answerToolCallId ? { toolCallId: answerToolCallId } : null;
+        ? { messageId: timeSource.message_id } : answerToolSource;
       answer = text; outputRate.replace(text); paintAnswer(timeSource);
-      reconcileHistory(true);
+      reconcileAnswerHistory(true);
     },
     rate(value) {
       const valueSample = rateSampleOf(value);
@@ -16596,21 +16903,27 @@ function recoveredProgressView(sid = sessionId) {
       paintPhase();
     },
     tool(event) {
-      endThinking();
+      // A retained finish can precede the clipped thinking tail.
+      if (think || !mayStartMidThinking || event?.phase !== "finished") endThinking();
+      const tool = recordReplayTool(event);
+      const scope = historyForTurn();
+      answerToolSource = event?.id ? { toolCallId: event.id, round: replayRound } : null;
       if (bubble && !bubble._replayAnswerSource && event?.id) {
-        bubble._replayAnswerSource = { toolCallId: event.id };
-        reconcileHistory();
+        bubble._replayAnswerSource = answerToolSource;
       }
+      reconcileAnswerHistory(false, scope);
       sealAnswerSegment(); activity.setPhase("Processing…");
-      answerToolCallId = event?.id || null;
-      const stored = Array.from($("msgs").querySelectorAll(".msg")).some((node) => {
-        const call = node._historyToolCall;
-        return call && call.id === event?.id && call.sessionId === sid && call.base === base;
-      });
-      if (!stored) activity.tool(event);
+      if (tool) reconcileExecutionHistory(scope, tool);
       paintPhase();
     },
-    subagents(payload, decoded) { sealAnswerSegment(); activity.subagents(payload, decoded); },
+    subagents(payload, decoded) {
+      sealAnswerSegment();
+      activity.subagents(payload, decoded);
+      if (activity.reconcileSubagents(historyForTurn().subagentReports)) {
+        executionGroupsFor(box).sync();
+        box.parentNode?._executionGroups?.sync();
+      }
+    },
     requestError(text) {
       if (box.querySelector(".live-request-error")) return;
       const row = addMsg("err", text, "asst err live-request-error", box);
@@ -16623,7 +16936,7 @@ function recoveredProgressView(sid = sessionId) {
       if (bubble && Number.isSafeInteger(source?.message_id) && source.message_id > 0) {
         bubble._replayAnswerSource = { messageId: source.message_id };
       }
-      reconcileHistory(true);
+      if (!userMessage(source?.user_message)) reconcileAnswerHistory(true);
       closed = true;
       clearInterval(phaseTimer);
       endThinking();
@@ -16631,20 +16944,32 @@ function recoveredProgressView(sid = sessionId) {
       const measured = outputRate.text(true);
       const rate = tokenRate || (measured ? "output " + measured : "") || lastOutputRate;
       rememberRate("turn", sid, answer.trim() ? answer : sealedAnswerText || lastThinkingText, rate);
-      if (bubble && answer.trim() && !bubble._replayHistoryOwned) {
+      if (bubble && answer.trim() && !historyHidesAnswer(bubble)) {
         bubble.innerHTML = renderMarkdown(answer);
         decorateAndLoad(bubble);
         addAnswerCopy(bubble, answer);
         if (bubble._messageTimeSource) setMessageTimestamp(bubble, bubble._messageTimeSource);
       }
       const last = answerBubbles.at(-1);
-      if (last && !last._replayHistoryOwned) {
+      if (last && !historyHidesAnswer(last)) {
         setAnswerRate(last, rate);
         if (answer.trim()) last.dataset.taskReset = "true";
       }
       phaseBubble.remove();
     },
-    remove() { cancelAnswerPaint(); closed = true; clearInterval(phaseTimer); endThinking(); activity.remove?.(); removeDisplayedNode(box); },
+    remove() {
+      cancelAnswerPaint();
+      closed = true;
+      clearInterval(phaseTimer);
+      endThinking();
+      activity.remove?.();
+      const transcript = box.parentNode;
+      // The replay box can anchor the last folded history card. Restore the
+      // slots while that box still has its original sibling position.
+      transcript?._executionGroups?.restore();
+      removeDisplayedNode(box);
+      transcript?._executionGroups?.sync();
+    },
   };
 }
 
@@ -16917,6 +17242,10 @@ async function attachEvents({ replaceOverdue = false } = {}) {
     });
     if (!res.ok || !res.body) throw new Error("event stream " + res.status);
     if (!ownsStream() || controller.signal.aborted) return;
+    // The attachment can identify its prompt even if the decorated event was
+    // evicted. Older servers can still supply user_message in the stream.
+    const promptId = res.headers?.get("x-replay-user-message-id");
+    if (promptId) view.userMessage({ message_id: Number(promptId) });
     eventFailures = 0;
     clearEventWarnings(sid, epoch);
     armSilence();
@@ -16943,7 +17272,18 @@ async function attachEvents({ replaceOverdue = false } = {}) {
           view.finish("interrupted");
           let message = "turn failed";
           try { message = JSON.parse(block.payload).error || message; } catch (_) {}
+          // Keep the error at the recovered turn's location after its view is removed.
+          const before = view.box.nextElementSibling;
+          const promptId = view.userMessageId;
+          let prompt = view.box.previousElementSibling;
+          while (prompt && (prompt._historyUserMessageId === undefined
+            || (promptId != null && prompt._historyUserMessageId !== promptId))) prompt = prompt.previousElementSibling;
           const row = addMsg("err", message, "asst err");
+          if (before) view.box.parentNode.insertBefore(row, before);
+          row._replayErrorPrompt = {
+            id: promptId ?? prompt?._historyUserMessageId, key: prompt?.dataset.canonicalKey,
+            index: Number(prompt?.dataset.canonicalIndex),
+          };
           row.dataset.taskReset = "true";
           endedTurnPid = turnRunningPid;
           finished = true; eventStreamEnded = true; eventStreamFailed = true; eventFailures = 0; confirmPollSeq++;
@@ -18487,7 +18827,7 @@ async function send() {
   // session on screen (some other session's turn) is not this stream's to clear.
   updateExecutionModel({ kind: "field", name: "turnRunning", value: false }, sid, sendBase);
   if (wentStale && sid === sessionId && sendBase === executionBase()) {
-    box.remove();
+    removeDisplayedNode(box);
     // A watchdog or foreground resync must check /confirm after relinquishing
     // live ownership. That poll attaches replay for a running daemon turn;
     // otherwise the history follower reconciles whatever was persisted.
@@ -18499,7 +18839,7 @@ async function send() {
   // that session's transcript is rebuilt from history when it is opened, which
   // is where the finished reply lives. A box on screen stays, so the trace and
   // the reply remain readable without a reload.
-  if (sid !== sessionId) box.remove();
+  if (sid !== sessionId) removeDisplayedNode(box);
   else followOutput(finishFollow);
   loadInfo();
   loadSessions();

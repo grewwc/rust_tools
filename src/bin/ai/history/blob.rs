@@ -62,7 +62,16 @@ pub(in crate::ai) fn append_history_messages(path: &Path, messages: &[Message]) 
     let newline = NEWLINE.to_string();
     let mut records = Vec::with_capacity(messages.len());
     for message in messages {
-        let record = serde_json::to_string(message).map_err(|e| io::Error::other(e.to_string()))?;
+        let recorded = message
+            .reasoning_content
+            .as_deref()
+            .and_then(super::compress::decode_recorded_plaintext_reasoning);
+        let canonical = recorded.map(|recorded| Message {
+            reasoning_content: Some(recorded.reasoning),
+            ..message.clone()
+        });
+        let record = serde_json::to_string(canonical.as_ref().unwrap_or(message))
+            .map_err(|e| io::Error::other(e.to_string()))?;
         records.push(record);
     }
     let blob = format!("{}{}", records.join(&newline), newline);
@@ -88,6 +97,31 @@ pub(in crate::ai) fn append_history_messages_for_model(
         );
     }
     append_history_messages(path, messages)
+}
+
+#[cfg(test)]
+pub(in crate::ai) fn append_history_with_reasoning_source_for_test(
+    path: &Path,
+    messages: &[Message],
+    model: &str,
+) -> io::Result<()> {
+    let route = super::compress::plaintext_reasoning_route_for_test(model)
+        .expect("fixture model must have an upstream route");
+    let mut rows = messages.to_vec();
+    for message in &mut rows {
+        if message.role == "assistant"
+            && !super::has_runtime_message_metadata(message)
+            && let Some(reasoning) = message.reasoning_content.as_deref()
+            && !super::compress::is_persisted_reasoning_replay(reasoning)
+        {
+            message.reasoning_content = super::compress::record_plaintext_reasoning_with_source(
+                model,
+                Some(&route),
+                reasoning,
+            );
+        }
+    }
+    append_history_messages_for_model(path, &rows, model)
 }
 
 pub(in crate::ai) fn replace_history_messages(path: &Path, messages: &[Message]) -> io::Result<()> {

@@ -211,15 +211,18 @@ fn declared_model_keeps_raw_reasoning_and_builds_tagged_context_projection() {
         tool_call_id: None,
         reasoning_content: Some("GLM continuation state".to_string()),
     };
-    crate::ai::history::append_history_messages_for_model(
+    let mut result = Message::text("tool", "File contents");
+    result.tool_call_id = Some("call_glm_history".into());
+    let canonical = [assistant, result];
+    crate::ai::history::append_history_with_reasoning_source_for_test(
         &path,
-        std::slice::from_ref(&assistant),
+        &canonical,
         &replay_model,
     )
     .unwrap();
 
     let loaded = build_message_arr(10, &path).unwrap();
-    assert_eq!(loaded, vec![assistant]);
+    assert_eq!(loaded, canonical);
     let context =
         crate::ai::history::read_context_history_sqlite(&path, "reasoning-projection-test")
             .unwrap();
@@ -227,8 +230,7 @@ fn declared_model_keeps_raw_reasoning_and_builds_tagged_context_projection() {
         context.messages[0]
             .reasoning_content
             .as_deref()
-            .is_some_and(|reasoning| reasoning
-                .starts_with(crate::ai::history::compress::PERSISTED_REASONING_REPLAY_PREFIX)),
+            .is_some_and(crate::ai::history::compress::is_tool_reasoning_replay),
         "model continuation state must carry the source marker only in the rebuildable context projection"
     );
 

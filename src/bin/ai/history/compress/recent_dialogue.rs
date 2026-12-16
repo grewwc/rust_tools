@@ -73,10 +73,14 @@ impl RecentDialogue {
 fn answer_index(messages: &[Message], start: usize, end: usize, budget: usize) -> Option<usize> {
     let index = (start + 1..end).rev().find(|&i| is_answer(messages, i))?;
     let message = &messages[index];
+    // Request projection bills deferred answer reasoning when it decodes the marker.
     let replay_chars = message
         .reasoning_content
         .as_deref()
-        .filter(|reasoning| is_persisted_reasoning_replay(reasoning))
+        .filter(|reasoning| {
+            !reasoning.starts_with(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
+                && is_persisted_reasoning_replay(reasoning)
+        })
         .map_or(0, |reasoning| reasoning.chars().count());
     (value_len_chars(&message.content) + replay_chars <= budget).then_some(index)
 }

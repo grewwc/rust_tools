@@ -610,25 +610,167 @@ pub(in crate::ai) const PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS: usize
 /// an absolute ceiling still bounds a runaway single message.
 pub(in crate::ai) const PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_RECENT_MAX_CHARS: usize = 6_000;
 
-/// exact-replay continuation state exists only in the rebuildable context
-/// projection. The payload carries the originating model, so switching models
-/// never mistakes another provider's hidden state for the current model's resume
-/// state.
+/// Legacy markers are retained for compaction fixtures.
+#[cfg(test)]
 pub(in crate::ai) fn encode_reasoning_replay_state(model: &str, reasoning: &str) -> String {
-    format!(
-        "{PERSISTED_REASONING_REPLAY_PREFIX}{}",
-        serde_json::json!({ "model": model, "reasoning": reasoning })
-    )
+    encode_plaintext_reasoning_replay(PERSISTED_REASONING_REPLAY_PREFIX, model, None, reasoning)
 }
 
+pub(in crate::ai) fn encode_route_bound_reasoning(
+    model: &str,
+    route: &str,
+    has_tool_calls: bool,
+    reasoning: &str,
+) -> String {
+    let prefix = if has_tool_calls {
+        PERSISTED_REASONING_REPLAY_PREFIX
+    } else {
+        PERSISTED_ANSWER_REASONING_REPLAY_PREFIX
+    };
+    encode_plaintext_reasoning_replay(prefix, model, Some(route), reasoning)
+}
+
+// Snapshots retain the source route in this marker. The shared history budget
+// ignores it until request projection decodes it for eligible requests.
+pub(in crate::ai::history) const PERSISTED_ANSWER_REASONING_REPLAY_PREFIX: &str =
+    "\u{1e}aios:answer-reasoning-content-replay:v1\u{1f}";
+
+// Rebuilt history is shared across destinations. Defer its tool reasoning cost
+// to request projection, while live tool rounds retain their existing budget.
+pub(in crate::ai::history) const PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX: &str =
+    "\u{1e}aios:reasoning-content-replay:v2\u{1f}";
+
+pub(in crate::ai::history) fn is_deferred_plaintext_reasoning(reasoning: &str) -> bool {
+    reasoning.starts_with(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
+        || reasoning.starts_with(PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX)
+}
+
+pub(in crate::ai) fn is_tool_reasoning_replay(reasoning: &str) -> bool {
+    reasoning.starts_with(PERSISTED_REASONING_REPLAY_PREFIX)
+        || reasoning.starts_with(PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX)
+}
+
+// Carries per-message provenance from the driver to the canonical writer,
+// which stores the original text and its route in separate columns.
+const RECORDED_PLAINTEXT_REASONING_PREFIX: &str =
+    "\u{1e}aios:recorded-plaintext-reasoning:v1\u{1f}";
+
+pub(in crate::ai) fn record_plaintext_reasoning_with_source(
+    model: &str,
+    route: Option<&str>,
+    reasoning: &str,
+) -> Option<String> {
+    if reasoning.is_empty() {
+        return None;
+    }
+    Some(match route {
+        Some(route) => encode_plaintext_reasoning_replay(
+            RECORDED_PLAINTEXT_REASONING_PREFIX,
+            model,
+            Some(route),
+            reasoning,
+        ),
+        None => reasoning.to_owned(),
+    })
+}
+
+#[derive(serde::Deserialize)]
+pub(in crate::ai::history) struct RecordedPlaintextReasoning {
+    pub(in crate::ai::history) model: String,
+    pub(in crate::ai::history) route: String,
+    pub(in crate::ai::history) reasoning: String,
+}
+
+pub(in crate::ai::history) fn decode_recorded_plaintext_reasoning(
+    encoded: &str,
+) -> Option<RecordedPlaintextReasoning> {
+    serde_json::from_str(encoded.strip_prefix(RECORDED_PLAINTEXT_REASONING_PREFIX)?).ok()
+}
+
+fn encode_plaintext_reasoning_replay(
+    prefix: &str,
+    model: &str,
+    route: Option<&str>,
+    reasoning: &str,
+) -> String {
+    let mut payload = serde_json::json!({ "model": model, "reasoning": reasoning });
+    if let Some(route) = route {
+        payload["route"] = Value::String(route.to_owned());
+    }
+    format!("{prefix}{payload}")
+}
+
+#[derive(Clone, Copy, Default)]
+enum PlaintextReasoningReplay<'a> {
+    #[default]
+    Disabled,
+    #[cfg(test)]
+    ToolCalls(&'a str, &'a str),
+    AllAssistant(&'a str, &'a str),
+}
+
+impl<'a> PlaintextReasoningReplay<'a> {
+    fn for_source(model: &'a str, route: Option<&'a str>) -> Self {
+        // Replay policy is evaluated for the destination on each request.
+        // Snapshot rebuilds must preserve provenance through registry changes.
+        route.map_or(Self::Disabled, |route| Self::AllAssistant(model, route))
+    }
+
+    fn encode(self, has_tool_calls: bool, reasoning: &str) -> Option<String> {
+        match self {
+            #[cfg(test)]
+            Self::ToolCalls(model, route) if has_tool_calls => {
+                Some(encode_route_bound_reasoning(model, route, true, reasoning))
+            }
+            Self::AllAssistant(model, route) => Some(encode_plaintext_reasoning_replay(
+                if has_tool_calls {
+                    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX
+                } else {
+                    PERSISTED_ANSWER_REASONING_REPLAY_PREFIX
+                },
+                model,
+                Some(route),
+                reasoning,
+            )),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(in crate::ai) fn decode_reasoning_replay_for_model(
     model: &str,
     encoded: &str,
 ) -> Option<String> {
-    let payload = encoded.strip_prefix(PERSISTED_REASONING_REPLAY_PREFIX)?;
+    let route = plaintext_reasoning_route_for_test(model)?;
+    decode_reasoning_replay_for_request(model, Some(&route), encoded)
+}
+
+#[cfg(test)]
+pub(in crate::ai) fn plaintext_reasoning_route_for_test(model: &str) -> Option<String> {
+    crate::ai::models::plaintext_reasoning_route(
+        &crate::ai::models::request_model_name(model),
+        &crate::ai::models::endpoint_for_model(model, ""),
+    )
+}
+
+pub(in crate::ai) fn decode_reasoning_replay_for_request(
+    model: &str,
+    route: Option<&str>,
+    encoded: &str,
+) -> Option<String> {
+    let payload = encoded
+        .strip_prefix(PERSISTED_REASONING_REPLAY_PREFIX)
+        .or_else(|| encoded.strip_prefix(PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX))
+        .or_else(|| encoded.strip_prefix(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX))?;
     let payload: Value = serde_json::from_str(payload).ok()?;
-    (payload.get("model")?.as_str()? == model)
-        .then(|| payload.get("reasoning")?.as_str().map(str::to_owned))?
+    let source_model = payload.get("model")?.as_str()?;
+    if payload.get("route")?.as_str()? != route?
+        || !crate::ai::model_names::same_replay_model(source_model, model)
+    {
+        return None;
+    }
+    Some(payload.get("reasoning")?.as_str()?.to_owned())
 }
 
 /// Replay prefix for encrypted reasoning under the Responses protocol. Kept
@@ -641,15 +783,12 @@ pub(in crate::ai) fn decode_reasoning_replay_for_model(
 pub(in crate::ai) const PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX: &str =
     "\u{1e}aios:reasoning-encrypted-replay:v1\u{1f}";
 
-/// Whether this reasoning payload is persisted replay continuation state that
-/// must stay byte-for-byte intact: exact plaintext replay
-/// (`PERSISTED_REASONING_REPLAY_PREFIX`) or encrypted Responses replay
-/// (`PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX`). Compaction/truncation layers
-/// use this to exclude replay state from trimming — truncating the JSON payload
-/// while keeping the marker would break request-side decoding, and dropping it
-/// would silently lose cross-turn continuation.
+/// Whether this reasoning payload is persisted replay state. Compaction and
+/// truncation keep marked plaintext and encrypted payloads intact so the
+/// request layer can recover the original provider data.
 pub(in crate::ai) fn is_persisted_reasoning_replay(reasoning: &str) -> bool {
-    reasoning.starts_with(PERSISTED_REASONING_REPLAY_PREFIX)
+    is_tool_reasoning_replay(reasoning)
+        || reasoning.starts_with(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
         || reasoning.starts_with(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX)
 }
 
@@ -756,20 +895,24 @@ pub(in crate::ai) fn dedup_reasoning_items_by_id(items: &mut Vec<Value>) {
     *items = deduped;
 }
 
+#[cfg(test)]
 pub(in crate::ai) fn sanitize_message_for_persisted_history_inner(
     message: &Message,
-    replay_source_model: Option<&str>,
+    replay_source: (&str, &str),
 ) -> Message {
-    sanitize_owned_message_for_persisted_history(message.clone(), replay_source_model)
+    sanitize_owned_message_for_persisted_history(
+        message.clone(),
+        PlaintextReasoningReplay::ToolCalls(replay_source.0, replay_source.1),
+    )
 }
 
 fn sanitize_owned_message_for_persisted_history(
     mut sanitized: Message,
-    replay_source_model: Option<&str>,
+    replay: PlaintextReasoningReplay<'_>,
 ) -> Message {
     sanitize_owned_message_with_narration_cap(
         &mut sanitized,
-        replay_source_model,
+        replay,
         PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS,
     );
     sanitized
@@ -777,14 +920,17 @@ fn sanitize_owned_message_for_persisted_history(
 
 fn sanitize_owned_message_with_narration_cap(
     sanitized: &mut Message,
-    replay_source_model: Option<&str>,
+    replay: PlaintextReasoningReplay<'_>,
     narration_cap_chars: usize,
 ) {
-    // Derived assistant provenance lives in the reasoning field but must
-    // survive projection rebuilds. Only request normalization clears it.
-    if sanitized.role != "assistant"
-        || crate::ai::history::is_runtime_derived_assistant_message(&sanitized)
-    {
+    if sanitized.role != "assistant" {
+        return;
+    }
+    // Request diagnostics are display-only. Other runtime provenance can be
+    // needed by request normalization and must never become a replay marker.
+    if crate::ai::history::request_error_detail(sanitized).is_some() {
+        sanitized.reasoning_content = None;
+    } else if crate::ai::history::has_runtime_message_metadata(sanitized) {
         return;
     }
 
@@ -796,11 +942,11 @@ fn sanitize_owned_message_with_narration_cap(
     //   can use it as a checkpoint. If no narration was emitted, the folder
     //   reconstructs tool activity from calls instead of copying hidden reasoning.
     //
-    if sanitized
+    let has_tool_calls = sanitized
         .tool_calls
         .as_ref()
-        .is_some_and(|tool_calls| !tool_calls.is_empty())
-    {
+        .is_some_and(|tool_calls| !tool_calls.is_empty());
+    if has_tool_calls {
         let capped = match &sanitized.content {
             Value::Null => String::new(),
             Value::String(text) => truncate_head_tail_marked(text, narration_cap_chars),
@@ -808,52 +954,81 @@ fn sanitize_owned_message_with_narration_cap(
         };
         sanitized.content = Value::String(capped);
     }
-    let has_tool_calls = sanitized
-        .tool_calls
-        .as_ref()
-        .is_some_and(|tool_calls| !tool_calls.is_empty());
-    if has_tool_calls {
-        if let Some(reasoning) = sanitized.reasoning_content.as_mut() {
-            if is_persisted_reasoning_replay(reasoning) {
-                // Already a continuation state carrying the internal marker (exact
-                // plaintext / responses encrypted); stay idempotent.
-            } else if let Some(model) = replay_source_model {
-                *reasoning = encode_reasoning_replay_state(model, reasoning);
-            } else {
+    if let Some(reasoning) = sanitized.reasoning_content.as_deref() {
+        if is_persisted_reasoning_replay(reasoning) {
+            if !has_tool_calls && is_tool_reasoning_replay(reasoning) {
                 sanitized.reasoning_content = None;
             }
+        } else {
+            sanitized.reasoning_content = replay.encode(has_tool_calls, reasoning);
         }
-    } else if !sanitized
-        .reasoning_content
-        .as_deref()
-        .is_some_and(|reasoning| reasoning.starts_with(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX))
-    {
-        sanitized.reasoning_content = None;
     }
 }
 
-/// Rows read back from canonical history, each with its recorded source model.
+/// Rows read back from canonical history, with per-row reasoning provenance.
 /// Sanitized with the recent-window narration policy: the tail tool groups keep
 /// their narration up to the recent cap, older ones the tight cap.
 pub(in crate::ai) fn sanitize_projected_canonical_rows(
-    rows: Vec<(Message, Option<String>)>,
+    mut rows: Vec<(Message, Option<String>, Option<String>)>,
 ) -> Vec<Message> {
+    for index in 0..rows.len() {
+        let (head, tail) = rows.split_at_mut(index + 1);
+        let message = &mut head[index].0;
+        let Some(calls) = message
+            .tool_calls
+            .as_deref()
+            .filter(|calls| message.role == "assistant" && !calls.is_empty())
+        else {
+            continue;
+        };
+        // Request normalization pairs only consecutive tool results with a
+        // valid function and identical ID. Prefix locators are hoisted out of
+        // the body when the request's system prompt is assembled.
+        let has_matching_result = tail
+            .iter()
+            .map(|(message, _, _)| message)
+            .filter(|message| {
+                !crate::ai::history::is_retired_change_set_metadata(message)
+                    && !crate::ai::history::is_request_checkpoint_marker(message)
+                    && !crate::ai::history::is_query_memory_index_note(message)
+            })
+            .take_while(|message| message.role == "tool")
+            .filter_map(|message| message.tool_call_id.as_deref())
+            .any(|id| {
+                calls
+                    .iter()
+                    .any(|call| call.id == id && call.has_valid_replay_function_name())
+            });
+        if !has_matching_result {
+            if message.content_is_effectively_empty() {
+                // Leave the boundary for request repair so orphan results
+                // cannot attach to a preceding call batch.
+                message.reasoning_content = None;
+            } else {
+                // Keep the visible answer uncapped and classify its reasoning
+                // under the answer replay policy before billing or compaction.
+                message.tool_calls = None;
+            }
+        }
+    }
     // Borrowing pass: the protected window is computed without cloning the
     // row bodies (tool results can be large). Members include the assistant
     // anchor, which is the message carrying the narration.
     let protected = super::tool_groups::recent_tool_group_member_indices_from(
-        rows.iter().map(|(message, _)| message),
+        rows.iter().map(|(message, _, _)| message),
         super::KEEP_RECENT_TOOL_GROUPS,
     );
     rows.into_iter()
         .enumerate()
-        .map(|(index, (mut message, source_model))| {
-            let replay_source_model = source_model
+        .map(|(index, (mut message, source_model, source_route))| {
+            let replay = source_model
                 .as_deref()
-                .filter(|model| crate::ai::models::reasoning_content_replay_enabled(model));
+                .filter(|_| message.role == "assistant" && message.reasoning_content.is_some())
+                .map(|model| PlaintextReasoningReplay::for_source(model, source_route.as_deref()))
+                .unwrap_or_default();
             sanitize_owned_message_with_narration_cap(
                 &mut message,
-                replay_source_model,
+                replay,
                 narration_cap_for(&protected, index),
             );
             message
@@ -870,20 +1045,29 @@ fn narration_cap_for(protected: &rustc_hash::FxHashSet<usize>, index: usize) -> 
 }
 
 pub(in crate::ai) fn sanitize_message_for_persisted_history(message: &Message) -> Message {
-    sanitize_message_for_persisted_history_inner(message, None)
+    sanitize_owned_message_for_persisted_history(message.clone(), PlaintextReasoningReplay::Disabled)
 }
 
-/// Build the persisted projection according to the model protocol. Only models
-/// that explicitly declare they need verbatim replay keep hidden reasoning for
-/// tool-call assistant messages. Encrypted continuation markers also survive
-/// on plain final answers; unmarked final-answer reasoning is dropped.
+/// Build test fixtures for sources that advertise plaintext replay. Canonical
+/// rebuilds instead use the recorded route regardless of current policy.
+#[cfg(test)]
 pub(in crate::ai) fn sanitize_message_for_persisted_history_for_model(
     model: &str,
     message: &Message,
 ) -> Message {
-    let replay_source_model =
-        crate::ai::models::reasoning_content_replay_enabled(model).then_some(model);
-    sanitize_message_for_persisted_history_inner(message, replay_source_model)
+    let endpoint = crate::ai::models::endpoint_for_model(model, "");
+    let policy = crate::ai::models::reasoning_replay_policy(model, &endpoint);
+    let route = plaintext_reasoning_route_for_test(model);
+    let replay = match route.as_deref() {
+        Some(route) if policy.answer_replay_with_thinking_and_tools => {
+            PlaintextReasoningReplay::AllAssistant(model, route)
+        }
+        Some(route) if policy.tool_call_replay.enabled(true) => {
+            PlaintextReasoningReplay::ToolCalls(model, route)
+        }
+        _ => PlaintextReasoningReplay::Disabled,
+    };
+    sanitize_owned_message_for_persisted_history(message.clone(), replay)
 }
 
 /// Model-facing sanitize with an explicit narration cap.
@@ -892,17 +1076,14 @@ pub(in crate::ai) fn sanitize_message_for_persisted_history_for_model(
 /// wide cap and tightens it later, once the group leaves the recent window
 /// ([`tighten_narration_outside_recent_window`]); the persisted copy always
 /// uses the tight cap.
-pub(in crate::ai) fn sanitize_message_for_persisted_history_for_model_with_narration_cap(
-    model: &str,
+pub(in crate::ai) fn sanitize_message_for_persisted_history_with_narration_cap(
     message: &Message,
     narration_cap_chars: usize,
 ) -> Message {
-    let replay_source_model =
-        crate::ai::models::reasoning_content_replay_enabled(model).then_some(model);
     let mut sanitized = message.clone();
     sanitize_owned_message_with_narration_cap(
         &mut sanitized,
-        replay_source_model,
+        PlaintextReasoningReplay::Disabled,
         narration_cap_chars,
     );
     sanitized
@@ -956,14 +1137,7 @@ pub(in crate::ai) fn sanitize_persisted_history_messages(messages: Vec<Message>)
         // history, imported files, and bare reasoning from other models are still
         // dropped per the original policy.
         .map(|message| {
-            let preserve = message
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|reasoning| is_persisted_reasoning_replay(reasoning));
-            sanitize_owned_message_for_persisted_history(
-                message,
-                preserve.then_some("already-tagged"),
-            )
+            sanitize_owned_message_for_persisted_history(message, PlaintextReasoningReplay::Disabled)
         })
         .collect()
 }
@@ -1087,6 +1261,33 @@ mod tests {
     }
 
     #[test]
+    fn plain_answer_replay_stays_out_of_history_summary_input() {
+        let model = "synthetic-deepseek";
+        let route = plaintext_reasoning_route_for_test(model).unwrap();
+        let mut answer = message("assistant", "Visible answer");
+        answer.reasoning_content = Some("provider-only reasoning".into());
+        sanitize_owned_message_with_narration_cap(
+            &mut answer,
+            PlaintextReasoningReplay::AllAssistant(model, &route),
+            PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS,
+        );
+        let projected = sanitize_persisted_history_messages(vec![answer]);
+        let encoded = projected[0]
+            .reasoning_content
+            .as_deref()
+            .expect("answer replay must survive snapshot sanitization");
+        assert_eq!(
+            decode_reasoning_replay_for_model(model, encoded).as_deref(),
+            Some("provider-only reasoning")
+        );
+
+        let summary = super::super::summary_input::build_summary_history_input(&projected, 1_000);
+        assert!(summary.contains("Visible answer"));
+        assert!(!summary.contains("provider-only reasoning"));
+        assert!(!summary.contains(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX));
+    }
+
+    #[test]
     fn plain_encrypted_reasoning_marker_survives_persist_sanitize() {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
@@ -1180,7 +1381,7 @@ mod tests {
             .as_ptr();
         let replay_pointer = assistant.reasoning_content.as_ref().unwrap().as_ptr();
         let expected =
-            sanitize_message_for_persisted_history_inner(&assistant, Some("already-tagged"));
+            sanitize_message_for_persisted_history_inner(&assistant, ("already-tagged", "route"));
         let sanitized = sanitize_persisted_history_messages(vec![assistant]);
         assert_eq!(sanitized, vec![expected]);
         // Capped narration keeps both ends and marks the elision, so the model
@@ -1229,7 +1430,10 @@ mod tests {
             messages.push(result);
         }
         let sanitized = sanitize_projected_canonical_rows(
-            messages.into_iter().map(|message| (message, None)).collect(),
+            messages
+                .into_iter()
+                .map(|message| (message, None, None))
+                .collect(),
         );
         let newest = sanitized[sanitized.len() - 2].content.as_str().unwrap();
         assert!(newest.chars().count() > PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_MAX_CHARS);

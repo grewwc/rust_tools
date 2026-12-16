@@ -39,6 +39,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::ai::types::App;
 use aios_kernel::flock::is_sqlite_path;
+#[cfg(test)]
+pub(in crate::ai) use blob::append_history_with_reasoning_source_for_test;
 #[allow(unused_imports)]
 pub(in crate::ai) use blob::{
     append_history, append_history_messages, append_history_messages_for_model, build_message_arr,
@@ -350,12 +352,12 @@ pub(in crate::ai) use types::{
     CODE_INSPECTION_MEMORY_PREFIX, COLON, CURRENT_USER_INPUT_CLOSE, CURRENT_USER_INPUT_OPEN,
     MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage, ToolExecutionOutcome,
     attach_request_reminder, clear_runtime_message_metadata, has_runtime_message_metadata,
-    is_code_inspection_memory_text, is_retired_change_set_metadata,
-    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message, is_side_note_message,
-    is_user_input_message, last_real_user_index, prepend_request_reminder,
-    redact_inline_image_data, request_error_detail, request_error_message, request_reminder,
-    runtime_derived_assistant_message, runtime_synthetic_user_message, user_input_turn_count,
-    wrap_current_user_input,
+    is_code_inspection_memory_text, is_query_memory_index_note, is_request_checkpoint_marker,
+    is_retired_change_set_metadata, is_runtime_derived_assistant_message,
+    is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
+    last_real_user_index, prepend_request_reminder, redact_inline_image_data, request_error_detail,
+    request_error_message, request_reminder, runtime_derived_assistant_message,
+    runtime_synthetic_user_message, user_input_turn_count, wrap_current_user_input,
 };
 
 pub(in crate::ai) const ROLE_SYSTEM: &str = types::ROLE_SYSTEM;
@@ -878,7 +880,16 @@ fn context_projection_fingerprint(
     // v44: cross-session source locators require a verified tool-call binding.
     // v45: reclaimed session snapshots retain source locators and summaries
     // count those locators when reporting budget omissions.
-    const PROJECTION_VERSION: u8 = 45;
+    // v46: source-tagged answer reasoning is billed at request replay.
+    // v47: recent-answer protection excludes deferred reasoning replay.
+    // v48: unmatched assistant tool calls no longer turn visible answers into tool state.
+    // v49: any Chat Completions model declaring exact replay keeps source-tagged
+    // answer reasoning (DashScope/Volcano/GLM included), not just DeepSeek dialect routes.
+    // v50: plaintext reasoning requires a recorded upstream model and endpoint.
+    // v51: restore legacy official DeepSeek tool reasoning after SQLite upgrades.
+    // v52: discard inferred DeepSeek routes and rebuild eligible tool reasoning.
+    // v53: keep recorded routes independent of registry policy and defer tool reasoning billing.
+    const PROJECTION_VERSION: u8 = 53;
     projection_cache_key(
         PROJECTION_VERSION,
         history_max_chars,
@@ -1640,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_cache_key_is_versioned_and_v45_never_reuses_older_snapshots() {
+    fn projection_cache_key_is_versioned_and_never_reuses_older_snapshots() {
         let params = (
             8_000usize,
             2usize,
@@ -1669,14 +1680,34 @@ mod tests {
         let v42_key = projection_cache_key(42, params.0, params.1, params.2, params.3);
         let v43_key = projection_cache_key(43, params.0, params.1, params.2, params.3);
         let v44_key = projection_cache_key(44, params.0, params.1, params.2, params.3);
-        // The live fingerprint must rebuild cross-session evidence from canonical history.
-        // Updating the live version literal is a deliberate tripwire for the
-        // next projection-strategy change.
+        let v45_key = projection_cache_key(45, params.0, params.1, params.2, params.3);
+        let v46_key = projection_cache_key(46, params.0, params.1, params.2, params.3);
+        let v47_key = projection_cache_key(47, params.0, params.1, params.2, params.3);
+        // Pin the live version so projection strategy changes invalidate older snapshots.
         let live = context_projection_fingerprint(params.0, params.1, params.2, params.3);
         assert_eq!(
             live,
-            projection_cache_key(45, params.0, params.1, params.2, params.3)
+            projection_cache_key(52, params.0, params.1, params.2, params.3)
         );
+        assert_ne!(
+            live,
+            projection_cache_key(51, params.0, params.1, params.2, params.3)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(50, params.0, params.1, params.2, params.3)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(49, params.0, params.1, params.2, params.3)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(48, params.0, params.1, params.2, params.3)
+        );
+        assert_ne!(live, v47_key);
+        assert_ne!(live, v46_key);
+        assert_ne!(live, v45_key);
         assert_ne!(live, v42_key);
         assert_ne!(live, v43_key);
         assert_ne!(live, v44_key);
@@ -1724,6 +1755,202 @@ mod tests {
             live,
             projection_cache_key(41, params.0, params.1, params.2, params.3)
         );
+    }
+
+    #[test]
+    fn persisted_v45_projection_rebuilds_deepseek_answer_reasoning() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let model = &crate::ai::model_names::all()
+            .iter()
+            .find(|entry| crate::ai::models::supports_answer_reasoning_replay(&entry.key))
+            .expect("registry must contain an answer replay model")
+            .key;
+        let dir = std::env::temp_dir().join(format!("v45-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_file = dir.join("history.sqlite");
+        let (max_chars, keep_last, summary_chars) = (1_000, 8, 0);
+        let messages = [
+            Message::text("user", "Question"),
+            Message::text("assistant", "Visible answer"),
+        ];
+        let mut canonical = messages.clone();
+        let reasoning = "Exact answer reasoning.\n".repeat(1_000);
+        canonical[1].reasoning_content = Some(reasoning.clone());
+        append_history_with_reasoning_source_for_test(&history_file, &canonical, model).unwrap();
+
+        let v45 = projection_cache_key(45, max_chars, keep_last, summary_chars, None);
+        let initial = sqlite::read_context_history_sqlite(&history_file, &v45).unwrap();
+        assert!(
+            sqlite::write_context_snapshot_sqlite(
+                &history_file,
+                &messages,
+                initial.source_message_id,
+                initial.canonical_generation,
+                &v45,
+            )
+            .unwrap()
+        );
+        let stale = sqlite::read_context_history_sqlite(&history_file, &v45).unwrap();
+        assert!(stale.snapshot_is_current);
+        assert_eq!(stale.messages, messages);
+
+        let fingerprint = context_projection_fingerprint(max_chars, keep_last, summary_chars, None);
+        let preflight_fits = || {
+            sqlite::context_projection_within_compaction_limits_sqlite(
+                &history_file,
+                &fingerprint,
+                max_chars,
+                keep_last,
+                compress::compressed_tool_evidence_inline_chars_limit(),
+            )
+            .unwrap()
+        };
+        assert!(
+            preflight_fits(),
+            "the canonical answer fits the shared budget"
+        );
+        let (rebuilt, basis) = build_context_history_with_snapshot_basis(
+            0,
+            &history_file,
+            max_chars,
+            keep_last,
+            summary_chars,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(rebuilt.budget_met());
+        let marker = rebuilt.messages[1].reasoning_content.as_deref().unwrap();
+        assert_eq!(
+            compress::decode_reasoning_replay_for_model(model, marker).as_deref(),
+            Some(reasoning.as_str())
+        );
+        assert!(
+            persist_context_snapshot_from_basis(&history_file, &rebuilt.messages, &basis.unwrap())
+                .unwrap()
+        );
+        assert!(preflight_fits(), "the saved marker fits the shared budget");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn persisted_v47_projection_rebuilds_unmatched_deepseek_calls_as_answers() {
+        use crate::ai::types::{FunctionCall, ToolCall};
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let model = &crate::ai::model_names::all()
+            .iter()
+            .find(|entry| crate::ai::models::supports_answer_reasoning_replay(&entry.key))
+            .expect("registry must contain an answer replay model")
+            .key;
+        let dir = std::env::temp_dir().join(format!("v47-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_file = dir.join("history.sqlite");
+        let (max_chars, keep_last, summary_chars) = (64_000, 8, 0);
+        let answer = "Visible explanation. ".repeat(90);
+        let reasoning = "Exact hidden reasoning.\n".repeat(360);
+        let mut unrelated = Message::text("tool", "An unmatched result remains as evidence.");
+        unrelated.tool_call_id = Some("unrelated".into());
+        let mut canonical = vec![
+            Message::text("system", "p".repeat(61_000)),
+            Message::text("user", "Question"),
+            Message::text("assistant", &answer),
+            unrelated,
+            Message::text("user", "Follow-up"),
+        ];
+        let baseline = compress_messages_for_context_with_outcome(
+            canonical.clone(),
+            max_chars,
+            keep_last,
+            summary_chars,
+            None,
+            None,
+        );
+        canonical[2].tool_calls = Some(vec![ToolCall {
+            id: "missing".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        }]);
+        canonical[2].reasoning_content = Some(reasoning.clone());
+        append_history_with_reasoning_source_for_test(&history_file, &canonical, model).unwrap();
+
+        let stale_fingerprint = projection_cache_key(47, max_chars, keep_last, summary_chars, None);
+        let initial =
+            sqlite::read_context_history_sqlite(&history_file, &stale_fingerprint).unwrap();
+        let mut stale_messages = canonical.clone();
+        stale_messages[2].reasoning_content =
+            Some(compress::encode_reasoning_replay_state(model, &reasoning));
+        assert!(
+            sqlite::write_context_snapshot_sqlite(
+                &history_file,
+                &stale_messages,
+                initial.source_message_id,
+                initial.canonical_generation,
+                &stale_fingerprint,
+            )
+            .unwrap()
+        );
+
+        let (rebuilt, basis) = build_context_history_with_snapshot_basis(
+            0,
+            &history_file,
+            max_chars,
+            keep_last,
+            summary_chars,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.before_chars, baseline.before_chars);
+        assert_eq!(rebuilt.after_chars, baseline.after_chars);
+        assert!(rebuilt.budget_met());
+        let projected = &rebuilt.messages[2];
+        assert_eq!(projected.content.as_str(), Some(answer.as_str()));
+        assert!(projected.tool_calls.is_none());
+        assert_eq!(rebuilt.messages[3], baseline.messages[3]);
+        assert!(
+            projected
+                .reasoning_content
+                .as_deref()
+                .unwrap()
+                .starts_with(compress::PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
+        );
+
+        let fingerprint = context_projection_fingerprint(max_chars, keep_last, summary_chars, None);
+        let preflight_fits = || {
+            sqlite::context_projection_within_compaction_limits_sqlite(
+                &history_file,
+                &fingerprint,
+                max_chars,
+                keep_last,
+                compress::compressed_tool_evidence_inline_chars_limit(),
+            )
+            .unwrap()
+        };
+        assert!(
+            preflight_fits(),
+            "the canonical projection fits the history budget"
+        );
+        assert!(
+            persist_context_snapshot_from_basis(&history_file, &rebuilt.messages, &basis.unwrap())
+                .unwrap()
+        );
+        assert!(
+            preflight_fits(),
+            "the saved projection fits the history budget"
+        );
+        assert_eq!(
+            build_message_arr(usize::MAX, &history_file).unwrap(),
+            canonical
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2364,7 +2591,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sqlite_preflight_counts_reasoning_replay_wrapper_in_canonical_tail() {
+    async fn sqlite_preflight_defers_recorded_tool_reasoning_in_canonical_tail() {
         let (mut app, messages, overflow_dir) = boundary_compaction_fixture("replay-preflight");
         app.config.history_max_chars = 0;
         let fingerprint = context_projection_fingerprint(
@@ -2409,9 +2636,12 @@ mod tests {
             tool_call_id: None,
             reasoning_content: Some("inspect the file before editing".to_string()),
         };
-        append_history_messages_for_model(
+        let mut result = Message::text("tool", "File contents");
+        result.tool_call_id = Some("call-replay".into());
+        let canonical_tail = [replay_message, result];
+        append_history_with_reasoning_source_for_test(
             &app.session_history_file,
-            std::slice::from_ref(&replay_message),
+            &canonical_tail,
             &replay_model,
         )
         .unwrap();
@@ -2436,25 +2666,25 @@ mod tests {
                     .map(|reasoning| reasoning.chars().count())
                     .unwrap_or_default()
         };
-        let raw_stored_chars = messages
-            .iter()
-            .chain(std::iter::once(&replay_message))
-            .map(stored_field_chars)
-            .sum::<usize>();
+        let mut tool_call_without_reasoning = canonical_tail[0].clone();
+        tool_call_without_reasoning.reasoning_content = None;
+        let visible_stored_chars = messages.iter().map(stored_field_chars).sum::<usize>()
+            + stored_field_chars(&tool_call_without_reasoning)
+            + stored_field_chars(&canonical_tail[1]);
         assert!(
-            messages_total_chars_pub(&exact.messages) > raw_stored_chars,
-            "the model-bound replay wrapper must be the difference that crosses this budget"
+            messages_total_chars_pub(&exact.messages) <= visible_stored_chars,
+            "stored tool reasoning is only billed after destination replay"
         );
         assert!(
-            !sqlite::context_projection_within_compaction_limits_sqlite(
+            sqlite::context_projection_within_compaction_limits_sqlite(
                 &app.session_history_file,
                 &fingerprint,
-                raw_stored_chars,
+                visible_stored_chars,
                 MAX_HISTORY_TURNS,
                 compress::compressed_tool_evidence_inline_chars_limit(),
             )
             .unwrap(),
-            "the SQL preflight must not skip an exact path whose replay wrapper crosses the budget"
+            "the SQL preflight must defer tool reasoning even when stored text crosses the budget"
         );
         assert!(
             sqlite::context_projection_within_compaction_limits_sqlite(

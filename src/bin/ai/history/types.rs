@@ -64,7 +64,7 @@ const SCHEDULER_NOTICE_ORIGIN: &str = "runtime-origin:scheduler-notice:v1:";
 
 /// Runtime-derived assistant context is request scaffolding, not a model answer.
 /// The marker is cleared before provider serialization.
-const RUNTIME_DERIVED_ASSISTANT_ORIGIN: &str = "runtime-origin:derived-assistant:v1";
+pub(super) const RUNTIME_DERIVED_ASSISTANT_ORIGIN: &str = "runtime-origin:derived-assistant:v1";
 
 /// Runtime-authored fold provenance; persisted but never sent to a provider.
 pub(super) const FOLDED_TOOL_ORIGIN: &str = "runtime-origin:folded-tool-evidence:v1:";
@@ -339,6 +339,16 @@ impl Message {
         }
     }
 
+    pub(in crate::ai) fn content_is_effectively_empty(&self) -> bool {
+        match &self.content {
+            Value::Null => true,
+            Value::String(text) => text.trim().is_empty(),
+            Value::Array(items) => items.is_empty(),
+            Value::Object(map) => map.is_empty(),
+            Value::Bool(_) | Value::Number(_) => false,
+        }
+    }
+
     pub(in crate::ai) fn scheduler_notice(content: Value) -> Self {
         Self {
             role: ROLE_INTERNAL_NOTE.to_owned(),
@@ -444,6 +454,25 @@ pub(in crate::ai) fn redact_inline_image_data(content: &mut Value) {
 
 pub(crate) fn is_internal_note_role(role: &str) -> bool {
     role == ROLE_INTERNAL_NOTE
+}
+
+/// Checkpoint locators are projected in the request prefix when a system
+/// prompt is present. The role check keeps authored text in the body.
+pub(in crate::ai) fn is_request_checkpoint_marker(message: &Message) -> bool {
+    is_internal_note_role(&message.role)
+        && message
+            .content
+            .as_str()
+            .is_some_and(|text| text.trim_start().starts_with("[context_checkpoint "))
+}
+
+/// The runtime's hierarchy index is carried in the prefix without truncation.
+pub(in crate::ai) fn is_query_memory_index_note(message: &Message) -> bool {
+    is_internal_note_role(&message.role)
+        && message.content.as_str().is_some_and(|text| {
+            text.trim_start()
+                .starts_with(super::compress::QUERY_MEMORY_INDEX_PREFIX)
+        })
 }
 
 pub(crate) fn is_system_like_role(role: &str) -> bool {

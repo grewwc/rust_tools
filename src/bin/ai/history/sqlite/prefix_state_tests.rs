@@ -528,7 +528,17 @@ fn b2_prefix_state_policy_mismatch_keeps_physical_cas_token() {
             .unwrap(),
         migrations::HISTORY_SCHEMA_VERSION
     );
-    assert_eq!(migrations::HISTORY_SCHEMA_VERSION, 5);
+    assert_eq!(migrations::HISTORY_SCHEMA_VERSION, 8);
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('messages')
+             WHERE name IN ('reasoning_source_route', 'legacy_tool_reasoning_replay')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap(),
+        2
+    );
     assert_eq!(
         conn.query_row(
             "SELECT COUNT(*) FROM pragma_table_info('context_snapshot')

@@ -477,13 +477,15 @@ fn prefix_cert_request_nonplain_tail_and_budget_overflow_run_full_pipeline() {
         "fixture-model",
         "Retained reasoning.",
     ));
+    let mut result = message("tool", "Retained file contents.");
+    result.tool_call_id = Some("read-tail".into());
     let mut structured = message("user", "");
     structured.content = json!([{"type": "text", "text": "Structured continuation."}]);
     let oversized = message("assistant", &"x".repeat(config.max_chars + 1));
-    for tail in [reasoning, structured, oversized] {
+    for tail in [vec![reasoning, result], vec![structured], vec![oversized]] {
         let fixture = Fixture::new();
         fixture.snapshot(&plain_prefix(), &config);
-        append_history_messages(&fixture.path, &[tail]).unwrap();
+        append_history_messages(&fixture.path, &tail).unwrap();
         let _ = assert_full_fallback(&fixture, &config);
     }
 }

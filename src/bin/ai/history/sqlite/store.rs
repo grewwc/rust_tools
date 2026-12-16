@@ -335,11 +335,26 @@ fn insert_messages(
     let mut stmt = conn
         .prepare(
             "INSERT INTO messages
-                (role, content, tool_calls, tool_call_id, reasoning_content, source_model)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (role, content, tool_calls, tool_call_id, reasoning_content, source_model,
+                 reasoning_source_route)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
     for message in messages {
+        let reasoning = message.reasoning_content.as_deref();
+        let recorded = if message.role == "assistant" && source_model.is_some() {
+            reasoning.and_then(super::super::compress::decode_recorded_plaintext_reasoning)
+        } else {
+            None
+        };
+        let (reasoning, source_model, source_route) = match recorded.as_ref() {
+            Some(recorded) => (
+                Some(recorded.reasoning.as_str()),
+                Some(recorded.model.as_str()),
+                Some(recorded.route.as_str()),
+            ),
+            None => (reasoning, source_model, None),
+        };
         let content =
             serde_json::to_string(&message.content).map_err(|e| io::Error::other(e.to_string()))?;
         let tool_calls = message
@@ -353,8 +368,9 @@ fn insert_messages(
             content,
             tool_calls,
             message.tool_call_id,
-            message.reasoning_content,
+            reasoning,
             source_model,
+            source_route,
         ])
         .map_err(|e| io::Error::other(e.to_string()))?;
     }

@@ -327,6 +327,7 @@ pub(in crate::ai) fn render_summary_message(message: &Message, max_chars: usize)
     }
     if let Some(reasoning) = &message.reasoning_content
         && !crate::ai::history::has_runtime_message_metadata(message)
+        && !super::is_persisted_reasoning_replay(reasoning)
     {
         let remaining = max_chars.saturating_sub(out.chars().count());
         push_summary_text(

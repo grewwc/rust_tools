@@ -9,9 +9,14 @@ use crate::ai::{
     files::{diff_line_tags, preview_anchor},
     history::{
         CODE_INSPECTION_MEMORY_PREFIX, Message, ROLE_INTERNAL_NOTE, SessionStore,
-        compress::TOOL_RESULT_RAW_HARD_CAP_CHARS, is_code_inspection_memory_text,
-        is_runtime_synthetic_user_message, runtime_synthetic_user_message,
+        compress::{
+            TOOL_RESULT_RAW_HARD_CAP_CHARS, encode_route_bound_reasoning,
+            record_plaintext_reasoning_with_source,
+        },
+        is_code_inspection_memory_text, is_runtime_synthetic_user_message,
+        runtime_synthetic_user_message,
     },
+    models::PlaintextReasoningSource,
     tools::plan_state::{PlanState, load_plan_state},
     types::App,
     types::ToolCall,
@@ -943,6 +948,7 @@ fn normalize_anchor_text(value: &str) -> String {
     out.trim().to_string()
 }
 
+#[cfg(test)]
 pub(super) fn append_tool_result_messages(
     app: &mut App,
     stream_assistant_text: &str,
@@ -959,6 +965,7 @@ pub(super) fn append_tool_result_messages(
         stream_assistant_text,
         stream_reasoning_text,
         stream_reasoning_items,
+        None,
         exec_result,
         messages,
         turn_messages,
@@ -971,6 +978,7 @@ pub(super) fn append_tool_result_messages_for_model(
     stream_assistant_text: &str,
     stream_reasoning_text: &str,
     stream_reasoning_items: &[serde_json::Value],
+    plaintext_source: Option<&PlaintextReasoningSource>,
     exec_result: &ExecuteToolCallsResult,
     messages: &mut Vec<Message>,
     turn_messages: &mut Vec<Message>,
@@ -991,17 +999,29 @@ pub(super) fn append_tool_result_messages_for_model(
     } else {
         stream_assistant_text.to_string()
     };
+    let encrypted_reasoning =
+        recorded_encrypted_reasoning_content(app, source_model, stream_reasoning_items);
+    let live_reasoning = encrypted_reasoning.clone().or_else(|| {
+        let source = plaintext_source?;
+        (!stream_reasoning_text.is_empty()
+            && !exec_result.executed_tool_calls.is_empty()
+            && source.policy.tool_call_replay.enabled(true))
+        .then(|| {
+            encode_route_bound_reasoning(source_model, &source.route, true, stream_reasoning_text)
+        })
+    });
     let raw_assistant = Message {
         role: "assistant".to_string(),
         content: Value::String(stream_assistant_text.to_string()),
         tool_calls: Some(exec_result.executed_tool_calls.clone()),
         tool_call_id: None,
-        reasoning_content: recorded_reasoning_content(
-            app,
-            source_model,
-            stream_reasoning_text,
-            stream_reasoning_items,
-        ),
+        reasoning_content: encrypted_reasoning.or_else(|| {
+            record_plaintext_reasoning_with_source(
+                source_model,
+                plaintext_source.map(|source| source.route.as_str()),
+                stream_reasoning_text,
+            )
+        }),
     };
     // Build the projected assistant message from scratch instead of cloning `raw_assistant`
     // and overwriting content: the clone would deep-copy the full narration text that is
@@ -1011,17 +1031,15 @@ pub(super) fn append_tool_result_messages_for_model(
         content: Value::String(narration),
         tool_calls: raw_assistant.tool_calls.clone(),
         tool_call_id: None,
-        reasoning_content: raw_assistant.reasoning_content.clone(),
+        reasoning_content: live_reasoning,
     };
     if replay_enabled {
         let projected_assistant = crate::ai::history::compress::
-            sanitize_message_for_persisted_history_for_model_with_narration_cap(
-                source_model,
+            sanitize_message_for_persisted_history_with_narration_cap(
                 &assistant_msg,
                 crate::ai::history::compress::PERSISTED_TOOL_CALL_ASSISTANT_NARRATION_RECENT_MAX_CHARS,
             );
-        // exact-replay 模型的内存历史也携带内部标记，避免 mid-turn 压缩把较早工具轮的
-        // continuation state 当作普通 reasoning 裁掉；发送请求时会在投影副本中解码。
+        // Cap recent narration without changing the tagged continuation state.
         messages.push(projected_assistant);
         crate::ai::history::compress::tighten_narration_outside_recent_window(messages);
     } else {
@@ -1034,7 +1052,7 @@ pub(super) fn append_tool_result_messages_for_model(
 
     // Associate captured reasoning items with the first call in the turn-local
     // Responses replay side channel. Eligible durable replay state is recorded
-    // separately by recorded_reasoning_content; an empty list adds no entry here.
+    // separately by recorded_encrypted_reasoning_content; an empty list adds no entry here.
     if !stream_reasoning_items.is_empty() {
         if let Some(first_call_id) = exec_result
             .executed_tool_calls
@@ -1188,10 +1206,9 @@ fn append_code_inspection_working_memory(
 }
 
 /// Persist encrypted continuation state for both tool rounds and final text.
-fn recorded_reasoning_content(
+fn recorded_encrypted_reasoning_content(
     app: &App,
     source_model: &str,
-    reasoning_text: &str,
     reasoning_items: &[Value],
 ) -> Option<String> {
     if !reasoning_items.is_empty()
@@ -1210,7 +1227,7 @@ fn recorded_reasoning_content(
             ),
         )
     } else {
-        (!reasoning_text.is_empty()).then(|| reasoning_text.to_string())
+        None
     }
 }
 
@@ -1229,20 +1246,35 @@ pub(super) fn record_final_stream_response(
         &stream_result.hidden_meta,
         &stream_result.assistant_text,
     );
-    let assistant_msg = Message {
-        role: "assistant".to_string(),
-        content: Value::String(cleaned_assistant_text.clone()),
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: recorded_reasoning_content(
-            app,
-            source_model,
-            &stream_result.reasoning_text,
-            &stream_result.reasoning_items,
-        ),
-    };
-    messages.push(assistant_msg.clone());
-    turn_messages.push(assistant_msg);
+    let encrypted_reasoning =
+        recorded_encrypted_reasoning_content(app, source_model, &stream_result.reasoning_items);
+    let source = stream_result.plaintext_reasoning_source.as_ref();
+    let reasoning = stream_result.reasoning_text.as_str();
+    let live_reasoning = encrypted_reasoning.clone().or_else(|| {
+        if reasoning.is_empty() {
+            return None;
+        }
+        Some(match source {
+            Some(source) if source.policy.answer_replay_with_thinking_and_tools => {
+                encode_route_bound_reasoning(source_model, &source.route, false, reasoning)
+            }
+            _ => reasoning.to_owned(),
+        })
+    });
+    turn_messages.push(Message {
+        reasoning_content: encrypted_reasoning.or_else(|| {
+            record_plaintext_reasoning_with_source(
+                source_model,
+                source.map(|source| source.route.as_str()),
+                reasoning,
+            )
+        }),
+        ..Message::text("assistant", cleaned_assistant_text.as_str())
+    });
+    messages.push(Message {
+        reasoning_content: live_reasoning,
+        ..Message::text("assistant", cleaned_assistant_text.as_str())
+    });
     *final_assistant_text = cleaned_assistant_text;
     *final_assistant_recorded = true;
     record_hidden_self_note(app, turn_messages, &remaining_meta);
@@ -1495,6 +1527,7 @@ mod tests {
     use crate::ai::{
         cli::ParsedCli,
         history::{Message, SessionStore},
+        models::PlaintextReasoningSource,
         types::{App, AppConfig, FunctionCall, ToolCall, ToolResult},
     };
     use serde_json::Value;
@@ -1582,6 +1615,13 @@ mod tests {
         store.ensure_root_dir().unwrap();
         app.session_history_file = store.session_history_file(&app.session_id);
         std::fs::write(&app.session_history_file, b"test").unwrap();
+        app
+    }
+
+    fn test_app_with_sqlite_history(root: &std::path::Path) -> App {
+        let history_file = root.join("history.sqlite");
+        let mut app = test_app(history_file.clone());
+        app.session_history_file = history_file;
         app
     }
 
@@ -2270,12 +2310,14 @@ mod tests {
             .find(|m| m.reasoning_content_replay)
             .map(|m| m.key.clone())
             .expect("registry must keep at least one reasoning_content_replay entry");
-        let history_file = std::env::temp_dir().join(format!(
-            "ai-tool-result-source-model-{}.sqlite",
+        let root = std::env::temp_dir().join(format!(
+            "ai-tool-result-source-model-{}",
             uuid::Uuid::new_v4()
         ));
-        let mut app = test_app(history_file);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = test_app_with_sqlite_history(&root);
         assert!(app.current_model.is_empty());
+        let source = test_plaintext_source(&app, &replay_model);
         let call = tool_call("call_fallback", "demo_tool", serde_json::json!({}));
         let exec_result = exec_result_from_calls_and_contents(
             std::slice::from_ref(&call),
@@ -2290,6 +2332,7 @@ mod tests {
             "",
             "fallback reasoning state",
             &[],
+            Some(&source),
             &exec_result,
             &mut messages,
             &mut turn_messages,
@@ -2309,7 +2352,15 @@ mod tests {
                     )
                 })
         );
-        let canonical_assistant = turn_messages
+        crate::ai::history::append_history_messages_for_model(
+            &app.session_history_file,
+            &turn_messages,
+            &replay_model,
+        )
+        .unwrap();
+        let canonical =
+            crate::ai::history::build_message_arr(usize::MAX, &app.session_history_file).unwrap();
+        let canonical_assistant = canonical
             .iter()
             .find(|message| message.role == "assistant")
             .expect("canonical tool round should contain an assistant request");
@@ -2317,6 +2368,168 @@ mod tests {
             canonical_assistant.reasoning_content.as_deref(),
             Some("fallback reasoning state")
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn test_plaintext_source(app: &App, model: &str) -> PlaintextReasoningSource {
+        PlaintextReasoningSource::from_request(
+            model,
+            &crate::ai::models::request_model_name(model),
+            &crate::ai::request::endpoint_for_request_model(app, model),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn final_answer_reasoning_records_the_accepted_route() {
+        use crate::ai::history::{
+            append_history_messages_for_model, build_context_history, build_message_arr,
+            compress::decode_reasoning_replay_for_request,
+        };
+        use crate::ai::types::StreamResult;
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let model = &crate::ai::model_names::all()
+            .into_iter()
+            .find(|entry| crate::ai::models::supports_answer_reasoning_replay(&entry.key))
+            .expect("registry must contain an answer replay model")
+            .key;
+        let root =
+            std::env::temp_dir().join(format!("ai-final-answer-route-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = test_app_with_sqlite_history(&root);
+        let current = test_plaintext_source(&app, model);
+        let endpoint = crate::ai::request::endpoint_for_request_model(&app, model);
+        let previous_name = format!("{}-previous", crate::ai::models::request_model_name(model));
+        let accepted = PlaintextReasoningSource::from_request(model, &previous_name, &endpoint)
+            .expect("the accepted request must have an upstream route");
+        let reasoning = "Reasoning from the accepted request";
+        let mut messages = vec![Message::text("user", "First question")];
+        let mut canonical = messages.clone();
+        let mut final_text = String::new();
+        let mut final_recorded = false;
+        record_final_stream_response(
+            &mut app,
+            model,
+            StreamResult {
+                assistant_text: "Final answer".into(),
+                reasoning_text: reasoning.into(),
+                plaintext_reasoning_source: Some(accepted.clone()),
+                ..Default::default()
+            },
+            &mut messages,
+            &mut canonical,
+            &mut final_text,
+            &mut final_recorded,
+        );
+        assert!(final_recorded);
+        assert_eq!(final_text, "Final answer");
+        append_history_messages_for_model(&app.session_history_file, &canonical, model).unwrap();
+        let saved = build_message_arr(usize::MAX, &app.session_history_file).unwrap();
+        let rebuilt =
+            build_context_history(0, &app.session_history_file, 32_000, 8, 2_000, None, None)
+                .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(saved[1].reasoning_content.as_deref(), Some(reasoning));
+        for assistant in [&messages[1], &rebuilt[1]] {
+            let marker = assistant.reasoning_content.as_deref().unwrap();
+            assert_eq!(
+                decode_reasoning_replay_for_request(model, Some(&accepted.route), marker)
+                    .as_deref(),
+                Some(reasoning)
+            );
+            assert!(
+                decode_reasoning_replay_for_request(model, Some(&current.route), marker).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_tool_reasoning_replays_on_its_messages_model_but_cannot_reach_deepseek() {
+        use crate::ai::request::{
+            endpoint_for_request_model, normalize_messages_for_request_for_test,
+            normalize_reasoning_content_replay_for_model,
+        };
+        use crate::ai::request_protocol::RequestProtocolDialect;
+
+        let entries = crate::ai::model_names::all();
+        let deepseek = &entries
+            .iter()
+            .find(|model| {
+                model.reasoning_content_replay
+                    && model
+                        .endpoint
+                        .as_deref()
+                        .is_some_and(|url| url.contains("api.deepseek.com"))
+            })
+            .expect("registry must contain an official DeepSeek replay model")
+            .key;
+        let fallback = &entries
+            .iter()
+            .find(|model| {
+                model.request_protocol == Some(RequestProtocolDialect::Messages)
+                    && model.enable_thinking
+                    && !model.reasoning_content_replay
+            })
+            .expect("registry must contain a Messages thinking model without exact replay")
+            .key;
+        let root =
+            std::env::temp_dir().join(format!("ai-tool-result-fallback-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = test_app_with_sqlite_history(&root);
+        app.current_model.clone_from(deepseek);
+        let source = test_plaintext_source(&app, fallback);
+        let call = tool_call("call_fallback", "demo_tool", serde_json::json!({}));
+        let exec_result = exec_result_from_calls_and_contents(&[call], &["tool output".into()]);
+        let mut messages = vec![Message::text("user", "Inspect the evidence")];
+        let mut turn_messages = Vec::new();
+        let reasoning = "Fallback model's original thinking";
+
+        append_tool_result_messages_for_model(
+            &mut app,
+            fallback,
+            "Checking the evidence",
+            reasoning,
+            &[],
+            Some(&source),
+            &exec_result,
+            &mut messages,
+            &mut turn_messages,
+        );
+
+        crate::ai::history::append_history_messages_for_model(
+            &app.session_history_file,
+            &turn_messages,
+            fallback,
+        )
+        .unwrap();
+        let canonical =
+            crate::ai::history::build_message_arr(usize::MAX, &app.session_history_file).unwrap();
+        assert_eq!(canonical[0].reasoning_content.as_deref(), Some(reasoning));
+        for (destination, expected) in [(fallback, Some(reasoning)), (deepseek, Some(""))] {
+            let mut request = normalize_messages_for_request_for_test(&messages);
+            let endpoint = endpoint_for_request_model(&app, destination);
+            normalize_reasoning_content_replay_for_model(
+                destination,
+                &endpoint,
+                true,
+                &mut request,
+            );
+            assert_eq!(
+                request[1].reasoning_content.as_deref(),
+                expected,
+                "{destination}"
+            );
+            assert_eq!(
+                request[1].tool_calls.as_ref().unwrap()[0].id,
+                "call_fallback"
+            );
+            assert_eq!(request[2].tool_call_id.as_deref(), Some("call_fallback"));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

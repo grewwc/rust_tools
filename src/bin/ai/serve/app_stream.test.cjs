@@ -404,9 +404,11 @@ function replayHarness(options) {
         this.parentNode = null;
       },
       addEventListener() {},
-      matches(selector) { return selector.startsWith(".")
-        ? selector.slice(1).split(".").every((name) => this.classList.contains(name))
-        : this.tagName === selector.toUpperCase(); },
+      matches(selector) {
+        if (selector === "[data-canonical-index]") return this.dataset.canonicalIndex !== undefined;
+        return selector.startsWith(".") ? selector.slice(1).split(".").every((name) => this.classList.contains(name))
+          : this.tagName === selector.toUpperCase();
+      },
       querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
       querySelectorAll(selector) {
         const found = [];
@@ -3947,7 +3949,7 @@ test("a keep-alive comment proves the connection is alive, and only a real event
   assert.ok(h.timers.includes(silence), "a real event is progress");
 });
 
-function originatingPostHarness(running) {
+function realSendHarness(options) {
   // Reuse the existing real-send fixture; load it only in these tests because
   // it also imports the projection helpers above.
   const filename = path.join(__dirname, "app_phase2_baseline.test.cjs");
@@ -3956,7 +3958,11 @@ function originatingPostHarness(running) {
     __dirname, console, Buffer, process, AbortController, TextEncoder, TextDecoder, URL, URLSearchParams,
     setTimeout, clearTimeout, setInterval, clearInterval, setImmediate,
   });
-  const h = sendHarness({ phone: true }), c = h.c;
+  return sendHarness(options);
+}
+
+function originatingPostHarness(running) {
+  const h = realSendHarness({ phone: true }), c = h.c;
   const requests = [], history = [], fetch = c.fetch;
   const settle = async () => { for (let i = 0; i < 48; i++) await Promise.resolve(); };
   let now = 1000;
@@ -4886,6 +4892,66 @@ for (const phone of [false, true]) {
   });
 }
 
+for (const phone of [false, true]) {
+  test(`history commit merges replay groups when it hides duplicate prose (phone=${phone})`, async () => {
+    const prompt = "Review the logs";
+    const narration = "I found a consistent pattern.";
+    const messages = [{ role: "user", content: prompt }];
+    const h = retainedHistoryHarness(messages, { phone, deferReplayPaint: true }), c = h.c;
+    const fetchHistory = c.api;
+    let resolveHistory;
+    const historyBody = new Promise((resolve) => { resolveHistory = resolve; });
+    c.api = async (url) => ({ ...await fetchHistory(url), json: () => historyBody });
+    const loading = c.loadHistory(), attaching = c.attachEvents();
+    const frame = (kind, value) => "event: " + kind + "\ndata: " + JSON.stringify(value) + "\n\n";
+    const tool = (id, phase = "finished") => frame("tool", {
+      id, name: "execute_command", phase, ok: true, output: id,
+    });
+    const summaries = () => Array.from(h.root.querySelectorAll(".execution-group"),
+      (group) => group.querySelector("summary").textContent);
+    await h.settle();
+    try {
+      const prose = frame("replace", { text: narration });
+      await h.frame(tool("first") + tool("second") + prose.slice(0, -1));
+      await h.frame("\n");
+      h.fire(50);
+      await h.frame(tool("third") + tool("fourth") + tool("latest", "started"));
+
+      const { box } = c.recoveredView;
+      const reply = box.querySelector(".msg.asst.md");
+      const pending = box.querySelector(".pending");
+      const records = executionRecords(box);
+      const latest = records.at(-1);
+      assert.equal(reply.hidden, false);
+      assert.deepEqual(summaries(), ["Completed execution · 2", "Completed execution · 2"]);
+      assert.equal(latest.dataset.executionState, "running");
+
+      await h.frame(": keep-alive\n");
+      messages.push({ role: "assistant", content: narration, message_id: 42 });
+      resolveHistory(messages);
+      await loading;
+
+      assert.equal(reply.hidden, true, "the first history commit hides the replay copy");
+      assert.deepEqual(summaries(), ["Completed execution · 4"],
+        "the same history commit merges the two runs without another SSE frame or paint");
+      const items = box.querySelector(".execution-items");
+      assert.deepEqual(Array.from(items.children), records.slice(0, -1));
+      assert.equal(latest.parentNode, box, "the running tool stays outside the merged group");
+      assert.equal(pending.parentNode, box, "the activity status stays with the running tool");
+      const user = h.root.querySelector(".msg.user");
+      assert.equal(user.parentNode, h.root);
+      assert.equal(user.textContent, prompt);
+      const canonical = user.nextElementSibling;
+      assert.equal(canonical.querySelector(".msg.asst.md").textContent, narration);
+      assert.equal(canonical.nextElementSibling, box, "the persisted reply remains a transcript boundary");
+    } finally {
+      resolveHistory(messages);
+      c.abortEvents();
+      await Promise.all([loading, attaching]);
+    }
+  });
+}
+
 test("hidden replay answers do not split completed execution groups", () => {
   const h = streamHarness();
   for (let i = 1; i <= 8; i++) {
@@ -4907,6 +4973,1457 @@ test("hidden replay answers do not split completed execution groups", () => {
   assert.deepEqual(Array.from(groups, (group) => group.querySelector("summary").textContent),
     ["Completed execution · 15"]);
 });
+
+function replaySeamMessages() {
+  const calls = ["old-1", "old-2", "old-3"].map((id) => ({
+    id, type: "function", function: { name: "read_file", arguments: "{}" },
+  }));
+  return [
+    { role: "user", content: "Previous prompt" },
+    { role: "assistant", content: "", tool_calls: calls },
+    ...calls.map(({ id }) => ({ role: "tool", tool_call_id: id, content: id })),
+  ];
+}
+
+function replaySeamFrame(kind, value = {}) {
+  return "event: " + kind + "\ndata: " + JSON.stringify(value) + "\n\n";
+}
+
+function replaySeamTool(id, phase = "finished") {
+  return replaySeamFrame("tool", { id, name: "execute_command", phase, ok: true, output: id });
+}
+
+function delayReplayHistory(c, messages) {
+  let startRead, release;
+  const reading = new Promise((resolve) => { startRead = resolve; });
+  const body = new Promise((resolve) => { release = () => resolve(messages); });
+  c.api = async (url) => {
+    assert.match(url, /^\/sessions\/s\/history\?limit=/);
+    return { headers: { get: () => String(messages.length) }, json() { startRead(); return body; } };
+  };
+  return { reading, release };
+}
+
+for (const phone of [false, true]) for (const ending of ["abort", "done"]) {
+  test(`replay ${ending} restores the last history card in order before the history body arrives (phone=${phone})`, async () => {
+    const calls = ["A", "B"].map((id) => ({ id, function: { name: "read_file", arguments: "{}" } }));
+    const messages = [
+      { role: "user", content: "Question" },
+      { role: "assistant", content: "", reasoning_content: "Thinking", tool_calls: calls },
+      ...calls.map(({ id }) => ({ role: "tool", tool_call_id: id, content: id })),
+    ];
+    const completed = [...messages, { role: "assistant", content: "Final answer" }];
+    const h = retainedHistoryHarness(messages, { phone }), { c, root } = h;
+    await c.loadHistory();
+    const cards = executionRecords(root);
+    const order = () => descendants(root).flatMap((node) => {
+      if (node.hidden || node.classList.contains("execution-group")) return [];
+      if (node.body) return [node.body.textContent];
+      return node.matches(".msg.user") || node.matches(".msg.asst.md") ? [node.textContent] : [];
+    });
+    const groups = () => root.querySelectorAll(".execution-items").map((items) =>
+      items.children.map((card) => card.body.textContent));
+    const initial = ["Question", "Thinking", "A", "B"];
+    assert.deepEqual(order(), initial);
+    assert.deepEqual(groups(), [["Thinking", "A"]]);
+
+    let readBody, releaseBody;
+    const reading = new Promise((resolve) => { readBody = resolve; });
+    const body = new Promise((resolve) => { releaseBody = resolve; });
+    const fetchHistory = c.api;
+    c.api = async (url) => ({
+      ...await fetchHistory(url), headers: { get: () => String(completed.length) },
+      json() { readBody(); return body; },
+    });
+    const attaching = c.attachEvents();
+    let loading;
+    try {
+      await h.settle();
+      const { box } = c.recoveredView;
+      await h.frame(replaySeamTool("replay-only") + replaySeamTool("running", "started"));
+      assert.deepEqual(order(), [...initial, "replay-only", "running"]);
+      assert.deepEqual(groups(), [["Thinking", "A", "B", "replay-only"]]);
+
+      if (ending === "done") {
+        await h.frame(replaySeamFrame("done"));
+        loading = attaching;
+      } else loading = c.loadHistory();
+      await Promise.race([reading, loading.then(() => assert.fail("history did not wait for its response body"))]);
+      if (ending === "abort") {
+        c.abortEvents();
+        await attaching;
+      }
+      assert.equal(box.parentNode, null);
+      assert.deepEqual(order(), initial, "retiring replay preserves the order of the original history cards");
+      assert.deepEqual(groups(), [["Thinking", "A"]], "B returns to the latest slot outside the group");
+
+      releaseBody(completed);
+      await loading;
+      assert.deepEqual(order(), [...initial, "Final answer"]);
+      assert.deepEqual(groups(), [["Thinking", "A", "B"]], "the persisted answer makes B eligible to fold again");
+      assert.ok(executionRecords(root).every((card, index) => card === cards[index]), "the delayed append retains the canonical card nodes");
+    } finally {
+      releaseBody(completed);
+      c.abortEvents();
+      await attaching;
+      await loading;
+    }
+  });
+}
+
+for (const phone of [false, true]) for (const [scenario, clippedPrompt, attachmentId] of [
+  ["the retained tail lost its prompt metadata", false, true],
+  ["the owning prompt was clipped from history", true, false],
+  ["both the prompt and its replay frame were clipped", true, true],
+]) {
+  test(`replay stays before the next canonical prompt when ${scenario} (phone=${phone})`, async () => {
+    const beforeNext = replaySeamMessages();
+    const narration = "Reading the file.";
+    beforeNext[1].content = narration;
+    const call = beforeNext[1].tool_calls.at(-1);
+    const nextPrompt = "Next prompt", nextResult = "New turn result";
+    const messages = [...beforeNext,
+      { role: "user", content: nextPrompt },
+      { role: "assistant", content: narration, tool_calls: [call] },
+      { role: "tool", tool_call_id: call.id, content: nextResult },
+    ];
+    const windowLimit = (phone ? 200 : 800) + 1;
+    if (clippedPrompt) {
+      // Fill the fetched window so it contains the first prompt while the
+      // mounted window starts after it.
+      messages.splice(1, 0, ...Array.from({ length: windowLimit - messages.length }, () => ({
+        role: "internal_note", content: "",
+      })));
+    }
+    messages.forEach((message, index) => { message.message_id = index + 1; });
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const fetchHistory = c.api;
+    c.api = async (url) => ({
+      ...await fetchHistory(url), json: async () => messages.slice(-Number(new URL(url, "https://server").searchParams.get("limit"))),
+    });
+    if (attachmentId) {
+      const fetchEvents = c.fetch;
+      c.fetch = async (...args) => ({
+        ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
+      });
+    }
+    const timeline = () => descendants(h.root).flatMap((node) => {
+      if (node.matches(".msg.user")) return [node.textContent];
+      return node.body && !node.classList.contains("execution-group") ? [node.body.textContent] : [];
+    });
+    const previous = [...(clippedPrompt ? [] : [beforeNext[0].content]), "old-1", "old-2", "old-3"];
+    const later = [nextPrompt, nextResult];
+    const replay = replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output: call.id });
+    const assertTimeline = (replayOnly = []) => {
+      assert.deepEqual(timeline(), [...previous, ...replayOnly, ...later]);
+      assert.deepEqual(visibleAssistantAnswers(h.root).map((node) => node.textContent), [narration, narration]);
+      const records = executionRecords(h.root);
+      assert.equal(records[2]._historyToolCall?.id, call.id, "the prior canonical row owns the replayed result");
+      assert.equal(records.at(-1).parentNode, h.root, "the latest canonical result stays outside Completed execution");
+      const group = h.root.querySelector(".execution-group");
+      assert.deepEqual(Array.from(group.querySelector(".execution-items").children, (node) => node.body.textContent),
+        ["old-1", "old-2", "old-3", ...replayOnly.slice(0, -1)]);
+      assert.equal(group.summary.textContent, `Completed execution · ${replayOnly.length ? 4 : 3}`);
+    };
+
+    await c.loadHistory();
+    assert.equal(h.root.querySelectorAll(".msg.user").length, clippedPrompt ? 1 : 2);
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("delta", { delta: narration }) + replay);
+      if (!attachmentId) await h.frame(replaySeamFrame("thinking_done", { status: "completed", user_message: { message_id: 1 } }));
+      assertTimeline();
+      const { box } = c.recoveredView;
+      assert.equal(executionRecords(box).length, 0);
+      assert.equal(box.nextElementSibling.textContent, nextPrompt);
+
+      const replayOnly = ["replay-only-1", "replay-only-2"];
+      await h.frame(replayOnly.map((id) => replaySeamTool(id)).join(""));
+      assertTimeline(replayOnly);
+      assert.equal(executionRecords(box).at(-1).parentNode, box, "the newest replay card also stays outside the group");
+
+      messages.push({ role: "tool", tool_call_id: call.id, content: "Another new result", message_id: messages.length + 1 });
+      later.push("Another new result");
+      await c.loadHistory();
+      await h.frame(replay);
+      assertTimeline(replayOnly);
+      assert.equal(box.nextElementSibling.textContent, nextPrompt);
+
+      await h.frame(replaySeamFrame("done"));
+      await attaching;
+      assert.equal(box.parentNode, null);
+      assertTimeline();
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+}
+
+for (const phone of [false, true]) for (const historyFirst of [true, false]) {
+  const layout = `phone=${phone}, historyFirst=${historyFirst}`;
+
+  test(`replay audit uses the canonical premise binding result and narration (${layout})`, async () => {
+    const call = { id: "call_00000000000040008000000000000001", function: { name: "critical_premises", arguments: "{}" } };
+    const narration = "I checked the evidence.";
+    const bindingError = "Error: critical_premises binding failed: evidence must come from a completed earlier batch";
+    const messages = [
+      { role: "user", message_id: 1, content: "Check the premise" },
+      { role: "assistant", message_id: 2, content: narration, tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: bindingError },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), { c, root } = h;
+    const history = historyFirst ? null : delayReplayHistory(c, messages);
+    const loading = c.loadHistory();
+    if (historyFirst) await loading;
+    const attaching = c.attachEvents();
+    const cards = () => executionRecords(root).map((node) => [node._historyToolCall?.id, node.body.textContent]);
+    const answers = () => visibleAssistantAnswers(root).map((node) => node.textContent);
+    const output = '{"ok":true}';
+    try {
+      if (history) await Promise.race([history.reading, loading.then(() => assert.fail("history was not delayed"))]);
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 1 } })
+        + replaySeamFrame("tool", { id: call.id, ...call.function, phase: "started" })
+        + replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output })
+        + replaySeamFrame("replace", { text: narration }));
+      if (history) {
+        assert.deepEqual(cards(), [[undefined, "Arguments\n{}\n\n" + output]], "replay shows the only available result");
+        assert.deepEqual(answers(), [narration]);
+        history.release();
+        await loading;
+      }
+      assert.deepEqual({ cards: cards(), answers: answers() }, { cards: [[call.id, bindingError]], answers: [narration] });
+      await c.loadHistory();
+      assert.deepEqual({ cards: cards(), answers: answers() }, { cards: [[call.id, bindingError]], answers: [narration] });
+    } finally {
+      history?.release();
+      c.abortEvents();
+      await Promise.all([loading, attaching]);
+    }
+  });
+
+  test(`replay audit preserves a terminal error through delayed history (${layout})`, async () => {
+    const prompt = { role: "user", ...(historyFirst ? {} : { message_id: 1 }), content: "Failed prompt" };
+    const saved = { role: "assistant", message_id: 2, content: "Saved before the failure." };
+    const next = { role: "user", message_id: 3, content: "Next prompt" };
+    const message = "Child terminated unexpectedly";
+    const h = sessionIsolationHarness([prompt], phone), { c, root } = h;
+    c.switchSession("other");
+    c.switchSession("s");
+    if (historyFirst) await c.loadHistory();
+    else {
+      const fetchEvents = c.fetch;
+      c.fetch = async (...args) => ({
+        ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
+      });
+    }
+    c.turnRunning = true;
+    const history = delayReplayHistory(c, [prompt, saved, next]);
+    const loading = historyFirst ? null : c.loadHistory();
+    const attaching = c.attachEvents();
+    const timeline = () => root.querySelectorAll(".msg").filter((node) => !node.hidden).map((node) => node.textContent);
+    try {
+      if (loading) await Promise.race([history.reading, loading.then(() => assert.fail("history was not delayed"))]);
+      await h.settle();
+      await h.frame(replaySeamFrame("error", { error: message }));
+      await Promise.race([history.reading, attaching.then(() => assert.fail("terminal history was not delayed"))]);
+      const error = root.querySelector(".msg.err");
+      assert.equal(error?.textContent, message, "the failure arrives before the history body");
+      assert.equal(c.eventStreamFailed, true);
+
+      history.release();
+      await Promise.all([loading, attaching]);
+      const expected = [prompt.content, saved.content, message, next.content];
+      assert.deepEqual(timeline(), expected);
+      assert.equal(root.querySelector(".msg.err"), error);
+      assert.equal(error.dataset.taskReset, "true");
+      assert.equal(c.eventStreamFailed, true);
+      await c.loadHistory();
+      assert.deepEqual(timeline(), expected, "a refresh leaves one diagnostic before the next prompt");
+      c.switchSession("other");
+      assert.equal(root.querySelector(".msg.err"), null, "the diagnostic belongs to the previous transcript");
+    } finally {
+      history.release();
+      c.abortEvents();
+      await Promise.all([loading, attaching]);
+    }
+  });
+
+  test(`replay audit aligns a clipped thought before identical legacy calls (${layout})`, async () => {
+    const call = { id: "shared-call", function: { name: "read_file", arguments: "{}" } };
+    const output = "Same file contents";
+    const first = "Use the file to check the first assumption.";
+    const tail = "check the first assumption.";
+    const second = "Re-read the file to check a second assumption.";
+    const messages = [{ role: "user", content: "Check both assumptions" }];
+    for (const reasoning of [first, second]) messages.push(
+      { role: "assistant", content: "", reasoning_content: reasoning, tool_calls: [call] },
+      { role: "tool", tool_call_id: call.id, content: output },
+    );
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const round = (text) => replaySeamFrame("thinking", { text })
+      + replaySeamFrame("thinking_done", { status: "completed" })
+      + replaySeamFrame("tool", { id: call.id, ...call.function, phase: "started" })
+      + replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output });
+    const records = () => executionRecords(h.root).map((node) => node.body.textContent);
+    try {
+      await h.settle();
+      await h.frame(round(tail));
+      await h.frame(replaySeamFrame("thinking_start") + round(second));
+      if (!historyFirst) await c.loadHistory();
+      const beforeRefresh = records();
+      await c.loadHistory();
+      const canonical = [first, output, second, output];
+      assert.deepEqual({ beforeRefresh, afterRefresh: records() }, { beforeRefresh: canonical, afterRefresh: canonical });
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay ownership keeps an earlier result before the next prompt (${layout})`, async () => {
+    const call = { id: "first-result", function: { name: "read_file", arguments: "{}" } };
+    const messages = [{ role: "user", message_id: 1, content: "First prompt" }];
+    const later = [
+      { role: "assistant", message_id: 2, content: "", tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: call.id },
+      { role: "user", message_id: 4, content: "Next prompt" },
+    ];
+    if (historyFirst) messages.push(...later);
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    const order = () => descendants(h.root).flatMap((node) => {
+      if (node.classList.contains("user")) return [node.textContent];
+      return node.body && !node.classList.contains("execution-group") ? [node.body.textContent] : [];
+    });
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 1 } })
+        + replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output: call.id }));
+      if (!historyFirst) {
+        assert.deepEqual(order(), ["First prompt", "first-result"]);
+        messages.push(...later);
+        await c.loadHistory();
+      }
+      assert.deepEqual(order(), ["First prompt", "first-result", "Next prompt"]);
+      assert.equal(c.recoveredView.box.nextElementSibling, h.root.querySelectorAll(".msg.user")[1]);
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+      assert.equal(executionRecords(h.root)[0]._historyToolCall?.messageId, 3);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replayed error stays with its prompt (${layout})`, async () => {
+    const messages = [{ role: "user", message_id: 1, content: "Old prompt" }];
+    const next = { role: "user", message_id: 2, content: "Next prompt" };
+    if (historyFirst) messages.push(next);
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const fetchEvents = c.fetch;
+    c.fetch = async (...args) => ({
+      ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
+    });
+    c.addMsg = (role, text, cls, parent = h.root) => {
+      const row = c.document.createElement("div");
+      row.className = "msg " + cls; row.textContent = text;
+      return parent.appendChild(row);
+    };
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      if (!historyFirst) {
+        messages.push(next);
+        await c.loadHistory();
+      }
+      const { box } = c.recoveredView;
+      const nextPrompt = h.root.querySelectorAll(".msg.user")[1];
+      assert.equal(box.nextElementSibling, nextPrompt, "the response header anchors the recovered turn");
+      await h.frame(replaySeamFrame("error", { error: "Old turn failed" }));
+      await attaching;
+      assert.deepEqual(h.root.querySelectorAll(".msg").map((node) => node.textContent),
+        ["Old prompt", "Old turn failed", "Next prompt"]);
+      assert.equal(h.root.querySelector(".msg.err").dataset.taskReset, "true");
+      assert.equal(c.eventStreamFailed, true);
+      assert.equal(box.parentNode, null);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay ownership deduplicates thinking for a tool-free answer (${layout})`, async () => {
+    const suffix = "The second explanation is sufficient.";
+    const reasoning = "Compare the two explanations. " + suffix;
+    const messages = [
+      { role: "user", message_id: 1, content: "Explain the result" },
+      { role: "assistant", message_id: 2, content: "Here is the explanation.", reasoning_content: reasoning },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const thoughts = () => executionRecords(h.root).map((node) => node.body.textContent);
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking", { text: suffix })
+        + replaySeamFrame("thinking_done", { status: "completed" }));
+      if (!historyFirst) {
+        assert.deepEqual(thoughts(), [suffix]);
+        await c.loadHistory();
+      }
+      assert.deepEqual(thoughts(), [reasoning], "the stored answer keeps the full thinking body");
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 3 } }));
+      assert.deepEqual(thoughts(), [reasoning, suffix], "later prompt metadata restores provisionally matched thinking");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay reconciliation leaves the newest completed card visible (${layout})`, async () => {
+    const h = retainedHistoryHarness(replaySeamMessages(), { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      await h.frame(replaySeamTool("replayed-result"));
+      if (!historyFirst) await c.loadHistory();
+
+      const records = () => executionRecords(h.root);
+      const groups = () => Array.from(h.root.querySelectorAll(".execution-group"));
+      const [group] = groups();
+      assert.deepEqual(groups().map((node) => node.querySelector("summary").textContent), ["Completed execution · 3"]);
+      assert.deepEqual(records().map((node) => node.body.textContent), ["old-1", "old-2", "old-3", "replayed-result"]);
+      assert.deepEqual(Array.from(group.querySelector(".execution-items").children), records().slice(0, -1));
+      const latest = records().at(-1);
+      assert.equal(latest.parentNode, c.recoveredView.box);
+      await c.loadHistory();
+      assert.equal(latest.parentNode, c.recoveredView.box, "refresh preserves the latest visible card");
+
+      await h.frame(replaySeamTool("next-result"));
+      assert.deepEqual(groups().map((node) => node.querySelector("summary").textContent), ["Completed execution · 4"]);
+      assert.equal(latest.parentNode, groups()[0].querySelector(".execution-items"));
+      assert.equal(records().at(-1).parentNode, c.recoveredView.box);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay reconciliation shows persisted tool-round thinking once (${layout})`, async () => {
+    const reasoning = "Check the cached result.";
+    const call = { id: "cached-file", function: { name: "read_file", arguments: "{}" } };
+    const messages = [
+      { role: "user", message_id: 1, content: "Check the file" },
+      { role: "assistant", message_id: 2, content: "", reasoning_content: reasoning, tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: "File contents" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const think = replaySeamFrame("thinking", { text: "Check the " })
+      + replaySeamFrame("thinking", { text: "cached result." })
+      + replaySeamFrame("thinking_done", { status: "completed" });
+    const result = (id, output) => replaySeamFrame("tool", {
+      id, name: call.function.name, phase: "started", arguments: call.function.arguments,
+    }) + replaySeamFrame("tool", { id, name: call.function.name, phase: "finished", ok: true, output });
+    const bodies = () => executionRecords(h.root).map((node) => node.body.textContent);
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 1 } })
+        + think + result(call.id, "File contents"));
+      if (!historyFirst) await c.loadHistory();
+      assert.deepEqual(bodies(), [reasoning, "File contents"], "canonical history owns the thought and the result");
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+      const storedThinking = executionRecords(h.root)[0];
+
+      await h.frame(replaySeamFrame("thinking_start") + think + result("next-file", "Next file"));
+      assert.deepEqual(bodies(), [reasoning, "File contents", reasoning, "Arguments\n{}\n\nNext file"],
+        "a later round can produce the same thought while history is stale");
+      messages.push(
+        { role: "assistant", message_id: 4, content: "", reasoning_content: reasoning, tool_calls: [{ ...call, id: "next-file" }] },
+        { role: "tool", message_id: 5, tool_call_id: "next-file", content: "Next file" },
+      );
+      await c.loadHistory();
+      assert.deepEqual(bodies(), [reasoning, "File contents", reasoning, "Next file"]);
+      assert.equal(executionRecords(h.root)[0], storedThinking, "an append preserves the canonical thinking node");
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`retained replay reconciles a thinking suffix with its full history (${layout})`, async () => {
+    const prefix = "To avoid opening the wrong file, ";
+    const suffix = "read the cached result first.";
+    const call = { id: "cached-file", function: { name: "read_file", arguments: "{}" } };
+    const output = "File contents";
+    const messages = [
+      { role: "user", content: "Check the file" },
+      { role: "assistant", content: "", reasoning_content: prefix + suffix, tool_calls: [call] },
+      { role: "tool", tool_call_id: call.id, content: output },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const records = () => executionRecords(h.root);
+    const bodies = () => records().map((node) => node.body.textContent);
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking", { text: "read the " })
+        + replaySeamFrame("thinking", { text: "cached result first." })
+        + replaySeamFrame("thinking_done", { status: "completed" })
+        + replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output }));
+      if (!historyFirst) {
+        assert.deepEqual(bodies(), [suffix, output], "the retained thought is visible while history is loading");
+        await c.loadHistory();
+      }
+      assert.deepEqual(bodies(), [prefix + suffix, output], "history preserves the full thought and owns the result");
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+      assert.equal(records().at(-1).parentNode.classList.contains("execution-items"), false);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`retained replay reconciles a thinking suffix after an older task finish (${layout})`, async () => {
+    const suffix = "read the cached result first.";
+    const reasoning = "To avoid opening the wrong file, " + suffix;
+    const taskCall = { id: "finished-task", function: { name: "task_wait", arguments: "{}" } };
+    const taskPreview = "Worker result:";
+    const taskOutput = taskPreview + " Cache updated.";
+    const task = structuredTask("finished-worker", 5000, { active: false, status: "completed", output: "Cache updated." });
+    const taskReport = { ...structuredSubagents([task]).task_report, operation: "task_wait", snapshot: false };
+    const call = { id: "cached-file", function: { name: "read_file", arguments: "{}" } };
+    const output = "File contents";
+    const messages = [
+      { role: "user", message_id: 1, content: "Check the file" },
+      { role: "assistant", message_id: 2, content: "", tool_calls: [taskCall] },
+      { role: "tool", message_id: 3, tool_call_id: taskCall.id, content: taskOutput, task_report: taskReport },
+      { role: "assistant", message_id: 4, content: "", reasoning_content: reasoning, tool_calls: [call] },
+      { role: "tool", message_id: 5, tool_call_id: call.id, content: output },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const fetchEvents = c.fetch;
+    c.fetch = async (...args) => ({
+      ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
+    });
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    // The task report also renders a separate subagent progress card.
+    const records = (root = h.root) => executionRecords(root).filter((node) => node.dataset.subagents !== "true");
+    const bodies = () => records().map((node) => node.body.textContent);
+    const expected = [taskOutput, reasoning, output];
+    try {
+      await h.settle();
+      // The task preview survives before the regular tail, which lost thinking_start and the prefix.
+      await h.frame(replaySeamFrame("tool", {
+        id: taskCall.id, name: taskCall.function.name, phase: "finished", ok: true,
+        output: taskPreview, output_truncated: true, task_report: taskReport,
+      }) + replaySeamFrame("thinking", { text: "read the " })
+        + replaySeamFrame("thinking", { text: "cached result first." })
+        + replaySeamFrame("thinking_done", { status: "completed" })
+        + replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output }));
+      if (!historyFirst) {
+        assert.deepEqual(bodies(), [taskPreview + "\n[preview truncated; full output in history]", suffix, output],
+          "the retained thought is visible while history is loading");
+        await c.loadHistory();
+      }
+      const beforeRefresh = bodies();
+      const canonicalThought = records()[1];
+      await c.loadHistory();
+      assert.deepEqual({ beforeRefresh, afterRefresh: bodies() }, { beforeRefresh: expected, afterRefresh: expected },
+        "only the canonical thought appears between the two results, including after refresh");
+      assert.equal(records(c.recoveredView.box).length, 0);
+      assert.equal(records()[0]._historyToolCall?.messageId, 3);
+      assert.equal(records().at(-1)._historyToolCall?.messageId, 5);
+      assert.equal(records()[1], canonicalThought);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`retained replay keeps a new call after identical stored rounds (${layout})`, async () => {
+    const call = { id: "shared-call", function: { name: "read_file", arguments: "{}" } };
+    const output = "File contents";
+    const round = [
+      { role: "assistant", content: "", tool_calls: [call] },
+      { role: "tool", tool_call_id: call.id, content: output },
+    ];
+    const messages = [{ role: "user", content: "Check the file again" }, ...round, ...round];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const finished = replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output });
+    const started = replaySeamFrame("tool", { id: call.id, ...call.function, phase: "started" });
+    const records = () => executionRecords(h.root);
+    const recovered = () => executionRecords(c.recoveredView.box);
+    try {
+      await h.settle();
+      await h.frame(finished);
+      if (!historyFirst) await c.loadHistory();
+      const stored = records();
+      assert.deepEqual(stored.map((node) => node.body.textContent), [output, output]);
+      assert.equal(recovered().length, 0, "the retained result is already in history");
+
+      await h.frame(started);
+      const [running] = recovered();
+      const runningState = recovered().map((node) => node.dataset.executionState);
+      await h.frame(finished);
+      assert.deepEqual({ running: runningState, finished: recovered().map((node) => node.dataset.executionState) },
+        { running: ["running"], finished: ["completed"] }, "a later call stays visible before history catches up");
+      assert.deepEqual(records(), [...stored, running]);
+      assert.equal(running.body.textContent, "Arguments\n{}\n\n" + output);
+      assert.equal(running.parentNode, c.recoveredView.box, "the last completed card stays outside the group");
+
+      messages.push(...round);
+      await c.loadHistory();
+      assert.deepEqual(records().map((node) => node.body.textContent), [output, output, output]);
+      assert.deepEqual(records().slice(0, 2), stored);
+      assert.equal(recovered().length, 0, "the new history row owns exactly one result");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`clipped replay reconciles a batch before a reused tool ID (${layout})`, async () => {
+    const read = (id, path) => ({ id, function: { name: "read_file", arguments: JSON.stringify({ path }) } });
+    const first = read("shared-call", "first.txt"), sibling = read("sibling-call", "other.txt");
+    const later = read(first.id, "later.txt");
+    const preview = "File contents: ";
+    const outputs = [preview + "first file", "Other file contents", preview + "later file"];
+    const messages = [
+      { role: "user", message_id: 1, content: "Read the files" },
+      { role: "assistant", message_id: 2, content: "", tool_calls: [first, sibling] },
+      { role: "tool", message_id: 3, tool_call_id: first.id, content: outputs[0] },
+      { role: "tool", message_id: 4, tool_call_id: sibling.id, content: outputs[1] },
+      { role: "assistant", message_id: 5, content: "", tool_calls: [later] },
+      { role: "tool", message_id: 6, tool_call_id: later.id, content: outputs[2] },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const fetchEvents = c.fetch;
+    c.fetch = async (...args) => ({
+      ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
+    });
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const finished = (call, output, output_truncated = false) => replaySeamFrame("tool", {
+      id: call.id, name: call.function.name, phase: "finished", ok: true, output, output_truncated,
+    });
+    const records = () => executionRecords(h.root);
+    const results = () => records().map((node) => [node._historyToolCall?.messageId, node.body.textContent]);
+    const expected = [[3, outputs[0]], [4, outputs[1]], [6, outputs[2]]];
+    try {
+      await h.settle();
+      // The retained stream lost the first batch's starts. Its first finish
+      // has no arguments and both stored calls match the output preview.
+      await h.frame(finished(first, preview, true));
+      await h.frame(finished(sibling, outputs[1]));
+      await h.frame(replaySeamFrame("tool", { id: later.id, ...later.function, phase: "started" })
+        + finished(later, preview, true));
+      if (!historyFirst) await c.loadHistory();
+      const beforeRefresh = results();
+      await c.loadHistory();
+      assert.deepEqual(results(), expected, "history refresh keeps one card per canonical result");
+      assert.deepEqual(beforeRefresh, expected, "replay and history reconcile as soon as both are present");
+      assert.deepEqual(Array.from(h.root.querySelector(".execution-items").children), records().slice(0, -1));
+      assert.equal(records().at(-1).parentNode, h.root, "the newest completed card stays outside the group");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`clipped replay reconciles two batches with reused tool IDs and shared previews (${layout})`, async () => {
+    const calls = (batch) => ["left", "right"].map((id) => ({
+      id, function: { name: "read_file", arguments: JSON.stringify({ path: `${batch}-${id}.txt` }) },
+    }));
+    const first = calls("first"), second = calls("second");
+    const preview = (call) => `${call.id} file contents: `;
+    const historyBatch = (batch, label) => [
+      { role: "assistant", content: "", tool_calls: batch },
+      ...batch.map((call) => ({ role: "tool", tool_call_id: call.id, content: preview(call) + label })),
+    ];
+    const messages = [{ role: "user", content: "Read both sets of files" },
+      ...historyBatch(first, "first set"), ...historyBatch(second, "second set")];
+    messages.forEach((message, index) => { message.message_id = index + 1; });
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const fetchEvents = c.fetch;
+    c.fetch = async (...args) => ({
+      ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
+    });
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const start = (call) => replaySeamFrame("tool", { id: call.id, ...call.function, phase: "started" });
+    const finish = (call) => replaySeamFrame("tool", {
+      id: call.id, name: call.function.name, phase: "finished", ok: true,
+      output: preview(call), output_truncated: true,
+    });
+    const records = () => executionRecords(h.root);
+    const results = () => records().map((node) => [node._historyToolCall?.messageId, node.body.textContent]);
+    const expected = messages.filter((message) => message.role === "tool").map((message) => [message.message_id, message.content]);
+    try {
+      await h.settle();
+      await h.frame(first.map(finish).join(""));
+      if (historyFirst) assert.deepEqual(results(), expected, "each clipped finish already has a canonical result");
+      // The later starts are the first frames with arguments that distinguish
+      // the two batches. The finishes alone match either batch.
+      await h.frame(second.map(start).join(""));
+      await h.frame(second.map(finish).join(""));
+      if (!historyFirst) await c.loadHistory();
+      assert.deepEqual(results(), expected, "each completed call shares its canonical card");
+      await c.loadHistory();
+      assert.deepEqual(results(), expected, "history refresh keeps the four canonical results in order");
+      assert.deepEqual(Array.from(h.root.querySelector(".execution-items").children), records().slice(0, -1));
+      assert.equal(records().at(-1).parentNode, h.root, "the newest completed card stays outside the group");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  for (const [scenario, firstPath, middleIsStored] of [
+    ["reconciles three stored rounds", "first.txt", true],
+    ["reconciles three stored rounds with identical arguments", "last.txt", true],
+    ["keeps new calls after the last stored round", "first.txt", false],
+  ]) {
+    test(`legacy clipped replay ${scenario} (${layout})`, async () => {
+      const read = (id, path) => ({ id, function: { name: "read_file", arguments: JSON.stringify({ path }) } });
+      const first = read("shared-call", firstPath), middle = read("middle-call", "middle.txt");
+      const last = read(first.id, "last.txt");
+      const sharedOutput = "Shared file contents", middleOutput = "Middle file contents";
+      const messages = [
+        { role: "user", message_id: 1, content: "Read the files" },
+        { role: "assistant", message_id: 2, content: "", tool_calls: [first] },
+        { role: "tool", message_id: 3, tool_call_id: first.id, content: sharedOutput },
+        { role: "assistant", message_id: 4, content: "", tool_calls: [middle] },
+        { role: "tool", message_id: 5, tool_call_id: middle.id, content: middleOutput },
+        { role: "assistant", message_id: 6, content: "", tool_calls: [last] },
+        { role: "tool", message_id: 7, tool_call_id: last.id, content: sharedOutput },
+      ];
+      const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+      if (historyFirst) await c.loadHistory();
+      const attaching = c.attachEvents();
+      const start = (call) => replaySeamFrame("thinking_start")
+        + replaySeamFrame("tool", { id: call.id, ...call.function, phase: "started" });
+      const finish = (call, output) => replaySeamFrame("tool", {
+        id: call.id, name: call.function.name, phase: "finished", ok: true, output,
+      });
+      const results = () => executionRecords(h.root).map((node) => [node._historyToolCall?.messageId, node.body.textContent]);
+      const expected = [[3, sharedOutput], [5, middleOutput], [7, sharedOutput]];
+      const replayedMiddle = middleIsStored ? middleOutput : "New contents from the middle file";
+      if (!middleIsStored) expected.push(
+        [undefined, `Arguments\n${middle.function.arguments}\n\n${replayedMiddle}`],
+        [undefined, `Arguments\n${last.function.arguments}\n\n${sharedOutput}`],
+      );
+      try {
+        await h.settle();
+        // The leading start and prompt ID were clipped. Only the middle round
+        // distinguishes the two possible sequences when the arguments also match.
+        await h.frame(finish(middleIsStored ? first : last, sharedOutput));
+        await h.frame(start(middle) + finish(middle, replayedMiddle));
+        await h.frame(start(last));
+        if (historyFirst && !middleIsStored) {
+          const replayed = executionRecords(h.root).filter((node) => !node._historyToolCall);
+          assert.deepEqual(replayed.map((node) => node.dataset.executionState),
+            ["completed", "running"], "a new middle result cannot make the following call reuse history");
+        }
+        await h.frame(finish(last, sharedOutput));
+        if (!historyFirst) {
+          assert.equal(executionRecords(h.root).length, 3, "all replay results appear while history is absent");
+          await c.loadHistory();
+        }
+        const beforeRefresh = results();
+        await c.loadHistory();
+        assert.deepEqual({ beforeRefresh, afterRefresh: results() }, { beforeRefresh: expected, afterRefresh: expected },
+          "each result appears in order when both sources are present and after history refresh");
+      } finally {
+        c.abortEvents();
+        await attaching;
+      }
+    });
+  }
+
+  test(`replay reconciliation keeps canonical tool labels when turns reuse an ID (${layout})`, async () => {
+    const id = "shared-call";
+    const narration = "The working tree is clean.";
+    const read = { id, function: { name: "read_file", arguments: '{"path":"first.txt"}' } };
+    const exec = { id, function: { name: "execute_command", arguments: '{"command":"git status"}' } };
+    const messages = [
+      { role: "user", message_id: 1, content: "Read the file" },
+      { role: "assistant", message_id: 2, content: "", tool_calls: [read] },
+      { role: "tool", message_id: 3, tool_call_id: id, content: "File contents" },
+      { role: "assistant", message_id: 4, content: "File read" },
+      { role: "user", message_id: 5, content: "Check the working tree" },
+      { role: "assistant", message_id: 6, content: narration, tool_calls: [exec] },
+      { role: "tool", message_id: 7, tool_call_id: id, content: "Working tree clean" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    if (historyFirst) await c.loadHistory();
+    const attaching = c.attachEvents();
+    const cards = () => executionRecords(h.root).map((node) => [node.summary.textContent, node.body.textContent]);
+    const started = replaySeamFrame("tool", { id, ...exec.function, phase: "started" });
+    const finished = replaySeamFrame("tool", {
+      id, name: exec.function.name, phase: "finished", ok: true, output: "Working tree clean",
+    });
+    const toolRound = started + finished + replaySeamFrame("replace", { text: narration });
+    const answers = () => visibleAssistantAnswers(h.root).map((node) => node.textContent);
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 5 } }) + toolRound);
+      if (!historyFirst) await c.loadHistory();
+      const expected = [
+        ["read_file first.txt", "File contents"],
+        ["execute_command git status", "Working tree clean"],
+      ];
+      assert.deepEqual(cards(), expected);
+      assert.deepEqual(answers(), ["File read", narration]);
+      assert.equal(executionRecords(c.recoveredView.box).length, 0, "replay claims only the current turn's result");
+      const [earlier, latest] = executionRecords(h.root);
+
+      await h.frame(toolRound);
+      assert.deepEqual(cards(), [...expected, ["✓ execute_command git status", "Arguments\n" + exec.function.arguments
+        + "\n\nWorking tree clean"]], "an identical call in the next round still renders its own result");
+      assert.deepEqual(answers(), ["File read", narration, narration], "the next round also owns its narration");
+      messages.push(
+        { role: "assistant", message_id: 8, content: narration, tool_calls: [exec] },
+        { role: "tool", message_id: 9, tool_call_id: id, content: "Working tree clean" },
+      );
+      await c.loadHistory();
+      assert.deepEqual(cards(), [...expected, expected[1]]);
+      assert.deepEqual(answers(), ["File read", narration, narration]);
+      assert.deepEqual(executionRecords(h.root).slice(0, 2), [earlier, latest], "each canonical result keeps its node");
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+}
+
+for (const phone of [false, true]) {
+  test(`replay reconciliation claims consecutive tool-only rounds (phone=${phone})`, async () => {
+    const messages = [{ role: "user", content: "Run both checks" }];
+    const outputs = ["earlier-check", "first-check", "second-check"];
+    for (const id of outputs) messages.push(
+      { role: "assistant", content: "", tool_calls: [{ id, function: { name: "execute_command", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: id, content: id },
+    );
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      const results = () => executionRecords(h.root).map((node) => node.body.textContent);
+      await h.frame(outputs.slice(1).map((id) => replaySeamTool(id)).join(""));
+      assert.deepEqual(results(), outputs);
+      assert.equal(executionRecords(c.recoveredView.box).length, 0, "each result can be claimed without a thinking marker");
+      await h.frame(replaySeamTool(outputs[0], "started") + replaySeamTool(outputs[0]));
+      assert.deepEqual(results(), [...outputs, outputs[0]], "a result cannot claim a round earlier than the retained tail");
+      messages.push(...messages.slice(1, 3));
+      await c.loadHistory();
+      assert.deepEqual(results(), [...outputs, outputs[0]]);
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay reconciliation restores a thought when the prompt rules out its provisional owner (phone=${phone})`, async () => {
+    const reasoning = "Recheck the file.";
+    const call = { id: "read", function: { name: "read_file", arguments: "{}" } };
+    const messages = [
+      { role: "user", message_id: 1, content: "Read the file" },
+      { role: "assistant", message_id: 2, content: "", reasoning_content: reasoning, tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: "File contents" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    const records = () => executionRecords(h.root).map((node) => node.body.textContent);
+    const stored = [reasoning, "File contents"];
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking", { text: reasoning })
+        + replaySeamFrame("thinking_done", { status: "completed" })
+        + replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true, output: stored[1] }));
+      assert.deepEqual(records(), stored, "an unidentified replay can share the visible round");
+
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 4 } }));
+      assert.deepEqual(records(), [...stored, ...stored], "a different prompt restores the thought before its replayed result");
+      messages.push(
+        { role: "user", message_id: 4, content: "Read it again" },
+        { role: "assistant", message_id: 5, content: "", reasoning_content: reasoning, tool_calls: [call] },
+        { role: "tool", message_id: 6, tool_call_id: call.id, content: stored[1] },
+      );
+      await c.loadHistory();
+      assert.deepEqual(records(), [...stored, ...stored], "each persisted turn owns one thought and one result");
+      assert.equal(executionRecords(c.recoveredView.box).length, 0);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  for (const grouped of [false, true]) {
+    test(`delayed history claims a replayed tool result (phone=${phone}, grouped=${grouped})`, async () => {
+      const messages = replaySeamMessages();
+      const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+      const fetchHistory = c.api;
+      let startHistoryBody, resolveHistory;
+      const historyBodyRead = new Promise((resolve) => { startHistoryBody = resolve; });
+      const historyBody = new Promise((resolve) => { resolveHistory = resolve; });
+      c.api = async (url) => ({
+        ...await fetchHistory(url),
+        json() { startHistoryBody(); return historyBody; },
+      });
+      const loading = c.loadHistory(), attaching = c.attachEvents();
+      const records = () => executionRecords(h.root);
+      const results = () => records().map((node) => node.body.textContent);
+      const replay = replaySeamFrame("tool", { id: "old-3", name: "read_file", phase: "finished", ok: true, output: "old-3" });
+      try {
+        await Promise.race([historyBodyRead, loading.then(() => assert.fail("history did not wait for its response body"))]);
+        await h.settle();
+        await h.frame(replay);
+        const [duplicate] = records();
+        assert.deepEqual(results(), ["old-3"]);
+        const { box } = c.recoveredView;
+        let running;
+        if (grouped) {
+          await h.frame(replaySeamTool("new-tool", "started"));
+          running = records().at(-1);
+          assert.ok(duplicate.parentNode.classList.contains("execution-items"));
+        }
+        assert.equal(h.root.querySelector(".msg.user"), null, "the history body is still pending");
+
+        resolveHistory(messages);
+        await loading;
+
+        assert.equal(results().filter((text) => text === "old-3").length, 1, "history and replay must share one card for old-3");
+        const expected = grouped ? ["old-1", "old-2", "old-3", "new-tool"] : ["old-1", "old-2", "old-3"];
+        assert.deepEqual(results(), expected);
+        assert.equal(records()[2]._historyToolCall?.id, "old-3", "the canonical row owns the result");
+        const groups = h.root.querySelectorAll(".execution-group");
+        assert.equal(groups.length, 1);
+        const items = groups[0].querySelector(".execution-items");
+        assert.deepEqual(Array.from(items.children, (node) => node._historyToolCall?.id), expected.slice(0, -1));
+        const latest = records().at(-1);
+        assert.ok(!latest.parentNode.classList.contains("execution-items"), "the newest card stays outside the group");
+        if (grouped) assert.ok(latest === running && latest.parentNode === box, "the running card keeps its place in the replay");
+
+        await h.frame(replay);
+        await c.loadHistory();
+        assert.deepEqual(results(), expected, "a later frame and history refresh cannot resurrect the replay copy");
+      } finally {
+        resolveHistory(messages);
+        c.abortEvents();
+        await Promise.all([loading, attaching]);
+      }
+    });
+  }
+
+  test(`replay keeps results for tool IDs reused across turns (phone=${phone})`, async () => {
+    const messages = [...replaySeamMessages(),
+      { role: "assistant", content: "Previous reply" },
+      { role: "user", content: "Current prompt" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const attaching = c.attachEvents();
+    const records = () => executionRecords(h.root);
+    const results = () => records().map((node) => node.body.textContent);
+    const playResult = (id, output) => h.frame(replaySeamFrame("tool", {
+      id, name: "read_file", phase: "finished", ok: true, output,
+    }));
+    try {
+      await h.settle();
+      await playResult("old-3", "new turn result");
+      const [replayed] = records();
+      assert.deepEqual(results(), ["new turn result"]);
+
+      await c.loadHistory();
+      const expected = ["old-1", "old-2", "old-3", "new turn result"];
+      assert.deepEqual(results(), expected, "history keeps the earlier result and this turn's replayed result");
+      assert.ok(records().at(-1) === replayed, "the replay still owns the uncommitted result");
+
+      await playResult("old-2", "another new turn result");
+      expected.push("another new turn result");
+      assert.deepEqual(results(), expected, "an earlier result cannot suppress a new replay frame");
+
+      const currentCalls = messages[1].tool_calls.slice(1).reverse();
+      messages.push({ role: "assistant", content: "", tool_calls: currentCalls },
+        ...currentCalls.map(({ id }, index) => ({ role: "tool", tool_call_id: id, content: expected[index + 3] })));
+      await c.loadHistory();
+      assert.deepEqual(results(), expected, "same-turn history claims its results without duplicating them");
+      assert.deepEqual(records().slice(-2).map((node) => node._historyToolCall?.id), ["old-3", "old-2"]);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay retains narration with reused tool IDs across turns (phone=${phone})`, async () => {
+    const call = { id: "shared-call", function: { name: "read_file", arguments: "{}" } };
+    const previous = "Previous narration", current = "Current narration";
+    const messages = [
+      { role: "user", message_id: 1, content: "Previous prompt" },
+      { role: "assistant", message_id: 2, content: previous, tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: "Previous result" },
+      { role: "assistant", message_id: 4, content: "Previous reply" },
+      { role: "user", message_id: 5, content: "Current prompt" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const answers = () => visibleAssistantAnswers(h.root).map((node) => node.textContent);
+    const expected = [previous, "Previous reply", current];
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("delta", { delta: current, user_message: { message_id: 5 } }));
+      assert.deepEqual(answers(), expected);
+      await h.frame(replaySeamFrame("tool", {
+        id: call.id, name: "read_file", phase: "finished", ok: true, output: "Current result",
+      }));
+      assert.deepEqual(answers(), expected, "a tool ID from an earlier turn cannot claim this narration");
+
+      messages.push({ role: "assistant", message_id: 6, content: current, tool_calls: [call] },
+        { role: "tool", message_id: 7, tool_call_id: call.id, content: "Current result" });
+      await c.loadHistory();
+      assert.deepEqual(answers(), expected, "canonical history claims only the current narration");
+      assert.equal(visibleAssistantAnswers(c.recoveredView.box).length, 0);
+      assert.deepEqual(executionRecords(h.root).map((node) => node.body.textContent), ["Previous result", "Current result"]);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay retains results with reused tool IDs before the next prompt loads (phone=${phone})`, async () => {
+    const messages = [...replaySeamMessages(), { role: "assistant", content: "Previous reply" }]
+      .map((message, index) => ({ ...message, message_id: index + 1 }));
+    const narration = "Reading the result";
+    messages[1].content = narration;
+    const [, equalCall, changedCall] = messages[1].tool_calls;
+    const nextCall = { id: "follow-up", function: { name: "read_file", arguments: "{}" } };
+    const promptId = messages.length + 1;
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const results = () => executionRecords(h.root).map((node) => node.body.textContent);
+    const answers = () => visibleAssistantAnswers(h.root).map((node) => node.textContent);
+    const previous = ["old-1", "old-2", "old-3"], changed = [...previous, "Current result"];
+    const tool = (call, output) => replaySeamFrame("tool", {
+      id: call.id, name: "read_file", phase: "finished", ok: true, output,
+    });
+    const result = tool(changedCall, "Current result");
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      assert.deepEqual(results(), previous);
+      await h.frame(result);
+      assert.deepEqual(results(), changed, "replay must show the result while history still ends at the previous turn");
+      await c.loadHistory();
+      assert.deepEqual(results(), changed, "another stale history commit must leave the result visible");
+
+      const equal = tool(equalCall, "old-2");
+      await h.frame(replaySeamFrame("delta", { delta: narration }) + equal + tool(nextCall, "Follow-up result"));
+      assert.deepEqual(results(), [...changed, "Follow-up result"], "an ambiguous result shares the visible card");
+      assert.deepEqual(answers(), [narration, "Previous reply"], "an ambiguous narration shares the visible bubble");
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: promptId } }));
+      const expected = [...changed, "old-2", "Follow-up result"];
+      assert.deepEqual(results(), expected, "the new prompt ID reveals the deferred result in replay order");
+      assert.deepEqual(answers(), [narration, "Previous reply", narration], "the prompt ID also restores the sealed narration");
+      messages.push({ role: "user", message_id: promptId, content: "Current prompt" });
+      await c.loadHistory();
+      assert.deepEqual(results(), expected);
+      const prompt = [...h.root.querySelectorAll(".msg.user")].at(-1);
+      assert.equal(prompt.textContent, "Current prompt");
+      const order = descendants(h.root);
+      assert.ok(order.indexOf(prompt) < order.indexOf(executionRecords(h.root).at(-1)));
+
+      const calls = [changedCall, equalCall, nextCall];
+      messages.push({ role: "assistant", message_id: promptId + 1, content: narration, tool_calls: calls },
+        ...calls.map(({ id }, i) => ({ role: "tool", message_id: promptId + 2 + i,
+          tool_call_id: id, content: expected[previous.length + i] })),
+        { role: "assistant", message_id: promptId + 5, content: "Current reply" });
+      await c.loadHistory();
+      assert.deepEqual(results(), expected, "matching history replaces only this turn's replay card");
+      assert.deepEqual(answers(), [narration, "Previous reply", narration, "Current reply"]);
+      assert.deepEqual(executionRecords(h.root).slice(-3).map((record) => record._historyToolCall?.id),
+        calls.map(({ id }) => id));
+      await h.frame(result + equal);
+      assert.deepEqual(results(), expected, "the confirmed prompt also scopes repeated replay frames");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay seam returns a borrowed subagent card when work resumes (phone=${phone})`, async () => {
+    const h = retainedHistoryHarness(replaySeamMessages(), { phone }), c = h.c;
+    const attaching = c.attachEvents();
+    await h.settle();
+    try {
+      const settled = structuredTask("first-worker", 1000, { status: "completed", active: false });
+      const report = (...tasks) => replaySeamFrame("subagent_progress", structuredSubagents(tasks));
+      await h.frame(report(settled));
+      const { box } = c.recoveredView;
+      const card = executionRecords(box)[0];
+      await c.loadHistory();
+      await h.frame(replaySeamTool("first-result") + replaySeamTool("second-result"));
+      assert.ok(card.parentNode.classList.contains("execution-items"), "the completed card joins the stored run");
+      await h.frame(report(settled, structuredTask("new-worker", 1000)));
+      assert.equal(card.dataset.executionState, "running");
+      assert.equal(card.parentNode, box, "new work must be visible outside Completed execution");
+      assert.equal(card.querySelector("details").open, true);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay seam keeps the newest subagent card visible when its new work completes (phone=${phone})`, async () => {
+    const messages = replaySeamMessages();
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const attaching = c.attachEvents();
+    await h.settle();
+    try {
+      const done = { status: "completed", active: false };
+      const first = structuredTask("first-worker", 1000, done);
+      const second = structuredTask("second-worker", 1000);
+      const report = (...tasks) => replaySeamFrame("subagent_progress", structuredSubagents(tasks));
+      await h.frame(report(first));
+      const { box } = c.recoveredView;
+      const card = executionRecords(box)[0];
+      await h.frame(replaySeamTool("following-result"));
+      await c.loadHistory();
+      assert.ok(card.parentNode.classList.contains("execution-items"));
+      await h.frame(report(first, second));
+      assert.equal(card.parentNode, box, "the running card returns to the recovery view");
+      // Persist the later tool so the resumed card becomes the latest replay record.
+      messages.push({ role: "assistant", content: "", tool_calls: [
+        { id: "following-result", function: { name: "execute_command", arguments: "{}" } },
+      ] }, { role: "tool", tool_call_id: "following-result", content: "following-result" });
+      await c.loadHistory();
+      assert.deepEqual(executionRecords(box), [card]);
+      await h.frame(report(first, { ...second, ...done }));
+      assert.equal(card.dataset.executionState, "completed");
+      assert.equal(card.parentNode, box, "a new completion must wait for another record to advance the latest boundary");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay audit merges a completed task report from delayed history (phone=${phone})`, async () => {
+    const task = structuredTask("finished-worker", 5000, { active: false, status: "completed", output: "Worker result" });
+    const taskReport = { ...structuredSubagents([task]).task_report, operation: "task_wait", snapshot: false };
+    const call = { id: "wait-for-worker", function: { name: "task_wait", arguments: "{}" } };
+    const output = "Worker completed";
+    const messages = [
+      { role: "user", message_id: 1, content: "Wait for the worker" },
+      { role: "assistant", message_id: 2, content: "", tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: output, task_report: taskReport },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), { c, root } = h;
+    const history = delayReplayHistory(c, messages);
+    const loading = c.loadHistory(), attaching = c.attachEvents();
+    const cards = () => executionRecords(root).filter((node) => node.dataset.subagents === "true");
+    const titles = () => cards().map((card) => card.summary.textContent);
+    try {
+      await Promise.race([history.reading, loading.then(() => assert.fail("history was not delayed"))]);
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 1 } })
+        + replaySeamFrame("tool", { id: call.id, ...call.function, phase: "finished", ok: true, output, task_report: taskReport }));
+      const completed = "subagents · 1 task · complete";
+      assert.deepEqual(titles(), [completed]);
+      assert.equal(executionRecords(root).length, 2, "replay renders a raw tool and a dedicated report");
+      const [replayed] = cards();
+
+      history.release();
+      await loading;
+      assert.deepEqual(titles(), [completed]);
+      const [canonical] = cards();
+      assert.notEqual(canonical, replayed);
+      assert.equal(executionRecords(root).length, 2, "history owns both the raw tool and the dedicated report");
+      assert.equal(executionRecords(root)[0]._historyToolCall?.id, call.id);
+      await c.loadHistory();
+      assert.deepEqual(cards(), [canonical]);
+
+      await h.frame(replaySeamFrame("subagent_progress", structuredSubagents([task, structuredTask("next-worker", 1000)])));
+      assert.deepEqual(titles(), [completed, "subagents · 2 tasks · 1 active · reading files"]);
+      assert.equal(cards().at(-1).dataset.executionState, "running", "distinct live progress stays visible");
+    } finally {
+      history.release();
+      c.abortEvents();
+      await Promise.all([loading, attaching]);
+    }
+  });
+
+  test(`delayed history keeps a re-completed subagent card visible (phone=${phone})`, async () => {
+    const messages = replaySeamMessages();
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const fetchHistory = c.api;
+    let startHistoryBody, resolveHistory;
+    const historyBodyRead = new Promise((resolve) => { startHistoryBody = resolve; });
+    const historyBody = new Promise((resolve) => { resolveHistory = resolve; });
+    c.api = async (url) => ({
+      ...await fetchHistory(url),
+      json() { startHistoryBody(); return historyBody; },
+    });
+    const loading = c.loadHistory(), attaching = c.attachEvents();
+    try {
+      await Promise.race([historyBodyRead, loading.then(() => assert.fail("history did not wait for its response body"))]);
+      await h.settle();
+      const done = { status: "completed", active: false };
+      const first = structuredTask("first-worker", 1000, done);
+      const second = structuredTask("second-worker", 1000);
+      const report = (...tasks) => replaySeamFrame("subagent_progress", structuredSubagents(tasks));
+      await h.frame(replaySeamTool("recovered-result") + report(first));
+      const { box } = c.recoveredView;
+      const [replayed, card] = executionRecords(box);
+      assert.equal(replayed.body.textContent, "recovered-result");
+      assert.equal(card.dataset.subagents, "true");
+      assert.equal(card.dataset.executionState, "completed");
+
+      await h.frame(report(first, second));
+      assert.equal(card.dataset.executionState, "running");
+      await h.frame(report(first, { ...second, ...done }));
+      assert.equal(card.dataset.executionState, "completed");
+      await h.frame(report(first, { ...second, ...done, elapsed_ms: 2000 }));
+      assert.equal(h.root.querySelector(".msg.user"), null, "the history body is still pending");
+
+      resolveHistory(messages);
+      await loading;
+
+      assert.ok(card.parentNode === box, "the newest completed subagent card must stay outside Completed execution");
+      const groups = h.root.querySelectorAll(".execution-group");
+      assert.equal(groups.length, 1);
+      const group = groups[0], items = group.querySelector(".execution-items");
+      assert.equal(group.querySelector("summary").textContent, "Completed execution · 4");
+      const grouped = Array.from(items.children);
+      assert.deepEqual(grouped.slice(0, -1).map((node) => node._historyToolCall?.id), ["old-1", "old-2", "old-3"]);
+      assert.equal(grouped.at(-1), replayed);
+      assert.deepEqual(executionRecords(h.root), [...grouped, card], "the records stay in order without duplicates");
+
+      await h.frame(replaySeamTool("next-tool", "started"));
+      assert.equal(card.parentNode, items, "the next record advances the boundary and lets the completed card fold");
+      assert.deepEqual(Array.from(items.children), [...grouped, card]);
+    } finally {
+      resolveHistory(messages);
+      c.abortEvents();
+      await Promise.all([loading, attaching]);
+    }
+  });
+
+  test(`replay seam discards borrowed cards before a watchdog reconnect (phone=${phone})`, async () => {
+    const h = retainedHistoryHarness(replaySeamMessages(), { phone }), c = h.c;
+    const attaching = c.attachEvents();
+    await h.settle();
+    const result = replaySeamTool("replayed-result");
+    const records = () => executionRecords(h.root);
+    const results = () => records().map((node) => node.body.textContent);
+    const canonical = ["old-1", "old-2", "old-3"];
+    try {
+      await h.frame(result + replaySeamFrame("replace", { text: "Processing the result." }));
+      await c.loadHistory();
+      assert.deepEqual(results(), [...canonical, "replayed-result"]);
+      assert.equal(visibleAssistantAnswers(c.recoveredView.box).length, 1, "the reply advances the execution boundary");
+      const latest = records()[2];
+      assert.ok(latest.parentNode.classList.contains("execution-items"));
+      assert.ok(records().at(-1).parentNode.classList.contains("execution-items"));
+      h.fire(c.LIVE_STALL_MS);
+      await attaching;
+      assert.deepEqual(results(), canonical, "view teardown removes its cards from the stored run");
+      assert.ok(latest.parentNode === h.root, "the newest canonical result stays outside Completed execution");
+      h.fire(2000);
+      await h.settle();
+      assert.equal(h.requests.length, 2, "the watchdog attaches a fresh event reader");
+      assert.deepEqual(results(), canonical);
+      assert.ok(latest.parentNode === h.root, "a status-only reconnect does not advance the latest record");
+      await h.frame(result);
+      assert.deepEqual(results(), [...canonical, "replayed-result"], "receiving the same event on reconnect shows one result");
+      assert.ok(latest.parentNode.classList.contains("execution-items"), "new progress lets the previous result fold");
+    } finally {
+      c.abortEvents();
+      await attaching;
+      await h.settle();
+    }
+  });
+
+  for (const separator of ["visible reply", "running tool"]) {
+    test(`replay seam respects a ${separator} (phone=${phone})`, async () => {
+      const h = retainedHistoryHarness(replaySeamMessages(), { phone, deferReplayPaint: true }), c = h.c;
+      const attaching = c.attachEvents();
+      await h.settle();
+      try {
+        const { box } = c.recoveredView;
+        let first, last;
+        if (separator === "visible reply") {
+          await h.frame(replaySeamFrame("replace", { text: "This prose is still visible." }));
+          h.fire(50);
+          first = box.querySelector(".msg.asst.md");
+          await h.frame(replaySeamFrame("thinking", { text: "Latest recovered reasoning" })
+            + replaySeamFrame("thinking_done", { status: "completed" }));
+          last = executionRecords(box)[0];
+        } else {
+          await h.frame(replaySeamTool("still-running", "started") + replaySeamTool("parallel-result"));
+          [first, last] = executionRecords(box);
+        }
+        await c.loadHistory();
+        const rendered = descendants(h.root);
+        assert.ok(rendered.indexOf(first) >= 0 && rendered.indexOf(last) > rendered.indexOf(first),
+          "the replay keeps both sides of its visible boundary in order");
+        assert.equal(first.hidden, false);
+        assert.equal(last.parentNode, box, "the newest result after a boundary remains visible");
+        assert.equal(box.lastElementChild.classList.contains("pending"), true);
+      } finally {
+        c.abortEvents();
+        await attaching;
+      }
+    });
+  }
+
+  test(`replay seam keeps earlier reasoning before subsequently completed tools (phone=${phone})`, async () => {
+    const h = retainedHistoryHarness(replaySeamMessages(), { phone }), c = h.c;
+    const attaching = c.attachEvents();
+    await h.settle();
+    try {
+      await h.frame(replaySeamFrame("thinking", { text: "Earlier recovered reasoning" })
+        + replaySeamFrame("thinking_done", { status: "completed" }));
+      const { box } = c.recoveredView;
+      const earlier = executionRecords(box)[0];
+      await c.loadHistory();
+      await h.frame(replaySeamTool("later-result") + replaySeamTool("current-tool", "started"));
+      const cards = executionRecords(h.root);
+      assert.deepEqual(cards.filter((node) => node === earlier || node.body.textContent === "later-result")
+        .map((node) => node.body.textContent), ["Earlier recovered reasoning", "later-result"]);
+      assert.equal(earlier.body.textContent, "Earlier recovered reasoning");
+      assert.equal(box.querySelector(".pending").parentNode, box);
+      assert.equal(executionRecords(box)[0].dataset.executionState, "running");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`a next-turn bubble follows previous execution through delayed replay history (phone=${phone})`, async () => {
+    const h = realSendHarness({ phone, sid: "s" }), { c } = h, root = h.elements.msgs;
+    const settle = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
+    Object.assign(c, {
+      historySession: "", historyKeys: [], navigator: { onLine: true }, staleKey: "", revokePreviews() {},
+      console: { error(...args) { assert.fail(args.map(String).join(" ")); } },
+    });
+    const historyKey = script.indexOf("function histKey(");
+    vm.runInContext(script.slice(historyKey, script.indexOf("// The prompt list mirrors", historyKey)), c);
+    const follow = script.indexOf("function armHistoryFollow()");
+    vm.runInContext(script.slice(follow, script.indexOf("function attachLiveBox(", follow)), c);
+    const historyStart = script.indexOf("async function loadHistory(");
+    vm.runInContext(script.slice(historyStart, script.indexOf("// Scrolling to the top of the transcript", historyStart)), c);
+    const oldRows = replaySeamMessages();
+    const oldReasoning = "Previous turn reasoning";
+    const filledRows = [...oldRows, { role: "assistant", content: "", reasoning_content: oldReasoning }];
+    const prompt = "New prompt", answer = "New output", laterPrompt = "Later canonical prompt";
+    let reads = 0, releaseHistory, readingHistory;
+    const delayedHistory = new Promise((resolve) => { releaseHistory = resolve; });
+    const terminalRead = new Promise((resolve) => { readingHistory = resolve; });
+    const api = c.api;
+    c.api = async (url, ...args) => {
+      if (!url.startsWith("/sessions/s/history?")) return api(url, ...args);
+      const delayed = ++reads === 2;
+      const rows = reads === 1 ? oldRows : filledRows;
+      return { headers: { get: () => String(rows.length) },
+        json() {
+          if (!delayed) return Promise.resolve(rows);
+          readingHistory();
+          return delayedHistory;
+        } };
+    };
+    const order = () => Array.from(descendants(root)).flatMap((node) => {
+      if (node._historyToolCall) return [node._historyToolCall.id];
+      if (node.classList?.contains("user")) return [node.dataset.question || node.textContent];
+      if (node.classList?.contains("asst") && !node.hidden && !node.classList.contains("pending")) {
+        if (node.querySelector(".prog")?.textContent === oldReasoning && !node.classList.contains("execution-group")) return [oldReasoning];
+        if (node.classList.contains("md") && node.textContent.includes(answer)) return [answer];
+      }
+      return [];
+    });
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await settle();
+      h.replays[0].frame(replaySeamFrame("thinking", { text: oldReasoning })
+        + replaySeamFrame("thinking_done", { status: "completed" }));
+      await settle();
+      assert.equal(root.querySelector(".execution-items").children.length, 3, "the replay advances the three old tool rows into their group");
+      h.replays[0].frame(replaySeamFrame("done"));
+      await Promise.race([terminalRead, attaching.then(() => assert.fail("terminal replay did not request history"))]);
+      assert.equal(reads, 2, "the terminal replay is waiting for its history body");
+      const entry = await h.start(prompt);
+      await h.accept();
+      await h.frame("replace", { text: answer });
+      const prior = ["Previous prompt", "old-1", "old-2", "old-3"];
+      assert.deepEqual(order().filter((row) => row !== oldReasoning), [...prior, prompt, answer],
+        "sending during the old history read keeps the old tool cards above the new prompt");
+
+      releaseHistory(filledRows);
+      await attaching;
+      assert.deepEqual(order(), [...prior, oldReasoning, prompt, answer],
+        "late history adds the old reasoning above the pending user bubble");
+      assert.equal(entry.userInput.row.parentNode, root, "this history response cannot acknowledge the unsaved prompt");
+
+      const messages = [...filledRows, { role: "user", content: prompt },
+        { role: "assistant", content: answer }, { role: "user", content: laterPrompt }];
+      await c.loadHistory({ sessionId: "s", messages, histTotal: messages.length });
+      assert.deepEqual(order(), [...prior, oldReasoning, prompt, answer, laterPrompt],
+        "history acknowledgment mounts the live output behind its own prompt and ahead of the later turn");
+      assert.equal(entry.userInput.row.parentNode, null);
+      assert.equal(entry.box.dataset.canonicalIndex, undefined, "the live turn uses its input's position");
+
+      await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    } finally {
+      releaseHistory(filledRows);
+      c.abortEvents();
+      await attaching;
+      if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+      c.stopConfirmPoll();
+      c.stopStaleFollow();
+    }
+  });
+
+  test(`a history refresh keeps completed cards before an unindexed user bubble (phone=${phone})`, async () => {
+    const messages = replaySeamMessages(), command = "/subagent traecli";
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const last = executionRecords(h.root).at(-1);
+    const row = c.addUserBubble(command, undefined, h.root);
+    c.pendingUserInputs.set("s", [{
+      row, prompt: command, settled: true, minIndex: messages.length, submittedIndex: messages.length,
+      afterHistoryKey: last.dataset.canonicalIdentity, afterHistoryIndex: Number(last.dataset.canonicalIndex),
+    }]);
+    messages.push({ role: "assistant", content: "Command output" });
+    await c.loadHistory();
+
+    const rendered = descendants(h.root);
+    const cards = executionRecords(h.root);
+    assert.deepEqual(cards.map((card) => card.body.textContent), ["old-1", "old-2", "old-3"]);
+    assert.ok(cards.every((card) => rendered.indexOf(card) < rendered.indexOf(row)),
+      "a stored group must stay above the pending input even though the next canonical row follows it");
+    assert.equal(row.nextElementSibling.querySelector(".msg.asst.md").textContent, "Command output");
+  });
+}
 
 for (const phone of [false, true]) {
   test(`a group stranded behind a newer reply returns to its run position (phone=${phone})`, async () => {
@@ -4984,3 +6501,114 @@ test("a detached turn reattaches at its own position and settles older blocks", 
   assert.deepEqual(synced.map((node) => (node === root ? "root" : "box")), ["root", "box", "root"],
     "mounting the newest block settles the older blocks without waiting for another event");
 });
+
+for (const phone of [false, true]) {
+  test(`recovered replay merges its final completed card into a side-note-split stored tail (phone=${phone})`, async () => {
+  const first = Array.from({ length: 8 }, (_, i) => ({
+    id: "stored-a-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+  }));
+  const second = Array.from({ length: 62 }, (_, i) => ({
+    id: "stored-b-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+  }));
+  const sideNote = {
+    role: "user",
+    reasoning_content: "runtime-origin:synthetic-user:v1",
+    content: "[side-note from=user ts=1700000000] Live guidance (side-note) from user:\n\n或者是不是overflow导致的?",
+  };
+  const messages = [
+    { role: "user", content: "构造出的内容（没有落库）" },
+    { role: "assistant", content: "构造出的内容（没有落库）", tool_calls: first },
+    ...first.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+    sideNote,
+    { role: "assistant", content: "", tool_calls: second },
+    ...second.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+  ];
+  const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+  const view = c.recoveredProgressView("s");
+  c.eventSession = "s";
+  c.recoveredView = view;
+  const emit = (kind, value = {}) => c.handleReplayEvent("s", kind, JSON.stringify(value), view);
+  emit("thinking_start");
+  emit("thinking", { text: "first thought" });
+  emit("thinking_done", { status: "completed" });
+  emit("tool", { id: "run-1", name: "execute_command", phase: "started", arguments: "{}" });
+  emit("tool", { id: "run-1", name: "execute_command", phase: "finished", ok: true, output: "ok" });
+  emit("thinking_start");
+  emit("thinking", { text: "second thought" });
+  emit("thinking_done", { status: "completed" });
+  emit("replace", { text: "Processing the recovered results." });
+  await c.loadHistory();
+    const summaries = () => Array.from(h.root.querySelectorAll(".execution-group"),
+      (group) => group.querySelector("summary").textContent);
+    assert.deepEqual(summaries(), ["Completed execution · 8", "Completed execution · 65"],
+      "the recovered cards must merge into the stored group after the side-note boundary");
+    assert.equal(executionRecords(h.root).length, 73, "every stored and recovered card is preserved");
+    assert.equal(view.box.querySelectorAll(".execution-group").length, 0,
+      "the recovered box must not expose a second execution group");
+    assert.equal(executionRecords(view.box).length, 0,
+      "no completed recovered card remains outside the stored group");
+    assert.equal(visibleAssistantAnswers(view.box).length, 1, "the reply advances the execution boundary");
+    assert.equal(view.box.querySelectorAll(".pending").length, 1,
+      "the recovered activity status stays in the box");
+    c.executionGroupsFor(h.root, true).sync();
+    assert.deepEqual(summaries(), ["Completed execution · 8", "Completed execution · 65"],
+      "a later root sync must not unmerge the recovered final card");
+    assert.equal(executionRecords(view.box).length, 0);
+    view.remove();
+  });
+}
+
+for (const phone of [false, true]) {
+  test(`recovered replay merges a single completed card into a side-note-split stored tail (phone=${phone})`, async () => {
+    const first = Array.from({ length: 8 }, (_, i) => ({
+      id: "stored-a-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+    }));
+    const second = Array.from({ length: 62 }, (_, i) => ({
+      id: "stored-b-" + i, type: "function", function: { name: "read_file", arguments: "{}" },
+    }));
+    const sideNote = {
+      role: "user",
+      reasoning_content: "runtime-origin:synthetic-user:v1",
+      content: "[side-note from=user ts=1700000000] Live guidance (side-note) from user:\n\n或者是不是overflow导致的?",
+    };
+    const messages = [
+      { role: "user", content: "构造出的内容（没有落库）" },
+      { role: "assistant", content: "构造出的内容（没有落库）", tool_calls: first },
+      ...first.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+      sideNote,
+      { role: "assistant", content: "", tool_calls: second },
+      ...second.map((call) => ({ role: "tool", tool_call_id: call.id, content: "ok" })),
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    const view = c.recoveredProgressView("s");
+    c.eventSession = "s";
+    c.recoveredView = view;
+    const emit = (kind, value = {}) => c.handleReplayEvent("s", kind, JSON.stringify(value), view);
+    emit("thinking_start");
+    emit("thinking", { text: "only recovered thought" });
+    emit("thinking_done", { status: "completed" });
+    assert.equal(view.box.querySelectorAll(".execution-group").length, 0,
+      "a single completed recovered card forms no recovered execution group");
+    emit("replace", { text: "Processing the recovered results." });
+    await c.loadHistory();
+    const summaries = () => Array.from(h.root.querySelectorAll(".execution-group"),
+      (group) => group.querySelector("summary").textContent);
+    assert.deepEqual(summaries(), ["Completed execution · 8", "Completed execution · 63"],
+      "the single recovered completed card must merge into the stored group after the side-note boundary");
+    assert.equal(executionRecords(h.root).length, 71, "every stored and recovered card is preserved");
+    assert.equal(view.box.querySelectorAll(".execution-group").length, 0,
+      "the recovered box must not expose a second execution group");
+    assert.equal(executionRecords(view.box).length, 0,
+      "no completed recovered card remains outside the stored group");
+    assert.equal(visibleAssistantAnswers(view.box).length, 1, "the reply advances the execution boundary");
+    assert.equal(view.box.querySelectorAll(".pending").length, 1,
+      "the recovered activity status stays in the box");
+    c.executionGroupsFor(h.root, true).sync();
+    assert.deepEqual(summaries(), ["Completed execution · 8", "Completed execution · 63"],
+      "a later root sync must not unmerge the single recovered completed card");
+    assert.equal(executionRecords(view.box).length, 0);
+    assert.equal(view.box.querySelectorAll(".pending").length, 1,
+      "the recovered activity status remains after a root sync");
+    view.remove();
+  });
+}

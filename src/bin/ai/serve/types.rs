@@ -179,6 +179,8 @@ impl std::fmt::Debug for SessionEventBus {
 pub(crate) struct SessionEventLog {
     next_seq: AtomicU64,
     events: std::sync::Mutex<VecDeque<EventRecord>>,
+    /// The original prompt stays bound to this turn when its event is evicted.
+    user_message_id: std::sync::OnceLock<i64>,
     /// Task metadata survives byte-budget eviction; bodies use explicit replay previews.
     task_reports: std::sync::Mutex<VecDeque<EventRecord>>,
     bytes: AtomicUsize,
@@ -195,6 +197,7 @@ impl Default for SessionEventLog {
         Self {
             next_seq: AtomicU64::new(0),
             events: std::sync::Mutex::new(VecDeque::new()),
+            user_message_id: std::sync::OnceLock::new(),
             task_reports: std::sync::Mutex::new(VecDeque::new()),
             bytes: AtomicUsize::new(0),
             running: AtomicBool::new(true),
@@ -206,7 +209,7 @@ impl Default for SessionEventLog {
 #[cfg(feature = "serve")]
 const MAX_EVENT_RECORDS: usize = 2000;
 #[cfg(feature = "serve")]
-const MAX_EVENT_BYTES: usize = 1 << 20;
+pub(super) const MAX_EVENT_BYTES: usize = 1 << 20;
 #[cfg(feature = "serve")]
 const TASK_REPLAY_OUTPUT_BYTES: usize = 2000;
 /// How long a follower waits for the log's change signal before re-reading
@@ -344,6 +347,14 @@ fn records_after(
 
 #[cfg(feature = "serve")]
 impl SessionEventLog {
+    pub(super) fn record_user_message_id(&self, id: i64) {
+        let _ = self.user_message_id.set(id);
+    }
+
+    pub(super) fn user_message_id(&self) -> Option<i64> {
+        self.user_message_id.get().copied()
+    }
+
     /// Append one event to this log. A turn's forwarder holds the log returned
     /// by [`SessionEventBus::begin`], so a later turn replacing the session
     /// entry cannot redirect or finish this turn's records.

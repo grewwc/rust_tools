@@ -8,9 +8,12 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::super::compress;
-use super::super::compress::COMPRESSED_TOOL_EVIDENCE_MARKER;
+use super::super::compress::{
+    COMPRESSED_TOOL_EVIDENCE_MARKER, PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
+    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX, PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
+};
 use super::super::tool_guidance::ToolGuidanceFilter;
-use super::super::types::{Message, ROLE_INTERNAL_NOTE};
+use super::super::types::{Message, ROLE_INTERNAL_NOTE, RUNTIME_DERIVED_ASSISTANT_ORIGIN};
 use super::connection::{
     open_history_db, open_history_db_with_busy_timeout, sqlite_error, with_cached_read_conn,
 };
@@ -30,7 +33,8 @@ fn read_projected_canonical_messages_after_id(
     after_id: i64,
 ) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
     let mut stmt = conn.prepare(
-        "SELECT role, content, tool_calls, tool_call_id, reasoning_content, source_model
+        "SELECT role, content, tool_calls, tool_call_id, reasoning_content, source_model,
+                reasoning_source_route
          FROM messages
          WHERE id > ?1
          ORDER BY id ASC",
@@ -42,6 +46,7 @@ fn read_projected_canonical_messages_after_id(
         let tool_call_id: Option<String> = row.get(3)?;
         let reasoning_content: Option<String> = row.get(4)?;
         let source_model: Option<String> = row.get(5)?;
+        let source_route: Option<String> = row.get(6)?;
         Ok((
             Message {
                 role,
@@ -51,17 +56,18 @@ fn read_projected_canonical_messages_after_id(
                 reasoning_content,
             },
             source_model,
+            source_route,
         ))
     })?;
 
     // Task reports are canonical display metadata, never model context.
     let mut rows_out = Vec::new();
     for row in rows {
-        let (mut message, source_model) = row?;
+        let (mut message, source_model, source_route) = row?;
         if crate::ai::tools::task_tools::TaskReport::is_message_metadata(&message) {
             message.reasoning_content = None;
         }
-        rows_out.push((message, source_model));
+        rows_out.push((message, source_model, source_route));
     }
     // One pass over the whole tail so the most recent tool groups keep their
     // narration while older ones stay tightly capped.
@@ -164,12 +170,10 @@ pub(in crate::ai) fn read_context_history_sqlite(
 /// decoded fields, and counting every `user` row includes runtime-synthetic
 /// users. Images use a nominal in-memory charge that raw JSON cannot safely
 /// upper-bound, so any potential image marker forces the exact path. Guidance
-/// filtering and most persisted-message sanitization can only remove or shrink
-/// the remaining values. Exact-replay reasoning in the canonical tail is the
-/// exception: its model-bound persistence wrapper can grow the field, so that
-/// delta is measured explicitly below. The query is deliberately conservative:
-/// an uncertain or oversized projection falls back to the exact
-/// decode-and-filter path.
+/// filtering and persisted-message sanitization can only remove or shrink
+/// the billable values. Raw tool state may overstate the projection when a
+/// tool batch has no matching result or its reasoning is deferred. Rebill the
+/// canonical tail when its tool state can change the preflight decision.
 pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
     path: &Path,
     projection_fingerprint: &str,
@@ -203,23 +207,29 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
             })
             .map(|(source_message_id, _, _)| source_message_id);
         let after_id = snapshot_source.unwrap_or(0);
+        // Canonical assistant answers retain only encrypted replay and runtime
+        // provenance for history billing. Plaintext is dropped or deferred.
+        let canonical_tail_sql = "
+            SELECT role, content, tool_calls,
+                   CASE WHEN role = 'assistant'
+                            AND (tool_calls IS NULL OR tool_calls = '[]')
+                            AND reasoning_content <> ?5
+                            AND substr(reasoning_content, 1, length(?6)) <> ?6
+                        THEN NULL ELSE reasoning_content END AS reasoning_content,
+                   1 AS is_canonical
+            FROM messages WHERE id > ?3";
         let projection_sql = if snapshot_source.is_some() {
-            "SELECT role, content, tool_calls, reasoning_content FROM context_messages
-             UNION ALL
-             SELECT role, content, tool_calls, reasoning_content
-             FROM messages WHERE id > ?3"
+            format!(
+                "SELECT role, content, tool_calls, reasoning_content, 0 AS is_canonical FROM context_messages
+                 UNION ALL {canonical_tail_sql}"
+            )
         } else {
-            "SELECT role, content, tool_calls, reasoning_content
-             FROM messages WHERE id > ?3"
+            canonical_tail_sql.to_owned()
         };
         let sql = format!(
             "SELECT
                  COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0),
-                 COALESCE(SUM(
-                     length(content)
-                     + COALESCE(length(tool_calls), 0)
-                     + COALESCE(length(reasoning_content), 0)
-                 ), 0),
+                 COALESCE(SUM(stored_message_chars), 0),
                  COALESCE(SUM(CASE
                      WHEN role = ?1 AND instr(content, ?2) > 0 THEN
                          length(content)
@@ -236,16 +246,42 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                          )
                      THEN 1
                      ELSE 0
-                 END), 0)
-             FROM ({projection_sql})"
+                 END), 0),
+                 COALESCE(SUM(stored_message_chars) FILTER (WHERE is_canonical), 0),
+                 COALESCE(SUM(COALESCE(length(tool_calls), 0) + billed_reasoning_chars)
+                     FILTER (WHERE is_canonical AND role = 'assistant'
+                             AND tool_calls IS NOT NULL AND tool_calls <> '[]'), 0)
+             FROM (
+                 SELECT *, length(content) + COALESCE(length(tool_calls), 0)
+                         + billed_reasoning_chars AS stored_message_chars
+                 FROM (
+                     SELECT *, CASE WHEN role = 'assistant'
+                                         AND (substr(reasoning_content, 1, length(?4)) = ?4
+                                              OR substr(reasoning_content, 1, length(?7)) = ?7)
+                                    THEN 0 ELSE COALESCE(length(reasoning_content), 0) END
+                               AS billed_reasoning_chars
+                     FROM ({projection_sql})
+                 )
+             )"
         );
-        let (user_rows, stored_chars, compressed_tool_evidence_chars, potential_image_rows) = tx
+        let (
+            user_rows,
+            stored_chars,
+            compressed_tool_evidence_chars,
+            potential_image_rows,
+            canonical_chars,
+            canonical_tool_state_chars,
+        ) = tx
             .query_row(
                 &sql,
                 params![
                     ROLE_INTERNAL_NOTE,
                     COMPRESSED_TOOL_EVIDENCE_MARKER,
-                    after_id
+                    after_id,
+                    PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
+                    RUNTIME_DERIVED_ASSISTANT_ORIGIN,
+                    PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
+                    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
                 ],
                 |row| {
                     Ok((
@@ -253,72 +289,46 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                         row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
                         row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
                     ))
                 },
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
 
-        // Snapshot rows are already sanitized. Canonical-tail reasoning is raw,
-        // and exact-replay models wrap it with model provenance before it enters
-        // the projection. Measure only that small tail delta so the aggregate
-        // remains an upper bound without decoding every projected message.
-        let mut replay_stmt = tx
-            .prepare(
-                "SELECT tool_calls, reasoning_content, source_model
-                 FROM messages
-                 WHERE id > ?1
-                   AND role = 'assistant'
-                   AND tool_calls IS NOT NULL
-                   AND reasoning_content IS NOT NULL
-                   AND source_model IS NOT NULL",
-            )
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let replay_rows = replay_stmt
-            .query_map(params![after_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        let mut replay_wrapper_extra_chars = 0usize;
-        for row in replay_rows {
-            let (tool_calls, reasoning, source_model) =
-                row.map_err(|error| io::Error::other(error.to_string()))?;
-            if !decode_tool_calls(Some(&tool_calls)).is_some_and(|calls| !calls.is_empty())
-                || compress::is_persisted_reasoning_replay(&reasoning)
-                || !crate::ai::models::reasoning_content_replay_enabled(&source_model)
-            {
-                continue;
-            }
-            let wrapped_chars = compress::encode_reasoning_replay_state(&source_model, &reasoning)
-                .chars()
-                .count();
-            replay_wrapper_extra_chars = replay_wrapper_extra_chars
-                .checked_add(wrapped_chars.saturating_sub(reasoning.chars().count()))
-                .ok_or_else(|| io::Error::other("reasoning replay size overflow"))?;
-        }
-        drop(replay_stmt);
-        tx.commit()
-            .map_err(|error| io::Error::other(error.to_string()))?;
-
-        let stored_chars = stored_chars
-            .checked_add(
-                i64::try_from(replay_wrapper_extra_chars)
-                    .map_err(|_| io::Error::other("reasoning replay size overflow"))?,
-            )
-            .ok_or_else(|| io::Error::other("projected history size overflow"))?;
-
         let within =
             |value: i64, limit: usize| usize::try_from(value).is_ok_and(|value| value <= limit);
-        Ok(within(user_rows, max_user_turns)
-            && (history_max_chars == 0 || within(stored_chars, history_max_chars))
-            && within(
+        if !within(user_rows, max_user_turns)
+            || !within(
                 compressed_tool_evidence_chars,
                 max_compressed_tool_evidence_chars,
             )
-            && potential_image_rows == 0)
+            || potential_image_rows != 0
+        {
+            return Ok(false);
+        }
+        if history_max_chars == 0 {
+            return Ok(true);
+        }
+
+        let fits = if within(stored_chars, history_max_chars) {
+            true
+        } else if canonical_tool_state_chars > 0
+            && within(stored_chars - canonical_tool_state_chars, history_max_chars)
+        {
+            let tail = read_projected_canonical_messages_after_id(&tx, after_id)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let snapshot_chars = stored_chars - canonical_chars;
+            usize::try_from(snapshot_chars)
+                .ok()
+                .and_then(|chars| chars.checked_add(compress::messages_total_chars_pub(&tail)))
+                .is_some_and(|chars| chars <= history_max_chars)
+        } else {
+            false
+        };
+        tx.commit()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(fits)
     })
 }
 
