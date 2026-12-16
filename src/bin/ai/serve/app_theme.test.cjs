@@ -899,7 +899,7 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "8899a5c3c2575e6d183b5de66594ecd29b808efb8f80e27e7157a79c22de6b08",
+    "cff0a8eba332c23816d15f8da6b10483ae4bc6bcede5b1c94f5319471bc3246e",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -909,7 +909,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "8899a5c3c2575e6d183b5de66594ecd29b808efb8f80e27e7157a79c22de6b08",
+    "cff0a8eba332c23816d15f8da6b10483ae4bc6bcede5b1c94f5319471bc3246e",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1219,7 +1219,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "1f49e7d5ae664111c8b62e416ad2f2b3a6ae9d43edbc2dca791095c864c5dcf6",
+    "fdaa5d76e85aba1e36f9bca6d5e677e4404f74254e941ab36692ced00dc1b0e4",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

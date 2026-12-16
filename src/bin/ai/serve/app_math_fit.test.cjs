@@ -253,7 +253,7 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // The snapshot also carries the session id's selection exception inside the
   // otherwise non-selectable bar, and the finished-turn footer's quiet
   // elapsed-time hint.
-  assert.equal(Buffer.byteLength(css), 118122);
+  assert.equal(Buffer.byteLength(css), 118132);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "27efa2bec08e431f268824d7fb0c9f90a1e651339f8693a1263cf6be5b5e7bbf");
+    "e451c21365de17c3ad8ec1463c0f4e5ecd7ae4a54c01fecb94043b5b3fc93b9e");
 });

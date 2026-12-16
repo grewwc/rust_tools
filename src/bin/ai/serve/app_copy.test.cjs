@@ -483,6 +483,15 @@ test("a finished answer's footer keeps one quiet turn-duration hint", () => {
   h.context.setAnswerDuration(answer, 65000);
   assert.equal(answer.querySelectorAll(".turn-duration").length, 1, "repeated completions cannot duplicate the hint");
   assert.equal(answer.querySelector(".turn-duration").textContent, "(耗时 x65000)");
+  // The live footer can paint the duration before the timestamp exists; the
+  // timestamp must then land directly before it, not after the status span.
+  const late = h.answer("晚到的结论");
+  h.context.setAnswerDuration(late, 7000);
+  h.context.setMessageTimestamp(late, { created_at: 1700000000 });
+  const lateStamp = late.querySelector(".message-time");
+  assert.equal(lateStamp.nextElementSibling, late.querySelector(".turn-duration"),
+    "a timestamp added after the hint still sits directly before it");
+  assert.equal(lateStamp.style.marginRight, "0", "the timestamp yields the leading auto margin to the hint");
   const pending = h.context.addMsg("assistant", "…", "asst md pending", h.msgs);
   h.context.setAnswerDuration(pending, 1000);
   assert.equal(pending.querySelector(".turn-duration"), null, "an unfinished answer carries no duration");
