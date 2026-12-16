@@ -2202,6 +2202,7 @@ test("user image references stay visible as placeholders; assistant media stays 
   const rendered = [];
   Object.assign(h.context, {
     callLabel: () => "tool",
+    messageTimestampOf: () => null,
     sessionId: "session-a",
     addUserBubble: (text, index) => rendered.push({ user: text, index }),
     addMsgMd: (text) => rendered.push({ assistant: h.render(text) }),
@@ -2241,6 +2242,7 @@ test("image reread followups stay internal without losing real prompts or canoni
   ];
   for (const [start, end] of chunks) vm.runInContext(script.slice(script.indexOf(start), script.indexOf(end)), h.context);
   Object.assign(h.context, {
+    messageTimestampOf: () => null,
     sessionId: "session-a",
     taskReportOf: () => null,
     addUserBubble: (text, index) => rendered.push({ role: "user", text, index }),
@@ -2445,6 +2447,7 @@ function indexedHistoryHarness(options = {}) {
   Object.assign(h.context, {
     addUserBubble: (text, index, parent) => append("user", text, parent),
     addMsgMd: (text, parent) => append("assistant", text, parent),
+    messageTimestampOf: () => null,
     // Cards carry their <details>; this stub has none, so a stored fold cannot
     // be restored through it and the row renderer must cope with that.
     addFold: (label, text, parent) => ({ ...append("tool", text, parent), box: { querySelector: () => null, dataset: {} } }),

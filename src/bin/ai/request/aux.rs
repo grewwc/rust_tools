@@ -1280,7 +1280,7 @@ pub(crate) fn charge_llm_usage_to_kernel(
 
 /// Equivalent to [`charge_llm_usage_to_kernel`], but takes a `SharedKernel`
 /// directly. Intended for callers without an `App` handle (e.g. background
-/// reflection's `background_call`): `GLOBAL_OS` and `App.os` share the same
+/// reflection callers): `GLOBAL_OS` and `App.os` share the same
 /// `Arc<Mutex<Kernel>>`, so the accounting semantics are identical.
 pub(crate) fn charge_llm_usage_via_kernel(
     os: &aios_kernel::kernel::SharedKernel,

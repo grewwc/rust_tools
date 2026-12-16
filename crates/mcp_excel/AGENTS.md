@@ -36,7 +36,7 @@ diagnostic). The three that cost the most when broken:
 ## Invariants (do not break)
 
 1. **No session / no shutdown hook.** Excel owns state across one-shot `osascript -e` calls; `main` holds no state; idempotent `open_workbook` (reuse-if-open) stitches calls.
-2. **Raw AppleScript diagnostics.** `run_osascript` (`src/osa.rs`) returns
+2. **Raw AppleScript diagnostics.** `osa::run` (`src/osa.rs`) returns
    Excel/osascript stderr verbatim — including the `-50`/`-10003` codes, e.g.
    `execution error: ... (-50)`. The shared **Error wording** in
    `crates/mcp_stdio/AGENTS.md` is not applied at this boundary, so a host

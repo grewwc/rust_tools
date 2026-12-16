@@ -40,10 +40,9 @@ contract lives in `crates/mcp_stdio/AGENTS.md`; this guide owns the host side.
    every other configured server.
 10. **A restart invalidates the cached schemas.** The tool/resource/prompt
     cache is rebuilt only when a restart completes, including re-discovery
-    (`restart_connection` in `client.rs`); the `reset_server` path returns
-    directly, and a restart or discovery failure leaves the catalog serving
-    pre-restart schemas. Rebuild outside the per-server lock (outer → inner
-    order).
+    (`restart_connection` in `client.rs`); a restart or discovery failure
+    leaves the catalog serving pre-restart schemas. Rebuild outside the
+    per-server lock (outer → inner order).
 11. **Streamable HTTP session state.** Capture `Mcp-Session-Id` from responses,
     replay it on every POST, and send `MCP-Protocol-Version` after initialize.
     A 404 means the session is gone and restart is required.

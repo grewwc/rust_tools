@@ -436,9 +436,9 @@ pub trait RlimitOps {
 // =============================================================================
 // Design goal: replace the scattered agent-side problem of "nothing is recorded after an
 // HTTP request completes" with an in-kernel LLM device. When any LLM call finishes
-// (stream or non-stream), the parsed usage is reported to the kernel via `sys_llm_account`;
+// (stream or non-stream), the parsed usage is reported to the kernel via `llm_account`;
 // the kernel is responsible for:
-//   1) converting prompt/completion tokens into cost_micros using `LlmPriceTable`
+//   1) converting prompt/completion tokens into cost_micros using `llm_price(model)`
 //   2) atomically folding tokens and cost into a ResourceUsageDelta and charging via rusage_charge
 //   3) recording an llm.account event in the trace ring
 //
@@ -479,7 +479,7 @@ pub struct LlmUsageReport {
     pub latency_ms: u64,
 }
 
-/// Return value of `sys_llm_account`: reports this call's cost to the caller and passes
+/// Return value of `llm_account`: reports this call's cost to the caller and passes
 /// through the rlimit verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmAccountOutcome {

@@ -327,6 +327,50 @@ mod tests {
         assert!(validate_no_injection_surface(r#"echo "user=$(rm -rf /)""#).is_err());
     }
 
+    #[test]
+    fn injection_allows_case_clause_patterns() {
+        // `)` terminates a case pattern, not a subshell; plain case statements
+        // must not be reported as unmatched-subshell closes.
+        assert!(
+            validate_no_injection_surface("case \"$t\" in *\" \"*) echo skip;; *) echo keep;; esac")
+                .is_ok()
+        );
+        // Optional leading `(`, alternation, and `;&` fallthrough forms.
+        assert!(
+            validate_no_injection_surface("case $x in (a|b) echo one;& c) echo two;; esac").is_ok()
+        );
+        // Nested case constructs close in order.
+        assert!(
+            validate_no_injection_surface("case $x in a) case $y in b) echo nested;; esac;; esac")
+                .is_ok()
+        );
+        // Multi-line clause layout inside a loop.
+        assert!(
+            validate_no_injection_surface(
+                "for f in a b; do\n  case $f in\n    a) echo a;;\n    *) echo other;;\n  esac\ndone"
+            )
+            .is_ok()
+        );
+        // Pattern terminators must not leak into later regions: arithmetic, escaped
+        // parens, quoted substitutions, and subshells after `esac` stay balanced.
+        assert!(validate_no_injection_surface("case $x in a) echo $((1 + 2));; esac").is_ok());
+        assert!(validate_no_injection_surface("case $x in a\\)b) echo x;; esac").is_ok());
+        assert!(validate_no_injection_surface("case \"$x\" in \"$(echo a)\") echo x;; esac").is_ok());
+        assert!(validate_no_injection_surface("case $x in a) ;; esac && (echo ok)").is_ok());
+    }
+
+    #[test]
+    fn injection_still_validates_case_body_commands() {
+        // Clause bodies are validated like any other command text.
+        assert!(validate_no_injection_surface("case $x in a) echo $(rm -rf /);; esac").is_err());
+    }
+
+    #[test]
+    fn function_definition_reports_the_real_reason() {
+        let err = validate_no_injection_surface("check() { echo hi; }").unwrap_err();
+        assert!(err.contains("function definition"), "got: {err}");
+    }
+
     // ---- end-to-end validate_execute_command ----
 
     fn validate(cmd: &str) -> Result<(), String> {

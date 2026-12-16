@@ -786,7 +786,17 @@ fn start_child(
         .and_then(|mut file| file.write_all(prompt.as_bytes()))
         .map_err(|_| CommitMessageError::SpawnFailed)?;
     let mut cmd = Command::new(exe);
-    cmd.args(["--session", &session.id, "--model", model])
+    // Commit-message generation is a short summary task: the pure agent keeps
+    // the prompt minimal, and medium effort bounds the thinking latency.
+    cmd.args([
+        "--pure",
+        "--session",
+        &session.id,
+        "--model",
+        model,
+        "--reasoning-effort",
+        "medium",
+    ])
         .current_dir(&session.directory)
         .env("CONFIGW_PATH", config_file)
         .env(background::SERVE_CHILD_ENV, "1")

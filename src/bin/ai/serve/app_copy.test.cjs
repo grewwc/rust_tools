@@ -74,6 +74,10 @@ function harness({ clipboard, fallback = true, phone = false } = {}) {
       return current;
     }
     remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+    after(...nodes) {
+      const anchor = this.nextElementSibling;
+      for (const node of nodes) this.parentNode.insertBefore(node, anchor);
+    }
     setAttribute(name, value) { this.attributes[name] = String(value); }
     getAttribute(name) { return this.attributes[name] ?? null; }
     matches(selector) {
@@ -385,6 +389,24 @@ test("timestamp metadata refreshes history render keys without changing fold or 
   assert.equal(first.text, second.text);
 });
 
+test("a stored turn's elapsed time runs from its prompt to the terminal answer", () => {
+  const h = harness();
+  h.context.textOf = (content) => content;
+  h.context.isRuntimeSyntheticUser = (m) => m?.runtime_synthetic === true;
+  vm.runInContext(between("function historyRowsOf(", "function historyExecutionOf("), h.context);
+  const prompt = { role: "user", content: "问题", created_at: 1000 };
+  const note = { role: "user", content: "运行提示", runtime_synthetic: true, created_at: 1010 };
+  const narration = { role: "assistant", content: "先看文件", tool_calls: [{ id: "c1" }], created_at: 1020 };
+  const answer = { role: "assistant", content: "回答", created_at: 1065 };
+  const rows = h.context.historyRowsOf([prompt, note, narration, answer], 4, true).rows;
+  assert.equal(rows.at(-1).turnElapsedMs, 65000, "the answer closes the turn opened by the prompt");
+  assert.equal(rows.find((row) => row.message === narration).turnElapsedMs, null,
+    "tool narration belongs to the turn but is not its terminal answer");
+  assert.equal(rows[0].turnElapsedMs, null);
+  const orphan = h.context.historyRowsOf([answer], 1, true).rows[0];
+  assert.equal(orphan.turnElapsedMs, null, "without a fetched prompt there is no start anchor");
+});
+
 test("live timestamp metadata appears once only on the finished answer and resets between segments", async () => {
   const copied = [], h = streamHarness({ clipboard: { writeText: async (text) => { copied.push(text); } } });
   const instant = new Date(2026, 10, 13, 9, 5).getTime();
@@ -442,6 +464,31 @@ test("user and side-note timestamps share the assistant footer geometry on both 
   const phone = html.slice(html.indexOf("@media (max-width:700px)"));
   assert.match(phone, /\.message-time \{ font-size:12px;/);
   assert.doesNotMatch(html.match(/\.message-time \{([^}]*)\}/)[1], /(?:^|;)\s*(?:position|height):/);
+});
+
+test("a finished answer's footer keeps one quiet turn-duration hint", () => {
+  const h = harness();
+  const answer = h.answer("结论");
+  const actions = answer.querySelector(".answer-actions");
+  const stamp = h.document.createElement("span");
+  stamp.className = "message-time";
+  actions.insertBefore(stamp, actions.firstChild);
+  h.context.setAnswerDuration(answer, 5000);
+  assert.equal(answer.querySelectorAll(".turn-duration").length, 1);
+  assert.equal(answer.querySelector(".turn-duration").textContent, "(耗时 0:00)");
+  assert.equal(answer.querySelector(".turn-duration").parentNode, actions);
+  assert.equal(stamp.nextElementSibling, answer.querySelector(".turn-duration"),
+    "the hint follows the timestamp instead of sitting beside the buttons");
+  h.context.formatElapsed = (ms) => "x" + ms;
+  h.context.setAnswerDuration(answer, 65000);
+  assert.equal(answer.querySelectorAll(".turn-duration").length, 1, "repeated completions cannot duplicate the hint");
+  assert.equal(answer.querySelector(".turn-duration").textContent, "(耗时 x65000)");
+  const pending = h.context.addMsg("assistant", "…", "asst md pending", h.msgs);
+  h.context.setAnswerDuration(pending, 1000);
+  assert.equal(pending.querySelector(".turn-duration"), null, "an unfinished answer carries no duration");
+  assert.match(html, /\.turn-duration \{[^}]*color:var\(--dim\);[^}]*font-size:11px;[^}]*font-variant-numeric:tabular-nums/);
+  const phone = html.slice(html.indexOf("@media (max-width:700px)"));
+  assert.match(phone, /\.turn-duration \{ font-size:12px; \}/, "phone metadata keeps the larger footer size");
 });
 
 for (const phone of [false, true]) test(`live user timestamp is visible before the answer completes (phone=${phone})`, () => {

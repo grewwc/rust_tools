@@ -11,7 +11,7 @@
       },
       "patch": {
         "type": "string",
-      "description": "Inline patch: a unified diff or a `*** Begin Patch` / `*** End Patch` envelope with `*** Update File:`, `*** Add File:`, `*** Delete File:`, or `*** Replace in line:` sections. No Markdown fences or no-op edits. Use `@@` hunks for updates and `+`-prefixed content for adds. `*** Replace in line:` takes three single-line fields: `anchor:` (unique substring of the target line), `old:` (exact substring to replace), `new:` (replacement; empty deletes `old`). For whole-line edits use an update hunk. Limit 8000 chars; split larger edits or use `patch_file`."
+      "description": "Inline patch: a unified diff or a `*** Begin Patch` / `*** End Patch` envelope with `*** Update File:`, `*** Add File:`, `*** Delete File:`, or `*** Replace in line:` sections. No Markdown fences or no-op edits. Use `@@` hunks for updates and `+`-prefixed content for adds. `*** Replace in line:` takes three single-line fields: `anchor:` (unique substring of the target line), `old:` (exact substring to replace), `new:` (replacement; empty deletes `old`). For whole-line edits use an update hunk. Limit 32000 chars; split larger edits or use `patch_file`."
       },
       "patch_file": {
         "type": "string",

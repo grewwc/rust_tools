@@ -98,6 +98,10 @@ inventory::submit!(ToolHistoryPolicyRegistration {
     },
 });
 
+// Inline patches travel through the context manager and can be truncated mid-flight,
+// so they stay capped well below the file-backed path; `patch_file` carries the
+// genuinely large patches and only needs a loose safety cap.
+const MAX_INLINE_PATCH_CHARS: usize = 32_000;
 const MAX_PATCH_FILE_CHARS: usize = 64_000;
 
 type PatchSourceKey = (String, usize, String, PathBuf, String);
@@ -349,7 +353,7 @@ fn execute_apply_patch_impl(args: &Value, mut emit: impl FnMut(&str)) -> Result<
     }
     if from_file {
         // patch_file is meant to carry large patches (inline patches get truncated
-        // by the context manager), so it is exempt from the 8K inline limit; only a
+        // by the context manager), so it is exempt from the inline limit; only a
         // loose safety cap is set to stop the model from misreading oversized files.
         if patch.chars().count() > MAX_PATCH_FILE_CHARS {
             return Err(format!(
@@ -364,15 +368,15 @@ fn execute_apply_patch_impl(args: &Value, mut emit: impl FnMut(&str)) -> Result<
         // manager (appearing as a missing/partial patch or a misleading context
         // mismatch). Erroring out directly with a splitting path beats feeding
         // truncated text to the parser.
-        const MAX_INLINE_PATCH_CHARS: usize = 8_000;
         if patch.chars().count() > MAX_INLINE_PATCH_CHARS {
             return Err(format!(
-                "patch too large ({} chars; limit 8000). Large patches are likely to be truncated \
+                "patch too large ({} chars; limit {}). Large patches are likely to be truncated \
                  by the context manager mid-flight. Split the edit into multiple smaller \
                  apply_patch calls (a few hunks each), write the patch to a temp file with \
                  write_file(temp=true) and pass its path as `patch_file`, or use write_file for a \
                  full-file rewrite.",
-                patch.chars().count()
+                patch.chars().count(),
+                MAX_INLINE_PATCH_CHARS
             ));
         }
     }

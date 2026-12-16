@@ -480,33 +480,6 @@ pub(super) async fn stream_response(
 /// line in place (cursor up + clear + rewrite) and stays put until
 /// `clear_waiting_hint` fires — at the next renderable chunk or at stream end.
 
-/// Minimum interval between in-place refreshes of a live rate hint, shared by the
-/// deferred-body "generating…" hint and the tool-call "receiving `X` arguments…" hint
-/// (only one of them owns the row at a time). The refresh is chunk-driven (no timer in
-/// the stream loop), so this bounds terminal repaints to ~2 Hz while tokens keep
-/// flowing; a stalled stream keeps the last written rate.
-
-/// Real-time output-throughput text for the deferred-body "generating…" hint.
-/// While `defer_assistant_body` withholds the final answer from the terminal until
-/// the completion/citation gates accept it, this in-place rewrite is the only
-/// place the live rate is visible. Called on each committed output chunk and
-/// throttled by `DEFERRED_HINT_RATE_REFRESH_MS`; rows whose text is unchanged are
-/// not repainted, so there is no flicker. The `~` prefix marks the estimate as
-/// heuristic; the exact server-reported numbers are printed at stream end by
-/// `maybe_print_token_throughput_metrics`.
-
-/// Live argument-throughput text for the tool-call receiving hint. Tool-call arguments
-/// are never printed to the terminal (`write_tool_call_arguments_stream` is a no-op), so
-/// this in-place rewrite is the only sign that a large payload — apply_patch,
-/// execute_command, task, … — is still flowing. Throttled and gated exactly like the
-/// deferred-body hint; the `~` prefix marks the count as a text-based estimate.
-
-/// Pure formatter for a waiting hint's live rate text (`~N tok @ R tok/s`), shared by the
-/// deferred-body "generating…" hint and the tool-call "receiving `X` arguments…" hint.
-/// `None` until the first token of that window and until `MIN_RATE_WINDOW` has elapsed,
-/// mirroring `format_token_rate`'s "—" gate so the very first chunk is not reported as a
-/// misleading burst rate.
-
 fn immediate_cancel_result(app: &App, state: &mut StreamProcessingState) -> Option<StreamResult> {
     stream_interrupt_requested(app).then(|| cancelled_stream_result(state))
 }

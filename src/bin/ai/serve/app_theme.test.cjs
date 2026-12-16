@@ -893,12 +893,13 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // paragraph-sized KaTeX rule with automatic overflow on both axes, plus the
 // mobile warm user timestamp color, token-based plan/task cards, and the
 // opaque sidebar running badges and rails, and the compact Manage groups rows.
-// The session id keeps native selection inside the otherwise non-selectable bar.
+// The session id keeps native selection inside the otherwise non-selectable bar,
+// and the finished-turn footer carries its quiet elapsed-time hint.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "4903326009235fbca0dbcb7350bdd0d207ba21f55256a41ea3db257b9e26be86",
+    "8899a5c3c2575e6d183b5de66594ecd29b808efb8f80e27e7157a79c22de6b08",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -908,7 +909,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "4903326009235fbca0dbcb7350bdd0d207ba21f55256a41ea3db257b9e26be86",
+    "8899a5c3c2575e6d183b5de66594ecd29b808efb8f80e27e7157a79c22de6b08",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1218,7 +1219,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "69ea17bc7165e9d7f37cccaa4fb55ef4d3455c75353de74931f55a0f73f74fe2",
+    "1f49e7d5ae664111c8b62e416ad2f2b3a6ae9d43edbc2dca791095c864c5dcf6",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

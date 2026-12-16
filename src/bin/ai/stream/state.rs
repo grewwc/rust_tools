@@ -141,7 +141,7 @@ pub(super) struct StreamRenderState {
     /// Throttle stamp for in-place live-rate rewrites of a waiting hint — the
     /// deferred-body "generating…" hint and the tool-call "receiving `X` arguments…"
     /// hint share it (see `refresh_deferred_body_rate_hint` /
-    /// `refresh_tool_call_rate_hint` in runtime.rs); it bounds terminal repaints
+    /// `refresh_tool_call_rate_hint` in runtime/hints.rs); it bounds terminal repaints
     /// while chunks keep flowing.
     pub(super) waiting_hint_rate_refreshed_at: Option<Instant>,
     pub(super) printed_tool_calls_header: bool,

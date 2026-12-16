@@ -1,13 +1,13 @@
 {
   "name": "search_overflow",
-  "description": "Search archived session content; return verbatim excerpts with paths and line numbers. For a recent original result, use order:'recent', kind:'evidence', match:'phrase' and text from that result. Set view:'files' for a path/count/line map without excerpts.",
+  "description": "Search archived session content by literal substring (case-insensitive; not semantic: no synonyms, stemming, or fuzzy matching) and return verbatim excerpts with paths and line numbers. Use match:'phrase' only for verbatim text known to appear in the archive, contiguous on one line; for a recent original result, add order:'recent', kind:'evidence' and pass verbatim text from it. For concept recall, use match:'any' with distinctive literal tokens or is_regex:true. Set view:'files' for a path/count/line map without excerpts.",
   "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicate lines collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep a one-line footer. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Line numbers are 1-based read_file offsets. view='files' lists paths/counts/lines without excerpts. Zero kind hits: retry kind:'all'. Zero hits with match=phrase or match=all: retry match=any. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated ordering can differ from a larger call. A miss means not found under these filters, not proof it never existed.",
   "parameters": {
     "type": "object",
     "properties": {
       "query": {
         "type": "string",
-        "description": "Nonempty search text, or one regex when is_regex:true."
+        "description": "Nonempty search text, or one regex when is_regex:true. Matching is literal substring, not semantic: use distinctive verbatim tokens or error text rather than a topic phrase; match:'phrase' requires the exact contiguous text on one line."
       },
       "order": {
         "type": "string",
@@ -19,7 +19,7 @@
         "type": "string",
         "enum": ["any", "all", "phrase"],
         "default": "any",
-        "description": "Default any: OR substrings plus CJK pairs (runs >=3; up to 24 sampled pairs); full coverage/phrase ranks higher. all: every distinct typed term on one line. phrase: untouched literal substring, no expansion; requires is_regex:false. Regex any/all use one pattern. Paths never switch modes automatically."
+        "description": "Default any: OR substrings plus CJK pairs (runs >=3; up to 24 sampled pairs); full coverage/phrase ranks higher. all: every distinct typed term on one line. phrase: untouched literal substring on one line, no expansion; requires is_regex:false. Regex any/all use one pattern. Paths never switch modes automatically."
       },
       "kind": {
         "type": "string",

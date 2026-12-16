@@ -844,7 +844,7 @@ mod tests {
 
     fn wake_note_text(pid: u64, ids: &[&str], checkpoint: &str) -> String {
         // Keeps in sync with the TASK_WAIT_TIMEOUT message format of
-        // driver/process_context.rs format_wakeup_prompt + task_tools.rs: the
+        // driver/process_context.rs format_wakeup_prompt + tools/task_tools/: the
         // mailbox sits between "New mailbox messages:\n" and
         // "\n\nWake-up handling rules:", with exactly one TASK_WAIT_TIMEOUT message.
         format!(

@@ -251,8 +251,9 @@ test("formula overflow and paragraph typography apply across every theme", () =>
 test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and desktop themes", () => {
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   // The snapshot also carries the session id's selection exception inside the
-  // otherwise non-selectable bar.
-  assert.equal(Buffer.byteLength(css), 117506);
+  // otherwise non-selectable bar, and the finished-turn footer's quiet
+  // elapsed-time hint.
+  assert.equal(Buffer.byteLength(css), 118122);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "69b8b9b2aba3274742cffe5e67e3c8684ff6fcb59ef2bdacd4e61a68fcf57ca3");
+    "27efa2bec08e431f268824d7fb0c9f90a1e651339f8693a1263cf6be5b5e7bbf");
 });

@@ -922,6 +922,13 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 .msg.user > .message-actions, #sidequeuelist .message-actions { display:flex; justify-content:flex-end; align-items:center; gap:8px; margin-top:8px; }
 .message-actions > .message-time { margin-right:auto; }
 .answer-actions > .message-time { margin-right:auto; }
+/* A finished turn's elapsed time follows its timestamp in parentheses: the
+   same quiet metadata row, never competing with the reply text. */
+.turn-duration { flex:0 0 auto; color:var(--dim); font-size:11px; font-weight:var(--fw-meta); line-height:1.4; font-variant-numeric:tabular-nums; white-space:nowrap; }
+/* The duration inherits the timestamp's leading slot, so the pair stays at the
+   left edge while the footer buttons keep the right. */
+.answer-actions > .message-time:has(+ .turn-duration) { margin-right:0; }
+.answer-actions > .turn-duration { margin-right:auto; }
 .msg.user .answer-copy,
 .msg.md .answer-copy { position:relative; flex:0 0 auto; min-width:52px; min-height:32px; padding:4px 10px; border:1px solid var(--line); border-radius:8px; background:transparent; color:var(--dim); font-size:12px; touch-action:manipulation; }
 /* The box stays small; the touch area still reaches the 44px target. */
@@ -1573,6 +1580,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   .msg.md .p { margin:4px 0; }
   .msg.md .h { margin:8px 0 4px; }
   .message-time { font-size:12px; scroll-margin-block:8px; }
+  .turn-duration { font-size:12px; }
   :root[data-theme="warm"] { --on-user-dim:#e5e1d7; }
   :root[data-theme="warm"] .msg.user > .message-actions > .message-time { color:var(--on-user-dim); }
   .user-msg-row {
@@ -8465,6 +8473,25 @@ function setMessageTimestamp(root, source) {
   label.textContent = formatMessageTime(ms);
   label.title = new Date(ms).toLocaleString();
 }
+// The turn's elapsed clock ends with its answer: the footer keeps the final
+// figure after the live phase strip is removed. Only a completed answer that
+// already owns a footer carries it, so streaming paints and tool-only rounds
+// stay untouched.
+function setAnswerDuration(root, ms) {
+  if (!root || root.dataset.role !== "assistant" || !root.classList.contains("md")) return;
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return;
+  const actions = root.querySelector(".answer-actions");
+  if (!actions) return;
+  let label = actions.querySelector(".turn-duration");
+  if (!label) {
+    label = document.createElement("span");
+    label.className = "turn-duration";
+    const stamp = actions.querySelector(".message-time");
+    if (stamp) stamp.after(label);
+    else actions.insertBefore(label, actions.querySelector("[data-copy-answer]"));
+  }
+  label.textContent = "(耗时 " + formatElapsed(ms) + ")";
+}
 // Construction owns only the detached node; callers own mounting and effects.
 function createPlainMessageNode(role, text, cls) {
   const d = document.createElement("div");
@@ -14886,6 +14913,11 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   const calls = new Map();
   const histBase = Math.max(0, (histTotal || msgs.length) - shown.length);
   let roundIndex = null;
+  // A stored turn's elapsed time is the distance between the prompt that opened
+  // it and its terminal answer; both rows carry second-resolution insert times.
+  // The anchor survives the display window so a long tool-heavy turn still
+  // measures from its prompt, and synthetic notes never reset it.
+  let turnStartedMs = null;
   const rows = [];
   for (const [i, message] of msgs.entries()) {
     const historyIndex = histBase + i - firstShown;
@@ -14898,6 +14930,9 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     } else if (message.role === "user" && !isRuntimeSyntheticUser(message)) {
       calls.clear();
       roundIndex = null;
+      if (!(typeof sideNoteInfo === "function" && sideNoteInfo(message))) {
+        turnStartedMs = messageTimestampOf(message);
+      }
     }
     // Filter only the display rows, keeping canonical offsets and counts intact.
     if (i < firstShown || (isRuntimeSyntheticUser(message) && !sideNoteInfo(message))) continue;
@@ -14910,6 +14945,8 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     if (typeof message.request_error === "string") identity.push(message.request_error);
     if (Array.isArray(message.content)) identity.push(message.content.filter((part) => part?.type === "reference" && part.kind === "message"));
     if (Number.isSafeInteger(message.message_id)) identity.push(message.message_id);
+    const answerMs = turnStartedMs !== null && message.role === "assistant" && !message.tool_calls?.length
+      ? messageTimestampOf(message) : null;
     rows.push({
       message,
       text,
@@ -14917,6 +14954,8 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
       historyIndex,
       call,
       roundIndex,
+      turnElapsedMs: turnStartedMs !== null && answerMs !== null && answerMs >= turnStartedMs
+        ? answerMs - turnStartedMs : null,
       key: JSON.stringify([historyIndex, ...identity, ...(message.tool_call_id ? [roundIndex] : []),
         ...(message.created_at != null || message.timestamp != null
         ? [{ created_at: message.created_at, timestamp: message.timestamp }] : [])]),
@@ -15021,7 +15060,8 @@ function renderHistoryRow(row, parent) {
     answer(snapshot, turn) {
       const detail = snapshot.message.request_error;
       if (typeof detail === "string" && detail) addMsg("err", detail, "asst err request-error", turn.group);
-      addMsgMd(snapshot.text, turn.group, textOf(snapshot.message.content), snapshot.message);
+      const node = addMsgMd(snapshot.text, turn.group, textOf(snapshot.message.content), snapshot.message);
+      if (typeof snapshot.turnElapsedMs === "number") setAnswerDuration(node, snapshot.turnElapsedMs);
     },
     rates(snapshot, turn) {
       const { group, rateSession, thinkingCount, thinkingSummary } = turn;
@@ -16948,6 +16988,7 @@ function recoveredProgressView(sid = sessionId) {
         bubble.innerHTML = renderMarkdown(answer);
         decorateAndLoad(bubble);
         addAnswerCopy(bubble, answer);
+        setAnswerDuration(bubble, Date.now() - turnStartedAt());
         if (bubble._messageTimeSource) setMessageTimestamp(bubble, bubble._messageTimeSource);
       }
       const last = answerBubbles.at(-1);
@@ -18774,6 +18815,7 @@ async function send() {
     if (bubble) decorateAndLoad(bubble); // reply paths become previews only once it is final
     if (finished && bubble && raw.trim()) {
       addAnswerCopy(bubble, raw);
+      setAnswerDuration(bubble, Date.now() - clockStart);
       if (bubble._messageTimeSource) setMessageTimestamp(bubble, bubble._messageTimeSource);
     }
     if (!finished && !turnError) {

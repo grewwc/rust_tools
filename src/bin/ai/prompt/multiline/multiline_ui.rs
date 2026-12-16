@@ -5803,7 +5803,7 @@ mod tests {
         assert_eq!(row.unwrap(), 17);
         // One save, the two probes, one restore, then the trusted query. The
         // rows the probes command are consecutive rows chosen for the probe,
-        // covered by `anchor_probe_rows_only_probe_on_rows_inside_the_screen`;
+        // covered by `width_reflow_anchor_probe_stays_inside_prompt_group`;
         // only the call order is pinned here.
         assert_eq!(calls.len(), 7);
         assert_eq!(calls[0], "save");

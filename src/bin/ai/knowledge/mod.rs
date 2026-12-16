@@ -8,7 +8,7 @@
 //! - `config.rs`: hybrid-search tuning.
 //!
 //! The vector index is a derived artifact rebuilt from the canonical memory
-//! store (`tools/storage/memory_store.rs`); orchestration and the hybrid
+//! store (`tools/storage/memory_store/`); orchestration and the hybrid
 //! merge live in `tools/storage/rag_store.rs`.
 
 pub mod config;

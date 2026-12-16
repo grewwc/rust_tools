@@ -757,6 +757,7 @@ pub(crate) fn validate_no_injection_surface(command: &str) -> Result<(), String>
     let mut pending_heredocs: Vec<HereDocSpec> = Vec::new();
     let mut arith_depth: u32 = 0;
     let mut literal_paren_depth: u32 = 0;
+    let mut case_clauses: Vec<CaseClausePosition> = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
         if escaped {
@@ -879,6 +880,53 @@ pub(crate) fn validate_no_injection_surface(command: &str) -> Result<(), String>
             i = close + 1;
             continue;
         }
+        // `case` clauses terminate patterns with `)`, which is not a subshell
+        // close. Track nested clauses so plain `case` statements pass; clause
+        // bodies keep flowing through the normal segment validation.
+        if !in_double {
+            if shell_keyword_at(bytes, i, "case") && at_command_word_start(command, i) {
+                case_clauses.push(CaseClausePosition::AwaitIn);
+                i += "case".len();
+                continue;
+            }
+            if let Some(&position) = case_clauses.last() {
+                if shell_keyword_at(bytes, i, "esac") {
+                    case_clauses.pop();
+                    i += "esac".len();
+                    continue;
+                }
+                let transition = match position {
+                    CaseClausePosition::AwaitIn if shell_keyword_at(bytes, i, "in") => {
+                        Some((CaseClausePosition::Pattern, "in".len()))
+                    }
+                    // A pattern may start with an optional `(`.
+                    CaseClausePosition::Pattern if b == b'(' => {
+                        Some((CaseClausePosition::Pattern, 1))
+                    }
+                    CaseClausePosition::Pattern if b == b')' => {
+                        Some((CaseClausePosition::Body, 1))
+                    }
+                    CaseClausePosition::Body
+                        if b == b';'
+                            && matches!(bytes.get(i + 1), Some(&b';') | Some(&b'&')) =>
+                    {
+                        // `;;` ends a clause, `;;&` falls through to the next
+                        // pattern test, `;&` runs the next body unconditionally;
+                        // all three return to pattern position.
+                        let consumed = if bytes.get(i + 2) == Some(&b'&') { 3 } else { 2 };
+                        Some((CaseClausePosition::Pattern, consumed))
+                    }
+                    _ => None,
+                };
+                if let Some((next_position, consumed)) = transition {
+                    if let Some(last) = case_clauses.last_mut() {
+                        *last = next_position;
+                    }
+                    i += consumed;
+                    continue;
+                }
+            }
+        }
         // Unquoted `(` / `{` open a subshell or command group. Validate the full
         // inner command recursively, the same trust model as process
         // substitution, so safe grouping works while `(rm ...)` / `{ rm ...; }`
@@ -919,6 +967,14 @@ pub(crate) fn validate_no_injection_surface(command: &str) -> Result<(), String>
                         .ok_or_else(|| "unterminated subshell `(...)`".to_string())?;
                     let inner = command[i + 1..close].trim();
                     if inner.is_empty() {
+                        if paren_names_function_definition(command, i, close) {
+                            return Err(
+                                "shell function definitions are not supported by the command \
+                                 audit; write the function to a script file and run it (e.g. \
+                                 `bash script.sh`)"
+                                    .to_string(),
+                            );
+                        }
                         return Err("empty subshell `()` has no command to validate".to_string());
                     }
                     validate_execute_command(inner)
@@ -971,6 +1027,99 @@ pub(crate) fn validate_no_injection_surface(command: &str) -> Result<(), String>
         i += 1;
     }
     Ok(())
+}
+
+/// Clause position of one nested `case` construct. `case` patterns terminate
+/// with `)`, which the injection scan would otherwise report as an unmatched
+/// subshell close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseClausePosition {
+    /// After `case word`, before the `in` keyword.
+    AwaitIn,
+    /// Between `in` / `;;` and the pattern-terminating `)`.
+    Pattern,
+    /// Inside a clause body, until `;;`, `;&`, `;;&`, or `esac`.
+    Body,
+}
+
+fn is_shell_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// True when `keyword` occurs at `i` as a whole shell word: word-bounded on
+/// both sides and followed by whitespace or an operator.
+fn shell_keyword_at(bytes: &[u8], i: usize, keyword: &str) -> bool {
+    let keyword = keyword.as_bytes();
+    if bytes.len() < i + keyword.len() || &bytes[i..i + keyword.len()] != keyword {
+        return false;
+    }
+    if i > 0 && (is_shell_word_byte(bytes[i - 1]) || bytes[i - 1] == b'$') {
+        return false;
+    }
+    match bytes.get(i + keyword.len()) {
+        None => true,
+        Some(b) => {
+            b.is_ascii_whitespace()
+                || matches!(
+                    *b,
+                    b';' | b'|' | b'&' | b'(' | b')' | b'{' | b'}' | b'<' | b'>'
+                )
+        }
+    }
+}
+
+/// True when `i` starts a command word: after a separator, opening group, or
+/// newline, or after a keyword that introduces a command (`then`, `do`, ...).
+/// Keeps the literal word `case` in an argument position from opening a clause.
+fn at_command_word_start(command: &str, i: usize) -> bool {
+    let bytes = command.as_bytes();
+    let mut j = i;
+    let mut saw_newline = false;
+    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
+        saw_newline |= bytes[j - 1] == b'\n';
+        j -= 1;
+    }
+    if j == 0 || saw_newline {
+        return true;
+    }
+    match bytes[j - 1] {
+        b';' | b'|' | b'&' | b'(' | b')' | b'{' => true,
+        b if is_shell_word_byte(b) => {
+            let end = j;
+            let mut start = j;
+            while start > 0 && is_shell_word_byte(bytes[start - 1]) {
+                start -= 1;
+            }
+            matches!(
+                &command[start..end],
+                "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// True when the empty `()` at `open..=close` is a function definition's
+/// parameter list (`name() { ... }`), so the error can name the real cause
+/// instead of reporting an empty subshell.
+fn paren_names_function_definition(command: &str, open: usize, close: usize) -> bool {
+    let bytes = command.as_bytes();
+    let mut start = open;
+    while start > 0 && bytes[start - 1] == b' ' {
+        start -= 1;
+    }
+    let name_end = start;
+    while start > 0 && is_shell_word_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    if start == name_end {
+        return false;
+    }
+    let mut next = close + 1;
+    while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+        next += 1;
+    }
+    matches!(bytes.get(next), Some(&b'{') | Some(&b'('))
 }
 
 // ---------------------------------------------------------------------------

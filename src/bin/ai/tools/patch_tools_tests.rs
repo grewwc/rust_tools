@@ -1,9 +1,9 @@
 use super::{
-    PatchEnvelopeOp, apply_inline_replace, apply_patch_target_paths_from_patch,
-    apply_unified_patch, apply_unified_patch_with_hints, closest_file_lines, execute_apply_patch,
-    file_path_from_unified_diff_header, normalize_patch_envelope_body, parse_patch_envelope,
-    parse_patch_envelopes, parse_unified_diff_header_target, parse_unified_hunks, strip_code_fence,
-    truncated_patch_hint,
+    MAX_INLINE_PATCH_CHARS, PatchEnvelopeOp, apply_inline_replace,
+    apply_patch_target_paths_from_patch, apply_unified_patch, apply_unified_patch_with_hints,
+    closest_file_lines, execute_apply_patch, file_path_from_unified_diff_header,
+    normalize_patch_envelope_body, parse_patch_envelope, parse_patch_envelopes,
+    parse_unified_diff_header_target, parse_unified_hunks, strip_code_fence, truncated_patch_hint,
 };
 use crate::ai::test_support::ENV_LOCK;
 use std::{fs, path::PathBuf};
@@ -566,7 +566,10 @@ fn apply_patch_missing_patch_error_hints_truncation_and_patch_file() {
 /// An oversized inline patch should error out immediately and guide splitting, rather than parse with the defect.
 #[test]
 fn apply_patch_rejects_oversized_inline_patch() {
-    let huge = format!("@@ -1,1 +1,1 @@\n-a\n+{}", "x".repeat(9_000));
+    let huge = format!(
+        "@@ -1,1 +1,1 @@\n-a\n+{}",
+        "x".repeat(MAX_INLINE_PATCH_CHARS + 1)
+    );
     let args = serde_json::json!({ "patch": huge });
     let err = execute_apply_patch(&args).unwrap_err();
     assert!(err.contains("patch too large"), "err was: {err}");
@@ -580,7 +583,8 @@ fn apply_patch_large_patch_file_above_inline_limit_applies() {
     let temp = make_temp_path("patch_file_large");
     std::fs::create_dir_all(&temp).unwrap();
     let patch_path = temp.join("large.patch");
-    let huge = format!("@@ -1,1 +1,1 @@\n-a\n+{}", "y".repeat(9_000));
+    let big = MAX_INLINE_PATCH_CHARS + 1;
+    let huge = format!("@@ -1,1 +1,1 @@\n-a\n+{}", "y".repeat(big));
     std::fs::write(&patch_path, &huge).unwrap();
     let target = temp.join("target.txt");
     std::fs::write(&target, "a\n").unwrap();
@@ -595,7 +599,7 @@ fn apply_patch_large_patch_file_above_inline_limit_applies() {
     assert!(out.contains("+1 -1"), "out was: {out}");
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
-        format!("{}\n", "y".repeat(9_000))
+        format!("{}\n", "y".repeat(big))
     );
 }
 

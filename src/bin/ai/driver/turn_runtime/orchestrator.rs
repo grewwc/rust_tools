@@ -4173,9 +4173,9 @@ async fn run_turn_body_round(
         }
 
         // === Iteration-limit self-reflection ===
-        // execute.rs sets force_final_response to true when iteration >= max_iterations. At that
-        // point, on top of the existing "Tool limit reached" system prompt, one more specific
-        // reflection prompt is injected (only once, to avoid spamming).
+        // `completion_gate.rs` forces the final response when iteration >= max_iterations. At
+        // that point, on top of the existing "Tool limit reached" system prompt, one more
+        // specific reflection prompt is injected (only once, to avoid spamming).
         supervisor.maybe_inject_iteration_limit_note(
             &mut messages,
             effective_max_iterations,

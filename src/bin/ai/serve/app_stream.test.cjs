@@ -232,7 +232,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
     clearInterval(id) { intervals.delete(id); },
     shouldFollowOutput: () => false, followOutput() {}, closeProgressPhase() {},
     mutateTranscript(mutation) { mutation(); },
-    renderMarkdown: (text) => text, decorateMath() {}, decorateAndLoad() {}, addAnswerCopy() {},
+    renderMarkdown: (text) => text, decorateMath() {}, decorateAndLoad() {}, addAnswerCopy() {}, setAnswerDuration() {},
     showConfirm() {}, hideConfirm() {}, confirmShown: null, stopStaleFollow() {},
     addMsgMd() { const item = node(); item.className = "msg asst md"; box.appendChild(item); return item; },
     addFold(title, text, parent = box, key) { return fixtureFold(node, title, text, parent, key); },

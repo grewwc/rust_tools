@@ -2613,6 +2613,21 @@ fn search_overflow_description_stays_in_sync_with_implementation() {
         "is_regex description must state the case-insensitive default: {is_regex_desc}"
     );
 
+    // Matching is literal, not semantic recall: both the tool description and
+    // its `query` field must say so, so a topic phrase is not mistaken for an
+    // archived substring.
+    let description = schema["description"].as_str().unwrap_or_default();
+    let query_desc = schema["parameters"]["properties"]["query"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        description.contains("literal substring")
+            && description.contains("not semantic")
+            && query_desc.contains("literal substring")
+            && query_desc.contains("not semantic"),
+        "description and query must state literal, non-semantic matching: {description} / {query_desc}"
+    );
+
     // The documented recipes must name the roots the implementation actually
     // searches. `summary-sources/` holds originals an incremental summary
     // removed, so the "recent original result" recipe (`kind:'evidence'`) only
