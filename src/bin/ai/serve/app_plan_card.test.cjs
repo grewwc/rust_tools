@@ -29,6 +29,7 @@ function harness({ phone = false, storage = new Map() } = {}) {
       get textContent() { return text + this.children.map((child) => child.textContent).join(""); },
       set textContent(value) { text = String(value); this.children.forEach((child) => { child.parentNode = null; }); this.children = []; },
       get lastElementChild() { return this.children.at(-1) || null; },
+      get previousElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) - 1] || null; },
       get nextElementSibling() { return this.parentNode?.children[this.parentNode.children.indexOf(this) + 1] || null; },
       appendChild(child) { return this.insertBefore(child, null); },
       insertBefore(child, anchor) {
@@ -545,6 +546,34 @@ test("plan raw disclosure choices survive canonical reconstruction", () => {
   card.parentNode.open = true; card.parentNode.fire("toggle"); raw.open = true; raw.fire("toggle");
   const cold = harness({ storage: new Map(h.storage) }), restored = cold.emit("history", "plan", args, output);
   assert.equal(restored.parentNode.open, true); assert.equal(restored.parentNode.querySelector(".plan-raw").open, true);
+});
+for (const phone of [false, true]) test(`replay groups a collapsed stored plan with Raw still open (phone=${phone})`, () => {
+  const h = harness({ phone }), { context, root } = h, steps = [row(1, "Inspect")];
+  h.emit("history", "read_file", {}, "Previous result", { id: "previous" });
+  const card = h.emit("history", "plan", inputOf(steps), fullPlan(steps));
+  const outer = card.parentNode, plan = outer.parentNode, raw = plan.querySelector(".plan-raw");
+  context.executionGroupsFor(root, true).sync();
+  const group = root.querySelector(".execution-group"), items = group.querySelector(".execution-items");
+  const [previous] = items.children;
+  assert.equal(plan.parentNode, root, "the latest stored plan starts outside the group");
+  outer.open = true; outer.fire("toggle"); raw.open = true; raw.fire("toggle");
+
+  h.emit("replay", "read_file", {}, "First replay result", { id: "replayed" });
+  const { box } = context.view, first = box.querySelector(".tool-activity");
+  assert.equal(plan.parentNode, root, "the visible open plan stays outside the group");
+  assert.equal(first.parentNode, box, "the latest replay result stays outside the group");
+
+  outer.open = false; outer.fire("toggle");
+  assert.deepEqual(items.children, [previous, plan], "closing the plan groups it immediately");
+  assert.equal(raw.open, true, "grouping preserves the inner disclosure state");
+  assert.equal(first.parentNode, box);
+
+  h.emit("replay", "read_file", {}, "Latest replay result", { id: "latest" });
+  assert.deepEqual(root.querySelectorAll(".execution-group"), [group]);
+  assert.deepEqual(items.children, [previous, plan, first]);
+  const [latest] = box.querySelectorAll(".tool-activity");
+  assert.equal(latest.parentNode, box);
+  assert.match(latest.textContent, /Latest replay result/);
 });
 test("malformed plan arguments and unknown progress labels produce safe raw fallbacks", () => {
   const h = harness();

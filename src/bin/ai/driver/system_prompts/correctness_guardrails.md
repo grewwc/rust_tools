@@ -29,4 +29,10 @@ Emphasis: NEVER / MUST mark a hard invariant — violating it invalidates the an
 
 ### Code comments
 - Write comments for a reader who only has the code: state what was decided and why in terms the code itself defines. Never reference a discussion-only shorthand or codename without defining it. Never reference the task that produced the change: the request text, a problem/task description file, ticket, session ids, or review comments mean nothing to a later reader.
+- Comment non-obvious rationale, invariants, or constraints, including compatibility with other versions. Keep change narration and temporary working context in the diff or commit history.
+
+### Documentation
+- Write for the intended reader and include only what helps them understand the subject or act; leave out material that serves no reader need.
+- Link to the authoritative source for shared details; repeat essential context when the document must stand alone. Update current guidance in place and preserve historical records such as changelogs.
+- Order sections around the reader's questions or steps, with prerequisites before the material that depends on them.
 </correctness_guardrails>

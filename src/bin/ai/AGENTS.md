@@ -62,11 +62,10 @@ Session guidance follows the driver's prompt-residency contract.
    before IPC cleanup; sync cleanup retains child history on execution failure,
    and a failed memory merge preserves the private memory file only. Task
    evidence becomes prunable only when the durable ledger proves every named
-   task integrated — through explicit `task_integrate`, or the team/graph
-   advance paths (`integrate_runtime_result` in `tools/task_tools/agent_team.rs`,
-   `integrate_graph_task` in `agent_team/graph.rs`); reading results does not
-   integrate them. Projection/recovery mechanisms live in the Driver guide;
-   ledger and tool policies live in the Tools guide.
+   task integrated through explicit `task_integrate` or automatic Team/Graph
+   integration (`integrate_collected_task` in `tools/task_tools/agent_team.rs`).
+   Reads preserve the integration state. The Driver guide owns projection and
+   recovery. The Tools guide owns ledger and tool policies.
 7. **Derived-context provenance.** Runtime policy notes may map to `system`; model-authored self-notes/checkpoints stay `assistant`-derived and unverified. Never promote prior assistant wording into system fact; project via user/assistant handoff pairs only.
 8. **Synthetic user messages.** Runtime-injected `role=="user"` (subagent handoff, image followup, etc.) must use `history::runtime_synthetic_user_message` and be detected via `history::is_runtime_synthetic_user_message`/`last_real_user_index` — never bare `rposition(role=="user")`. Clear the origin sidecar in `request/normalize` before provider serialization. `reasoning_content` on user/internal-note messages is runtime metadata (origin, request reminder, fold provenance): check `history::has_runtime_message_metadata` before treating it as model reasoning.
 9. **Compression purity.** Speculative fold/summary candidates stay pure until

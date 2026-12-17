@@ -112,7 +112,7 @@ function harness({ phone = false, width = phone ? 390 : 1280, storage = new Map(
     $: () => root, sessionId: "s", isPhoneLayout: () => phone,
     localStorage: { getItem: (key) => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
     textOf: (text) => typeof text === "string" ? text : "", isRuntimeSyntheticUser: () => false,
-    Date: { now: () => clock.now }, setInterval: () => 1, clearInterval() {},
+    Date: { now: () => clock.now }, performance: { now: () => clock.now }, setInterval: () => 1, clearInterval() {},
     createTurnRateLine: () => () => {},
     createOutputRateCounter: () => ({ text: () => "", counts: () => "", reset() {} }),
     createThinkingRateRecorder: () => ({ start() {}, close() {} }),
@@ -258,6 +258,33 @@ for (const phone of [false, true]) for (const mode of ["live", "replay"]) {
     assert.equal(block.querySelector(".task-goal-title"), title); assert.equal(block.querySelector(".task-status"), status);
     assert.equal(block.querySelector(".task-identity"), identity); assert.equal(block.querySelector("details"), details);
     assert.equal(details.open, true); assert.equal(status.textContent, "done 1m55s"); assert.equal(block.dataset.state, "done");
+  });
+}
+for (const phone of [false, true]) for (const mode of ["live", "replay", "cold"]) {
+  test(`subagent retains elapsed across older, repeated and untimed reports (${mode}, phone=${phone})`, () => {
+    const h = harness({ phone });
+    const running = reportedTask("duration-worker", { status: "running", active: true, elapsed_ms: 59000, output: undefined });
+    const send = (id, sample) => h.emit(mode, id, "task_status", { id, task_report: report([sample]) });
+    const status = () => taskCard(h).querySelector(".task-status");
+    send("first-sample", running);
+    const clock = vm.runInContext("subagentClocks.get(durationCard)", Object.assign(h.context, { durationCard: taskCard(h).parentNode }));
+    assert.equal(Boolean(clock), mode !== "cold");
+    h.clock.now += 4000;
+    clock?.paint(h.clock.now);
+    const expected = mode === "cold" ? "running 59s" : "running 1m3s";
+    assert.equal(status().textContent, expected);
+    for (const [id, elapsed_ms] of [["older", 49000], ["repeated", 59000], ["untimed", undefined]]) {
+      send(id, { ...running, elapsed_ms, progress: { ...running.progress, latest_activity: id } });
+      assert.equal(status().textContent, expected, id);
+      assert.equal(status().dataset.state, "running");
+      assert.ok(taskCard(h).textContent.includes("latest: " + id));
+    }
+    send("newer", { ...running, elapsed_ms: 61000 });
+    assert.equal(status().textContent, "running 1m1s", "a newer producer sample corrects the estimate");
+    send("terminal", { ...running, status: "completed", active: false, elapsed_ms: 62000, output: "Done" });
+    assert.equal(status().textContent, "done 1m2s");
+    assert.equal(status().dataset.state, "done");
+    assert.equal(vm.runInContext("subagentClocks.has(durationCard)", Object.assign(h.context, { durationCard: taskCard(h).parentNode })), false);
   });
 }
 test("subagent goal styles wrap CJK, clamp only the title and keep mobile/status layout bounded", () => {
@@ -476,7 +503,7 @@ test("a live card states its snapshot age instead of presenting a frozen phase a
   clock.paint(9000);
   assert.match(summary.textContent, /snapshot [6-9]s old/);
   // A newer frame clears the note and shows the later phase.
-  h.context.Date.now = () => 30000;
+  h.clock.now = 30000;
   h.context.activity.subagents(JSON.stringify({ text: "raw", task_report: report([
     { ...running, progress: { ...running.progress, latest_activity: "running tests", sequence: running.progress.sequence + 1 } },
   ], { snapshot: true }) }));
@@ -803,6 +830,32 @@ for (const phone of [false, true]) {
       ["tool A", "saved internal note", "tool B"]);
     assert.equal(h.root.lastElementChild.querySelector(".prog").textContent, "latest tool");
   });
+  test("grouping closure: history folds completed task calls around active progress, " + viewport, () => {
+    const h = harness({ phone });
+    const first = reportedTask("stored-a", { active: true, status: "running", output: undefined });
+    const running = reportedTask("stored-b", { active: true, status: "running", output: undefined });
+    const done = { ...first, active: false, status: "completed", output: "First result" };
+    h.emit("history", "before", "read_file", { id: "before" });
+    h.emit("history", "spawn raw", "task_spawn", { id: "spawn", task_report: report([first, running], { operation: "task_spawn" }) });
+    h.emit("history", "between", "read_file", { id: "between" });
+    h.emit("history", "wait raw", "task_wait", { id: "wait", task_report: report([done, running]) });
+    h.emit("history", "after", "read_file", { id: "after" });
+    h.emit("history", "latest", "read_file", { id: "latest" });
+    h.context.executionGroupsFor(h.root, true).sync();
+
+    const groups = h.root.querySelectorAll(".execution-group");
+    assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent), ["Completed execution · 4", "Completed execution · 1"]);
+    const earlier = groups[0].querySelector(".execution-items").children;
+    assert.deepEqual(earlier.map((card) => card.querySelector(".prog").textContent), ["before", "spawn raw", "between", "wait raw"]);
+    assert.equal(earlier[1].dataset.taskMerged, undefined, "canonical history keeps the earlier raw preview available");
+    assert.equal(earlier[1]._taskResult.busy, true);
+    assert.equal(earlier[3]._taskResult.busy, true);
+    const progress = taskCard(h).parentNode;
+    assert.equal(progress.parentNode.classList.contains("execution-items"), false);
+    assert.equal(progress.dataset.taskBusy, "true");
+    assert.match(progress.querySelector("summary").textContent, /subagents · 2 tasks · 1 active/);
+    assert.equal(h.root.lastElementChild.querySelector(".prog").textContent, "latest");
+  });
   for (const mode of ["live", "replay", "history"]) {
     test("grouping closure: later wait/integrate settles raw snapshots before an answer, " + mode + " " + viewport, () => {
       const h = harness({ phone });
@@ -869,15 +922,46 @@ for (const phone of [false, true]) {
       assert.equal(slots.at(-1), "subagents", "terminal observation order is independent of disclosure state");
       assert.equal(details.open, true, "completion keeps a reader-opened disclosure open");
     });
-    test("grouping closure: partial completion cannot settle a multi-task active snapshot, " + mode + " " + viewport, () => {
+    test("grouping closure: partial completion keeps active progress visible with the raw call folded, " + mode + " " + viewport, () => {
       const h = harness({ phone });
       const tasks = ["partial-a", "partial-b"].map((id) => reportedTask(id, { active: true, status: "running", output: undefined }));
       h.emit(mode, "both active", "task_spawn", { id: "partial-spawn", task_report: report(tasks) });
       h.emit(mode, "one complete", "task_wait", { id: "partial-wait", task_report: report([{ ...tasks[0], active: false, status: "completed" }]) });
       const early = h.root.querySelectorAll(".prog").find((body) => body.textContent === "both active").closest(".msg.asst");
-      assert.equal(early.parentNode.classList.contains("execution-items"), false);
-      assert.equal(taskCard(h).parentNode.dataset.taskBusy, "true");
+      assert.equal(early._taskResult.busy, true, "folding keeps the first observation intact");
+      assert.equal(early.parentNode.classList.contains("execution-items"), true);
+      const progress = taskCard(h).parentNode;
+      assert.equal(progress.dataset.taskBusy, "true");
+      assert.equal(progress.parentNode.classList.contains("execution-items"), false);
+      assert.equal(progress.querySelector("details").open, true);
+      assert.equal(h.context.executionState().taskStates.get("partial-a"), false);
       assert.equal(h.context.executionState().taskStates.get("partial-b"), true);
+    });
+    test("grouping closure: a reader-expanded task call joins after collapse, " + mode + " " + viewport, () => {
+      const h = harness({ phone });
+      const running = reportedTask("expanded-worker", { active: true, status: "running", output: undefined });
+      h.emit(mode, "before wait", "read_file", { id: "before-wait" });
+      h.emit(mode, "waiting", "task_wait", { id: "expanded-wait", phase: "started" });
+      const raw = h.root.querySelectorAll(".prog").find((body) => body.textContent === "waiting").closest(".msg.asst");
+      const details = raw.querySelector("details");
+      assert.equal(raw.dataset.running, "true");
+      details.open = true; details.fire("toggle");
+      h.emit(mode, "wait returned", "task_wait", { id: "expanded-wait", task_report: report([running]) });
+      const progress = taskCard(h).parentNode;
+      assert.equal(raw.dataset.running, "false");
+      assert.equal(raw._taskResult.busy, true);
+      assert.equal(raw.parentNode.classList.contains("execution-items"), false);
+      assert.equal(raw.querySelector("details"), details);
+      assert.equal(details.open, true);
+      assert.equal(raw.querySelector(".prog").textContent, "wait returned");
+
+      details.open = false; details.fire("toggle");
+      const group = h.root.querySelector(".execution-group");
+      assert.equal(group.querySelector("summary").textContent, "Completed execution · 2");
+      assert.equal(raw.parentNode, group.querySelector(".execution-items"));
+      assert.equal(taskCard(h).parentNode, progress);
+      assert.equal(progress.parentNode.classList.contains("execution-items"), false);
+      assert.equal(progress.querySelector("details").open, true);
     });
   }
   test("grouping closure: live fold expansion is isolated by turn session and server, " + viewport, () => {

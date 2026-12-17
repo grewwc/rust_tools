@@ -274,6 +274,8 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     task_app.cancel_stream = subagent_cancel.clone();
 
     let parent_history_path = ctx.app_proto.session_history_file.clone();
+    let backend_session_history_file =
+        crate::ai::session_mcp::absolute_history_file(&ctx.app_proto.config.history_file);
     let task_id = uuid::Uuid::new_v4().simple().to_string();
     let private_memory_path = (!prepared.inherit.memory)
         .then(|| runtime_ctx::make_subagent_memory_path(&parent_history_path, &task_id));
@@ -502,6 +504,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
                             side_note_files,
                             reasoning_effort: backend_reasoning_effort,
                             image_files: subagent_image_files,
+                            session_history_file: Some(backend_session_history_file),
                             phase_slot: events.phase_slot.clone(),
                         })
                     }

@@ -4602,6 +4602,7 @@ fn side_note_target_queues_external_backend_for_continuation() {
                         side_note_files,
                         reasoning_effort: None,
                         image_files: Vec::new(),
+                        session_history_file: None,
                         phase_slot: None,
                     };
                     let error = super::traecli::run_traecli_blocking_with(

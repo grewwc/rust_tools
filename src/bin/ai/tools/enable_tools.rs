@@ -27,7 +27,7 @@ struct ExplicitEnableState {
     tool_names: Vec<String>,
     tool_age: FastMap<String, u32>,
     /// A committed spawn keeps lifecycle schemas available across turn
-    /// rebuilds and scheduler wakeups, until the session's task tools reset.
+    /// rebuilds and scheduler wakeups until task settlement or reset.
     task_spawn_succeeded: bool,
     /// Lifecycle names auto-mounted by the committed spawn. Cleanup removes
     /// only these; a name the user enabled explicitly stays resident.
@@ -246,9 +246,8 @@ fn clear_task_lifecycle_mount(session_id: &str) {
     explicit.task_spawn_succeeded = false;
 }
 
-/// Called after `task_integrate` succeeds. The lifecycle family remains
-/// mounted while any task is still tracked or any delivered evidence is still
-/// unintegrated; once both are gone, return to the lazy default.
+/// Reconcile the lifecycle mount after task evidence integration. Keep it
+/// while any task is still tracked or any delivered evidence is unintegrated.
 pub(crate) fn settle_task_lifecycle_mount() {
     let Some(context) = crate::ai::driver::runtime_ctx::try_current() else {
         return;
@@ -307,7 +306,7 @@ pub(crate) fn clear_task_family_explicitly_enabled_tools(session_id: &str) {
 
 /// At turn end, reset the idle age of explicitly enabled tools used in that turn;
 /// demote other names when their age reaches `EXPLICIT_TOOL_DEMOTE_AGE`.
-/// Auto-mounted task lifecycle schemas remain governed by task settlement.
+/// Mounted task lifecycle schemas remain available until task settlement.
 pub(crate) fn age_unused_explicit_tools<I, S>(used_in_turn: I)
 where
     I: IntoIterator<Item = S>,
@@ -325,11 +324,10 @@ where
     if let Some(explicit) = s.explicit.get_mut(&owner) {
         let mut to_remove: Vec<String> = Vec::new();
         for name in &explicit.tool_names {
-            // Auto-mounted lifecycle schemas are governed by task settlement,
-            // not by the generic idle-age policy: a task that is still running
-            // must keep its wait/status/integrate tools no matter how many
-            // turns pass without a call.
-            if explicit.auto_task_lifecycle_names.contains(name) {
+            // A committed spawn protects the entire lifecycle family.
+            // Explicit ownership determines which schemas settlement removes.
+            if explicit.task_spawn_succeeded && super::registry::common::is_task_lifecycle_tool(name)
+            {
                 continue;
             }
             if used.contains(name) {
@@ -1083,6 +1081,119 @@ mod tests {
                 vec!["knowledge_search".to_string(), "task_wait".to_string()]
             );
         });
+    }
+
+    #[test]
+    fn explicit_task_lifecycle_tools_survive_idle_turns_until_settlement() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext, TURN_IDENTITY};
+        use crate::ai::history::{self, DeliveredTaskEvidence};
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let session = format!("explicit-lifecycle-{}", uuid::Uuid::new_v4().simple());
+        let root = std::env::temp_dir().join(&session);
+        let history_file = root.join("history.sqlite");
+        let mut app = crate::ai::middleware::test_util::test_app();
+        app.session_id = session.clone();
+        app.config.history_file = history_file.clone();
+        app.os.lock().unwrap().begin_foreground(
+            "parent".to_string(),
+            "goal".to_string(),
+            10,
+            8,
+            None,
+        );
+        let context = DriverContext::new(
+            app,
+            Arc::new(Mutex::new(crate::ai::mcp::McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+
+        DRIVER_CTX.sync_scope(context, || {
+            TURN_IDENTITY.sync_scope((session.clone(), 1), || {
+                execute_enable_tools(&json!({
+                    "operation": "enable",
+                    "tools": ["task_integrate", "knowledge_search"]
+                }))
+                .unwrap();
+                assert_eq!(
+                    explicit_enabled_tool_names(),
+                    ["task_integrate", "knowledge_search"]
+                );
+                record_successful_task_spawn();
+                set_active_tool_names(explicit_enabled_tool_names());
+                execute_enable_tools(&json!({"operation": "enable", "tools": ["task_wait"]}))
+                    .unwrap();
+                history::record_delivered_task_evidence(
+                    &history_file,
+                    &session,
+                    DeliveredTaskEvidence {
+                        task_id: "task-1",
+                        description: "fixture",
+                        agent_name: "build",
+                        model: "test-model",
+                        status: "completed",
+                        payload: "Task result awaiting integration.",
+                    },
+                )
+                .unwrap();
+                age_unused_explicit_tools(["enable_tools", "task_spawn"]);
+            });
+
+            let settlement_turn = EXPLICIT_TOOL_DEMOTE_AGE as usize + 3;
+            for turn in 2..settlement_turn {
+                TURN_IDENTITY.sync_scope((session.clone(), turn), || {
+                    age_unused_explicit_tools(std::iter::empty::<&str>());
+                });
+            }
+            TURN_IDENTITY.sync_scope((session.clone(), settlement_turn), || {
+                settle_task_lifecycle_mount();
+                assert!(task_lifecycle_tools_mounted());
+                let mut enabled = explicit_enabled_tool_names();
+                enabled.sort_unstable();
+                assert_eq!(
+                    enabled,
+                    super::super::registry::common::task_lifecycle_tool_names()
+                );
+
+                assert!(
+                    history::integrate_task_evidence(
+                        &history_file,
+                        &session,
+                        "task-1",
+                        "accepted",
+                        "Result integrated by the parent.",
+                    )
+                    .unwrap()
+                );
+                settle_task_lifecycle_mount();
+                assert!(!task_lifecycle_tools_mounted());
+                assert_eq!(
+                    explicit_enabled_tool_names(),
+                    ["task_integrate", "task_wait"]
+                );
+            });
+            for turn in settlement_turn..settlement_turn + EXPLICIT_TOOL_DEMOTE_AGE as usize {
+                TURN_IDENTITY.sync_scope((session.clone(), turn), || {
+                    age_unused_explicit_tools(std::iter::empty::<&str>());
+                });
+            }
+            TURN_IDENTITY.sync_scope(
+                (
+                    session.clone(),
+                    settlement_turn + EXPLICIT_TOOL_DEMOTE_AGE as usize,
+                ),
+                || {
+                    assert!(explicit_enabled_tool_names().is_empty());
+                },
+            );
+        });
+        clear_explicitly_enabled_tools(&session);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

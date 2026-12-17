@@ -34,6 +34,9 @@ const MAX_MESSAGE_CHARS: usize = 2_000;
 const MAX_ASSET_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_ASSET_FILES: usize = 200;
 const MAX_ASSET_DEPTH: usize = 3;
+const MAX_ASSET_SCAN_ENTRIES: usize = 10_000;
+const MAX_ASSET_SCAN_FILES: usize = 1_000;
+const MAX_ASSET_SCAN_BYTES: u64 = 64 * 1024 * 1024;
 const SNIPPET_WINDOW: usize = 120;
 const MAX_CHECKPOINTS_SHOWN: usize = 20;
 
@@ -331,6 +334,12 @@ impl SnapshotOutput {
         true
     }
 
+    fn push_note(&mut self, note: &str) {
+        self.0.push_str("note: ");
+        self.0.push_str(note);
+        self.0.push('\n');
+    }
+
     fn finish(mut self, page: Value) -> String {
         self.0.push_str("page: ");
         self.0.push_str(&quote_json(&page));
@@ -439,23 +448,80 @@ fn matching_archived_snapshot(
     }
 }
 
-fn search_assets(root: &Path, needle: &str, canonical: &CanonicalSnapshots<'_>) -> Vec<AssetHit> {
+fn search_assets(
+    root: &Path,
+    needle: &str,
+    canonical: &CanonicalSnapshots<'_>,
+) -> (Vec<AssetHit>, bool) {
     let mut hits = Vec::new();
-    collect_asset_hits(root, root, needle, canonical, 0, &mut hits);
-    hits
+    let mut budget = AssetScanBudget::new();
+    collect_asset_hits_with_budget(root, root, needle, canonical, 0, &mut hits, &mut budget);
+    (hits, budget.truncated)
+}
+
+/// Cumulative scan budget for one asset walk. `MAX_ASSET_FILES` bounds
+/// returned matches; `entries` and `bytes` bound directory traversal and
+/// candidate reads so a large or unmatched asset tree cannot keep
+/// `session_search` busy indefinitely. `truncated` records whether a bound
+/// stopped the walk before the tree was exhausted.
+struct AssetScanBudget {
+    entries: usize,
+    files: usize,
+    bytes: u64,
+    truncated: bool,
+}
+
+impl AssetScanBudget {
+    fn new() -> Self {
+        Self {
+            entries: MAX_ASSET_SCAN_ENTRIES,
+            files: MAX_ASSET_SCAN_FILES,
+            bytes: MAX_ASSET_SCAN_BYTES,
+            truncated: false,
+        }
+    }
+
+    fn exhausted(&self) -> bool {
+        self.entries == 0 || self.files == 0 || self.bytes == 0
+    }
+
+    fn take_entry(&mut self) -> bool {
+        if self.entries == 0 {
+            self.files = 0;
+            self.bytes = 0;
+            self.truncated = true;
+            return false;
+        }
+        self.entries -= 1;
+        true
+    }
+
+    fn take_file(&mut self, len: u64) -> bool {
+        if self.files == 0 || len > self.bytes {
+            self.files = 0;
+            self.bytes = 0;
+            self.truncated = true;
+            return false;
+        }
+        self.files -= 1;
+        self.bytes -= len;
+        true
+    }
 }
 
 /// Walk `<session>.assets/` (depth- and size-bounded) and collect text files
 /// containing `needle`, with per-file hit counts for ranking.
-fn collect_asset_hits(
+fn collect_asset_hits_with_budget(
     root: &Path,
     dir: &Path,
     needle: &str,
     canonical: &CanonicalSnapshots<'_>,
     depth: usize,
     hits: &mut Vec<AssetHit>,
+    budget: &mut AssetScanBudget,
 ) {
-    if depth > MAX_ASSET_DEPTH || hits.len() >= MAX_ASSET_FILES {
+    if depth > MAX_ASSET_DEPTH || hits.len() >= MAX_ASSET_FILES || budget.exhausted() {
+        budget.truncated = true;
         return;
     }
     let entries = match std::fs::read_dir(dir) {
@@ -463,6 +529,13 @@ fn collect_asset_hits(
         Err(_) => return,
     };
     for entry in entries.flatten() {
+        if hits.len() >= MAX_ASSET_FILES || budget.exhausted() {
+            budget.truncated = true;
+            return;
+        }
+        if !budget.take_entry() {
+            return;
+        }
         // Never follow symlinks: a link inside the assets dir could point
         // outside it (or at a device that never returns EOF).
         let file_type = match entry.file_type() {
@@ -478,8 +551,19 @@ fn collect_asset_hits(
             Err(_) => continue,
         };
         if meta.is_dir() {
-            collect_asset_hits(root, &path, needle, canonical, depth + 1, hits);
+            collect_asset_hits_with_budget(
+                root,
+                &path,
+                needle,
+                canonical,
+                depth + 1,
+                hits,
+                budget,
+            );
         } else if meta.len() <= MAX_ASSET_FILE_BYTES && is_textish(&path) {
+            if !budget.take_file(meta.len()) {
+                return;
+            }
             let mut buf = Vec::new();
             if std::fs::File::open(&path)
                 .and_then(|mut f| f.read_to_end(&mut buf))
@@ -517,9 +601,18 @@ fn collect_asset_hits(
 
 /// `session_list`: enumerate sessions of the store, newest activity first.
 fn execute_session_list(args: &Value) -> Result<String, String> {
+    let store = current_store()?;
+    execute_session_list_with_store(&store, args)
+}
+
+/// Shared with the stdio MCP server (`session_mcp`), which supplies its own
+/// `SessionStore` because it runs outside a driver turn.
+pub(in crate::ai) fn execute_session_list_with_store(
+    store: &SessionStore,
+    args: &Value,
+) -> Result<String, String> {
     let limit = args["limit"].as_u64().unwrap_or(20).min(100) as usize;
     let query = args["query"].as_str().map(|q| q.to_lowercase());
-    let store = current_store()?;
     let mut sessions: Vec<SessionInfo> = store.list_sessions().map_err(|e| e.to_string())?;
     sessions.sort_by(|a, b| b.modified_local.cmp(&a.modified_local));
 
@@ -582,6 +675,15 @@ fn execute_session_list(args: &Value) -> Result<String, String> {
 /// omits that detail header. Without `from`, the most recent `limit` messages are
 /// shown; `from` pages forward from a canonical message index.
 fn execute_session_read(args: &Value) -> Result<String, String> {
+    let store = current_store()?;
+    execute_session_read_with_store(&store, args)
+}
+
+/// Shared with the stdio MCP server (`session_mcp`).
+pub(in crate::ai) fn execute_session_read_with_store(
+    store: &SessionStore,
+    args: &Value,
+) -> Result<String, String> {
     let session_id = args["session_id"]
         .as_str()
         .ok_or("Missing 'session_id' parameter")?;
@@ -597,8 +699,7 @@ fn execute_session_read(args: &Value) -> Result<String, String> {
         .transpose()
         .map_err(|_| "'from' is out of range")?;
 
-    let store = current_store()?;
-    read_session(&store, session_id, mode, from, limit)
+    read_session(store, session_id, mode, from, limit)
 }
 
 fn read_session(
@@ -617,7 +718,7 @@ fn read_session(
     if mode == "digest" {
         let mut out = String::new();
         let info = store
-            .list_sessions()
+            .list_sessions_matching(|id| id == session_id)
             .map_err(|e| e.to_string())?
             .into_iter()
             .find(|s| s.id == session_id);
@@ -707,6 +808,15 @@ fn read_session(
 /// (newest first) and its text assets; each result shows a snippet around the
 /// match. Matches in a message's `reasoning_content` are labeled `reasoning`.
 fn execute_session_search(args: &Value) -> Result<String, String> {
+    let store = current_store()?;
+    execute_session_search_with_store(&store, args)
+}
+
+/// Shared with the stdio MCP server (`session_mcp`).
+pub(in crate::ai) fn execute_session_search_with_store(
+    store: &SessionStore,
+    args: &Value,
+) -> Result<String, String> {
     let session_id = args["session_id"]
         .as_str()
         .ok_or("Missing 'session_id' parameter")?;
@@ -716,8 +826,7 @@ fn execute_session_search(args: &Value) -> Result<String, String> {
         return Err("'query' must not be empty".to_string());
     }
 
-    let store = current_store()?;
-    search_session(&store, session_id, query, max_results, search_assets)
+    search_session(store, session_id, query, max_results, search_assets)
 }
 
 fn search_session(
@@ -725,7 +834,7 @@ fn search_session(
     session_id: &str,
     query: &str,
     max_results: usize,
-    load_asset_hits: impl FnOnce(&Path, &str, &CanonicalSnapshots<'_>) -> Vec<AssetHit>,
+    load_asset_hits: impl FnOnce(&Path, &str, &CanonicalSnapshots<'_>) -> (Vec<AssetHit>, bool),
 ) -> Result<String, String> {
     let file = resolve_session_file(store, session_id)?;
     let mut snapshot = SnapshotOutput::new("session_search", session_id);
@@ -736,6 +845,7 @@ fn search_session(
     let needle = query.to_lowercase();
     let mut count = 0usize;
     let mut output_truncated = false;
+    let mut asset_scan_truncated = false;
     let messages = read_all_messages_sqlite_read_only(&file).map_err(|e| e.to_string())?;
     let calls = SessionSnapshotCalls::new(&messages);
     for (index, message) in messages.iter().enumerate().rev() {
@@ -780,7 +890,8 @@ fn search_session(
                 Some((message.tool_call_id.as_deref()?, source))
             })
             .collect();
-        let mut asset_hits = load_asset_hits(&assets, &needle, &canonical);
+        let (mut asset_hits, truncated) = load_asset_hits(&assets, &needle, &canonical);
+        asset_scan_truncated = truncated;
         asset_hits.sort_by_key(|hit| std::cmp::Reverse(hit.hits));
         for hit in asset_hits.into_iter().take(max_results - count) {
             let mut record = json!({
@@ -802,7 +913,16 @@ fn search_session(
         }
     }
 
-    Ok(snapshot.finish(json!({"shown": count, "output_truncated": output_truncated})))
+    if asset_scan_truncated {
+        snapshot.push_note(
+            "asset scan truncated by scan budget or match limit; asset matches may be incomplete",
+        );
+    }
+    Ok(snapshot.finish(json!({
+        "shown": count,
+        "output_truncated": output_truncated,
+        "asset_scan_truncated": asset_scan_truncated
+    })))
 }
 
 #[cfg(test)]
@@ -1704,17 +1824,146 @@ mod tests {
         std::os::unix::fs::symlink(&outside, root.join("assets").join("linkdir")).unwrap();
 
         let mut hits = Vec::new();
-        collect_asset_hits(
+        let mut budget = AssetScanBudget::new();
+        collect_asset_hits_with_budget(
             &root.join("assets"),
             &root.join("assets"),
             "needle",
             &FastMap::default(),
             0,
             &mut hits,
+            &mut budget,
         );
         assert_eq!(hits.len(), 1, "only the real file may match; hits={hits:?}");
         assert!(hits[0].path.contains("real.txt"));
+        assert!(!budget.truncated);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asset_scan_budget_bounds_candidate_reads() {
+        let root = std::env::temp_dir().join(format!(
+            "session_tools_test_{}_budget",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(root.join(name), "needle").unwrap();
+        }
+
+        let mut all_hits = Vec::new();
+        let mut budgets = AssetScanBudget::new();
+        collect_asset_hits_with_budget(
+            &root,
+            &root,
+            "needle",
+            &FastMap::default(),
+            0,
+            &mut all_hits,
+            &mut budgets,
+        );
+        assert_eq!(all_hits.len(), 3);
+        assert!(!budgets.truncated);
+
+        let mut bounded_hits = Vec::new();
+        let mut budget = AssetScanBudget {
+            entries: MAX_ASSET_SCAN_ENTRIES,
+            files: 2,
+            bytes: MAX_ASSET_SCAN_BYTES,
+            truncated: false,
+        };
+        collect_asset_hits_with_budget(
+            &root,
+            &root,
+            "needle",
+            &FastMap::default(),
+            0,
+            &mut bounded_hits,
+            &mut budget,
+        );
+        assert_eq!(bounded_hits.len(), 2, "budget must stop after two files");
+        assert!(
+            budget.truncated,
+            "exhausted file budget must mark the scan truncated"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn asset_scan_budget_bounds_non_text_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "session_tools_test_{}_entry_budget",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::write(root.join(name), "needle").unwrap();
+        }
+
+        let mut hits = Vec::new();
+        let mut budget = AssetScanBudget {
+            entries: 2,
+            files: MAX_ASSET_SCAN_FILES,
+            bytes: MAX_ASSET_SCAN_BYTES,
+            truncated: false,
+        };
+        collect_asset_hits_with_budget(
+            &root,
+            &root,
+            "needle",
+            &FastMap::default(),
+            0,
+            &mut hits,
+            &mut budget,
+        );
+        assert!(hits.is_empty());
+        assert!(
+            budget.truncated,
+            "entry budget must stop non-text traversal and mark truncation"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn session_search_reports_truncated_asset_scan() {
+        let (root, store) = search_test_store();
+        let messages: Vec<Message> = serde_json::from_value(json!([
+            {"role": "assistant", "content": "unrelated"},
+        ]))
+        .unwrap();
+        crate::ai::history::append_history_messages(
+            &store.session_history_file("present"),
+            &messages,
+        )
+        .unwrap();
+
+        let truncated_scan =
+            |_path: &Path, _needle: &str, _canonical: &CanonicalSnapshots<'_>| {
+                (
+                    vec![AssetHit {
+                        path: "hit.txt".into(),
+                        hits: 1,
+                        snippet: "needle".into(),
+                        quoted_source: None,
+                    }],
+                    true,
+                )
+            };
+        let out = search_session(&store, "present", "needle", 3, truncated_scan).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let page_line = out
+            .lines()
+            .find_map(|line| line.strip_prefix("page: "))
+            .unwrap();
+        let page: Value = serde_json::from_str(page_line).unwrap();
+        assert_eq!(page["shown"], 1);
+        assert_eq!(page["asset_scan_truncated"], true);
+        assert!(out.contains("note: asset scan truncated"), "{out}");
     }
 }

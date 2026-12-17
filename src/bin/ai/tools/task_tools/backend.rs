@@ -441,6 +441,11 @@ pub(crate) struct ExternalSubagentSpec {
     /// forward them to their image-input flag on the first request and keep
     /// the absolute paths available for later re-reads.
     pub(crate) image_files: Vec<String>,
+    /// Base session-store history file of the spawning `a` runtime (the file
+    /// `SessionStore::new` takes, not a per-session database). External
+    /// backends use it to expose `a`'s read-only session tools through an MCP
+    /// server bound to the same store.
+    pub(crate) session_history_file: Option<PathBuf>,
     /// Live phase slot owned by the spawning task. External runners execute on
     /// blocking threads, so they publish progress through this explicit handle
     /// instead of the task-local phase slot.
@@ -755,6 +760,7 @@ mod tests {
             side_note_files: Vec::new(),
             reasoning_effort: None,
             image_files: Vec::new(),
+            session_history_file: None,
             phase_slot: None,
         };
         let err = validate_external_skill_context(&spec).unwrap_err();
@@ -778,6 +784,7 @@ mod tests {
             side_note_files: Vec::new(),
             reasoning_effort: None,
             image_files: Vec::new(),
+            session_history_file: None,
             phase_slot: None,
         };
         assert!(validate_external_skill_context(&spec).is_ok());

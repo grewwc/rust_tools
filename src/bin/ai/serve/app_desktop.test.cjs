@@ -194,7 +194,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
     store: { base: "https://serve.test", token: "test-token" },
     sessionId: sid, lastItems: plain(serverItems), pendingNew: null, pendingCwd: "", lastMsgCount: 5, PAGE_ID: "test-page",
     localStorage: { getItem: (key) => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value), removeItem: (key) => stored.delete(key) },
-    Date: class extends Date { static now() { return now; } }, AbortController, TextDecoder,
+    Date: class extends Date { static now() { return now; } }, performance: { now: () => now }, AbortController, TextDecoder,
     setTimeout: (fn, ms) => { const id = nextTimer++; timers.set(id, { fn, at: now + ms }); return id; },
     clearTimeout: (id) => timers.delete(id), setInterval: () => 1, clearInterval() {},
     fetch: async (url, options = {}) => {
@@ -1708,10 +1708,16 @@ for (const width of [390, 1280]) {
     assert.equal(detail.open, false);
     assert.equal(records.length, 2, "only contiguous old reasoning and tool rows share an outer group");
     const active = root.children.find((node) => node.dataset.canonicalIndex === "4");
-    const task = active.querySelector(".task-output-body");
+    const progress = active.children.find((node) => node.dataset.subagents === "true");
+    const task = progress.querySelector(".task-output-body");
+    const taskGroup = active.querySelector(".execution-group"), taskItems = taskGroup.querySelector(".execution-items");
     assert.ok(task);
     assert.equal(active.parentNode, root);
-    assert.equal(active.querySelector(".execution-group"), null, "active subagent progress stays directly visible");
+    assert.equal(progress.parentNode, active, "active subagent progress stays directly visible");
+    assert.equal(progress.dataset.taskBusy, "true");
+    assert.equal(taskItems.children.length, 1, "the returned tool folds independently of its active report");
+    assert.equal(taskItems.children[0].dataset.taskRawTool, "true");
+    assert.equal(taskItems.children[0].querySelector(".prog").textContent, "active task");
     assert.equal(root.children.find((node) => node.dataset.canonicalIndex === "0").textContent.includes("request"), true);
     assert.equal(root.children.find((node) => node.dataset.canonicalIndex === "3").textContent.includes("Visible answer"), true);
     await h.activateSummary(detail); h.flushToggles(); assert.equal(detail.open, true);
@@ -1720,8 +1726,9 @@ for (const width of [390, 1280]) {
     assert.equal(root.querySelector(".execution-group"), outer, "unchanged rows keep the original outer node");
     assert.equal(detail.open, true, "an explicit expansion survives an incremental history load");
     assert.deepEqual(outer.querySelector(".execution-items").children, records);
-    assert.equal(active.querySelector(".task-output-body"), task, "settlement never remounts the retained attachment node");
-    assert.equal(active.querySelector(".execution-group").querySelector("details").open, false);
+    assert.equal(progress.querySelector(".task-output-body"), task, "settlement never remounts the retained attachment node");
+    assert.equal(progress.parentNode, taskItems, "the final answer folds the same progress panel into the existing group");
+    assert.equal(taskGroup.querySelector("details").open, false);
     assert.ok(root.textContent.includes("Final answer"));
     let removals = 0;
     const remove = outer.remove.bind(outer);

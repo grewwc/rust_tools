@@ -9264,6 +9264,9 @@ function taskReportOf(value) {
     || typeof task.status !== "string" || typeof task.active !== "boolean")) return null;
   return value;
 }
+function taskReportNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
 function mergeTaskReport(records, report, at) {
   const incoming = new Set(report.tasks.map((task) => task.task_id).filter(Boolean));
   const delivered = new Set();
@@ -9279,7 +9282,17 @@ function mergeTaskReport(records, report, at) {
       && (typeof task.output !== "string" || (task.output_truncated === true && previous.task.output_truncated !== true))) continue;
     const output = typeof task.output === "string" ? task.output : previous?.task.output;
     if (!task.active && (typeof task.output === "string" || task.error || previous?.task.active)) delivered.add(id);
-    records.set(id, { task: { ...task, ...(output === undefined ? {} : { output }) }, at, current: previous?.current === true });
+    const row = { task: { ...task, ...(output === undefined ? {} : { output }) }, at, current: previous?.current === true };
+    if (task.task_id && task.active && previous?.task.active) {
+      const elapsed = taskReportNumber(task.elapsed_ms), prior = taskReportNumber(previous.task.elapsed_ms);
+      // A replay can restore an older tool report after newer progress. Only
+      // an advancing sample from this task's start can reset its active clock.
+      if (prior !== null && (elapsed === null || elapsed <= prior)) {
+        row.task.elapsed_ms = prior;
+        row.elapsedAt = previous.elapsedAt ?? previous.at;
+      }
+    }
+    records.set(id, row);
   }
   // Progress snapshots do not make every retained completion current again.
   if (delivered.size) for (const [id, row] of records) row.current = delivered.has(id);
@@ -9295,7 +9308,6 @@ function projectTaskReport(value, includeOutput = true) {
   const rows = [], taskStates = [];
   const current = Array.isArray(report.currentTaskIndexes) ? new Set(report.currentTaskIndexes) : null;
   const text = (value) => typeof value === "string" ? value : "";
-  const number = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
   const add = (kind, value, taskId = "", preview) => {
     if (value !== "") rows.push({ kind, text: value, taskId, ...(preview === undefined ? {} : { preview }) });
   };
@@ -9303,12 +9315,12 @@ function projectTaskReport(value, includeOutput = true) {
   const noun = report.tasks.length === 1 ? " task" : " tasks";
   add("count", "subagents · " + report.tasks.length + noun + " · " + active + " active");
   if (report.wait) {
-    const waited = number(report.wait.waited_ms);
+    const waited = taskReportNumber(report.wait.waited_ms);
     add("wait", "wait · " + text(report.wait.reason) + (waited === null ? "" : " · waited " + waited / 1000 + "s"));
   }
   for (const [index, task] of report.tasks.entries()) {
     const firstRow = rows.length;
-    const id = text(task.task_id), pid = number(task.pid), elapsed = number(task.elapsed_ms);
+    const id = text(task.task_id), pid = taskReportNumber(task.pid), elapsed = taskReportNumber(task.elapsed_ms);
     if (id) taskStates.push([id, task.active]);
     const identity = [task.backend ? "[backend=" + text(task.backend) + "]" : "", text(task.agent),
       task.model ? "(" + text(task.model) + ")" : "", task.reasoning_effort ? "(effort: " + text(task.reasoning_effort) + ")" : ""]
@@ -9333,7 +9345,7 @@ function projectTaskReport(value, includeOutput = true) {
       }
       if (text(progress.checkpoint_excerpt)) add("progress", progress.checkpoint_excerpt, id);
       if (Array.isArray(progress.timeline) && progress.timeline.length) add("progress", JSON.stringify(progress.timeline, null, 2), id);
-      const sequence = number(progress.sequence), stale = number(progress.stale_for_ms);
+      const sequence = taskReportNumber(progress.sequence), stale = taskReportNumber(progress.stale_for_ms);
       add("meta", [sequence === null ? "" : "updates " + sequence,
         stale === null ? "" : "last activity " + stale / 1000 + "s ago", progress.checkpoint_due === true ? "checkpoint due" : ""]
         .filter(Boolean).join(" · "), id);
@@ -9950,7 +9962,8 @@ function executionGroupsFor(parent, stored = false) {
     }
     return null;
   };
-  const hiddenRow = (node) => node.hidden || (node.classList.contains("execution-empty") && !node.children?.length);
+  // An empty turn has no record even before sync marks it for layout.
+  const hiddenRow = (node) => node.hidden || (node.classList.contains("turn") && !node.children.length);
   const previousRow = (node) => {
     let previous = node.previousElementSibling;
     while (previous && hiddenRow(previous)) previous = previous.previousElementSibling;
@@ -10091,15 +10104,25 @@ function executionGroupsFor(parent, stored = false) {
     // Expanded completed cards wait for a collapse before joining a group.
     // Fresh active progress has its explicit display position above.
     const expanded = (node) => {
-      for (const details of node.querySelectorAll?.("details") || []) if (details.open) return true;
+      for (const details of node.querySelectorAll?.("details") || []) {
+        if (!details.open || details.hidden) continue;
+        // A nested disclosure can stay open when its enclosing fold collapses.
+        let owner = details.parentNode;
+        while (owner !== node && !owner.hidden && (owner.tagName !== "DETAILS" || owner.open)) {
+          owner = owner.parentNode;
+        }
+        if (owner === node) return true;
+      }
       return false;
     };
     const grouped = (node) => node.parentNode?.classList?.contains("execution-items") === true;
+    // A finished tool reports a task snapshot. The dedicated progress card
+    // stays separate while the tasks are active.
     const settled = (node) => node._executionState === "completed"
       && node._executionRunning !== "true"
       && !node.classList.contains("pending")
       && (grouped(node) || !expanded(node))
-      && (node._taskResult?.busy !== true || node._executionSettled === "true");
+      && (node.dataset.subagents !== "true" || node._taskResult?.busy !== true || node._executionSettled === "true");
     const plan = units.map((node) => ({ node, fold: node !== latest && settled(node) }));
     const syncTail = () => {
       if (!syncOtherScope || !stored || parent !== root) return;
@@ -10255,7 +10278,7 @@ function syncSubagentTicker() {
   subagentTicker = setInterval(() => {
     syncSubagentTicker();
     if (subagentTicker === null) return;
-    const now = Date.now();
+    const now = performance.now();
     for (const clock of tickingSubagents) clock.paint(now);
   }, 1000);
 }
@@ -10265,7 +10288,7 @@ function wireSubagentTicker() {
   const resume = () => {
     syncSubagentTicker();
     if (document.hidden || subagentPageHidden) return;
-    const now = Date.now();
+    const now = performance.now();
     for (const clock of tickingSubagents) clock.paint(now);
   };
   document.addEventListener("visibilitychange", resume);
@@ -10278,7 +10301,7 @@ function wireSubagentTicker() {
         const clock = subagentClocks.get(box);
         if (!clock || !box.isConnected) continue;
         tickingSubagents.add(clock);
-        if (!document.hidden && !subagentPageHidden) clock.paint(Date.now());
+        if (!document.hidden && !subagentPageHidden) clock.paint(performance.now());
       }
     }
     syncSubagentTicker();
@@ -10289,12 +10312,12 @@ function formatSubagentElapsed(seconds) {
   return (hours ? hours + "h" : "") + (hours || minutes ? minutes + "m" : "") + seconds % 60 + "s";
 }
 function agedTaskReport(report, records, now) {
-  return report && { ...report, tasks: [...records.values()].map(({ task, at }) => {
+  return report && { ...report, tasks: [...records.values()].map(({ task, at, elapsedAt }) => {
     if (!task.active) return task;
-    const elapsed = Math.max(0, now - at);
-    const age = (value) => typeof value === "number" && Number.isFinite(value) ? value + elapsed : value;
-    return { ...task, elapsed_ms: age(task.elapsed_ms),
-      progress: task.progress && { ...task.progress, stale_for_ms: age(task.progress.stale_for_ms) } };
+    const age = (value, sampledAt) => typeof value === "number" && Number.isFinite(value)
+      ? value + Math.max(0, now - sampledAt) : value;
+    return { ...task, elapsed_ms: age(task.elapsed_ms, elapsedAt ?? at),
+      progress: task.progress && { ...task.progress, stale_for_ms: age(task.progress.stale_for_ms, at) } };
   }) };
 }
 function createSubagentClock(fold, owner) {
@@ -10315,9 +10338,9 @@ function createSubagentClock(fold, owner) {
     const value = agedTaskReport(report, records, now);
     // Receipt age is what this page knows for certain: the producer stops
     // publishing subagent frames while the turn is inside a model call.
-    const receivedAt = Math.max(0, ...[...records.values()].map((row) => row.at || 0));
+    const receivedAt = Math.max(0, ...[...records.values()].map((row) => row.at));
     const title = value
-      ? taskReportLabel(value) + subagentSnapshotAgeNote(value, receivedAt ? Math.max(0, now - receivedAt) : 0)
+      ? taskReportLabel(value) + subagentSnapshotAgeNote(value, Math.max(0, now - receivedAt))
       : "subagents";
     if (title !== lastTitle || rawText !== lastRawText) {
       fold.set(title, rawText); lastTitle = title; lastRawText = rawText;
@@ -10340,7 +10363,7 @@ function createSubagentClock(fold, owner) {
       }
       const next = taskReportOf(event?.task_report || event);
       if (next) {
-        report = mergeTaskReport(records, next, Date.now());
+        report = mergeTaskReport(records, next, performance.now());
         rawText = typeof event?.text === "string" ? event.text : "";
       } else {
         report = null; records.clear();
@@ -10363,7 +10386,7 @@ function createSubagentClock(fold, owner) {
         after: !running || !nextOpen ? after : null });
       if (running && !started) { started = true; programmatic = true; details.open = true; autoOpened = true; }
       else if (!running && autoOpened) { programmatic = false; details.open = false; autoOpened = false; started = false; }
-      render(Date.now());
+      render(performance.now());
       if (running) {
         subagentClocks.set(fold.box, clock);
         wireSubagentTicker();
@@ -10422,16 +10445,6 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
     }
     restoreSubagents();
     const changed = subagentClock.set(payload, afterSlot, decoded);
-    // Later producer reports settle earlier active snapshots by task identity.
-    // Their raw fields and DOM nodes remain the original observations.
-    const states = new Map(subagents.box._taskResult?.taskStates || []);
-    for (const tool of tools.values()) {
-      const result = tool.fold.box._taskResult;
-      const active = result?.taskStates.filter(([, busy]) => busy);
-      if (result?.busy === true && active.length && active.every(([id]) => states.get(id) === false)) {
-        tool.fold.box.dataset.executionSettled = tool.fold.box._executionSettled = "true";
-      }
-    }
     const displayed = displayedExecutionState(), state = executionState(sid, base);
     const source = owner.source, token = source.sourceToken;
     let mounted = parent;
@@ -10453,6 +10466,7 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
     }
     // Only an explicit busy flag means work is still in flight. A report without
     // one settles the card, otherwise it would never join the completed group.
+    subagents.box.dataset.executionSettled = subagents.box._executionSettled = "false";
     subagents.box.dataset.executionState = subagents.box._executionState = subagentClock.busy() === true ? "running" : "completed";
   };
   const renderTool = (tool) => {
@@ -10551,6 +10565,11 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
       closed = true;
       if (terminal) updateExecutionModel({ kind: "finish", owner, reason, answer });
       if (subagentClock) subagentClock.stop();
+      if (reason === "ended" && answer && subagents) {
+        // Settle the card at the answer boundary while retaining the task snapshot.
+        subagents.box.dataset.executionSettled = subagents.box._executionSettled = "true";
+        subagents.box.dataset.executionState = subagents.box._executionState = "completed";
+      }
       for (const tool of tools.values()) if (tool.running) {
         tool.running = false;
         tool.fold.box.dataset.running = tool.fold.box._executionRunning = "false";
@@ -10560,13 +10579,6 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
           (tool.arguments || "") + "\n" + (tool.output || ""));
         renderPlanToolResult(tool.fold, projectPlanTool({ function: { name: tool.name, arguments: tool.arguments || "{}" } }, tool.output,
           { interrupted: reason, argumentsTruncated: tool.arguments_truncated, outputTruncated: tool.output_truncated }));
-      }
-      // A final answer settles earlier task snapshots without rewriting their
-      // raw reports; an ended stream without an answer still keeps active work.
-      if (reason === "ended" && answer) for (const tool of tools.values()) {
-        if (tool.fold.box._taskResult?.busy === true) {
-          tool.fold.box.dataset.executionSettled = tool.fold.box._executionSettled = "true";
-        }
       }
       if (reason === "interrupted" || reason === "failed") {
         const folds = [...tools.values()].map((tool) => ({ fold: tool.fold, busy: projectTaskReport(tool.task_report, false)?.busy }));
@@ -14979,7 +14991,9 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   let lastTaskRow = null;
   for (const row of rows) {
     const m = row.message;
-    if ((m.role === "user" && !isRuntimeSyntheticUser(m)) || (m.role === "assistant" && !m.tool_calls?.length)) {
+    const finalAnswer = m.role === "assistant" && !m.tool_calls?.length;
+    if ((m.role === "user" && !isRuntimeSyntheticUser(m)) || finalAnswer) {
+      if (finalAnswer && lastTaskRow) lastTaskRow.executionSettled = true;
       taskRecords.clear(); lastTaskRow = null;
     }
     const report = m.task_report ? taskReportOf(m.task_report) : null;
@@ -14992,18 +15006,6 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     // Moving a card also changes the old row's render key, so an append-only
     // history refresh cannot retain the previous placement. Fold identity stays stable.
     row.key = JSON.stringify([row.key, row.subagentReport !== null]);
-  }
-  let settled = false;
-  const laterTasks = new Map();
-  for (const row of rows.slice().reverse()) {
-    if (row.message.role === "user" && !isRuntimeSyntheticUser(row.message)) { settled = false; laterTasks.clear(); }
-    else if (row.message.role === "assistant" && !row.message.tool_calls?.length) settled = true;
-    const summary = row.message.task_report ? projectTaskReport(row.message.task_report, false) : null;
-    const merged = row.subagentReport ? projectTaskReport(row.subagentReport, false) : null;
-    for (const [id, busy] of merged?.taskStates || []) if (!laterTasks.has(id)) laterTasks.set(id, busy);
-    const active = summary?.taskStates.filter(([, busy]) => busy) || [];
-    row.executionSettled = settled || (active.length > 0 && active.every(([id]) => laterTasks.get(id) === false));
-    for (const [id, busy] of summary?.taskStates || []) if (!laterTasks.has(id)) laterTasks.set(id, busy);
   }
   return { rows, shownCount: shown.length };
 }
@@ -15024,7 +15026,7 @@ function historyExecutionOf(rows) {
 function renderHistoryRow(row, parent) {
   // Equal message bodies keep their reconciliation identity but own distinct folds.
   const foldIdentity = row.identity + ":" + row.historyIndex;
-  const executionBoxes = [];
+  let subagentBox = null;
   let source = null;
   const observe = (node, slot, summary) => {
     if (!source) source = executionModel.createDisplayedProducer({ kind: "history", sessionId, base: executionBase(),
@@ -15105,9 +15107,7 @@ function renderHistoryRow(row, parent) {
           id: m.tool_call_id, messageId: m.message_id, output: raw, sessionId, base: executionBase(),
           historyIndex: snapshot.historyIndex, roundIndex: snapshot.roundIndex, call: snapshot.call,
         };
-        executionBoxes.push(fold.box);
         fold.box.dataset.executionState = fold.box._executionState = "completed";
-        fold.box.dataset.executionSettled = fold.box._executionSettled = String(snapshot.executionSettled === true);
         fold.box.dataset.executionException = fold.box._executionException = String(taskResultHasException(taskResult));
       }
       return { container, fold };
@@ -15139,7 +15139,7 @@ function renderHistoryRow(row, parent) {
       const summary = projectTaskReport(snapshot.subagentReport);
       subagents.box._historySubagents = { summary, messageId: snapshot.message.message_id, sessionId, base: executionBase() };
       observe(container, "subagents", summary);
-      executionBoxes.push(subagents.box);
+      subagentBox = subagents.box;
       subagents.box.dataset.subagents = "true";
       subagents.box.dataset.executionState = subagents.box._executionState = "completed";
       subagents.box.dataset.executionSettled = subagents.box._executionSettled = String(snapshot.executionSettled === true);
@@ -15158,10 +15158,9 @@ function renderHistoryRow(row, parent) {
     if (row.message.role === "user" && !sideNoteInfo(row.message)) {
       node._historyUserMessageId = row.message.message_id ?? null;
     }
-    // A final answer can settle an unchanged task row. Refresh presentation
-    // state without rebuilding its original disclosure or attachment nodes.
+    // A final answer can settle the same subagent panel in place.
     node._aserveRefreshExecution = (next) => {
-      for (const box of executionBoxes) box.dataset.executionSettled = box._executionSettled = String(next.executionSettled === true);
+      if (subagentBox) subagentBox.dataset.executionSettled = subagentBox._executionSettled = String(next.executionSettled === true);
       if (source) {
         source.origin.order = [0, next.historyIndex ?? 0];
         mountDisplayedProducer(node, source);

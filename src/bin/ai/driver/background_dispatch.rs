@@ -3108,6 +3108,8 @@ fn start_background_task(
     let backend_workspace_allowed = inherit.cwd;
     // `backend_sandbox` is already an owned copy decoded from the task goal.
     let backend_parent_history = original_history_file.to_path_buf();
+    let backend_session_history_file =
+        crate::ai::session_mcp::absolute_history_file(&app.config.history_file);
 
     let backend_session_slot: task_tools::backend_session::SessionSlot =
         Arc::new(std::sync::Mutex::new(None));
@@ -3174,6 +3176,7 @@ fn start_background_task(
                             side_note_files,
                             reasoning_effort: backend_reasoning_effort,
                             image_files: image_files.clone(),
+                            session_history_file: Some(backend_session_history_file),
                             phase_slot: events.phase_slot.clone(),
                         })
                     }

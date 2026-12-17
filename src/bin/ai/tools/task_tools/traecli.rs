@@ -197,7 +197,7 @@ fn effective_sandbox(spec: &ExternalSubagentSpec) -> BackendSandbox {
 /// and `--yolo` stay omitted (see module docs): the only way to relax
 /// isolation is the explicit `backend_sandbox` opt-in.
 pub(crate) fn build_traecli_args(spec: &ExternalSubagentSpec) -> Vec<String> {
-    if let Some(session) = spec
+    let args = if let Some(session) = spec
         .resume_session
         .as_deref()
         .map(str::trim)
@@ -214,23 +214,78 @@ pub(crate) fn build_traecli_args(spec: &ExternalSubagentSpec) -> Vec<String> {
             traecli_model(spec),
         ];
         push_effort_arg(&mut args, spec);
-        return args;
+        args
+    } else {
+        let cwd = normalize_cwd(&spec.cwd);
+        let mut args = vec![
+            "exec".to_string(),
+            "--json".to_string(),
+            "--skip-git-repo-check".to_string(),
+            "-C".to_string(),
+            cwd.to_string_lossy().into_owned(),
+            "-s".to_string(),
+            effective_sandbox(spec).as_str().to_string(),
+        ];
+        args.push("-m".to_string());
+        args.push(traecli_model(spec));
+        push_effort_arg(&mut args, spec);
+        push_image_args(&mut args, spec);
+        args
+    };
+    let mut args = args;
+    if let Some(override_value) = session_mcp_config_override(spec) {
+        args.push("-c".to_string());
+        args.push(override_value);
     }
-    let cwd = normalize_cwd(&spec.cwd);
-    let mut args = vec![
-        "exec".to_string(),
-        "--json".to_string(),
-        "--skip-git-repo-check".to_string(),
-        "-C".to_string(),
-        cwd.to_string_lossy().into_owned(),
-        "-s".to_string(),
-        effective_sandbox(spec).as_str().to_string(),
-    ];
-    args.push("-m".to_string());
-    args.push(traecli_model(spec));
-    push_effort_arg(&mut args, spec);
-    push_image_args(&mut args, spec);
     args
+}
+
+/// Config override that exposes `a`'s read-only session tools to the TraeCLI
+/// child through an MCP stdio server bound to the parent session store.
+///
+/// `None` when the spec carries no store path (unit tests or callers with no
+/// driver context): the child then runs without the session MCP server.
+fn session_mcp_config_override(spec: &ExternalSubagentSpec) -> Option<String> {
+    let history_file = spec.session_history_file.as_ref()?;
+    let server = crate::ai::session_mcp::SessionMcpServerSpec::for_history_file(history_file)?;
+    Some(render_session_mcp_override(&server))
+}
+
+/// Render the backend-neutral `SessionMcpServerSpec` in TraeCLI's `-c` TOML
+/// override syntax. Future external backends reuse the same descriptor with
+/// their own config format instead of duplicating the launch arguments.
+fn render_session_mcp_override(
+    server: &crate::ai::session_mcp::SessionMcpServerSpec,
+) -> String {
+    let args = server
+        .args
+        .iter()
+        .map(|arg| toml_basic_string(arg))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "mcp_servers.{name}={{ command = {}, args = [{args}], tool_timeout_sec = 120 }}",
+        toml_basic_string(&server.command.to_string_lossy()),
+        name = crate::ai::session_mcp::SESSION_MCP_SERVER_NAME,
+    )
+}
+
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Prompt bytes written to the child's stdin. Fresh runs prepend the inherited
@@ -1728,6 +1783,7 @@ mod tests {
             side_note_files: Vec::new(),
             reasoning_effort: None,
             image_files: Vec::new(),
+            session_history_file: None,
             phase_slot: None,
         }
     }
@@ -3095,6 +3151,72 @@ sleep 2.5
             assert_eq!(normalize_traecli_reasoning_effort(effort), Some(effort));
             assert_eq!(args[pos + 1], format!("model_reasoning_effort={effort}"));
         }
+    }
+
+    #[test]
+    fn build_args_attach_session_mcp_override_from_history_file() {
+        let mut spec = test_spec();
+        spec.session_history_file = Some(PathBuf::from("/home/user/.history_file.sqlite"));
+        for resume in [None, Some("recorded-session")] {
+            spec.resume_session = resume.map(str::to_string);
+            let args = build_traecli_args(&spec);
+            let position = args.iter().position(|arg| arg == "-c").expect("-c flag");
+            let override_value = &args[position + 1];
+            assert!(
+                override_value.starts_with("mcp_servers.a_session={ command = "),
+                "{override_value}"
+            );
+            assert!(override_value.contains("--session-mcp-server"), "{override_value}");
+            assert!(
+                override_value.contains("\"/home/user/.history_file.sqlite\""),
+                "{override_value}"
+            );
+            assert_eq!(args[0], "exec");
+            assert_eq!(args.contains(&"resume".to_string()), resume.is_some());
+        }
+    }
+
+    #[test]
+    fn build_args_omit_session_mcp_override_without_history_file() {
+        let args = build_traecli_args(&test_spec());
+        assert!(!args.iter().any(|arg| arg.starts_with("mcp_servers.")));
+    }
+
+    #[test]
+    fn session_mcp_override_absolutizes_relative_history_file_against_parent_cwd() {
+        let mut spec = test_spec();
+        spec.cwd = std::env::temp_dir().join("traecli-independent-task-cwd");
+        spec.session_history_file = Some(PathBuf::from("data/history.sqlite"));
+        let args = build_traecli_args(&spec);
+        let position = args.iter().position(|arg| arg == "-c").expect("-c flag");
+        let override_value = &args[position + 1];
+        let expected = std::env::current_dir()
+            .expect("parent cwd")
+            .join("data/history.sqlite");
+        assert!(
+            override_value.contains(&format!("\"{}\"", expected.display())),
+            "{override_value}"
+        );
+        assert!(
+            !override_value
+                .contains(&format!("\"{}\"", spec.cwd.join("data/history.sqlite").display())),
+            "{override_value}"
+        );
+    }
+
+    #[test]
+    fn session_mcp_override_escapes_toml_strings() {
+        let server = crate::ai::session_mcp::SessionMcpServerSpec {
+            command: PathBuf::from("/tmp/a\"b\\c"),
+            args: vec![
+                "--session-mcp-server".to_string(),
+                "/tmp/history\nfile".to_string(),
+            ],
+        };
+        let value = render_session_mcp_override(&server);
+        assert!(value.contains("command = \"/tmp/a\\\"b\\\\c\""), "{value}");
+        assert!(value.contains("\"/tmp/history\\nfile\""), "{value}");
+        assert!(value.starts_with("mcp_servers.a_session={ "), "{value}");
     }
 
     #[test]

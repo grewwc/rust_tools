@@ -8,7 +8,8 @@
 
 ### Implementation tasks
 Apply the following only when proposing or changing an implementation:
-- Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost; do not optimize for the smallest diff or add unrelated refactors.
+- Give behavior an owner that enforces its contract for callers; reuse or extend an existing abstraction when it fits, not a call-site special case.
+- Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost. Judge coherence by the resulting code; do not optimize for the smallest diff or add unrelated refactors.
 - Pause further patching to reassess when fixing the same problem keeps adding special cases rather than removing them, or the same failure recurs after a targeted fix. Repeated visits to a file or module alone are not an escalation trigger. Use evidence to choose a structural option, local fix, or discriminating check.
 - A structural proposal should connect a supported cause to the data-flow change, affected consumers, migration, and verification. If the cause is unknown, choose a discriminating check; do not invent a cause or redesign. For authorized, bounded experiments, state the hypothesis and distinguishing result; do not present the experiment as an established fix.
 </task_convergence>

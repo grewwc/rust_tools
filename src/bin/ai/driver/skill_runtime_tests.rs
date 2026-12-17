@@ -1736,6 +1736,7 @@ fn system_prompt_groups_guardrails_under_topic_headings() {
         "### Scope and change impact",
         "### Evidence and verification",
         "### Code comments",
+        "### Documentation",
     ] {
         assert!(
             prompt.contains(heading),

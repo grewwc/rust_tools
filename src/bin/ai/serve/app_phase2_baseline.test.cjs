@@ -475,7 +475,7 @@ function sendHarness(options = {}) {
   h.document.addEventListener = () => {};
   c.window.addEventListener = () => {};
   Object.assign(c, {
-    Date: { now: () => now }, AbortController, TextDecoder,
+    Date: { now: () => now }, performance: { now: () => now }, AbortController, TextDecoder,
     MutationObserver: class { observe() {} },
     setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay, at: now + delay, type: "timeout" }); return id; },
     clearTimeout(id) { timers.delete(id); },

@@ -212,7 +212,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
     box, sid: "s", sessionId: "s", sendBase: "", finished: false, turnError: false, document, $: () => box,
     historyLoadSeq: 0,
     turns: new Map(), liveEntry: {},
-    Date: { now: () => clock.now }, isPhoneLayout: () => phone,
+    Date: { now: () => clock.now }, performance: { now: () => clock.now }, isPhoneLayout: () => phone,
     localStorage: {
       getItem: (key) => storage.get(key) || null,
       setItem: (key, value) => storage.set(key, value),
@@ -258,6 +258,10 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
       progress: (text) => activity.subagents(text), finish: (reason) => activity.finish(reason),
       newActivity: () => context.createLiveActivity(box, null),
       step(ms = 1000) { clock.now += ms; for (const { fn } of [...intervals.values()]) fn(); },
+      shiftWallClock(ms) {
+        const now = context.Date.now;
+        context.Date.now = () => now() + ms;
+      },
       visible(value) { document.hidden = !value; this.fire("visibilitychange"); },
       fire(type) { for (const fn of listeners.get(type) || []) fn(); },
       detach() { box.isConnected = false; mutate(); },
@@ -1298,7 +1302,54 @@ for (const replay of [false, true]) test("execution merge regression: failed too
   assert.equal(group.querySelector("summary").textContent, "Completed execution · 2");
 });
 
-for (const replay of [false, true]) test("execution merge regression: final answer settles an earlier busy task_wait card (replay=" + replay + ")", () => {
+for (const replay of [false, true]) for (const phone of [false, true]) {
+  test(`execution merge regression: completed task calls fold during active subagent progress (${replay ? "replay" : "live"}, ${phone ? "phone" : "desktop"})`, () => {
+    const h = replay ? replayHarness({ realThinking: true, phone }) : streamHarness({ realThinking: true, phone });
+    const box = replay ? h.view.box : h.box;
+    h.context.commitExecutionView();
+    const first = structuredTask("first-worker", 84000), running = structuredTask("running-worker", 59000);
+    const done = { ...first, active: false, status: "completed", output: "First result" };
+    const tool = (id, name = "execute_command", tasks = null) => h.emit("tool", {
+      id, name, phase: "finished", ok: true, output: id,
+      ...(tasks ? { task_report: { ...structuredSubagents(tasks).task_report, operation: name, snapshot: false } } : {}),
+    });
+    const prefix = Array.from({ length: 21 }, (_, i) => `prefix-${i}`);
+    const tail = Array.from({ length: 4 }, (_, i) => `tail-${i}`);
+    prefix.forEach((id) => tool(id));
+    tool("spawn", "task_spawn", [first, running]);
+    tool("between");
+    tool("wait", "task_wait", [done, running]);
+    tail.forEach((id) => tool(id));
+    h.emit("subagent_progress", structuredSubagents([done, { ...running,
+      progress: { ...running.progress, latest_activity: "command: cargo test --bin a example" } }]));
+
+    const groups = [...box.querySelectorAll(".execution-group")];
+    const expectedRuns = phone ? [[...prefix, "spawn"], ["between", "wait", ...tail.slice(0, -1)]]
+      : [[...prefix, "spawn", "between", "wait", ...tail]];
+    assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent),
+      expectedRuns.map((run) => `Completed execution · ${run.length}`));
+    assert.deepEqual(groups.map((group) => group.querySelector(".execution-items").children.map((node) => node.body.textContent)),
+      expectedRuns, "folded records retain transcript order and exact raw output");
+
+    const records = executionRecords(box);
+    const raw = records.filter((card) => card.dataset.taskRawTool === "true");
+    assert.deepEqual(raw.map((card) => card.summary.textContent), ["✓ task_spawn · raw", "✓ task_wait · raw"]);
+    assert.ok(raw.every((card) => card._taskResult.busy && card.dataset.running === "false"),
+      "each completed call retains its original active-task observation");
+    const progress = records.filter((card) => card.dataset.subagents === "true");
+    assert.equal(progress.length, 1);
+    assert.equal(progress[0].parentNode, box);
+    assert.equal(progress[0].details.open, true);
+    assert.equal(progress[0].dataset.executionState, "running");
+    assert.deepEqual(progress[0].querySelectorAll(".task-header").map((header) => header.querySelector(".task-status").textContent),
+      ["done 1m24s", "running 59s"]);
+    assert.match(progress[0].summary.textContent, /subagents · 2 tasks · 1 active · command: /);
+    assert.equal(records.at(-1).parentNode, box, "the latest card stays at the top level");
+    assert.equal(phone ? records.at(-1).body.textContent : records.at(-1), phone ? tail.at(-1) : progress[0]);
+  });
+}
+
+for (const replay of [false, true]) test("execution merge regression: an earlier task_wait stays grouped through completion and the final answer (replay=" + replay + ")", () => {
   const h = replay ? replayHarness({ realThinking: true }) : streamHarness({ realThinking: true });
   const box = replay ? h.view.box : h.box;
   const worker = structuredTask("merge-worker", 5000);
@@ -1307,17 +1358,16 @@ for (const replay of [false, true]) test("execution merge regression: final answ
     output: "Early wait raw bytes", task_report: report(worker) });
   const early = executionRecords(box).find((card) => card.summary.textContent.includes("task_wait"));
   assert.equal(early._taskResult.busy, true);
-  assert.equal(early.parentNode, box, "a running worker keeps its raw card independent");
+  assert.equal(early.parentNode.classList.contains("execution-items"), true, "the shared progress card lets the completed call fold immediately");
   h.emit("tool", { id: "wait-final", name: "task_wait", phase: "finished", ok: true,
     output: "Final wait raw bytes", task_report: report({ ...worker, active: false, status: "completed", output: "Worker result" }) });
   assert.equal(executionRecords(box).find((card) => card.dataset.subagents === "true")._taskResult.busy, false);
   h.emit("delta", { delta: "Final answer" });
-  // The earlier report is an immutable active snapshot. A terminal answer must
-  // settle its fold even though only the shared subagent card saw completion.
   if (replay) h.view.finish(); else h.emit("done", {});
   assert.equal(early.parentNode.classList?.contains("execution-items") === true, true,
-    "the earlier busy raw card joins completed execution after the final answer");
-  assert.equal(early.body.textContent, "Early wait raw bytes", "settlement preserves the original raw result");
+    "the earlier raw card stays grouped after the final answer");
+  assert.equal(early._taskResult.busy, true, "the original task observation remains intact");
+  assert.equal(early.body.textContent, "Early wait raw bytes");
   for (const group of box.querySelectorAll(".execution-group")) {
     assert.equal(group.querySelector("summary").textContent,
       "Completed execution · " + group.querySelector(".execution-items").children.length);
@@ -1326,16 +1376,118 @@ for (const replay of [false, true]) test("execution merge regression: final answ
   assert.equal(answer.parentNode, box, "the latest answer stays outside the execution group");
 });
 
-for (const replay of [false, true]) test("execution merge regression: ending without an answer keeps an active task_wait independent (replay=" + replay + ")", () => {
+for (const replay of [false, true]) test("execution merge regression: ending without an answer keeps active subagent progress independent (replay=" + replay + ")", () => {
   const h = replay ? replayHarness({ realThinking: true }) : streamHarness({ realThinking: true });
   const box = replay ? h.view.box : h.box;
   h.emit("tool", { id: "wait-active", name: "task_wait", phase: "finished", ok: true,
     output: "Active wait", task_report: { ...structuredSubagents([structuredTask("active-worker", 5000)]).task_report,
       operation: "task_wait", snapshot: false } });
   const raw = executionRecords(box).find((card) => card.summary.textContent.includes("task_wait"));
+  const progress = executionRecords(box).find((card) => card.dataset.subagents === "true");
+  assert.equal(progress.details.open, true);
   if (replay) h.view.finish(); else h.emit("done", {});
   assert.equal(raw._taskResult.busy, true);
-  assert.equal(raw.parentNode, box, "a terminal marker without a final answer cannot settle active work");
+  assert.equal(raw.parentNode.classList.contains("execution-items"), true);
+  assert.equal(progress._taskResult.busy, true);
+  assert.equal(progress.dataset.executionState, "running", "a terminal marker without a final answer cannot settle active work");
+  assert.equal(progress.parentNode, box);
+  assert.match(progress.summary.textContent, /subagents · 1 task · 1 active/);
+});
+
+for (const replay of [false, true]) for (const phone of [false, true]) {
+  test(`execution merge regression: a final answer settles active subagent progress (${replay ? "replay" : "live"}, ${phone ? "phone" : "desktop"})`, async () => {
+    const prompt = "Check the worker", answer = "The worker is still active", output = "Active wait";
+    const progressEvent = structuredSubagents([structuredTask("active-worker", 5000)]);
+    const taskReport = { ...progressEvent.task_report, operation: "task_wait", snapshot: false };
+    const call = { id: "active-wait", function: { name: "task_wait", arguments: "{}" } };
+    const tool = { id: call.id, ...call.function, phase: "finished", ok: true, output, task_report: taskReport };
+    const progressIn = (root) => descendants(root).find((node) => node.dataset.subagents === "true");
+    const assertActive = (box) => {
+      const card = progressIn(box);
+      assert.equal(card.dataset.executionState, "running");
+      assert.equal(card.dataset.taskBusy, "true");
+      assert.equal(card.querySelector("details").open, true);
+      assert.equal(card.parentNode, box, "active progress stays visible before the final answer");
+    };
+    const projection = (root) => {
+      const card = progressIn(root);
+      const raw = descendants(root).find((node) => node.dataset.taskRawTool === "true");
+      const group = root.querySelector(".execution-group");
+      const reply = root.querySelector(".md"), tail = root.lastElementChild;
+      return {
+        state: card.dataset.executionState, settled: card.dataset.executionSettled,
+        busy: card.dataset.taskBusy, rawBusy: raw.dataset.taskBusy,
+        progressOpen: Boolean(card.querySelector("details").open),
+        groupOpen: Boolean(group?.querySelector("details").open),
+        grouped: Array.from(group?.querySelector(".execution-items").children || [],
+          (node) => node === raw ? "raw" : node === card ? "progress" : node.className),
+        answer: reply?.hidden ? null : reply?.textContent,
+        answerAtTail: tail === reply || (tail?.dataset.canonicalIndex !== undefined && reply?.parentNode === tail),
+      };
+    };
+    const history = retainedHistoryHarness([
+      { role: "user", content: prompt },
+      { role: "assistant", content: "", tool_calls: [call] },
+      { role: "tool", content: output, tool_call_id: call.id, task_report: taskReport },
+      { role: "assistant", content: answer },
+    ], { phone });
+    await history.c.loadHistory();
+    const expected = projection(history.root);
+    assert.deepEqual(expected, {
+      state: "completed", settled: "true", busy: "true", rawBusy: "true", progressOpen: false,
+      groupOpen: false, grouped: ["raw", "progress"], answer, answerAtTail: true,
+    });
+
+    const finalFrames = replaySeamFrame("delta", { delta: answer }) + replaySeamFrame("done");
+    let streamed;
+    if (replay) {
+      const h = attachmentHarness(false, { realThinking: true, deferReplayPaint: true, phone });
+      const attached = h.c.attachEvents();
+      await h.settle();
+      const view = h.c.recoveredView, finish = view.finish;
+      // Capture the mounted replay before the done handler removes it and loads history.
+      view.finish = (...args) => { finish(...args); streamed = projection(view.box); };
+      await h.frame(replaySeamFrame("tool", tool) + replaySeamFrame("subagent_progress", progressEvent));
+      assertActive(view.box);
+      await h.frame(finalFrames);
+      await attached;
+      assert.equal(h.loads(), 1);
+    } else {
+      const h = realSendHarness({ phone });
+      await h.start(prompt);
+      await h.accept();
+      await h.frame("tool", tool);
+      await h.frame("subagent_progress", progressEvent);
+      assertActive(h.liveBox());
+      await h.finish(() => h.reader.frame(finalFrames));
+      streamed = projection(h.liveBox());
+      await h.dispose();
+    }
+    assert.deepEqual(streamed, expected, "the streamed result matches history before a reload");
+  });
+}
+
+test("execution merge regression: a final answer preserves an explicitly opened subagent card", async () => {
+  const h = realSendHarness();
+  await h.start();
+  await h.accept();
+  await h.frame("subagent_progress", structuredSubagents([structuredTask("active-worker", 5000)]));
+  const box = h.liveBox(), card = box.querySelector(".task-output").parentNode;
+  const details = card.querySelector("details");
+  assert.equal(details.open, true);
+  h.dispatch(details, "toggle");
+  details.open = false;
+  h.dispatch(details, "toggle");
+  details.open = true;
+  h.dispatch(details, "toggle");
+
+  const tail = replaySeamFrame("delta", { delta: "Final answer" }) + replaySeamFrame("done");
+  await h.finish(() => h.reader.frame(tail));
+  assert.equal(card.dataset.executionSettled, "true");
+  assert.equal(card.parentNode, box);
+  assert.equal(details.open, true, "the reader's expansion survives settlement");
+  assert.equal(box.lastElementChild.textContent, "Final answer");
+  await h.dispose();
 });
 
 for (const task of [false, true]) test("execution merge regression: recovered tool replay skips a result already grouped in history (task=" + task + ")", async () => {
@@ -3178,9 +3330,10 @@ test("subagent elapsed ticker advances explicit numeric fields and reanchors to 
   assert.equal(h.box.children[0], card); assert.equal(card.dataset.subagents, "true");
   h.step(5000);
   assert.ok(structuredIdentityRows(h).some((text) => text.includes("alpha") && text.includes("running 1m5s")));
-  h.progress(structuredSubagents([structuredTask("alpha", 8000)]));
+  // A newer producer sample still reanchors the clock if the client estimate is ahead of it.
+  h.progress(structuredSubagents([structuredTask("alpha", 62000)]));
   h.step(2000);
-  assert.ok(structuredIdentityRows(h).some((text) => text.includes("alpha") && text.includes("running 10s")));
+  assert.ok(structuredIdentityRows(h).some((text) => text.includes("alpha") && text.includes("running 1m4s")));
   h.newActivity().subagents(structuredSubagents([structuredTask("other", 42000)])); h.step();
   assert.equal(h.intervals.size, 1, "all activity cards share one interval");
   assert.ok(structuredIdentityRows(h).some((text) => text.includes("other") && text.includes("running 43s")));
@@ -3264,6 +3417,23 @@ test("subagent elapsed ticker pauses while hidden or detached and resumes one in
   assert.ok(structuredIdentityRows(h)[0].includes("running 51s")); h.attach();
   assert.ok(structuredIdentityRows(h)[0].includes("running 55s")); assert.equal(h.intervals.size, 1);
   h.remove(h.box.children[0]); assert.equal(h.intervals.size, 0); assert.deepEqual(h.bodies(), []);
+});
+
+test("subagent elapsed ticker ignores wall-clock changes and catches up on visibility", () => {
+  const h = streamHarness({ activityOnly: true, clockStart: 0 });
+  const status = () => h.box.querySelectorAll(".task-status")[0].textContent;
+  h.progress(structuredSubagents([structuredTask("worker", 59000)]));
+  h.step(3000);
+  assert.equal(status(), "running 1m2s");
+  h.visible(false);
+  h.shiftWallClock(-60000);
+  h.step(10000);
+  h.visible(true);
+  assert.equal(status(), "running 1m12s");
+  assert.match(h.titles()[0], /snapshot 13s old/);
+  h.shiftWallClock(3600000);
+  h.step();
+  assert.equal(status(), "running 1m13s");
 });
 
 test("a final replace supersedes provisional streaming text", () => {
@@ -3572,6 +3742,7 @@ test("a parked active task keeps the composer stopped after output complete", ()
   c.$("msgs").appendChild(box);
   const activity = c.createLiveActivity(box, null);
   activity.subagents({ task_report: { ...structuredSubagents([structuredTask("task_demo", 5000)]).task_report, snapshot: false } });
+  const progress = box.children.find((node) => node.dataset.subagents === "true");
   c.syncStopButton();
   assert.equal(elements.send.textContent, "⏹");
   assert.equal(elements.send.title, "stop this turn");
@@ -3589,12 +3760,15 @@ test("a parked active task keeps the composer stopped after output complete", ()
   activity.finish("ended", true);
   c.syncStopButton();
   assert.equal(c.isTurnRunning(), false, "a final answer after the task must clear stale running metadata");
+  assert.equal(progress.dataset.executionSettled, "true");
   assert.equal(elements.send.textContent, "➤");
   assert.equal(elements.send.title, "send");
 
   activity.subagents({ task_report: { ...structuredSubagents([structuredTask("task_demo", 5000,
     { status: "completed", active: false })]).task_report, snapshot: false } });
   c.syncStopButton();
+  assert.equal(progress.dataset.executionSettled, "false", "a later report clears the answer's display override");
+  assert.equal(progress.dataset.taskBusy, "false");
   assert.equal(elements.send.textContent, "➤");
   assert.equal(elements.send.title, "send");
 });
@@ -4993,6 +5167,37 @@ function replaySeamTool(id, phase = "finished") {
   return replaySeamFrame("tool", { id, name: "execute_command", phase, ok: true, output: id });
 }
 
+for (const phone of [false, true]) test(`replay continues stored execution across an empty turn (phone=${phone})`, async () => {
+  const h = retainedHistoryHarness(replaySeamMessages(), { phone }), { c, root } = h;
+  await c.loadHistory();
+  const stored = executionRecords(root);
+  const group = root.querySelector(".execution-group"), body = group.querySelector(".execution-items");
+  assert.deepEqual(Array.from(body.children), stored.slice(0, -1), "the stored tail starts outside the group");
+  const empty = c.document.createElement("div");
+  empty.className = "turn";
+  root.appendChild(empty);
+
+  const attaching = c.attachEvents();
+  try {
+    await h.settle();
+    await h.frame(replaySeamTool("first-replayed"));
+    const { box } = c.recoveredView;
+    const [first] = executionRecords(box);
+    await h.frame(replaySeamTool("latest-replayed"));
+
+    assert.deepEqual(root.querySelectorAll(".execution-group").map((node) => node.querySelector("summary").textContent),
+      ["Completed execution · 4"], "the replay extends the stored group before another history load");
+    assert.equal(root.querySelector(".execution-group"), group);
+    assert.deepEqual(Array.from(body.children), [...stored, first], "the stored tail and older replay card join in order");
+    assert.deepEqual(executionRecords(box).map((card) => card.body.textContent), ["latest-replayed"]);
+    assert.equal(empty.parentNode, root, "skipping the empty wrapper keeps its DOM slot");
+    assert.equal(h.historyCalls.length, 1);
+  } finally {
+    c.abortEvents();
+    await attaching;
+  }
+});
+
 function delayReplayHistory(c, messages) {
   let startRead, release;
   const reading = new Promise((resolve) => { startRead = resolve; });
@@ -6065,6 +6270,39 @@ for (const phone of [false, true]) {
         calls.map(({ id }) => id));
       await h.frame(result + equal);
       assert.deepEqual(results(), expected, "the confirmed prompt also scopes repeated replay frames");
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`replay seam retains elapsed when restoring an older tool report (phone=${phone})`, async () => {
+    const call = { id: "worker-status", function: { name: "task_status", arguments: "{}" } };
+    const old = structuredSubagents([structuredTask("same-worker", 12000)]).task_report;
+    const output = "Worker is still active";
+    const messages = [
+      { role: "user", message_id: 1, content: "Check the worker" },
+      { role: "assistant", message_id: 2, content: "", tool_calls: [call] },
+      { role: "tool", message_id: 3, tool_call_id: call.id, content: output, task_report: old },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true,
+        output, task_report: old }));
+      const { box } = c.recoveredView;
+      const rawTool = () => executionRecords(box).find((card) => card.classList.contains("tool-activity"));
+      assert.equal(rawTool(), undefined, "history provisionally owns the tool report");
+      await h.frame(replaySeamFrame("subagent_progress", structuredSubagents([structuredTask("same-worker", 59000)])));
+      const badge = box.querySelector(".task-status");
+      assert.equal(badge.textContent, "running 59s");
+      h.elapse(4000);
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 4 } }));
+      assert.ok(rawTool(), "the new prompt restores the older tool report");
+      assert.equal(badge.textContent, "running 1m3s");
+      assert.equal(rawTool().querySelector(".task-status").textContent, "running 12s", "raw cards retain the reported sample");
     } finally {
       c.abortEvents();
       await attaching;

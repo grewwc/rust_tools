@@ -73,6 +73,7 @@ rand = "0.10.4"
 dirs = "7"
 rust_tools_macros = { path = "crates/rust_tools_macros" }
 aios_kernel = { path = "crates/aios_kernel" }
+mcp_stdio = { path = "crates/mcp_stdio" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -1372,15 +1372,15 @@ mod search_scope_tests {
     // ---- find ----
 
     #[test]
-    fn find_absolute_root_outside_cwd_is_blocked() {
-        let err = blocked("find / -maxdepth 2 -name request.txt");
-        assert!(err.contains("outside the current directory"), "got: {err}");
+    fn find_absolute_root_outside_cwd_is_allowed() {
+        // Read-only `find` follows the read scope: roots may lie outside the
+        // writable roots as long as the pattern is not a missing bare name.
+        allowed("find / -maxdepth 2 -name '*.rs'");
     }
 
     #[test]
-    fn find_parent_relative_root_is_blocked() {
-        let err = blocked("find .. -name request.txt");
-        assert!(err.contains("outside the current directory"), "got: {err}");
+    fn find_parent_relative_root_is_allowed() {
+        allowed("find .. -name '*.rs'");
     }
 
     #[test]
@@ -1416,19 +1416,20 @@ mod search_scope_tests {
     // ---- glob ----
 
     #[test]
-    fn absolute_glob_outside_cwd_is_blocked() {
-        let err = blocked("cat /Users/*/request.txt");
-        assert!(
-            err.contains("glob pattern '/Users/*/request.txt'"),
-            "got: {err}"
-        );
-        let err = blocked("ls /usr/*");
-        assert!(err.contains("outside the current directory"), "got: {err}");
+    fn absolute_glob_outside_cwd_follows_the_segment_scope() {
+        // Read-only globs follow the read scope and may expand outside the
+        // writable roots.
+        allowed("cat /Users/*/request.txt");
+        allowed("ls /usr/*");
+        // Mutating segments keep the writable-root confinement.
+        let err = blocked("touch /etc/*");
+        assert!(err.contains("glob pattern '/etc/*'"), "got: {err}");
     }
 
     #[test]
-    fn parent_escaping_glob_is_blocked() {
-        let err = blocked("cat ../*.rs");
+    fn parent_escaping_glob_follows_the_segment_scope() {
+        allowed("cat ../*.rs");
+        let err = blocked("touch ../*.rs");
         assert!(err.contains("outside the current directory"), "got: {err}");
     }
 
@@ -1443,13 +1444,11 @@ mod search_scope_tests {
     // ---- grep / rg ----
 
     #[test]
-    fn grep_recursive_search_outside_cwd_is_blocked() {
-        let err = blocked("grep -rn pattern /etc");
-        assert!(err.contains("search path '/etc'"), "got: {err}");
-        let err = blocked("grep -r pattern ..");
-        assert!(err.contains("outside the current directory"), "got: {err}");
-        let err = blocked("rg pattern /Users/bytedance");
-        assert!(err.contains("outside the current directory"), "got: {err}");
+    fn grep_recursive_search_outside_cwd_is_allowed() {
+        // Recursive reads follow the read scope; the build-output guard is a
+        // separate check that still applies inside the current directory.
+        allowed("grep -rn pattern /etc");
+        allowed("rg pattern /Users/bytedance");
     }
 
     #[test]
@@ -1593,26 +1592,24 @@ mod search_scope_tests {
     }
 
     #[test]
-    fn find_quoted_parent_root_is_blocked() {
+    fn quoted_parent_find_root_is_read_scope_allowed() {
         // The shell strips quotes before `find` runs, so `find '..'` really
-        // searches the parent directory; the confinement check must apply to
-        // the unquoted path, not the quoted string.
-        let err = blocked("find '..' -name request.txt");
-        assert!(err.contains("outside the current directory"), "got: {err}");
-        let err = blocked("find \"..\" -maxdepth 2 -name request.txt");
-        assert!(err.contains("outside the current directory"), "got: {err}");
-        let err = blocked("find './../..' -name request.txt");
+        // searches the parent directory; read scope allows that root, while a
+        // mutating primary keeps the write confinement on the unquoted path.
+        allowed("find '..' -name '*.rs'");
+        allowed("find \".\" -maxdepth 2 -name '*.rs'");
+        allowed("find './../..' -name '*.rs'");
+        let err = blocked("find '..' -delete");
         assert!(err.contains("outside the current directory"), "got: {err}");
     }
 
     #[test]
-    fn rg_files_and_ag_glob_have_no_pattern_positional() {
+    fn rg_files_and_ag_glob_read_paths_follow_read_scope() {
         // `rg --files` / `ag -g GLOB` list file paths without a pattern, so
-        // every positional is a search path and must be confined.
-        let err = blocked("rg --files /Users/bytedance");
-        assert!(err.contains("outside the current directory"), "got: {err}");
-        let err = blocked("ag -g '*.rs' /Users/bytedance");
-        assert!(err.contains("outside the current directory"), "got: {err}");
+        // every positional is a search path; read-only searches follow the
+        // read scope.
+        allowed("rg --files /Users/bytedance");
+        allowed("ag -g '*.rs' /Users/bytedance");
         allowed("rg --files src");
     }
 

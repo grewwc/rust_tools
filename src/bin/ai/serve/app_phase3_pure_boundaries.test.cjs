@@ -827,7 +827,7 @@ const taskValue = (value) => JSON.parse(JSON.stringify(value, (_, item) => item 
   : typeof item === "number" && !Number.isFinite(item) ? { number: String(item) } : item));
 function observeTasks(h) {
   const c = h.context, trace = [], observed = { trace, records: null, value: null, nowCalls: 0 };
-  c.Date.now = () => { observed.nowCalls++; trace.push(["now", h.clock.now]); return h.clock.now; };
+  c.Date.now = c.performance.now = () => { observed.nowCalls++; trace.push(["now", h.clock.now]); return h.clock.now; };
   const merge = c.mergeTaskReport, project = c.projectTaskReport;
   c.mergeTaskReport = (records, report, at) => {
     const result = merge(records, report, at);
@@ -962,7 +962,7 @@ async function taskHistoryDoesNotAge(source) {
     const h = taskHarness(source, { phone }), observed = observeTasks(h);
     h.context.createSubagentClock = () => assert.fail("canonical history must not create an activity clock");
     h.context.agedTaskReport = () => assert.fail("canonical history must not invoke live aging");
-    h.context.Date.now = () => assert.fail("canonical history uses stored task ages");
+    h.context.Date.now = h.context.performance.now = () => assert.fail("canonical history uses stored task ages");
     h.context.setInterval = () => assert.fail("canonical history must not start the activity ticker");
     h.clock.now = 1000000000;
     const task = h.reportedTask("frozen", { active: true, output: undefined, elapsed_ms: 5000, progress: { stale_for_ms: 1000 } });
@@ -1008,7 +1008,7 @@ const taskScenarios = [
 test("pure task: aged reports preserve frozen records, terminal identity and report metadata", () => {
   const c = taskHarness(html).context;
   assert.equal(typeof c.agedTaskReport, "function");
-  c.Date.now = () => assert.fail("pure aging must use its now argument");
+  c.Date.now = c.performance.now = () => assert.fail("pure aging must use its now argument");
   const timeline = Object.freeze([Object.freeze({ elapsed_ms: 100 })]);
   const active = Object.freeze({ task_id: "z-active", status: "running", active: true, elapsed_ms: 5000,
     progress: Object.freeze({ stale_for_ms: 1000, elapsed_ms: 250, timeline }) });

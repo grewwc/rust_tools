@@ -1008,37 +1008,7 @@ fn dispatch_ready_team_tasks_with(
     Ok(spawned)
 }
 
-fn integrate_runtime_result(
-    runtime_task_id: &str,
-    status: &str,
-    summary: &str,
-) -> Result<(), String> {
-    let Some(context) = crate::ai::driver::runtime_ctx::try_current() else {
-        return Ok(());
-    };
-    let disposition = if status == "completed" {
-        "accepted"
-    } else {
-        "rejected"
-    };
-    let summary = clip_chars(summary, MAX_RESULT_SUMMARY_CHARS);
-    let found = crate::ai::history::integrate_task_evidence(
-        context.app_proto.config.history_file.as_path(),
-        &active_session_id()?,
-        runtime_task_id,
-        disposition,
-        &summary,
-    )
-    .map_err(|error| format!("failed to integrate graph task evidence: {error}"))?;
-    if !found {
-        return Err(format!(
-            "runtime task {runtime_task_id} was collected but missing from durable evidence"
-        ));
-    }
-    Ok(())
-}
-
-pub(super) fn integrate_graph_task(
+fn integrate_collected_task(
     runtime_task_id: &str,
     disposition: &str,
     summary: &str,
@@ -1047,14 +1017,18 @@ pub(super) fn integrate_graph_task(
         return Ok(());
     };
     let summary = clip_chars(summary, MAX_RESULT_SUMMARY_CHARS);
-    let found = crate::ai::history::integrate_task_evidence(
+    let integration = crate::ai::history::integrate_task_evidence(
         context.app_proto.config.history_file.as_path(),
         &active_session_id()?,
         runtime_task_id,
         disposition,
         &summary,
-    )
-    .map_err(|error| format!("failed to integrate graph task evidence: {error}"))?;
+    );
+    // The ledger update can commit before a checkpoint refresh fails.
+    // Settle against the ledger and registry before returning the integration result.
+    crate::ai::tools::enable_tools::settle_task_lifecycle_mount();
+    let found =
+        integration.map_err(|error| format!("failed to integrate graph task evidence: {error}"))?;
     if !found {
         return Err(format!(
             "runtime task {runtime_task_id} was collected but missing from durable evidence"
@@ -1097,11 +1071,15 @@ pub(super) fn collect_team_results(team: &mut TeamState) -> Result<Vec<String>, 
                 } else {
                     result.output.as_str()
                 };
+                let disposition = if result.status == "completed" {
+                    "accepted"
+                } else {
+                    "rejected"
+                };
                 // Preserve the terminal result when evidence integration fails. Report
                 // the error in notes and let the caller persist the team transition;
                 // returning early would leave the checkpoint's task marked Running.
-                if let Err(error) =
-                    integrate_runtime_result(&runtime_task_id, &result.status, summary)
+                if let Err(error) = integrate_collected_task(&runtime_task_id, disposition, summary)
                 {
                     collected.push(format!(
                         "task {task_id} evidence integration failed: {error}"
@@ -1637,6 +1615,108 @@ pub(super) mod tests {
             },
         )
         .unwrap();
+    }
+
+    pub(super) fn spawn_lifecycle_test_task() -> super::super::SpawnedSubagentTask {
+        spawn_subagent_kernel_task(&super::super::PreparedSubagentTask {
+            description: "lifecycle fixture".to_string(),
+            prompt: "Return a test result.".to_string(),
+            response_schema: None,
+            agent_name: "build".to_string(),
+            model: String::new(),
+            reasoning_effort: None,
+            is_model_auto_selected: false,
+            auto_model_fallback: None,
+            selection_explanation: "fixture".to_string(),
+            inherit: super::super::InheritOptions::default(),
+            backend: super::super::SubagentBackend::Kernel,
+            show_backend_launch_tag: false,
+            backend_model: None,
+            backend_continue_from: None,
+            backend_sandbox: None,
+            image_files: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    pub(super) fn publish_lifecycle_test_result(task: &super::super::SpawnedSubagentTask) {
+        super::super::with_os_kernel(|os| {
+            let owner = os.current_process_id();
+            os.set_current_pid(Some(task.pid));
+            let result = super::super::publish_task_result(
+                os,
+                Some(&task.task_id),
+                task.pid,
+                task.result_channel_id,
+                json!({"status": "completed", "output": "lifecycle result"}).to_string(),
+            );
+            os.set_current_pid(owner);
+            result
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn team_auto_integration_settles_task_lifecycle() {
+        use crate::ai::driver::runtime_ctx::TURN_IDENTITY;
+        use crate::ai::tools::enable_tools;
+
+        with_status_test_context(|| {
+            let (session_id, owner_pid) = active_identity().unwrap();
+            enable_tools::set_explicit_enabled_tool_names(vec!["task_integrate".to_string()]);
+            let first = spawn_lifecycle_test_task();
+            let last = spawn_lifecycle_test_task();
+            let mut team = sample_team();
+            team.session_id = session_id.clone();
+            team.owner_pid = owner_pid;
+            for (id, spawned) in [("first", &first), ("last", &last)] {
+                add_status_test_task(&mut team, id);
+                let task = team.tasks.get_mut(id).unwrap();
+                task.state = TeamTaskState::Running;
+                task.runtime_task_id = Some(spawned.task_id.clone());
+            }
+            save_checkpoint("teams", &team.id, &team).unwrap();
+            let advance = json!({"action": "advance", "team_id": team.id, "dispatch": false});
+
+            publish_lifecycle_test_result(&first);
+            assert!(
+                execute_manage_team(&advance)
+                    .unwrap()
+                    .contains("lifecycle result")
+            );
+            assert_eq!(
+                super::super::outstanding_task_count_for_current_owner(&session_id),
+                Some(1)
+            );
+            assert!(enable_tools::task_lifecycle_tools_mounted());
+
+            publish_lifecycle_test_result(&last);
+            assert!(
+                execute_manage_team(&advance)
+                    .unwrap()
+                    .contains("lifecycle result")
+            );
+            assert_eq!(
+                super::super::outstanding_task_count_for_current_owner(&session_id),
+                Some(0)
+            );
+            assert!(!enable_tools::task_lifecycle_tools_mounted());
+            assert_eq!(
+                enable_tools::explicit_enabled_tool_names(),
+                ["task_integrate"]
+            );
+
+            for turn in 1..=4 {
+                TURN_IDENTITY.sync_scope((session_id.clone(), turn), || {
+                    enable_tools::age_unused_explicit_tools(std::iter::empty::<&str>());
+                    assert_eq!(
+                        enable_tools::explicit_enabled_tool_names().is_empty(),
+                        turn == 4
+                    );
+                });
+            }
+            enable_tools::clear_explicitly_enabled_tools(&session_id);
+        });
     }
 
     fn status_value(team_id: &str, options: Value) -> Value {

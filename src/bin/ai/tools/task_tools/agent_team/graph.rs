@@ -7,7 +7,7 @@
 use super::{
     MAX_PROMPT_CHARS, MemberStatus, StatusViewOptions, TeamBudget, TeamLifecycle, TeamMember,
     TeamState, TeamTask, TeamTaskState, active_identity, atomic_write_json, checkpoint_base_dir,
-    clip_text, integrate_graph_task, now_ms, recover_orphaned_team_tasks, validate_identifier,
+    clip_text, integrate_collected_task, now_ms, recover_orphaned_team_tasks, validate_identifier,
 };
 use crate::ai::tools::registry::common::{
     ToolHistoryPolicy, ToolHistoryPolicyRegistration, ToolLossyCompressPolicy, ToolPrunePolicy,
@@ -717,7 +717,7 @@ fn advance_static(
                         node.error = Some(format!("static reduce failed: {error}"));
                     }
                     // Poll persisted the evidence; integration failures only add diagnostics.
-                    if let Err(error) = integrate_graph_task(
+                    if let Err(error) = integrate_collected_task(
                         &task_id,
                         "accepted",
                         &format!("static graph node {node_id} output applied to graph state"),
@@ -730,7 +730,7 @@ fn advance_static(
                 } else if node.attempts <= node.spec.max_retries {
                     node.status = NodeStatus::Pending;
                     node.error = result.error.clone();
-                    if let Err(error) = integrate_graph_task(
+                    if let Err(error) = integrate_collected_task(
                         &task_id,
                         "superseded",
                         &format!("static graph node {node_id} scheduled for retry"),
@@ -743,7 +743,7 @@ fn advance_static(
                 } else {
                     node.status = NodeStatus::Failed;
                     node.error = result.error.clone();
-                    if let Err(error) = integrate_graph_task(
+                    if let Err(error) = integrate_collected_task(
                         &task_id,
                         "rejected",
                         &format!("static graph node {node_id} failed"),
@@ -1142,7 +1142,7 @@ fn collect_dynamic_tasks(team: &mut TeamState, run: &mut DynamicGraphRun) -> Res
         // Poll consumed the registry entry and persisted evidence. Keep the updated
         // candidate checkpoint even if integration fails; only the parent's evidence
         // receipt is affected, and retrying the consumed task would stall the graph.
-        let _ = integrate_graph_task(
+        let _ = integrate_collected_task(
             &task_id,
             if result.status == "completed" {
                 "accepted"
@@ -1177,7 +1177,7 @@ fn collect_dynamic_tasks(team: &mut TeamState, run: &mut DynamicGraphRun) -> Res
                     })
                 });
                 // Preserve the settled pooling state if the evidence receipt fails.
-                let _ = integrate_graph_task(
+                let _ = integrate_collected_task(
                     &task_id,
                     if result.status == "completed" {
                         "accepted"
@@ -2394,6 +2394,53 @@ mod tests {
 
     fn status_options(summary: bool, since: Option<u64>) -> StatusViewOptions {
         StatusViewOptions { summary, since }
+    }
+
+    #[test]
+    fn graph_auto_integration_settles_task_lifecycle() {
+        use super::super::tests::{
+            publish_lifecycle_test_result, spawn_lifecycle_test_task, with_status_test_context,
+        };
+        use crate::ai::tools::enable_tools;
+
+        for dynamic in [false, true] {
+            with_status_test_context(|| {
+                let (session_id, owner_pid) = active_identity().unwrap();
+                let task = spawn_lifecycle_test_task();
+                let mut graph = status_test_graph(dynamic);
+                graph.session_id = session_id.clone();
+                graph.owner_pid = owner_pid;
+                graph.team.session_id = session_id.clone();
+                graph.team.owner_pid = owner_pid;
+                match &mut graph.run {
+                    GraphRun::Static(run) => {
+                        let node = run.nodes.get_mut("z").unwrap();
+                        node.status = NodeStatus::Running;
+                        node.runtime_task_id = Some(task.task_id.clone());
+                    }
+                    GraphRun::Dynamic(run) => {
+                        run.phase = DynamicPhase::Pooling;
+                        run.pool_task_id = Some(task.task_id.clone());
+                        run.result = None;
+                    }
+                }
+                save_graph(&graph).unwrap();
+                assert!(enable_tools::task_lifecycle_tools_mounted());
+
+                publish_lifecycle_test_result(&task);
+                let output = execute_run_agent_graph(
+                    &json!({"action": "advance", "graph_id": graph.graph_id}),
+                )
+                .unwrap();
+                assert!(output.contains("lifecycle result"), "{output}");
+                assert_eq!(
+                    load_graph(&graph.graph_id, true).unwrap().lifecycle,
+                    GraphLifecycle::Completed
+                );
+                assert!(!enable_tools::task_lifecycle_tools_mounted());
+                assert!(enable_tools::explicit_enabled_tool_names().is_empty());
+            });
+        }
     }
 
     fn assert_graph_cancellation_bypasses_recent_progress(explicit_cancel: bool) {

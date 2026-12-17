@@ -1682,10 +1682,17 @@ mod tests {
         let task_ids = vec![first.clone(), failed.clone(), last.clone()];
         fixture.park(&task_ids, WaitPolicy::All);
         fs::create_dir_all(&fixture.root).unwrap();
-        let blocked_path = fixture.root.join("file-instead-of-directory");
-        fs::write(&blocked_path, "test persistence failure").unwrap();
+        // Point the failed task at its own history file whose evidence DB has
+        // not been created yet (the read returns None) while the derived
+        // markdown checkpoint path is a directory, so the persistence write
+        // is the step that fails.
+        let failed_history_file = fixture.root.join("failed-history.sqlite");
+        let checkpoint = crate::ai::history::SessionStore::new(&failed_history_file)
+            .session_assets_dir(&fixture.context.app_proto.session_id)
+            .join("context-checkpoints/task-evidence.md");
+        fs::create_dir_all(checkpoint).unwrap();
         let mut failed_entry = with_task_entry(&failed, Clone::clone).unwrap();
-        failed_entry.evidence_history_file = Some(blocked_path.join("history.sqlite"));
+        failed_entry.evidence_history_file = Some(failed_history_file);
         insert_task_entry_for_test(failed.clone(), failed_entry.clone());
         fixture.publish(
             &first,

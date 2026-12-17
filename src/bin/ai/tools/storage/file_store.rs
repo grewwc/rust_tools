@@ -918,6 +918,7 @@ mod tests {
         configured: PathBuf,
         outside: PathBuf,
         previous_config: Option<std::ffi::OsString>,
+        previous_agent_command: Option<std::ffi::OsString>,
         context: std::sync::Arc<crate::ai::driver::runtime_ctx::DriverContext>,
     }
 
@@ -962,6 +963,12 @@ mod tests {
                 .unwrap()
                 .join(format!("add-dir-outside-{}.txt", uuid::Uuid::new_v4()));
             let previous_config = std::env::var_os("CONFIGW_PATH");
+            // Directory grants are user commands and are rejected while the
+            // execute_command origin marker is inherited from an outer agent
+            // session; these tests exercise the user-facing grant path.
+            let marker = crate::ai::write_roots::AGENT_COMMAND_ENV;
+            let previous_agent_command = std::env::var_os(marker);
+            unsafe { std::env::remove_var(marker) };
             unsafe { std::env::set_var("CONFIGW_PATH", config_path) };
             crate::commonw::configw::refresh();
             Self {
@@ -971,6 +978,7 @@ mod tests {
                 configured,
                 outside,
                 previous_config,
+                previous_agent_command,
                 context,
             }
         }
@@ -987,6 +995,11 @@ mod tests {
             match self.previous_config.take() {
                 Some(value) => unsafe { std::env::set_var("CONFIGW_PATH", value) },
                 None => unsafe { std::env::remove_var("CONFIGW_PATH") },
+            }
+            let marker = crate::ai::write_roots::AGENT_COMMAND_ENV;
+            match self.previous_agent_command.take() {
+                Some(value) => unsafe { std::env::set_var(marker, value) },
+                None => unsafe { std::env::remove_var(marker) },
             }
             crate::commonw::configw::refresh();
             let _ = std::fs::remove_dir_all(&self.root);

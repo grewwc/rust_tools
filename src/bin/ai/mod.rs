@@ -28,6 +28,7 @@ mod request_protocol;
 #[cfg(any(feature = "serve", feature = "serve-client"))]
 pub(in crate::ai) mod serve;
 mod serve_confirm;
+mod session_mcp;
 mod shell_quote;
 mod skills;
 mod stream;
@@ -103,6 +104,17 @@ pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
             return Err("--resume-detached-parent is an internal command".into());
         }
         return background::resume_detached_parent();
+    }
+
+    // Internal stdio MCP server exposing the read-only session tools to
+    // external subagent backends (TraeCLI). It must not parse normal CLI args.
+    if args.get(1).map(String::as_str) == Some("--session-mcp-server") {
+        if args.len() != 3 {
+            return Err(
+                "--session-mcp-server is an internal command: expects <history-file>".into(),
+            );
+        }
+        return session_mcp::run(&args[2]);
     }
 
     // Internal daemon marker for `a --serve-start`: the parent re-execs
