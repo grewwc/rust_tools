@@ -13,8 +13,9 @@ use crate::ai::history::compress::render_incremental_summary_sources;
 use crate::ai::history::{
     Message, ROLE_SYSTEM, clear_runtime_message_metadata, is_code_inspection_memory_text,
     is_internal_note_role, is_query_memory_index_note,
-    is_request_checkpoint_marker as is_context_checkpoint_marker, is_summary_note_text,
-    is_system_like_role, runtime_derived_assistant_message,
+    is_request_checkpoint_marker as is_context_checkpoint_marker,
+    is_runtime_synthetic_user_message, is_summary_note_text, is_system_like_role,
+    last_real_user_index, runtime_derived_assistant_message, runtime_synthetic_user_message,
 };
 use crate::ai::models;
 use crate::ai::tools::storage::mutation_log;
@@ -305,14 +306,20 @@ fn checkpoint_freshness_note(marker: &str) -> Option<&'static str> {
     checkpoint_freshness_from_mtimes(Some(asset_time), log_time)
 }
 
+pub(super) struct NormalizedRequestMessages {
+    pub(super) messages: Vec<Message>,
+    pub(super) last_real_user_index: Option<usize>,
+    pub(super) includes_receipt_locators: bool,
+}
+
 pub(super) fn normalize_messages_for_request(messages: &[Message]) -> Vec<Message> {
-    normalize_with_decision_receipts(messages, None).0
+    normalize_with_decision_receipts(messages, None).messages
 }
 
 fn normalize_with_decision_receipts(
     messages: &[Message],
     receipts: Option<String>,
-) -> (Vec<Message>, bool) {
+) -> NormalizedRequestMessages {
     #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
     enum InternalNoteKind {
         WorkingMemory,
@@ -602,23 +609,11 @@ fn normalize_with_decision_receipts(
     }
 
     fn derived_context_handoff_message() -> Message {
-        Message {
-            role: "user".to_string(),
-            content: Value::String(DERIVED_CONTEXT_HANDOFF.to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        }
+        runtime_synthetic_user_message(Value::String(DERIVED_CONTEXT_HANDOFF.to_string()))
     }
 
     fn derived_context_return_message() -> Message {
-        Message {
-            role: "user".to_string(),
-            content: Value::String(DERIVED_CONTEXT_RETURN.to_string()),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        }
+        runtime_synthetic_user_message(Value::String(DERIVED_CONTEXT_RETURN.to_string()))
     }
 
     /// Whether a model-derived note projected at `idx` needs a closing user
@@ -951,6 +946,26 @@ fn normalize_with_decision_receipts(
         trim_final_assistant_trailing_whitespace(out)
     }
 
+    fn finish_projection(
+        messages: Vec<Message>,
+        includes_receipt_locators: bool,
+    ) -> NormalizedRequestMessages {
+        let mut messages = sanitize_tool_message_sequence(messages);
+        // Tool repair and context handoffs change message positions. Capture
+        // the boundary after those edits, while synthetic origins still exist.
+        let last_real_user_index = last_real_user_index(&messages);
+        for message in &mut messages {
+            if is_runtime_synthetic_user_message(message) {
+                clear_runtime_message_metadata(message);
+            }
+        }
+        NormalizedRequestMessages {
+            messages,
+            last_real_user_index,
+            includes_receipt_locators,
+        }
+    }
+
     /// Placeholder parked into a slot after its value has been moved out for
     /// projection. Both projection loops only look strictly forward
     /// (`messages[idx + 1..]`), so an already-processed slot — placeholder
@@ -1016,7 +1031,9 @@ fn normalize_with_decision_receipts(
             message.content =
                 crate::ai::history::wrap_current_user_input(std::mem::take(&mut message.content));
         }
-        clear_runtime_message_metadata(&mut message);
+        if !is_runtime_synthetic_user_message(&message) {
+            clear_runtime_message_metadata(&mut message);
+        }
         if is_system_like_role(&message.role)
             && let Value::String(text) = &mut message.content
             && let Some(sources) = render_incremental_summary_sources(text)
@@ -1100,10 +1117,7 @@ fn normalize_with_decision_receipts(
                 projected.push(derived_context_return_message());
             }
         }
-        return (
-            sanitize_tool_message_sequence(projected),
-            includes_receipt_locators,
-        );
+        return finish_projection(projected, includes_receipt_locators);
     };
 
     // Only runtime-owned system-like notes merge into the first system message.
@@ -1366,10 +1380,7 @@ evidence before relying on them.\n",
         }
         out.push(message);
     }
-    (
-        sanitize_tool_message_sequence(out),
-        includes_receipt_locators,
-    )
+    finish_projection(out, includes_receipt_locators)
 }
 
 pub(super) fn normalize_message_content_for_text_only_model(content: &Value) -> Value {
@@ -1378,19 +1389,19 @@ pub(super) fn normalize_message_content_for_text_only_model(content: &Value) -> 
         .unwrap_or_else(|| content.clone())
 }
 
+#[cfg(test)]
 pub(super) fn normalize_messages_for_model(model: &str, messages: &[Message]) -> Vec<Message> {
-    normalize_messages_for_model_with_receipts(model, messages, None).0
+    normalize_messages_for_model_with_receipts(model, messages, None).messages
 }
 
 pub(super) fn normalize_messages_for_model_with_receipts(
     model: &str,
     messages: &[Message],
     receipts: Option<String>,
-) -> (Vec<Message>, bool) {
-    let (mut normalized, includes_receipt_locators) =
-        normalize_with_decision_receipts(messages, receipts);
+) -> NormalizedRequestMessages {
+    let mut normalized = normalize_with_decision_receipts(messages, receipts);
     if !models::supports_image_input(model) {
-        for message in &mut normalized {
+        for message in &mut normalized.messages {
             // Only multimodal arrays need conversion; every other content shape
             // would just be cloned back onto itself, so keep it in place.
             if message.content.is_array() {
@@ -1398,7 +1409,7 @@ pub(super) fn normalize_messages_for_model_with_receipts(
             }
         }
     }
-    (normalized, includes_receipt_locators)
+    normalized
 }
 
 /// Changes only the outgoing message projection: replaces an earlier failure body with a short

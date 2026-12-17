@@ -1160,6 +1160,106 @@ mod messages_body_tests {
     }
 
     #[test]
+    fn messages_body_forgets_completed_task_tool_thinking() {
+        use crate::ai::history::compress::encode_route_bound_reasoning;
+
+        const MODEL: &str = "synthetic-test-tag";
+        const REQUEST_MODEL: &str = "synthetic-messages-model";
+        const ENDPOINT: &str = "https://example.com/v1/messages";
+        let route = models::plaintext_reasoning_route(REQUEST_MODEL, ENDPOINT).unwrap();
+        let tool_round = |id: &str, text: &str| {
+            json!({
+                "role": "assistant",
+                "content": text,
+                "reasoning_content": encode_route_bound_reasoning(
+                    MODEL,
+                    &route,
+                    true,
+                    &format!("{text} thinking"),
+                ),
+                "tool_calls": [{
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": "shell", "arguments": "{}"},
+                }],
+            })
+        };
+        let mut messages = json_messages_to_request_messages(&[
+            json!({"role": "user", "content": "completed task"}),
+            tool_round("call_old", "completed tool"),
+            json!({"role": "tool", "tool_call_id": "call_old", "content": "done"}),
+            json!({"role": "user", "content": "current task"}),
+            tool_round("call_current", "current tool"),
+            json!({"role": "tool", "tool_call_id": "call_current", "content": "done"}),
+        ]);
+        crate::ai::request::reasoning::normalize_reasoning_content_replay_from_parts(
+            MODEL,
+            false,
+            ApiProvider::OpenCode,
+            REQUEST_MODEL,
+            ENDPOINT,
+            true,
+            &mut messages,
+        );
+        assert!(messages[1].reasoning_content.is_none());
+        assert_eq!(
+            messages[4].reasoning_content.as_deref(),
+            Some("current tool thinking")
+        );
+
+        let request = RequestBody {
+            model: "synthetic-messages-model".to_string(),
+            messages: &messages,
+            stream: true,
+            thinking: serde_json::Map::new(),
+            enable_search: None,
+            tools: None,
+            tool_choice: None,
+            reasoning_effort: None,
+            reasoning: None,
+            stream_options: None,
+            max_tokens: Some(4096),
+            reasoning_items: None,
+            reasoning_replay_owners: None,
+            reasoning_encrypted_replay: false,
+            estimated_prompt_tokens: 0,
+            estimated_prompt_tokens_upper: 0,
+            message_counts: Default::default(),
+            prompt_cache_key: None,
+            explicit_cache_breakpoints: false,
+            tool_errors: None,
+        };
+        let body = build_messages_request_body(&request);
+        let blocks_for = |text: &str| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| {
+                    message["role"] == "assistant"
+                        && message["content"]
+                            .as_array()
+                            .is_some_and(|blocks| {
+                                blocks.iter().any(|block| block["text"] == text)
+                            })
+                })
+                .and_then(|message| message["content"].as_array())
+                .unwrap()
+        };
+        assert!(
+            !blocks_for("completed tool")
+                .iter()
+                .any(|block| block["type"] == "thinking")
+        );
+        assert!(
+            blocks_for("current tool")
+                .iter()
+                .any(|block| block["type"] == "thinking"
+                    && block["thinking"] == "current tool thinking")
+        );
+    }
+
+    #[test]
     fn messages_body_marks_failed_tool_results_with_is_error() {
         let messages = json_messages_to_request_messages(&[
             json!({"role": "tool", "tool_call_id": "call_1", "content": "boom"}),

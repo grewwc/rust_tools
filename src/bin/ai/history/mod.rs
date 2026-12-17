@@ -90,7 +90,8 @@ pub(in crate::ai) use sqlite::{
     read_all_messages_sqlite, read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,
 };
 pub(in crate::ai) use sqlite::{
-    read_rewind_ledger_messages_sqlite, with_rewind_user_messages_sqlite,
+    read_rewind_ledger_messages_sqlite, read_stored_messages_sqlite,
+    with_rewind_user_messages_sqlite,
 };
 
 /// Prepare an independent history file for a sub-agent. First dispatch forks
@@ -889,7 +890,10 @@ fn context_projection_fingerprint(
     // v51: restore legacy official DeepSeek tool reasoning after SQLite upgrades.
     // v52: discard inferred DeepSeek routes and rebuild eligible tool reasoning.
     // v53: keep recorded routes independent of registry policy and defer tool reasoning billing.
-    const PROJECTION_VERSION: u8 = 53;
+    // v54: request projections slide old unmarked reasoning on every build,
+    // drop obsolete first-use tool guidance in forgotten spans, and use the
+    // default four-turn forgetting window unless configured higher.
+    const PROJECTION_VERSION: u8 = 54;
     projection_cache_key(
         PROJECTION_VERSION,
         history_max_chars,
@@ -1687,7 +1691,7 @@ mod tests {
         let live = context_projection_fingerprint(params.0, params.1, params.2, params.3);
         assert_eq!(
             live,
-            projection_cache_key(52, params.0, params.1, params.2, params.3)
+            projection_cache_key(54, params.0, params.1, params.2, params.3)
         );
         assert_ne!(
             live,

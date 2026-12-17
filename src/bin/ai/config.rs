@@ -51,7 +51,7 @@ pub(super) fn load_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
     let history_keep_last = cfg
         .get_opt(AiConfig::HISTORY_KEEP_LAST)
         .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(256);
+        .unwrap_or(crate::ai::history::compress::DEFAULT_HISTORY_KEEP_LAST);
     let history_summary_max_chars = cfg
         .get_opt(AiConfig::HISTORY_SUMMARY_MAX_CHARS)
         .and_then(|v| v.parse::<usize>().ok())

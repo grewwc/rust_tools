@@ -454,6 +454,33 @@ fn compress_messages_with_prefix_cache(
 }
 
 fn compress_messages_for_context_full(
+    messages: Vec<Message>,
+    max_chars: usize,
+    keep_last: usize,
+    summary_max_chars: usize,
+    overflow_dir: Option<PathBuf>,
+    cwd: Option<&Path>,
+) -> ContextCompressionOutcome {
+    let mut outcome = compress_messages_for_context_full_project(
+        messages,
+        max_chars,
+        keep_last,
+        summary_max_chars,
+        overflow_dir,
+        cwd,
+    );
+    // Projection-only forgetting runs after archival and summary planning so
+    // archived copies keep complete recorded reasoning and summary sources
+    // stay recoverable. With compression disabled, leave the projection alone.
+    if outcome.status != ContextCompressionStatus::Disabled {
+        keep_only_recent_reasoning_content(&mut outcome.messages);
+        forget_completed_task_reasoning(&mut outcome.messages);
+        outcome.after_chars = messages_total_chars(&outcome.messages);
+    }
+    outcome
+}
+
+fn compress_messages_for_context_full_project(
     mut messages: Vec<Message>,
     max_chars: usize,
     keep_last: usize,
@@ -546,9 +573,14 @@ fn compress_messages_for_context_full(
     // their original order. A new increment describes fresh dialogue only.
     let mut out: Vec<Message> = older
         .iter()
-        .filter(|message| is_system_like_role(&message.role) || is_side_note_message(message))
+        .filter(|message| {
+            is_side_note_message(message)
+                || (is_system_like_role(&message.role)
+                    && !is_disposable_runtime_projection_note(message))
+        })
         .cloned()
         .collect();
+    let mut summary_written = false;
     if summary_max_chars > 0 {
         if summary_delta_messages(older).is_empty() {
             return finish(messages, ContextCompressionStatus::NoEligibleDialogue);
@@ -556,16 +588,20 @@ fn compress_messages_for_context_full(
         if overflow_dir.is_none() {
             return finish(messages, ContextCompressionStatus::MissingArchiveSink);
         }
-        let Some(plan) =
+        if let Some(plan) =
             plan_incremental_summary_without_app(older, summary_max_chars, overflow_dir.as_deref())
-        else {
-            return finish(messages, ContextCompressionStatus::SummaryUnavailable);
-        };
-        if !plan.commit() {
-            return finish(messages, ContextCompressionStatus::ArchiveCommitFailed);
+        {
+            if !plan.commit() {
+                return finish(messages, ContextCompressionStatus::ArchiveCommitFailed);
+            }
+            out.push(plan.message().clone());
+            summary_written = true;
         }
-        out.push(plan.message().clone());
-    } else if older
+        // When no source-bound summary fits the configured budget, fall
+        // through to the archive-pointer projection and the shrink path.
+    }
+    if !summary_written
+        && older
         .iter()
         .any(|message| !is_system_like_role(&message.role))
     {
@@ -770,6 +806,19 @@ pub(in crate::ai) fn decode_reasoning_replay_for_request(
     {
         return None;
     }
+    Some(payload.get("reasoning")?.as_str()?.to_owned())
+}
+
+/// Decode the plaintext carried by a persisted reasoning marker without
+/// applying a destination model/route replay policy. Canonical recall displays
+/// stored evidence rather than preparing a provider request, so it may expose
+/// this text while still keeping the marker envelope itself private.
+pub(in crate::ai) fn decode_persisted_plaintext_reasoning(encoded: &str) -> Option<String> {
+    let payload = encoded
+        .strip_prefix(PERSISTED_REASONING_REPLAY_PREFIX)
+        .or_else(|| encoded.strip_prefix(PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX))
+        .or_else(|| encoded.strip_prefix(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX))?;
+    let payload: Value = serde_json::from_str(payload).ok()?;
     Some(payload.get("reasoning")?.as_str()?.to_owned())
 }
 

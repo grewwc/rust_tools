@@ -236,7 +236,7 @@ pub(in crate::ai) fn reasoning_replay_policy_from_parts(
         tool_call_replay,
         answer_replay_with_thinking_and_tools: chat_completions
             && (exact_replay || defaults.answer_replay_with_thinking_and_tools),
-        empty_reasoning_echo: defaults.empty_reasoning_echo,
+        empty_reasoning_echo: chat_completions && defaults.empty_reasoning_echo,
     }
 }
 

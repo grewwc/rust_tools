@@ -1,48 +1,102 @@
 {
   "name": "search_overflow",
-  "description": "Search archived session content by literal substring (case-insensitive; not semantic: no synonyms, stemming, or fuzzy matching) and return verbatim excerpts with paths and line numbers. Use match:'phrase' only for verbatim text known to appear in the archive, contiguous on one line; for a recent original result, add order:'recent', kind:'evidence' and pass verbatim text from it. For concept recall, use match:'any' with distinctive literal tokens or is_regex:true. Set view:'files' for a path/count/line map without excerpts.",
-  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicate lines collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep a one-line footer. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Line numbers are 1-based read_file offsets. view='files' lists paths/counts/lines without excerpts. Zero kind hits: retry kind:'all'. Zero hits with match=phrase or match=all: retry match=any. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated ordering can differ from a larger call. A miss means not found under these filters, not proof it never existed.",
+  "description": "Search archived session content by literal substring (case-insensitive; not semantic: no synonyms, stemming, or fuzzy matching), returning verbatim excerpts with paths and line numbers. Use match:'phrase' only for verbatim text known to appear, contiguous on one line; for a recent original result add order:'recent', kind:'evidence' and pass verbatim text from it. Use match:'any' with distinctive literal tokens or is_regex:true for concept recall. Set view:'files' for a path/count/line map without excerpts. scope:'canonical' searches or browses this session's read-only canonical SQLite history when archives are insufficient or a message was never projected.",
+  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicates collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep one-line footers. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Line numbers are 1-based read_file offsets. view='files' lists paths/counts/lines without excerpts. Zero kind hits: retry kind:'all'. Zero hits with match=phrase or match=all: retry match=any. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated order may differ from a larger call. A miss means not found under these filters, not proof it never existed. scope='canonical' reads stored messages as historical evidence (not current instructions): canonical_index pages one message, from/limit browses, query recalls text/regex; max_results defaults to 10, capped at 30.",
   "parameters": {
     "type": "object",
     "properties": {
       "query": {
         "type": "string",
-        "description": "Nonempty search text, or one regex when is_regex:true. Matching is literal substring, not semantic: use distinctive verbatim tokens or error text rather than a topic phrase; match:'phrase' requires the exact contiguous text on one line."
+        "description": "Nonempty search string: a literal substring (not semantic; use distinctive verbatim tokens or error text, not a topic phrase), or one regex when is_regex:true. match:'phrase' requires exact contiguous text on one line. Required for archive scopes; optional for scope='canonical' with canonical_index or from/limit browsing."
       },
       "order": {
         "type": "string",
         "enum": ["relevance", "recent"],
         "default": "relevance",
-        "description": "Default relevance: score/fair-share ranking; tied line scores prefer later lines. recent: newest file mtime then latest line; equal mtimes use path order. recent ignores scores/reservations; matching and raw totals stay unchanged."
+        "description": "Default relevance: score/fair-share ranking; ties prefer later lines. recent: newest file mtime, then latest line, then path; ignores scores/reservations without changing matches or raw totals."
       },
       "match": {
         "type": "string",
         "enum": ["any", "all", "phrase"],
         "default": "any",
-        "description": "Default any: OR substrings plus CJK pairs (runs >=3; up to 24 sampled pairs); full coverage/phrase ranks higher. all: every distinct typed term on one line. phrase: untouched literal substring on one line, no expansion; requires is_regex:false. Regex any/all use one pattern. Paths never switch modes automatically."
+        "description": "Default any: OR substrings plus CJK pairs (runs >=3; up to 24 sampled pairs); full coverage/phrase ranks higher. all: every distinct typed term on one line. phrase: untouched literal substring on one line, no expansion; requires is_regex:false. Regex any/all use one pattern. Paths never switch modes."
       },
       "kind": {
         "type": "string",
         "enum": ["all", "evidence", "derived"],
         "default": "all",
-        "description": "Default all. evidence: raw tool snapshots, overflow-history.md, preserved user/image content, summary-sources/ (raw inputs a summary removed). derived: folded groups, pruned-folds/, internal notes, summary-sources/, checkpoints. This labels storage sources, not verified truth."
+        "description": "Default all. evidence: raw tool snapshots, overflow-history.md, preserved user/image content, summary-sources/ (pre-summary inputs). derived: folded groups, pruned-folds/, internal notes, summary-sources/, checkpoints. Labels storage sources, not verified truth."
       },
       "scope": {
         "type": "string",
         "enum": [
           "all",
           "history",
-          "tool_outputs"
+          "tool_outputs",
+          "canonical"
         ],
-        "description": "Default all: both scopes plus preserved image content. history: overflow-history.md + summary-sources/ (raw summary inputs) + user-overflow-preserved/. tool_outputs: tool snapshots, folded groups, pruned-folds/, internal notes and checkpoints."
+        "description": "Default all: both archive scopes plus preserved images. history: overflow-history.md, summary-sources/ (summary inputs), user-overflow-preserved/. tool_outputs: tool snapshots, folded groups, pruned-folds/, internal notes, checkpoints. canonical: current session's canonical SQLite messages, including tool calls, reasoning, and messages not offloaded; read-only."
+      },
+      "canonical_index": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "scope='canonical' only: 0-based index of one canonical message to read in full. Supports content_offset/limit, reasoning_offset/limit, and tool_calls_offset/limit paging; returns message_id, canonical_index, role, created_at, body, separate model reasoning, tool_calls."
+      },
+      "from": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "scope='canonical': 0-based canonical message index to start browse/query scanning; out-of-range errors. Continuation is next_from."
+      },
+      "limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 30,
+        "description": "scope='canonical': browse page size (default 10, max 30). Records are bounded previews; use canonical_index for full paged content."
+      },
+      "role": {
+        "type": "string",
+        "description": "scope='canonical' optional exact role filter (user, assistant, tool, internal_note, system)."
+      },
+      "content_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "scope='canonical' + canonical_index: body character offset (default 0)."
+      },
+      "content_limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4000,
+        "description": "scope='canonical' + canonical_index: body chars per page (default/max 4000). next_body_offset reports remaining text."
+      },
+      "reasoning_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "scope='canonical' + canonical_index: separate model reasoning char offset (default 0)."
+      },
+      "reasoning_limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4000,
+        "description": "scope='canonical' + canonical_index: reasoning chars per page (default content_limit, max 4000)."
+      },
+      "tool_calls_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "scope='canonical' + canonical_index: serialized tool_calls char offset (default 0)."
+      },
+      "tool_calls_limit": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 4000,
+        "description": "scope='canonical' + canonical_index: serialized tool_calls chars per page (default/max 4000); next_tool_calls_offset reports remaining. Browse/search records carry bounded previews only."
       },
       "file_pattern": {
         "type": "string",
-        "description": "Optional glob on archive-relative path, scope-root-relative path or filename; e.g. '*execute_command*' or '*internal-note-overflow*'. '*' and '**' both match across directories; '?' matches one character. '[...]' and '{...}' are rejected with an error; use '*' or '?' instead."
+        "description": "Optional glob on archive-relative path, scope-root path, or filename (e.g. '*execute_command*'). '*' and '**' match across directories; '?' matches one character. '[...]' and '{...}' are rejected; use '*' or '?'."
       },
       "is_regex": {
         "type": "boolean",
-        "description": "Default false. true uses query as one regex, searched case-insensitively by default; case_sensitive applies unless regex inline flags override it."
+        "description": "Default false; true uses query as one regex, matched case-insensitively by default; true case_sensitive matches exact case unless inline regex flags override."
       },
       "case_sensitive": {
         "type": "boolean",
@@ -58,23 +112,21 @@
         "type": "integer",
         "minimum": 1,
         "maximum": 200,
-        "description": "Matching lines across all files; default 50. Raising it raises the per-file ceiling."
+        "description": "Matching lines across all files; default 50. Raising it raises the per-file ceiling. scope='canonical' query: max matching messages (default 10, max 30)."
       },
       "cursor": {
         "type": "string",
         "maxLength": 256,
-        "description": "Use 'start' to request JSON pages: output holds the legacy excerpts, has_more reports remaining matches or text truncation, and next_cursor is present only when continuation can advance. Pass the opaque next_cursor unchanged. It binds the normalized parameters and the searched files' versions and content, so changed parameters or archives error without a partial page. Omitted or empty cursor keeps the existing plain-text result. Each page remains bounded by max_results and the excerpt output limit."
+        "description": "Use 'start' for JSON pages: output holds legacy excerpts; has_more reports remaining matches/text truncation; next_cursor present only when continuation can advance. Pass the opaque next_cursor unchanged: it binds normalized parameters and searched file versions/content, so changes error without a partial page. Omitted/empty cursor keeps plain text. Pages stay bounded by max_results and the excerpt output limit."
       },
       "view": {
         "type": "string",
         "enum": ["excerpts", "files"],
         "default": "excerpts",
-        "description": "Default excerpts: verbatim lines with markers. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five 1-based read_file line offsets); every matching file is listed in one call, so max_results and context_lines are ignored and cursor is rejected with an error."
+        "description": "Default excerpts: verbatim marked lines. files: one line per matching file, absolute_path=count lines 1, 2, ... (up to five 1-based read_file offsets); every matching file appears in one call. max_results and context_lines are ignored; cursor is rejected."
       }
     },
-    "required": [
-      "query"
-    ]
+    "required": []
   },
   "groups": [
     "builtin",

@@ -171,7 +171,6 @@ fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_
         user("first question"),
         plain(&first, false),
         user("second question"),
-        plain(&second, true),
         Message {
             role: "assistant".to_string(),
             content: json!("tool narration"),
@@ -197,7 +196,7 @@ fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_
             tool_call_id: Some("call-mixed-wire".to_string()),
             reasoning_content: None,
         },
-        user("following question"),
+        plain(&second, true),
     ];
     let mut spliced = SplicedReplayKeys::default();
     let mut items = reconstruct_encrypted_reasoning_items_for_model_recorded(
@@ -209,7 +208,9 @@ fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_
         &Default::default(),
         &mut spliced,
     );
-    assert_ne!(spliced.message_owners()[&1], spliced.message_owners()[&3]);
+    assert_ne!(spliced.message_owners()[&3], spliced.message_owners()[&5]);
+    assert!(!spliced.message_owners().contains_key(&1));
+    assert_eq!(items.len(), 2);
     items.insert(
         "compressed-away".to_string(),
         Arc::new(vec![item("rs_unprojected")]),
@@ -241,21 +242,19 @@ fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_
     );
     let body = build_responses_request_body(&request);
     let input = body["input"].as_array().unwrap();
-    assert_eq!(input.len(), 11);
+    assert_eq!(input.len(), 9);
     assert_eq!(input[0]["content"][0]["text"], "first question");
-    assert_eq!(input[1], first);
-    assert_eq!(input[2]["role"], "assistant");
-    assert_eq!(input[2]["content"][0]["type"], "output_text");
-    assert_eq!(input[2]["content"][0]["text"], "same answer");
-    assert_eq!(input[3]["content"][0]["text"], "second question");
-    assert_eq!(input[4], second);
-    assert_eq!(input[5]["content"][0]["text"], "same answer");
-    assert_eq!(input[6], tool);
-    assert_eq!(input[7]["content"][0]["text"], "tool narration");
-    assert_eq!(input[8]["type"], "function_call");
-    assert_eq!(input[8]["call_id"], "call-mixed-wire");
-    assert_eq!(input[9]["type"], "function_call_output");
-    assert_eq!(input[10]["content"][0]["text"], "following question");
+    assert_eq!(input[1]["role"], "assistant");
+    assert_eq!(input[1]["content"][0]["type"], "output_text");
+    assert_eq!(input[1]["content"][0]["text"], "same answer");
+    assert_eq!(input[2]["content"][0]["text"], "second question");
+    assert_eq!(input[3], tool);
+    assert_eq!(input[4]["content"][0]["text"], "tool narration");
+    assert_eq!(input[5]["type"], "function_call");
+    assert_eq!(input[5]["call_id"], "call-mixed-wire");
+    assert_eq!(input[6]["type"], "function_call_output");
+    assert_eq!(input[7], second);
+    assert_eq!(input[8]["content"][0]["text"], "same answer");
     assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
     let empty_payloads = items
         .iter()
@@ -281,11 +280,11 @@ fn responses_request_body_replays_plain_and_tool_turns_in_order_and_counts_each_
     // the upper bound uses divisor 2. The unprojected owner is never billed.
     assert_eq!(
         request.estimated_prompt_tokens - empty_counts.lower_tokens(),
-        3 * 588
+        2 * 588
     );
     assert_eq!(
         request.estimated_prompt_tokens_upper - empty_counts.upper_tokens(),
-        3 * 1_175
+        2 * 1_175
     );
     let preview = measure_request_prompt_from_definitions(
         &messages,

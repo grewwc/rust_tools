@@ -36,8 +36,10 @@ use super::error::{
     parse_retry_after, request_retry_policy_for_current_context, retry_delay, retry_delay_429,
     should_retry_status, should_rotate_key, sleep_with_cancel,
 };
+#[cfg(test)]
+use super::normalize::normalize_messages_for_model;
 use super::normalize::{
-    agent_tools_for_request, fold_resolved_tool_failures, normalize_messages_for_model,
+    NormalizedRequestMessages, agent_tools_for_request, fold_resolved_tool_failures,
     normalize_messages_for_model_with_receipts, request_tool_names_for_model,
     strip_unavailable_tool_hints_from_messages,
 };
@@ -46,7 +48,7 @@ use super::reasoning::{
     SplicedReplayKeys, apply_thinking_force_off_effort, commit_dropped_replay_tiers,
     drop_next_rejected_replay_tier, model_effort_graded, model_thinking_off_capability,
     normalize_reasoning_content_replay_for_request, prompt_cache_enabled_for_model,
-    reasoning_replay_owners_for_messages, reconstruct_encrypted_reasoning_items_for_model_recorded,
+    reasoning_replay_owners_for_messages, reconstruct_encrypted_reasoning_items_for_request,
     resolve_reasoning_effort, resolve_reasoning_wire_controls,
 };
 use super::thinking::resolve_thinking;
@@ -148,7 +150,7 @@ async fn response_json_with_cancel(
 fn maybe_emit_responses_reasoning_replay_diagnostic(
     model: &str,
     endpoint: &str,
-    messages: &[Message],
+    current_task_messages: &[Message],
     reasoning_items: &ReasoningItemMap,
 ) {
     if !models::reasoning_encrypted_replay_enabled(model)
@@ -157,12 +159,8 @@ fn maybe_emit_responses_reasoning_replay_diagnostic(
     {
         return;
     }
-    // Count only the current turn's tool groups; historical replay markers may
-    // already have been reconstructed into reasoning_items.
-    // Synthetic user messages (evidence handoff, image followup) do not form a turn boundary.
-    let current_turn_start = crate::ai::history::last_real_user_index(messages).unwrap_or(0);
     let stats = super::protocol::responses_reasoning_replay_stats(
-        &messages[current_turn_start..],
+        current_task_messages,
         Some(reasoning_items),
     );
     if stats.tool_call_groups == 0 || stats.missing_groups == 0 {
@@ -625,6 +623,7 @@ fn preview_budget_from_core(
 /// borrowing App across the mutable transport path.
 struct RequestProjection {
     messages: Vec<Message>,
+    last_real_user_index: Option<usize>,
     tools: Option<Value>,
     tool_choice: Option<Value>,
     enable_thinking: bool,
@@ -647,6 +646,7 @@ struct RequestProjection {
 #[derive(Clone, Debug)]
 struct ProjectionCore {
     messages: Vec<Message>,
+    last_real_user_index: Option<usize>,
     enable_thinking: bool,
     reasoning_effort: Option<&'static str>,
     reasoning_items: ReasoningItemMap,
@@ -717,12 +717,9 @@ fn project_request_messages(
     messages: &[Message],
     tools_enabled: bool,
     receipt_locators: Option<String>,
-) -> (Vec<Message>, bool, bool) {
-    let (mut normalized_messages, includes_receipt_locators) = if receipt_locators.is_some() {
-        normalize_messages_for_model_with_receipts(model, messages, receipt_locators)
-    } else {
-        (normalize_messages_for_model(model, messages), false)
-    };
+) -> (NormalizedRequestMessages, bool) {
+    let mut projected =
+        normalize_messages_for_model_with_receipts(model, messages, receipt_locators);
     // Revision-cached: the outcomes table only changes when a tool result is
     // appended or history is rewritten (both bump `history_revision`), so
     // repeated previews within a tool round hit the in-process cache instead of
@@ -730,14 +727,14 @@ fn project_request_messages(
     if let Ok(outcomes) =
         crate::ai::history::read_tool_execution_outcomes_cached(&app.session_history_file)
     {
-        fold_resolved_tool_failures(&mut normalized_messages, outcomes.as_slice());
+        fold_resolved_tool_failures(&mut projected.messages, outcomes.as_slice());
     }
     let request_tool_names = tools_enabled
         .then(|| request_tool_names_for_model(app, model))
         .unwrap_or_default();
     let has_request_tools = !request_tool_names.is_empty();
-    strip_unavailable_tool_hints_from_messages(&mut normalized_messages, &request_tool_names);
-    (normalized_messages, includes_receipt_locators, has_request_tools)
+    strip_unavailable_tool_hints_from_messages(&mut projected.messages, &request_tool_names);
+    (projected, has_request_tools)
 }
 
 async fn prepare_projection_core_with_thinking(
@@ -748,7 +745,7 @@ async fn prepare_projection_core_with_thinking(
     receipt_locators: Option<String>,
     thinking_resolver: impl std::ops::AsyncFnOnce(&[Message]) -> bool,
 ) -> ProjectionCore {
-    let (mut normalized_messages, includes_receipt_locators, has_request_tools) =
+    let (mut projected, has_request_tools) =
         project_request_messages(app, model, messages, tools_enabled, receipt_locators);
     let thinking_start = Instant::now();
     // The raw source retains synthetic origins and internal-note roles;
@@ -779,14 +776,15 @@ async fn prepare_projection_core_with_thinking(
     // Capture message-position owners here as well, before clearing markers,
     // so serialization, counting and rejection repair retain the same keys.
     let mut spliced_replay_keys = SplicedReplayKeys::default();
-    let turn_reasoning_items = reconstruct_encrypted_reasoning_items_for_model_recorded(
+    let turn_reasoning_items = reconstruct_encrypted_reasoning_items_for_request(
         model,
         &endpoint,
         &app.session_id,
         &app.session_history_file,
-        &normalized_messages,
+        &projected.messages,
         &app.turn_reasoning_items,
         &mut spliced_replay_keys,
+        projected.last_real_user_index,
     );
     normalize_reasoning_content_replay_for_request(
         model,
@@ -794,15 +792,17 @@ async fn prepare_projection_core_with_thinking(
         &endpoint,
         has_request_tools
             && thinking_enabled_for_replay(enable_thinking, wire_effort, wire_reasoning.as_ref()),
-        &mut normalized_messages,
+        projected.last_real_user_index,
+        &mut projected.messages,
     );
     ProjectionCore {
-        messages: normalized_messages,
+        messages: projected.messages,
+        last_real_user_index: projected.last_real_user_index,
         enable_thinking,
         reasoning_effort,
         reasoning_items: turn_reasoning_items,
         spliced_replay_keys,
-        includes_receipt_locators,
+        includes_receipt_locators: projected.includes_receipt_locators,
         endpoint,
         request_model,
     }
@@ -833,6 +833,7 @@ fn request_projection_from_core(
     };
     RequestProjection {
         messages: core.messages,
+        last_real_user_index: core.last_real_user_index,
         tools: tools_value,
         tool_choice,
         enable_thinking: core.enable_thinking,
@@ -932,11 +933,18 @@ fn receipt_free_compaction_inputs(
     wire: &RequestBody<'_>,
 ) -> (Vec<Message>, PromptCounts) {
     let has_request_tools = wire.tools.is_some();
-    let (mut clean, _, _) = project_request_messages(app, model, messages, has_request_tools, None);
+    let (mut clean, _) = project_request_messages(app, model, messages, has_request_tools, None);
     // Use the same items and tools the accepted wire request carried, including
     // after replay repair. Rebuild only the position map for the bare messages;
     // no thinking resolution or model call is needed for this local projection.
-    let owners = reasoning_replay_owners_for_messages(&clean);
+    let owners = reasoning_replay_owners_for_messages(
+        &clean.messages,
+        clean.last_real_user_index,
+        |_, owner| {
+            wire.reasoning_items
+                .is_some_and(|items| items.contains_key(owner))
+        },
+    );
     normalize_reasoning_content_replay_for_request(
         model,
         &wire.model,
@@ -947,15 +955,16 @@ fn receipt_free_compaction_inputs(
                 wire.reasoning_effort,
                 wire.reasoning.as_ref(),
             ),
-        &mut clean,
+        clean.last_real_user_index,
+        &mut clean.messages,
     );
     let counts = measure_request_prompt(
-        &clean,
+        &clean.messages,
         wire.tools.as_ref(),
         wire.reasoning_items,
         Some(&owners),
     );
-    (clean, counts)
+    (clean.messages, counts)
 }
 
 /// Receipt-free projection prepared by a budget preview and offered to the
@@ -1057,10 +1066,11 @@ async fn do_request_messages_with_tool_mode(
     let includes_receipt_locators = projection.includes_receipt_locators;
     let enable_thinking = projection.enable_thinking;
     let endpoint = projection.endpoint.clone();
+    let task_start = projection.last_real_user_index.map_or(0, |index| index + 1);
     maybe_emit_responses_reasoning_replay_diagnostic(
         model,
         &endpoint,
-        &projection.messages,
+        &projection.messages[task_start..],
         &projection.reasoning_items,
     );
     let retry_policy = request_retry_policy_for_current_context();
@@ -1523,6 +1533,14 @@ mod budget_tests {
             model,
         )
         .unwrap();
+        let mut current_answer = message("assistant", "Current answer");
+        current_answer.reasoning_content = Some(reasoning.into());
+        append_history_with_reasoning_source_for_test(
+            &history_file,
+            &[message("user", "Current question"), current_answer],
+            model,
+        )
+        .unwrap();
         let messages =
             build_context_history(0, &history_file, 32_000, 8, 2_000, None, None).unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -1547,10 +1565,11 @@ mod budget_tests {
                 &mut projected,
             );
             assert_eq!(
-                projected[1].reasoning_content.as_deref(),
+                projected[5].reasoning_content.as_deref(),
                 Some(expected),
                 "route {upstream} at {endpoint}"
             );
+            assert_eq!(projected[1].reasoning_content.as_deref(), Some(""));
             assert_eq!(projected[3].reasoning_content.as_deref(), Some(""));
         }
     }
@@ -1652,7 +1671,11 @@ mod budget_tests {
             None,
         )
         .unwrap();
-        messages.push(message("user", "Continue"));
+        // A rebuilt process resumes the active task; use a runtime-synthesized
+        // follow-up so the fixture does not fabricate a new real-user task.
+        messages.push(crate::ai::history::runtime_synthetic_user_message(
+            json!("Continue"),
+        ));
         messages
     }
 
@@ -1681,6 +1704,82 @@ mod budget_tests {
             .iter()
             .find(|row| row["content"] == content)
             .unwrap()
+    }
+
+    fn recorded_replay_question(content: Value) -> Message {
+        let mut question = Message {
+            content,
+            ..Message::text("user", "")
+        };
+        crate::ai::history::attach_request_reminder(
+            &mut question,
+            "<system-reminder>Today's date is 2026-12-17.</system-reminder>",
+        );
+        question
+    }
+
+    #[test]
+    fn projected_deepseek_replays_current_reasoning_after_reminder() {
+        use crate::ai::history::compress::{
+            KEEP_RECENT_TOOL_CALL_REASONING, encode_route_bound_reasoning,
+        };
+
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let model = models::determine_model(official_deepseek_model());
+        let app = reasoning_history_app();
+        let endpoint = endpoint_for_request_model(&app, &model);
+        let route =
+            models::plaintext_reasoning_route(&models::request_model_name(&model), &endpoint)
+                .unwrap();
+        let tool_round = |label: &str| {
+            let reasoning = encode_route_bound_reasoning(&model, &route, true, label);
+            reasoning_tool_round(label, &format!("call_{label}"), &reasoning)
+        };
+        let answer = |label: &str| Message {
+            reasoning_content: Some(encode_route_bound_reasoning(&model, &route, false, label)),
+            ..Message::text("assistant", label)
+        };
+
+        for current_input in [
+            json!("Current task"),
+            json!([{"type":"text", "text":"Current task"}]),
+        ] {
+            let mut messages = vec![recorded_replay_question(json!("Completed task"))];
+            messages.extend(tool_round("completed_tool"));
+            messages.push(answer("completed_answer"));
+            messages.push(recorded_replay_question(current_input));
+            for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
+                messages.extend(tool_round(&format!("active_{round}")));
+            }
+            messages.push(answer("active_answer"));
+            messages.push(Message::scheduler_notice(json!("A task result arrived.")));
+            messages.push(crate::ai::history::runtime_synthetic_user_message(json!(
+                "<current_user_input>\nQuoted input\n</current_user_input>"
+            )));
+
+            let wire = reasoning_wire(&app, &model, &messages);
+            assert!(wire.to_string().contains("Today's date is 2026-12-17."));
+            for label in ["completed_tool", "completed_answer", "active_0"] {
+                assert_eq!(
+                    reasoning_wire_message(&wire, label)["reasoning_content"],
+                    ""
+                );
+            }
+            for round in 1..=KEEP_RECENT_TOOL_CALL_REASONING {
+                let label = format!("active_{round}");
+                assert_eq!(
+                    reasoning_wire_message(&wire, &label)["reasoning_content"],
+                    label
+                );
+            }
+            assert_eq!(
+                reasoning_wire_message(&wire, "active_answer")["reasoning_content"],
+                "active_answer"
+            );
+        }
+        std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
     }
 
     fn volcano_glm_replay_model() -> &'static crate::ai::model_names::ModelDef {
@@ -2119,7 +2218,7 @@ mod budget_tests {
             projected[1].reasoning_content = None;
             assert!(projected == messages, "visible dialogue and tool messages changed");
             assert!(!wire.to_string().contains(&reasoning));
-            assert!(source_wire.to_string().contains(&reasoning));
+            assert!(!source_wire.to_string().contains(&reasoning));
         });
     }
 
@@ -2307,7 +2406,13 @@ mod budget_tests {
                 let [call, result] = reasoning_tool_round(narration, id, reasoning);
                 append_history_with_reasoning_source_for_test(
                     &app.session_history_file,
-                    &[message("user", "Recorded question"), call, result],
+                    &[
+                        crate::ai::history::runtime_synthetic_user_message(json!(
+                            "Recorded question"
+                        )),
+                        call,
+                        result,
+                    ],
                     model,
                 )
                 .unwrap();
@@ -2354,9 +2459,8 @@ mod budget_tests {
             }
             let other_endpoint =
                 format!("{}?deployment=other", models::endpoint_for_model(&glm, ""));
-            normalize_reasoning_content_replay_for_request(
+            super::super::reasoning::normalize_reasoning_content_replay_for_model(
                 &glm,
-                &models::request_model_name(&glm),
                 &other_endpoint,
                 true,
                 &mut messages,
@@ -2377,6 +2481,7 @@ mod budget_tests {
     #[test]
     fn sqlite_reasoning_replay_preserves_recorded_messages_tool_thinking() {
         use crate::ai::history::append_history_with_reasoning_source_for_test;
+        use crate::ai::history::compress::KEEP_RECENT_TOOL_CALL_REASONING;
         use crate::ai::request_protocol::RequestProtocolDialect;
 
         let _guard = crate::ai::test_support::ENV_LOCK
@@ -2392,16 +2497,30 @@ mod budget_tests {
             .expect("registry must contain a Messages model relying on dialect replay");
         let model = models::determine_model(&entry.key);
         let app = reasoning_history_app();
-        let reasoning = "Use the tool result to continue the answer.";
-        let [assistant, result] = reasoning_tool_round("Tool narration", "call_messages", reasoning);
+        let mut history = vec![recorded_replay_question(json!("First question"))];
+        history.extend(reasoning_tool_round(
+            "Completed tool",
+            "call_completed",
+            "Completed thinking",
+        ));
+        history.push(message("assistant", "Completed answer"));
+        history.push(recorded_replay_question(json!("Current question")));
+        let expected_thinking = (0..=KEEP_RECENT_TOOL_CALL_REASONING)
+            .map(|round| {
+                let thinking = format!("Continue tool round {round}.");
+                history.extend(reasoning_tool_round(
+                    "Tool narration",
+                    &format!("call_messages_{round}"),
+                    &thinking,
+                ));
+                json!({"type": "thinking", "thinking": thinking})
+            })
+            .collect::<Vec<_>>();
         let mut answer = message("assistant", "Final answer");
-        answer.reasoning_content = Some("Completed answer thinking".into());
-        append_history_with_reasoning_source_for_test(
-            &app.session_history_file,
-            &[message("user", "First question"), assistant, result, answer],
-            &model,
-        )
-        .unwrap();
+        answer.reasoning_content = Some("Final answer thinking".into());
+        history.push(answer);
+        append_history_with_reasoning_source_for_test(&app.session_history_file, &history, &model)
+            .unwrap();
         let messages = rebuild_reasoning_history(&app);
         let wire = reasoning_wire(&app, &model, &messages);
         std::fs::remove_dir_all(app.session_history_file.parent().unwrap()).unwrap();
@@ -2414,14 +2533,21 @@ mod budget_tests {
         let thinking: Vec<_> = blocks
             .clone()
             .filter(|block| block["type"] == "thinking")
+            .cloned()
             .collect();
-        assert_eq!(
-            thinking,
-            vec![&json!({"type": "thinking", "thinking": reasoning})]
+        assert_eq!(thinking, expected_thinking);
+        assert!(
+            blocks
+                .clone()
+                .any(|block| { block["id"] == "call_completed" && block["type"] == "tool_use" })
         );
-        assert!(blocks.clone().any(|block| {
-            block["id"] == "call_messages" && block["type"] == "tool_use"
-        }));
+        assert_eq!(
+            blocks
+                .clone()
+                .filter(|block| block["type"] == "tool_use")
+                .count(),
+            KEEP_RECENT_TOOL_CALL_REASONING + 2
+        );
         assert!(blocks.clone().any(|block| block["text"] == "Final answer"));
     }
 
@@ -2486,7 +2612,9 @@ mod budget_tests {
             )
             .unwrap();
             assert_eq!(messages, rebuilt.messages);
-            messages.push(message("user", "Follow-up question"));
+            messages.push(crate::ai::history::runtime_synthetic_user_message(
+                json!("Follow-up question"),
+            ));
             for (enable_thinking, tools_enabled) in
                 [(true, true), (true, false), (false, true), (false, false)]
             {
@@ -2611,7 +2739,7 @@ mod budget_tests {
         for (model, tools_enabled, expected_reasoning) in [
             (deepseek, false, None),
             (anthropic.as_str(), true, None),
-            (deepseek, true, Some(reasoning.as_str())),
+            (deepseek, true, Some("")),
         ] {
             let core = prepare_projection_core_with_thinking(
                 &app,
@@ -2717,7 +2845,7 @@ mod budget_tests {
             let previous = &core.messages[core.messages.len() - 2];
             assert_eq!(
                 previous.reasoning_content.as_deref(),
-                Some(reasoning.as_str())
+                Some("")
             );
             assert_eq!(previous.content.as_str(), Some(answer.as_str()));
             outcomes.push((rebuilt.before_chars, rebuilt.after_chars, rebuilt.messages));
@@ -3004,10 +3132,11 @@ mod budget_tests {
     }
 
     #[test]
-    fn plain_replay_projection_retains_owners_for_wire_budget_and_disable_switch() {
-        use crate::ai::history::compress::encode_encrypted_reasoning_replay_state;
+    fn projected_responses_replays_current_encrypted_reasoning_after_reminder() {
+        use crate::ai::history::compress::{
+            KEEP_RECENT_TOOL_CALL_REASONING, encode_encrypted_reasoning_replay_state,
+        };
         use crate::ai::request_protocol::RequestProtocolDialect;
-        use crate::ai::types::{FunctionCall, ToolCall};
         use std::sync::Arc;
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
@@ -3039,51 +3168,51 @@ mod budget_tests {
         app.current_model = model.clone();
         app.session_id = format!("plain-replay-budget-{}", uuid::Uuid::new_v4());
         app.cli.max_tokens_override = Some(512);
+        let item =
+            |id: &str| json!({"type":"reasoning", "id":id, "encrypted_content":"A".repeat(4_000)});
+        let encoded = |id: &str| encode_encrypted_reasoning_replay_state(&model, None, &[item(id)]);
         let mut first = message("assistant", "same answer");
-        first.reasoning_content = Some(encode_encrypted_reasoning_replay_state(
-            &model,
-            None,
-            &[
-                json!({"type":"reasoning", "id":"rs_projection_first", "encrypted_content":"A".repeat(4_000)}),
-            ],
-        ));
+        first.reasoning_content = Some(encoded("rs_projection_first"));
         let mut second = message("assistant", "same answer");
         second.tool_calls = Some(vec![]);
-        second.reasoning_content = Some(encode_encrypted_reasoning_replay_state(
-            &model,
-            None,
-            &[
-                json!({"type":"reasoning", "id":"rs_projection_second", "encrypted_content":"B".repeat(4_000)}),
-            ],
-        ));
-        let mut live_message = message("assistant", "tool narration");
-        live_message.tool_calls = Some(vec![ToolCall {
-            id: "call-projection-live".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "read_file".to_string(),
-                arguments: "{}".to_string(),
-            },
-        }]);
-        let mut tool_result = message("tool", "result");
-        tool_result.tool_call_id = Some("call-projection-live".to_string());
+        second.reasoning_content = Some(encoded("rs_projection_second"));
+        let live_id = "rs_projection_live".to_string();
         app.turn_reasoning_items.insert(
             "call-projection-live".to_string(),
-            Arc::new(vec![
-                json!({"type":"reasoning", "id":"rs_projection_live", "encrypted_content":"LIVE"}),
-            ]),
+            Arc::new(vec![item(&live_id)]),
         );
-        let messages = vec![
-            message("user", "first question"),
-            first,
-            message("user", "second question"),
-            second,
-            live_message,
-            tool_result,
-            message("user", "following question"),
-        ];
+
+        let mut messages = vec![recorded_replay_question(json!("First question"))];
+        messages.extend(reasoning_tool_round(
+            "Completed tool",
+            "call-projection-completed",
+            &encoded("rs_projection_completed_tool"),
+        ));
+        messages.push(first);
+        messages.push(recorded_replay_question(json!([
+            {"type":"text", "text":"Second question"}
+        ])));
+        let mut expected_ids = Vec::new();
+        for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
+            let id = format!("rs_projection_round_{round}");
+            messages.extend(reasoning_tool_round(
+                "Current tool",
+                &format!("call-projection-{round}"),
+                &encoded(&id),
+            ));
+            expected_ids.push(id);
+        }
+        let [mut live_message, tool_result] =
+            reasoning_tool_round("Live tool", "call-projection-live", "unused reasoning");
+        live_message.reasoning_content = None;
+        messages.extend([live_message, tool_result, second]);
+        messages.push(Message::scheduler_notice(json!("A task result arrived.")));
+        expected_ids.extend([live_id.clone(), "rs_projection_second".to_string()]);
+
         let original = messages.clone();
-        for (disable, expected_items) in [("0", 3), ("1", 1), ("disabled", 1), ("", 3)] {
+        for (disable, expect_persisted) in
+            [("0", true), ("1", false), ("disabled", false), ("", true)]
+        {
             // SAFETY: ENV_LOCK serializes process environment changes.
             unsafe { std::env::set_var("AIOS_DISABLE_ENCRYPTED_REPLAY", disable) };
             let mut projection = prepare_request_projection(&app, &model, &messages, false)
@@ -3095,11 +3224,12 @@ mod budget_tests {
                     .iter()
                     .all(|message| message.reasoning_content.is_none())
             );
-            assert_eq!(projection.reasoning_items.len(), expected_items);
-            assert_ne!(
-                projection.spliced_replay_keys.message_owners()[&1],
-                projection.spliced_replay_keys.message_owners()[&3]
-            );
+            let expected = if expect_persisted {
+                &expected_ids[..]
+            } else {
+                std::slice::from_ref(&live_id)
+            };
+            assert_eq!(projection.reasoning_items.len(), expected.len());
             let (body, _, measured) = projection.measure(&app, &model, false, None);
             let wire = super::super::protocol::build_responses_request_body(&body);
             let reasoning = wire["input"]
@@ -3107,9 +3237,14 @@ mod budget_tests {
                 .unwrap()
                 .iter()
                 .filter(|item| item["type"] == "reasoning")
+                .map(|item| item["id"].as_str().unwrap())
                 .collect::<Vec<_>>();
-            assert_eq!(reasoning.len(), expected_items);
-            assert_eq!(reasoning.last().unwrap()["id"], "rs_projection_live");
+            assert_eq!(reasoning, expected);
+            assert!(
+                wire["input"]
+                    .to_string()
+                    .contains("Today's date is 2026-12-17.")
+            );
             assert_eq!(wire["include"], json!(["reasoning.encrypted_content"]));
             let preview = preview_request_budget(&app, &model, &messages, false, false)
                 .now_or_never()

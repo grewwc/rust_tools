@@ -60,6 +60,10 @@ impl AiConfig {
 
     // ── History ────────────────────────────────────────────
     pub const HISTORY_MAX_CHARS: &str = "ai.history.max_chars";
+    /// Real user tasks kept verbatim in the request projection. Older
+    /// completed tasks are archived and summarized at a task boundary even
+    /// when `ai.history.max_chars` still has room; canonical history stays
+    /// searchable. Unset uses the runtime default.
     pub const HISTORY_KEEP_LAST: &str = "ai.history.keep_last";
     pub const HISTORY_SUMMARY_MAX_CHARS: &str = "ai.history.summary_max_chars";
     /// Optional additional instructions for future LLM history summaries.

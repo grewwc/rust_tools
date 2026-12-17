@@ -603,8 +603,22 @@ pub(super) fn plan_incremental_summary_without_app(
     if fresh.is_empty() || overflow_dir.is_none() {
         return None;
     }
-    let draft = build_persisted_summary_text(&fresh, max_chars.saturating_sub(1_200));
-    plan_incremental_summary(messages, &draft, max_chars, overflow_dir)
+    // Record provenance and source-locator metadata consume part of the inline
+    // budget before any entry is added. If the full draft yields no bindable
+    // entry, compact the draft and retry so the planner can still produce a
+    // source-bound increment instead of falling back to a contentless pointer.
+    let mut draft_budget = max_chars.saturating_sub(1_200);
+    loop {
+        let draft = build_persisted_summary_text(&fresh, draft_budget);
+        if let Some(plan) = plan_incremental_summary(messages, &draft, max_chars, overflow_dir) {
+            return Some(plan);
+        }
+        let next_budget = draft_budget / 2;
+        if next_budget >= draft_budget || next_budget < 160 {
+            return None;
+        }
+        draft_budget = next_budget;
+    }
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ macro_rules! profile_compression_stage {
 }
 
 mod dedup;
+mod forgetting;
 mod incremental;
 #[cfg(test)]
 mod incremental_normalize_tests;
@@ -30,6 +31,10 @@ use incremental::{
     INCREMENTAL_SUMMARY_PREFIX, plan_incremental_summary_without_app, summary_delta_messages,
 };
 pub(in crate::ai) use incremental::{is_incremental_summary, render_incremental_summary_sources};
+pub(in crate::ai) use forgetting::{
+    DEFAULT_HISTORY_KEEP_LAST, forget_completed_task_reasoning,
+    is_disposable_runtime_projection_note,
+};
 mod folded_prune;
 pub(crate) mod llm_prune;
 mod overflow_sink;

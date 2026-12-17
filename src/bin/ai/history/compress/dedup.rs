@@ -73,9 +73,10 @@ pub(super) fn dedup_adjacent(messages: &mut Vec<Message>) {
 /// context budget. Some models constrain tool-call reasoning replay, so the policy
 /// here is:
 /// - continuation state the model explicitly declared as exact replay carries the
-///   internal marker and is always kept as long as its assistant/tool protocol
-///   group is still in context; once the whole group is replaced by a summary, no
-///   replay is needed;
+///   internal marker and stays intact while its assistant/tool protocol group is
+///   in the projection, because it is protocol state rather than narration; the
+///   request layer applies the task/round replay scope to those markers, and
+///   replacing the whole group with a summary removes the state;
 /// - other assistant messages with `tool_calls` keep full reasoning_content only
 ///   for the most recent `KEEP_RECENT_TOOL_CALL_REASONING` messages, older ones set
 ///   to None; missing fields DeepSeek requires are backfilled with empty strings
@@ -118,8 +119,8 @@ pub(super) fn keep_only_recent_reasoning_content(messages: &mut [Message]) {
         if !has_model_reasoning(m) {
             continue;
         }
-        // exact/encrypted replay is the protocol state of its tool-call message;
-        // it cannot be trimmed alone while the message is still present.
+        // Exact/encrypted replay is protocol state of this message. The request
+        // layer suppresses out-of-scope replay without rewriting the message.
         if m.reasoning_content
             .as_deref()
             .is_some_and(is_persisted_reasoning_replay)

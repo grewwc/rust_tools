@@ -16,8 +16,13 @@ use rustc_hash::FxHashMap;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(test)]
+use super::super::history::last_real_user_index;
 use super::super::{
-    history::compress::{decode_reasoning_replay_for_request, is_tool_reasoning_replay},
+    history::compress::{
+        KEEP_RECENT_TOOL_CALL_REASONING, decode_reasoning_replay_for_request,
+        is_tool_reasoning_replay,
+    },
     history::{Message, is_code_inspection_memory_text, is_system_like_role},
     models,
     provider::{
@@ -124,6 +129,7 @@ pub(super) fn normalize_reasoning_content_replay_for_request(
     request_model: &str,
     endpoint: &str,
     thinking_with_tools: bool,
+    task_boundary: Option<usize>,
     messages: &mut [Message],
 ) {
     let thinking_with_tools = thinking_with_tools
@@ -135,6 +141,7 @@ pub(super) fn normalize_reasoning_content_replay_for_request(
         models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
         policy,
         thinking_with_tools,
+        task_boundary,
         messages,
     );
 }
@@ -151,12 +158,14 @@ pub(in crate::ai) fn normalize_reasoning_content_replay_for_model(
         &models::request_model_name(model),
         endpoint,
         thinking_with_tools,
+        last_real_user_index(messages),
         messages,
     );
 }
 
 /// `model_tag` matches the internal replay marker. `request_model` and
 /// `endpoint` resolve the wire dialect and upstream route.
+#[cfg(test)]
 pub(super) fn normalize_reasoning_content_replay_from_parts(
     model_tag: &str,
     exact_replay: bool,
@@ -177,6 +186,7 @@ pub(super) fn normalize_reasoning_content_replay_from_parts(
         models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
         policy,
         thinking_with_tools,
+        last_real_user_index(messages),
         messages,
     );
 }
@@ -186,12 +196,17 @@ fn project_reasoning_content(
     route: Option<&str>,
     policy: models::ReasoningReplayPolicy,
     thinking_with_tools: bool,
+    task_boundary: Option<usize>,
     messages: &mut [Message],
 ) {
     let replay_answers = thinking_with_tools && policy.answer_replay_with_thinking_and_tools;
     let replay_tool_calls = policy.tool_call_replay.enabled(thinking_with_tools);
+    let mut answer_replayed = false;
+    let mut recent_tool_rounds = KEEP_RECENT_TOOL_CALL_REASONING;
 
-    for message in messages.iter_mut() {
+    // History retains replay markers. Walk the request copy from newest to
+    // oldest so only reasoning that can replay on this route claims a slot.
+    for (position, message) in messages.iter_mut().enumerate().rev() {
         if message.role != "assistant" {
             continue;
         }
@@ -199,17 +214,39 @@ fn project_reasoning_content(
             .tool_calls
             .as_ref()
             .is_some_and(|tool_calls| !tool_calls.is_empty());
-        let replay = if has_tool_calls {
+        let protocol_replay = if has_tool_calls {
             replay_tool_calls
         } else {
             replay_answers
         };
-        message.reasoning_content = message
+        let in_scope = match task_boundary {
+            None => true,
+            Some(boundary) if position <= boundary => false,
+            Some(_) if !has_tool_calls => !answer_replayed,
+            // Continuation protocols without an empty echo need every
+            // replayable tool round in the current task.
+            Some(_) if !policy.empty_reasoning_echo => true,
+            Some(_) => recent_tool_rounds > 0,
+        };
+        let reasoning = message
             .reasoning_content
             .take()
-            .filter(|reasoning| replay && (has_tool_calls || !is_tool_reasoning_replay(reasoning)))
-            .and_then(|reasoning| decode_reasoning_replay_for_request(model_tag, route, &reasoning))
-            .or_else(|| (replay && policy.empty_reasoning_echo).then(String::new));
+            .filter(|reasoning| {
+                protocol_replay
+                    && in_scope
+                    && (has_tool_calls || !is_tool_reasoning_replay(reasoning))
+            })
+            .and_then(|reasoning| {
+                decode_reasoning_replay_for_request(model_tag, route, &reasoning)
+            });
+        let has_replayable_reasoning = reasoning.as_ref().is_some_and(|text| !text.is_empty());
+        if has_tool_calls && has_replayable_reasoning {
+            recent_tool_rounds = recent_tool_rounds.saturating_sub(1);
+        }
+        answer_replayed |= !has_tool_calls && has_replayable_reasoning;
+        // Preserve the field shape when a gateway requires an empty echo.
+        message.reasoning_content = reasoning
+            .or_else(|| (protocol_replay && policy.empty_reasoning_echo).then(String::new));
     }
 }
 
@@ -245,9 +282,194 @@ fn answer_reasoning_echo_requires_replay_eligibility() {
                 empty_reasoning_echo: empty_echo,
             },
             true,
+            None,
             &mut messages,
         );
         assert_eq!(messages[0].reasoning_content.as_deref(), expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reasoning_replay_scope_forgets_completed_tasks_and_older_tool_rounds() {
+    use crate::ai::history::compress::encode_route_bound_reasoning;
+    use crate::ai::types::{FunctionCall, ToolCall};
+
+    let model = "synthetic-model";
+    let route = "synthetic-route";
+    let tool_round = |id: &str, reasoning: &str| {
+        let mut message = Message::text("assistant", "tool narration");
+        message.tool_calls = Some(vec![ToolCall {
+            id: id.to_string(),
+            tool_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]);
+        message.reasoning_content =
+            Some(encode_route_bound_reasoning(model, route, true, reasoning));
+        message
+    };
+    let answer = |reasoning: &str| {
+        let mut message = Message::text("assistant", "visible answer");
+        message.reasoning_content =
+            Some(encode_route_bound_reasoning(model, route, false, reasoning));
+        message
+    };
+    let mut messages = vec![
+        Message::text("user", "completed task"),
+        tool_round("old", "old tool reasoning"),
+        answer("old answer reasoning"),
+        Message::text("user", "current task"),
+        tool_round("t0", "old current-tool reasoning"),
+        tool_round("t1", "kept tool reasoning 1"),
+        tool_round("t2", "kept tool reasoning 2"),
+        tool_round("t3", "kept tool reasoning 3"),
+        answer("earlier answer reasoning"),
+        answer("current answer reasoning"),
+        Message {
+            reasoning_content: Some(encode_route_bound_reasoning(
+                model,
+                "other-route",
+                false,
+                "answer from another route",
+            )),
+            ..Message::text("assistant", "another route's answer")
+        },
+        Message::text("assistant", "derived note"),
+    ];
+    let task_boundary = last_real_user_index(&messages);
+    project_reasoning_content(
+        model,
+        Some(route),
+        models::ReasoningReplayPolicy {
+            tool_call_replay: models::ToolCallReplayMode::Always,
+            answer_replay_with_thinking_and_tools: true,
+            empty_reasoning_echo: true,
+        },
+        true,
+        task_boundary,
+        &mut messages,
+    );
+    let reasoning: Vec<_> = messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .map(|message| message.reasoning_content.as_deref())
+        .collect();
+    assert_eq!(
+        reasoning,
+        vec![
+            Some(""),
+            Some(""),
+            Some(""),
+            Some("kept tool reasoning 1"),
+            Some("kept tool reasoning 2"),
+            Some("kept tool reasoning 3"),
+            Some(""),
+            Some("current answer reasoning"),
+            Some(""),
+            Some(""),
+        ]
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn reasoning_replay_window_ignores_tool_rounds_without_replayable_reasoning() {
+    use crate::ai::history::compress::encode_route_bound_reasoning;
+    use crate::ai::types::{FunctionCall, ToolCall};
+
+    let model = "synthetic-model";
+    let route = "synthetic-route";
+    let tool_round = |round: usize, reasoning: Option<String>| Message {
+        tool_calls: Some(vec![ToolCall {
+            id: format!("call_{round}"),
+            tool_type: "function".to_string(),
+            function: FunctionCall {
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]),
+        reasoning_content: reasoning,
+        ..Message::text("assistant", "tool narration")
+    };
+    for newer_reasoning in [
+        None,
+        Some(String::new()),
+        Some("unattributed reasoning".to_string()),
+        Some(encode_route_bound_reasoning(
+            model,
+            "other-route",
+            true,
+            "other route's reasoning",
+        )),
+        Some(encode_route_bound_reasoning(
+            "other-model",
+            route,
+            true,
+            "other model's reasoning",
+        )),
+        Some(encode_route_bound_reasoning(model, route, true, "")),
+    ] {
+        for empty_reasoning_echo in [true, false] {
+            let mut messages = vec![Message::text("user", "current task")];
+            messages.extend((0..=KEEP_RECENT_TOOL_CALL_REASONING).map(|round| {
+                tool_round(
+                    round,
+                    Some(encode_route_bound_reasoning(
+                        model,
+                        route,
+                        true,
+                        &format!("reasoning {round}"),
+                    )),
+                )
+            }));
+            messages.push(tool_round(
+                KEEP_RECENT_TOOL_CALL_REASONING + 1,
+                newer_reasoning.clone(),
+            ));
+            project_reasoning_content(
+                model,
+                Some(route),
+                models::ReasoningReplayPolicy {
+                    tool_call_replay: models::ToolCallReplayMode::Always,
+                    answer_replay_with_thinking_and_tools: true,
+                    empty_reasoning_echo,
+                },
+                true,
+                Some(0),
+                &mut messages,
+            );
+
+            let wire = serde_json::to_value(&messages).unwrap();
+            for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
+                let expected = if empty_reasoning_echo && round == 0 {
+                    String::new()
+                } else {
+                    format!("reasoning {round}")
+                };
+                assert_eq!(
+                    wire[round + 1]["reasoning_content"],
+                    expected,
+                    "empty echo: {empty_reasoning_echo}, newer reasoning: {newer_reasoning:?}"
+                );
+                assert_eq!(
+                    wire[round + 1]["tool_calls"][0]["id"],
+                    format!("call_{round}")
+                );
+            }
+            let newest = &wire[KEEP_RECENT_TOOL_CALL_REASONING + 2];
+            if empty_reasoning_echo {
+                assert_eq!(newest["reasoning_content"], "");
+            } else {
+                assert!(
+                    newest["reasoning_content"]
+                        .as_str()
+                        .is_none_or(str::is_empty)
+                );
+            }
+        }
     }
 }
 
@@ -385,14 +607,29 @@ fn reasoning_replay_owner_from_message(message: &Message) -> Option<Cow<'_, str>
     Some(Cow::Owned(owner))
 }
 
-pub(super) fn reasoning_replay_owners_for_messages(messages: &[Message]) -> ReasoningReplayOwners {
-    messages
-        .iter()
-        .enumerate()
-        .filter_map(|(position, message)| {
-            reasoning_replay_owner_from_message(message).map(|owner| (position, owner.into_owned()))
-        })
-        .collect()
+/// Select Responses owners in the current task. Tool continuations replay all
+/// available items in the task, and only the newest eligible plain answer replays.
+pub(super) fn reasoning_replay_owners_for_messages(
+    messages: &[Message],
+    task_boundary: Option<usize>,
+    mut can_replay: impl FnMut(&Message, &str) -> bool,
+) -> ReasoningReplayOwners {
+    let mut owners = ReasoningReplayOwners::default();
+    let mut answer_replayed = false;
+    let start = task_boundary.map_or(0, |index| index + 1);
+    for (position, message) in messages.iter().enumerate().skip(start).rev() {
+        let is_plain_answer = message.tool_calls.as_ref().is_none_or(Vec::is_empty);
+        if task_boundary.is_some() && is_plain_answer && answer_replayed {
+            continue;
+        }
+        if let Some(owner) = reasoning_replay_owner_from_message(message)
+            && can_replay(message, owner.as_ref())
+        {
+            owners.insert(position, owner.into_owned());
+            answer_replayed |= is_plain_answer;
+        }
+    }
+    owners
 }
 
 /// Resolve replay ownership consistently for serialization and token counting.
@@ -508,6 +745,28 @@ impl SplicedReplayKeys {
     }
 }
 
+#[cfg(test)]
+pub(super) fn reconstruct_encrypted_reasoning_items_for_model_recorded(
+    model: &str,
+    endpoint: &str,
+    session_id: &str,
+    history_path: &Path,
+    messages: &[Message],
+    live: &ReasoningItemMap,
+    spliced: &mut SplicedReplayKeys,
+) -> ReasoningItemMap {
+    reconstruct_encrypted_reasoning_items_for_request(
+        model,
+        endpoint,
+        session_id,
+        history_path,
+        messages,
+        live,
+        spliced,
+        last_real_user_index(messages),
+    )
+}
+
 /// Rebuilds the side-channel map for Responses encrypted-reasoning replay from
 /// persisted messages (key = first tool call id or full plain-turn marker digest).
 ///
@@ -515,10 +774,8 @@ impl SplicedReplayKeys {
 /// in-memory `turn_reasoning_items` during the turn that produced it, but that
 /// is turn-scoped, cleared each turn, and lost on process exit. Across turns or
 /// after a Ctrl+C resume, it can only be recovered from the encoded blob
-/// persisted in `reasoning_content`. This function scans the current request
-/// projection and decodes each marked assistant turn whose source model matches
-/// the current model, attaching the items to its stable replay owner. Messages
-/// removed by projection compression do not participate in replay.
+/// persisted in `reasoning_content`. This function decodes eligible replay
+/// markers in the current task and attaches the items to stable replay owners.
 ///
 /// Only fills keys missing from `live`: the in-memory side channel (freshest
 /// capture of the current turn) wins; persisted decoding only fills historical
@@ -540,7 +797,7 @@ impl SplicedReplayKeys {
 /// items are spliced even when persisted decoding is off (model without the
 /// capability or runtime replay disabled), so that path still honors the
 /// ledger and records its live owners.
-pub(super) fn reconstruct_encrypted_reasoning_items_for_model_recorded(
+pub(super) fn reconstruct_encrypted_reasoning_items_for_request(
     model: &str,
     endpoint: &str,
     session_id: &str,
@@ -548,9 +805,9 @@ pub(super) fn reconstruct_encrypted_reasoning_items_for_model_recorded(
     messages: &[Message],
     live: &ReasoningItemMap,
     spliced: &mut SplicedReplayKeys,
+    task_boundary: Option<usize>,
 ) -> ReasoningItemMap {
-    spliced.message_owners = reasoning_replay_owners_for_messages(messages);
-    let mut merged = live.clone();
+    let mut merged = ReasoningItemMap::default();
     let decode_persisted = models::reasoning_encrypted_replay_enabled(model)
         && crate::ai::history::compress::encrypted_reasoning_replay_runtime_enabled();
     if !decode_persisted && live.is_empty() {
@@ -561,38 +818,38 @@ pub(super) fn reconstruct_encrypted_reasoning_items_for_model_recorded(
     // the endpoint identity that rejected them.
     let endpoint_identity = models::endpoint_resource_identity(endpoint);
     load_rejected_replay_keys(session_id, history_path);
-    for (position, message) in messages.iter().enumerate() {
-        let Some(owner) = spliced.message_owners.get(&position).cloned() else {
-            continue;
-        };
+    let owners = reasoning_replay_owners_for_messages(messages, task_boundary, |message, owner| {
+        if merged.contains_key(owner) {
+            return true;
+        }
         if encrypted_reasoning_replay_key_rejected(
             session_id,
             endpoint_identity.as_deref(),
             model,
-            &owner,
+            owner,
         ) {
-            merged.remove(&owner);
-            continue;
+            return false;
         }
-        if let Some(items) = live.get(&owner) {
-            if !items.is_empty() {
-                spliced.push(owner, ReplayTier::Live);
-            }
-            continue;
-        }
-        if !decode_persisted || merged.contains_key(&owner) {
-            continue;
-        }
-        let Some(encoded) = message.reasoning_content.as_deref() else {
-            continue;
+        let replay = match live.get(owner) {
+            Some(items) if !items.is_empty() => Some((Arc::clone(items), ReplayTier::Live)),
+            None if decode_persisted => message
+                .reasoning_content
+                .as_deref()
+                .and_then(|encoded| {
+                    decode_encrypted_reasoning_cached(model, endpoint_identity.as_deref(), encoded)
+                })
+                .map(|items| (items, ReplayTier::Persisted)),
+            _ => None,
         };
-        if let Some(items) =
-            decode_encrypted_reasoning_cached(model, endpoint_identity.as_deref(), encoded)
-        {
-            merged.insert(owner.clone(), items);
-            spliced.push(owner, ReplayTier::Persisted);
-        }
-    }
+        let Some((items, tier)) = replay else {
+            return false;
+        };
+        merged.insert(owner.to_owned(), items);
+        spliced.push(owner.to_owned(), tier);
+        true
+    });
+    spliced.message_owners = owners;
+    spliced.owners.reverse();
     merged
 }
 
@@ -1384,7 +1641,7 @@ mod encrypted_replay_reconstruct_tests {
             ),
         ];
         let original = messages.clone();
-        let owners = super::reasoning_replay_owners_for_messages(&messages);
+        let owners = super::reasoning_replay_owners_for_messages(&messages, None, |_, _| true);
         let rebuild = |endpoint| {
             reconstruct_encrypted_reasoning_items_for_model(
                 &model,
@@ -1497,7 +1754,11 @@ mod encrypted_replay_reconstruct_tests {
             &live,
             &mut reader_spliced,
         );
-        assert_eq!(reader_spliced.message_owners()[&0], rejected_owner);
+        assert_eq!(
+            super::reasoning_replay_owner_from_message(&shifted[0]).unwrap(),
+            rejected_owner
+        );
+        assert!(!reader_spliced.message_owners().contains_key(&0));
         assert!(
             !replayed.contains_key(&rejected_owner),
             "durable suppression follows the marker, not position"
@@ -1545,7 +1806,7 @@ mod encrypted_replay_reconstruct_tests {
             ),
             assistant_call_with_reasoning("call-empty-live", None),
         ];
-        let owners = super::reasoning_replay_owners_for_messages(&messages);
+        let owners = super::reasoning_replay_owners_for_messages(&messages, None, |_, _| true);
         let live = ReasoningItemMap::from_iter([
             (owners[&0].clone(), Arc::new(Vec::new())),
             ("call-empty-live".to_string(), Arc::new(Vec::new())),
