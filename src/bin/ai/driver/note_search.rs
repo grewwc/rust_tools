@@ -334,13 +334,22 @@ fn truncate_note_search_excerpt(text: &str, max_chars: usize) -> String {
 
 fn build_note_search_retrieval_query(
     question: &str,
-    recent_history: &[crate::ai::history::Message],
+    _recent_history: &[crate::ai::history::Message],
 ) -> String {
+    // Lexical retrieval scores only the current question. Mixing recent turns
+    // into this string adds their tokens to the overlap denominator and
+    // promotes stale matches; the model receives history separately for
+    // pronoun/follow-up understanding.
     let question = question.trim();
     if question.is_empty() {
         return String::new();
     }
+    question.to_string()
+}
 
+fn build_note_search_history_query(
+    recent_history: &[crate::ai::history::Message],
+) -> String {
     let snippets = recent_history
         .iter()
         .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
@@ -363,14 +372,7 @@ fn build_note_search_retrieval_query(
     let mut snippets = snippets;
     snippets.reverse();
 
-    if snippets.is_empty() {
-        return question.to_string();
-    }
-
-    format!(
-        "当前问题：{question}\n最近对话上下文：\n{}",
-        snippets.join("\n")
-    )
+    snippets.join("\n")
 }
 
 fn build_note_search_chat_history(
@@ -413,9 +415,23 @@ fn build_note_search_chat_history(
 fn select_note_search_candidates<'a>(
     candidates: &'a [crate::ai::tools::service::memory::ScoredMemo],
 ) -> Vec<&'a crate::ai::tools::service::memory::ScoredMemo> {
-    // Lexical scores rank candidates rather than define a semantic acceptance
-    // threshold, so pass every retrieved candidate to the model.
-    candidates.iter().collect()
+    candidates
+        .iter()
+        .filter(|candidate| note_search_candidate_is_relevant(candidate))
+        .collect()
+}
+
+fn note_search_candidate_is_relevant(
+    candidate: &crate::ai::tools::service::memory::ScoredMemo,
+) -> bool {
+    if candidate.score >= 3.0 {
+        return true;
+    }
+    if candidate.matched_tokens == 0 {
+        return false;
+    }
+    candidate.query_token_count <= 2
+        || candidate.matched_tokens * 2 >= candidate.query_token_count
 }
 
 async fn answer_memo_search(
@@ -432,15 +448,21 @@ async fn answer_memo_search(
     // Retrieval plus model summarization can both take a while; show a
     // "Searching..." spinner (cleared automatically before output).
     let _spinner = SearchSpinner::start("Searching memo");
-    let retrieval_query = if note_search_interactive_mode(&app.cli) {
-        build_note_search_retrieval_query(&question, &read_recent_history(app))
+    let interactive = note_search_interactive_mode(&app.cli);
+    let recent_history = if interactive {
+        read_recent_history(app)
+    } else {
+        Vec::new()
+    };
+    let retrieval_query = if interactive {
+        build_note_search_retrieval_query(&question, &recent_history)
     } else {
         question.clone()
     };
 
     // Notes saved by `a -n` are always memos; notebook retrieval never mixes in
     // other internal knowledge categories.
-    let candidates = match crate::ai::tools::service::memory::search_memo_candidates_scored(
+    let mut candidates = match crate::ai::tools::service::memory::search_memo_candidates_scored(
         &retrieval_query,
         20,
         true,
@@ -451,11 +473,31 @@ async fn answer_memo_search(
             return Err(err.into());
         }
     };
+    // Context-only follow-ups (for example "再展开第一条") may contain no
+    // lexical terms of their own. Only then fall back to searching with the
+    // recent conversation instead of diluting every normal query.
+    if interactive && select_note_search_candidates(&candidates).is_empty() {
+        let history_query = build_note_search_history_query(&recent_history);
+        if !history_query.is_empty()
+            && let Ok(fallback) =
+                crate::ai::tools::service::memory::search_memo_candidates_scored(
+                    &history_query,
+                    20,
+                    true,
+                )
+            && !select_note_search_candidates(&fallback).is_empty()
+        {
+            candidates = fallback;
+        }
+    }
     if candidates.is_empty() {
         return Ok(format!("没有在知识库中找到与「{}」相关的内容。", question));
     }
 
     let selected = select_note_search_candidates(&candidates);
+    if selected.is_empty() {
+        return Ok(format!("没有在知识库中找到与「{}」相关的 memo 笔记。", question));
+    }
 
     // Feed the retrieved entries as context so the model answers the user's
     // question from them.
@@ -596,7 +638,9 @@ impl ConsolidationScope {
             // Memos with images keep their original entries, so merging cannot
             // lose the attachment association.
             Self::Memo => entry.category == "memo" && entry.image_path.is_none(),
-            Self::OtherKnowledge => entry.category != "memo",
+            // Image-backed entries are not text-mergeable either: a merged
+            // replacement would drop the attachment association.
+            Self::OtherKnowledge => entry.category != "memo" && entry.image_path.is_none(),
         }
     }
 
@@ -624,21 +668,166 @@ impl ConsolidationScope {
     }
 }
 
-fn consolidation_candidates(
-    all_entries: &[AgentMemoryEntry],
+fn consolidation_candidates<'a>(
+    all_entries: &'a [AgentMemoryEntry],
     scope: ConsolidationScope,
-) -> Vec<&AgentMemoryEntry> {
-    let mut candidates: Vec<&AgentMemoryEntry> = all_entries
-        .iter()
-        .filter(|entry| entry.priority.unwrap_or(100) < 200)
+) -> Vec<&'a AgentMemoryEntry> {
+    // Rotation archives can hold the same ID multiple times (including older
+    // revisions of an edited entry). Collapse by ID to the newest revision so
+    // archived copies cannot crowd out other notes or masquerade as duplicates.
+    let mut by_id: FxHashMap<&'a str, &'a AgentMemoryEntry> = FxHashMap::default();
+    for entry in all_entries {
+        if entry.priority.unwrap_or(100) >= 200 {
+            continue;
+        }
         // Legacy entries without an ID cannot be precisely replaced by
         // apply_batch_update; the model gets no plan over them.
-        .filter(|entry| entry.id.as_deref().is_some_and(|id| !id.trim().is_empty()))
-        .filter(|entry| scope.matches(entry))
-        .collect();
+        let Some(id) = entry.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        if !scope.matches(entry) {
+            continue;
+        }
+        match by_id.get(id) {
+            Some(existing) if existing.timestamp > entry.timestamp => {}
+            _ => {
+                by_id.insert(id, entry);
+            }
+        }
+    }
+    let mut candidates: Vec<&AgentMemoryEntry> = by_id.into_values().collect();
     candidates.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     candidates.truncate(15);
     candidates
+}
+
+fn same_preserved_revision(a: &AgentMemoryEntry, b: &AgentMemoryEntry) -> bool {
+    a.note.trim() == b.note.trim()
+        && a.timestamp == b.timestamp
+        && a.category == b.category
+        && a.source == b.source
+        && a.model == b.model
+        && a.tags == b.tags
+        && a.priority == b.priority
+}
+
+/// Every distinct revision of an ID across the current file and rotation
+/// archives. Merges append all of them so deleting an ID across archives never
+/// drops an archived older revision of an edited note.
+fn consolidation_revisions_by_id(
+    all_entries: &[AgentMemoryEntry],
+) -> FxHashMap<&str, Vec<&AgentMemoryEntry>> {
+    let mut by_id: FxHashMap<&str, Vec<&AgentMemoryEntry>> = FxHashMap::default();
+    for entry in all_entries {
+        let Some(id) = entry.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        let revisions = by_id.entry(id).or_default();
+        if !revisions
+            .iter()
+            .any(|existing| same_preserved_revision(existing, entry))
+        {
+            revisions.push(entry);
+        }
+    }
+    for revisions in by_id.values_mut() {
+        revisions.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    }
+    by_id
+}
+
+fn consolidation_duplicate_key(
+    entry: &AgentMemoryEntry,
+) -> (String, String, Vec<String>, Option<String>) {
+    let mut tags = entry.tags.clone();
+    tags.sort();
+    (
+        entry.note.trim().to_string(),
+        entry.category.clone(),
+        tags,
+        entry.source.clone(),
+    )
+}
+
+/// The old curator plan's `delete_ids` are advisory only. Honor an ID only when
+/// its content is an exact duplicate of another candidate, at least one copy
+/// survives (or a merge preserves it), and every archived revision of that ID
+/// is the same duplicate. Unique/obsolete entries are never deleted this way;
+/// real consolidation must use the lossless merge path.
+fn filter_safe_duplicate_deletes(
+    candidates: &[&AgentMemoryEntry],
+    requested_delete_ids: &[&str],
+    eligible_ids: &FxHashSet<&str>,
+    merge_delete_ids: &FxHashSet<String>,
+    revisions_by_id: &FxHashMap<&str, Vec<&AgentMemoryEntry>>,
+) -> (Vec<String>, usize) {
+    let mut groups: FxHashMap<
+        (String, String, Vec<String>, Option<String>),
+        Vec<String>,
+    > = FxHashMap::default();
+    for entry in candidates {
+        if let Some(id) = entry.id.as_deref() {
+            groups
+                .entry(consolidation_duplicate_key(entry))
+                .or_default()
+                .push(id.to_string());
+        }
+    }
+    let requested: FxHashSet<&str> = requested_delete_ids
+        .iter()
+        .copied()
+        .filter(|id| eligible_ids.contains(id))
+        .collect();
+
+    let mut safe = Vec::new();
+    let mut skipped = 0usize;
+    for (key, ids) in &groups {
+        let requested_in_group: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| requested.contains(id) && !merge_delete_ids.contains(*id))
+            .collect();
+        if requested_in_group.is_empty() {
+            continue;
+        }
+        if ids.len() < 2 {
+            skipped += requested_in_group.len();
+            continue;
+        }
+
+        let merge_preserves_group = ids
+            .iter()
+            .any(|id| merge_delete_ids.contains(id.as_str()));
+        let has_unrequested_copy = ids
+            .iter()
+            .any(|id| !requested.contains(id.as_str()));
+        let mut retain_first = !merge_preserves_group && !has_unrequested_copy;
+        let first_id = ids.first().map(String::as_str);
+
+        for id in requested_in_group {
+            if retain_first && first_id == Some(id) {
+                // Never delete the last remaining copy of a duplicate group.
+                retain_first = false;
+                skipped += 1;
+                continue;
+            }
+            let Some(revisions) = revisions_by_id.get(id) else {
+                skipped += 1;
+                continue;
+            };
+            let all_revisions_match = revisions
+                .iter()
+                .all(|revision| consolidation_duplicate_key(revision) == *key);
+            if !all_revisions_match {
+                // Deleting by ID across archives would also erase a distinct
+                // archived revision of this note.
+                skipped += 1;
+                continue;
+            }
+            safe.push(id.to_string());
+        }
+    }
+    (safe, skipped)
 }
 
 // Process merge items in a consolidate plan: generate new entries only for valid
@@ -657,7 +846,7 @@ fn build_consolidation_merge_entries(
     model_name: &str,
     merge_plan: &[&serde_json::Value],
     eligible_ids: &FxHashSet<&str>,
-    originals: &FxHashMap<&str, &AgentMemoryEntry>,
+    revisions_by_id: &FxHashMap<&str, Vec<&AgentMemoryEntry>>,
 ) -> (
     FxHashSet<String>,
     usize,
@@ -668,12 +857,17 @@ fn build_consolidation_merge_entries(
     let mut new_entries = Vec::new();
 
     for item in merge_plan {
+        let mut seen_in_item: FxHashSet<&str> = FxHashSet::default();
         let ids: Vec<&str> = item["ids"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter()
-            .filter(|id| eligible_ids.contains(id) && !merge_delete_ids.contains(*id))
+            .filter(|id| {
+                eligible_ids.contains(*id)
+                    && !merge_delete_ids.contains(*id)
+                    && seen_in_item.insert(*id)
+            })
             .collect();
         let content = item["merged_content"].as_str().unwrap_or("").trim();
         // A single rewritten entry is not a merge; at least two actionable entries
@@ -682,22 +876,42 @@ fn build_consolidation_merge_entries(
             continue;
         }
 
-        // Lossless merge: model summary first, then every source entry's full
-        // text with its provenance header, so no detail or origin is lost.
+        // Lossless merge: model summary first, then every distinct source
+        // revision's full text with its provenance header, so rotation
+        // archives and edits cannot hide detail or origin.
         let mut note = content.to_string();
-        let original_texts: Vec<String> = ids
-            .iter()
-            .filter_map(|id| originals.get(*id))
-            .filter_map(|entry| {
-                let trimmed = entry.note.trim();
-                (!trimmed.is_empty()).then(|| {
-                    crate::ai::tools::service::memory::format_preserved_source(entry, trimmed)
-                })
-            })
-            .collect();
+        let mut original_texts = Vec::new();
+        let mut merged_tags: FxHashSet<String> = FxHashSet::default();
+        let mut merged_priority = 150u8;
+        for id in &ids {
+            if let Some(revisions) = revisions_by_id.get(*id) {
+                for entry in revisions {
+                    merged_priority =
+                        merged_priority.max(entry.priority.unwrap_or(100));
+                    for tag in &entry.tags {
+                        if !tag.trim().is_empty() {
+                            merged_tags.insert(tag.clone());
+                        }
+                    }
+                    let trimmed = entry.note.trim();
+                    if !trimmed.is_empty() {
+                        original_texts.push(
+                            crate::ai::tools::service::memory::format_preserved_source(
+                                entry, trimmed,
+                            ),
+                        );
+                    }
+                }
+            }
+        }
         if !original_texts.is_empty() {
             note.push_str("\n\n--- 原文保留（合并来源）---\n");
             note.push_str(&original_texts.join("\n\n"));
+        }
+        let mut tags: Vec<String> = merged_tags.into_iter().collect();
+        tags.sort();
+        if !tags.iter().any(|tag| tag == "consolidated") {
+            tags.push("consolidated".to_string());
         }
 
         merged_count += ids.len();
@@ -707,9 +921,9 @@ fn build_consolidation_merge_entries(
             timestamp: chrono::Local::now().to_rfc3339(),
             category: category.into(),
             note,
-            tags: vec!["consolidated".into()],
+            tags,
             source: source.map(str::to_string),
-            priority: Some(150),
+            priority: Some(merged_priority),
             owner_pid: None,
             owner_pgid: None,
             image_path: None,
@@ -726,6 +940,7 @@ async fn consolidate_scope(
     store: &MemoryStore,
     scope: ConsolidationScope,
     candidates: &[&AgentMemoryEntry],
+    revisions_by_id: &FxHashMap<&str, Vec<&AgentMemoryEntry>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::Value;
 
@@ -755,13 +970,6 @@ async fn consolidate_scope(
             "text": preview,
         }));
     }
-
-    // id -> full entry: merges concatenate the source memo's full text into the
-    // new entry so consolidation loses no content.
-    let originals: FxHashMap<&str, &AgentMemoryEntry> = candidates
-        .iter()
-        .filter_map(|entry| entry.id.as_deref().map(|id| (id, *entry)))
-        .collect();
 
     let sys = format!(
         include_str!("prompts/note_curator.md"),
@@ -838,16 +1046,28 @@ async fn consolidate_scope(
         &model,
         &merge_plan,
         &eligible_ids,
-        &originals,
+        revisions_by_id,
     );
 
     // Model output can only affect the current batch's candidate IDs, so memos
-    // and other categories can never delete or merge each other.
-    let mut delete_id_set: FxHashSet<String> = requested_delete_ids
-        .into_iter()
-        .filter(|id| eligible_ids.contains(id))
-        .map(str::to_string)
-        .collect();
+    // and other categories can never delete or merge each other. `delete_ids`
+    // is honored only for exact duplicates whose content remains elsewhere;
+    // unique content can only move through the lossless merge path.
+    let (safe_delete_ids, skipped_delete_count) = filter_safe_duplicate_deletes(
+        candidates,
+        &requested_delete_ids,
+        &eligible_ids,
+        &merge_delete_ids,
+        revisions_by_id,
+    );
+    if skipped_delete_count > 0 {
+        println!(
+            "⚠ [{}] 跳过 {} 个非重复条目的 delete_ids（内容未删除）",
+            scope.label(),
+            skipped_delete_count
+        );
+    }
+    let mut delete_id_set: FxHashSet<String> = safe_delete_ids.into_iter().collect();
     delete_id_set.extend(merge_delete_ids);
 
     if delete_id_set.is_empty() && new_entries.is_empty() {
@@ -880,8 +1100,10 @@ async fn consolidate_scope(
 }
 
 /// Consolidate memos and other knowledge in separate bounded batches.
-/// Exclude protected priorities, missing IDs, and memos with images. Merge
-/// construction retains source text alongside the model summary.
+/// Exclude protected priorities, missing IDs, and image-backed entries. Rotation
+/// copies are collapsed by ID to the newest revision, merges retain every
+/// distinct source revision alongside the model summary, and model `delete_ids`
+/// only remove exact duplicates whose content remains elsewhere.
 ///
 /// Read the main memory file and rotated archives so eligible archived entries
 /// can also be updated through `apply_batch_update`.
@@ -897,6 +1119,7 @@ pub(super) async fn handle_consolidate_knowledge(
         println!("📭 知识库为空，无需整理。");
         return Ok(());
     }
+    let revisions_by_id = consolidation_revisions_by_id(&all_entries);
 
     let mut scopes_with_candidates = 0usize;
     // Memos run first; even if the later non-memo model request fails, the user's
@@ -908,7 +1131,7 @@ pub(super) async fn handle_consolidate_knowledge(
         }
         scopes_with_candidates += 1;
         println!("📚 整理 {}（{} 条）", scope.label(), candidates.len());
-        consolidate_scope(app, &store, scope, &candidates).await?;
+        consolidate_scope(app, &store, scope, &candidates, &revisions_by_id).await?;
     }
 
     if scopes_with_candidates == 0 {
@@ -1463,7 +1686,7 @@ mod tests {
     }
 
     #[test]
-    fn note_search_followup_query_includes_recent_history() {
+    fn note_search_retrieval_query_isolated_from_recent_history() {
         let history = vec![
             Message {
                 role: "assistant".to_string(),
@@ -1484,17 +1707,52 @@ mod tests {
         ];
 
         let query = build_note_search_retrieval_query("再展开第一条", &history);
-        assert!(query.contains("当前问题：再展开第一条"));
-        assert!(query.contains("用户: 帮我找 trait object 的笔记"));
-        assert!(query.contains("助手: 第一条讲的是 trait object 和 dyn 的区别。"));
+        assert_eq!(query, "再展开第一条");
 
-        let user_pos = query
+        let fallback = build_note_search_history_query(&history);
+        assert!(fallback.contains("用户: 帮我找 trait object 的笔记"));
+        assert!(fallback.contains("助手: 第一条讲的是 trait object 和 dyn 的区别。"));
+        let user_pos = fallback
             .find("用户: 帮我找 trait object 的笔记")
             .expect("user context should be present");
-        let assistant_pos = query
+        let assistant_pos = fallback
             .find("助手: 第一条讲的是 trait object 和 dyn 的区别。")
             .expect("assistant context should be present");
         assert!(user_pos < assistant_pos);
+    }
+
+    #[test]
+    fn note_search_filters_low_relevance_single_token_matches() {
+        let entry = AgentMemoryEntry {
+            distilled: None,
+            id: Some("memo".to_string()),
+            timestamp: "2026-07-24T00:00:00Z".to_string(),
+            category: "memo".to_string(),
+            note: "任意 note".to_string(),
+            tags: Vec::new(),
+            source: Some("cli_note".to_string()),
+            priority: Some(150),
+            owner_pid: None,
+            owner_pgid: None,
+            image_path: None,
+            model: None,
+        };
+        let scored = |score: f64, matched_tokens: usize, query_token_count: usize| {
+            crate::ai::tools::service::memory::ScoredMemo {
+                entry: entry.clone(),
+                score,
+                matched_tokens,
+                query_token_count,
+            }
+        };
+        // One shared bigram out of a four-token query is noise, not a hit.
+        assert!(!note_search_candidate_is_relevant(&scored(0.625, 1, 4)));
+        // Three of four query tokens match: handover notes for an unknown project.
+        assert!(note_search_candidate_is_relevant(&scored(1.875, 3, 4)));
+        // Short queries may be answered by one token; phrases always qualify.
+        assert!(note_search_candidate_is_relevant(&scored(1.25, 1, 2)));
+        assert!(note_search_candidate_is_relevant(&scored(3.2, 1, 8)));
+        assert!(!note_search_candidate_is_relevant(&scored(0.0, 0, 4)));
     }
 
     #[test]
@@ -1542,14 +1800,17 @@ mod tests {
             image_path: None,
             model: None,
         };
-        let originals = FxHashMap::from_iter([("id_a", &entry_a), ("id_b", &entry_b)]);
+        let revisions_by_id = FxHashMap::from_iter([
+            ("id_a", vec![&entry_a]),
+            ("id_b", vec![&entry_b]),
+        ]);
         let (delete_ids, merged_count, new_entries) = build_consolidation_merge_entries(
             "memo",
             Some("test"),
             "test-model",
             &merge_plan_refs,
             &eligible_ids,
-            &originals,
+            &revisions_by_id,
         );
 
         assert_eq!(merged_count, 2);
@@ -1595,6 +1856,7 @@ mod tests {
             entry("memo_b", "memo", None),
             entry("memo_image", "memo", Some("/tmp/note.png")),
             entry("knowledge_a", "user_memory", None),
+            entry("knowledge_image", "user_memory", Some("/tmp/knowledge.png")),
         ];
 
         let candidates = consolidation_candidates(&entries, ConsolidationScope::Memo);
@@ -1611,9 +1873,9 @@ mod tests {
             "merged_content": "合并后的 memo"
         })];
         let merge_plan_refs: Vec<&serde_json::Value> = merge_plan.iter().collect();
-        let originals: FxHashMap<&str, &AgentMemoryEntry> = candidates
+        let revisions_by_id: FxHashMap<&str, Vec<&AgentMemoryEntry>> = candidates
             .iter()
-            .filter_map(|entry| entry.id.as_deref().map(|id| (id, *entry)))
+            .filter_map(|entry| entry.id.as_deref().map(|id| (id, vec![*entry])))
             .collect();
         let (delete_ids, merged_count, new_entries) = build_consolidation_merge_entries(
             "memo",
@@ -1621,7 +1883,7 @@ mod tests {
             "test-model",
             &merge_plan_refs,
             &eligible_ids,
-            &originals,
+            &revisions_by_id,
         );
 
         assert_eq!(merged_count, 2);
@@ -1636,6 +1898,153 @@ mod tests {
         assert!(new_entries[0].note.contains("合并后的 memo"));
         assert!(new_entries[0].note.contains("memo_a 内容"));
         assert!(new_entries[0].note.contains("memo_b 内容"));
+
+        let other_candidates =
+            consolidation_candidates(&entries, ConsolidationScope::OtherKnowledge);
+        assert_eq!(other_candidates.len(), 1);
+        assert_eq!(other_candidates[0].id.as_deref(), Some("knowledge_a"));
+    }
+
+    #[test]
+    fn consolidation_candidates_collapse_rotation_revisions() {
+        let entry = |id: &str, note: &str, ts: &str| AgentMemoryEntry {
+            distilled: None,
+            id: Some(id.to_string()),
+            timestamp: ts.to_string(),
+            category: "memo".to_string(),
+            note: note.to_string(),
+            tags: Vec::new(),
+            source: Some("cli_note".to_string()),
+            priority: Some(150),
+            owner_pid: None,
+            owner_pgid: None,
+            image_path: None,
+            model: None,
+        };
+        let entries = vec![
+            entry("same", "旧归档版本", "2026-01-01T00:00:00Z"),
+            entry("same", "当前最新版本", "2026-07-01T00:00:00Z"),
+            entry("other", "另一条", "2026-06-01T00:00:00Z"),
+        ];
+        let candidates = consolidation_candidates(&entries, ConsolidationScope::Memo);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id.as_deref(), Some("same"));
+        assert_eq!(candidates[0].note, "当前最新版本");
+
+        let revisions = consolidation_revisions_by_id(&entries);
+        assert_eq!(revisions.get("same").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn consolidation_merge_preserves_archived_revisions_tags_and_priority() {
+        let entry = |id: &str, note: &str, ts: &str, tags: Vec<&str>, prio: u8| {
+            AgentMemoryEntry {
+                distilled: None,
+                id: Some(id.to_string()),
+                timestamp: ts.to_string(),
+                category: "memo".to_string(),
+                note: note.to_string(),
+                tags: tags.into_iter().map(str::to_string).collect(),
+                source: Some("cli_note".to_string()),
+                priority: Some(prio),
+                owner_pid: None,
+                owner_pgid: None,
+                image_path: None,
+                model: None,
+            }
+        };
+        let latest_a = entry("id_a", "最新步骤", "2026-07-02T00:00:00Z", vec!["ops"], 180);
+        let old_a = entry("id_a", "旧版细节", "2026-07-01T00:00:00Z", vec!["archive"], 150);
+        let b = entry("id_b", "补充说明", "2026-07-01T00:00:00Z", vec!["ops"], 150);
+        let revisions = FxHashMap::from_iter([
+            ("id_a", vec![&latest_a, &old_a]),
+            ("id_b", vec![&b]),
+        ]);
+        let merge_plan = [serde_json::json!({
+            "ids": ["id_a", "id_b"],
+            "merged_content": "摘要"
+        })];
+        let merge_refs: Vec<&serde_json::Value> = merge_plan.iter().collect();
+        let eligible_ids = FxHashSet::from_iter(["id_a", "id_b"].into_iter());
+        let (delete_ids, _, new_entries) = build_consolidation_merge_entries(
+            "memo",
+            Some("cli_note"),
+            "test-model",
+            &merge_refs,
+            &eligible_ids,
+            &revisions,
+        );
+        assert_eq!(delete_ids.len(), 2);
+        assert!(new_entries[0].note.contains("最新步骤"));
+        assert!(new_entries[0].note.contains("旧版细节"));
+        assert!(new_entries[0].note.contains("补充说明"));
+        assert_eq!(new_entries[0].priority, Some(180));
+        assert!(new_entries[0].tags.contains(&"ops".to_string()));
+        assert!(new_entries[0].tags.contains(&"archive".to_string()));
+    }
+
+    #[test]
+    fn consolidation_delete_ids_only_allow_safe_duplicates() {
+        let entry = |id: &str, note: &str, ts: &str| AgentMemoryEntry {
+            distilled: None,
+            id: Some(id.to_string()),
+            timestamp: ts.to_string(),
+            category: "memo".to_string(),
+            note: note.to_string(),
+            tags: Vec::new(),
+            source: Some("cli_note".to_string()),
+            priority: Some(150),
+            owner_pid: None,
+            owner_pgid: None,
+            image_path: None,
+            model: None,
+        };
+        let unique = entry("unique", "不可删除的旧笔记", "2026-01-01T00:00:00Z");
+        let duplicate = entry("dup", "重复内容", "2026-07-02T00:00:00Z");
+        let kept = entry("kept", "重复内容", "2026-07-01T00:00:00Z");
+        let candidates = vec![&unique, &duplicate, &kept];
+        let eligible_ids = FxHashSet::from_iter(["unique", "dup", "kept"].into_iter());
+        let revision_entries = [unique.clone(), duplicate.clone(), kept.clone()];
+        let revisions = consolidation_revisions_by_id(&revision_entries);
+        let merge_delete_ids: FxHashSet<String> = FxHashSet::default();
+
+        let (safe, skipped) = filter_safe_duplicate_deletes(
+            &candidates,
+            &["unique", "dup"],
+            &eligible_ids,
+            &merge_delete_ids,
+            &revisions,
+        );
+        assert_eq!(safe, vec!["dup".to_string()]);
+        assert_eq!(skipped, 1);
+
+        // If every duplicate is requested, one copy must survive.
+        let (safe_all, skipped_all) = filter_safe_duplicate_deletes(
+            &candidates,
+            &["dup", "kept"],
+            &eligible_ids,
+            &merge_delete_ids,
+            &revisions,
+        );
+        assert_eq!(safe_all.len(), 1);
+        assert_eq!(skipped_all, 1);
+
+        // A distinct archived revision makes the ID unsafe to delete wholesale.
+        let old_revision = entry("dup", "旧版不同内容", "2026-01-01T00:00:00Z");
+        let revisions_with_history = FxHashMap::from_iter([
+            ("unique", vec![&unique]),
+            ("dup", vec![&duplicate, &old_revision]),
+            ("kept", vec![&kept]),
+        ]);
+        let (safe_history, skipped_history) = filter_safe_duplicate_deletes(
+            &candidates,
+            &["dup"],
+            &eligible_ids,
+            &merge_delete_ids,
+            &revisions_with_history,
+        );
+        assert!(safe_history.is_empty());
+        assert_eq!(skipped_history, 1);
     }
 }
 

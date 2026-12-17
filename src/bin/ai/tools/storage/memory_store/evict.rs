@@ -3,7 +3,33 @@ use crate::ai::tools::service::memory::{execute_memory_dedup, execute_memory_gc}
 use crate::commonw::configw;
 use serde_json::json;
 use std::ffi::OsStr;
+use std::io::{BufRead, BufReader};
 use std::time::{Duration, SystemTime};
+
+/// Returns true when an archive contains any notebook memo. Such archives must
+/// survive age/count/size cleanup so rotation never discards user-authored notes.
+fn archive_contains_memo_entry(path: &std::path::Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        // Fail closed: an unreadable archive is never treated as safe to delete.
+        return true;
+    };
+    for line in BufReader::new(file).lines() {
+        let Ok(line) = line else {
+            return true;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line)
+            && entry.category == "memo"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl MemoryStore {
     pub(crate) fn rotate_if_exceeds(&self, max_bytes: u64) -> Result<bool, String> {
         let path = self.path().to_path_buf();
@@ -16,8 +42,8 @@ impl MemoryStore {
                 return Ok(false);
             }
 
-            // Archive the complete source while retaining is_permanent_memory entries in the
-            // main file, so default current-file recall keeps durable rules available.
+            // Archive the complete source while retaining retention-protected entries in the
+            // main file, so default current-file recall keeps durable rules and memos available.
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| format!("Failed to read memory file before rotate: {}", e))?;
 
@@ -33,7 +59,7 @@ impl MemoryStore {
                 .collect();
             let permanent: Vec<&AgentMemoryEntry> = entries
                 .iter()
-                .filter(|e| crate::ai::tools::service::memory::is_permanent_memory(e))
+                .filter(|e| crate::ai::tools::service::memory::is_retention_protected(e))
                 .collect();
             let preserved_total = permanent.len();
             let archived_total = entries.len();
@@ -49,7 +75,7 @@ impl MemoryStore {
             std::fs::rename(&path, &new_name)
                 .map_err(|e| format!("Failed to rotate file: {}", e))?;
 
-            // Retain is_permanent_memory entries in the main file in their original order.
+            // Retain retention-protected entries in the main file in their original order.
             let mut head = String::new();
             for entry in &permanent {
                 if let Ok(s) = serde_json::to_string(*entry) {
@@ -147,12 +173,12 @@ impl MemoryStore {
                 return Ok(());
             }
 
-            // Sort key: permanent entries (whitelist: safety/preference/coding_guideline/
+            // Sort key: retention-protected entries (memos, safety/preference/coding_guideline/
             // project_memory/...) always last; the rest by ascending priority then ascending ts.
             // Deletion then cuts the lowest-priority, oldest entries from the front.
             entries.sort_by(|a, b| {
-                let perm_a = crate::ai::tools::service::memory::is_permanent_memory(a);
-                let perm_b = crate::ai::tools::service::memory::is_permanent_memory(b);
+                let perm_a = crate::ai::tools::service::memory::is_retention_protected(a);
+                let perm_b = crate::ai::tools::service::memory::is_retention_protected(b);
                 if perm_a && !perm_b {
                     return std::cmp::Ordering::Greater;
                 }
@@ -171,8 +197,8 @@ impl MemoryStore {
             let mut skipped_permanent = 0usize;
             let mut i = 0usize;
             while i < entries.len() && entries.len() > max_entries {
-                if crate::ai::tools::service::memory::is_permanent_memory(&entries[i]) {
-                    // Permanent entries are always skipped and must not be removed.
+                if crate::ai::tools::service::memory::is_retention_protected(&entries[i]) {
+                    // Retention-protected entries are always skipped and must not be removed.
                     skipped_permanent += 1;
                     i += 1;
                     continue;
@@ -324,7 +350,7 @@ impl MemoryStore {
                 .checked_sub(Duration::from_secs((retain_days as u64) * 86400))
                 .unwrap_or(SystemTime::UNIX_EPOCH);
             for (p, m, _) in archives.clone() {
-                if m < cutoff {
+                if m < cutoff && !archive_contains_memo_entry(&p) {
                     let _ = std::fs::remove_file(&p);
                 }
             }
@@ -347,7 +373,9 @@ impl MemoryStore {
             let to_delete = archives2.len() - keep_last;
             for i in 0..to_delete {
                 let (p, _, _) = &archives2[i];
-                let _ = std::fs::remove_file(p);
+                if !archive_contains_memo_entry(p) {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
 
@@ -361,7 +389,7 @@ impl MemoryStore {
         let mut idx = 0usize;
         while total > max_total_bytes && idx < archives3.len() {
             let (p, _, s) = &archives3[idx];
-            if std::fs::remove_file(p).is_ok() {
+            if !archive_contains_memo_entry(p) && std::fs::remove_file(p).is_ok() {
                 total = total.saturating_sub(*s);
             }
             idx += 1;

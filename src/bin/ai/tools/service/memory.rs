@@ -1,4 +1,5 @@
 use chrono::{DateTime, Local, Utc};
+use rustc_hash::FxHashMap;
 use rust_tools::cw::SkipSet;
 
 use serde_json::Value;
@@ -261,6 +262,13 @@ pub(crate) fn is_permanent_memory(entry: &AgentMemoryEntry) -> bool {
     matches!(entry.category.as_str(), "project_memory")
 }
 
+/// Entries that age/rotation/quota maintenance must never discard automatically.
+/// User-authored notebook memos are durable notes: being old or having been moved
+/// into a rotation archive is not evidence that the content is useless.
+pub(crate) fn is_retention_protected(entry: &AgentMemoryEntry) -> bool {
+    entry.category == "memo" || is_permanent_memory(entry)
+}
+
 fn parse_priority_arg(args: &Value, field: &str) -> Result<Option<u8>, String> {
     match args.get(field).and_then(|value| value.as_u64()) {
         Some(priority) if priority > u8::MAX as u64 => Err("priority out of range".to_string()),
@@ -372,6 +380,8 @@ fn write_memory_entries(
 pub(crate) struct ScoredMemo {
     pub entry: AgentMemoryEntry,
     pub score: f64,
+    pub matched_tokens: usize,
+    pub query_token_count: usize,
 }
 
 /// Searches memo candidate entries by query text and returns structured entries (sorted by relevance).
@@ -419,11 +429,32 @@ pub(crate) fn search_memo_candidates_scored(
         &crate::ai::knowledge::indexing::similarity::tokenize(&qlc),
     );
 
-    let visible: Vec<AgentMemoryEntry> =
-        results.into_iter().filter(|e| viewer.can_see(e)).collect();
+    // Rotation archives and legacy backups retain copies of the same memo id, and
+    // an edited memo may have older revisions archived with that same id. Collapse
+    // them to the newest visible revision so duplicates neither consume result
+    // slots nor make archived revisions look like separate entries.
+    let mut visible: Vec<AgentMemoryEntry> = Vec::new();
+    let mut key_to_index: FxHashMap<String, usize> = FxHashMap::default();
+    for entry in results.into_iter().filter(|e| viewer.can_see(e)) {
+        let key = match entry.id.as_deref().filter(|id| !id.trim().is_empty()) {
+            Some(id) => format!("id:{id}"),
+            None => format!("raw:{}\u{0}{}", entry.timestamp, entry.note),
+        };
+        match key_to_index.get(&key) {
+            Some(&idx) => {
+                if entry.timestamp > visible[idx].timestamp {
+                    visible[idx] = entry;
+                }
+            }
+            None => {
+                key_to_index.insert(key, visible.len());
+                visible.push(entry);
+            }
+        }
+    }
 
     // Score note/tag phrase matches plus expanded-token overlap across note, tags, and source.
-    let lexical = |e: &AgentMemoryEntry| -> f64 {
+    let lexical = |e: &AgentMemoryEntry| -> (f64, usize) {
         let mut score = 0.0_f64;
         if e.note.to_lowercase().contains(&qlc) {
             score += 3.0;
@@ -436,6 +467,7 @@ pub(crate) fn search_memo_candidates_scored(
         // Cannot rely only on contiguous substrings of the whole query: users often add project names or
         // descriptive words to search terms, while old notes cover only part of them. Add score by token coverage,
         // while full phrase hits keep the highest priority.
+        let mut matched_tokens = 0usize;
         if !query_tokens.is_empty() {
             let mut searchable = e.note.to_lowercase();
             if !e.tags.is_empty() {
@@ -453,15 +485,21 @@ pub(crate) fn search_memo_candidates_scored(
                 .iter()
                 .filter(|token| entry_tokens.contains(*token))
                 .count();
+            matched_tokens = overlap;
             score += 2.5 * overlap as f64 / query_tokens.len() as f64;
         }
-        score
+        (score, matched_tokens)
     };
 
     let mut scored: Vec<ScoredMemo> = Vec::with_capacity(visible.len());
     for e in visible {
-        let score = lexical(&e);
-        scored.push(ScoredMemo { entry: e, score });
+        let (score, matched_tokens) = lexical(&e);
+        scored.push(ScoredMemo {
+            entry: e,
+            score,
+            matched_tokens,
+            query_token_count: query_tokens.len(),
+        });
     }
     scored.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
     scored.truncate(limit);
@@ -513,12 +551,12 @@ pub(crate) fn execute_memory_gc(args: &Value) -> Result<String, String> {
         // Separate entries exempt from age filtering.
         let mut permanent: Vec<AgentMemoryEntry> = entries
             .iter()
-            .filter(|e| is_permanent_memory(e))
+            .filter(|e| is_retention_protected(e))
             .cloned()
             .collect();
         let mut deletable: Vec<AgentMemoryEntry> = entries
             .into_iter()
-            .filter(|e| !is_permanent_memory(&e))
+            .filter(|e| !is_retention_protected(&e))
             .collect();
 
         let now = Utc::now();
@@ -559,12 +597,12 @@ pub(crate) fn execute_memory_gc(args: &Value) -> Result<String, String> {
             let all_entries = store.recent(min_keep)?;
             let new_deletable: Vec<AgentMemoryEntry> = all_entries
                 .iter()
-                .filter(|e| !is_permanent_memory(e))
+                .filter(|e| !is_retention_protected(e))
                 .cloned()
                 .collect();
             let new_permanent: Vec<AgentMemoryEntry> = all_entries
                 .iter()
-                .filter(|e| is_permanent_memory(e))
+                .filter(|e| is_retention_protected(e))
                 .cloned()
                 .collect();
             permanent = new_permanent;
@@ -1339,6 +1377,129 @@ mod tests {
 
         cleanup_memory_artifacts(&path);
         let _ = std::fs::remove_file(&archive);
+        unsafe {
+            std::env::remove_var("RUST_TOOLS_MEMORY_FILE");
+        }
+    }
+
+    #[test]
+    fn memo_search_dedups_same_id_across_rotation_archives() {
+        let _guard = env_lock_guard();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rt_notebook_dedup_{ts}.jsonl"));
+        let archive = path.with_extension("jsonl.20260101000000");
+        unsafe {
+            std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path);
+        }
+        let make_memo = |note: &str, ts: &str| AgentMemoryEntry {
+            id: Some("same-id".to_string()),
+            timestamp: ts.to_string(),
+            category: "memo".to_string(),
+            note: note.to_string(),
+            tags: vec![],
+            source: Some("cli_note".to_string()),
+            distilled: None,
+            priority: Some(150),
+            owner_pid: None,
+            owner_pgid: None,
+            image_path: None,
+            model: None,
+        };
+        std::fs::write(
+            &archive,
+            format!(
+                "{}\n",
+                serde_json::to_string(&make_memo(
+                    "Conciliator 交接文档 旧版本",
+                    "2026-01-01T00:00:00Z"
+                ))
+                .unwrap()
+            ),
+        )
+        .unwrap();
+        let store = MemoryStore::from_env_or_config();
+        store
+            .append(&make_memo(
+                "Conciliator 交接文档 最新版本",
+                "2026-02-01T00:00:00Z",
+            ))
+            .unwrap();
+
+        let candidates =
+            search_memo_candidates_scored("conciliator 交接文档", 10, true).unwrap();
+        let same_id: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.entry.id.as_deref() == Some("same-id"))
+            .collect();
+        assert_eq!(same_id.len(), 1);
+        assert_eq!(same_id[0].entry.note, "Conciliator 交接文档 最新版本");
+
+        cleanup_memory_artifacts(&path);
+        let _ = std::fs::remove_file(&archive);
+        unsafe {
+            std::env::remove_var("RUST_TOOLS_MEMORY_FILE");
+        }
+    }
+
+    #[test]
+    fn memory_gc_keeps_old_memos_but_expires_old_cache() {
+        let _guard = env_lock_guard();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rt_notebook_gc_{ts}.jsonl"));
+        unsafe {
+            std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path);
+        }
+        let entry = |category: &str, note: &str, priority: u8| AgentMemoryEntry {
+            id: Some(format!("{category}-id")),
+            timestamp: "2020-01-01T00:00:00Z".to_string(),
+            category: category.to_string(),
+            note: note.to_string(),
+            tags: vec![],
+            source: Some("test".to_string()),
+            distilled: None,
+            priority: Some(priority),
+            owner_pid: None,
+            owner_pgid: None,
+            image_path: None,
+            model: None,
+        };
+        let memo = entry("memo", "很久以前但仍重要的 memo", 150);
+        let cache = entry("tool_cache", "过期缓存", 80);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&memo).unwrap(),
+                serde_json::to_string(&cache).unwrap()
+            ),
+        )
+        .unwrap();
+
+        super::execute_memory_gc(&serde_json::json!({ "max_days": 0, "min_keep": 0 })).unwrap();
+        let remaining: Vec<AgentMemoryEntry> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert!(
+            remaining
+                .iter()
+                .any(|e| e.id.as_deref() == Some("memo-id")),
+            "old memo must survive age-based GC"
+        );
+        assert!(
+            !remaining
+                .iter()
+                .any(|e| e.id.as_deref() == Some("tool_cache-id")),
+            "old tool_cache should still expire"
+        );
+        cleanup_memory_artifacts(&path);
         unsafe {
             std::env::remove_var("RUST_TOOLS_MEMORY_FILE");
         }

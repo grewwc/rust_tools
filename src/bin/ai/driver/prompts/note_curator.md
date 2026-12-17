@@ -5,7 +5,7 @@ You are a knowledge curator. Analyze only the entries in the scope below; every 
 </scope>
 
 Rules:
-- Use only listed IDs; delete only exact duplicates or obsolete entries; merge only related entries; keep useful entries.
+- Use only listed IDs. Never use `delete_ids` for unique, old, or merely obsolete information: it is only applied to exact duplicates whose content remains elsewhere. Use `merge_plan` for related entries; merges preserve the full text of every source entry.
 - Priority>=200 entries are already excluded.
 - {curator_rule}
 

@@ -332,3 +332,108 @@ fn entries_by_category_current_file_ignores_global_archive_search() {
     assert_eq!(current_only.len(), 1);
     assert_eq!(current_only[0].note, "main memo");
 }
+
+#[test]
+fn retention_maintenance_keeps_memo_entries() {
+    let path = unique_path("memo_retention");
+    let mut all = Vec::new();
+    let big = "x".repeat(2048);
+    for i in 0..10 {
+        all.push(entry(
+            "tool_cache",
+            &format!("{big}-{i}"),
+            &format!("2025-01-01T00:00:{i:02}Z"),
+            80,
+        ));
+    }
+    all.push(entry_with_id(
+        "memo_1",
+        "memo",
+        "很久以前但仍重要的交接信息",
+        "2024-01-01T00:00:00Z",
+        150,
+    ));
+    all.push(entry_with_id(
+        "memo_2",
+        "memo",
+        "第二条历史笔记",
+        "2024-01-02T00:00:00Z",
+        150,
+    ));
+    for i in 0..30 {
+        all.push(entry_with_id(
+            &format!("tool_{i}"),
+            "tool_stat",
+            &format!("note-{i}"),
+            "2024-01-03T00:00:00Z",
+            50,
+        ));
+    }
+    write_lines(&path, &all);
+
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    // Quota enforcement must never evict memos just to meet max_entries.
+    store.enforce_max_entries(15, 5).unwrap();
+    let after_quota = read_entries(&path);
+    assert_eq!(
+        after_quota
+            .iter()
+            .filter(|e| e.category == "memo")
+            .count(),
+        2
+    );
+
+    // Rotation keeps memos in the live file instead of moving them only to archives.
+    store.rotate_if_exceeds(1024).unwrap();
+    let after_rotate = read_entries(&path);
+    assert_eq!(
+        after_rotate
+            .iter()
+            .filter(|e| e.category == "memo")
+            .count(),
+        2
+    );
+
+    let _ = std::fs::remove_file(&path);
+    let parent = path.parent().unwrap();
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        let base = path.file_name().unwrap().to_string_lossy().to_string();
+        for item in entries.flatten() {
+            let name = item.file_name().to_string_lossy().to_string();
+            if name.starts_with(&base) {
+                let _ = std::fs::remove_file(item.path());
+            }
+        }
+    }
+}
+
+#[test]
+fn archive_cleanup_keeps_archives_containing_memos() {
+    let path = unique_path("memo_cleanup");
+    write_lines(
+        &path,
+        &[entry("memo", "current", "2026-07-29T00:00:00Z", 150)],
+    );
+    let base = path.file_name().unwrap().to_string_lossy().to_string();
+    let parent = path.parent().unwrap();
+    let memo_archive = parent.join(format!("{base}.20240101000000"));
+    let cache_archive = parent.join(format!("{base}.20240201000000"));
+    write_lines(
+        &memo_archive,
+        &[entry("memo", "历史 memo 必须保留", "2024-01-01T00:00:00Z", 150)],
+    );
+    write_lines(
+        &cache_archive,
+        &[entry("tool_cache", "可丢弃缓存", "2024-02-01T00:00:00Z", 80)],
+    );
+
+    let store = MemoryStore::for_tests_with_path(path.clone());
+    // keep_last=0 and max_bytes=0 force cleanup to consider deleting both archives.
+    store.cleanup_archives(0, 0, 0).unwrap();
+
+    assert!(memo_archive.exists(), "archive containing a memo was deleted");
+    let _ = std::fs::remove_file(&memo_archive);
+    let _ = std::fs::remove_file(&cache_archive);
+    let _ = std::fs::remove_file(&path);
+}

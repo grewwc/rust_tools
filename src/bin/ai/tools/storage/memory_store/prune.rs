@@ -20,6 +20,11 @@ impl MemoryStore {
         let now = chrono::Utc::now();
 
         for entry in entries {
+            // Notebook memos and other durable categories are never pruned for age alone.
+            if crate::ai::tools::service::memory::is_retention_protected(&entry) {
+                continue;
+            }
+
             // Keep every entry with priority >= 200, regardless of age or score.
             if entry.priority.unwrap_or(100) >= 200 {
                 continue;
