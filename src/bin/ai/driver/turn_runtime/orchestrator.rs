@@ -164,8 +164,10 @@ const MAX_RETRYABLE_STREAM_ATTEMPT_SECS: u64 = 60;
 /// Spaced recovery rounds after the fast stream-error ladder is exhausted. Load-related stream
 /// drops usually clear within tens of seconds, so back-to-back resends land inside the fault
 /// window; a bounded number of backed-off rounds recovers the turn without letting a dead
-/// provider hang it forever. The budget is per turn, not per ladder: a later outage in the same
-/// turn reuses the remaining rounds.
+/// provider hang it forever. The budget bounds one stuck stretch, not the whole turn: a
+/// delivered response (final answer or tool call) resets it, so a later outage in the same
+/// turn gets the same bounded budget instead of an exhausted one. Failed or partial
+/// executions (empty response, truncation, timeout, wrap-up) keep consuming the stretch.
 const MAX_STREAM_RECOVERY_ROUNDS: usize = 3;
 const STREAM_RECOVERY_BACKOFF_BASE_SECS: u64 = 5;
 const STREAM_RECOVERY_BACKOFF_MAX_SECS: u64 = 45;
@@ -375,7 +377,9 @@ struct TurnRetryState {
     consecutive_empty_responses: usize,
     consecutive_truncations: usize,
     consecutive_stream_errors: usize,
-    /// Spaced recovery rounds consumed after the fast stream-error ladder was exhausted.
+    /// Spaced recovery rounds consumed in the current stuck stretch. Reset only when a model
+    /// response is delivered (final answer or tool call), not on every non-truncated iteration:
+    /// an EmptyResponse or a timeout wrap-up is not a recovery.
     stream_recovery_rounds: usize,
     consecutive_provider_control_leaks: usize,
     /// Consecutive degenerate-repetition stops (reasoning/content loop) in this turn. Separate
@@ -413,6 +417,25 @@ impl TurnRetryState {
         app.cli.reasoning_effort_override = self.saved_effort_override;
         app.cli.thinking_disabled_override = self.saved_thinking_disabled;
         app.cli.max_tokens_override = self.saved_max_tokens_override;
+    }
+
+    /// Reset the consecutive-failure counters after a non-truncated iteration completes.
+    fn note_normal_iteration(&mut self) {
+        self.consecutive_truncations = 0;
+        self.consecutive_stream_errors = 0;
+        self.consecutive_provider_control_leaks = 0;
+        self.consecutive_corrupted_reasoning = 0;
+    }
+
+    /// Reset the spaced stream-recovery budget when the execution actually delivered a
+    /// model response. Failed or partial executions keep consuming the current stretch.
+    fn note_iteration_execution(&mut self, execution: &IterationExecution) {
+        if matches!(
+            execution,
+            IterationExecution::FinalResponse(_) | IterationExecution::ToolCall(_)
+        ) {
+            self.stream_recovery_rounds = 0;
+        }
     }
 }
 
@@ -3146,6 +3169,11 @@ async fn run_turn_body_round(
         // the iteration layer. Spend one no-tool wrap-up round on the evidence
         // already collected; if that round also expires, report the partial text
         // instead of issuing another request.
+        // A delivered response ends the current stuck stretch and restores the spaced
+        // stream-recovery budget. Record before the timeout wrap-up conversion below can
+        // turn a RequestDeadlineExceeded partial into a FinalResponse: timeout text is not
+        // a delivered response and keeps the stretch's budget.
+        retry.note_iteration_execution(&execution);
         let execution = match execution {
             IterationExecution::RequestDeadlineExceeded(partial) => {
                 if force_final_response {
@@ -3154,11 +3182,12 @@ async fn run_turn_body_round(
                         // A cut-short audit may still have published AUDIT_CHECKPOINT
                         // records. Republish them as explicitly unverified partial
                         // evidence instead of discarding the whole run.
-                        partial.assistant_text = crate::ai::driver::audit_recovery::request_budget_recovery_text(
-                            app.current_agent.as_str(),
-                            &messages,
-                        )
-                        .unwrap_or_else(|| SUBAGENT_REQUEST_BUDGET_EMPTY_RESULT.to_string());
+                        partial.assistant_text =
+                            crate::ai::driver::audit_recovery::request_budget_recovery_text(
+                                app.current_agent.as_str(),
+                                &messages,
+                            )
+                            .unwrap_or_else(|| SUBAGENT_REQUEST_BUDGET_EMPTY_RESULT.to_string());
                     }
                     IterationExecution::FinalResponse(partial)
                 } else {
@@ -3517,7 +3546,7 @@ async fn run_turn_body_round(
                         // The fast ladder is exhausted (too many consecutive drops, or one
                         // attempt already spent too long without producing any progress). Load spikes outlast
                         // back-to-back resends, so wait and restart the ladder instead of
-                        // ending the turn; the per-turn recovery budget bounds this.
+                        // ending the turn; the recovery budget bounds one stuck stretch.
                         retry.stream_recovery_rounds += 1;
                         let backoff = stream_recovery_backoff(retry.stream_recovery_rounds);
                         crate::ai::driver::print::print_tool_note_line(
@@ -3790,10 +3819,7 @@ async fn run_turn_body_round(
                     break 'turn Ok(None);
                 }
             } else {
-                retry.consecutive_truncations = 0;
-                retry.consecutive_stream_errors = 0;
-                retry.consecutive_provider_control_leaks = 0;
-                retry.consecutive_corrupted_reasoning = 0;
+                retry.note_normal_iteration();
                 // Not a truncation: restore the max_tokens downgraded due to zero output.
                 if retry.max_tokens_downgraded {
                     app.cli.max_tokens_override = retry.saved_max_tokens_override;

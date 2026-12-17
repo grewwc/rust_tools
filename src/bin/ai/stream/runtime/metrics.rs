@@ -40,6 +40,13 @@ pub(super) const STREAM_TOOL_ARGS_ABSOLUTE_TIMEOUT_SECS: u64 = 45 * 60;
 /// to preserve, so the retry may start earlier than a post-progress stall. It is still wide enough for a gateway that
 /// queues the request before it starts generating — a slow first byte is not a dead connection.
 pub(super) const STREAM_FIRST_CHUNK_TIMEOUT_SECS: u64 = 180;
+/// Minimum sustained estimated reasoning-activity rate (tokens per second) that
+/// lets hidden reasoning extend the idle watchdog without deliverable output.
+/// Below this floor — e.g. one token per 30s on a stream that has delivered
+/// nothing else — the stream is treated as stalled at the normal silence bound
+/// so the attempt can retry. Healthy reasoning streams run far above it
+/// (observed gateways stream ~500 reasoning tokens every 10-13s, ~40 tok/s).
+pub(super) const MIN_REASONING_ACTIVITY_TOKENS_PER_SEC: u64 = 1;
 /// Default visible-window height for `thinking` in the terminal. Only affects display, not reasoning accumulation.
 /// Streaming shows the most recent N lines (default 2); when thinking ends, `finalize_fold` forces a pure-summary
 /// fold (redraws with a 0-line window) so conclusions/questions restated at the tail of thinking are not shown twice

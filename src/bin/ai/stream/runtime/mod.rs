@@ -122,6 +122,11 @@ use crate::ai::stream::state;
 struct StreamPayloadOutcome {
     should_stop: bool,
     meaningful_progress: bool,
+    /// True when the payload contributed progress other than hidden reasoning
+    /// (visible content, finish/control markers, tool activity). The watchdog
+    /// refreshes such progress unconditionally; reasoning-only progress is gated
+    /// on `MIN_REASONING_ACTIVITY_TOKENS_PER_SEC`.
+    non_reasoning_progress: bool,
 }
 
 impl StreamPayloadOutcome {
@@ -129,6 +134,7 @@ impl StreamPayloadOutcome {
         Self {
             should_stop: true,
             meaningful_progress: false,
+            non_reasoning_progress: false,
         }
     }
 
@@ -136,6 +142,7 @@ impl StreamPayloadOutcome {
         Self {
             should_stop: true,
             meaningful_progress: true,
+            non_reasoning_progress: true,
         }
     }
 
@@ -143,6 +150,7 @@ impl StreamPayloadOutcome {
         Self {
             should_stop: false,
             meaningful_progress: false,
+            non_reasoning_progress: false,
         }
     }
 }
@@ -185,6 +193,48 @@ fn should_refresh_stream_progress(
         && (assistant_chars_before == 0
             || assistant_chars_after > assistant_chars_before
             || has_tool_calls)
+}
+
+/// Whether estimated reasoning activity since the last watchdog refresh sustains
+/// the minimum token rate. Hidden reasoning below the floor (for example one token
+/// per 30s) must not keep the stream parked: it falls back to the normal silence
+/// bound so the attempt retries instead of waiting indefinitely on a trickle.
+fn reasoning_activity_rate_meets_floor(milli_tokens: u64, elapsed: Duration) -> bool {
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    milli_tokens >= elapsed_ms.saturating_mul(MIN_REASONING_ACTIVITY_TOKENS_PER_SEC)
+}
+
+/// Whether one processed stream step should extend the idle watchdog.
+///
+/// Deliverable progress and provider control/non-reasoning progress refresh the timer
+/// immediately (as before). A step whose only progress is hidden reasoning (rendered
+/// reasoning-text deltas or captured reasoning items) refreshes only when the estimated
+/// reasoning activity since the previous refresh meets the minimum token rate, so a
+/// healthy slow-thinking stream keeps running while a token every 30s does not keep
+/// the attempt parked.
+fn should_extend_watchdog(
+    meaningful_progress: bool,
+    non_reasoning_progress: bool,
+    deliverable_progress: bool,
+    reasoning_progress: bool,
+    assistant_chars_before: usize,
+    assistant_chars_after: usize,
+    has_tool_calls: bool,
+    reasoning_milli_since_refresh: u64,
+    since_refresh: Duration,
+) -> bool {
+    let progressed = should_refresh_stream_progress(
+        meaningful_progress || reasoning_progress,
+        assistant_chars_before,
+        assistant_chars_after,
+        has_tool_calls,
+    );
+    if !progressed {
+        return false;
+    }
+    let reasoning_only = reasoning_progress && !deliverable_progress && !non_reasoning_progress;
+    !reasoning_only
+        || reasoning_activity_rate_meets_floor(reasoning_milli_since_refresh, since_refresh)
 }
 
 fn initial_stream_processing_state(app: &App) -> StreamProcessingState {
@@ -252,6 +302,8 @@ pub(super) async fn stream_response(
     }
 
     let mut last_meaningful_progress_at = Instant::now();
+    let mut reasoning_activity_milli = state.content.reasoning_activity_milli_tokens();
+    let mut reasoning_milli_at_refresh = reasoning_activity_milli;
     let mut idle_timeout_secs = None;
     let mut tool_args_open_at = None;
     let mut tool_args_absolute_open_at = None;
@@ -357,25 +409,34 @@ pub(super) async fn stream_response(
             }
         };
 
-        if note_deliverable_progress(
-            &mut state,
-            assistant_chars_before,
-            tool_arg_bytes_before,
-        ) {
+        let deliverable_progress =
+            note_deliverable_progress(&mut state, assistant_chars_before, tool_arg_bytes_before);
+        if deliverable_progress {
             *attempt_progress = true;
         }
+
+        let reasoning_milli_now = state.content.reasoning_activity_milli_tokens();
+        let reasoning_progress = reasoning_milli_now > reasoning_activity_milli;
+        reasoning_activity_milli = reasoning_milli_now;
 
         match step {
             StreamChunkStep::Continue {
                 meaningful_progress,
+                non_reasoning_progress,
             } => {
-                if should_refresh_stream_progress(
+                if should_extend_watchdog(
                     meaningful_progress,
+                    non_reasoning_progress,
+                    deliverable_progress,
+                    reasoning_progress,
                     assistant_chars_before,
                     state.content.assistant_text.len(),
                     !state.content.tool_calls_map.is_empty(),
+                    reasoning_milli_now.saturating_sub(reasoning_milli_at_refresh),
+                    last_meaningful_progress_at.elapsed(),
                 ) {
                     last_meaningful_progress_at = Instant::now();
+                    reasoning_milli_at_refresh = reasoning_milli_now;
                 }
             }
             StreamChunkStep::Stop => break,
@@ -607,6 +668,7 @@ async fn process_chunk_result<T: AsRef<[u8]>>(
             } else {
                 Ok(StreamChunkStep::Continue {
                     meaningful_progress: false,
+                    non_reasoning_progress: false,
                 })
             }
         }
@@ -625,9 +687,11 @@ async fn consume_pending_complete_lines(
     let lines = framing::take_complete_lines(&mut state.framing);
     let mut should_stop = false;
     let mut meaningful_progress = false;
+    let mut non_reasoning_progress = false;
     for line in lines {
         let outcome = process_stream_line(app, current_history, markers, state, adapter, &line)?;
         meaningful_progress |= outcome.meaningful_progress;
+        non_reasoning_progress |= outcome.non_reasoning_progress;
         if outcome.should_stop {
             should_stop = true;
             break;
@@ -638,6 +702,7 @@ async fn consume_pending_complete_lines(
     } else {
         StreamChunkStep::Continue {
             meaningful_progress,
+            non_reasoning_progress,
         }
     })
 }
@@ -1832,6 +1897,7 @@ fn process_stream_payload(
                 crate::ai::history::compress::dedup_reasoning_items_by_id(
                     &mut state.content.reasoning_items,
                 );
+                state.content.refresh_reasoning_item_milli_tokens();
             }
             // The lifecycle projects only the active thinking boundary; hidden reasoning remains
             // unpersisted. It must not refresh the meaningful-progress timer, or repeated hidden
@@ -1916,6 +1982,7 @@ fn process_stream_payload(
         return Ok(StreamPayloadOutcome {
             should_stop: false,
             meaningful_progress: saw_finish_reason,
+            non_reasoning_progress: saw_finish_reason,
         });
     }
 
@@ -2078,11 +2145,11 @@ fn process_stream_payload(
     internal_tool_call_events.extend(recovered_inline_events);
     let (saw_hallucinated_marker, internal_tool_progress) =
         process_internal_tool_calls(app, markers, state, internal_tool_call_events);
-    let mut meaningful_progress = content_channel_progress
-        || reasoning_progress
+    let mut non_reasoning_progress = content_channel_progress
         || saw_finish_reason
         || external_tool_progress
         || internal_tool_progress;
+    let mut meaningful_progress = non_reasoning_progress || reasoning_progress;
     if saw_hallucinated_marker {
         // The model acts out "tool call → tool result" in visible body, emitting internal protocol markers that the system
         // never generates (`<function_results>` etc.). The streamer already strips the whole block; here we stop the stream and
@@ -2129,6 +2196,7 @@ fn process_stream_payload(
         return Ok(StreamPayloadOutcome {
             should_stop: false,
             meaningful_progress,
+            non_reasoning_progress,
         });
     }
     for event in events {
@@ -2164,7 +2232,9 @@ fn process_stream_payload(
                 }
                 let assistant_len_before = state.content.assistant_text.len();
                 commit_visible_content(app, current_history, markers, state, content)?;
-                meaningful_progress |= state.content.assistant_text.len() > assistant_len_before;
+                let appended = state.content.assistant_text.len() > assistant_len_before;
+                meaningful_progress |= appended;
+                non_reasoning_progress |= appended;
 
                 // Symmetric to the reasoning path: the model can also degenerate into verbatim repetition of one phrase in the
                 // **visible output** (the incident was assistant content repeating one phrase verbatim until it filled the
@@ -2202,5 +2272,6 @@ fn process_stream_payload(
     Ok(StreamPayloadOutcome {
         should_stop: false,
         meaningful_progress,
+        non_reasoning_progress,
     })
 }

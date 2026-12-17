@@ -497,6 +497,7 @@ async fn process_chunk_result_marks_empty_sse_as_no_meaningful_progress() {
     match empty_step {
         StreamChunkStep::Continue {
             meaningful_progress,
+            ..
         } => assert!(!meaningful_progress),
         _ => panic!("empty SSE should keep streaming without refreshing watchdog"),
     }
@@ -516,6 +517,7 @@ async fn process_chunk_result_marks_empty_sse_as_no_meaningful_progress() {
     match content_step {
         StreamChunkStep::Continue {
             meaningful_progress,
+            ..
         } => assert!(meaningful_progress),
         _ => panic!("content SSE should keep streaming and refresh watchdog"),
     }
@@ -1020,4 +1022,156 @@ fn provider_control_leak_chunked_delivery_matches_single_shot() {
             "20-byte-fragment verdict must match single-shot"
         );
     }
+}
+
+#[test]
+fn reasoning_activity_rate_floor_accepts_steady_thinking_and_rejects_trickle() {
+    use std::time::Duration;
+
+    // Observed healthy reasoning: ~500 tokens every 12s (~40 tok/s) extends.
+    assert!(reasoning_activity_rate_meets_floor(
+        500_000,
+        Duration::from_secs(12)
+    ));
+    // One token per 30s is a trickle: it must not keep the attempt parked.
+    assert!(!reasoning_activity_rate_meets_floor(
+        1_000,
+        Duration::from_secs(30)
+    ));
+    // Boundary: exactly 1 token/s passes; anything slower fails.
+    assert!(reasoning_activity_rate_meets_floor(
+        1_000,
+        Duration::from_secs(1)
+    ));
+    assert!(!reasoning_activity_rate_meets_floor(
+        999,
+        Duration::from_secs(1)
+    ));
+    assert!(reasoning_activity_rate_meets_floor(0, Duration::ZERO));
+}
+
+#[test]
+fn watchdog_extends_on_deliverable_progress_or_rate_qualified_reasoning() {
+    use std::time::Duration;
+
+    // Deliverable or control progress refreshes regardless of the rate window.
+    assert!(should_extend_watchdog(
+        true,
+        true,
+        true,
+        false,
+        5,
+        6,
+        false,
+        0,
+        Duration::from_secs(30)
+    ));
+    // Reasoning-only before visible output: steady thinking extends, a trickle does not.
+    assert!(should_extend_watchdog(
+        true,
+        false,
+        false,
+        true,
+        0,
+        0,
+        false,
+        500_000,
+        Duration::from_secs(12)
+    ));
+    assert!(!should_extend_watchdog(
+        true,
+        false,
+        false,
+        true,
+        0,
+        0,
+        false,
+        1_000,
+        Duration::from_secs(30)
+    ));
+    // Encrypted reasoning items carry no meaningful_progress flag; their activity
+    // still reaches the watchdog through `reasoning_progress`.
+    assert!(should_extend_watchdog(
+        false,
+        false,
+        false,
+        true,
+        0,
+        0,
+        false,
+        500_000,
+        Duration::from_secs(12)
+    ));
+    assert!(!should_extend_watchdog(
+        false,
+        false,
+        false,
+        true,
+        0,
+        0,
+        false,
+        1_000,
+        Duration::from_secs(30)
+    ));
+    // After visible text exists, reasoning-only steps without text growth or tool
+    // calls keep the existing eligibility gate (no extension).
+    assert!(!should_extend_watchdog(
+        false,
+        false,
+        false,
+        true,
+        5,
+        5,
+        false,
+        500_000,
+        Duration::from_secs(12)
+    ));
+}
+
+#[test]
+fn encrypted_reasoning_item_accumulates_rate_activity_tokens() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let encrypted = "A".repeat(8_000);
+    let payload = format!(
+        r#"{{"type":"response.output_item.done","item":{{"id":"rs_1","type":"reasoning","status":"completed","content":[],"encrypted_content":"{encrypted}"}}}}"#
+    );
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        Some("response.output_item.done"),
+        &payload,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!outcome.meaningful_progress);
+    assert_eq!(state.content.reasoning_items.len(), 1);
+    // 8000 encrypted chars / 16 chars-per-token = 500 tokens = 500_000 millitokens.
+    assert_eq!(state.content.reasoning_activity_milli_tokens(), 500_000);
+}
+
+#[test]
+fn reasoning_text_delta_contributes_activity_tokens() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        Some("response.reasoning_summary_text.delta"),
+        r#"{"delta":"thinking step"}"#,
+    )
+    .unwrap();
+    assert!(outcome.meaningful_progress);
+    // 13 ASCII chars * 250 millitokens per char (4 chars/token).
+    assert_eq!(state.content.reasoning_activity_milli_tokens(), 13 * 250);
 }

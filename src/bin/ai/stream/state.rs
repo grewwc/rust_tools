@@ -555,6 +555,13 @@ pub(super) struct StreamContentState {
     /// turn (including encrypted_content). Only used for same-turn tool-chain
     /// replay; never persisted to history.
     pub(super) reasoning_items: Vec<serde_json::Value>,
+    /// Cumulative estimated millitokens (1/1000 token) of reasoning activity seen on
+    /// this stream: rendered reasoning-text deltas plus captured reasoning items. The
+    /// idle watchdog extends the wait for hidden reasoning only while this grows at
+    /// or above `MIN_REASONING_ACTIVITY_TOKENS_PER_SEC`, so a trickle cannot keep an
+    /// otherwise dead stream open forever.
+    pub(super) reasoning_delta_milli_tokens: u64,
+    pub(super) reasoning_item_milli_tokens: u64,
     /// Output items the provider declared open (`response.output_item.added`) and has not closed
     /// yet, of any kind: a reasoning item while the model thinks (this wire streams no content for
     /// the thinking itself) or a `function_call` item while that call's argument payload is
@@ -633,6 +640,8 @@ impl StreamContentState {
             provider_control_leak: ProviderControlLeakScanner::new(),
             reasoning_corruption: ReasoningCorruptionScanner::new(),
             reasoning_items: Vec::new(),
+            reasoning_delta_milli_tokens: 0,
+            reasoning_item_milli_tokens: 0,
             open_output_items: 0,
             hidden_meta_parse: HiddenMetaParseState::default(),
             internal_tool_call_idx: 0,
@@ -664,7 +673,30 @@ impl StreamContentState {
         if !text.is_empty() {
             self.mark_reasoning_started();
             self.live_reasoning_tokens = self.reasoning_token_estimate.observe(text);
+            self.reasoning_delta_milli_tokens = self
+                .reasoning_delta_milli_tokens
+                .saturating_add(reasoning_text_milli_tokens(text));
         }
+    }
+
+    /// Estimated reasoning activity in millitokens (1/1000 token): rendered reasoning
+    /// text deltas plus captured reasoning output items.
+    pub(super) fn reasoning_activity_milli_tokens(&self) -> u64 {
+        self.reasoning_delta_milli_tokens
+            .saturating_add(self.reasoning_item_milli_tokens)
+    }
+
+    /// Recompute captured reasoning items' estimated activity after a capture or dedup.
+    /// Runs only on reasoning item lifecycle events, not on every chunk.
+    pub(super) fn refresh_reasoning_item_milli_tokens(&mut self) {
+        // When the stream already rendered reasoning text deltas, that text was counted
+        // already; a captured item repeating the same text must not count twice.
+        let count_plaintext = !self.saw_reasoning_output;
+        self.reasoning_item_milli_tokens = self
+            .reasoning_items
+            .iter()
+            .map(|item| reasoning_item_milli_tokens(item, count_plaintext))
+            .sum();
     }
 
     pub(super) fn count_output_delta(&mut self, text: &str) {
@@ -707,9 +739,61 @@ pub(super) struct HiddenMetaParseState {
 }
 
 pub(super) enum StreamChunkStep {
-    Continue { meaningful_progress: bool },
+    Continue {
+        meaningful_progress: bool,
+        /// Progress beyond hidden reasoning (visible content, finish/control markers,
+        /// tool activity). The watchdog refreshes it unconditionally; reasoning-only
+        /// progress is gated on `MIN_REASONING_ACTIVITY_TOKENS_PER_SEC`.
+        non_reasoning_progress: bool,
+    },
     Stop,
     Return(StreamResult),
+}
+
+/// Estimated millitokens (1/1000 token) of one text fragment, matching the
+/// character classes of `StreamTokenEstimate` without its per-chunk rounding step
+/// (ASCII ~4 chars/token, non-ASCII ~1 token/char).
+fn reasoning_text_milli_tokens(text: &str) -> u64 {
+    text.chars()
+        .map(|ch| if ch.is_ascii() { 250 } else { 1000 })
+        .sum()
+}
+
+/// Observed encrypted reasoning items run about 17 base64 chars per reported
+/// reasoning token (80 KB of payload ~ 4.7k reasoning tokens). 16 gives a simple
+/// integer estimate of the tokens hidden in an encrypted item, whose plaintext
+/// length is not observable on this wire.
+const ENCRYPTED_REASONING_CHARS_PER_TOKEN: usize = 16;
+
+/// Estimated millitokens of one captured reasoning output item: its encrypted
+/// payload size plus, unless the stream already counted reasoning text deltas,
+/// any plaintext `content` / `summary` text the item carries.
+fn reasoning_item_milli_tokens(item: &serde_json::Value, count_plaintext: bool) -> u64 {
+    let mut milli = 0u64;
+    if let Some(encrypted) = item
+        .get("encrypted_content")
+        .and_then(serde_json::Value::as_str)
+    {
+        milli = milli.saturating_add(
+            (encrypted.len() as u64).saturating_mul(1000)
+                / ENCRYPTED_REASONING_CHARS_PER_TOKEN as u64,
+        );
+    }
+    if count_plaintext {
+        for field in ["content", "summary"] {
+            for part in item
+                .get(field)
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+                    milli = milli.saturating_add(reasoning_text_milli_tokens(text));
+                }
+            }
+        }
+    }
+    milli
 }
 
 #[derive(Default)]

@@ -101,6 +101,73 @@ fn stream_recovery_backoff_is_spaced_and_bounded() {
 }
 
 #[test]
+fn normal_iteration_resets_failure_counters_but_keeps_recovery_budget() {
+    let mut retry = TurnRetryState {
+        consecutive_empty_responses: 2,
+        consecutive_truncations: 1,
+        consecutive_stream_errors: 2,
+        stream_recovery_rounds: MAX_STREAM_RECOVERY_ROUNDS,
+        consecutive_provider_control_leaks: 1,
+        consecutive_degenerate_repetitions: 2,
+        consecutive_corrupted_reasoning: 1,
+        saved_effort_override: None,
+        saved_thinking_disabled: false,
+        saved_max_tokens_override: None,
+        max_tokens_downgraded: true,
+    };
+    retry.note_normal_iteration();
+    // A non-truncated iteration alone is not a recovery: an EmptyResponse also reaches
+    // `note_normal_iteration`, so the stuck stretch's recovery budget must survive it.
+    assert_eq!(retry.stream_recovery_rounds, MAX_STREAM_RECOVERY_ROUNDS);
+    assert_eq!(retry.consecutive_stream_errors, 0);
+    assert_eq!(retry.consecutive_truncations, 0);
+    assert_eq!(retry.consecutive_provider_control_leaks, 0);
+    assert_eq!(retry.consecutive_corrupted_reasoning, 0);
+    // Counters outside the normal-iteration reset keep their values.
+    assert_eq!(retry.consecutive_empty_responses, 2);
+    assert_eq!(retry.consecutive_degenerate_repetitions, 2);
+    assert!(retry.max_tokens_downgraded);
+}
+
+#[test]
+fn delivered_response_resets_stream_recovery_budget() {
+    let mut retry = TurnRetryState {
+        consecutive_empty_responses: 0,
+        consecutive_truncations: 0,
+        consecutive_stream_errors: 0,
+        stream_recovery_rounds: MAX_STREAM_RECOVERY_ROUNDS,
+        consecutive_provider_control_leaks: 0,
+        consecutive_degenerate_repetitions: 0,
+        consecutive_corrupted_reasoning: 0,
+        saved_effort_override: None,
+        saved_thinking_disabled: false,
+        saved_max_tokens_override: None,
+        max_tokens_downgraded: false,
+    };
+    // Failed/partial executions do not deliver a response and keep the stretch's budget.
+    for execution in [
+        IterationExecution::EmptyResponse,
+        IterationExecution::WrapUpFinal,
+        IterationExecution::Truncated(Default::default()),
+    ] {
+        retry.stream_recovery_rounds = MAX_STREAM_RECOVERY_ROUNDS;
+        retry.note_iteration_execution(&execution);
+        assert_eq!(retry.stream_recovery_rounds, MAX_STREAM_RECOVERY_ROUNDS);
+    }
+    // A delivered final answer or tool call closes the stuck stretch and restores the budget.
+    retry.note_iteration_execution(&IterationExecution::FinalResponse(Default::default()));
+    assert_eq!(retry.stream_recovery_rounds, 0);
+    retry.stream_recovery_rounds = MAX_STREAM_RECOVERY_ROUNDS;
+    retry.note_iteration_execution(&IterationExecution::ToolCall(
+        super::super::types::ToolCallExecution {
+            stream_result: Default::default(),
+            allowed_tool_names: Default::default(),
+        },
+    ));
+    assert_eq!(retry.stream_recovery_rounds, 0);
+}
+
+#[test]
 fn record_turn_tool_uses_only_reads_the_current_turn() {
     let user = crate::ai::history::Message {
         role: "user".to_string(),
@@ -4057,8 +4124,7 @@ fn target_rescan_ignores_piped_range_reads_in_one_round() {
 
     // Two ranged reads of the same file in one round are not top rescans;
     // counting each tool call as a full re-read caused an immediate hard stop.
-    let mut assistant =
-        pb_execute_command_msg("nl -ba /tmp/a.txt | sed -n '560,660p'", "range-1");
+    let mut assistant = pb_execute_command_msg("nl -ba /tmp/a.txt | sed -n '560,660p'", "range-1");
     assistant
         .tool_calls
         .as_mut()
