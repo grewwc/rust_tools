@@ -3174,19 +3174,35 @@ async function api(path, opts) {
   // remember the header (missing it once means a bare 401 with no token
   // reaching the server, which looks identical to "wrong token").
   opts = opts || {};
-  opts.headers = Object.assign(headers(!!opts.body), opts.headers || {});
-  const res = await fetch(store.base + path, opts);
-  if (!res.ok) {
-    let body;
-    try { body = await res.json(); } catch (_) {}
-    const message = [body?.message, body?.error, res.statusText].find((text) => typeof text === "string" && text.trim());
-    const error = new Error(res.status + " " + (message || "Request failed."));
-    error.status = res.status;
-    if (typeof body?.code === "string") error.code = body.code;
-    if (typeof body?.reason === "string") error.reason = body.reason;
-    throw error;
+  // Bounded requests release callers that hold a composer lock: a socket
+  // stalled before response headers must not leave sendBusy latched forever.
+  const timeoutMs = Number(opts.timeoutMs) || 0;
+  let abortTimer = null;
+  if (timeoutMs > 0) {
+    const controller = new AbortController();
+    opts = { ...opts, signal: controller.signal };
+    abortTimer = setTimeout(() => controller.abort(), timeoutMs);
   }
-  return res;
+  opts.headers = Object.assign(headers(!!opts.body), opts.headers || {});
+  try {
+    const res = await fetch(store.base + path, opts);
+    if (!res.ok) {
+      let body;
+      try { body = await res.json(); } catch (_) {}
+      const message = [body?.message, body?.error, res.statusText].find((text) => typeof text === "string" && text.trim());
+      const error = new Error(res.status + " " + (message || "Request failed."));
+      error.status = res.status;
+      if (typeof body?.code === "string") error.code = body.code;
+      if (typeof body?.reason === "string") error.reason = body.reason;
+      throw error;
+    }
+    return res;
+  } catch (error) {
+    if (abortTimer !== null && error?.name === "AbortError") throw new Error(path + " request timed out");
+    throw error;
+  } finally {
+    if (abortTimer !== null) clearTimeout(abortTimer);
+  }
 }
 const NETWORK_READ_TIMEOUT_MS = 5000;
 const INFO_RETRY_MS = 10000;
@@ -9964,6 +9980,8 @@ function executionGroupsFor(parent, stored = false) {
   };
   // An empty turn has no record even before sync marks it for layout.
   const hiddenRow = (node) => node.hidden || (node.classList.contains("turn") && !node.children.length);
+  const activeSubagentProgress = (node) => node.dataset?.subagents === "true"
+    && node._taskResult?.busy === true && node._executionSettled !== "true";
   const previousRow = (node) => {
     let previous = node.previousElementSibling;
     while (previous && hiddenRow(previous)) previous = previous.previousElementSibling;
@@ -10026,29 +10044,23 @@ function executionGroupsFor(parent, stored = false) {
   // Re-resolve it on every sync; a rebuilt prefix must never be addressed
   // through a stale node.
   const adjacentGroup = () => {
-    let box = previousRow(parent);
-    // A stored group can sit inside a wrapper. Use its final visible row
-    // so a reply below the group still separates it from the live turn.
-    if (box?.classList.contains("turn") && box.dataset.canonicalKey !== undefined) {
-      box = Array.from(box.children).findLast((node) => !hiddenRow(node));
+    const skipProgress = (node) => activeSubagentProgress(node) && (parent._canContinuePastProgress?.(node) ?? true);
+    for (let row = previousRow(parent); row; row = previousRow(row)) {
+      // A canonical wrapper can hold an active panel after the stored run.
+      // The panel stays visible while the replay continues that run.
+      const box = row.classList.contains("turn") && row.dataset.canonicalKey !== undefined
+        ? Array.from(row.children).findLast((node) => !hiddenRow(node) && !skipProgress(node))
+        : row;
+      if (!box || skipProgress(box)) continue;
+      const body = box.classList.contains("execution-group") ? box.querySelector(".execution-items") : null;
+      return body?.children.length ? { box, body } : null;
     }
-    const body = box?.classList.contains("execution-group") ? box.querySelector(".execution-items") : null;
-    return body?.children.length ? { box, body } : null;
+    return null;
   };
-  const sync = (latestProgress = null, syncOtherScope = true) => {
-    if (typeof diagRecordLayout === "function") diagRecordLayout("pre-sync");
-    if (!current()) return;
-    const root = $("msgs");
-    const live = !stored && parent.parentNode === root && (parent.classList.contains("recovered")
-      || (parent.classList.contains("turn") && parent.dataset.canonicalKey === undefined));
-    if (live && syncOtherScope) root._executionGroups?.refreshTurn?.(parent);
-    const target = live ? adjacentGroup() : null;
-    if (continuation && target?.box !== continuation.box) restore();
-    const priorTarget = continuation?.box || null;
-    const units = [];
+  const executionUnits = () => {
     // Borrowed cards stay logically at the start of the recovered turn even
     // though they currently sit in the shared group outside this box.
-    if (continuation) units.push(...continuation.nodes);
+    const units = continuation ? continuation.nodes.slice() : [];
     // A fold run ends at a rendered record, never at layout chrome. A status row
     // or a wrapper renders nothing of its own, so treating it as a separator
     // left two adjacent "Completed execution" groups mounted side by side until
@@ -10080,6 +10092,19 @@ function executionGroupsFor(parent, stored = false) {
       }
     };
     visit(parent);
+    return units;
+  };
+  const sync = (latestProgress = null, syncOtherScope = true) => {
+    if (typeof diagRecordLayout === "function") diagRecordLayout("pre-sync");
+    if (!current()) return;
+    const root = $("msgs");
+    const live = !stored && parent.parentNode === root && (parent.classList.contains("recovered")
+      || (parent.classList.contains("turn") && parent.dataset.canonicalKey === undefined));
+    if (live && syncOtherScope) root._executionGroups?.refreshTurn?.(parent);
+    const target = live ? adjacentGroup() : null;
+    if (continuation && target?.box !== continuation.box) restore();
+    const priorTarget = continuation?.box || null;
+    const units = executionUnits();
     // Tool calls only run after reasoning ended, so a thinking card with a tool
     // record after it has ended even when its completion event never reached
     // this view. A missing close leaves the reasoning incomplete; preserve
@@ -10116,14 +10141,15 @@ function executionGroupsFor(parent, stored = false) {
       return false;
     };
     const grouped = (node) => node.parentNode?.classList?.contains("execution-items") === true;
-    // A finished tool reports a task snapshot. The dedicated progress card
-    // stays separate while the tasks are active.
     const settled = (node) => node._executionState === "completed"
       && node._executionRunning !== "true"
       && !node.classList.contains("pending")
-      && (grouped(node) || !expanded(node))
-      && (node.dataset.subagents !== "true" || node._taskResult?.busy !== true || node._executionSettled === "true");
-    const plan = units.map((node) => ({ node, fold: node !== latest && settled(node) }));
+      && (grouped(node) || !expanded(node));
+    const plan = units.map((node) => {
+      const activeProgress = activeSubagentProgress(node);
+      return { node, activeProgress, fold: node !== latest && !activeProgress && settled(node) };
+    });
+    const start = plan.find((item) => !item.activeProgress);
     const syncTail = () => {
       if (!syncOtherScope || !stored || parent !== root) return;
       const tail = parent.lastElementChild;
@@ -10132,17 +10158,14 @@ function executionGroupsFor(parent, stored = false) {
         tail._executionGroups?.sync(null, false);
       }
     };
-    if (plan.length === lastPlan.length && plan.every((item, i) => item.node === lastPlan[i].node && item.fold === lastPlan[i].fold)
-      && (plan[0]?.fold && target ? target.box : null) === priorTarget) {
+    if (plan.length === lastPlan.length && plan.every((item, i) => item.node === lastPlan[i].node
+      && item.fold === lastPlan[i].fold && item.activeProgress === lastPlan[i].activeProgress)
+      && (start?.fold && target ? target.box : null) === priorTarget) {
       anchorExecutionGroups(parent);
       syncTail();
       if (typeof diagRecordLayout === "function") diagRecordLayout("post-sync");
       return;
     }
-    // Eligibility is a property of the tree before restore() re-homes grouped
-    // records, so the rebuild must follow this plan rather than re-test the DOM.
-    const folding = new Set(units.filter((node, i) => plan[i].fold));
-
     const top = root.scrollTop;
     let mounted = false;
     for (let owner = parent; owner; owner = owner.parentNode) if (owner === root) { mounted = true; break; }
@@ -10187,13 +10210,17 @@ function executionGroupsFor(parent, stored = false) {
     collectWrappers(parent);
     const used = new Map();
     let fold = null, continued = null, continuedNodes = [];
-    for (const node of units) {
-      if (!folding.has(node)) { fold = null; continue; }
+    // Follow the plan computed before restore() re-homed grouped records.
+    for (const item of plan) {
+      const { node, activeProgress, fold: eligible } = item;
+      // Active subagent progress has its own card. It can sit between the
+      // completed calls that feed it without ending their run.
+      if (activeProgress) continue;
+      if (!eligible) { fold = null; continue; }
       if (!fold) {
-        // Only a run that starts at the very beginning of the recovered turn
-        // continues the preceding group; any answer, pending card or other
-        // record before it is a real separator.
-        const external = target && node === units[0] ? target : null;
+        // The first run can continue the stored group if no transcript boundary
+        // precedes it in the recovered turn.
+        const external = target && item === start ? target : null;
         if (external) {
           fold = external;
           continued = external;
@@ -10233,8 +10260,13 @@ function executionGroupsFor(parent, stored = false) {
     continuation = continued ? { box: continued.box, body: continued.body, nodes: continuedNodes } : null;
     folds = used;
     for (const wrapper of wrappers) if (!wrapper.children.length) wrapper.classList.add("execution-empty");
-    lastPlan = plan;
     anchorExecutionGroups(parent);
+    if (plan.some((item) => item.activeProgress)) {
+      // A group can absorb records from below an active panel. Cache their
+      // displayed order so a repeated progress frame does not rebuild the group.
+      const byNode = new Map(plan.map((item) => [item.node, item]));
+      lastPlan = executionUnits().map((node) => byNode.get(node)).filter(Boolean);
+    } else lastPlan = plan;
     if (selected) selection.setBaseAndExtent(selected.anchorNode, selected.anchorOffset, selected.focusNode, selected.focusOffset);
     // Compensate a real collapse in the same paint. Repeated progress updates
     // leave the tree and scroll position untouched, including open disclosures.
@@ -10739,7 +10771,7 @@ async function ensureTeamConfig(sid, base = store.base) {
   clearConfigRetry(state);
   state.saving = (async () => {
     try {
-      const cfg = await (await api("/sessions/" + sid + "/config", { method: "POST", body: JSON.stringify(teamConfigPayload(choice)) })).json();
+      const cfg = await (await api("/sessions/" + sid + "/config", { method: "POST", body: JSON.stringify(teamConfigPayload(choice)), timeoutMs: 15000 })).json();
       const actual = teamChoiceFromConfig(cfg);
       if (!teamChoiceConfirmed(choice, actual)) throw new Error("服务器尚未确认所选模式，请重试");
       state.confirmed = actual;
@@ -14931,8 +14963,19 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   // of tool rows, so 200 rows can cover only a handful of prompts. The phone stays
   // narrower because every row costs memory there.
   const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
-  const shown = showAll ? msgs : msgs.slice(-Math.max(rowWindow, keepRows));
-  const firstShown = msgs.length - shown.length;
+    let firstShown = showAll ? 0 : Math.max(0, msgs.length - Math.max(rowWindow, keepRows));
+    if (!showAll && firstShown > 0) {
+      // Keep the latest real user prompt visible when a long tool-heavy turn
+      // pushes it just outside the fixed row window.
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const message = msgs[i];
+        if (message.role === "user" && !isRuntimeSyntheticUser(message)) {
+          if (i < firstShown) firstShown = i;
+          break;
+        }
+      }
+    }
+    const shown = msgs.slice(firstShown);
   const calls = new Map();
   const histBase = Math.max(0, (histTotal || msgs.length) - shown.length);
   let roundIndex = null;
@@ -15027,6 +15070,7 @@ function renderHistoryRow(row, parent) {
   // Equal message bodies keep their reconciliation identity but own distinct folds.
   const foldIdentity = row.identity + ":" + row.historyIndex;
   let subagentBox = null;
+  let orderCard = null;
   let source = null;
   const observe = (node, slot, summary) => {
     if (!source) source = executionModel.createDisplayedProducer({ kind: "history", sessionId, base: executionBase(),
@@ -15065,6 +15109,7 @@ function renderHistoryRow(row, parent) {
     thinking(snapshot, turn) {
       const fold = addFold("thinking", snapshot.reasoning, turn.group);
       fold.box.dataset.executionState = fold.box._executionState = "completed";
+      if (!snapshot.text) orderCard = fold.box;
       const summary = fold.box.querySelector("summary");
       const det = fold.box.querySelector("details");
       if (det && typeof bindStoredFold === "function") bindStoredFold(det, sessionId + "\n" + foldIdentity + ":thinking");
@@ -15115,6 +15160,7 @@ function renderHistoryRow(row, parent) {
     task(snapshot, tool, taskResult) {
       const { container, fold } = tool;
       observe(container, "raw", taskResult);
+      orderCard = fold.box;
       fold.box.dataset.taskRawTool = "true";
       // Only a tool row whose report also owns the dedicated card may hide its
       // preview; an earlier report without that card must stay fully visible.
@@ -15155,6 +15201,10 @@ function renderHistoryRow(row, parent) {
     data.canonicalIndex = String(row.historyIndex);
     data.canonicalKey = row.key;
     data.canonicalIdentity = row.identity;
+    if (orderCard) {
+      node._historyOrderCard = orderCard;
+      orderCard._historyOrderRow = node;
+    }
     if (row.message.role === "user" && !sideNoteInfo(row.message)) {
       node._historyUserMessageId = row.message.message_id ?? null;
     }
@@ -15634,10 +15684,13 @@ async function loadHistory(prefetched, canCommit = () => true) {
       const documentOrder = [];
       const collect = (owner) => {
         for (const node of owner.children) {
-          if (node.dataset.canonicalKey !== undefined) {
-            mounted.set(node.dataset.canonicalKey, node);
-            const index = Number(node.dataset.canonicalIndex);
-            if (Number.isFinite(index) && windowKeys.has(node.dataset.canonicalKey)) documentOrder.push(index);
+          if (node.dataset.canonicalKey !== undefined) mounted.set(node.dataset.canonicalKey, node);
+          // Grouping moves thinking and raw task cards away from their wrapper.
+          // The wrapper owns the row and the visible card determines its order.
+          const orderedRow = node._historyOrderRow ?? (node._historyOrderCard ? null : node);
+          if (orderedRow && windowKeys.has(orderedRow.dataset.canonicalKey)) {
+            const index = Number(orderedRow.dataset.canonicalIndex);
+            if (Number.isFinite(index)) documentOrder.push(index);
           }
           // A group can carry later canonical rows inside an earlier row.
           collect(node);
@@ -16403,6 +16456,8 @@ function recoveredProgressView(sid = sessionId) {
   let answer = "";
   let answerToolSource = null;
   let replayUserId = null;
+  let followingAnswer = null;
+  const savedAnswerAfterReplay = () => followingAnswer === box.nextElementSibling ? followingAnswer : null;
   const deferredTools = new Map();
   let replayRound = { tools: new Map(), thinking: [], mayStartMidRound: true };
   const replayRounds = [replayRound];
@@ -16435,19 +16490,38 @@ function recoveredProgressView(sid = sessionId) {
     const input = row.matches(".msg.user") ? row : row.querySelector(".msg.user");
     return input?.classList.contains("side-note") ? null : input;
   };
+  const promptIdOf = (row, input = promptIn(row)) => row._historyUserMessageId ?? Number(input?.dataset.messageId);
+  box._canContinuePastProgress = (node) => {
+    if (replayUserId === null) return true;
+    // An active report can outlive the prompt that produced it.
+    for (let row = box.previousElementSibling; row; row = row.previousElementSibling) {
+      const input = promptIn(row);
+      if (input) return promptIdOf(row, input) === replayUserId;
+    }
+    return node._historySubagents?.messageId > replayUserId;
+  };
+  const moveBefore = (root, before) => {
+    root._executionGroups?.restore();
+    if (root.moveBefore) root.moveBefore(box, before);
+    else root.insertBefore(box, before);
+  };
   const anchorToPrompt = () => {
     const root = box.parentNode;
     if (!root || replayUserId === null) return;
     const rows = Array.from(root.children);
-    const owner = rows.findIndex((row) => row._historyUserMessageId === replayUserId);
+    // The original stream can identify its local prompt before history mounts it.
+    const owner = rows.findIndex((row) => promptIdOf(row) === replayUserId);
     // The next canonical prompt still bounds the replay if its owner was
     // clipped. A mounted owner also lets us stop at a local pending prompt.
     const next = rows.findIndex((row, index) => row._historyUserMessageId > replayUserId
       || (owner >= 0 && index > owner && promptIn(row)));
+    // History can reach the next turn while this stream still drains the
+    // previous one. Only the newer persisted prompt proves it has advanced.
+    const superseded = rows.some((row) => row._historyUserMessageId > replayUserId);
+    phaseBubble.hidden = superseded;
     const position = rows.indexOf(box);
-    if (position > owner && (next < 0 || position < next)) return;
-    root._executionGroups?.restore();
-    root.insertBefore(box, rows[next] ?? null);
+    if (position <= owner || (next >= 0 && position >= next)) moveBefore(root, rows[next] ?? null);
+    return superseded;
   };
   const matchesToolPreview = (preview, full, truncated) => typeof preview === "string"
     && (preview === full || (truncated === true && full.startsWith(preview)));
@@ -16547,10 +16621,12 @@ function recoveredProgressView(sid = sessionId) {
     const tools = [], owners = [], reports = [];
     let promptId;
     const sameTranscript = (record) => record?.sessionId === sid && record.base === base;
-    for (let row = box.previousElementSibling; row; row = row.previousElementSibling) {
+    const tail = savedAnswerAfterReplay() || box.previousElementSibling;
+    for (let row = tail; row; row = row.previousElementSibling) {
+      if (row === box) continue;
       const input = promptIn(row);
       if (input) {
-        promptId = row._historyUserMessageId ?? Number(input.dataset.messageId);
+        promptId = promptIdOf(row, input);
         break;
       }
       if (sameTranscript(row._historyAssistant)) owners.push(row._historyAssistant);
@@ -16740,8 +16816,15 @@ function recoveredProgressView(sid = sessionId) {
     }
   };
   const reconcileHistory = () => {
-    anchorToPrompt();
+    const superseded = anchorToPrompt();
     const scope = historyForTurn();
+    // Keep replay-only execution ahead of its own saved answer. The answer
+    // remains part of this replay's history even when it follows the box.
+    const root = box.parentNode;
+    followingAnswer = superseded && scope.finalAnswer
+      ? Array.from(root.children).find((row) => row._historyAssistant === scope.finalAnswer) ?? null
+      : null;
+    if (followingAnswer && box.nextElementSibling !== followingAnswer) moveBefore(root, followingAnswer);
     reconcileAnswerHistory(true, scope);
     reconcileExecutionHistory(scope);
   };
@@ -16897,6 +16980,7 @@ function recoveredProgressView(sid = sessionId) {
   return {
     box,
     get userMessageId() { return replayUserId; },
+    get nextRowAfterTurn() { return (savedAnswerAfterReplay() || box).nextElementSibling; },
     endThinking,
     sealAnswerSegment,
     reconcileHistory,
@@ -17324,7 +17408,7 @@ async function attachEvents({ replaceOverdue = false } = {}) {
           let message = "turn failed";
           try { message = JSON.parse(block.payload).error || message; } catch (_) {}
           // Keep the error at the recovered turn's location after its view is removed.
-          const before = view.box.nextElementSibling;
+          const before = view.nextRowAfterTurn;
           const promptId = view.userMessageId;
           let prompt = view.box.previousElementSibling;
           while (prompt && (prompt._historyUserMessageId === undefined
@@ -17863,7 +17947,7 @@ async function runCdCommand(text) {
   if (!sessionId) {
     const previousId = sessionId;
     let created;
-    try { created = await (await api("/sessions", { method: "POST" })).json(); }
+    try { created = await (await api("/sessions", { method: "POST", timeoutMs: 15000 })).json(); }
     catch (e) {
       if (sameConnection()) addMsg("err", "create session failed: " + e.message, "asst err");
       return true;
@@ -17877,7 +17961,7 @@ async function runCdCommand(text) {
   addMsg("user", command, "user rewindable");
   let out = "";
   try {
-    const res = await api("/sessions/" + sid + "/cd", { method: "POST", body: JSON.stringify({ command }) });
+    const res = await api("/sessions/" + sid + "/cd", { method: "POST", body: JSON.stringify({ command }), timeoutMs: 15000 });
     if (!res.ok) {
       let detail = res.statusText;
       try { detail = (await res.json()).error || detail; } catch (_) {}
@@ -17952,7 +18036,7 @@ async function runGitCommand(text) {
   if (!sessionId) {
     const previousId = sessionId;
     let created;
-    try { created = await (await api("/sessions", { method: "POST" })).json(); }
+    try { created = await (await api("/sessions", { method: "POST", timeoutMs: 15000 })).json(); }
     catch (e) {
       if (sameConnection()) addMsg("err", "create session failed: " + e.message, "asst err");
       return true;
@@ -17966,7 +18050,7 @@ async function runGitCommand(text) {
   clearDraft(sid);
   addMsg("user", command, "user rewindable");
   const post = async (confirmed) => (await api("/sessions/" + sid + "/checkpoints", {
-    method: "POST", body: JSON.stringify({ command, confirmed }),
+    method: "POST", body: JSON.stringify({ command, confirmed }), timeoutMs: 15000,
   })).json();
   try {
     let data = await post(false);
@@ -18023,7 +18107,7 @@ async function runPluginCommand(text) {
   clearDraft(sessionId);
   addMsg("user", command, "user rewindable");
   try {
-    const res = await api("/plugins", { method: "POST", body: JSON.stringify({ command }) });
+    const res = await api("/plugins", { method: "POST", body: JSON.stringify({ command }), timeoutMs: 15000 });
     if (!res.ok) {
       let detail = res.statusText;
       try { detail = (await res.json()).error || detail; } catch (_) {}
@@ -18182,7 +18266,7 @@ async function prepareTurnSession(previousId, base) {
   let sid = previousId;
   if (!sid) {
     let created;
-    try { created = await (await api("/sessions", { method: "POST" })).json(); }
+    try { created = await (await api("/sessions", { method: "POST", timeoutMs: 15000 })).json(); }
     catch (_) { return ""; }
     if (connection !== currentSessionConnection() || !adoptComposerSession(created.id, previousId, base, created.cwd)) return "";
     sid = created.id;
@@ -19229,6 +19313,14 @@ function wire() {
   }
   $("prompt").addEventListener("beforeinput", (e) => promptHistory.beforeInput(e));
   $("prompt").addEventListener("input", (e) => {
+    if (promptComposing && !e.isComposing) {
+      // A committed input proves the IME no longer owns the field: WebView can
+      // drop compositionend after an app switch or an IME change. Leaving the
+      // stale flag set refuses every later send until a reload.
+      promptComposing = false;
+      refreshComposerControls();
+      if (typeof settlePromptComposition === "function") settlePromptComposition();
+    }
     if (promptComposing || e.isComposing) {
       if (e.data === "" || String(e.inputType || "").startsWith("delete") || !$("prompt").value) composingText = "";
       return;

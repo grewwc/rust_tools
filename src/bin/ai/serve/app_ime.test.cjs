@@ -534,6 +534,15 @@ test("a dropped compositionend cannot leave the composer locked after focus leav
   assert.equal(run(context, "promptComposing"), false, "the send guard stayed set after focus left the composer");
 });
 
+test("a non-composing committed input clears a dropped composition flag", () => {
+  const context = makeContext({ persistDraft: () => {}, note: () => {}, closeCommandMenu: () => {} });
+  vm.runInContext(inputHandlerSrc, context);
+  context.prompt.value = "仔细对比这个分支";
+  run(context, "promptComposing = true;");
+  context.prompt.dispatch("input", { isComposing: false, inputType: "insertText", data: "支" });
+  assert.equal(run(context, "promptComposing"), false, "the send guard stayed set after a committed input");
+});
+
 test("a transient note never reserves layout or schedules a timer", () => {
   const classes = new Set();
   const connstat = {

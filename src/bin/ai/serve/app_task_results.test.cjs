@@ -844,9 +844,10 @@ for (const phone of [false, true]) {
     h.context.executionGroupsFor(h.root, true).sync();
 
     const groups = h.root.querySelectorAll(".execution-group");
-    assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent), ["Completed execution · 4", "Completed execution · 1"]);
+    assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent), ["Completed execution · 5"],
+      "active progress leaves the surrounding completed calls in one run");
     const earlier = groups[0].querySelector(".execution-items").children;
-    assert.deepEqual(earlier.map((card) => card.querySelector(".prog").textContent), ["before", "spawn raw", "between", "wait raw"]);
+    assert.deepEqual(earlier.map((card) => card.querySelector(".prog").textContent), ["before", "spawn raw", "between", "wait raw", "after"]);
     assert.equal(earlier[1].dataset.taskMerged, undefined, "canonical history keeps the earlier raw preview available");
     assert.equal(earlier[1]._taskResult.busy, true);
     assert.equal(earlier[3]._taskResult.busy, true);
