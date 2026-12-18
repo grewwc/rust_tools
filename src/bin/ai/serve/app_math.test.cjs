@@ -118,6 +118,18 @@ function harness() {
 
 test("embedded script parses", () => { new vm.Script(script); });
 
+test("composer fence rendering waits for a space or newline after the marker", () => {
+  const h = harness();
+  const draft = (text) => h.context.renderMarkdown(text, false, true);
+  assert.equal(draft("```"), '<div class="p">```</div>');
+  assert.equal(draft("```python"), '<div class="p">```python</div>');
+  assert.match(draft("``` "), /class="code-block"/);
+  assert.match(draft("```python "), /data-lang="python"/);
+  assert.match(draft("```python\n"), /data-lang="python"/);
+  assert.match(h.context.renderMarkdown("```python", false), /data-lang="python"/,
+    "transcript replies still render an unclosed fence immediately");
+});
+
 for (const width of [390, 700, 701, 1280]) {
   test("prose whitespace edges compact only on desktop at " + width + "px", () => {
     const h = harness();
@@ -675,7 +687,7 @@ test("a live user bubble resolves the canonical index before rewinding", async (
   await actions[0].onclick({ stopPropagation() {} });
   assert.deepEqual(rewinds, [[10, "repeat", "session-1"]]);
   assert.deepEqual(notes, []);
-  assert.match(script, /addLiveUserBubble\(text\.trim\(\) \? text : "\(images only\)", prompt, sid, rewindFloor\);/);
+  assert.match(script, /addLiveUserBubble\(text\.trim\(\) \? text : "\(images only\)", prompt, sid, rewindFloor, images\);/);
 });
 
 test("rewind action is visible on both layouts", () => {
@@ -2982,7 +2994,8 @@ function pasteHarness(value = "") {
       this.onload();
     }
   }
-  const feedback = { attachments: { hidden: true }, attachmentcount: { textContent: "" }, attachmentnames: { textContent: "" } };
+  const feedback = { attachments: { hidden: true }, attachmentcount: { textContent: "" }, attachmentnames: { textContent: "" },
+    promptedit: { textContent: "", innerHTML: "", childNodes: [] } };
   const context = vm.createContext({
     $: (id) => {
       if (Object.hasOwn(feedback, id)) return feedback[id];

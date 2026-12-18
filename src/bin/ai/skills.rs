@@ -455,10 +455,16 @@ fn ensure_seeded_skills_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn load_external_skills() -> Vec<SkillManifest> {
-    discover_external_skill_dirs()
+    let mut skills: Vec<SkillManifest> = discover_external_skill_dirs()
         .into_iter()
         .flat_map(|dir| load_skills_from_package_dir(&dir))
-        .collect()
+        .collect();
+    for dir in external_skill_container_dirs() {
+        if dir.is_dir() {
+            skills.extend(load_skills_from_dir(&dir));
+        }
+    }
+    skills
 }
 
 fn discover_external_skill_dirs() -> Vec<PathBuf> {
@@ -466,11 +472,55 @@ fn discover_external_skill_dirs() -> Vec<PathBuf> {
 }
 
 fn discover_external_skill_roots() -> Vec<PathBuf> {
-    discover_matching_dirs(
+    let mut roots: BTreeSet<PathBuf> = discover_matching_dirs(
         external_skill_watch_glob_patterns()
             .iter()
             .filter_map(|pattern| pattern.strip_suffix("/*")),
     )
+    .into_iter()
+    .collect();
+    roots.extend(
+        external_skill_container_dirs()
+            .into_iter()
+            .filter(|dir| dir.is_dir()),
+    );
+    roots.into_iter().collect()
+}
+
+/// Skill containers owned by other agents that `a` reads by default.
+///
+/// Claude Code keeps personal skills under `$CLAUDE_CONFIG_DIR/skills`
+/// (`~/.claude/skills` by default) and project skills under `.claude/skills`.
+/// Codex keeps personal skills under `$CODEX_HOME/skills` (`~/.codex/skills`)
+/// and shares the universal `~/.agents/skills` container with other agents;
+/// project-level skills live under `.agents/skills` (with `.codex/skills`
+/// accepted for project-local Codex skills).
+fn external_skill_container_dirs() -> Vec<PathBuf> {
+    let cwd = crate::ai::driver::runtime_ctx::effective_cwd().ok();
+    external_skill_container_dirs_for_cwd(cwd.as_deref())
+}
+
+fn external_skill_container_dirs_for_cwd(cwd: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        env_config_dir("CLAUDE_CONFIG_DIR", "~/.claude").join("skills"),
+        env_config_dir("CODEX_HOME", "~/.codex").join("skills"),
+        PathBuf::from(expanduser("~/.agents").as_ref()).join("skills"),
+    ];
+    if let Some(cwd) = cwd {
+        dirs.push(cwd.join(".claude/skills"));
+        dirs.push(cwd.join(".agents/skills"));
+        dirs.push(cwd.join(".codex/skills"));
+    }
+    dirs
+}
+
+/// Resolves an optional directory override from the environment, falling back
+/// to `default_path` when the variable is unset or blank.
+fn env_config_dir(var: &str, default_path: &str) -> PathBuf {
+    let raw = std::env::var(var).unwrap_or_default();
+    let raw = raw.trim();
+    let path = if raw.is_empty() { default_path } else { raw };
+    PathBuf::from(expanduser(path).as_ref())
 }
 
 fn discover_matching_dirs<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Vec<PathBuf> {

@@ -340,7 +340,7 @@ for (const phone of [false, true]) test(`history user and answer timestamps stay
   for (const [index, message] of [user, answer].entries()) {
     h.context.renderHistoryRow({ message, text: message.content.trim(), historyIndex: index }, h.msgs);
   }
-  const userBubble = h.msgs.querySelector(".msg.user"), answerBubble = h.msgs.querySelector(".msg.md");
+  const userBubble = h.msgs.querySelector(".msg.user"), answerBubble = h.msgs.querySelector(".msg.asst.md");
   assert.equal(userBubble.dataset.question, user.content);
   assert.equal(userBubble.dataset.historyIndex, "0");
   assert.equal(userBubble.querySelectorAll(".message-time").length, 1);

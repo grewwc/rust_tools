@@ -1098,7 +1098,7 @@ test("desktop completed Markdown answers have stronger card borders in history a
     for (const row of h.context.historyRowsOf(messages, messages.length, true).rows) {
       h.context.renderHistoryRow(row, h.elements.msgs);
     }
-    const historical = h.elements.msgs.querySelector(".md");
+    const historical = Array.from(h.elements.msgs.querySelectorAll(".md")).find((node) => node.classList.contains("asst"));
     assert.equal(historical.textContent, text, "history executes the real Markdown builder at " + width);
     assert.equal(matchesAnswerCard(historical), true);
     const fetch = h.context.fetch;
@@ -1113,7 +1113,8 @@ test("desktop completed Markdown answers have stronger card borders in history a
     };
     h.elements.prompt.value = "show answer";
     await h.context.send();
-    const live = h.elements.msgs.querySelectorAll(".md").find((node) => node !== historical && !node.hidden);
+    const live = h.elements.msgs.querySelectorAll(".md")
+      .find((node) => node !== historical && !node.hidden && node.classList.contains("asst"));
     assert.ok(live, "send leaves a visible Markdown answer at " + width);
     assert.equal(live.innerHTML, "Live Markdown answer", "the reply retains its rendered body alongside its rate footer");
     assert.equal(matchesAnswerCard(live), true);
@@ -3365,7 +3366,7 @@ for (const [phone, width] of [[true, 320], [true, 375], [true, 700], [false, 128
     await frame("event: done\ndata: \n\n");
     await pending;
     assert.equal(h.elements.msgs.querySelectorAll(".turn-rate").length, 0);
-    const answer = h.elements.msgs.querySelector(".md");
+    const answer = Array.from(h.elements.msgs.querySelectorAll(".md")).find((node) => node.classList.contains("asst"));
     assert.equal(answer.textContent, "live answer");
     assert.ok(!answer.classList.contains("pending"));
     assert.equal(h.elements.msgs.querySelectorAll(".pending").length, 0);
@@ -3381,7 +3382,7 @@ for (const [phone, width] of [[true, 320], [true, 375], [true, 700], [false, 128
       }, history);
     }
     assert.equal(history.querySelectorAll(".turn-rate").length, 0);
-    assert.equal(history.querySelector(".md").textContent, "live answer");
+    assert.equal(Array.from(history.querySelectorAll(".md")).find((node) => node.classList.contains("asst")).textContent, "live answer");
     assert.deepEqual(history.querySelectorAll(".prog").map((thought) => thought.textContent), ["first thought", "second thought"]);
     assert.doesNotMatch(history.textContent, /— tok\/s/);
     assert.equal(h.stored.get("serve.rates"), savedRates, "history rendering changed cached metrics");

@@ -14,6 +14,26 @@ fn write_zip_package(path: &Path, entries: &[(&str, &str)]) {
     zip.finish().unwrap();
 }
 
+fn write_test_skill_package(dir: &Path, name: &str, description: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n---\n\nbody\n"),
+    )
+    .unwrap();
+}
+
+fn restore_env(key: &str, value: Option<String>) {
+    match value {
+        Some(value) => unsafe {
+            std::env::set_var(key, value);
+        },
+        None => unsafe {
+            std::env::remove_var(key);
+        },
+    }
+}
+
 #[test]
 fn seed_skills_dir_creates_dir_but_does_not_copy_builtins() {
     let dir = std::env::temp_dir().join(format!("rust-tools-skills-{}", uuid::Uuid::new_v4()));
@@ -367,14 +387,26 @@ fn load_all_skills_discovers_external_installed_skill_packages() {
     unsafe {
         std::env::set_var("HOME", &home);
     }
+    let old_claude_config = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let old_codex_home = std::env::var("CODEX_HOME").ok();
+    unsafe {
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        std::env::remove_var("CODEX_HOME");
+    }
 
     let trae_builtin = home.join(".trae-cn/builtin/global/skills/web-dev");
     let trae_user = home.join(".trae-cn/skills/bits-code-guard");
     let trae_extension = home.join(".trae-cn/extensions/pylance/skills/pylance-refactoring");
+    let claude_user = home.join(".claude/skills/claude-user");
+    let agents_user = home.join(".agents/skills/agents-user");
+    let codex_user = home.join(".codex/skills/codex-user");
     for (dir, name, description) in [
         (&trae_builtin, "web-dev", "web skill"),
         (&trae_user, "bits-code-guard", "review skill"),
         (&trae_extension, "pylance-refactoring", "refactoring skill"),
+        (&claude_user, "claude-user", "claude skill"),
+        (&agents_user, "agents-user", "agents skill"),
+        (&codex_user, "codex-user", "codex skill"),
     ] {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(
@@ -389,6 +421,9 @@ fn load_all_skills_discovers_external_installed_skill_packages() {
     assert!(names.contains(&"web-dev"));
     assert!(names.contains(&"bits-code-guard"));
     assert!(names.contains(&"pylance-refactoring"));
+    assert!(names.contains(&"claude-user"));
+    assert!(names.contains(&"agents-user"));
+    assert!(names.contains(&"codex-user"));
     let web_dev = skills.iter().find(|s| s.name == "web-dev").unwrap();
     assert_eq!(
         web_dev.resource_path.as_deref(),
@@ -401,7 +436,14 @@ fn load_all_skills_discovers_external_installed_skill_packages() {
             .unwrap()
             .ends_with("SKILL.md")
     );
+    let claude_skill = skills.iter().find(|s| s.name == "claude-user").unwrap();
+    assert_eq!(
+        claude_skill.resource_path.as_deref(),
+        Some(claude_user.display().to_string().as_str())
+    );
 
+    restore_env("CLAUDE_CONFIG_DIR", old_claude_config);
+    restore_env("CODEX_HOME", old_codex_home);
     match old_home {
         Some(v) => unsafe {
             std::env::set_var("HOME", v);
@@ -414,6 +456,106 @@ fn load_all_skills_discovers_external_installed_skill_packages() {
 }
 
 #[test]
+fn load_all_skills_discovers_claude_and_codex_project_dirs() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let home = std::env::temp_dir().join(format!("rust-tools-home-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let old_home = std::env::var("HOME").ok();
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+    let old_claude_config = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let old_codex_home = std::env::var("CODEX_HOME").ok();
+    unsafe {
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        std::env::remove_var("CODEX_HOME");
+    }
+
+    let project = std::env::temp_dir().join(format!("rust-tools-project-{}", uuid::Uuid::new_v4()));
+    let claude_skill = project.join(".claude/skills/project-claude");
+    let agents_skill = project.join(".agents/skills/project-agents");
+    let codex_skill = project.join(".codex/skills/project-codex");
+    write_test_skill_package(&claude_skill, "project-claude", "project claude skill");
+    write_test_skill_package(&agents_skill, "project-agents", "project agents skill");
+    write_test_skill_package(&codex_skill, "project-codex", "project codex skill");
+
+    let skills = crate::ai::driver::runtime_ctx::SUBAGENT_CWD
+        .sync_scope(project.clone(), || load_all_skills());
+    let names = skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
+    assert!(names.contains(&"project-claude"));
+    assert!(names.contains(&"project-agents"));
+    assert!(names.contains(&"project-codex"));
+
+    restore_env("CLAUDE_CONFIG_DIR", old_claude_config);
+    restore_env("CODEX_HOME", old_codex_home);
+    match old_home {
+        Some(v) => unsafe {
+            std::env::set_var("HOME", v);
+        },
+        None => unsafe {
+            std::env::remove_var("HOME");
+        },
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project);
+}
+
+#[test]
+fn load_all_skills_honors_claude_config_dir_and_codex_home() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let home = std::env::temp_dir().join(format!("rust-tools-home-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&home).unwrap();
+    let old_home = std::env::var("HOME").ok();
+    unsafe {
+        std::env::set_var("HOME", &home);
+    }
+    let old_claude_config = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let old_codex_home = std::env::var("CODEX_HOME").ok();
+
+    let claude_config =
+        std::env::temp_dir().join(format!("rust-tools-claude-{}", uuid::Uuid::new_v4()));
+    let codex_home =
+        std::env::temp_dir().join(format!("rust-tools-codex-{}", uuid::Uuid::new_v4()));
+    write_test_skill_package(
+        &claude_config.join("skills/claude-env-user"),
+        "claude-env-user",
+        "claude env skill",
+    );
+    write_test_skill_package(
+        &codex_home.join("skills/codex-env-user"),
+        "codex-env-user",
+        "codex env skill",
+    );
+    unsafe {
+        std::env::set_var("CLAUDE_CONFIG_DIR", &claude_config);
+        std::env::set_var("CODEX_HOME", &codex_home);
+    }
+
+    let skills = load_all_skills();
+    let names = skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
+    assert!(names.contains(&"claude-env-user"));
+    assert!(names.contains(&"codex-env-user"));
+
+    restore_env("CLAUDE_CONFIG_DIR", old_claude_config);
+    restore_env("CODEX_HOME", old_codex_home);
+    match old_home {
+        Some(v) => unsafe {
+            std::env::set_var("HOME", v);
+        },
+        None => unsafe {
+            std::env::remove_var("HOME");
+        },
+    }
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&claude_config);
+    let _ = std::fs::remove_dir_all(&codex_home);
+}
+
+#[test]
 fn skill_watch_roots_exclude_builtin_skills_and_include_existing_skill_containers() {
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()
@@ -423,24 +565,59 @@ fn skill_watch_roots_exclude_builtin_skills_and_include_existing_skill_container
     unsafe {
         std::env::set_var("HOME", &home);
     }
+    let old_claude_config = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let old_codex_home = std::env::var("CODEX_HOME").ok();
+    unsafe {
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+        std::env::remove_var("CODEX_HOME");
+    }
 
     let trae_builtin = home.join(".trae-cn/builtin_skills");
     let trae_user = home.join(".trae-cn/skills");
     let trae_nested = home.join(".trae-cn/builtin/global/skills");
     let trae_extension = home.join(".trae-cn/extensions/pylance/skills");
     let unrelated = home.join(".trae-cn/workspaces/project/cache");
+    let claude_user = home.join(".claude/skills");
+    let agents_user = home.join(".agents/skills");
+    let codex_user = home.join(".codex/skills");
+    let project = std::env::temp_dir().join(format!("rust-tools-project-{}", uuid::Uuid::new_v4()));
+    let project_claude = project.join(".claude/skills");
+    let project_agents = project.join(".agents/skills");
+    let project_codex = project.join(".codex/skills");
+    let unrelated_project = project.join(".claude/not-skills");
     for dir in [
         &trae_builtin,
         &trae_user,
         &trae_nested,
         &trae_extension,
         &unrelated,
+        &claude_user,
+        &agents_user,
+        &codex_user,
+        &project_claude,
+        &project_agents,
+        &project_codex,
+        &unrelated_project,
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
 
-    let roots = skill_watch_roots().into_iter().collect::<BTreeSet<_>>();
-    for expected in [skills_dir(), trae_user, trae_nested, trae_extension] {
+    let roots = crate::ai::driver::runtime_ctx::SUBAGENT_CWD
+        .sync_scope(project.clone(), || {
+            skill_watch_roots().into_iter().collect::<BTreeSet<_>>()
+        });
+    for expected in [
+        skills_dir(),
+        trae_user,
+        trae_nested,
+        trae_extension,
+        claude_user,
+        agents_user,
+        codex_user,
+        project_claude,
+        project_agents,
+        project_codex,
+    ] {
         assert!(
             roots.contains(&expected),
             "missing root {}",
@@ -450,7 +627,11 @@ fn skill_watch_roots_exclude_builtin_skills_and_include_existing_skill_container
     assert!(!roots.contains(&trae_builtin));
     assert!(!roots.contains(&home.join(".trae-cn")));
     assert!(!roots.contains(&unrelated));
+    assert!(!roots.contains(&unrelated_project));
+    assert!(!roots.contains(&project.join(".claude")));
 
+    restore_env("CLAUDE_CONFIG_DIR", old_claude_config);
+    restore_env("CODEX_HOME", old_codex_home);
     match old_home {
         Some(value) => unsafe {
             std::env::set_var("HOME", value);
@@ -460,6 +641,7 @@ fn skill_watch_roots_exclude_builtin_skills_and_include_existing_skill_container
         },
     }
     let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&project);
 }
 
 #[test]

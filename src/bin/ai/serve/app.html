@@ -98,7 +98,7 @@
   --shadow-sm:0 2px 8px rgba(46,46,46,.05); --shadow-panel:0 8px 28px rgba(46,46,46,.10);
 }
 :root[data-theme="light"] .msg.user { background:var(--surface-2); color:var(--fg); }
-:root[data-theme="light"] #prompt { background:var(--field); }
+:root[data-theme="light"] #prompt, :root[data-theme="light"] #promptedit { background:var(--field); }
 /* Warm surfaces keep the same teal accent and hierarchy as the other themes. */
 :root[data-theme="warm"] {
   color-scheme: light;
@@ -464,6 +464,13 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
    action below so a normal transcript tap cannot destroy history. */
 .msg.rewindable { cursor:pointer; }
 .user-msg-row { display:contents; }
+.msg.user .user-thumb {
+  display:inline-block; vertical-align:middle; margin:2px 4px 2px 0;
+  border:1px solid var(--line); border-radius:8px; background:var(--surface-2);
+  overflow:hidden; line-height:0; cursor:zoom-in;
+}
+.msg.user .user-thumb img { display:block; width:auto; height:auto; max-width:160px; max-height:110px; object-fit:contain; }
+.msg.user .user-thumb.chip { padding:4px 8px; font-size:12px; line-height:1.4; color:var(--dim); cursor:default; }
 /* The rewind control is the only way to rewind: the bubble itself stays a
    normal selectable block so text can be selected and copied. */
 .rewind-action {
@@ -849,6 +856,34 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 }
 #attachmentcount { cursor:pointer; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #attachmentnames { max-height:96px; overflow-y:auto; white-space:pre-wrap; overflow-wrap:anywhere; padding-top:4px; }
+/* Live rendered composer: #prompt stays the synced text source while this
+   contenteditable surface shows the markdown and pasted-image thumbnails. */
+#promptedit {
+  grid-area:prompt; width:100%; min-width:0; max-width:none; box-sizing:border-box;
+  min-height:44px; max-height:30vh; max-height:calc(var(--app-height, 100vh) * .30);
+  padding:9px 10px; overflow:auto; overscroll-behavior:contain;
+  border:1px solid var(--line); border-radius:8px; background:var(--surface-2); color:var(--fg);
+  font-size:16px; line-height:1.5; letter-spacing:.01em;
+  text-align:left; cursor:text; white-space:pre-wrap; word-break:break-word;
+}
+#promptedit:empty::before { content:attr(data-placeholder); color:var(--dim); pointer-events:none; }
+#promptedit .prompt-thumb {
+  position:relative; display:inline-block; vertical-align:middle; margin:4px 6px 4px 0; line-height:0;
+  border:1px solid var(--line); border-radius:10px; background:var(--surface-2);
+  overflow:hidden; cursor:zoom-in;
+}
+#promptedit .prompt-thumb img {
+  display:block; width:auto; height:auto; max-width:180px; max-height:120px; object-fit:contain;
+}
+#promptedit .prompt-thumb-remove {
+  position:absolute; top:3px; right:3px; width:24px; min-width:24px; height:24px; min-height:0; padding:0;
+  display:flex; align-items:center; justify-content:center;
+  border:1px solid var(--line); border-radius:50%; background:var(--panel); color:var(--dim);
+  font-size:13px; line-height:1; box-shadow:var(--shadow-sm); cursor:pointer;
+}
+#promptedit:focus-visible { outline:2px solid var(--acc-focus); outline-offset:2px; }
+/* The textarea is only the source of truth while the rich editor is live. */
+#prompt.prompt-source { position:absolute; left:-9999px; top:0; width:1px; min-width:0; height:1px; min-height:0; padding:0; border:0; opacity:0; pointer-events:none; }
 /* Slash-command completion sits above the composer, like the skill picker,
    so opening it never reflows the transcript or the input row. */
 #cmdmenu {
@@ -1131,6 +1166,9 @@ button:active:not(:disabled) { filter:brightness(.96); }
   :root[data-theme="light"] #prompt {
     background:var(--field); border-radius:12px; box-shadow:var(--shadow-sm);
   }
+  :root[data-theme="light"] #promptedit {
+    background:var(--field); border-radius:12px; box-shadow:var(--shadow-sm);
+  }
   :root[data-theme="light"] .execution-group > details > summary:focus-visible {
     outline:2px solid var(--acc-focus); outline-offset:2px;
   }
@@ -1252,6 +1290,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
     outline:2px solid var(--acc-focus); outline-offset:2px;
   }
   #prompt { background:var(--field); border-radius:12px; box-shadow:var(--shadow-sm); }
+  #promptedit { background:var(--field); border-radius:12px; box-shadow:var(--shadow-sm); }
   #sessions { border-right-color:var(--card-edge); }
   #sessfilter { padding:8px 12px; border-radius:12px; background:var(--field); }
   #sesscount { padding:6px 16px; }
@@ -1321,24 +1360,37 @@ button:active:not(:disabled) { filter:brightness(.96); }
      ticks near the sidebar edge, and the caps keep them inside the chat
      column when the gutter is narrow or the column hits its max width. */
   #promptrail {
-    display:flex; flex-direction:column; align-items:flex-start; justify-content:center;
-    gap:6px; position:absolute; left:max(-18px, calc(4px - 2.0833%)); top:50%; transform:translateY(-50%);
-    width:22px; z-index:3; pointer-events:none;
+    display:flex; flex-direction:column; align-items:flex-start; justify-content:flex-start;
+    gap:6px; position:fixed; left:max(-18px, calc(4px - 2.0833%)); top:50%; transform:translateY(-50%);
+    transform-origin:0 50%;
+    width:22px; height:320px; max-height:calc(100vh - 220px); min-height:160px;
+    box-sizing:border-box; padding:4px 0;
+    z-index:3; pointer-events:auto;
+    overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain;
+    scrollbar-width:none; -ms-overflow-style:none; will-change:transform;
   }
   #promptrail[hidden] { display:none; }
+  #promptrail::-webkit-scrollbar { width:0; height:0; }
+  #promptrail button:first-child { margin-top:auto; }
+  #promptrail button:last-child { margin-bottom:auto; }
   #promptrail button {
-    flex:0 0 auto; display:flex; align-items:center; width:22px; height:var(--rail-hit,14px);
+    flex:0 0 auto; display:flex; align-items:center; width:22px; height:var(--rail-hit,10px);
     padding:0; border:0; background:transparent; cursor:pointer; pointer-events:auto;
   }
   #promptrail button::before {
-    content:""; display:block; width:6px; height:2px; border-radius:2px;
-    background:var(--line-2); transition:width .16s ease, background-color .16s ease;
+    content:""; display:block; border-radius:3px;
+    width:var(--rail-w, 10px); height:var(--rail-h, 2px); opacity:var(--rail-alpha, 0.85);
+    background:var(--line-2);
+    background:color-mix(in srgb, var(--fg) var(--rail-mix, 30%), var(--line-2));
+    transition:width .12s ease, height .12s ease, background-color .12s ease, opacity .12s ease;
   }
   #promptrail button.side-note::before { background:var(--acc-line); }
-  #promptrail button.near2::before { width:10px; }
-  #promptrail button.near1::before { width:14px; }
-  #promptrail button.cur::before { width:15px; background:var(--fg); }
-  #promptrail button:hover::before, #promptrail button:focus-visible::before { width:15px; background:var(--fg); }
+  #promptrail button.cur::before { background:var(--fg); opacity:1; }
+  #promptrail button:hover::before, #promptrail button:focus-visible::before { background:var(--fg); opacity:1; }
+  #promptrail button.railpick::before {
+    width:20px; height:4px; opacity:1; background:var(--acc);
+    box-shadow:0 0 0 1px var(--acc-line-soft);
+  }
   #promptrail button:focus-visible { outline:none; }
   #promptrailcard {
     position:absolute; left:max(14px, calc(36px - 2.0833%)); top:0; z-index:4; width:min(340px, 38vw);
@@ -1458,6 +1510,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
     grid-template-areas:"image prompt sidenote send";
   }
   #prompt { grid-area:prompt; width:100%; min-width:0; min-height:40px; padding:7px 10px; font-size:16px; line-height:1.5; border-color:var(--control-border); }
+  #promptedit { grid-area:prompt; width:100%; min-width:0; min-height:40px; padding:7px 10px; font-size:16px; line-height:1.5; border-color:var(--control-border); }
   #img, #send { display:grid; place-items:center; width:36px; min-width:36px; height:36px; padding:0; font-size:16px; }
   #img { grid-area:image; background:transparent; border-color:transparent; color:var(--dim); }
   #img:hover:not(:disabled), #img:focus-visible { background:var(--surface-2); color:var(--fg); }
@@ -1614,6 +1667,12 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #composer:focus-within { border-color:var(--acc-focus); box-shadow:0 0 0 2px var(--focus-ring), var(--shadow-panel); }
   #prompt {
     grid-area:prompt; width:100%; min-height:40px; max-height:38vh; max-height:calc(var(--app-height, 100vh) * .38);
+    box-sizing:border-box; padding:7px 4px 5px; border:0; border-radius:12px;
+    background:transparent; box-shadow:none; outline:none;
+    font-size:16px; line-height:1.5;
+  }
+  #promptedit {
+    grid-area:prompt; width:100%; min-width:0; min-height:40px; max-height:38vh; max-height:calc(var(--app-height, 100vh) * .38);
     box-sizing:border-box; padding:7px 4px 5px; border:0; border-radius:12px;
     background:transparent; box-shadow:none; outline:none;
     font-size:16px; line-height:1.5;
@@ -2256,9 +2315,10 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <div id="composer">
 <button id="img" aria-label="上传文件" title="上传文件"></button>
 <input id="file" type="file" accept="image/*" multiple hidden>
-<textarea id="prompt" placeholder="ask…" rows="1"></textarea>
+<textarea id="prompt" class="prompt-source" placeholder="ask…" rows="1"></textarea>
 <button id="sidenote" type="button" aria-label="send as side note" aria-hidden="true" tabindex="-1" title="send as side note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v11H9l-4 3V5Z"/><path d="M9 9h6"/></svg><span>note</span></button>
 <button id="send" class="primary">➤</button>
+<div id="promptedit" class="msg md" contenteditable="true" role="textbox" aria-multiline="true" aria-label="输入消息" data-placeholder="ask…" spellcheck="false"></div>
 <details id="attachments" hidden>
 <summary id="attachmentcount" role="status" aria-live="polite"></summary>
 <div id="attachmentnames"></div>
@@ -6753,7 +6813,7 @@ function typesetMath(root) {
 // Previews are skipped while a reply is still streaming: the frame would be
 // rebuilt on every paint, and an animation would restart each time. The
 // finished reply is rendered again with previews on.
-function renderMarkdown(src, allowPreviews) {
+function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
   const previews = allowPreviews !== false;
   const compactEdges = typeof window !== "undefined" && typeof window.matchMedia === "function"
     && window.matchMedia("(min-width:701px)").matches;
@@ -6867,7 +6927,11 @@ function renderMarkdown(src, allowPreviews) {
       continue;
     }
     const fence = /^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/.exec(line);
-    if (fence) {
+    // In the composer, an unterminated fence opener only becomes a code block
+    // once the marker is committed by a space or a line break. Typing ``` (or
+    // ```python) on its own line stays literal text while it is being typed.
+    const pendingFence = fenceNeedsBreak && i === lines.length - 1 && !/[ \t]$/.test(line);
+    if (fence && !pendingFence) {
       // A nested fence inside a longer opener is content: only a run at least
       // as long as the opening marker closes the block.
       const closer = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
@@ -7311,12 +7375,15 @@ function setPromptValue(value, force, { resetHistory = false } = {}) {
   if (force || resetHistory) promptHistory?.reset();
   else promptHistory?.record("programmatic", before);
   if (typeof refreshComposerControls === "function") refreshComposerControls();
+  if (typeof renderPromptPreview === "function") renderPromptPreview();
   return true;
 }
 // True while the composer holds the user's attention: an active IME
 // composition, or the field simply has focus.
 function composerInUse() {
-  return promptComposing || document.activeElement === $("prompt");
+  const editor = $("promptedit");
+  const active = document.activeElement;
+  return promptComposing || active === $("prompt") || (!!editor && active === editor);
 }
 function growPrompt() {
   const p = $("prompt");
@@ -7629,6 +7696,736 @@ function renderComposerAttachments() {
   $("attachmentcount").textContent = names.length ? "已选 " + names.length + " 张图片 · " + names.join("、") : "";
   $("attachmentnames").textContent = names.join("\n");
   if (typeof refreshComposerControls === "function") refreshComposerControls();
+  if (typeof renderPromptPreview === "function") renderPromptPreview();
+}
+// Live rendered composer. The #prompt textarea stays the synced source of
+// truth (drafts, commands, history); #promptedit renders that source with the
+// transcript markdown renderer, turns `[[image:name]]` markers into thumbnails
+// from the pending upload bytes, and maps selection edits back to source
+// offsets so beforeinput can update the textarea in place.
+const PROMPT_PREVIEW_MARKER = /\[\[image:([^\]\r\n]+)\]\]/g;
+const PROMPT_PREVIEW_TOKEN = /\uE012ASERVEIMG(\d+)\uE013/g;
+const PROMPT_EDITOR_SKIP_TEXT = ".code-block-toolbar,.code-preview-toolbar,.prompt-thumb,script,style";
+const promptPreviewUrls = new WeakMap();
+function promptPreviewImageUrl(image) {
+  let url = promptPreviewUrls.get(image);
+  if (!url) {
+    const ext = String(image && image.filename || "").split(".").pop().toLowerCase();
+    const mime = (typeof IMAGE_EXTENSION_MIMES !== "undefined" && IMAGE_EXTENSION_MIMES[ext]) || "image/png";
+    url = "data:" + mime + ";base64," + String(image && image.data_base64 || "");
+    promptPreviewUrls.set(image, url);
+  }
+  return url;
+}
+function promptPreviewThumb(image) {
+  const url = promptPreviewImageUrl(image);
+  const thumb = document.createElement("span");
+  thumb.className = "prompt-thumb";
+  thumb.title = String(image.filename || "");
+  thumb.setAttribute("contenteditable", "false");
+  const img = document.createElement("img");
+  img.alt = String(image.filename || "");
+  img.src = url;
+  img.draggable = false;
+  img.onclick = (event) => {
+    if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    if (typeof showViewer === "function") showViewer(url);
+  };
+  thumb.appendChild(img);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.className = "prompt-thumb-remove";
+  remove.title = "移除图片";
+  remove.setAttribute("aria-label", "移除图片");
+  remove.setAttribute("data-remove-image", String(image.filename || ""));
+  remove.textContent = "×";
+  remove.onclick = (event) => {
+    if (event && typeof event.stopPropagation === "function") event.stopPropagation();
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    if (typeof removeComposerImage === "function") removeComposerImage(String(image.filename || ""));
+  };
+  thumb.appendChild(remove);
+  return thumb;
+}
+// Drops one pasted image: its marker leaves the draft and the pending upload
+// follows the marker prune so the attachments popup stays in step.
+function removeComposerImage(name) {
+  const prompt = $("prompt");
+  if (!prompt || typeof name !== "string" || !name) return false;
+  const marker = "[[image:" + name + "]]";
+  const value = String(prompt.value || "");
+  if (typeof setPromptValue === "function" && value.includes(marker)) {
+    setPromptValue(value.replace(marker, "").replace(/\n{3,}/g, "\n\n"));
+  }
+  if (typeof pendingImages !== "undefined" && Array.isArray(pendingImages)) {
+    pendingImages = pendingImages.filter((image) => !image || image.filename !== name);
+  }
+  if (typeof renderComposerAttachments === "function") renderComposerAttachments();
+  if (typeof persistDraft === "function") persistDraft();
+  return true;
+}
+function replacePromptPreviewTokens(root, images) {
+  if (!root || !root.childNodes || !root.childNodes.length) return;
+  for (const child of Array.from(root.childNodes)) {
+    if (child.nodeType === 3) {
+      const value = String(child.nodeValue || "");
+      PROMPT_PREVIEW_TOKEN.lastIndex = 0;
+      if (!PROMPT_PREVIEW_TOKEN.test(value)) continue;
+      PROMPT_PREVIEW_TOKEN.lastIndex = 0;
+      const fragment = document.createDocumentFragment();
+      let last = 0, match;
+      while ((match = PROMPT_PREVIEW_TOKEN.exec(value))) {
+        if (match.index > last) fragment.appendChild(document.createTextNode(value.slice(last, match.index)));
+        const image = images[Number(match[1])];
+        if (image) fragment.appendChild(promptPreviewThumb(image));
+        last = match.index + match[0].length;
+      }
+      if (last < value.length) fragment.appendChild(document.createTextNode(value.slice(last)));
+      if (child.parentNode) child.parentNode.replaceChild(fragment, child);
+    } else if (child.childNodes && child.childNodes.length) {
+      replacePromptPreviewTokens(child, images);
+    }
+  }
+}
+function promptEditorEntryStartPoint(entry) {
+  if (!entry) return null;
+  if (entry.kind === "text") return { node: entry.node, offset: 0 };
+  return entry.startPoint || null;
+}
+function promptEditorEntryEndPoint(entry) {
+  if (!entry) return null;
+  if (entry.kind === "text") return { node: entry.node, offset: entry.end - entry.start };
+  return entry.endPoint || null;
+}
+function promptEditorCollectText(root) {
+  const pieces = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const value = String(node.nodeValue || "");
+      if (value) pieces.push({ kind: "text", node, value });
+      return;
+    }
+    if (node.nodeType === 1) {
+      if (typeof node.matches === "function" && node.matches(PROMPT_EDITOR_SKIP_TEXT)) return;
+      if (String(node.tagName || "").toUpperCase() === "BR") {
+        const parent = node.parentNode;
+        let index = 0;
+        if (parent && parent.childNodes) {
+          for (let i = 0; i < parent.childNodes.length; i++) {
+            if (parent.childNodes[i] === node) { index = i; break; }
+          }
+        }
+        pieces.push({ kind: "br", node, parent, index });
+        return;
+      }
+    }
+    const children = node.childNodes;
+    if (!children) return;
+    for (const child of Array.from(children)) walk(child);
+  };
+  // Top-level blocks are separated by a virtual line break so a caret on a
+  // block boundary resolves to the block it visually belongs to.
+  const children = root && root.childNodes ? Array.from(root.childNodes) : [];
+  let emitted = false;
+  for (const child of children) {
+    const before = pieces.length;
+    walk(child);
+    if (pieces.length > before) {
+      if (emitted) pieces.splice(before, 0, { kind: "boundary" });
+      emitted = true;
+    }
+  }
+  const entries = [];
+  let text = "";
+  for (const piece of pieces) {
+    const start = text.length;
+    if (piece.kind === "text") {
+      entries.push({ kind: "text", node: piece.node, start, end: start + piece.value.length });
+      text += piece.value;
+    } else if (piece.kind === "br") {
+      entries.push({ kind: "br", node: piece.node, parent: piece.parent, index: piece.index,
+        startPoint: piece.parent ? { node: piece.parent, offset: piece.index } : null,
+        endPoint: piece.parent ? { node: piece.parent, offset: piece.index + 1 } : null,
+        start, end: start + 1 });
+      text += "\n";
+    } else {
+      entries.push({ kind: "boundary", start, end: start + 1 });
+      text += "\n";
+    }
+  }
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.kind !== "boundary") continue;
+    let prev = null, next = null;
+    for (let k = i - 1; k >= 0; k--) if (entries[k].kind !== "boundary") { prev = entries[k]; break; }
+    for (let k = i + 1; k < entries.length; k++) if (entries[k].kind !== "boundary") { next = entries[k]; break; }
+    entry.startPoint = prev ? promptEditorEntryEndPoint(prev) : (next ? promptEditorEntryStartPoint(next) : null);
+    entry.endPoint = next ? promptEditorEntryStartPoint(next) : entry.startPoint;
+  }
+  return { text, nodes: entries };
+}
+// Align the raw markdown source with the text the rendered view shows: syntax
+// and injected chrome (bullets, toolbars) are skipped so a caret can hop between
+// the textarea's source offsets and positions in the rendered DOM.
+function promptEditorAlign(source, rendered) {
+  const n = source.length, m = rendered.length;
+  const toRendered = new Int32Array(n + 1).fill(-1);
+  const toSource = new Int32Array(m + 1).fill(-1);
+  toRendered[0] = 0;
+  toSource[0] = 0;
+  const look = 64;
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (source.charCodeAt(i) === rendered.charCodeAt(j)) {
+      toRendered[i] = j;
+      toSource[j] = i;
+      i++;
+      j++;
+      toRendered[i] = j;
+      toSource[j] = i;
+      continue;
+    }
+    let sourceSkip = -1, renderedSkip = -1;
+    for (let k = 1; k <= look && i + k < n; k++) {
+      if (source.charCodeAt(i + k) === rendered.charCodeAt(j)) { sourceSkip = i + k; break; }
+    }
+    for (let k = 1; k <= look && j + k < m; k++) {
+      if (rendered.charCodeAt(j + k) === source.charCodeAt(i)) { renderedSkip = j + k; break; }
+    }
+    if (sourceSkip >= 0 && (renderedSkip < 0 || sourceSkip - i <= renderedSkip - j)) i = sourceSkip;
+    else if (renderedSkip >= 0) j = renderedSkip;
+    else { i++; j++; }
+  }
+  if (i >= n) {
+    for (let q = j; q <= m; q++) toSource[q] = n;
+  } else if (j >= m) {
+    for (let p = i; p <= n; p++) toRendered[p] = m;
+  }
+  for (let p = 1; p <= n; p++) if (toRendered[p] < 0) toRendered[p] = toRendered[p - 1];
+  for (let q = 1; q <= m; q++) if (toSource[q] < 0) toSource[q] = toSource[q - 1];
+  toRendered[0] = 0;
+  toRendered[n] = m;
+  toSource[m] = n;
+  return { toRendered, toSource };
+}
+function promptEditorPoint(nodes, offset) {
+  if (!nodes.length) return null;
+  const value = Math.max(0, offset);
+  for (const entry of nodes) {
+    if (value > entry.end) continue;
+    if (entry.kind === "text") {
+      const length = entry.end - entry.start;
+      return { node: entry.node, offset: Math.max(0, Math.min(length, value - entry.start)) };
+    }
+    if (value <= entry.start) {
+      return entry.startPoint || (entry.parent ? { node: entry.parent, offset: entry.index } : null);
+    }
+    return entry.endPoint || (entry.parent ? { node: entry.parent, offset: entry.index + 1 } : null);
+  }
+  const last = nodes[nodes.length - 1];
+  if (last.kind === "text") return { node: last.node, offset: last.end - last.start };
+  return last.endPoint || (last.parent ? { node: last.parent, offset: last.index + 1 } : null);
+}
+function promptEditorRenderSelection(box, text) {
+  if (typeof document === "undefined" || typeof window === "undefined"
+    || typeof window.getSelection !== "function" || typeof document.createRange !== "function") return;
+  if (document.activeElement !== box) return;
+  const prompt = $("prompt");
+  const selection = window.getSelection();
+  if (!prompt || !selection) return;
+  try {
+    const range = document.createRange();
+    if (!text) {
+      range.setStart(box, 0);
+      range.collapse(true);
+    } else {
+      const map = box._aserveEditorMap;
+      if (!map || !map.nodes.length) {
+        // A draft made only of non-text widgets (an image marker) still needs
+        // a caret host at the end of the editor.
+        range.setStart(box, box.childNodes ? box.childNodes.length : 0);
+        range.collapse(true);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        return;
+      }
+      const start = Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : text.length;
+      const end = Number.isInteger(prompt.selectionEnd) ? prompt.selectionEnd : start;
+      const a = Math.max(0, Math.min(text.length, start));
+      const b = Math.max(a, Math.min(text.length, end));
+      const first = promptEditorPoint(map.nodes, map.toRendered[a]);
+      const second = promptEditorPoint(map.nodes, map.toRendered[b]);
+      if (!first || !second) return;
+      range.setStart(first.node, first.offset);
+      range.setEnd(second.node, second.offset);
+    }
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } catch (_) {}
+}
+function promptEditorDomOffset(map, container, offset) {
+  const root = map && map.root;
+  if (!root || !container) return map && map.nodes && map.nodes.length ? map.nodes[map.nodes.length - 1].end : 0;
+  const isSkipped = (node) => node && node.nodeType === 1
+    && typeof node.matches === "function" && node.matches(PROMPT_EDITOR_SKIP_TEXT);
+  const isBr = (node) => node && node.nodeType === 1 && String(node.tagName || "").toUpperCase() === "BR";
+  let total = 0;
+  let found = null;
+  const measure = (node) => {
+    if (!node) return 0;
+    if (node.nodeType === 3) return String(node.nodeValue || "").length;
+    if (node.nodeType === 1) {
+      if (isSkipped(node)) return 0;
+      if (isBr(node)) return 1;
+    }
+    let sum = 0;
+    const children = node.childNodes;
+    if (children) for (const child of Array.from(children)) sum += measure(child);
+    return sum;
+  };
+  const walk = (node, skipped) => {
+    if (found !== null || !node) return;
+    const skip = skipped || isSkipped(node);
+    if (node.nodeType === 3) {
+      const value = String(node.nodeValue || "");
+      if (node === container) {
+        found = total + (skip ? 0 : Math.max(0, Math.min(value.length, offset)));
+        return;
+      }
+      if (!skip) total += value.length;
+      return;
+    }
+    if (node.nodeType === 1) {
+      if (isBr(node)) {
+        if (node === container) { found = total; return; }
+        if (!skip) total += 1;
+        return;
+      }
+      if (node === container) {
+        if (skip) { found = total; return; }
+        const children = node.childNodes ? Array.from(node.childNodes) : [];
+        const count = Math.max(0, Math.min(children.length, offset));
+        if (node === root) {
+          let emitted = false;
+          for (let i = 0; i < count; i++) {
+            const size = measure(children[i]);
+            if (!size) continue;
+            if (emitted) total += 1;
+            total += size;
+            emitted = true;
+          }
+        } else {
+          for (let i = 0; i < count; i++) total += measure(children[i]);
+        }
+        found = total;
+        return;
+      }
+    }
+    const children = node.childNodes;
+    if (!children) return;
+    if (node === root) {
+      let emitted = false;
+      for (const child of Array.from(children)) {
+        const size = skip ? 0 : measure(child);
+        if (size > 0 && emitted) total += 1;
+        walk(child, skip);
+        if (found !== null) return;
+        if (size > 0) emitted = true;
+      }
+      return;
+    }
+    for (const child of Array.from(children)) {
+      walk(child, skip);
+      if (found !== null) return;
+    }
+  };
+  walk(root, false);
+  return found === null ? total : found;
+}
+function promptEditorRevealCaret(box) {
+  if (!box || typeof document === "undefined" || typeof window === "undefined"
+    || typeof window.getSelection !== "function" || document.activeElement !== box) return;
+  const selection = window.getSelection();
+  if (!selection || !selection.rangeCount) return;
+  try {
+    let rect = selection.getRangeAt(0).cloneRange().getBoundingClientRect();
+    if ((!rect || (!rect.top && !rect.bottom && !rect.height)) && typeof selection.getRangeAt(0).getClientRects === "function") {
+      const rects = selection.getRangeAt(0).getClientRects();
+      rect = rects && rects.length ? rects[rects.length - 1] : rect;
+    }
+    if (!rect || !isFinite(rect.top) || (rect.width === 0 && rect.height === 0)) return;
+    const boxRect = box.getBoundingClientRect();
+    if (rect.bottom > boxRect.bottom - 2) box.scrollTop += rect.bottom - boxRect.bottom + 12;
+    else if (rect.top < boxRect.top + 2) box.scrollTop -= boxRect.top - rect.top + 12;
+  } catch (_) {}
+}
+function promptEditorDomSelection(box) {
+  if (typeof window === "undefined" || typeof window.getSelection !== "function") return null;
+  const selection = window.getSelection();
+  if (!selection || !selection.rangeCount) return null;
+  let range;
+  try { range = selection.getRangeAt(0); } catch (_) { return null; }
+  if (!range) return null;
+  const inside = (node) => !!node && (node === box || (typeof box.contains === "function" && box.contains(node)));
+  if (!inside(range.startContainer) && !inside(range.endContainer)) return null;
+  const map = box._aserveEditorMap;
+  if (!map) return null;
+  const rawStart = promptEditorDomOffset(map, range.startContainer, range.startOffset);
+  const rawEnd = promptEditorDomOffset(map, range.endContainer, range.endOffset);
+  const renderedEnd = map.nodes && map.nodes.length ? map.nodes[map.nodes.length - 1].end : 0;
+  const sourceEnd = map.toSource && map.toSource.length ? map.toSource[map.toSource.length - 1] : 0;
+  const coversAll = rawStart <= 0 && rawEnd >= renderedEnd && renderedEnd > 0;
+  const start = coversAll ? 0 : (map.toSource[rawStart] || 0);
+  const end = coversAll || rawEnd >= renderedEnd ? sourceEnd : (map.toSource[rawEnd] || 0);
+  return start <= end ? { start, end } : { start: end, end: start };
+}
+function promptEditorSyncSelection() {
+  const box = $("promptedit");
+  const prompt = $("prompt");
+  if (!box || !prompt) return null;
+  const selection = promptEditorDomSelection(box);
+  if (!selection) return null;
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(selection.start, selection.end); } catch (_) {}
+  } else {
+    prompt.selectionStart = selection.start;
+    prompt.selectionEnd = selection.end;
+  }
+  return selection;
+}
+function promptEditorPreviousUnit(value, index) {
+  if (index <= 0) return 0;
+  let start = index - 1;
+  if (start > 0 && /[\uDC00-\uDFFF]/.test(value[start]) && /[\uD800-\uDBFF]/.test(value[start - 1])) start--;
+  while (start > 0 && /\p{M}/u.test(value[start])) start--;
+  return start;
+}
+function promptEditorNextUnit(value, index) {
+  if (index >= value.length) return value.length;
+  let end = index + 1;
+  if (/[\uD800-\uDBFF]/.test(value[index]) && end < value.length && /[\uDC00-\uDFFF]/.test(value[end])) end++;
+  while (end < value.length && /\p{M}/u.test(value[end])) end++;
+  return end;
+}
+function promptEditorPreviousWord(value, index) {
+  let cut = index;
+  while (cut > 0 && /\s/.test(value[cut - 1])) cut--;
+  if (cut === 0) return 0;
+  while (cut > 0 && !/\s/.test(value[cut - 1])) cut--;
+  return cut;
+}
+function promptEditorNextWord(value, index) {
+  let cut = index;
+  while (cut < value.length && /\s/.test(value[cut])) cut++;
+  if (cut === value.length) return cut;
+  while (cut < value.length && !/\s/.test(value[cut])) cut++;
+  return cut;
+}
+function promptEditorLineStart(value, index) {
+  return value.lastIndexOf("\n", index - 1) + 1;
+}
+function promptEditorLineEnd(value, index) {
+  const line = value.indexOf("\n", index);
+  return line < 0 ? value.length : line;
+}
+// Once a fence opener line is committed by trailing whitespace (` ```python `),
+// typing the first body character must land on the next line instead of
+// extending the info string. Pressing Enter already adds that line break.
+function promptEditorFenceDraftBreak(value, start, end, text) {
+  if (start !== value.length || end !== value.length) return "";
+  if (!text || !/\S/.test(text) || text.startsWith("\n")) return "";
+  const line = String(value).split("\n").pop();
+  return /^\s*(`{3,}|~{3,})\s*([^\s`]*)[ \t]+$/.test(line) ? "\n" : "";
+}
+let promptEditorShiftExit = "";
+// Locate the fenced code block that owns a source offset. Mirrors the
+// composer fence parsing so a pending opener is not treated as a block.
+function promptEditorFenceBlockAt(value, index) {
+  const src = String(value || "");
+  const lines = src.split("\n");
+  const starts = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+  const caret = Math.max(0, Math.min(src.length, Number.isInteger(index) ? index : src.length));
+  const open = /^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/;
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    const fence = open.exec(line);
+    if (fence && !(i === lines.length - 1 && !/[ \t]$/.test(line))) {
+      const closer = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+      const start = starts[i];
+      let j = i + 1;
+      for (; j < lines.length; j++) if (closer.test(lines[j])) break;
+      const closed = j < lines.length;
+      const closeLineEnd = closed ? starts[j] + lines[j].length : -1;
+      const end = closed ? closeLineEnd : src.length;
+      if (caret >= start && (closed ? caret < end : caret <= end)) {
+        return { fence: fence[1][0].repeat(fence[1].length), lang: fence[2], closed, start, closeLineEnd, end };
+      }
+      i = closed ? j + 1 : lines.length;
+      continue;
+    }
+    i++;
+  }
+  return null;
+}
+// Shift+Enter leaves a code block: an open block gets its closing fence and a
+// fresh paragraph below it; a closed block just moves the caret past it.
+function promptEditorExitCodeBlock() {
+  const prompt = $("prompt");
+  if (!prompt) return false;
+  const value = String(prompt.value || "");
+  const selection = typeof promptEditorSyncSelection === "function" ? promptEditorSyncSelection() : null;
+  const start = selection ? selection.start
+    : (Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : value.length);
+  const block = promptEditorFenceBlockAt(value, start);
+  if (!block) return false;
+  let next = value, caret = value.length;
+  if (!block.closed) {
+    const base = value.endsWith("\n") ? value : value + "\n";
+    next = base + block.fence + "\n";
+    caret = next.length;
+  } else {
+    let after = block.closeLineEnd;
+    if (value.charAt(after) === "\n") after += 1;
+    if (after >= value.length) {
+      if (value.endsWith("\n")) {
+        caret = value.length;
+      } else {
+        next = value + "\n";
+        caret = next.length;
+      }
+    } else {
+      caret = after;
+    }
+  }
+  if (next !== value) {
+    if (typeof promptHistory !== "undefined" && promptHistory && typeof promptHistory.beforeInput === "function") {
+      promptHistory.beforeInput({ inputType: "insertLineBreak" });
+    }
+    prompt.value = next;
+  }
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(caret, caret); } catch (_) {}
+  } else {
+    prompt.selectionStart = caret;
+    prompt.selectionEnd = caret;
+  }
+  if (next !== value) {
+    if (typeof traceMark === "function") traceMark("valueWrite");
+    renderPromptPreview();
+    promptEditorInputEvent("insertLineBreak", "\n");
+    renderPromptPreview();
+  } else {
+    renderPromptPreview();
+  }
+  return true;
+}
+function promptEditorClosedFenceContentEnd(value, caret) {
+  const src = String(value || "");
+  if (!caret || caret > src.length) return -1;
+  const lineStart = src.lastIndexOf("\n", caret - 1) + 1;
+  if (lineStart !== caret) return -1;
+  const lines = src.split("\n");
+  const starts = [];
+  let offset = 0;
+  for (const line of lines) {
+    starts.push(offset);
+    offset += line.length + 1;
+  }
+  const open = /^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/;
+  for (let i = 0; i < lines.length; i++) {
+    const fence = open.exec(lines[i]);
+    if (!fence) continue;
+    const closer = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+    let j = i + 1;
+    while (j < lines.length && !closer.test(lines[j])) j++;
+    if (j >= lines.length) return -1;
+    const closeLineEnd = starts[j] + lines[j].length;
+    const afterLine = src.charAt(closeLineEnd) === "\n" ? closeLineEnd + 1 : closeLineEnd;
+    if (afterLine === caret) return starts[j] > 0 ? starts[j] - 1 : 0;
+    i = j;
+  }
+  return -1;
+}
+function promptEditorEnterCodeBlockAbove() {
+  const prompt = $("prompt");
+  if (!prompt) return false;
+  const value = String(prompt.value || "");
+  const selection = typeof promptEditorSyncSelection === "function" ? promptEditorSyncSelection() : null;
+  const start = selection ? selection.start
+    : (Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : 0);
+  const end = selection ? selection.end : start;
+  if (start !== end) return false;
+  const target = promptEditorClosedFenceContentEnd(value, start);
+  if (target < 0) return false;
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(target, target); } catch (_) {}
+  } else {
+    prompt.selectionStart = target;
+    prompt.selectionEnd = target;
+  }
+  renderPromptPreview();
+  return true;
+}
+function promptEditorApplyEdit(kind, data) {
+  const prompt = $("prompt");
+  if (!prompt) return null;
+  const value = String(prompt.value || "");
+  const start = Number.isInteger(prompt.selectionStart) ? Math.max(0, Math.min(value.length, prompt.selectionStart)) : value.length;
+  const end = Number.isInteger(prompt.selectionEnd) ? Math.max(start, Math.min(value.length, prompt.selectionEnd)) : start;
+  const eventType = kind || "insertText";
+  let next = value, nextStart = start, nextEnd = end, eventData = data ?? null;
+  switch (eventType) {
+    case "insertText":
+    case "insertReplacementText":
+    case "insertFromPaste":
+    case "insertFromDrop":
+    case "insertFromYank": {
+      let insert = typeof data === "string" ? data : "";
+      if (!insert) return null;
+      const prefix = promptEditorFenceDraftBreak(value, start, end, insert);
+      if (prefix) insert = prefix + insert;
+      next = value.slice(0, start) + insert + value.slice(end);
+      nextStart = nextEnd = start + insert.length;
+      eventData = insert;
+      break;
+    }
+    case "insertLineBreak":
+    case "insertParagraph": {
+      next = value.slice(0, start) + "\n" + value.slice(end);
+      nextStart = nextEnd = start + 1;
+      eventData = "\n";
+      break;
+    }
+    case "deleteContentBackward":
+    case "deleteWordBackward":
+    case "deleteSoftLineBackward":
+    case "deleteHardLineBackward": {
+      if (end > start) {
+        next = value.slice(0, start) + value.slice(end);
+        nextStart = nextEnd = start;
+      } else if (start > 0) {
+        let cut = start;
+        if (eventType === "deleteContentBackward") cut = promptEditorPreviousUnit(value, start);
+        else if (eventType === "deleteWordBackward") cut = promptEditorPreviousWord(value, start);
+        else if (eventType === "deleteHardLineBackward") cut = 0;
+        else cut = promptEditorLineStart(value, start);
+        next = value.slice(0, cut) + value.slice(start);
+        nextStart = nextEnd = cut;
+      }
+      eventData = null;
+      break;
+    }
+    case "deleteContentForward":
+    case "deleteWordForward":
+    case "deleteSoftLineForward":
+    case "deleteHardLineForward": {
+      if (end > start) {
+        next = value.slice(0, start) + value.slice(end);
+        nextStart = nextEnd = start;
+      } else if (start < value.length) {
+        let cut = start;
+        if (eventType === "deleteContentForward") cut = promptEditorNextUnit(value, start);
+        else if (eventType === "deleteWordForward") cut = promptEditorNextWord(value, start);
+        else if (eventType === "deleteHardLineForward") cut = value.length;
+        else cut = promptEditorLineEnd(value, start);
+        next = value.slice(0, start) + value.slice(cut);
+        nextStart = nextEnd = start;
+      }
+      eventData = null;
+      break;
+    }
+    case "deleteByCut":
+    case "deleteContent": {
+      if (end <= start) return null;
+      next = value.slice(0, start) + value.slice(end);
+      nextStart = nextEnd = start;
+      eventData = null;
+      break;
+    }
+    default:
+      return null;
+  }
+  if (next === value) return null;
+  prompt.value = next;
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(nextStart, nextEnd); } catch (_) {}
+  } else {
+    prompt.selectionStart = nextStart;
+    prompt.selectionEnd = nextEnd;
+  }
+  if (typeof traceMark === "function") traceMark("valueWrite");
+  return { inputType: eventType, data: eventData };
+}
+function promptEditorInputEvent(inputType, data) {
+  const prompt = $("prompt");
+  if (!prompt || typeof prompt.dispatchEvent !== "function") return;
+  let event = null;
+  try {
+    if (typeof InputEvent === "function") {
+      event = new InputEvent("input", { bubbles: true, inputType: inputType || "insertText", data: data ?? null });
+    }
+  } catch (_) { event = null; }
+  if (!event) {
+    try {
+      if (typeof Event === "function") {
+        event = new Event("input", { bubbles: true });
+        if (typeof Object.defineProperty === "function") {
+          Object.defineProperty(event, "inputType", { value: inputType || "insertText" });
+          Object.defineProperty(event, "data", { value: data ?? null });
+        }
+      }
+    } catch (_) { event = null; }
+  }
+  if (event) prompt.dispatchEvent(event);
+}
+function renderPromptPreview() {
+  const box = $("promptedit");
+  const prompt = $("prompt");
+  if (!box || !prompt) return;
+  const text = String(prompt.value || "");
+  const images = typeof pendingImages !== "undefined" && Array.isArray(pendingImages) ? pendingImages : [];
+  const key = text + "\u0000" + images.map((image) => String(image && image.filename || "") + ":" + String(image && image.data_base64 || "").length).join("\u0000");
+  if (box._aservePreviewKey !== key) {
+    const phraseScrollTop = typeof box.scrollTop === "number" ? box.scrollTop : 0;
+    box._aservePreviewKey = key;
+    if (!text) {
+      box.textContent = "";
+      box._aserveEditorMap = { root: box, nodes: [], toRendered: new Int32Array(1), toSource: new Int32Array(1) };
+    } else {
+      // The markdown renderer trims leading and trailing newlines. A zero-width
+      // space keeps blank lines visible so Enter moves the caret to a new line.
+      const padStart = text.charAt(0) === "\n";
+      const padEnd = text.charAt(text.length - 1) === "\n";
+      const renderSource = (padStart ? "\u200B" : "") + text + (padEnd ? "\u200B" : "");
+      const shown = [];
+      const tokenized = renderSource.replace(PROMPT_PREVIEW_MARKER, (marker, name) => {
+        const image = images.find((candidate) => candidate && candidate.filename === name);
+        if (!image) return marker;
+        const index = shown.push(image) - 1;
+        return "\uE012ASERVEIMG" + index + "\uE013";
+      });
+      box.innerHTML = typeof renderMarkdown === "function" ? renderMarkdown(tokenized, false, true) : "";
+      if (shown.length && typeof document !== "undefined"
+        && typeof document.createDocumentFragment === "function") replacePromptPreviewTokens(box, shown);
+      const collected = promptEditorCollectText(box);
+      const aligned = promptEditorAlign(text, collected.text);
+      box._aserveEditorMap = { root: box, nodes: collected.nodes, toRendered: aligned.toRendered, toSource: aligned.toSource };
+    }
+    box._aserveKeepScrollTop = phraseScrollTop;
+  }
+  promptEditorRenderSelection(box, text);
+  if (typeof box._aserveKeepScrollTop === "number") {
+    try { box.scrollTop = box._aserveKeepScrollTop; } catch (_) {}
+    box._aserveKeepScrollTop = null;
+  }
+  promptEditorRevealCaret(box);
 }
 function readImageDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -8223,7 +9020,9 @@ function focusComposer() {
   const prompt = $("prompt");
   if (!prompt) return;
   if (window.matchMedia && window.matchMedia("(max-width:700px)").matches) return;
-  if ((typeof promptComposing !== "undefined" && promptComposing) || document.activeElement === prompt) return;
+  const editor = $("promptedit");
+  const active = document.activeElement;
+  if ((typeof promptComposing !== "undefined" && promptComposing) || active === prompt || (!!editor && active === editor)) return;
   try { prompt.focus({ preventScroll: true }); } catch (_) { prompt.focus(); }
 }
 function switchSession(nextId, saveCurrent = true) {
@@ -8421,10 +9220,10 @@ async function renderQuestionPage(panel, list, want) {
 // `parent` mounts the node inside a live turn's own container instead of the
 // transcript: a turn whose session the user has left must keep rendering into
 // its own box, not into whatever the transcript happens to show now.
-function addMsg(role, text, cls, parent, timeSource = null) {
+function addMsg(role, text, cls, parent, timeSource = null, markdown = false) {
   const root = parent || $("msgs");
   const follow = !parent && shouldFollowOutput(root);
-  const d = createPlainMessageNode(role, text, cls);
+  const d = createPlainMessageNode(role, text, cls, markdown);
   if (timeSource && role === "user") {
     // History display text is trimmed; copy keeps the canonical question intact.
     if (timeSource.content != null && !d.classList.contains("side-note")) addUserCopy(d, textOf(timeSource.content, true));
@@ -8520,12 +9319,16 @@ function setAnswerDuration(root, ms) {
   label.textContent = "(耗时 " + formatElapsed(ms) + ")";
 }
 // Construction owns only the detached node; callers own mounting and effects.
-function createPlainMessageNode(role, text, cls) {
+function createPlainMessageNode(role, text, cls, markdown = false) {
   const d = document.createElement("div");
-  d.className = "msg " + cls;
+  d.className = "msg " + cls + (markdown ? " md" : "");
   d.dataset.role = role;
   if (role === "user") d.dataset.question = text;
-  d.innerHTML = esc(text) || "<span style='color:var(--dim)'>(empty)</span>";
+  if (markdown && typeof renderMarkdown === "function") {
+    d.innerHTML = (text ? renderMarkdown(text) : "") || "<span style='color:var(--dim)'>(empty)</span>";
+  } else {
+    d.innerHTML = esc(text) || "<span style='color:var(--dim)'>(empty)</span>";
+  }
   if (role === "user") addUserCopy(d);
   return d;
 }
@@ -8625,7 +9428,8 @@ function decorateMedia(root) {
   let capped = false;
   const seen = new Set();
   for (const node of nodes) {
-    if (node.parentElement.closest(".math")) continue;
+    if (node.parentElement && (node.parentElement.closest(".math")
+      || node.parentElement.closest(".user-thumb, .prompt-thumb"))) continue;
     const text = node.nodeValue || "";
     if (!budget || text.indexOf(".") === -1) continue;
     // Resolved lazily so a harness that loads this function alone still runs.
@@ -12184,7 +12988,9 @@ function runDesktopModelCommand(text, options = {}) {
 function desktopCompletionOwner() { return { base: store.base, sid: typeof sessionId === "undefined" ? "" : sessionId }; }
 function desktopSnapshotCurrent(snapshot) {
   const prompt = $("prompt"), owner = desktopCompletionOwner();
-  return isDesktopCommandCompletion() && document.activeElement === prompt && owner.base === snapshot.base && owner.sid === snapshot.sid
+  const editor = $("promptedit");
+  const active = document.activeElement;
+  return isDesktopCommandCompletion() && (active === prompt || (!!editor && active === editor)) && owner.base === snapshot.base && owner.sid === snapshot.sid
     && prompt.value === snapshot.expectedValue && prompt.selectionStart === snapshot.caret && prompt.selectionEnd === snapshot.selectionEnd;
 }
 function desktopCommandSnapshot(context, candidates) {
@@ -12324,18 +13130,27 @@ function desktopCommandKeydown(e) {
 }
 function wireDesktopCommandCompletion() {
   const prompt = $("prompt");
+  const editor = $("promptedit");
+  const targets = [prompt];
+  if (editor && typeof editor.addEventListener === "function") targets.push(editor);
   const moved = () => {
     const snapshot = desktopCompletion.session || desktopCompletion.menu || desktopCompletion.request;
     if (snapshot && !desktopSnapshotCurrent(snapshot)) closeCommandMenu();
   };
-  for (const event of ["beforeinput", "input", "paste", "click", "blur", "focusout", "compositionstart"]) {
-    prompt.addEventListener(event, invalidateDesktopCompletion);
+  for (const target of targets) {
+    for (const event of ["beforeinput", "input", "paste", "click", "blur", "focusout", "compositionstart"]) {
+      target.addEventListener(event, invalidateDesktopCompletion);
+    }
+    target.addEventListener("select", moved);
+    target.addEventListener("keyup", (e) => {
+      if (typeof promptEditorSyncSelection === "function") promptEditorSyncSelection();
+      if (promptComposing || e.isComposing || e.keyCode === 229 || !isDesktopCommandCompletion()) return;
+      if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) { moved(); refreshCommandMenu(); }
+    });
   }
-  prompt.addEventListener("select", moved);
-  document.addEventListener("selectionchange", moved);
-  prompt.addEventListener("keyup", (e) => {
-    if (promptComposing || e.isComposing || e.keyCode === 229 || !isDesktopCommandCompletion()) return;
-    if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) { moved(); refreshCommandMenu(); }
+  document.addEventListener("selectionchange", () => {
+    if (typeof promptEditorSyncSelection === "function") promptEditorSyncSelection();
+    moved();
   });
   const resized = () => {
     if (!isDesktopCommandCompletion() && (desktopCompletion.menu || desktopCompletion.session || desktopCompletion.request)) closeCommandMenu();
@@ -12469,6 +13284,8 @@ function setCommandActive(index) {
   const active = options[commandActive];
   if (active) {
     $("prompt").setAttribute("aria-activedescendant", active.id);
+    const editor = $("promptedit");
+    if (editor) editor.setAttribute("aria-activedescendant", active.id);
     active.scrollIntoView?.({ block: "nearest" });
   }
 }
@@ -12486,10 +13303,17 @@ function closeCommandMenu() {
     prompt.removeAttribute("aria-activedescendant");
     prompt.setAttribute("aria-expanded", "false");
   }
+  const editor = $("promptedit");
+  if (editor) {
+    editor.removeAttribute("aria-activedescendant");
+    editor.setAttribute("aria-expanded", "false");
+  }
 }
 function refreshCommandMenu() {
   const prompt = $("prompt");
-  if (!prompt || promptComposing || document.activeElement !== prompt) { closeCommandMenu(); return; }
+  const editor = $("promptedit");
+  const active = document.activeElement;
+  if (!prompt || promptComposing || (active !== prompt && active !== editor)) { closeCommandMenu(); return; }
   if (isDesktopCommandCompletion()) { refreshDesktopCommandMenu(); return; }
   const context = commandContext(prompt.value, prompt.selectionStart, prompt.selectionEnd);
   if (!context) { closeCommandMenu(); return; }
@@ -12501,8 +13325,15 @@ function refreshCommandMenu() {
   $("cmdmenu").hidden = false;
   prompt.setAttribute("aria-expanded", "true");
   prompt.setAttribute("aria-controls", "cmdoptions");
+  if (editor) {
+    editor.setAttribute("aria-expanded", "true");
+    editor.setAttribute("aria-controls", "cmdoptions");
+  }
   if (commandMatches.length) setCommandActive(0);
-  else prompt.removeAttribute("aria-activedescendant");
+  else {
+    prompt.removeAttribute("aria-activedescendant");
+    if (editor) editor.removeAttribute("aria-activedescendant");
+  }
 }
 function commandReplacementPlan(value, context, command) {
   if (context?.kind === "argument") return desktopReplacementPlan(value, context, command);
@@ -14819,8 +15650,20 @@ function promptRailRow(historyIndex, text) {
 // position, preview the prompt and its final answer on hover or focus, and
 // jump to the row on click. It is derived from the DOM, so it needs no fetch.
 let promptRailEntries = [];
+
 let promptRailButtons = [];
 let promptRailSignature = "";
+let promptRailActiveIndex = -1;
+let promptRailCursor = -1;
+let promptRailHovering = false;
+let promptRailSqueeze = 0;
+let promptRailSqueezeVelocity = 0;
+let promptRailSqueezeHeight = 0;
+let promptRailSqueezeFrame = 0;
+let promptRailSqueezeLast = 0;
+let promptRailSqueezeGateAt = -1e9;
+const PROMPT_RAIL_HIT = 10;
+const PROMPT_RAIL_GAP = 2;
 
 function promptRailText(node) {
   if (!node) return "";
@@ -14861,13 +15704,198 @@ function promptRailAnswer(row) {
   return answer;
 }
 
-function setPromptRailActive(index) {
-  promptRailButtons.forEach((button, i) => {
-    const distance = Math.abs(i - index);
+function promptRailAnchor(entries, anchor) {
+  if (!anchor || !entries.length) return -1;
+  if (anchor.historyIndex) {
+    const exact = entries.findIndex((entry) => entry.historyIndex === anchor.historyIndex && entry.text === anchor.text);
+    if (exact >= 0) return exact;
+  }
+  return entries.findIndex((entry) => entry.text === anchor.text);
+}
+function promptRailMarkPick(index) {
+  const entries = promptRailEntries;
+  const next = index >= 0 && index < entries.length ? index : -1;
+  promptRailCursor = next;
+  for (const button of promptRailButtons) {
+    if (!button || !button.classList) continue;
+    button.classList.toggle("railpick", button._railIndex === next);
+  }
+}
+function promptRailApplyActiveClasses() {
+  const active = promptRailActiveIndex;
+  for (const button of promptRailButtons) {
+    if (!button || !button.classList) continue;
+    const index = Number(button._railIndex);
+    const distance = Number.isFinite(index) ? Math.abs(index - active) : 99;
     button.classList.toggle("cur", distance === 0);
     button.classList.toggle("near1", distance === 1);
     button.classList.toggle("near2", distance === 2);
+  }
+}
+function promptRailRevealIndex(index) {
+  const rail = $("promptrail");
+  const button = promptRailButtons[index];
+  if (!rail || !button || typeof rail.scrollTop !== "number") return;
+  const top = Number(button.offsetTop);
+  const height = Number(button.offsetHeight) || PROMPT_RAIL_HIT;
+  const view = Number(rail.clientHeight);
+  if (!Number.isFinite(top) || !Number.isFinite(view) || view <= 0) return;
+  const scrollTop = Number(rail.scrollTop) || 0;
+  if (top < scrollTop) rail.scrollTop = Math.max(0, top);
+  else if (top + height > scrollTop + view) rail.scrollTop = Math.max(0, top + height - view);
+}
+function promptRailPaintWave(clientY) {
+  const buttons = promptRailButtons || [];
+  if (!buttons.length) return;
+  const pitch = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
+  const sigma = pitch * 2.2;
+  const sigma2 = 2 * sigma * sigma;
+  const y = typeof clientY === "number" ? clientY : null;
+  for (const button of buttons) {
+    if (!button || !button.style || typeof button.style.setProperty !== "function") continue;
+    let wave = 0;
+    if (y !== null && typeof button.getBoundingClientRect === "function") {
+      const rect = button.getBoundingClientRect();
+      const center = rect.top + rect.height / 2;
+      const distance = y - center;
+      wave = Math.exp(-(distance * distance) / sigma2);
+      if (wave < 0.02) wave = 0;
+    }
+    button.style.setProperty("--rail-w", (8 + wave * 12).toFixed(1) + "px");
+    button.style.setProperty("--rail-h", (2 + wave * 2).toFixed(1) + "px");
+    button.style.setProperty("--rail-alpha", (0.8 + wave * 0.2).toFixed(2));
+    button.style.setProperty("--rail-mix", Math.round(25 + wave * 70) + "%");
+  }
+}
+function promptRailBump(rail, direction) {
+  if (!rail) return;
+  const sign = direction === "up" ? -1 : 1;
+  const height = Number(rail.clientHeight);
+  if (Number.isFinite(height) && height > 0) promptRailSqueezeHeight = height;
+  const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
+  const idleFor = now - promptRailSqueezeGateAt;
+  promptRailSqueezeGateAt = now;
+  // One subtle compression per wheel gesture; repeated wheel ticks while the
+  // gesture is still active do not re-kick the rail into another twitch.
+  if (idleFor >= 220) {
+    promptRailSqueezeVelocity = Math.max(-4.2, Math.min(4.2, promptRailSqueezeVelocity + sign * 2.8));
+  }
+  if (promptRailSqueeze === 0 && promptRailSqueezeVelocity === 0) return;
+  if (typeof requestAnimationFrame === "function") {
+    if (!promptRailSqueezeFrame) {
+      promptRailSqueezeLast = (typeof performance !== "undefined" && performance.now)
+        ? performance.now() : Date.now();
+      promptRailSqueezeFrame = requestAnimationFrame(promptRailSqueezeTick);
+    }
+  } else {
+    promptRailSqueeze = sign * 0.08;
+    promptRailApplySqueeze(rail);
+  }
+}
+function promptRailApplySqueeze(rail) {
+  if (!rail || !rail.style) return;
+  const c = promptRailSqueeze;
+  if (Math.abs(c) < 0.0012) {
+    rail.style.transform = "";
+    return;
+  }
+  const compress = Math.min(0.04, Math.abs(c) * 0.35);
+  const scaleY = 1 - compress;
+  const scaleX = 1 + compress * 0.2;
+  const height = promptRailSqueezeHeight || 320;
+  const dy = Math.sign(c) * (height / 2) * compress;
+  rail.style.transform = "translateY(calc(-50% " + (dy >= 0 ? "+ " : "- ") + Math.abs(dy).toFixed(2)
+    + "px)) scale(" + scaleX.toFixed(4) + ", " + scaleY.toFixed(4) + ")";
+}
+function promptRailSqueezeTick(now) {
+  const rail = $("promptrail");
+  const stamp = typeof now === "number" ? now
+    : ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now());
+  const dt = Math.min(0.032, Math.max(0.001, (stamp - promptRailSqueezeLast) / 1000));
+  promptRailSqueezeLast = stamp;
+  const stiffness = 380;
+  const damping = 38;
+  const accel = -stiffness * promptRailSqueeze - damping * promptRailSqueezeVelocity;
+  promptRailSqueezeVelocity += accel * dt;
+  promptRailSqueeze += promptRailSqueezeVelocity * dt;
+  if (Math.abs(promptRailSqueeze) < 0.0012 && Math.abs(promptRailSqueezeVelocity) < 0.02) {
+    promptRailSqueeze = 0;
+    promptRailSqueezeVelocity = 0;
+    promptRailSqueezeFrame = 0;
+    promptRailApplySqueeze(rail);
+    return;
+  }
+  promptRailApplySqueeze(rail);
+  promptRailSqueezeFrame = requestAnimationFrame(promptRailSqueezeTick);
+}
+function promptRailSyncPointer(clientY) {
+  if (typeof clientY !== "number" || !promptRailButtons.length) return;
+  promptRailPaintWave(clientY);
+  let best = -1;
+  let bestDistance = Infinity;
+  for (let index = 0; index < promptRailButtons.length; index++) {
+    const button = promptRailButtons[index];
+    if (!button || typeof button.getBoundingClientRect !== "function") continue;
+    const rect = button.getBoundingClientRect();
+    if (!rect || (!rect.height && !rect.width)) continue;
+    if (clientY >= rect.top && clientY <= rect.bottom) { best = index; bestDistance = 0; break; }
+    const distance = Math.abs(clientY - (rect.top + rect.height / 2));
+    if (distance < bestDistance) { best = index; bestDistance = distance; }
+  }
+  if (best < 0) return;
+  const button = promptRailButtons[best];
+  promptRailMarkPick(best);
+  if (button) showPromptRailCard(button, best);
+}
+function renderPromptRailWindow() {
+  const rail = $("promptrail");
+  if (!rail) return;
+  const entries = promptRailEntries;
+  rail.textContent = "";
+  rail.style.gap = PROMPT_RAIL_GAP + "px";
+  if (rail.style.setProperty) rail.style.setProperty("--rail-hit", PROMPT_RAIL_HIT + "px");
+  const buttons = [];
+  entries.forEach((entry, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "prailtick" + (entry.sideNote ? " side-note" : "");
+    button.setAttribute("aria-label", entry.text.slice(0, 120));
+    button._railRow = entry.row;
+    button._railIndex = index;
+    const preview = (event) => {
+      promptRailHovering = true;
+      promptRailMarkPick(index);
+      showPromptRailCard(button, index);
+      if (event && typeof event.clientY === "number") promptRailPaintWave(event.clientY);
+    };
+    button.addEventListener("mouseenter", preview);
+    button.addEventListener("mouseleave", (event) => {
+      const next = event && event.relatedTarget;
+      if (next && (next === rail || (typeof rail.contains === "function" && rail.contains(next)))) return;
+      hidePromptRailCard();
+    });
+    button.addEventListener("focus", preview);
+    button.addEventListener("blur", hidePromptRailCard);
+    button.onclick = (event) => {
+      if (event && event.stopPropagation) event.stopPropagation();
+      jumpToPromptRail(index);
+    };
+    rail.appendChild(button);
+    buttons.push(button);
   });
+  promptRailButtons = buttons;
+  promptRailApplyActiveClasses();
+  promptRailMarkPick(promptRailCursor);
+  if (promptRailCursor >= 0 && buttons[promptRailCursor]) showPromptRailCard(buttons[promptRailCursor], promptRailCursor);
+  else hidePromptRailCard();
+}
+function setPromptRailActive(index) {
+  const entries = promptRailEntries;
+  if (!entries.length) return;
+  const active = Math.max(0, Math.min(entries.length - 1, index));
+  promptRailActiveIndex = active;
+  promptRailApplyActiveClasses();
+  if (!promptRailHovering) promptRailRevealIndex(active);
 }
 
 function updatePromptRailActive() {
@@ -14923,7 +15951,8 @@ function showPromptRailCard(button, index) {
   const wrap = $("msgwrap");
   const wrapHeight = (wrap && wrap.clientHeight) || 0;
   const cardHeight = card.offsetHeight || 0;
-  const center = (rail.offsetTop || 0) + (button.offsetTop || 0) + (button.offsetHeight || 0) / 2;
+  const center = (rail.offsetTop || 0) + (button.offsetTop || 0) - (Number(rail.scrollTop) || 0)
+    + (button.offsetHeight || 0) / 2;
   let top = center - cardHeight / 2;
   if (wrapHeight > 0 && cardHeight > 0) top = Math.max(8, Math.min(wrapHeight - cardHeight - 8, top));
   card.style.top = Math.max(0, Math.round(top)) + "px";
@@ -14932,6 +15961,16 @@ function showPromptRailCard(button, index) {
 function hidePromptRailCard() {
   const card = $("promptrailcard");
   if (card) card.hidden = true;
+}
+
+function placePromptRail() {
+  const rail = $("promptrail");
+  const wrap = $("msgwrap");
+  if (!rail || !wrap || typeof wrap.getBoundingClientRect !== "function") return;
+  const rect = wrap.getBoundingClientRect();
+  if (!rect || !Number.isFinite(rect.left) || !rect.width) return;
+  const gutter = Math.max(-18, 4 - rect.width * 0.0208333);
+  rail.style.left = Math.round(rect.left + gutter) + "px";
 }
 
 function syncPromptRail(force = false) {
@@ -14947,8 +15986,12 @@ function syncPromptRail(force = false) {
     promptRailEntries = [];
     promptRailButtons = [];
     promptRailSignature = "";
+    promptRailActiveIndex = -1;
+    promptRailCursor = -1;
+    promptRailHovering = false;
     return;
   }
+  placePromptRail();
   const entries = [];
   for (const row of msgs.querySelectorAll(".user-msg-row")) {
     const bubble = row.querySelector(".msg.user");
@@ -14956,6 +15999,7 @@ function syncPromptRail(force = false) {
     if (!text) continue;
     entries.push({
       row,
+      bubble,
       text,
       historyIndex: bubble && bubble.dataset.historyIndex ? bubble.dataset.historyIndex : "",
       sideNote: !!(bubble && bubble.dataset.sideNote === "true"),
@@ -14968,54 +16012,54 @@ function syncPromptRail(force = false) {
     promptRailEntries = [];
     promptRailButtons = [];
     promptRailSignature = "";
+    promptRailActiveIndex = -1;
+    promptRailCursor = -1;
+    promptRailHovering = false;
     return;
   }
   rail.hidden = false;
   const first = entries[0], last = entries[entries.length - 1];
   const signature = entries.length + "|" + (first.row.dataset.historyIndex || "") + "|" + (last.row.dataset.historyIndex || "")
     + "|" + first.text.length + "|" + last.text.length;
-  const sameRows = promptRailButtons.length === entries.length
-    && promptRailButtons.every((button, index) => button._railRow === entries[index].row);
+  const prevEntries = promptRailEntries;
+  const prevCursorEntry = promptRailCursor >= 0 ? prevEntries[promptRailCursor] : null;
+  const prevScrollTop = Number(rail.scrollTop) || 0;
+  const railStep = PROMPT_RAIL_HIT + PROMPT_RAIL_GAP;
+  const prevFirstIndex = Math.max(0, Math.floor(prevScrollTop / railStep));
+  const prevAnchorEntry = prevEntries[prevFirstIndex] || prevEntries[0] || null;
+  const sameRows = prevEntries.length === entries.length
+    && prevEntries.every((entry, index) => entry.row === entries[index].row);
   if (!force && signature === promptRailSignature && sameRows) {
     updatePromptRailActive();
     return;
   }
   // Layout reads stay on the rebuild path so streaming mutations only update
-  // the active tick from cached offsets.
+  // the active tick from cached positions. Row wrappers are display:contents,
+  // so measure the mounted bubble instead (their offsetTop is always 0).
+  const msgsRect = typeof msgs.getBoundingClientRect === "function" ? msgs.getBoundingClientRect() : null;
   entries.forEach((entry) => {
-    const top = Number(entry.row.offsetTop);
-    entry.top = Number.isFinite(top) ? top + (Number(entry.row.offsetHeight) || 0) / 2 : NaN;
+    const anchor = entry.bubble || entry.row;
+    let top = NaN;
+    if (msgsRect && anchor && typeof anchor.getBoundingClientRect === "function") {
+      const rect = anchor.getBoundingClientRect();
+      top = rect.top - msgsRect.top + (msgs.scrollTop || 0) + rect.height / 2;
+    } else {
+      const raw = Number(entry.row.offsetTop);
+      top = Number.isFinite(raw) ? raw + (Number(entry.row.offsetHeight) || 0) / 2 : NaN;
+    }
+    entry.top = Number.isFinite(top) ? top : NaN;
   });
   promptRailEntries = entries;
-  rail.textContent = "";
-  if (card) card.hidden = true;
-  const n = entries.length;
-  const viewport = typeof window !== "undefined" && window.innerHeight ? window.innerHeight : 800;
-  const height = Math.min(Math.max(240, viewport * 0.62), 520);
-  let hit = 14;
-  if (n * hit > height) hit = Math.max(4, Math.floor(height / n));
-  const gap = n > 1 ? Math.max(0, Math.min(6, Math.floor((height - n * hit) / (n - 1)))) : 0;
-  rail.style.gap = gap + "px";
-  if (rail.style.setProperty) rail.style.setProperty("--rail-hit", hit + "px");
-  const buttons = [];
-  entries.forEach((entry, index) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "prailtick" + (entry.sideNote ? " side-note" : "");
-    button.setAttribute("aria-label", entry.text.slice(0, 120));
-    button._railRow = entry.row;
-    button.addEventListener("mouseenter", () => showPromptRailCard(button, index));
-    button.addEventListener("mouseleave", hidePromptRailCard);
-    button.addEventListener("focus", () => showPromptRailCard(button, index));
-    button.addEventListener("blur", hidePromptRailCard);
-    button.onclick = (event) => {
-      if (event && event.stopPropagation) event.stopPropagation();
-      jumpToPromptRail(index);
-    };
-    rail.appendChild(button);
-    buttons.push(button);
-  });
-  promptRailButtons = buttons;
+  const cursorIndex = promptRailAnchor(entries, prevCursorEntry);
+  promptRailCursor = cursorIndex >= 0 ? cursorIndex : -1;
+  renderPromptRailWindow();
+  const anchorIndex = promptRailAnchor(entries, prevAnchorEntry);
+  if (anchorIndex >= 0 && prevEntries.length) {
+    const offset = prevScrollTop - prevFirstIndex * railStep;
+    rail.scrollTop = Math.max(0, anchorIndex * railStep + offset);
+  } else {
+    rail.scrollTop = prevScrollTop;
+  }
   promptRailSignature = signature;
   updatePromptRailActive();
 }
@@ -15023,23 +16067,54 @@ function syncPromptRail(force = false) {
 if ($("msgs") && typeof $("msgs").addEventListener === "function") {
   $("msgs").addEventListener("scroll", () => { updatePromptRailActive(); }, { passive: true });
 }
-// The rail floats over the transcript's left gutter, so wheel events aimed at
-// a tick must reach the transcript instead of falling through to the page.
+// The rail keeps a fixed, centered box and scrolls its own tick list inside:
+// hovering and wheeling rolls the ticks under the pointer instead of moving
+// the page, and the tick under the mouse stays the selected one.
 if ($("promptrail") && typeof $("promptrail").addEventListener === "function") {
   $("promptrail").addEventListener("wheel", (event) => {
-    const msgs = $("msgs");
-    if (!msgs) return;
-    let delta = event.deltaY || 0;
-    if (event.deltaMode === 1) delta *= 18;
-    else if (event.deltaMode === 2) delta *= (msgs.clientHeight || 0);
-    if (!delta) return;
+    const rail = $("promptrail");
+    if (!rail) return;
     if (event.preventDefault) event.preventDefault();
-    msgs.scrollTop = (msgs.scrollTop || 0) + delta;
-    updatePromptRailActive();
+    promptRailHovering = true;
+    let delta = Number(event.deltaY) || 0;
+    if (event.deltaMode === 1) delta *= (PROMPT_RAIL_HIT + PROMPT_RAIL_GAP);
+    else if (event.deltaMode === 2) delta *= Math.max(1, Number(rail.clientHeight) || 200);
+    if (!delta) return;
+    const maxScroll = Math.max(0, (Number(rail.scrollHeight) || 0) - (Number(rail.clientHeight) || 0));
+    const direction = delta > 0 ? "down" : "up";
+    if (maxScroll <= 0) {
+      promptRailBump(rail, direction);
+      return;
+    }
+    const before = Number(rail.scrollTop) || 0;
+    const next = Math.max(0, Math.min(maxScroll, before + delta));
+    rail.scrollTop = next;
+    if (next === before) promptRailBump(rail, direction);
+    promptRailSyncPointer(event.clientY);
   }, { passive: false });
+  $("promptrail").addEventListener("mousemove", (event) => {
+    promptRailHovering = true;
+    promptRailSyncPointer(event.clientY);
+  });
+  $("promptrail").addEventListener("mouseleave", () => {
+    promptRailHovering = false;
+    promptRailCursor = -1;
+    for (const button of promptRailButtons) {
+      if (button && button.classList) button.classList.remove("railpick");
+    }
+    promptRailPaintWave(null);
+    hidePromptRailCard();
+  });
 }
 if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   window.addEventListener("resize", () => { syncPromptRail(true); });
+}
+if (typeof ResizeObserver === "function" && $("msgwrap")) {
+  try {
+    new ResizeObserver(() => {
+      if (typeof placePromptRail === "function") placePromptRail();
+    }).observe($("msgwrap"));
+  } catch (_) {}
 }
 
 if (typeof MutationObserver === "function" && $("msgs")) {
@@ -16125,6 +17200,142 @@ function attachUserRewind(d, text, activate) {
   // selectable and copyable, and the button beside it is the sole trigger.
   return d;
 }
+// User messages carry images as `[[image:name]]` markers while live and as
+// `[image: name]` placeholders once they round-trip through history. Render
+// each one as a thumbnail in place instead of exposing the raw token.
+function userImageDataUrl(image) {
+  if (!image) return "";
+  if (typeof promptPreviewImageUrl === "function") return promptPreviewImageUrl(image);
+  const ext = String(image.filename || "").split(".").pop().toLowerCase();
+  const mime = (typeof IMAGE_EXTENSION_MIMES !== "undefined" && IMAGE_EXTENSION_MIMES[ext]) || "image/png";
+  return "data:" + mime + ";base64," + String(image.data_base64 || "");
+}
+function userBubbleImageRefs(source, images) {
+  const refs = [];
+  if (Array.isArray(images)) {
+    for (const image of images) {
+      if (!image || !image.filename) continue;
+      refs.push({ name: String(image.filename), dataUrl: userImageDataUrl(image) });
+    }
+  }
+  if (source && Array.isArray(source.content)) {
+    for (const part of source.content) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "reference" && part.kind === "message") continue;
+      const isImage = part.kind === "image" || part.type === "image_url"
+        || part.type === "image" || part.type === "input_image";
+      if (!isImage) continue;
+      let asset = typeof part.asset === "string" ? part.asset
+        : typeof part.path === "string" ? part.path : "";
+      if (!asset && part.image_url && typeof part.image_url === "object" && typeof part.image_url.url === "string") asset = part.image_url.url;
+      if (!asset && typeof part.url === "string") asset = part.url;
+      refs.push({ name: String(part.name || ""), asset });
+    }
+  }
+  return refs;
+}
+function userBubbleThumb(ref, forSession) {
+  const slot = document.createElement("span");
+  slot.className = "user-thumb";
+  const label = ref.name || "image";
+  slot.title = label;
+  const attach = (url) => {
+    const img = document.createElement("img");
+    img.alt = label;
+    img.draggable = false;
+    img.src = url;
+    img.onclick = () => { if (typeof showViewer === "function") showViewer(url); };
+    slot.appendChild(img);
+  };
+  const chip = () => {
+    slot.classList.add("chip");
+    slot.textContent = label;
+  };
+  if (ref.dataUrl) { attach(ref.dataUrl); return slot; }
+  const asset = String(ref.asset || "");
+  if (!asset || asset.includes("redacted")) { chip(); return slot; }
+  if (asset.startsWith("data:image/")) { attach(asset); return slot; }
+  if (typeof api !== "function" || !forSession) { chip(); return slot; }
+  const img = document.createElement("img");
+  img.alt = label;
+  img.draggable = false;
+  slot.appendChild(img);
+  Promise.resolve()
+    .then(() => api("/sessions/" + forSession + "/file?path=" + encodeURIComponent(asset)))
+    .then((res) => {
+      if (!res || !res.ok) throw new Error("HTTP " + (res && res.status));
+      return res.blob();
+    })
+    .then((blob) => {
+      const url = URL.createObjectURL(blob);
+      if (slot.isConnected === false) {
+        try { URL.revokeObjectURL(url); } catch (_) {}
+        return;
+      }
+      img.src = url;
+      img.onclick = () => { if (typeof showViewer === "function") showViewer(url); };
+    })
+    .catch(() => {
+      if (slot.isConnected === false) return;
+      if (img.parentNode === slot) slot.removeChild(img);
+      chip();
+    });
+  return slot;
+}
+function applyUserBubbleImages(bubble, refs, forSession) {
+  if (!bubble || !refs || !refs.length) return;
+  if (typeof document === "undefined" || typeof document.createDocumentFragment !== "function"
+    || typeof document.createTextNode !== "function") return;
+  const textNodes = [];
+  const walk = (node) => {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      if (String(node.nodeValue || "")) textNodes.push(node);
+      return;
+    }
+    if (node.nodeType === 1 && typeof node.matches === "function"
+      && node.matches(".message-actions,.answer-actions,.user-thumb,pre,code,script,style")) return;
+    if (node.childNodes) for (const child of Array.from(node.childNodes)) walk(child);
+  };
+  walk(bubble);
+  const used = new Set();
+  const pick = (name) => {
+    if (name) {
+      const exact = refs.find((ref) => !used.has(ref) && ref.name === name);
+      if (exact) return exact;
+    }
+    return refs.find((ref) => !used.has(ref)) || null;
+  };
+  const marker = /\[\[image:([^\]\r\n]+)\]\]|\[image(?::\s*([^\]\r\n]+))?\]/g;
+  for (const node of textNodes) {
+    const value = String(node.nodeValue || "");
+    marker.lastIndex = 0;
+    if (!marker.test(value)) continue;
+    marker.lastIndex = 0;
+    const fragment = document.createDocumentFragment();
+    let last = 0, match, replaced = false;
+    while ((match = marker.exec(value))) {
+      const name = String(match[1] || match[2] || "").trim();
+      const ref = pick(name);
+      if (!ref) continue;
+      used.add(ref);
+      if (match.index > last) fragment.appendChild(document.createTextNode(value.slice(last, match.index)));
+      fragment.appendChild(userBubbleThumb(ref, forSession));
+      last = match.index + match[0].length;
+      replaced = true;
+    }
+    if (!replaced) continue;
+    if (last < value.length) fragment.appendChild(document.createTextNode(value.slice(last)));
+    if (node.parentNode) node.parentNode.replaceChild(fragment, node);
+  }
+  const extras = refs.filter((ref) => !used.has(ref));
+  if (!extras.length) return;
+  const tail = document.createDocumentFragment();
+  for (const ref of extras) tail.appendChild(userBubbleThumb(ref, forSession));
+  const actions = typeof bubble.querySelector === "function" ? bubble.querySelector(".message-actions") : null;
+  if (actions && actions.parentNode === bubble) bubble.insertBefore(tail, actions);
+  else bubble.appendChild(tail);
+}
 function addUserBubble(text, index, parent, timeSource = null) {
   const sideNote = timeSource && sideNoteInfo(timeSource);
   if (timeSource && !sideNote && typeof noteUserInputStart === "function" && typeof sessionId === "string"
@@ -16132,7 +17343,14 @@ function addUserBubble(text, index, parent, timeSource = null) {
     noteUserInputStart(sessionId, messageTimestampOf(timeSource));
   }
   const d = addMsg("user", sideNote ? sideNoteText(timeSource) : text,
-    sideNote ? "user side-note" : "user rewindable", parent, timeSource);
+    sideNote ? "user side-note" : "user rewindable", parent, timeSource, !sideNote);
+  if (typeof userBubbleImageRefs === "function" && typeof applyUserBubbleImages === "function") {
+    const refs = userBubbleImageRefs(timeSource, null);
+    if (refs.length) {
+      applyUserBubbleImages(d, refs, typeof historySession === "string" && historySession ? historySession : sessionId);
+    }
+  }
+  if (!sideNote && typeof decorateAndLoad === "function") decorateAndLoad(d);
   d.dataset.historyIndex = String(index);
   if (!sideNote) return attachUserRewind(d, text, () => rewindTo(index, text));
   d.dataset.sideNote = "true";
@@ -16161,9 +17379,14 @@ function findUserHistoryIndex(messages, histTotal, prompt, minIndex) {
   }
   return null;
 }
-function addLiveUserBubble(text, prompt, targetSession, minIndex) {
+function addLiveUserBubble(text, prompt, targetSession, minIndex, images = []) {
   if (typeof noteUserInputStart === "function") noteUserInputStart(targetSession, Date.now());
-  const d = addMsg("user", text, "user rewindable");
+  const d = addMsg("user", text, "user rewindable", undefined, null, true);
+  if (typeof userBubbleImageRefs === "function" && typeof applyUserBubbleImages === "function") {
+    const refs = userBubbleImageRefs(null, images);
+    if (refs.length) applyUserBubbleImages(d, refs, targetSession);
+  }
+  if (typeof decorateAndLoad === "function") decorateAndLoad(d);
   return attachUserRewind(d, text, async () => {
     try {
       const res = await api("/sessions/" + targetSession + "/history?limit=201");
@@ -18644,7 +19867,7 @@ async function send() {
   lastHistoryEndsUnanswered = false;
   ensureTranscriptOwner(sid, sendBase);
   removeTranscriptPlaceholder();
-  const userBubble = addLiveUserBubble(text.trim() ? text : "(images only)", prompt, sid, rewindFloor);
+  const userBubble = addLiveUserBubble(text.trim() ? text : "(images only)", prompt, sid, rewindFloor, images);
   const pendingInputs = pendingUserInputs.get(sid) || [];
   // `settled` marks stream completion, not canonical history persistence:
   // standalone runtime commands may never get a user-history row. Keep the
@@ -19297,7 +20520,7 @@ function createInputTrace(prompt) {
       if (type === "input" && event.inputType === "insertText") counters.directInput++;
       events.push({ ms: Date.now() - started, event: type,
         composing: !!event.isComposing, inputType: event.inputType || "",
-        focused: document.activeElement === prompt, length: prompt.value.length,
+        focused: document.activeElement === prompt || document.activeElement === $("promptedit"), length: prompt.value.length,
         viewportHeight: window.innerHeight, cssHeight: prompt.style.height });
       if (events.length > 300) events.shift();
     },
@@ -19601,6 +20824,9 @@ function wire() {
     }
   });
   $("prompt").addEventListener("click", () => refreshCommandMenu());
+  $("prompt").addEventListener("focus", () => {
+    if (typeof renderPromptPreview === "function") renderPromptPreview();
+  });
   $("prompt").addEventListener("focusout", (e) => {
     // A composition cannot outlive focus. If the browser drops compositionend
     // (window or IME switch, a click that ends the word), the stale flag would
@@ -19608,12 +20834,181 @@ function wire() {
     if (promptComposing) { promptComposing = false; refreshComposerControls(); settlePromptComposition(); }
     const next = e.relatedTarget;
     if (next && (next === $("prompt") || $("cmdmenu").contains(next))) return;
-    // Let a tap on an option finish its click before the menu disappears.
+    // Let a tap on an option finish its click before the menu disappears and
+    // the composer flips from editing back to its rendered view.
     setTimeout(() => {
       const active = document.activeElement;
       if (active !== $("prompt") && !$("cmdmenu").contains(active)) closeCommandMenu();
+      if (typeof renderPromptPreview === "function") renderPromptPreview();
     }, 0);
   });
+  const editBox = $("promptedit");
+  if (editBox && typeof editBox.addEventListener === "function") {
+    let promptEditorComposition = null;
+    // Callers that focused the textarea now land on the visible rendered editor.
+    try {
+      const prompt = $("prompt");
+      if (prompt) prompt.focus = (options) => {
+        try { editBox.focus(options); } catch (_) { editBox.focus(); }
+        if (typeof renderPromptPreview === "function") renderPromptPreview();
+      };
+    } catch (_) {}
+    editBox.addEventListener("beforeinput", (event) => {
+      if (promptComposing || event.isComposing || event.keyCode === 229) return;
+      const type = String(event.inputType || "");
+      if (!type || /Composition/.test(type)) return;
+      if (type === "historyUndo" || type === "historyRedo") {
+        if (event.cancelable) event.preventDefault();
+        promptHistory.replay(type === "historyRedo");
+        return;
+      }
+      if (type === "insertLineBreak" && promptEditorShiftExit === "handled") {
+        promptEditorShiftExit = "";
+        if (event.cancelable) event.preventDefault();
+        return;
+      }
+      if (event.cancelable) event.preventDefault();
+      promptEditorSyncSelection();
+      let data = typeof event.data === "string" ? event.data : "";
+      if (!data && event.dataTransfer && typeof event.dataTransfer.getData === "function") {
+        try { data = event.dataTransfer.getData("text/plain") || ""; } catch (_) { data = ""; }
+      }
+      if (promptHistory && typeof promptHistory.beforeInput === "function") promptHistory.beforeInput(event);
+      const applied = promptEditorApplyEdit(type, data);
+      if (!applied) return;
+      renderPromptPreview();
+      promptEditorInputEvent(applied.inputType, applied.data);
+      renderPromptPreview();
+    });
+    editBox.addEventListener("keydown", (event) => {
+      promptEditorSyncSelection();
+      if (promptComposing || event.isComposing || event.keyCode === 229) return;
+      if (commandKeydown(event)) return;
+      const key = String(event.key || "").toLowerCase();
+      if (event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        promptEditorShiftExit = "";
+        if (typeof promptEditorExitCodeBlock === "function" && promptEditorExitCodeBlock()) {
+          event.preventDefault();
+          promptEditorShiftExit = "handled";
+          return;
+        }
+      } else {
+        promptEditorShiftExit = "";
+      }
+      if (event.key === "ArrowUp" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey) {
+        if (typeof promptEditorEnterCodeBlockAbove === "function" && promptEditorEnterCodeBlockAbove()) {
+          event.preventDefault();
+          return;
+        }
+      }
+      if (!event.altKey && (event.ctrlKey || event.metaKey)
+        && (key === "z" || (key === "y" && event.ctrlKey && !event.shiftKey))) {
+        event.preventDefault();
+        promptHistory.replay(key === "y" || event.shiftKey);
+        return;
+      }
+      if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+        event.preventDefault();
+        if (isTurnRunning()) sendSideNote();
+        else send();
+      }
+    });
+    editBox.addEventListener("paste", (event) => {
+      promptEditorSyncSelection();
+      if (event && typeof event.preventDefault === "function") event.preventDefault();
+      handlePromptPaste(event);
+      renderPromptPreview();
+    });
+    editBox.addEventListener("compositionstart", () => {
+      promptEditorSyncSelection();
+      const prompt = $("prompt");
+      const start = Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : 0;
+      const end = Number.isInteger(prompt.selectionEnd) ? prompt.selectionEnd : start;
+      promptEditorComposition = { start, end };
+      promptHistory.beginComposition();
+      promptComposing = true;
+      refreshComposerControls();
+      composingText = "";
+      composingBox = composerBox();
+      watchComposerBox();
+    });
+    editBox.addEventListener("compositionupdate", (event) => {
+      composingText = typeof event.data === "string" ? event.data : "";
+    });
+    editBox.addEventListener("compositionend", (event) => {
+      const prompt = $("prompt");
+      const data = typeof event.data === "string" ? event.data : "";
+      const range = promptEditorComposition;
+      promptEditorComposition = null;
+      if (prompt && range) {
+        const value = String(prompt.value || "");
+        const start = Math.max(0, Math.min(value.length, range.start));
+        const end = Math.max(start, Math.min(value.length, range.end));
+        let insert = data;
+        if (typeof promptEditorFenceDraftBreak === "function") {
+          const prefix = promptEditorFenceDraftBreak(value, start, end, insert);
+          if (prefix) insert = prefix + insert;
+        }
+        prompt.value = value.slice(0, start) + insert + value.slice(end);
+        const caret = start + insert.length;
+        if (typeof prompt.setSelectionRange === "function") {
+          try { prompt.setSelectionRange(caret, caret); } catch (_) {}
+        } else {
+          prompt.selectionStart = caret;
+          prompt.selectionEnd = caret;
+        }
+        if (typeof traceMark === "function") traceMark("valueWrite");
+      }
+      promptComposing = false;
+      refreshComposerControls();
+      renderPromptPreview();
+      settlePromptComposition();
+    });
+    editBox.addEventListener("focusout", () => {
+      if (promptComposing) { promptComposing = false; refreshComposerControls(); settlePromptComposition(); }
+      setTimeout(() => {
+        const active = document.activeElement;
+        if (active !== editBox && active !== $("prompt") && !$("cmdmenu").contains(active)) closeCommandMenu();
+      }, 0);
+    });
+    editBox.addEventListener("click", (event) => {
+      const target = event && event.target;
+      const closest = target && typeof target.closest === "function" ? target.closest.bind(target) : null;
+      if (closest) {
+        const removeButton = closest("[data-remove-image]");
+        if (removeButton) {
+          event.preventDefault();
+          if (typeof removeComposerImage === "function") {
+            removeComposerImage(removeButton.getAttribute("data-remove-image") || "");
+          }
+          return;
+        }
+        const copyButton = closest("[data-copy-code]");
+        if (copyButton) {
+          event.preventDefault();
+          if (typeof copyNearbyCode === "function") copyNearbyCode(copyButton);
+          return;
+        }
+        const link = closest("a");
+        if (link) {
+          event.preventDefault();
+          if ((event.ctrlKey || event.metaKey) && typeof window.open === "function") {
+            const href = typeof link.getAttribute === "function" ? link.getAttribute("href") : link.href;
+            if (href) window.open(href, "_blank", "noopener");
+          }
+          return;
+        }
+      }
+      if (typeof refreshCommandMenu === "function") refreshCommandMenu();
+    });
+    editBox.addEventListener("mousedown", (event) => {
+      const target = event && event.target;
+      if (target && typeof target.closest === "function"
+        && target.closest("[data-copy-code], [data-remove-image]")) {
+        if (typeof event.preventDefault === "function") event.preventDefault();
+      }
+    });
+  }
   document.addEventListener("pointerdown", (e) => {
     if (!$("cmdmenu").contains(e.target) && e.target !== $("prompt")) closeCommandMenu();
   });

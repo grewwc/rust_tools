@@ -893,11 +893,12 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The session id keeps native selection inside the otherwise non-selectable bar,
 // and the finished-turn footer carries its quiet elapsed-time hint. The desktop
 // prompt rail replaced the sidebar prompt index, so its shared rule is gone.
+// The live composer editor adds shared and phone styles.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "2159789b47d84c877b903f510bca13737bfb50872a6edf5d9b7e6c69e5ef785f",
+    "2c57422042451396bd79466bd32cc6b6001b84a91d04e4254905fc13ebc39292",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -907,7 +908,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "2159789b47d84c877b903f510bca13737bfb50872a6edf5d9b7e6c69e5ef785f",
+    "2c57422042451396bd79466bd32cc6b6001b84a91d04e4254905fc13ebc39292",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1213,7 +1214,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "d31f8f2451973520f776b10c81730d67397f8933854f328f54205a8fd0768ed9",
+    "e5054f7d9de85562da516455886ccb2106308290f7188a5adcbebb262056e418",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 
