@@ -15793,9 +15793,9 @@ function promptRailApplySqueeze(rail) {
     rail.style.transform = "";
     return;
   }
-  const compress = 0.03 * Math.min(1, Math.abs(c));
+  const compress = 0.018 * Math.min(1, Math.abs(c));
   const scaleY = 1 - compress;
-  const scaleX = 1 + compress * 0.22;
+  const scaleX = 1 + compress * 0.18;
   const height = promptRailSqueezeHeight || 320;
   const dy = Math.sign(c) * (height / 2) * compress;
   rail.style.transform = "translateY(calc(-50% " + (dy >= 0 ? "+ " : "- ") + Math.abs(dy).toFixed(2)
@@ -15805,10 +15805,18 @@ function promptRailSqueezeTick(now) {
   const rail = $("promptrail");
   const stamp = typeof now === "number" ? now
     : ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now());
-  const duration = 560;
+  const duration = 760;
+  const attack = 0.34;
   const progress = Math.max(0, Math.min(1, (stamp - promptRailSqueezeStart) / duration));
-  const envelope = Math.sin(Math.PI * progress);
-  promptRailSqueeze = promptRailSqueezeDir * (envelope * envelope);
+  let envelope;
+  if (progress <= attack) {
+    const rise = Math.sin((Math.PI / 2) * (progress / attack));
+    envelope = rise * rise;
+  } else {
+    const release = (progress - attack) / (1 - attack);
+    envelope = 0.5 * (1 + Math.cos(Math.PI * release));
+  }
+  promptRailSqueeze = promptRailSqueezeDir * envelope;
   if (progress >= 1) {
     promptRailSqueeze = 0;
     promptRailSqueezeDir = 0;
