@@ -407,6 +407,25 @@ pub(super) fn inject_low_progress_hard_stop_note(messages: &mut Vec<crate::ai::h
     });
 }
 
+/// Read-only breadth hard stop: the turn covered a broad set of read-only resources without
+/// modifying the project, and recent rounds stopped producing new evidence.
+pub(super) fn inject_read_only_breadth_hard_stop_note(
+    messages: &mut Vec<crate::ai::history::Message>,
+) {
+    use crate::ai::history::Message;
+    use serde_json::Value;
+    let note = "[read-only-breadth-hard-stop] This turn covered a broad set of read-only resources, no project change was made, and recent rounds stopped producing new evidence.\n\
+        To keep broad read-only investigation from continuing without convergence, you are now in no-tool wrap-up mode: do not issue any more tool calls;\n\
+        summarize the confirmed findings, what remains unknown, and the concrete next step (for change tasks, state which files to modify and how).";
+    messages.push(Message {
+        role: crate::ai::history::ROLE_INTERNAL_NOTE.to_string(),
+        content: Value::String(note.to_string()),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    });
+}
+
 /// Tiered, phase-aware tool-round checkpoint; it schedules the next step but never marks a
 /// just-completed tool as failed.
 pub(super) fn inject_tool_round_checkpoint_note(

@@ -242,21 +242,23 @@ const PROGRESS_FREE_EXPLORE_ROUNDS: usize = 20;
 /// Allow a few undelegated tool-work rounds before the scheduling advisory, independently
 /// of target breadth and the generic exploration grace.
 const REQUIRED_DELEGATION_WORK_ROUNDS: usize = 3;
-/// Touching many distinct targets without converging suggests the task may be sliding from
-/// "gathering key evidence" into "endlessly expanding branches". This threshold injects a single
-/// non-blocking breadth check only; it never counts new targets as no-progress, so legitimate
-/// exploration space in large investigations is preserved.
+/// Touching many distinct read-only resources without converging suggests the task may be sliding
+/// from "gathering key evidence" into "endlessly expanding branches". This threshold injects a
+/// single non-blocking breadth check only; it never counts new targets as no-progress, so
+/// legitimate exploration space in large investigations is preserved.
 const READ_ONLY_BREADTH_CHECK_TARGETS: usize = 32;
-/// Pure read-only divergence hard-stop threshold: this many **distinct** read-only targets have been
-/// touched without converging while the turn never performed any mutation. `seen_targets` is a
-/// monotonic set that no reset ever clears, so the "distinct read-only targets accumulated" count is
-/// fully decoupled from content novelty — it cannot be bypassed by "new target every round / new
-/// bytes resetting the ordinary no-progress counter" (exactly why the ordinary soft→hard ladder
-/// fails on pure read-only divergence). It is the last brake forcing convergence only when there is
-/// zero mutation (pure investigation); any read+modify task is unaffected. Set at 3x
-/// `READ_ONLY_BREADTH_CHECK_TARGETS` to leave large read-only investigations room while still firing
-/// well before the iteration hard cap.
+/// Read-only breadth hard-stop resource threshold. `seen_targets` counts distinct resources
+/// (query and search-pattern variants on one file collapse to a single resource) and is monotonic,
+/// so repeatedly searching one large file cannot inflate breadth. The ceiling is only half the
+/// hard stop: it must also be accompanied by the evidence-stall gate below, because a broad
+/// investigation that keeps yielding new evidence is legitimate exploration, not divergence. Any
+/// project mutation disables this brake for the remainder of the turn.
 const READ_ONLY_BREADTH_HARD_STOP_TARGETS: usize = 96;
+/// Consecutive post-free-exploration rounds without new evidence required before the breadth
+/// ceiling forces convergence. Touching a new resource whose result adds no new evidence (for
+/// example an empty or deduplicated read) does not reset this count; any new evidence fingerprint,
+/// project mutation, or delivered subagent output does, while plan/task coordination rounds do not.
+const READ_ONLY_BREADTH_HARD_STALL_ROUNDS: usize = 3;
 /// Grace window: after a soft prompt, if the model offers a materially different justification (new
 /// target / changed reasoning fingerprint), escalation is paused within this window, giving it room
 /// to keep exploring.
@@ -622,13 +624,18 @@ impl DelegationAdvisoryState {
 /// from the user's question text.
 #[derive(Default)]
 struct ProgressLedger {
-    /// Accumulated target resources touched ("new target = information gain" judgment).
+    /// Accumulated distinct read-only resources touched ("new target = information gain" judgment).
+    /// Query/search-pattern variants on the same file collapse to one resource.
     seen_targets: FxHashSet<String>,
     /// Accumulated successful read-only tool results seen. New content counts as new evidence even
     /// when it comes from the same target.
     seen_evidence_fingerprints: FxHashSet<u64>,
     /// Consecutive no-progress rounds. Cleared whenever any round is judged as progress.
     consecutive_no_progress: usize,
+    /// Consecutive post-free-exploration rounds without a new evidence fingerprint. Reset by new
+    /// evidence, project mutation, or delivered subagent output; plan/task coordination rounds and
+    /// new but information-free resources do not reset it.
+    evidence_stalled_rounds: usize,
     /// Previous round's reasoning fingerprint (a fingerprint change after a soft prompt is treated as a
     /// new justification and granted grace).
     last_reasoning_fp: Option<u64>,
@@ -840,6 +847,10 @@ impl ProgressLedger {
     fn reset_after_truncation(&mut self) {
         self.reset_escalation();
         self.next_episode_iteration = 0;
+        self.evidence_stalled_rounds = 0;
+        // Truncation drops active context; re-reading previously seen content is legitimate
+        // rebuilding, so it must count as evidence again instead of tripping the stall gate.
+        self.seen_evidence_fingerprints.clear();
         // Re-reading from the top after truncation recovery is legitimate context rebuilding: the re-scan
         // counts and prompt marks must be cleared together with the history, otherwise the first read-from-top
         // after recovery inherits stale counts and jumps straight to hard-stop.
@@ -1115,8 +1126,9 @@ impl TurnSupervisor {
     /// Called only as a fallback when the exact/coarse signature detection misses. Progress is a
     /// pure behavioral signal; intent is no longer guessed from question text:
     ///
-    /// - Touching a new target resource this round (`extract_round_targets` first occurrence) →
-    ///   information gain, counts as progress;
+    /// - Touching a new target resource this round (`extract_round_resource_targets` first
+    ///   occurrence; query/search-pattern variants on one file are not new resources) → counts as
+    ///   progress;
     /// - A successful read-only tool returning content not seen before → new evidence, counts as
     ///   progress;
     /// - Or calling a mutation-class tool this round (`round_has_mutation`) → substantive action,
@@ -1132,14 +1144,16 @@ impl TurnSupervisor {
         progress_messages: &[crate::ai::history::Message],
         free_explore_rounds: usize,
     ) -> ToolLoopSignal {
-        // Keep the three kinds of progress signals separate: ReadOnlyBreadth is triggered only by
-        // new targets; call-pattern history is cleared only after a new target / mutation action.
+        // Keep the three kinds of progress signals separate: ReadOnlyBreadth is triggered by new
+        // resources; call-pattern history is cleared only after a new resource / mutation action.
         // When the same target returns new content, only the Progress Budget is reset, preserving
         // the exact/coarse detectors' one-shot ability to warn about repeated paging patterns.
         let round_had_mutation = round_has_mutation(progress_messages);
         let round_had_project_mutation = round_has_project_mutation(progress_messages);
+        let round_had_delivered_task_output =
+            round_has_delivered_task_output(progress_messages);
         let mut added_new_target = false;
-        for t in extract_round_targets(progress_messages) {
+        for t in extract_round_resource_targets(progress_messages) {
             if self.progress.seen_targets.insert(t) {
                 added_new_target = true;
             }
@@ -1163,6 +1177,34 @@ impl TurnSupervisor {
 
         let reasoning_fp = extract_round_reasoning_fingerprint(progress_messages)
             .or_else(|| extract_round_reasoning_fingerprint(messages));
+        // New evidence, a real project change, or delivered subagent output ends an evidence
+        // stall; plan/task coordination rounds alone must not let broad read-only probing bypass
+        // the breadth brake.
+        if added_new_evidence || round_had_project_mutation || round_had_delivered_task_output {
+            self.progress.evidence_stalled_rounds = 0;
+        } else if self.iteration > free_explore_rounds {
+            self.progress.evidence_stalled_rounds =
+                self.progress.evidence_stalled_rounds.saturating_add(1);
+        }
+        // Only a real project change permanently disables the pure read-only divergence hard stop.
+        // plan / task lifecycle is task progress, but it must not let later unbounded serial scans
+        // bypass this last brake.
+        if round_had_project_mutation {
+            self.progress.observed_project_mutation_this_turn = true;
+        }
+        // Last brake for pure read-only divergence: the turn never modified the project, its
+        // read-only resource breadth reached the ceiling, and recent rounds stopped producing new
+        // evidence. Breadth alone is exploration, not divergence: a productive deep read/design
+        // phase keeps resetting `evidence_stalled_rounds` and is not cut off mid-research.
+        if !self.progress.read_only_breadth_hard_injected
+            && !self.progress.observed_project_mutation_this_turn
+            && self.iteration > free_explore_rounds
+            && self.progress.seen_targets.len() >= READ_ONLY_BREADTH_HARD_STOP_TARGETS
+            && self.progress.evidence_stalled_rounds >= READ_ONLY_BREADTH_HARD_STALL_ROUNDS
+        {
+            self.progress.read_only_breadth_hard_injected = true;
+            return ToolLoopSignal::ReadOnlyBreadthHard;
+        }
         if made_progress {
             // Any real progress ends the current low-progress episode; next_episode_iteration is
             // preserved so a brief advance does not immediately re-inject soft. Seen targets/evidence
@@ -1196,27 +1238,6 @@ impl TurnSupervisor {
             }
             self.progress.consecutive_no_progress = 0;
             self.progress.last_reasoning_fp = reasoning_fp;
-            // Only a real project change permanently disables the pure read-only divergence hard stop.
-            // plan / task lifecycle is task progress, but it must not let later unbounded serial scans
-            // bypass this last brake.
-            if round_had_project_mutation {
-                self.progress.observed_project_mutation_this_turn = true;
-            }
-            // Last brake for pure read-only divergence: the project was never modified this turn, yet
-            // far more distinct read-only targets than the breadth threshold have been touched without
-            // converging. `seen_targets` is monotonic and never cleared by any reset, so this criterion
-            // is fully decoupled from "new target / new bytes resetting the ordinary no-progress
-            // counter" — it is the only signal that can catch "pure-investigation divergence that keeps
-            // switching targets". Yielding after the ordinary breadth prompt, it fires once and forces
-            // convergence.
-            if !self.progress.read_only_breadth_hard_injected
-                && !self.progress.observed_project_mutation_this_turn
-                && self.iteration > free_explore_rounds
-                && self.progress.seen_targets.len() >= READ_ONLY_BREADTH_HARD_STOP_TARGETS
-            {
-                self.progress.read_only_breadth_hard_injected = true;
-                return ToolLoopSignal::ReadOnlyBreadthHard;
-            }
             if !self.progress.read_only_breadth_injected
                 && !round_had_mutation
                 && added_new_target
@@ -4147,9 +4168,9 @@ async fn run_turn_body_round(
             ToolLoopSignal::ReadOnlyBreadthHard => {
                 crate::ai::driver::print::print_tool_note_line(
                     "agent-health",
-                    "read-only breadth hard-stop: no mutation after wide investigation, switching to no-tool handoff",
+                    "read-only breadth hard-stop: evidence stalled after wide investigation, switching to no-tool handoff",
                 );
-                inject_low_progress_hard_stop_note(&mut messages);
+                inject_read_only_breadth_hard_stop_note(&mut messages);
                 supervisor.maybe_inject_task_anchor(
                     &mut messages,
                     &question,

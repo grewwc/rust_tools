@@ -172,16 +172,33 @@ pub(super) fn blocked_outside_workspace_path(text: &str) -> Option<String> {
 /// 新的无效参数来逃避收敛；但沙箱外路径拒绝会归一成稳定目标，专门用于识别
 /// 反复读取同一个禁止路径的循环。
 pub(super) fn extract_round_targets(messages: &[crate::ai::history::Message]) -> Vec<String> {
-    extract_round_targets_inner(messages, true)
+    extract_round_targets_inner(messages, true, TargetGranularity::Exact)
+}
+
+/// Resource-level targets for progress and breadth accounting. Query attributes (`pattern`,
+/// `query`) and grep/rg search patterns describe how a resource is probed, not a new resource,
+/// so re-querying one large file many ways still counts as one target. Exact probe targets
+/// (used by loop and target-repeat detection) keep the full query identity.
+pub(super) fn extract_round_resource_targets(
+    messages: &[crate::ai::history::Message],
+) -> Vec<String> {
+    extract_round_targets_inner(messages, true, TargetGranularity::Resource)
 }
 
 pub(super) fn extract_round_probe_targets(messages: &[crate::ai::history::Message]) -> Vec<String> {
-    extract_round_targets_inner(messages, false)
+    extract_round_targets_inner(messages, false, TargetGranularity::Exact)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetGranularity {
+    Exact,
+    Resource,
 }
 
 pub(super) fn extract_round_targets_inner(
     messages: &[crate::ai::history::Message],
     include_direct_file_mutations: bool,
+    granularity: TargetGranularity,
 ) -> Vec<String> {
     use serde_json::Value;
     let Some(last_assistant) = messages.iter().rev().find(|m| m.role == "assistant") else {
@@ -240,6 +257,9 @@ pub(super) fn extract_round_targets_inner(
         // Browser tools identify page state with URLs and selectors rather than paths.
         // Track those targets so browsing new pages or regions counts as progress.
         for key in ["path", "file_path", "pattern", "query", "url", "selector"] {
+            if granularity == TargetGranularity::Resource && matches!(key, "pattern" | "query") {
+                continue;
+            }
             if let Some(s) = map.get(key).and_then(|v| v.as_str()) {
                 let target = if matches!(key, "path" | "file_path") {
                     normalize_path_like_token(s)
@@ -258,8 +278,17 @@ pub(super) fn extract_round_targets_inner(
             // Coarse signatures group repeated Git inspections of the same evidence
             // into one target, so changing subcommands cannot reset loop detection.
             // Unparseable commands retain the existing fallback to their original text.
-            let target = coarse_execute_command_signature(cmd);
-            targets.push(format!("{}:{}", tc.function.name, target));
+            match granularity {
+                TargetGranularity::Exact => {
+                    let target = coarse_execute_command_signature(cmd);
+                    targets.push(format!("{}:{}", tc.function.name, target));
+                }
+                TargetGranularity::Resource => {
+                    for target in coarse_execute_command_resource_signatures(cmd) {
+                        targets.push(format!("{}:{}", tc.function.name, target));
+                    }
+                }
+            }
         }
     }
     targets

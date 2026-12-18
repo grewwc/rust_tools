@@ -1529,6 +1529,21 @@ fn agent_team_delegation_does_not_disable_read_only_progress_guard() {
             &format!("independent evidence {i}"),
         );
         let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(
+            !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+            "delegation starts a broad investigation whose new evidence must not be cut off (round {i})"
+        );
+    }
+    for i in 1..=READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/after_delegation_stalled_{i}.rs"),
+            0,
+            &format!("stalled-{i}"),
+            "independent evidence 1",
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
         if matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard) {
             hard_stopped = true;
             break;
@@ -1536,7 +1551,7 @@ fn agent_team_delegation_does_not_disable_read_only_progress_guard() {
     }
     assert!(
         hard_stopped,
-        "delegation is progress, but must not permanently disable the read-only breadth ceiling"
+        "delegation is progress, but must not permanently disable the read-only breadth ceiling once evidence stalls"
     );
 }
 
@@ -2525,18 +2540,14 @@ fn progress_budget_readonly_novel_targets_warn_once_after_breadth_threshold() {
     assert_eq!(supervisor.progress.consecutive_no_progress, 0);
 }
 
-/// The breadth ceiling limits unbounded read-only exploration even when new
-/// targets and bytes keep the regular no-progress counter at zero.
+/// Productive broad exploration is not divergence: when every round adds new
+/// evidence, crossing the resource ceiling must not force a wrap-up.
 #[test]
-fn progress_budget_pure_readonly_divergence_hard_stops_after_breadth_ceiling() {
+fn progress_budget_readonly_breadth_ceiling_waits_for_stalled_evidence() {
     let mut supervisor = TurnSupervisor::default();
     let mut messages = Vec::new();
-    let mut saw_hard_stop_at = None;
     for i in 1..=(READ_ONLY_BREADTH_HARD_STOP_TARGETS + 4) {
         supervisor.next_iteration();
-        // Every round reads a brand-new file and gets a successful result: both
-        // a new target and new evidence, so the regular no-progress counter
-        // stays 0 and only the decoupled breadth hard stop can catch it.
         pb_successful_read_round(
             &mut messages,
             &format!("src/probe_{i}.rs"),
@@ -2545,19 +2556,416 @@ fn progress_budget_pure_readonly_divergence_hard_stops_after_breadth_ceiling() {
             &format!("unique content for probe {i}"),
         );
         let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(
+            !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+            "new evidence each round is exploration, not divergence (round {i})"
+        );
+    }
+    assert!(supervisor.progress.seen_targets.len() >= READ_ONLY_BREADTH_HARD_STOP_TARGETS);
+    assert_eq!(supervisor.progress.evidence_stalled_rounds, 0);
+    assert!(!supervisor.progress.read_only_breadth_hard_injected);
+}
+
+/// After the breadth ceiling is reached, the hard stop fires only after
+/// consecutive rounds yield no new evidence; a productive round resets the
+/// stall window.
+#[test]
+fn progress_budget_readonly_breadth_hard_stop_requires_stalled_evidence() {
+    let mut supervisor = TurnSupervisor::default();
+    let mut messages = Vec::new();
+    for i in 1..=READ_ONLY_BREADTH_HARD_STOP_TARGETS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/probe_{i}.rs"),
+            0,
+            &format!("tc-{i}"),
+            &format!("unique content for probe {i}"),
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(
+            !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+            "breadth ceiling alone must not stop a productive round (round {i})"
+        );
+    }
+    assert!(supervisor.progress.seen_targets.len() >= READ_ONLY_BREADTH_HARD_STOP_TARGETS);
+
+    // A new resource whose content was already seen adds a target but no
+    // evidence, so it advances the stall counter without resetting it.
+    for i in 1..READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/stalled_before_reset_{i}.rs"),
+            0,
+            &format!("stalled-before-reset-{i}"),
+            "unique content for probe 1",
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(!matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard));
+        assert_eq!(supervisor.progress.evidence_stalled_rounds, i);
+    }
+    supervisor.next_iteration();
+    pb_successful_read_round(
+        &mut messages,
+        "src/fresh_evidence.rs",
+        0,
+        "fresh-evidence",
+        "previously unseen evidence after breadth",
+    );
+    let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+    assert!(!matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard));
+    assert_eq!(supervisor.progress.evidence_stalled_rounds, 0);
+
+    let mut hard_stop_round = None;
+    for i in 1..=READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/stalled_{i}.rs"),
+            0,
+            &format!("stalled-{i}"),
+            "unique content for probe 1",
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
         if matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard) {
-            saw_hard_stop_at = Some(i);
+            hard_stop_round = Some(i);
             break;
         }
     }
     assert_eq!(
-        saw_hard_stop_at,
-        Some(READ_ONLY_BREADTH_HARD_STOP_TARGETS),
-        "pure read-only divergence must hard-stop exactly at the breadth ceiling"
+        hard_stop_round,
+        Some(READ_ONLY_BREADTH_HARD_STALL_ROUNDS),
+        "breadth ceiling must force convergence after evidence stalls"
     );
     assert_eq!(
-        supervisor.progress.consecutive_no_progress, 0,
-        "hard stop must be independent of the (reset-every-round) no-progress counter"
+        supervisor.progress.evidence_stalled_rounds,
+        READ_ONLY_BREADTH_HARD_STALL_ROUNDS
+    );
+}
+
+/// Plan coordination rounds count as task progress but must not reset the
+/// evidence-stall gate and let a broad read-only investigation bypass the
+/// breadth hard stop.
+#[test]
+fn progress_budget_plan_coordination_does_not_bypass_breadth_stall_gate() {
+    let mut supervisor = TurnSupervisor::default();
+    let mut messages = Vec::new();
+    for i in 1..=READ_ONLY_BREADTH_HARD_STOP_TARGETS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/probe_{i}.rs"),
+            0,
+            &format!("tc-{i}"),
+            &format!("unique content for probe {i}"),
+        );
+        let _ = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+    }
+
+    let mut hard_stopped_on_plan_round = false;
+    for cycle in 1..=2 {
+        for step in 1..=2 {
+            supervisor.next_iteration();
+            pb_successful_read_round(
+                &mut messages,
+                &format!("src/plan_stalled_{cycle}_{step}.rs"),
+                0,
+                &format!("plan-stalled-{cycle}-{step}"),
+                "unique content for probe 1",
+            );
+            let signal =
+                supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+            assert!(!matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard));
+        }
+        supervisor.next_iteration();
+        let plan_id = format!("plan-update-{cycle}");
+        messages.push(pb_task_tool_msg(
+            "plan_update",
+            serde_json::json!({ "updates": [] }),
+            &plan_id,
+        ));
+        messages.push(pb_tool_result(&plan_id, "plan updated"));
+        let plan_round = messages[messages.len() - 2..].to_vec();
+        assert!(round_has_mutation(&plan_round));
+        assert!(!round_has_project_mutation(&plan_round));
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        if matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard) {
+            hard_stopped_on_plan_round = true;
+            break;
+        }
+        assert_eq!(
+            supervisor.progress.evidence_stalled_rounds, 0,
+            "a plan round must not reset the evidence-stall counter"
+        );
+    }
+    assert!(
+        hard_stopped_on_plan_round,
+        "plan coordination cannot mask three consecutive no-evidence rounds"
+    );
+}
+
+/// Delivered subagent output is task progress and ends an evidence stall even
+/// without new read-only evidence or a project mutation.
+#[test]
+fn progress_budget_delivered_task_output_resets_breadth_evidence_stall() {
+    let mut supervisor = TurnSupervisor::default();
+    let mut messages = Vec::new();
+    for i in 1..=READ_ONLY_BREADTH_HARD_STOP_TARGETS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/probe_{i}.rs"),
+            0,
+            &format!("tc-{i}"),
+            &format!("unique content for probe {i}"),
+        );
+        let _ = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+    }
+    for i in 1..READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/task_stall_{i}.rs"),
+            0,
+            &format!("task-stall-{i}"),
+            "unique content for probe 1",
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(!matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard));
+    }
+    assert_eq!(
+        supervisor.progress.evidence_stalled_rounds,
+        READ_ONLY_BREADTH_HARD_STALL_ROUNDS - 1
+    );
+
+    supervisor.next_iteration();
+    pb_task_round(
+        &mut messages,
+        "task_status",
+        serde_json::json!({ "task_ids": ["child-1"] }),
+        "task-delivery-1",
+        "[Task: child-1] SUCCESS after 0.1s\nConfirmed result.",
+    );
+    let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+    assert!(!matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard));
+    assert_eq!(
+        supervisor.progress.evidence_stalled_rounds, 0,
+        "delivered subagent output must clear the breadth evidence stall"
+    );
+
+    let mut hard_stopped = false;
+    for i in 1..=READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/task_stall_after_{i}.rs"),
+            0,
+            &format!("task-stall-after-{i}"),
+            "unique content for probe 1",
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        if matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard) {
+            hard_stopped = true;
+            break;
+        }
+    }
+    assert!(
+        hard_stopped,
+        "breadth guard must still fire after a fresh stall window"
+    );
+}
+
+/// Truncation clears active context, so re-reading previously seen content
+/// must count as rebuilding evidence rather than tripping the breadth stall.
+#[test]
+fn progress_budget_truncation_recovery_rereads_are_not_breadth_divergence() {
+    let mut supervisor = TurnSupervisor::default();
+    let mut messages = Vec::new();
+    for i in 1..=READ_ONLY_BREADTH_HARD_STOP_TARGETS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/probe_{i}.rs"),
+            0,
+            &format!("tc-{i}"),
+            &format!("unique content for probe {i}"),
+        );
+        let _ = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+    }
+    supervisor.progress.reset_after_truncation();
+    for i in 1..=(READ_ONLY_BREADTH_HARD_STALL_ROUNDS + 2) {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/probe_{i}.rs"),
+            0,
+            &format!("reread-{i}"),
+            &format!("unique content for probe {i}"),
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(
+            !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+            "post-truncation re-read {i} must count as context rebuilding, not divergence"
+        );
+    }
+    assert_eq!(supervisor.progress.evidence_stalled_rounds, 0);
+}
+
+/// Many grep patterns over one large file are repeated probes of one resource,
+/// not growing resource breadth; they must not trip the breadth notices or hard
+/// stop.
+#[test]
+fn progress_budget_same_file_search_patterns_do_not_inflate_readonly_breadth() {
+    let mut supervisor = TurnSupervisor::default();
+    let mut messages = Vec::new();
+    for i in 1..=(READ_ONLY_BREADTH_HARD_STOP_TARGETS + 8) {
+        supervisor.next_iteration();
+        let command = if i % 2 == 0 {
+            format!("grep -n -A 3 '^/api/{i}' src/bin/ai/serve/app.html | head -50")
+        } else {
+            format!("grep -n 'path/{i}/field' src/bin/ai/serve/app.html | head -50")
+        };
+        pb_execute_command_round(
+            &mut messages,
+            &command,
+            &format!("grep-{i}"),
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(
+            !matches!(
+                signal,
+                ToolLoopSignal::ReadOnlyBreadth | ToolLoopSignal::ReadOnlyBreadthHard
+            ),
+            "re-querying one file with different patterns is not resource breadth (round {i})"
+        );
+    }
+    assert_eq!(supervisor.progress.seen_targets.len(), 1);
+    assert!(
+        supervisor
+            .progress
+            .seen_targets
+            .contains("execute_command:grep:src/bin/ai/serve/app.html")
+    );
+    assert!(!supervisor.progress.read_only_breadth_hard_injected);
+}
+
+#[test]
+fn search_resource_targets_drop_slash_patterns_and_option_values() {
+    let mut messages = Vec::new();
+    pb_execute_command_round(
+        &mut messages,
+        "rg -n -A 3 'regex_path/part' src/bin/ai/serve/app.html | head -20",
+        "cmd-slash-1",
+    );
+    assert_eq!(
+        extract_round_resource_targets(&messages),
+        vec!["execute_command:rg:src/bin/ai/serve/app.html".to_string()]
+    );
+    assert_eq!(
+        coarse_execute_command_signature("rg -n -A 3 'regex_path/part' src/bin/ai/serve/app.html"),
+        "rg:src/bin/ai/serve/app.html#regex_path/part",
+        "exact signatures keep the slash-containing pattern and real path"
+    );
+}
+
+#[test]
+fn search_resource_targets_handle_program_specific_options_and_files_mode() {
+    for (command, expected_signature, expected_resource) in [
+        (
+            "rg --max-depth 2 'api/v1' src/lib.rs",
+            "rg:src/lib.rs#api/v1",
+            "execute_command:rg:src/lib.rs",
+        ),
+        (
+            "rg --color never 'api/v1' src/lib.rs",
+            "rg:src/lib.rs#api/v1",
+            "execute_command:rg:src/lib.rs",
+        ),
+        (
+            "rg -r X 'api/v1' src/lib.rs",
+            "rg:src/lib.rs#api/v1",
+            "execute_command:rg:src/lib.rs",
+        ),
+        (
+            "rg --hidden 'api/v1' src/lib.rs",
+            "rg:src/lib.rs#api/v1",
+            "execute_command:rg:src/lib.rs",
+        ),
+        (
+            "grep -r 'api/v1' src/lib.rs",
+            "grep:src/lib.rs#api/v1",
+            "execute_command:grep:src/lib.rs",
+        ),
+        (
+            "rg --files src/bin src/lib.rs",
+            "rg:src/bin,src/lib.rs",
+            "execute_command:rg:src/bin,src/lib.rs",
+        ),
+    ] {
+        let mut messages = Vec::new();
+        pb_execute_command_round(&mut messages, command, "cmd-resource-options");
+        assert_eq!(
+            coarse_execute_command_signature(command),
+            expected_signature,
+            "exact signature: {command}"
+        );
+        assert_eq!(
+            extract_round_resource_targets(&messages),
+            vec![expected_resource.to_string()],
+            "resource targets: {command}"
+        );
+    }
+}
+
+#[test]
+fn resource_targets_split_compound_commands_into_distinct_resources() {
+    let mut messages = Vec::new();
+    pb_execute_command_round(
+        &mut messages,
+        "grep -n 'alpha' src/bin/ai/serve/app.html; echo ---; sed -n '1,40p' src/bin/ai/serve/app.html",
+        "cmd-compound-1",
+    );
+    let targets = extract_round_resource_targets(&messages);
+    assert!(targets.contains(&"execute_command:grep:src/bin/ai/serve/app.html".to_string()));
+    assert!(targets.contains(&"execute_command:sed:src/bin/ai/serve/app.html".to_string()));
+    assert!(
+        !targets.iter().any(|target| target.contains("alpha")),
+        "search patterns must not appear in resource targets: {targets:?}"
+    );
+}
+
+#[test]
+fn resource_targets_drop_query_values_but_keep_resource_identity() {
+    let mut search_messages = Vec::new();
+    pb_task_round(
+        &mut search_messages,
+        "session_search",
+        serde_json::json!({ "query": "history rendering", "max_results": 5 }),
+        "search-1",
+        "result",
+    );
+    assert_eq!(
+        extract_round_targets(&search_messages),
+        vec!["session_search:query:history rendering".to_string()],
+        "exact probe targets keep query identity for loop detection"
+    );
+    assert!(
+        extract_round_resource_targets(&search_messages).is_empty(),
+        "query values describe a probe, not resource breadth"
+    );
+
+    let mut browser_messages = Vec::new();
+    pb_task_round(
+        &mut browser_messages,
+        "mcp_browser_navigate",
+        serde_json::json!({ "url": "https://example.com/page" }),
+        "nav-1",
+        "ok",
+    );
+    assert_eq!(
+        extract_round_resource_targets(&browser_messages),
+        vec!["mcp_browser_navigate:url:https://example.com/page".to_string()]
     );
 }
 
@@ -2593,6 +3001,21 @@ fn progress_budget_breadth_hard_stop_never_fires_after_mutation() {
         assert!(
             !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
             "breadth hard-stop must never fire once a mutation happened this turn (round {i})"
+        );
+    }
+    for i in 1..=READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        supervisor.next_iteration();
+        pb_successful_read_round(
+            &mut messages,
+            &format!("src/after_mut_stalled_{i}.rs"),
+            0,
+            &format!("rms-{i}"),
+            "post-mutation probe 1",
+        );
+        let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+        assert!(
+            !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+            "project mutation must block the breadth hard-stop even after evidence stalls (round {i})"
         );
     }
     assert!(!supervisor.progress.read_only_breadth_hard_injected);

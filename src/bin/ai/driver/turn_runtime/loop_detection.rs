@@ -151,9 +151,35 @@ pub(super) fn normalize_coarse_task_status_args(value: &mut serde_json::Value) {
 }
 
 pub(super) fn coarse_execute_command_signature(command: &str) -> String {
+    coarse_execute_command_signature_with(command, true)
+}
+
+/// Resource-level command signatures for read-only breadth accounting: search patterns are
+/// dropped and compound commands yield one signature per distinct resource segment, so
+/// re-querying one file with many grep/rg patterns or command combinations stays a bounded
+/// resource set.
+pub(super) fn coarse_execute_command_resource_signatures(command: &str) -> Vec<String> {
     let mut parts = Vec::new();
     for segment in split_shell_segments_for_coarse(command) {
-        if let Some(sig) = coarse_shell_segment_signature(&segment) {
+        if let Some(sig) = coarse_shell_segment_signature_with(&segment, false) {
+            if !parts.contains(&sig) {
+                parts.push(sig);
+            }
+        }
+    }
+    if parts.is_empty() {
+        parts.push(truncate_chars(command.trim(), 160));
+    }
+    parts
+}
+
+fn coarse_execute_command_signature_with(
+    command: &str,
+    include_search_patterns: bool,
+) -> String {
+    let mut parts = Vec::new();
+    for segment in split_shell_segments_for_coarse(command) {
+        if let Some(sig) = coarse_shell_segment_signature_with(&segment, include_search_patterns) {
             if parts.last() != Some(&sig) {
                 parts.push(sig);
             }
@@ -283,6 +309,13 @@ pub(super) fn tokenize_shell_words_for_coarse(command: &str) -> Vec<String> {
 }
 
 pub(super) fn coarse_shell_segment_signature(segment: &str) -> Option<String> {
+    coarse_shell_segment_signature_with(segment, true)
+}
+
+fn coarse_shell_segment_signature_with(
+    segment: &str,
+    include_search_patterns: bool,
+) -> Option<String> {
     let tokens = tokenize_shell_words_for_coarse(segment);
     let program = tokens.first()?.to_ascii_lowercase();
     if is_window_only_shell_segment(&program, &tokens) {
@@ -291,7 +324,11 @@ pub(super) fn coarse_shell_segment_signature(segment: &str) -> Option<String> {
     match program.as_str() {
         "git" => Some(normalize_git_segment(&tokens)),
         "ls" => Some(normalize_ls_segment(&tokens)),
-        "grep" | "rg" => Some(normalize_search_segment(&program, &tokens)),
+        "grep" | "rg" => Some(normalize_search_segment_with(
+            &program,
+            &tokens,
+            include_search_patterns,
+        )),
         _ => Some(normalize_generic_shell_segment(&program, &tokens)),
     }
 }
@@ -315,19 +352,76 @@ pub(super) fn normalize_ls_segment(tokens: &[String]) -> String {
 }
 
 pub(super) fn normalize_search_segment(program: &str, tokens: &[String]) -> String {
+    normalize_search_segment_with(program, tokens, true)
+}
+
+#[derive(Clone, Copy)]
+enum SearchOptionValue {
+    Pattern,
+    PatternFile,
+    Ignore,
+}
+
+fn search_option_value(program: &str, token: &str) -> Option<SearchOptionValue> {
+    let is_rg = program == "rg";
+    match token {
+        "-e" | "--regexp" => Some(SearchOptionValue::Pattern),
+        "-f" | "--file" => Some(SearchOptionValue::PatternFile),
+        "-A" | "--after-context" | "-B" | "--before-context" | "-C" | "--context"
+        | "-m" | "--max-count" => Some(SearchOptionValue::Ignore),
+        // Program-specific value options. `rg -r` takes a replacement value while
+        // `grep -r` is a boolean recursion flag, so a shared table would consume a
+        // slash-containing pattern on one side or an option value on the other.
+        "-r" | "--replace" | "-t" | "--type" | "-T" | "--type-not" | "--type-add"
+        | "--type-clear" | "-g" | "--glob" | "--iglob" | "-j" | "--threads" | "-M"
+        | "--max-columns" | "--max-depth" | "--max-filesize" | "--regex-size-limit"
+        | "--dfa-size-limit" | "--color" | "--colors" | "--context-separator"
+        | "--field-context-separator" | "--field-match-separator" | "--path-separator"
+        | "--engine" | "--encoding" | "-E" | "--pre" | "--pre-glob" | "--ignore-file"
+        | "--sort" | "--sortr" | "--hostname-bin" | "--hyperlink-format"
+            if is_rg =>
+        {
+            Some(SearchOptionValue::Ignore)
+        }
+        "-d" | "--directories" | "-D" | "--devices" | "--include" | "--exclude"
+        | "--exclude-dir" | "--include-dir" | "--exclude-from" | "--label"
+        | "--group-separator" | "--binary-files"
+            if !is_rg =>
+        {
+            Some(SearchOptionValue::Ignore)
+        }
+        _ => None,
+    }
+}
+
+fn normalize_search_segment_with(
+    program: &str,
+    tokens: &[String],
+    include_pattern: bool,
+) -> String {
     let mut pattern = None;
+    let mut pattern_supplied = false;
     let mut paths = Vec::new();
-    let mut expect_option_value = false;
+    let mut pending_option_value = None;
     let mut after_double_dash = false;
     for token in tokens.iter().skip(1) {
-        if should_skip_shell_token(token) {
+        if let Some(kind) = pending_option_value.take() {
+            match kind {
+                SearchOptionValue::Pattern => {
+                    if !token.chars().all(|ch| ch.is_ascii_digit()) && pattern.is_none() {
+                        pattern = Some(token.to_string());
+                    }
+                    pattern_supplied = true;
+                }
+                SearchOptionValue::PatternFile => {
+                    paths.push(normalize_path_like_token(token));
+                    pattern_supplied = true;
+                }
+                SearchOptionValue::Ignore => {}
+            }
             continue;
         }
-        if expect_option_value {
-            if !token.chars().all(|ch| ch.is_ascii_digit()) && pattern.is_none() {
-                pattern = Some(token.to_string());
-            }
-            expect_option_value = false;
+        if should_skip_shell_token(token) {
             continue;
         }
         if !after_double_dash && token == "--" {
@@ -335,28 +429,47 @@ pub(super) fn normalize_search_segment(program: &str, tokens: &[String]) -> Stri
             continue;
         }
         if !after_double_dash && token.starts_with('-') {
-            if matches!(
-                token.as_str(),
-                "-e" | "--regexp" | "-f" | "--file" | "-g" | "--glob" | "--iglob"
-            ) {
-                expect_option_value = true;
+            if program == "rg" && token == "--files" {
+                // Pattern-less mode: every positional argument is a search path.
+                pattern_supplied = true;
+                continue;
+            }
+            if let Some(kind) = search_option_value(program, token) {
+                pending_option_value = Some(kind);
+                continue;
+            }
+            if token.len() > 2 && !token.starts_with("--") {
+                if let Some(attached) = token.strip_prefix("-e") {
+                    pattern_supplied = true;
+                    if include_pattern && pattern.is_none() {
+                        pattern = Some(attached.to_string());
+                    }
+                    continue;
+                }
+                if let Some(attached) = token.strip_prefix("-f") {
+                    pattern_supplied = true;
+                    paths.push(normalize_path_like_token(attached));
+                    continue;
+                }
             }
             continue;
         }
-        if looks_like_path_token(token) {
-            paths.push(normalize_path_like_token(token));
+        if !pattern_supplied {
+            // The first positional argument is PATTERN even when it contains '/'
+            // (for example `rg 'foo/bar' src/file.rs`); treating it as a path
+            // would make each slash-containing pattern look like a new resource.
+            pattern = Some(token.to_string());
+            pattern_supplied = true;
             continue;
         }
-        if pattern.is_none() {
-            pattern = Some(token.to_string());
-        }
+        paths.push(normalize_path_like_token(token));
     }
     if paths.is_empty() {
         paths.push("<stdin>".to_string());
     }
     match pattern {
-        Some(pattern) => format!("{program}:{}#{pattern}", paths.join(",")),
-        None => format!("{program}:{}", paths.join(",")),
+        Some(pattern) if include_pattern => format!("{program}:{}#{pattern}", paths.join(",")),
+        _ => format!("{program}:{}", paths.join(",")),
     }
 }
 
@@ -766,6 +879,37 @@ pub(super) fn round_has_mutation(messages: &[crate::ai::history::Message]) -> bo
             }
             _ => true,
         }
+    })
+}
+
+/// Delivered subagent output from task_wait/task_status is substantive task progress
+/// even though it does not mutate project files.
+pub(super) fn round_has_delivered_task_output(
+    messages: &[crate::ai::history::Message],
+) -> bool {
+    let Some(last_assistant) = messages.iter().rev().find(|m| m.role == "assistant") else {
+        return false;
+    };
+    let Some(tool_calls) = last_assistant.tool_calls.as_ref() else {
+        return false;
+    };
+    let tool_results_by_call_id: FxHashMap<&str, &str> = messages
+        .iter()
+        .filter(|message| message.role == "tool")
+        .filter_map(|message| {
+            Some((
+                message.tool_call_id.as_deref()?,
+                message.content.as_str().unwrap_or_default(),
+            ))
+        })
+        .collect();
+    tool_calls.iter().any(|tool_call| {
+        matches!(
+            tool_call.function.name.as_str(),
+            "task_wait" | "task_status"
+        ) && tool_results_by_call_id
+            .get(tool_call.id.as_str())
+            .is_some_and(|text| task_tool_result_delivered_task_output(text))
     })
 }
 
