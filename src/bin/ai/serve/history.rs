@@ -9,6 +9,16 @@ use crate::ai::history::{Message, StoredMessage};
 /// view is exempt so it can request older committed questions.
 pub(super) const SERVE_HISTORY_VIEW_COUNT_CAP: usize = 100;
 
+/// Upper bound for one bare `limit` tail request. The browser grows its
+/// mounted transcript window with `?limit=` as the reader scrolls toward older
+/// history; clamping keeps a mistyped or hostile request from reading and
+/// serializing the whole session payload in a single response.
+pub(super) const SERVE_HISTORY_TAIL_LIMIT_CAP: usize = 10_000;
+
+fn bounded_history_tail_limit(limit: usize) -> usize {
+    limit.min(SERVE_HISTORY_TAIL_LIMIT_CAP)
+}
+
 fn is_serve_assistant_conclusion(message: &Message) -> bool {
     crate::ai::history::reply_reference::assistant_body(message).is_some()
 }
@@ -408,6 +418,7 @@ pub(crate) async fn read_history(
 /// `total - shown.length + bubble_index` for `POST /rewind`, so the header
 /// must describe the whole session even when the body is a tail cut.
 fn serve_history_tail(store: &SessionStore, id: &str, limit: usize) -> axum::response::Response {
+    let limit = bounded_history_tail_limit(limit);
     let path = store.session_history_file(id);
     let (total, mut messages) = if path.exists() {
         match crate::ai::history::read_stored_messages_tail_sqlite(&path, limit) {
@@ -639,4 +650,23 @@ pub(super) fn serve_history_message(
             .remove("reasoning_content");
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn history_tail_limit_is_bounded() {
+        assert_eq!(bounded_history_tail_limit(0), 0);
+        assert_eq!(bounded_history_tail_limit(801), 801);
+        assert_eq!(
+            bounded_history_tail_limit(SERVE_HISTORY_TAIL_LIMIT_CAP + 1),
+            SERVE_HISTORY_TAIL_LIMIT_CAP
+        );
+        assert_eq!(
+            bounded_history_tail_limit(usize::MAX),
+            SERVE_HISTORY_TAIL_LIMIT_CAP
+        );
+    }
 }

@@ -2176,7 +2176,8 @@ for (const change of ["refresh", "turn", "session", "stream"]) test(`stale histo
   const h = historyHarness({ existingNodes: [oldRow] }), c = h.context;
   let respond;
   Object.assign(c, {
-    staleSession: "s", staleTries: 0, STALE_FOLLOW_TRIES: 60, staleBusy: false,
+    staleSession: "s", staleTries: 0, STALE_FOLLOW_TRIES: 60, staleBusy: false, staleSkip: 0,
+    STALE_FOLLOW_MAX_SKIP: 7,
     staleDone: false, eventActive: false, runEpoch: 0, document: { visibilityState: "visible" },
     pollConfirm: async () => true, stopStaleFollow() {},
     api: () => new Promise((resolve) => { respond = resolve; }),

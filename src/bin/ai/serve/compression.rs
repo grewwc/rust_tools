@@ -63,7 +63,7 @@ pub(super) async fn gzip(request: Request, next: Next) -> Response {
     Response::from_parts(parts, Body::new(GzipBody::new(body)))
 }
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+pub(super) fn accepts_gzip(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT_ENCODING)
         .iter()

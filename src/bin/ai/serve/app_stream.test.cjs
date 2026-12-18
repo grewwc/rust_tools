@@ -465,6 +465,7 @@ function attachmentHarness(headersOnly = false, options) {
     eventActive: false, eventAbort: null, eventSession: "", recoveredView: null,
     eventStreamEnded: false, eventStreamFailed: false, turns: new Map(), store: { base: "https://server" },
     staleSession: "", staleDone: false, staleTimer: null, staleBox: null, staleTries: 0,
+    staleSkip: 0, STALE_FOLLOW_MAX_SKIP: 7,
     turnRunning: true, turnRunningAt: Date.now(), RUNNING_SAMPLE_TTL_MS: 60000,
     turnRunningPid: 0, endedTurnPid: 0,
     remoteTurnPid: "", remoteTurnAt: 0, REMOTE_RUNNING_TTL_MS: 30000,
@@ -1891,7 +1892,7 @@ test("replayed phases paint visible status and separate thinking across tools", 
   assert.equal(h.status(), "Responding… · 0:00");
 });
 
-test("a reattach rebuilds fresh DOM from the recent tail on every connection", async () => {
+test("a reattach resumes from the last seen event and keeps the progress card", async () => {
   const h = replayHarness();
   h.view.remove();
   const urls = [], statuses = [];
@@ -1909,7 +1910,8 @@ test("a reattach rebuilds fresh DOM from the recent tail on every connection", a
       return { ok: true, body: { getReader: () => ({ async read() {
         if (!read) {
           read = true;
-          const events = url.includes("/events?after=0&tail=200&client=") ? 'id: 41\nevent: thinking\ndata: {"text":"restored"}\n\n' : "";
+          const events = url.includes("/events?after=0&tail=200&client=") ? 'id: 41\nevent: thinking\ndata: {"text":"restored"}\n\n'
+            : url.includes("/events?after=41&tail=200&client=") ? 'id: 42\nevent: thinking\ndata: {"text":"resumed"}\n\n' : "";
           return { value: new TextEncoder().encode(events), done: false };
         }
         statuses.push(h.msgs.children.at(-1).children.at(-1).textContent);
@@ -1919,10 +1921,58 @@ test("a reattach rebuilds fresh DOM from the recent tail on every connection", a
   });
   vm.runInContext(script.slice(script.indexOf("function parseBlock("), script.indexOf("async function send()")), c);
   await c.attachEvents();
+  const first = c.recoveredView;
   await c.attachEvents();
+  assert.equal(c.recoveredView, first, "a transient drop keeps the progress card instead of rebuilding it");
   assert.deepEqual(statuses, ["Thinking… · 0:00", "Thinking… · 0:00"]);
   assert.equal(urls.length, 2);
-  assert.ok(urls.every((url) => url.includes("/events?after=0&tail=200&client=")), "each connection replays the recent tail under this client");
+  assert.ok(urls[0].includes("/events?after=0&tail=200&client="), "the first attach replays the recent tail under this client");
+  assert.ok(urls[1].includes("/events?after=41&tail=200&client="), "a reconnect resumes after the last seen sequence");
+  c.abortEvents();
+  await c.attachEvents();
+  assert.ok(urls[2].includes("/events?after=0&tail=200&client="), "a fresh attach replays the tail again");
+});
+
+test("a resumed progress card without a prompt id rebuilds for the server's turn", async () => {
+  const h = replayHarness();
+  h.view.remove();
+  const urls = [];
+  const c = h.context;
+  let calls = 0;
+  Object.assign(c, {
+    eventActive: false, eventAbort: null, eventSession: "", recoveredView: null,
+    turns: new Map(), store: { base: "https://server" },
+    turnRunning: true, turnRunningAt: Date.now(), RUNNING_SAMPLE_TTL_MS: 60000,
+    AbortController, TextDecoder, headers: () => ({}),
+    syncStopButton() {}, stopConfirmPoll() {}, ensureConfirmPoll() {},
+    setTimeout() {}, addMsg() {}, loadHistory() { assert.fail("must keep following the active turn"); },
+    async fetch(url) {
+      urls.push(url);
+      const call = ++calls;
+      let read = false;
+      return {
+        ok: true,
+        headers: new Headers(call === 2 ? { "x-replay-user-message-id": "7" } : {}),
+        body: { getReader: () => ({ async read() {
+          if (!read) {
+            read = true;
+            const events = call === 1 ? 'id: 41\nevent: thinking\ndata: {"text":"restored"}\n\n' : "";
+            return { value: new TextEncoder().encode(events), done: false };
+          }
+          return { done: true };
+        } }) },
+      };
+    },
+  });
+  vm.runInContext(script.slice(script.indexOf("function parseBlock("), script.indexOf("async function send()")), c);
+  await c.attachEvents();
+  const first = c.recoveredView;
+  const carried = vm.runInContext("replayResume", c);
+  assert.equal(carried?.view, first, "the dropped stream carries the progress card");
+  await c.attachEvents();
+  for (let i = 0; i < 8; i++) await Promise.resolve();
+  assert.notEqual(c.recoveredView, first, "a card with no recorded prompt id cannot adopt the server's turn");
+  assert.ok(urls.length >= 3 && urls[2].includes("/events?after=0&tail=200&client="), "the rebuilt view starts from the tail");
 });
 
 for (const headersOnly of [true, false]) test(`a stalled event stream reconnects without switching screens (headers=${headersOnly})`, async () => {
@@ -4084,7 +4134,7 @@ for (const paged of [false, true]) test(`stale poll keeps the original desktop p
   assert.equal(keys.length, messages.length);
 
   await c.reloadStale();
-  assert.equal(responses.at(-1), 201, "the first stale snapshot omits row 0");
+  assert.equal(responses.at(-1), 41, "the first stale snapshot only carries the newest delta");
   assert.equal(h.root.querySelector(".msg.user"), prompt, "a shorter poll must keep the mounted prompt");
   assert.deepEqual([...c.historyKeys], keys);
 
@@ -4095,7 +4145,7 @@ for (const paged of [false, true]) test(`stale poll keeps the original desktop p
   messages.push({ role: "assistant", content: "Final answer", message_id: messages.length + 1 });
   const before = responses.length;
   await c.reloadStale();
-  assert.deepEqual(responses.slice(before), paged ? [201, 403] : [201]);
+  assert.deepEqual(responses.slice(before), paged ? [41, 403] : [41]);
   assert.equal(h.root.querySelector(".msg.user"), prompt);
   assert.deepEqual([...c.historyKeys.slice(0, keys.length)], keys);
   assert.equal(c.historyKeys.length, messages.length);
@@ -4421,7 +4471,7 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
     },
     ...(!realHistory ? {
       async loadHistory(snapshot) {
-        const limit = snapshot?.appendOnly && c.historySession === c.sessionId ? 201 : 801;
+        const limit = 201; // the first window and append-only probes share the light tail
         histories.push(Array.isArray(snapshot?.messages) ? snapshot : await c.readHistorySnapshot("/sessions/s/history?limit=" + limit));
         c.historySession = c.sessionId;
       },
@@ -4543,6 +4593,11 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
   });
   assert.equal(await c.pollConfirm(), false);
   await c.loadHistory();
+  if (c.historyKeys.length < size) {
+    const start = script.indexOf("async function loadOlderHistory()");
+    vm.runInContext(script.slice(start, script.indexOf("// Minimal DOM harnesses mount the transcript", start)), c);
+    while (c.historyKeys.length < size) await c.loadOlderHistory();
+  }
   const keys = [...c.historyKeys], prompt = h.root.querySelector(".msg.user");
   assert.equal(keys.length, size);
   const before = h.reads("/sessions/s/history").length;
@@ -4569,6 +4624,28 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
   }
   assert.deepEqual(h.reads("/sessions/s/history").slice(before).map(({ search }) => search),
     (size === 4 ? [201, 201, 201] : [201, 799]).map((limit) => "?limit=" + limit));
+});
+
+test("loadOlderHistory stops retrying once the server returns a capped tail", async () => {
+  const h = weakNetworkHarness({ realHistory: true }), c = h.c;
+  const messages = Array.from({ length: 830 }, (_, i) => ({
+    role: i % 2 ? "assistant" : "user", content: "message " + i, message_id: i + 1,
+  }));
+  c.isPhoneLayout = () => false;
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  h.route("/sessions/s/history", ({ search }) => {
+    const asked = Number(new URLSearchParams(search).get("limit")) || 805;
+    const limit = Math.min(805, asked);
+    return { ...h.reply(messages.slice(-limit)), headers: { get: () => String(messages.length) } };
+  });
+  assert.equal(await c.pollConfirm(), false);
+  await c.loadHistory();
+  const start = script.indexOf("async function loadOlderHistory()");
+  vm.runInContext(script.slice(start, script.indexOf("// Minimal DOM harnesses mount the transcript", start)), c);
+  await c.loadOlderHistory();
+  const reads = h.reads("/sessions/s/history").length;
+  await c.loadOlderHistory();
+  assert.equal(h.reads("/sessions/s/history").length, reads, "a capped tail is not re-requested on every scroll");
 });
 
 test("weak-network: slow confirm shares one sample across foreground ticks", async () => {
@@ -4634,14 +4711,14 @@ test("weak-network: stale history timeout wakes one queued follow-up", async () 
   h.fireEvent("online");
   h.fireEvent("pageshow");
   await h.settle();
-  h.advance(4999);
+  h.advance(7999);
   assert.equal(attempts, 1, "a wake cannot start a competing history read");
   h.advance(1);
   await h.settle();
   assert.equal(attempts, 2, "one queued wake retries as soon as the old read gives up");
   const [first, second] = h.reads("/sessions/s/history");
   assert.equal(first.signal.aborted, true);
-  assert.equal(first.search, "?limit=201");
+  assert.equal(first.search, "?limit=41");
   assert.equal(second.search, first.search);
   assert.equal(h.c.staleTries, 2);
   assert.equal(h.c.staleBusy, false);
@@ -4649,6 +4726,85 @@ test("weak-network: stale history timeout wakes one queued follow-up", async () 
   await h.settle();
   assert.deepEqual(h.histories.map(({ messages }) => messages[0].content), ["recovered history"]);
   h.c.stopStaleFollow();
+});
+
+test("weak-network: a slow history body keeps reading while bytes arrive", async () => {
+  const h = attachmentHarness(), c = h.c;
+  loadHistoryReader(c);
+  const reads = [];
+  c.api = async () => ({ headers: { get: () => "2" }, body: { getReader: () => ({ read: () => new Promise((resolve) => reads.push(resolve)) }) } });
+  const loading = c.readHistorySnapshot("/sessions/s/history?limit=201");
+  await h.settle();
+  assert.equal(reads.length, 1, "the body reader is waiting for the first chunk");
+  h.advance(7999);
+  reads.shift()({ value: new TextEncoder().encode('[{"role":"user","content":"one"},'), done: false });
+  await h.settle();
+  // The chunk reset the idle deadline; the old 8s timer must not fire.
+  h.advance(7000);
+  reads.shift()({ value: new TextEncoder().encode('{"role":"assistant","content":"two"}]'), done: false });
+  await h.settle();
+  reads.shift()({ done: true });
+  const snapshot = await loading;
+  assert.equal(snapshot.messages.length, 2);
+  assert.equal(snapshot.histTotal, 2);
+  assert.equal(h.timers.size, 0, "the deadline is cleared once the body settles");
+});
+
+test("weak-network: stale follow backs off while running and a wake resets it", () => {
+  const h = weakNetworkHarness(), c = h.c;
+  let probes = 0;
+  c.staleSession = "s";
+  c.staleTimer = null;
+  c.reloadStale = () => { probes++; };
+  c.startStaleFollow();
+  assert.equal(probes, 1, "starting the follow probes immediately");
+  c.staleSkip = 2;
+  c.staleFollowTick(); c.staleFollowTick();
+  assert.equal(probes, 1, "backed-off ticks skip the request");
+  c.staleFollowTick();
+  assert.equal(probes, 2, "the tick after the backoff probes again");
+  c.staleSkip = 3;
+  c.wakeStaleFollow();
+  assert.equal(probes, 3, "a lifecycle wake probes immediately");
+  assert.equal(c.staleSkip, 0, "a wake resets the backoff");
+  c.stopStaleFollow();
+});
+
+test("weak-network: a running turn samples confirm every tick while an idle page backs off", async () => {
+  const h = weakNetworkHarness(), c = h.c;
+  h.route("/sessions/s/confirm", () => h.reply({ running: true, turn: 9, pending: null }));
+  c.ensureConfirmPoll();
+  await h.confirmTick();
+  await h.settle();
+  await h.confirmTick();
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/confirm").length, 2, "a running turn keeps the two-second cadence");
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  await h.confirmTick(); // observes idle
+  await h.settle();
+  const idleReads = h.reads("/sessions/s/confirm").length;
+  await h.confirmTick(); // skipped tick
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/confirm").length, idleReads, "an idle page skips ticks");
+  await h.confirmTick(); // next scheduled sample
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/confirm").length, idleReads + 1, "the idle sample resumes after the skipped tick");
+  c.stopConfirmPoll();
+});
+
+test("weak-network: an active stale follow no longer pins confirm polling to every tick", async () => {
+  const h = weakNetworkHarness(), c = h.c;
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  c.staleSession = "s";
+  c.ensureConfirmPoll();
+  await h.confirmTick();
+  await h.settle();
+  const reads = h.reads("/sessions/s/confirm").length;
+  assert.equal(reads, 1);
+  await h.confirmTick();
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/confirm").length, reads, "a black-holed stale follow backs off with the idle page");
+  c.stopConfirmPoll();
 });
 
 test("weak-network: resume retires overdue replay headers before the running sample", async () => {
@@ -4869,7 +5025,7 @@ test("weak-network audit P2-2: timed-out config cannot clear picks and retries t
 test("weak-network audit P3-1: cold history still commits when the stale follow starts", async () => {
   const h = weakNetworkHarness({ cold: true, realHistory: true }), history = h.defer(), follow = h.defer();
   h.route("/sessions/s/confirm", () => h.reply({ remote: "42", running: false }));
-  h.route("/sessions/s/history", ({ search }) => search === "?limit=201" ? follow.promise : history.promise);
+  h.route("/sessions/s/history", ({ search }) => search === "?limit=41" ? follow.promise : history.promise);
   const boot = h.c.boot();
   await h.settle();
   assert.equal(h.reads("/sessions/s/history")[0]?.search, "?limit=801");

@@ -4569,13 +4569,25 @@ async fn rewind_rejects_runtime_injected_user_anchor() {
 
 #[tokio::test]
 async fn serve_app_returns_mobile_client() {
-    let resp = super::serve_app().await;
-    assert!(
-        resp.0
-            .iter()
-            .any(|(k, v)| *k == axum::http::header::CACHE_CONTROL && *v == "no-store")
+    let resp = super::serve_app(axum::http::HeaderMap::new()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()[axum::http::header::CACHE_CONTROL],
+        "no-cache",
+        "a reload must revalidate instead of re-downloading the page"
     );
-    let body = resp.1.0;
+    let etag = resp.headers()[axum::http::header::ETAG]
+        .to_str()
+        .expect("etag header")
+        .to_string();
+    assert!(etag.starts_with("W/\""), "the page validator is a weak etag");
+    let body = String::from_utf8(
+        axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("page body")
+            .to_vec(),
+    )
+    .expect("utf8 page");
     assert!(body.contains("id=\"serve-app\""));
     assert!(
         body.contains("window.__aserveUi = \"ui-"),
@@ -4606,6 +4618,56 @@ async fn serve_app_returns_mobile_client() {
         body.contains("/file?path="),
         "the page must fetch server-side images through the authed preview route"
     );
+
+    // A matching validator answers 304 without the page body.
+    let mut revalidate = axum::http::HeaderMap::new();
+    revalidate.insert(
+        axum::http::header::IF_NONE_MATCH,
+        axum::http::HeaderValue::from_str(&etag).expect("etag value"),
+    );
+    let cached = super::serve_app(revalidate).await;
+    assert_eq!(cached.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(cached.headers()[axum::http::header::ETAG], etag.as_str());
+    assert!(
+        axum::body::to_bytes(cached.into_body(), usize::MAX)
+            .await
+            .expect("empty 304 body")
+            .is_empty()
+    );
+    // RFC 9110 weak comparison treats the strong form as the same validator.
+    let mut strong = axum::http::HeaderMap::new();
+    strong.insert(
+        axum::http::header::IF_NONE_MATCH,
+        axum::http::HeaderValue::from_str(etag.trim_start_matches("W/"))
+            .expect("strong etag value"),
+    );
+    assert_eq!(
+        super::serve_app(strong).await.status(),
+        StatusCode::NOT_MODIFIED
+    );
+
+    // Gzip clients get the cached compressed copy with the same validator.
+    let mut gzip_headers = axum::http::HeaderMap::new();
+    gzip_headers.insert(
+        axum::http::header::ACCEPT_ENCODING,
+        axum::http::HeaderValue::from_static("gzip"),
+    );
+    let compressed = super::serve_app(gzip_headers).await;
+    assert_eq!(
+        compressed.headers()[axum::http::header::CONTENT_ENCODING],
+        "gzip"
+    );
+    assert_eq!(compressed.headers()[axum::http::header::ETAG], etag.as_str());
+    let bytes = axum::body::to_bytes(compressed.into_body(), usize::MAX)
+        .await
+        .expect("gzip body");
+    let mut decoded = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(bytes.as_ref()),
+        &mut decoded,
+    )
+    .expect("decode gzip page");
+    assert_eq!(decoded, body, "the cached gzip copy must match the identity page");
 }
 
 /// The publish name is a Rust constant while the package is built by gradle;

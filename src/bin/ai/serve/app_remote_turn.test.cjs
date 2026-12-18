@@ -321,7 +321,7 @@ test("unknown activity and session or server changes clear the visible remote ow
   }
 });
 
-for (const activityPolling of [false, true]) test("an 8s-delayed initial confirm cannot override newer two-second idle samples (activity polling=" + activityPolling + ")", async () => {
+for (const activityPolling of [false, true]) test("an 8s-delayed initial confirm cannot override newer idle samples (activity polling=" + activityPolling + ")", async () => {
   const slow = deferred();
   let reads = 0;
   const h = harness(() => ++reads === 1 ? slow.promise : response(remoteSample(null)),
@@ -331,8 +331,9 @@ for (const activityPolling of [false, true]) test("an 8s-delayed initial confirm
   const pending = c.pollConfirm();
   if (activityPolling) c.wireSessionActivityPoll();
   await h.advanceCadence(8000);
-  const earlyRequests = [startedAt, ...[2000, 4000, 6000, 8000].map((ms) => startedAt + ms)];
-  assert.deepEqual(h.calls.confirm, earlyRequests, "idle ticks sample every two seconds");
+  // Idle samples back off: two seconds after the first sample, then four, six…
+  const earlyRequests = [startedAt, startedAt + 2000, startedAt + 6000];
+  assert.deepEqual(h.calls.confirm, earlyRequests, "idle samples back off from two seconds toward ten");
   assert.equal(h.notices().length, 0);
   if (activityPolling) assert.notEqual(c.snapshotSessionActivityRevisions().get("s1"), revision,
     "expiry must invalidate the old request even when a legacy sample was already unknown");
@@ -341,8 +342,8 @@ for (const activityPolling of [false, true]) test("an 8s-delayed initial confirm
   assert.equal(h.notices().length, 0);
   assert.equal(c.remoteTurnPid, "");
   h.setConfirm(remoteSample("96706"));
-  await h.advanceCadence(2000);
-  assert.deepEqual(h.calls.confirm, [...earlyRequests, startedAt + 10000]);
+  await h.advanceCadence(4000);
+  assert.deepEqual(h.calls.confirm, [...earlyRequests, startedAt + 12000]);
   assert.equal(h.notices().length, 1);
   assert.equal(h.notices()[0].textContent, "正在另一个进程中运行（pid 96706）；本轮结束后结果会自动出现在这里。");
   c.stopConfirmPoll();

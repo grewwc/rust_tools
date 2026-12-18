@@ -32,9 +32,9 @@ use super::error::{
     STREAM_RESPONSE_HEADER_TIMEOUT_SECS, api_key_for_request_model, apply_request_auth,
     clear_stale_request_interrupt_before_request, config_forces_thinking,
     endpoint_for_request_model, is_cross_resource_replay_rejection, is_deterministic_status_error,
-    is_retryable_reqwest_error, is_retryable_status_with_body, is_retryable_transport_error,
-    parse_retry_after, request_retry_policy_for_current_context, retry_delay, retry_delay_429,
-    should_retry_status, should_rotate_key, sleep_with_cancel,
+    is_quota_exhausted_error, is_retryable_reqwest_error, is_retryable_status_with_body,
+    is_retryable_transport_error, parse_retry_after, request_retry_policy_for_current_context,
+    retry_delay, retry_delay_429, should_retry_status, should_rotate_key, sleep_with_cancel,
 };
 use super::normalize::{
     agent_tools_for_request, fold_resolved_tool_failures, normalize_messages_for_model,
@@ -112,6 +112,13 @@ fn should_retry_status_in_ladder(
     !deterministic_rejection
         && is_retryable_status_with_body(status, body)
         && attempt < max_attempts
+}
+
+/// A 429 is a completed rate-limit or quota response about the request itself:
+/// stop launching additional hedged backups, but keep the response as a
+/// candidate so already in-flight siblings can still win.
+fn should_stop_hedged_launches(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
 }
 
 async fn wait_for_app_request_interrupt(app: &App) {
@@ -204,6 +211,7 @@ async fn send_with_budgeted_hedged_backup(
     // return only when a non-retryable response arrives or all requests have finished.
     let mut last_retryable_response: Option<Response> = None;
     let mut last_err: Option<RequestError> = None;
+    let mut stop_launching = false;
     for round in 1..=max_sends {
         token_budget::wait_for_request_budget(
             app,
@@ -223,6 +231,9 @@ async fn send_with_budgeted_hedged_backup(
             result = in_flight.next() => {
                 match result.expect("in_flight 非空") {
                     Ok(resp) if should_retry_status(resp.status()) => {
+                        if should_stop_hedged_launches(resp.status()) {
+                            stop_launching = true;
+                        }
                         last_retryable_response = Some(resp);
                     }
                     Ok(resp) => return Ok(resp),
@@ -245,9 +256,12 @@ async fn send_with_budgeted_hedged_backup(
                 ));
             }
         }
+        if stop_launching {
+            break;
+        }
     }
 
-    // All hedged requests are dispatched; keep waiting on in-flight ones. Retryable HTTP statuses (429/5xx etc.)
+    // All hedged requests are dispatched; keep waiting on in-flight ones. Retryable HTTP statuses (5xx etc.)
     // and network errors are kept only as candidate failures, so they cannot outrun requests that may still succeed.
     while !in_flight.is_empty() {
         let result = tokio::select! {
@@ -1167,11 +1181,13 @@ async fn do_request_messages_with_tool_mode(
 /// Key rotation + 429 backoff for one measured wire body.
 ///
 /// Each round tries every key in rotation order starting at `first_key_idx`;
-/// only when every key failed with 429 (quota/rate limit) does the whole round
-/// retry with backoff (up to max_attempts_429 rounds). Other rotatable errors
-/// (401/403) return directly if they still fail after key rotation; retrying is
-/// pointless. Returns the outcome with the index of the key that produced it,
-/// so a payload repair can resume from that key.
+/// only when every key failed with a retryable 429 rate limit does the whole
+/// round retry with backoff (up to max_attempts_429 rounds). Durable quota
+/// exhaustion (for example `AccountQuotaExceeded` / usage quota) fails fast
+/// after one pass over the keys. Other rotatable errors (401/403) return
+/// directly if they still fail after key rotation; retrying is pointless.
+/// Returns the outcome with the index of the key that produced it, so a
+/// payload repair can resume from that key.
 #[allow(clippy::too_many_arguments)]
 async fn send_with_key_rotation(
     app: &mut App,
@@ -1236,7 +1252,14 @@ async fn send_with_key_rotation(
                 }
                 Err(err) if should_rotate_key(&err) => {
                     if err.is_rate_limited() {
-                        round_retry_after = err.retry_after.or(round_retry_after);
+                        if is_quota_exhausted_error(&err) {
+                            // Durable quota exhaustion cannot recover inside the
+                            // backoff window; stopping the round avoids cycling all
+                            // keys with sleeps before returning the same error.
+                            all_rate_limited = false;
+                        } else {
+                            round_retry_after = err.retry_after.or(round_retry_after);
+                        }
                     } else {
                         all_rate_limited = false;
                     }
@@ -1246,7 +1269,8 @@ async fn send_with_key_rotation(
             }
         }
 
-        // All keys failed. Retry the whole round with backoff only if every failure was 429 rate limiting and retries remain.
+        // All keys failed. Retry the whole round with backoff only if every
+        // failure was a retryable 429 rate limit and retries remain.
         if !all_rate_limited || attempt >= retry_policy.max_attempts_429 {
             break;
         }
@@ -3888,7 +3912,10 @@ pub async fn do_request_json(
                     key_idx = next_key_idx;
                     continue;
                 }
-                if should_retry_status(status) && attempt < REQUEST_MAX_ATTEMPTS {
+                if should_retry_status(status)
+                    && !is_quota_exhausted_error(&err)
+                    && attempt < REQUEST_MAX_ATTEMPTS
+                {
                     let delay = retry_after_delay.unwrap_or_else(|| retry_delay(attempt));
                     if sleep_with_cancel(app, delay).await {
                         return Err(Box::new(RequestError::cancelled(
@@ -4115,7 +4142,10 @@ pub async fn do_request_text_streaming(
                         key_idx = next_key_idx;
                         continue;
                     }
-                    if should_retry_status(status) && attempt < retry_policy.max_attempts {
+                    if should_retry_status(status)
+                        && !is_quota_exhausted_error(&err)
+                        && attempt < retry_policy.max_attempts
+                    {
                         let delay = retry_delay(attempt);
                         if sleep_with_cancel(app, delay).await {
                             return Err(Box::new(RequestError::cancelled(
@@ -4303,7 +4333,7 @@ mod body_snippet_tests {
 /// all 12 attempts before reactive compaction ever saw it.
 #[cfg(test)]
 mod retry_ladder_tests {
-    use super::should_retry_status_in_ladder;
+    use super::{should_retry_status_in_ladder, should_stop_hedged_launches};
     use reqwest::StatusCode;
 
     #[test]
@@ -4347,6 +4377,28 @@ mod retry_ladder_tests {
             false,
             1,
             12
+        ));
+    }
+
+    #[test]
+    fn quota_exhausted_429_skips_ladder_and_hedged_resend() {
+        let quota_body = r#"{"error":{"code":"AccountQuotaExceeded","message":"You have exceeded the 5-hour usage quota."}}"#;
+        assert!(!should_retry_status_in_ladder(
+            StatusCode::TOO_MANY_REQUESTS,
+            quota_body,
+            false,
+            1,
+            32
+        ));
+        assert!(should_stop_hedged_launches(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!should_stop_hedged_launches(StatusCode::BAD_GATEWAY));
+        // A transient 429 stays on the regular retry ladder.
+        assert!(should_retry_status_in_ladder(
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"message":"Rate limit exceeded"}}"#,
+            false,
+            1,
+            32
         ));
     }
 }

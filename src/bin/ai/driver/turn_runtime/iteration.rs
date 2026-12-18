@@ -2286,8 +2286,10 @@ pub(super) async fn execute_turn_iteration(
                 }));
             }
             Err(err_msg) => {
+                let quota_exhausted = request::is_quota_exhausted_message(&err_msg);
                 let rate_limited = request::is_rate_limited_stream_error(&err_msg);
-                let can_retry = stream_attempt < MAX_STREAM_RETRIES
+                let can_retry = !quota_exhausted
+                    && stream_attempt < MAX_STREAM_RETRIES
                     && (!rate_limited || rate_limit_attempts < MAX_STREAM_RATE_LIMIT_RETRIES)
                     && (rate_limited || request::is_retryable_stream_error(&err_msg));
                 if can_retry {
@@ -2409,6 +2411,31 @@ pub(super) async fn execute_turn_iteration(
                         }
                     }
                     continue;
+                }
+
+                if quota_exhausted {
+                    // Durable quota exhaustion cannot clear inside a retry window;
+                    // fail fast instead of falling through to turn-level stream retries.
+                    let err_text = format!("provider quota exhausted: {err_msg}");
+                    if crate::ai::driver::runtime_ctx::has_subagent_result_slot() {
+                        return Err(err_text.into());
+                    }
+                    app.streaming
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
+                    persist_pending_turn_messages(
+                        app,
+                        one_shot_mode,
+                        turn_messages,
+                        persisted_turn_messages,
+                    );
+                    if crate::ai::driver::runtime_ctx::terminal_output_enabled() {
+                        eprintln!("\n[Error] 模型配额已耗尽：{}", err_msg);
+                        eprintln!("[Info] 配额耗尽后重试不会恢复，请等待配额重置或切换模型/套餐。");
+                    }
+                    return Ok(IterationExecution::RequestFailed(RequestFailure {
+                        text: "[Provider quota exhausted; retry will not recover it. Wait for quota reset or switch models/plans]".to_string(),
+                        detail: bounded_request_error_detail(&err_text),
+                    }));
                 }
 
                 if rate_limited {

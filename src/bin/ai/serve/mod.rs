@@ -18,7 +18,7 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode},
-    response::{Html, IntoResponse, Response, Sse, sse::Event},
+    response::{IntoResponse, Response, Sse, sse::Event},
     routing::{any, delete, get, post},
 };
 #[cfg(feature = "serve")]

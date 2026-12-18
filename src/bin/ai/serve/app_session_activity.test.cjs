@@ -285,6 +285,27 @@ test("polls run every 2.5 seconds while visible and refresh immediately on retur
   sameRows(h, before);
 });
 
+test("an idle-backed-off sidebar samples sooner when a poll discovers a running session", async () => {
+  let activity = "idle";
+  const h = harness({
+    items: listed("idle"),
+    activityGet: (request) => response(request.body.ids.map((id) => ({
+      id, activity: id === "open-session" ? activity : "idle",
+    }))),
+  });
+  h.document.visibilityState = "visible";
+  h.context.wireSessionActivityPoll();
+  await settle();
+  assert.equal(activityRequests(h).length, 1);
+  activity = "running";
+  h.advance(2500);
+  await settle();
+  assert.equal(activityRequests(h).length, 2);
+  h.advance(2500);
+  await settle();
+  assert.equal(activityRequests(h).length, 3, "a busy discovery reschedules the next poll to the fast cadence");
+});
+
 test("failed or malformed samples clear running to unknown and allow recovery", async () => {
   let mode = "error";
   const h = harness({

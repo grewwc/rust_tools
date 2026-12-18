@@ -89,13 +89,15 @@ impl fmt::Display for RequestError {
 impl std::error::Error for RequestError {}
 
 pub(crate) const REQUEST_MAX_ATTEMPTS: usize = 12;
-pub(crate) const REQUEST_MAX_ATTEMPTS_429: usize = 32; // retry 429 errors up to 32 times
+/// Retry transient 429 rate limits up to 32 rounds. Durable quota exhaustion
+/// (for example `AccountQuotaExceeded` / usage quota) fails fast instead.
+pub(crate) const REQUEST_MAX_ATTEMPTS_429: usize = 32;
 pub(crate) const REQUEST_RETRY_BASE_MS: u64 = 500;
 pub(crate) const REQUEST_RETRY_MAX_MS: u64 = 16000;
-/// Backoff starting value for 429 (quota exceeded). When every key returns
-/// 429, wait 4 seconds before the first retry instead of the generic 0.5s
-/// backoff — quota throttling usually requires waiting for the server-side
-/// window to refresh, and starting too short just burns request attempts.
+/// Backoff starting value for a transient 429 rate limit. When every key
+/// returns a retryable 429, wait 4 seconds before the first retry instead of
+/// the generic 0.5s backoff — short rate-limit windows usually need a moment
+/// to refresh, and starting too short just burns request attempts.
 pub(crate) const REQUEST_RETRY_429_BASE_MS: u64 = 4_000;
 /// Upper bound for a single 429 (quota exceeded) backoff wait. Servers may
 /// return an enormous value in `Retry-After` (seconds until the next quota
@@ -275,12 +277,38 @@ pub(crate) fn should_retry_status(status: StatusCode) -> bool {
 /// "upstream" — relay/compat layers wrap upstream transient failures (upstream
 /// RPC errors, internal exceptions) into 400s; these are actually transient
 /// and recoverable by retry. Keeps the "upstream" detection consistent with
-/// `is_retryable_stream_error`.
+/// `is_retryable_stream_error`. Durable quota exhaustion arrives as 429 with
+/// account/usage quota wording and cannot recover by resending, so it fails
+/// fast instead of cycling the retry ladders.
 pub(crate) fn is_retryable_status_with_body(status: StatusCode, body: &str) -> bool {
+    if status == StatusCode::TOO_MANY_REQUESTS && is_quota_exhausted_message(body) {
+        return false;
+    }
     if should_retry_status(status) {
         return true;
     }
     status.as_u16() == 400 && body.to_ascii_lowercase().contains("upstream")
+}
+
+/// Whether a 429 response/error reports exhausted account or usage quota
+/// (for example OpenCode's `AccountQuotaExceeded` five-hour usage quota)
+/// rather than a short-lived rate-limit window. Only durable quota wording is
+/// matched so transient per-minute quota/rate limits keep their retry path.
+pub(crate) fn is_quota_exhausted_message(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("accountquotaexceeded")
+        || lower.contains("insufficient_quota")
+        || lower.contains("insufficient quota")
+        || lower.contains("exceeded your current quota")
+        || lower.contains("usage quota")
+        || lower.contains("quota exhausted")
+        || lower.contains("quota_exhausted")
+        || lower.contains("billing")
+}
+
+/// Whether a 429 error is durable quota exhaustion that must not be retried.
+pub(crate) fn is_quota_exhausted_error(err: &RequestError) -> bool {
+    err.is_rate_limited() && is_quota_exhausted_message(&err.message)
 }
 
 pub(crate) fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
@@ -553,16 +581,14 @@ fn is_account_error_body(msg: &str) -> bool {
 /// Returns true when a mid-stream provider error is a rate-limit/quota
 /// rejection, i.e. the stream carried an in-band 429-equivalent error.
 ///
-/// Billing exhaustion (`insufficient_quota`) is deliberately excluded: it also
+/// Durable quota exhaustion (for example `insufficient_quota` or
+/// `AccountQuotaExceeded` / usage quota) is deliberately excluded: it also
 /// arrives as a 429, but resending the request cannot fix it. Matching the bare
 /// digits `429` is avoided because a context-overflow message can contain a
 /// token count such as `129429`.
 pub(crate) fn is_rate_limited_stream_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    if lower.contains("insufficient_quota")
-        || lower.contains("insufficient quota")
-        || lower.contains("billing")
-    {
+    if is_quota_exhausted_message(&lower) {
         return false;
     }
     lower.contains("too_many_requests")
@@ -584,6 +610,9 @@ pub(crate) fn is_rate_limited_stream_error(err: &str) -> bool {
 /// uses this classification to retry the whole request and stream within its
 /// retry limits.
 pub(crate) fn is_retryable_stream_error(err: &str) -> bool {
+    if is_quota_exhausted_message(err) {
+        return false;
+    }
     let lower = err.to_ascii_lowercase();
     is_rate_limited_stream_error(err)
         || lower.contains("server_error")
@@ -866,5 +895,30 @@ mod tests {
         assert!(!is_rate_limited_stream_error(
             "provider stream error: context_length_exceeded: maximum context length is 128000 tokens, but 129429 were provided"
         ));
+    }
+
+    #[test]
+    fn quota_exhausted_429_fails_fast_but_transient_rate_limit_retries() {
+        let body = r#"{"error":{"code":"AccountQuotaExceeded","message":"You have exceeded the 5-hour usage quota. It will reset at 2026-12-18 20:13:17 +0800 CST. Request id: 021797581504874a71fb5caa63bcd7df8c9e328d4d305c2a0064b","param":"","type":"TooManyRequests"}}"#;
+        let exhausted = RequestError::status(StatusCode::TOO_MANY_REQUESTS, body.to_string());
+        assert!(is_quota_exhausted_message(body));
+        assert!(is_quota_exhausted_error(&exhausted));
+        assert!(!is_retryable_status_with_body(
+            StatusCode::TOO_MANY_REQUESTS,
+            body
+        ));
+        let wrapped = format!("request failed: 429 Too Many Requests {body}");
+        assert!(!is_rate_limited_stream_error(&wrapped));
+        assert!(!is_retryable_stream_error(&wrapped));
+
+        let transient_body = r#"{"error":{"message":"Rate limit exceeded; please retry"}}"#;
+        let transient =
+            RequestError::status(StatusCode::TOO_MANY_REQUESTS, transient_body.to_string());
+        assert!(!is_quota_exhausted_error(&transient));
+        assert!(is_retryable_status_with_body(
+            StatusCode::TOO_MANY_REQUESTS,
+            transient_body
+        ));
+        assert!(is_rate_limited_stream_error(transient_body));
     }
 }

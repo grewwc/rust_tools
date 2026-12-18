@@ -54,14 +54,40 @@ impl PageKey {
     }
 }
 
+/// Stamped page bytes plus the derived representation used on the wire. The
+/// gzip copy is built once per page change so weak-link reloads neither
+/// download the uncompressed page nor recompress it on every request.
+#[derive(Clone)]
+struct ServedPage {
+    html: std::sync::Arc<str>,
+    gzip: axum::body::Bytes,
+    etag: std::sync::Arc<str>,
+}
+
+impl ServedPage {
+    fn new(html: std::sync::Arc<str>) -> Self {
+        let digest = Sha256::digest(html.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        let etag: std::sync::Arc<str> = format!("W/\"{}\"", &hex[..16]).into();
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        std::io::Write::write_all(&mut encoder, html.as_bytes())
+            .expect("gzip into an in-memory buffer cannot fail");
+        let gzip = axum::body::Bytes::from(
+            encoder.finish().expect("finish in-memory gzip"),
+        );
+        Self { html, gzip, etag }
+    }
+}
+
 /// The latest stamped page. The daemon serves one page, so a single slot keyed
 /// by [`PageKey`] covers it. The lock guards only the key comparison and the
 /// slot swap, never file I/O.
 #[derive(Default)]
-struct StampedPageCache(std::sync::Mutex<Option<(PageKey, std::sync::Arc<str>)>>);
+struct StampedPageCache(std::sync::Mutex<Option<(PageKey, ServedPage)>>);
 
 impl StampedPageCache {
-    fn get(&self, key: &PageKey) -> Option<std::sync::Arc<str>> {
+    fn get(&self, key: &PageKey) -> Option<ServedPage> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -70,7 +96,7 @@ impl StampedPageCache {
             .map(|(_, page)| page.clone())
     }
 
-    fn store(&self, key: PageKey, page: std::sync::Arc<str>) {
+    fn store(&self, key: PageKey, page: ServedPage) {
         *self
             .0
             .lock()
@@ -82,8 +108,8 @@ static STAMPED_PAGE: StampedPageCache = StampedPageCache(std::sync::Mutex::new(N
 
 /// Stamped embedded copy. It is a compile-time constant, so an installed binary
 /// next to no sources stamps it once per process.
-static EMBEDDED_PAGE: std::sync::LazyLock<std::sync::Arc<str>> =
-    std::sync::LazyLock::new(|| stamp_page(include_str!("app.html")).into());
+static EMBEDDED_PAGE: std::sync::LazyLock<ServedPage> =
+    std::sync::LazyLock::new(|| ServedPage::new(stamp_page(include_str!("app.html")).into()));
 
 /// Page path to serve: `A_SERVE_APP_HTML` points the lookup at another file.
 fn page_path() -> std::path::PathBuf {
@@ -104,14 +130,14 @@ fn page_path() -> std::path::PathBuf {
 /// sources). The file is stat'ed on every request and re-read only when its
 /// modification time or length changed, which is why the stamped page id
 /// still tracks the served bytes.
-fn stamped_page(cache: &StampedPageCache, path: &std::path::Path) -> std::sync::Arc<str> {
+fn stamped_page(cache: &StampedPageCache, path: &std::path::Path) -> ServedPage {
     let key = PageKey::of(path.to_path_buf());
     if let Some(page) = cache.get(&key) {
         return page;
     }
     match std::fs::read_to_string(path) {
         Ok(raw) => {
-            let page: std::sync::Arc<str> = stamp_page(&raw).into();
+            let page = ServedPage::new(stamp_page(&raw).into());
             cache.store(key, page.clone());
             page
         }
@@ -122,23 +148,69 @@ fn stamped_page(cache: &StampedPageCache, path: &std::path::Path) -> std::sync::
     }
 }
 
-// `no-store` keeps phones from running a stale cached copy of this page
-// after an upgrade (a stale page hides new diagnostics like the stored
-// token length below the save row).
 /// Mobile web client (`GET /app`, public like `/healthz`): a single-file chat
 /// UI served from the checkout's `app.html` when present and from the
 /// `include_str!` copy otherwise, available both in a browser and as an
 /// installed PWA. The page itself carries no session data; the bearer token
 /// lives in the phone's `localStorage` and every API call reuses the existing
 /// authed routes.
-pub(crate) async fn serve_app() -> (
-    [(axum::http::header::HeaderName, &'static str); 1],
-    Html<String>,
-) {
-    (
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Html(stamped_page(&STAMPED_PAGE, &page_path()).to_string()),
-    )
+///
+/// Reloads revalidate through the page's ETag instead of downloading the whole
+/// body: `no-cache` lets a browser keep the bytes but requires a conditional
+/// request, and an unchanged page answers 304. A page edit changes the ETag at
+/// once, so phones never keep a stale copy after an upgrade. The gzip copy is
+/// cached with the page and handed to clients that accept it.
+pub(crate) async fn serve_app(headers: HeaderMap) -> Response {
+    let page = stamped_page(&STAMPED_PAGE, &page_path());
+    let mut response = if if_none_match(&headers, &page.etag) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else if super::compression::accepts_gzip(&headers) {
+        let mut response = Response::new(axum::body::Body::from(page.gzip.clone()));
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_ENCODING,
+            HeaderValue::from_static("gzip"),
+        );
+        response
+    } else {
+        Response::new(axum::body::Body::from(page.html.to_string()))
+    };
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    headers.insert(
+        axum::http::header::ETAG,
+        HeaderValue::from_str(&page.etag).expect("hex etag is a valid header"),
+    );
+    headers.insert(
+        axum::http::header::VARY,
+        HeaderValue::from_static("Accept-Encoding"),
+    );
+    response
+}
+
+fn opaque_etag(value: &str) -> &str {
+    let value = value.trim();
+    value.strip_prefix("W/").unwrap_or(value)
+}
+
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let target = opaque_etag(etag);
+    headers
+        .get_all(axum::http::header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|candidate| {
+            let candidate = candidate.trim();
+            // RFC 9110 weak comparison: W/"x" and "x" name the same tag.
+            candidate == "*" || opaque_etag(candidate) == target
+        })
 }
 
 /// Redirect API requests made by an already-open client that retained `/app`
@@ -460,29 +532,29 @@ mod tests {
         let first = "page __ASERVE_PAGE_ID__ one";
         write(first, modified);
         let page = stamped_page(&cache, &path);
-        assert_eq!(&*page, stamp_page(first).as_str());
+        assert_eq!(&*page.html, stamp_page(first).as_str());
         // An unchanged file answers with the same bytes.
-        assert_eq!(&*stamped_page(&cache, &path), &*page);
+        assert_eq!(&*stamped_page(&cache, &path).html, &*page.html);
         // Same length and modification time: the file changed, its key did not.
         write("page __ASERVE_PAGE_ID__ two", modified);
-        assert_eq!(&*stamped_page(&cache, &path), &*page);
+        assert_eq!(&*stamped_page(&cache, &path).html, &*page.html);
         // A changed modification time reloads the file.
         let edited = modified + std::time::Duration::from_secs(1);
         write("page __ASERVE_PAGE_ID__ two", edited);
         assert_eq!(
-            &*stamped_page(&cache, &path),
+            &*stamped_page(&cache, &path).html,
             stamp_page("page __ASERVE_PAGE_ID__ two").as_str()
         );
         // A changed length reloads it as well.
         write("page __ASERVE_PAGE_ID__ three", edited);
         assert_eq!(
-            &*stamped_page(&cache, &path),
+            &*stamped_page(&cache, &path).html,
             stamp_page("page __ASERVE_PAGE_ID__ three").as_str()
         );
         // A missing file falls back to the embedded copy.
         std::fs::remove_file(&path).unwrap();
         assert_eq!(
-            &*stamped_page(&cache, &path),
+            &*stamped_page(&cache, &path).html,
             stamp_page(include_str!("app.html")).as_str()
         );
         std::fs::remove_dir_all(&dir).unwrap();

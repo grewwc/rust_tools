@@ -147,7 +147,7 @@ function harness({ realApi = false, phone = false } = {}) {
     && row.textContent.startsWith(prefix));
   return {
     context, root, prompt, messages, timers, renderErrors, rows,
-    deadlineMs: vm.runInContext("HISTORY_FETCH_TIMEOUT_MS", context),
+    deadlineMs: vm.runInContext("HISTORY_FETCH_IDLE_TIMEOUT_MS", context),
     fireTimer(delay) {
       const entry = [...timers].find(([, timer]) => timer.delay === delay);
       assert.ok(entry, "missing timer with delay " + delay);

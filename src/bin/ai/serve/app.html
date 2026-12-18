@@ -2752,7 +2752,8 @@ let staleIdleTries = 0; // bounded grace while a finished turn's final row lands
 let staleBusy = false; // one stale follow-up at a time
 let lastHistoryEndsUnanswered = false; // loaded history has no reply after its user turn
 const STALE_FOLLOW_MS = 1500; // follow-up reload interval: a finished reply must land at once
-const STALE_FOLLOW_TRIES = 800; // ~20 min of visible following, then ↻ takes over
+const STALE_FOLLOW_TRIES = 800; // bounded probes of visible following, then ↻ takes over
+const STALE_FOLLOW_MAX_SKIP = 7; // backoff tops out at 8 ticks (~12s) while the turn runs
 const STALE_IDLE_TRIES = 8; // ~12s after idle for the final assistant row to land
 const LIVE_STALL_MS = 25000; // no bytes from the originating or replay stream
 
@@ -3205,6 +3206,7 @@ async function api(path, opts) {
 const NETWORK_READ_TIMEOUT_MS = 5000;
 const INFO_RETRY_MS = 10000;
 const CONFIRM_POLL_MS = 2000;
+const CONFIRM_POLL_IDLE_MAX_SKIP = 4; // idle pages back off to one sample per 10s
 const CONFIRM_READ_TIMEOUT_MS = 7000; // allow several ticks without outliving the running-sample TTL
 async function withReadDeadline(path, timeoutMs, read, cancel) {
   if (cancel?.aborted) throw new Error(path + " request cancelled");
@@ -13836,6 +13838,7 @@ async function pollSessionGroupActivity(force = false) {
 }
 // BEGIN session activity
 const SESSION_ACTIVITY_POLL_MS = 2500;
+const SESSION_ACTIVITY_IDLE_MAX_MS = 10000; // idle sidebars refresh less often; running ones stay fast
 const SESSION_ACTIVITY_MAX_AGE_MS = SESSION_RUNNING_TTL_MS;
 // `var`, not `const`: the execution model binds before this block is
 // evaluated, and its first update reads this TTL through remoteTurnIsFresh.
@@ -13850,6 +13853,7 @@ let sessionActivityBase = null;
 let sessionActivityItemsBase = null;
 let sessionActivitySupported = false;
 let sessionActivityTimer = null;
+let sessionActivityIdleStep = 0; // consecutive idle refreshes, reset when a session runs
 let sessionActivityFlight = null;
 let nextSessionActivityRevision = 0;
 // `var` for the boot-order reason above: a group or composer repaint can run
@@ -13986,6 +13990,16 @@ function mergeSessionActivities(items, { base = executionBase(), revisions = nul
     --sessionActivityMergeDepth;
     paintSessionGroupActivity();
     if (typeof refreshComposerControls === "function") refreshComposerControls();
+    // An idle sidebar that just discovered a running session returns to the
+    // fast cadence now instead of serving out the rest of its backoff.
+    if (typeof sessionActivityTimer !== "undefined" && sessionActivityTimer !== null
+      && sessionActivityIdleStep > 0 && sessionActivityBusy()
+      && typeof scheduleSessionActivityPoll === "function") {
+      clearTimeout(sessionActivityTimer);
+      sessionActivityTimer = null;
+      sessionActivityIdleStep = 0;
+      scheduleSessionActivityPoll();
+    }
   }
   return accepted;
 }
@@ -14045,14 +14059,27 @@ async function pollSessionActivity() {
   })();
   return flight.promise;
 }
+// Any visible session running or waiting for an answer keeps the fast cadence;
+// an idle sidebar backs off so weak links are not sampled every 2.5s.
+function sessionActivityBusy() {
+  for (const sample of sessionActivitySamples.values()) {
+    if (sample && (sample.activity === "running" || sample.waiting)) return true;
+  }
+  return false;
+}
 function scheduleSessionActivityPoll() {
   if (sessionActivityTimer !== null || document.visibilityState !== "visible") return;
+  if (sessionActivityBusy()) sessionActivityIdleStep = 0;
+  const delay = sessionActivityIdleStep > 0
+    ? Math.min(SESSION_ACTIVITY_IDLE_MAX_MS, SESSION_ACTIVITY_POLL_MS * Math.pow(2, sessionActivityIdleStep))
+    : SESSION_ACTIVITY_POLL_MS;
   sessionActivityTimer = setTimeout(() => {
     sessionActivityTimer = null;
     void pollSessionActivity();
     void pollSessionGroupActivity();
+    if (!sessionActivityBusy()) sessionActivityIdleStep = Math.min(4, sessionActivityIdleStep + 1);
     scheduleSessionActivityPoll();
-  }, SESSION_ACTIVITY_POLL_MS);
+  }, delay);
 }
 function wireSessionActivityPoll() {
   const resume = () => {
@@ -14065,6 +14092,7 @@ function wireSessionActivityPoll() {
       return;
     }
     expireSessionActivities();
+    sessionActivityIdleStep = 0;
     void pollSessionActivity();
     void pollSessionGroupActivity();
     scheduleSessionActivityPoll();
@@ -15486,30 +15514,61 @@ function dropBackgroundTurn(box, why) {
   note("a turn in another session is no longer live (" + why + ") — open that session to follow it");
 }
 // BEGIN history retry
-const HISTORY_FETCH_TIMEOUT_MS = 5000;
+const HISTORY_FETCH_IDLE_TIMEOUT_MS = 8000; // a silent link aborts; a slow but moving one keeps going
+const HISTORY_FETCH_TOTAL_TIMEOUT_MS = 60000; // hard ceiling for one attempt
 const HISTORY_POLL_TAIL_LIMIT = 201;
+const HISTORY_FOLLOW_TAIL_LIMIT = 41; // stale-follow probes only need the newest delta
 const HISTORY_DESKTOP_TAIL_LIMIT = 801; // Also caps automatic gap recovery.
 async function readHistorySnapshot(path) {
   const controller = new AbortController();
-  let timer;
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error("history request timed out"));
-      controller.abort();
-    }, HISTORY_FETCH_TIMEOUT_MS);
-  });
+  let timer = null, totalTimer = null, settled = false;
+  let rejectDeadline;
+  const deadline = new Promise((_, reject) => { rejectDeadline = reject; });
+  const expire = () => {
+    rejectDeadline(new Error("history request timed out"));
+    controller.abort();
+  };
+  const arm = (ms) => {
+    // A response that settles after the deadline must not arm a new timer.
+    if (settled) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(expire, ms);
+  };
+  totalTimer = setTimeout(expire, HISTORY_FETCH_TOTAL_TIMEOUT_MS);
+  arm(HISTORY_FETCH_IDLE_TIMEOUT_MS); // a silent connect or header wait aborts early too
   try {
     // Bound headers and both success/error bodies, even if abort is ignored.
     return await Promise.race([(async () => {
       const res = await api(path, { signal: controller.signal });
       const total = Number(res.headers.get("x-history-total") || NaN);
-      const messages = await res.json();
+      let messages;
+      if (res.body && typeof res.body.getReader === "function") {
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let text = "";
+        // A weak link that keeps delivering bytes is making progress: only a
+        // silent interval (or the total ceiling) aborts the read.
+        arm(HISTORY_FETCH_IDLE_TIMEOUT_MS);
+        for (;;) {
+          const { done, value } = await Promise.race([reader.read(), deadline]);
+          if (done) break;
+          if (value && value.length) arm(HISTORY_FETCH_IDLE_TIMEOUT_MS);
+          text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+        messages = JSON.parse(text);
+      } else {
+        arm(HISTORY_FETCH_IDLE_TIMEOUT_MS);
+        messages = await Promise.race([res.json(), deadline]);
+      }
       // A reported zero is authoritative; a missing or invalid total is not.
       const histTotal = Number.isSafeInteger(total) && total >= messages.length ? total : null;
       return { messages, histTotal };
     })(), deadline]);
   } finally {
-    clearTimeout(timer);
+    settled = true;
+    if (timer !== null) clearTimeout(timer);
+    if (totalTimer !== null) clearTimeout(totalTimer);
   }
 }
 const HISTORY_RETRY_DELAYS_MS = [1000, 3000, 8000];
@@ -15621,6 +15680,8 @@ async function loadHistory(prefetched, canCommit = () => true) {
         msgs = prefetched.messages;
         histTotal = prefetched.histTotal;
       } else {
+        // Desktop keeps its full reading window so the prompt rail and transcript
+        // cover as many messages as before; only the phone stays on the light tail.
         const defaultLimit = typeof isPhoneLayout === "function" && isPhoneLayout()
           ? HISTORY_POLL_TAIL_LIMIT : HISTORY_DESKTOP_TAIL_LIMIT;
         const want = prefetched?.appendOnly && mounted?.length ? HISTORY_POLL_TAIL_LIMIT
@@ -15931,6 +15992,7 @@ async function loadOlderHistory() {
   if (!sessionId) return;
   const root = $("msgs");
   if (root._histOlder) return;
+  if (root._histOlderCapped === sessionId) return;
   if (root._histWinSession !== sessionId || !lastMsgCount) return;
   if (!canonicalHistoryTotal || lastMsgCount >= canonicalHistoryTotal) return;
   const state = historyLoadState(sessionId);
@@ -15941,15 +16003,19 @@ async function loadOlderHistory() {
   root._histOlder = true;
   const beforeTop = root.scrollTop;
   const beforeHeight = root.scrollHeight;
-  root._histWin = Math.min(
+  const requested = Math.min(
     canonicalHistoryTotal,
     Math.max(lastMsgCount + 50, Math.ceil(lastMsgCount * 2.5)),
   );
+  root._histWin = requested;
   try {
     await loadHistory();
     // A superseded pager no longer owns this transcript's scroll position.
     if (forSession !== sessionId || base !== executionBase() || generation !== root._transcriptScrollSessionGeneration) return;
     if (desktop && (!scrollOwner || ownedTranscriptScroll(root) !== scrollOwner)) return;
+    // A server-capped tail returns fewer rows than asked for; retrying the
+    // same oversized window on every scroll to the top would never advance.
+    if (root._histWin < requested && lastMsgCount < canonicalHistoryTotal) root._histOlderCapped = forSession;
     root.scrollTop = beforeTop + (root.scrollHeight - beforeHeight);
   } finally {
     root._histOlder = false;
@@ -16232,6 +16298,7 @@ async function rewindTo(index, preview, targetSession = sessionId) {
 // transcript to the bottom, which would fight someone scrolling an older
 // session), the loop pauses while the page is hidden (a phone back in another
 // app must not keep asking) and gives up after a bounded number of tries.
+let staleSkip = 0; // interval ticks skipped while the follow is backed off
 async function reloadStale() {
   if (!staleSession || staleSession !== sessionId || staleTries >= STALE_FOLLOW_TRIES) { stopStaleFollow(); return; }
   if (document.visibilityState !== "visible" || eventActive || staleBusy) return;
@@ -16239,6 +16306,7 @@ async function reloadStale() {
   const current = () => staleSession === forSession && sessionId === forSession && base === executionBase()
     && epoch === runEpoch && !eventActive && document.visibilityState === "visible";
   staleBusy = true;
+  let running = null, progressed = false;
   try {
     staleTries += 1;
     // The lost feed also loses the question a blocked turn is waiting on, and
@@ -16246,7 +16314,7 @@ async function reloadStale() {
     // here so a reconnect mid-prompt can still answer it. This runs before the
     // "reply landed" exit below, because a question can stay pending while the
     // transcript already ends in an assistant message.
-    const running = await pollConfirm();
+    running = await pollConfirm();
     if (!current()) return;
     if (running !== false) staleIdleTries = 0;
     if (staleDone && running === false) { stopStaleFollow(); return; }
@@ -16255,11 +16323,12 @@ async function reloadStale() {
     const loadId = historyLoadSeq, state = historyLoadStates.get(forSession);
     if (state?.loading && state.loading === loadId) return;
     let snapshot;
-    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history?limit=" + HISTORY_POLL_TAIL_LIMIT); }
+    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history?limit=" + HISTORY_FOLLOW_TAIL_LIMIT); }
     catch (_) { return; } // retry on the next tick, or a pending lifecycle wake
     // The fetch can outlive the follow it belongs to: re-check before rendering.
     if (!current() || loadId !== historyLoadSeq) return;
     if (histKey(snapshot.messages, snapshot.histTotal) !== staleKey || state?.failure) {
+      progressed = true;
       await loadHistory({ ...snapshot, sessionId: forSession, appendOnly: true }, current);
     }
     if (!current()) return;
@@ -16283,6 +16352,13 @@ async function reloadStale() {
     }
   } finally {
     staleBusy = false;
+    if (staleSession && staleSession === sessionId) {
+      // While the turn is still running (or the probe failed) the follow backs
+      // off so a slow link is not asked for history every tick; progress or a
+      // finished turn restores the fast cadence so the reply lands at once.
+      staleSkip = progressed || running === false
+        ? 0 : Math.min(STALE_FOLLOW_MAX_SKIP, staleSkip * 2 + 1);
+    }
     if (staleAgain) {
       staleAgain = false;
       void reloadStale();
@@ -16398,19 +16474,27 @@ function stopStaleFollow() {
   staleBox = null;
   staleTries = 0;
   staleIdleTries = 0;
+  staleSkip = 0;
   syncStopButton();
+}
+// Timer ticks keep the base cadence; backed-off ticks return without a request.
+function staleFollowTick() {
+  if (staleSkip > 0) { staleSkip -= 1; return; }
+  void reloadStale();
 }
 function startStaleFollow() {
   if (!staleSession || staleSession !== sessionId || staleTimer !== null) return;
   if (document.visibilityState !== "visible") return;
   staleIdleTries = 0;
-  staleTimer = setInterval(reloadStale, STALE_FOLLOW_MS);
+  staleSkip = 0;
+  staleTimer = setInterval(staleFollowTick, STALE_FOLLOW_MS);
   wakeStaleFollow();
   syncStopButton();
 }
 function wakeStaleFollow() {
   if (staleTimer === null) { startStaleFollow(); return; }
   // Timer ticks keep their cadence. A lifecycle wake queues one immediate retry.
+  staleSkip = 0;
   if (staleBusy) staleAgain = true;
   else void reloadStale();
 }
@@ -16477,15 +16561,40 @@ function ensureConfirmPoll() {
     if (document.visibilityState !== "visible") return;
     // Idle pages have no stream to discover a turn from another tab or terminal.
     const sid = sessionId, epoch = runEpoch;
+    if (confirmPollBusy()) resetConfirmPollBackoff();
+    else if (confirmIdleWait > 0) { confirmIdleWait -= 1; return; }
+    const skipBefore = confirmIdleSkip;
     await pollConfirm({ idleTick: true });
     if (sid !== sessionId || epoch !== runEpoch) return;
-    if (!sessionId) stopConfirmPoll();
+    if (!sessionId) { stopConfirmPoll(); return; }
+    // A running turn or a waiting question keeps the two-second cadence; an
+    // idle page backs off so weak links are not sampled on every tick.
+    if (confirmPollBusy()) resetConfirmPollBackoff();
+    else {
+      confirmIdleSkip = Math.min(CONFIRM_POLL_IDLE_MAX_SKIP, skipBefore + 1);
+      confirmIdleWait = confirmIdleSkip;
+    }
   }, CONFIRM_POLL_MS); // fallback only; the reattached event stream is the primary path
+}
+let confirmIdleSkip = 0; // idle ticks to skip between samples (backoff)
+let confirmIdleWait = 0; // skipped ticks still owed before the next sample
+// True while the page has a reason to sample at the full foreground cadence:
+// a running (or remote) turn or a pending question. An active stale follow
+// samples /confirm on its own probes, so a black-holed link still backs off.
+function confirmPollBusy() {
+  return (typeof turnRunning !== "undefined" && !!turnRunning)
+    || (typeof confirmShown !== "undefined" && !!confirmShown)
+    || (typeof isRemoteTurn === "function" && !!isRemoteTurn());
+}
+function resetConfirmPollBackoff() {
+  confirmIdleSkip = 0;
+  confirmIdleWait = 0;
 }
 function stopConfirmPoll() {
   if (confirmPollTimer === null) return;
   clearInterval(confirmPollTimer);
   confirmPollTimer = null;
+  resetConfirmPollBackoff();
 }
 // A pick is the moment the stop/note controls must match the server, but the
 // one poll it sends can be dropped (a terminal marker or a newer turn bumped
@@ -17405,6 +17514,7 @@ function retireOverdueReplay() {
   if (replayWatchdog?.overdue()) abortEvents();
 }
 
+let replayResume = null; // { sid, base, epoch, view, seq } carried across a reconnect
 // Reattach to the running turn's retained event stream. This is the primary
 // path after a reload: it replays progress and delivers a pending native or
 // confirmation request without waiting for a poll interval.
@@ -17419,12 +17529,19 @@ async function attachEvents({ replaceOverdue = false } = {}) {
   eventActive = true;
   eventSession = sid;
   ensureConfirmPoll();
-  const view = recoveredProgressView(sid);
+  // A transient drop keeps its progress card and last seen sequence, so the
+  // retry resumes after that cursor instead of replaying the whole tail.
+  const resumed = replayResume && replayResume.sid === sid && replayResume.base === base
+    && replayResume.epoch === epoch && replayResume.view && replayResume.view.box?.parentNode
+    ? replayResume : null;
+  replayResume = null;
+  let view = resumed ? resumed.view : recoveredProgressView(sid);
+  let replaySeq = resumed ? resumed.seq : 0;
   recoveredView = view;
   // recoveredProgressView mounts only after the transcript owner is selected.
   commitExecutionView(sid, base);
   syncStopButton();
-  view.phase("Reconnecting…");
+  if (!resumed) view.phase("Reconnecting…");
   let finished = false;
   let timedOut = false, waiting = false;
   let silenceTimer = null, progressTimer = null, lastByteAt;
@@ -17449,11 +17566,12 @@ async function attachEvents({ replaceOverdue = false } = {}) {
   armSilence(); // Covers both response headers and a reader that never resolves.
   armProgress();
   try {
-    // This connection builds a fresh view from the recent tail. The retained
-    // log can hold thousands of progress records; replaying all of them makes
+    // A fresh connection builds a view from the recent tail. The retained log
+    // can hold thousands of progress records; replaying all of them makes
     // switching back to a long-running turn re-render every earlier step.
     // Canonical history owns the older rows, so the tail only needs enough
-    // records to restore the current phase and open cards.
+    // records to restore the current phase and open cards. A reconnect after a
+    // transient drop resumes after the last seen sequence instead.
     // The endpoint hands its live slot to one token and answers 409 to every
     // other, so an anonymous attach is a new identity on each reconnect: a
     // refresh or resumed stream would be refused, dropping the rates and
@@ -17466,7 +17584,7 @@ async function attachEvents({ replaceOverdue = false } = {}) {
         localStorage.setItem("serve.client", clientToken);
       }
     } catch (_) {}
-    const eventsUrl = base + "/sessions/" + sid + "/events?after=0&tail=" + REPLAY_TAIL_EVENTS + "&client=" +
+    const eventsUrl = base + "/sessions/" + sid + "/events?after=" + replaySeq + "&tail=" + REPLAY_TAIL_EVENTS + "&client=" +
       encodeURIComponent(clientToken);
     const res = await fetch(eventsUrl, {
       headers: headers(false), signal: controller.signal,
@@ -17476,7 +17594,20 @@ async function attachEvents({ replaceOverdue = false } = {}) {
     // The attachment can identify its prompt even if the decorated event was
     // evicted. Older servers can still supply user_message in the stream.
     const promptId = res.headers?.get("x-replay-user-message-id");
-    if (promptId) view.userMessage({ message_id: Number(promptId) });
+    if (promptId) {
+      // A retained view from an earlier turn cannot accept this log: rebuild
+      // from the beginning of the new turn instead of mixing two cards. A view
+      // with no recorded prompt id cannot prove it belongs to this turn either.
+      if (resumed && (view.userMessageId == null || Number(promptId) !== view.userMessageId)) {
+        view.remove();
+        recoveredView = null;
+        if (eventAbort === controller) { eventAbort = null; eventActive = false; eventSession = ""; }
+        controller.abort();
+        void attachEvents();
+        return;
+      }
+      view.userMessage({ message_id: Number(promptId) });
+    }
     eventFailures = 0;
     clearEventWarnings(sid, epoch);
     armSilence();
@@ -17490,6 +17621,8 @@ async function attachEvents({ replaceOverdue = false } = {}) {
       let rawBlock;
       while ((rawBlock = framer.next()) !== null) {
         const block = parseBlock(rawBlock);
+        const blockSeq = Number(block.id);
+        if (Number.isSafeInteger(blockSeq) && blockSeq > 0) replaySeq = blockSeq;
         if (block.kind === "done") {
           let source = null;
           try { source = JSON.parse(block.payload); } catch (_) {}
@@ -17539,14 +17672,29 @@ async function attachEvents({ replaceOverdue = false } = {}) {
     watchdog.clear();
     if (replayWatchdog === watchdog) replayWatchdog = null;
     const owned = ownsStream();
-    view.remove();
-    if (recoveredView === view) recoveredView = null;
-    if (eventAbort === controller) { eventAbort = null; eventActive = false; eventSession = ""; syncStopButton(); }
     const fresh = turnRunning && Date.now() - turnRunningAt < SESSION_RUNNING_TTL_MS;
+    const failed = !finished && (timedOut || !controller.signal.aborted);
+    if (eventAbort === controller) { eventAbort = null; eventActive = false; eventSession = ""; syncStopButton(); }
+    if (owned) {
+      if (finished) turnAttachStarts.delete(sid);
+      if (failed) eventFailures++;
+    }
+    const retry = owned && failed && fresh && !turns.has(sid) && eventFailures < 5;
+    // Only a view that already shows progress is worth carrying across the
+    // retry gap; a first connect that failed before any event rebuilds fresh.
+    const keep = retry && (resumed || replaySeq > 0);
+    if (keep) {
+      // Keep the progress card mounted across the short gap so the reattach
+      // resumes after the last seen sequence instead of replaying the tail.
+      replayResume = { sid, base, epoch, view, seq: replaySeq };
+      view.phase("Reconnecting…");
+    } else {
+      view.remove();
+      if (recoveredView === view) recoveredView = null;
+      if (replayResume && replayResume.view === view) replayResume = null;
+    }
     if (!owned) return;
-    if (finished) turnAttachStarts.delete(sid);
-    if (!finished && (timedOut || !controller.signal.aborted)) eventFailures++;
-    if (!finished && fresh && !turns.has(sid) && eventFailures < 5 && (timedOut || !controller.signal.aborted)) {
+    if (retry) {
       ensureConfirmPoll(); // fallback while the event stream is down
       setTimeout(() => {
         if (sid === sessionId && base === executionBase() && epoch === runEpoch && turnRunning) void attachEvents();
@@ -17568,6 +17716,7 @@ function abortEvents() {
   eventStreamEnded = false;
   eventStreamFailed = false;
   if (recoveredView) { recoveredView.remove(); recoveredView = null; }
+  replayResume = null;
 }
 let replayWatchdog = null; // wall-clock deadline of the owning replay
 
