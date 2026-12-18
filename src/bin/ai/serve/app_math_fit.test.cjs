@@ -254,7 +254,7 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // otherwise non-selectable bar, and the finished-turn footer's quiet
   // elapsed-time hint, plus the desktop prompt rail and its hover card (the
   // sidebar prompt index it replaces is gone) and the live composer editor.
-  assert.equal(Buffer.byteLength(css), 122076);
+  assert.equal(Buffer.byteLength(css), 121979);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "df2f7e71b22e245b3b10caaf1734c0664189ac9d81b59e95c169a6d7e54ca1d7");
+    "e11da7179c9a17db785807c554b167d3d6d97e9922abf12bb5246eacd782378e");
 });

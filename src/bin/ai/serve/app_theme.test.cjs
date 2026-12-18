@@ -1214,7 +1214,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "e5054f7d9de85562da516455886ccb2106308290f7188a5adcbebb262056e418",
+    "c983d01d7cfca0bee1328ff0ab935e3a59831f8d2a8ae981a29ce629ce584d7a",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

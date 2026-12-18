@@ -1382,7 +1382,6 @@ button:active:not(:disabled) { filter:brightness(.96); }
     width:var(--rail-w, 10px); height:var(--rail-h, 2px); opacity:var(--rail-alpha, 0.85);
     background:var(--line-2);
     background:color-mix(in srgb, var(--fg) var(--rail-mix, 30%), var(--line-2));
-    transition:width .12s ease, height .12s ease, background-color .12s ease, opacity .12s ease;
   }
   #promptrail button.side-note::before { background:var(--acc-line); }
   #promptrail button.cur::before { background:var(--fg); opacity:1; }
@@ -15657,10 +15656,10 @@ let promptRailActiveIndex = -1;
 let promptRailCursor = -1;
 let promptRailHovering = false;
 let promptRailSqueeze = 0;
-let promptRailSqueezeVelocity = 0;
+let promptRailSqueezeDir = 0;
+let promptRailSqueezeStart = 0;
 let promptRailSqueezeHeight = 0;
 let promptRailSqueezeFrame = 0;
-let promptRailSqueezeLast = 0;
 let promptRailSqueezeGateAt = -1e9;
 const PROMPT_RAIL_HIT = 10;
 const PROMPT_RAIL_GAP = 2;
@@ -15775,33 +15774,28 @@ function promptRailBump(rail, direction) {
   const now = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
   const idleFor = now - promptRailSqueezeGateAt;
   promptRailSqueezeGateAt = now;
-  // One subtle compression per wheel gesture; repeated wheel ticks while the
-  // gesture is still active do not re-kick the rail into another twitch.
-  if (idleFor >= 220) {
-    promptRailSqueezeVelocity = Math.max(-4.2, Math.min(4.2, promptRailSqueezeVelocity + sign * 2.8));
-  }
-  if (promptRailSqueeze === 0 && promptRailSqueezeVelocity === 0) return;
+  // One gentle squeeze per wheel gesture; repeated wheel ticks during the
+  // pulse are ignored instead of stacking impulses into a jitter.
+  if (promptRailSqueezeFrame || idleFor < 220) return;
+  promptRailSqueezeDir = sign;
+  promptRailSqueezeStart = now;
   if (typeof requestAnimationFrame === "function") {
-    if (!promptRailSqueezeFrame) {
-      promptRailSqueezeLast = (typeof performance !== "undefined" && performance.now)
-        ? performance.now() : Date.now();
-      promptRailSqueezeFrame = requestAnimationFrame(promptRailSqueezeTick);
-    }
+    promptRailSqueezeFrame = requestAnimationFrame(promptRailSqueezeTick);
   } else {
-    promptRailSqueeze = sign * 0.08;
+    promptRailSqueeze = sign * 0.5;
     promptRailApplySqueeze(rail);
   }
 }
 function promptRailApplySqueeze(rail) {
   if (!rail || !rail.style) return;
   const c = promptRailSqueeze;
-  if (Math.abs(c) < 0.0012) {
+  if (Math.abs(c) < 0.0005) {
     rail.style.transform = "";
     return;
   }
-  const compress = Math.min(0.04, Math.abs(c) * 0.35);
+  const compress = 0.03 * Math.min(1, Math.abs(c));
   const scaleY = 1 - compress;
-  const scaleX = 1 + compress * 0.2;
+  const scaleX = 1 + compress * 0.22;
   const height = promptRailSqueezeHeight || 320;
   const dy = Math.sign(c) * (height / 2) * compress;
   rail.style.transform = "translateY(calc(-50% " + (dy >= 0 ? "+ " : "- ") + Math.abs(dy).toFixed(2)
@@ -15811,16 +15805,14 @@ function promptRailSqueezeTick(now) {
   const rail = $("promptrail");
   const stamp = typeof now === "number" ? now
     : ((typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now());
-  const dt = Math.min(0.032, Math.max(0.001, (stamp - promptRailSqueezeLast) / 1000));
-  promptRailSqueezeLast = stamp;
-  const stiffness = 380;
-  const damping = 38;
-  const accel = -stiffness * promptRailSqueeze - damping * promptRailSqueezeVelocity;
-  promptRailSqueezeVelocity += accel * dt;
-  promptRailSqueeze += promptRailSqueezeVelocity * dt;
-  if (Math.abs(promptRailSqueeze) < 0.0012 && Math.abs(promptRailSqueezeVelocity) < 0.02) {
+  const duration = 560;
+  const progress = Math.max(0, Math.min(1, (stamp - promptRailSqueezeStart) / duration));
+  const envelope = Math.sin(Math.PI * progress);
+  promptRailSqueeze = promptRailSqueezeDir * (envelope * envelope);
+  if (progress >= 1) {
     promptRailSqueeze = 0;
-    promptRailSqueezeVelocity = 0;
+    promptRailSqueezeDir = 0;
+    promptRailSqueezeStart = 0;
     promptRailSqueezeFrame = 0;
     promptRailApplySqueeze(rail);
     return;
