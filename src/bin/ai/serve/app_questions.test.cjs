@@ -83,7 +83,7 @@ function harness({ messages, phone = true, requestHook } = {}) {
     return el;
   }
   document.createElement = node;
-  const elements = Object.fromEntries(["msgs", "questionpanel", "questionlist", "questionbtn", "questioncount", "promptlist", "promptcount"].map((id) => [id, node()]));
+  const elements = Object.fromEntries(["msgs", "questionpanel", "questionlist", "questionbtn", "questioncount"].map((id) => [id, node()]));
   elements.questionpanel.appendChild(elements.questionlist);
   let current = messages;
   const response = (body, total = current.length) => ({ headers: { get: () => String(total) }, json: async () => body });
@@ -133,7 +133,6 @@ function harness({ messages, phone = true, requestHook } = {}) {
   vm.runInContext(between("async function loadHistory(", "// Scrolling to the top of the transcript"), context);
   vm.runInContext(between("function attachUserRewind(", "function findUserHistoryIndex("), context);
   context.addMsgMd = (text, parent) => context.addMsg("assistant", text, "asst md", parent);
-  vm.runInContext(between("function promptNavHasOlder()", 'if ($("promptlist") && typeof $("promptlist").addEventListener'), context);
   const links = () => elements.questionlist.children.filter((child) => child.classList.contains("question-link"));
   return { context, document, elements, links, requests, notes, failures, scrolls, focuses, follows,
     setMessages(value) { current = value; },
@@ -376,12 +375,6 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " side n
   assert.equal(bubble.classList.contains("rewindable"), false);
   assert.equal(bubble.parentNode.querySelector(".rewind-action"), null);
   assert.equal(bubble.querySelector(".side-note-badge").title, "From agent lead");
-  h.context.syncPromptNav();
-  const rail = h.elements.promptlist.children;
-  assert.deepEqual(rail.map((item) => item.children[0].children[0].textContent), ["01", "指引", "02"]);
-  assert.deepEqual(rail.map((item) => item.dataset.historyIndex), ["0", "1", "3"]);
-  await rail[1].children[0].dispatch("click");
-  assert.equal(h.scrolls.at(-1).node, bubble.parentNode);
   await h.tap(1);
   assert.equal(h.scrolls.at(-1).node, bubble);
   assert.deepEqual(h.failures, []);
@@ -432,41 +425,3 @@ test("mixed navigation can page back through more than one hundred committed ent
   assert.equal(h.scrolls[0].node.dataset.historyIndex, "1");
 });
 
-// A fixed transcript window can replace one note with another of equal length.
-test("the desktop rail follows canonical side-note rows when a full window advances", async () => {
-  const messages = Array.from({ length: 801 }, () => sideNote("same guidance"));
-  const h = harness({ phone: false, messages });
-  await h.context.loadHistory();
-  h.context.syncPromptNav();
-  assert.equal(h.elements.promptlist.children[0].dataset.historyIndex, "1");
-  h.setMessages([...messages, sideNote("same guidance")]);
-  await h.context.loadHistory();
-  h.context.syncPromptNav();
-  assert.equal(h.elements.promptlist.children[0].dataset.historyIndex, "2");
-  const newest = h.elements.promptlist.children.at(-1);
-  assert.equal(newest.dataset.historyIndex, "801");
-  await newest.children[0].dispatch("click");
-  assert.ok(h.elements.msgs.querySelectorAll(".user-msg-row").includes(h.scrolls.at(-1).node));
-});
-
-test("a prompt rail click reaches the row mounted after a transcript rebuild", async () => {
-  const messages = Array.from({ length: 6 }, (_, i) => user("question " + i));
-  const h = harness({ phone: false, messages });
-  await h.context.loadHistory();
-  h.context.syncPromptNav();
-  const last = h.elements.promptlist.children.at(-1);
-  // A history refresh replaces the mounted rows synchronously; the rail still
-  // points at the old nodes until its animation-frame rebuild.
-  h.elements.msgs.textContent = "";
-  const row = h.document.createElement("div");
-  row.className = "user-msg-row";
-  const bubble = h.document.createElement("div");
-  bubble.className = "msg user";
-  bubble.dataset.question = "question 5";
-  bubble.dataset.historyIndex = "5";
-  bubble.textContent = "question 5";
-  row.appendChild(bubble);
-  h.elements.msgs.appendChild(row);
-  await last.children[0].dispatch("click");
-  assert.equal(h.scrolls.at(-1).node, row);
-});

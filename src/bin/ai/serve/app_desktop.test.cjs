@@ -151,7 +151,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
   const elements = {};
   for (const [id, tag] of [
     ["sesslist", "ul"], ["sesscount", "div"], ["sessall", "button"], ["sessmarked", "button"], ["sesstitle", "div"], ["sessrename", "button"], ["sesscwd", "span"], ["sessmeta", "div"],
-    ["prompt", "textarea"], ["msgs", "div"], ["promptlist", "ol"], ["promptcount", "span"], ["newbtn", "button"], ["fork", "button"],
+    ["prompt", "textarea"], ["msgs", "div"], ["newbtn", "button"], ["fork", "button"],
     ["refresh", "button"], ["del", "button"], ["omodel", "select"], ["oagent", "select"], ["oeffort", "select"],
     ["composer", "div"], ["img", "button"], ["sidenote", "button"], ["send", "button"], ["turnstatus", "div"],
     ["sidequeue", "div"], ["sidequeuecount", "span"], ["sidequeuelist", "ul"],
@@ -1042,63 +1042,6 @@ test("desktop user bubbles use theme fills and retain a border and accent rule",
   assert.equal(responsiveRule("#sessions li.cur", true)["box-shadow"], "inset 3px 0 0 var(--acc)");
 });
 
-test("desktop prompt index starts at the newest question and upward wheel loads older prompts", async () => {
-  const h = harness(), list = h.elements.promptlist;
-  const originalQueryAll = list.querySelectorAll.bind(list);
-  list.querySelectorAll = (selector) => {
-    if (selector === "li[data-history-index]") return list.children.filter((item) => item.dataset.historyIndex !== undefined);
-    if (selector === "li.cur") return list.children.filter((item) => item.classList.contains("cur"));
-    return originalQueryAll(selector);
-  };
-  Object.defineProperty(list, "scrollHeight", { get: () => list.children.length * 30 });
-  list.clientHeight = 90;
-  const rows = [];
-  const makeRow = (index) => {
-    const row = h.document.createElement("div"), bubble = h.document.createElement("div");
-    row.className = "user-msg-row";
-    bubble.className = "msg user";
-    bubble.dataset.historyIndex = String(index);
-    bubble.textContent = "question " + index;
-    row.appendChild(bubble);
-    row.querySelector = (selector) => selector === ".msg.user" ? bubble : null;
-    return row;
-  };
-  rows.push(...[4, 5, 6, 7, 8, 9].map(makeRow));
-  h.elements.msgs.querySelectorAll = (selector) => selector === ".user-msg-row" ? rows : [];
-  Object.assign(h.context, { canonicalHistoryTotal: 10, lastMsgCount: 6 });
-  vm.runInContext(between("function promptNavHasOlder()", 'if ($("promptlist") && typeof $("promptlist").addEventListener'), h.context);
-  h.context.syncPromptNav();
-  assert.equal(list.children.at(-1).classList.contains("cur"), true, "the newest prompt is selected by default");
-  assert.equal(list.scrollTop, list.scrollHeight, "the initial prompt window opens at its newest end");
-
-  const stableCount = h.elements.promptcount.textContent;
-  const stableItems = list.children.slice();
-  h.elements.msgs.querySelectorAll = () => [];
-  h.context.historyLoadState = () => ({ loading: 1 });
-  h.context.syncPromptNav();
-  assert.equal(h.elements.promptcount.textContent, stableCount, "a transient empty history frame keeps its count badge");
-  assert.deepEqual(list.children, stableItems, "a transient empty history frame keeps the prompt rail mounted");
-  h.context.historyLoadState = () => ({ loading: 0 });
-  h.elements.msgs.querySelectorAll = (selector) => selector === ".user-msg-row" ? rows : [];
-
-  list.scrollTop = 0;
-  rows.unshift(...[0, 1, 2, 3].map(makeRow));
-  h.context.lastMsgCount = 10;
-  h.context.syncPromptNav();
-  assert.equal(list.scrollTop, 120, "prepending older prompts keeps the previous first prompt in place");
-  assert.equal(list.children.at(-1).classList.contains("cur"), true, "the newest prompt remains selected");
-
-  const listeners = {}, olderLoads = [];
-  list.addEventListener = (type, listener) => { listeners[type] = listener; };
-  h.context.lastMsgCount = 6;
-  h.context.loadOlderHistory = async () => { olderLoads.push(true); };
-  vm.runInContext(between('if ($("promptlist") && typeof $("promptlist").addEventListener', "if (typeof MutationObserver"), h.context);
-  list.scrollTop = 0;
-  listeners.wheel({ deltaY: -1 });
-  await Promise.resolve();
-  assert.equal(olderLoads.length, 1, "an upward gesture works even before the list has a scroll range");
-});
-
 function loadChat(h) {
   Object.assign(h.context, {
     esc: (text) => String(text), updateQuestionButton() {},
@@ -1118,28 +1061,6 @@ function loadChat(h) {
     ['$("send").onclick =', "// The dialog is the only way"],
   ]) vm.runInContext(between(start, end), h.context);
 }
-
-test("prompt navigation uses user text and excludes the timestamp label", () => {
-  const h = harness(), row = h.document.createElement("div"), bubble = h.document.createElement("div");
-  vm.runInContext(between("function promptNavHasOlder(", 'if ($("promptlist") && typeof $("promptlist").addEventListener'), h.context);
-  row.className = "user-msg-row";
-  bubble.className = "msg user";
-  bubble.dataset.question = "问题\n原文";
-  bubble.dataset.historyIndex = "0";
-  bubble.textContent = "问题\n原文";
-  const time = h.document.createElement("time");
-  time.className = "message-time";
-  time.textContent = "09:05";
-  bubble.appendChild(time);
-  row.appendChild(bubble);
-  row.querySelector = (selector) => selector === ".msg.user" ? bubble : null;
-  h.elements.msgs.appendChild(row);
-  h.context.syncPromptNav();
-  const entry = h.elements.promptlist.children[0];
-  assert.equal(entry.querySelector(".pnt").textContent, "问题 原文");
-  assert.equal(entry.querySelector("button").title, "问题 原文");
-  assert.equal(entry.dataset.historyIndex, "0");
-});
 
 const answerCardSelector = ".msg.asst.md:not(.pending):not(.err):not(.git-output)";
 const warmAnswerCardSelector = ':root[data-theme="warm"] ' + answerCardSelector;

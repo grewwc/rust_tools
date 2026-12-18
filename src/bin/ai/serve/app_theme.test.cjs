@@ -603,7 +603,6 @@ test("desktop sidebar and cards share soft shapes across all three palettes", ()
   assert.equal(ruleValues(desktop, '#sessions .rowbtns button.danger').color, "var(--danger-text, var(--err))");
   assert.equal(ruleValues(desktop, '#sessions button:focus-visible').outline, "2px solid var(--acc-focus)");
   assert.equal(ruleValues(desktop, '#sessions span[role="button"]:focus-visible').outline, "2px solid var(--acc-focus)");
-  assert.equal(ruleValues(desktop, '#promptnav')["border-radius"], "12px");
   assert.equal(ruleValues(desktop, '#skillhint').display, "none");
 });
 
@@ -617,11 +616,9 @@ test("desktop light surfaces soften without losing activity and keyboard focus c
     "border-color": "var(--acc-line)"
   });
   assert.deepEqual(ruleValues(desktop, light + '#sessions'), { "border-right-color": "var(--card-edge)" });
-  for (const selector of ["#promptnav", "#ovrwrap"]) {
-    assert.deepEqual(ruleValues(desktop, light + selector), selector === "#ovrwrap"
-      ? { "border-top-color": "var(--card-edge)", padding: "10px 24px 4px" }
-      : { "border-top-color": "var(--card-edge)" });
-  }
+  assert.deepEqual(ruleValues(desktop, light + '#ovrwrap'), {
+    "border-top-color": "var(--card-edge)", padding: "10px 24px 4px"
+  });
   assert.deepEqual(ruleValues(desktop, light + '#prompt'), {
     background: "var(--field)", "border-radius": "12px", "box-shadow": "var(--shadow-sm)"
   });
@@ -894,12 +891,13 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // mobile warm user timestamp color, token-based plan/task cards, and the
 // opaque sidebar running badges and rails, and the compact Manage groups rows.
 // The session id keeps native selection inside the otherwise non-selectable bar,
-// and the finished-turn footer carries its quiet elapsed-time hint.
+// and the finished-turn footer carries its quiet elapsed-time hint. The desktop
+// prompt rail replaced the sidebar prompt index, so its shared rule is gone.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "cff0a8eba332c23816d15f8da6b10483ae4bc6bcede5b1c94f5319471bc3246e",
+    "2159789b47d84c877b903f510bca13737bfb50872a6edf5d9b7e6c69e5ef785f",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -909,7 +907,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "cff0a8eba332c23816d15f8da6b10483ae4bc6bcede5b1c94f5319471bc3246e",
+    "2159789b47d84c877b903f510bca13737bfb50872a6edf5d9b7e6c69e5ef785f",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1084,10 +1082,6 @@ const restoredLightDeclarations = {
   ".cmdrow[data-active=\"true\"]": {
     "background": "var(--surface-2)", "box-shadow": "inset 3px 0 0 var(--acc)"
   },
-  "#promptlist button:hover": {
-    "background": "var(--surface-2)",
-    "border-left-color": "var(--acc)"
-  },
   "#jumpbottom:hover": {
     "background": "var(--surface-2)"
   },
@@ -1174,7 +1168,7 @@ test("desktop light status and hover visuals restore the existing baseline rules
   for (const selector of ['.msg.asst[data-execution-state="completed"]', '.msg.asst.pending', '.msg.asst[data-execution-state="running"]', '.msg.asst.err', '.msg.asst[data-execution-exception="true"]', '.msg.asst:has(> .task-output > .task-error)']) {
     assert.deepEqual(ruleValues(desktop, light + selector), {}, selector + " uses its original status surface");
   }
-  assertRestoredLightDeclarations([".msg.pending", ".msg.err", '.turn .tool-activity[data-running="true"]', ".modelrow:hover", ".cmdrow:hover", '.cmdrow[data-active="true"]', "#promptlist button:hover", "#jumpbottom:hover", "#img:hover:not(:disabled)", "#img:focus-visible"]);
+  assertRestoredLightDeclarations([".msg.pending", ".msg.err", '.turn .tool-activity[data-running="true"]', ".modelrow:hover", ".cmdrow:hover", '.cmdrow[data-active="true"]', "#jumpbottom:hover", "#img:hover:not(:disabled)", "#img:focus-visible"]);
 });
 
 test("desktop light session selection and hover restore neutral fills and readable metadata", () => {
@@ -1219,7 +1213,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "fdaa5d76e85aba1e36f9bca6d5e677e4404f74254e941ab36692ced00dc1b0e4",
+    "d31f8f2451973520f776b10c81730d67397f8933854f328f54205a8fd0768ed9",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

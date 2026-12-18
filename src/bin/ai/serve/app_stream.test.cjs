@@ -3972,7 +3972,7 @@ test("active replay remains stopped after assistant-ending history and an expire
   const h = retainedHistoryHarness([{ role: "assistant", content: "[Request failed this round; please retry or rephrase]" }]);
   const c = h.c, elements = runningComposer(c);
   c.document.addEventListener = () => {};
-  vm.runInContext(script.slice(script.indexOf("function histEndsTurn("), script.indexOf("// The prompt list mirrors")), c);
+  vm.runInContext(script.slice(script.indexOf("function histEndsTurn("), script.indexOf("// The prompt rail outlives individual transcript nodes:")), c);
   const pending = c.attachEvents();
   await h.settle();
   await h.frame('event: subagent_progress\ndata: worker: running\n\n');
@@ -4070,7 +4070,7 @@ for (const paged of [false, true]) test(`stale poll keeps the original desktop p
       return { headers: { get: () => String(messages.length) }, json: async () => rows };
     },
   });
-  vm.runInContext(script.slice(script.indexOf("function histKey("), script.indexOf("// The prompt list mirrors")), c);
+  vm.runInContext(script.slice(script.indexOf("function histKey("), script.indexOf("// The prompt rail outlives individual transcript nodes:")), c);
   vm.runInContext(script.slice(script.indexOf("async function loadOlderHistory()"), script.indexOf("// Minimal DOM harnesses mount the transcript")), c);
   loadStaleReload(c);
   await c.loadHistory();
@@ -4304,7 +4304,7 @@ function originatingPostHarness(running) {
   for (const [from, to] of [
     ["async function pollConfirm()", "// Live streams, replay streams"],
     ["function armHistoryFollow()", "// A turn streaming in this session"],
-    ["function histKey(", "// The prompt list mirrors"],
+    ["function histKey(", "// The prompt rail outlives individual transcript nodes:"],
   ]) vm.runInContext(script.slice(script.indexOf(from), script.indexOf(to)), c);
   const deadline = (ms) => [...h.timers].find(([, timer]) => timer.type === "timeout" && timer.delay === ms);
   return {
@@ -6698,7 +6698,7 @@ for (const phone of [false, true]) {
       console: { error(...args) { assert.fail(args.map(String).join(" ")); } },
     });
     const historyKey = script.indexOf("function histKey(");
-    vm.runInContext(script.slice(historyKey, script.indexOf("// The prompt list mirrors", historyKey)), c);
+    vm.runInContext(script.slice(historyKey, script.indexOf("// The prompt rail outlives individual transcript nodes:", historyKey)), c);
     const follow = script.indexOf("function armHistoryFollow()");
     vm.runInContext(script.slice(follow, script.indexOf("function attachLiveBox(", follow)), c);
     const historyStart = script.indexOf("async function loadHistory(");

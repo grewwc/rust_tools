@@ -73,7 +73,7 @@ function harness({ realApi = false, phone = false } = {}) {
     return node;
   }
 
-  const root = element(), prompt = { value: "unsent draft" }, promptlist = element();
+  const root = element(), prompt = { value: "unsent draft" };
   const timers = new Map(), renderErrors = [];
   let timerId = 0, historyError = null;
   const messages = [
@@ -86,8 +86,8 @@ function harness({ realApi = false, phone = false } = {}) {
     navigator: { onLine: true },
     console: { error: (...args) => renderErrors.push(args) },
     $: (id) => {
-      assert.ok(["msgs", "prompt", "promptlist"].includes(id), id);
-      return { msgs: root, prompt, promptlist }[id];
+      assert.ok(["msgs", "prompt", "promptrail"].includes(id), id);
+      return { msgs: root, prompt, promptrail: null }[id];
     },
     setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },

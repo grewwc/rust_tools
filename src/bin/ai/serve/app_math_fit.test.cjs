@@ -252,8 +252,9 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   // The snapshot also carries the session id's selection exception inside the
   // otherwise non-selectable bar, and the finished-turn footer's quiet
-  // elapsed-time hint.
-  assert.equal(Buffer.byteLength(css), 118132);
+  // elapsed-time hint, plus the desktop prompt rail and its hover card (the
+  // sidebar prompt index it replaces is gone).
+  assert.equal(Buffer.byteLength(css), 118356);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "e451c21365de17c3ad8ec1463c0f4e5ecd7ae4a54c01fecb94043b5b3fc93b9e");
+    "704491ab3ef65d9ab4c012efe4a23eb8044599f658bb3e80d98bb85793cf0a41");
 });
