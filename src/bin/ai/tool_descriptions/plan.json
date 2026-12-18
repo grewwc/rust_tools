@@ -11,13 +11,9 @@
         "items": {
           "type": "object",
           "properties": {
-            "step": {
-              "type": "integer",
-              "description": "Optional 1-based step number (must be unique across steps); defaults to the 1-based array position when omitted."
-            },
             "action": {
               "type": "string",
-              "description": "What to do in this step (e.g. 'read src/main.rs' or 'apply the fix')."
+              "description": "What to do in this step (required; put all step text here, not in a numeric step field; e.g. 'read src/main.rs' or 'apply the fix')."
             },
             "reason": {
               "type": "string",
@@ -44,7 +40,7 @@
             "action"
           ]
         },
-        "description": "Ordered list of steps to accomplish the task."
+        "description": "Ordered list of steps to accomplish the task. Step numbers are assigned from array order; do not add a numeric step field to step objects."
       },
       "summary": {
         "type": "string",

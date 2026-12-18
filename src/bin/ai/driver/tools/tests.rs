@@ -2396,13 +2396,6 @@ const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
         "service ok_or fails closed; no silent default",
     ),
     (
-        "plan",
-        "steps[].step",
-        None,
-        None,
-        "parse_step_specs ok_or fails closed; labels only",
-    ),
-    (
         "plan_update",
         "step",
         None,

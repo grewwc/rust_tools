@@ -187,6 +187,44 @@ mod tests {
     }
 
     #[test]
+    fn plan_schema_hides_redundant_step_field_and_keeps_legacy_step_tolerance() {
+        let schema: Value = serde_json::from_str(include_str!("../tool_descriptions/plan.json"))
+            .expect("valid built-in plan schema");
+        let step_props = schema["parameters"]["properties"]["steps"]["items"]["properties"]
+            .as_object()
+            .expect("plan step properties");
+        assert!(
+            !step_props.contains_key("step"),
+            "step numbers derive from array order and must not be published as a model-facing property"
+        );
+        let action_desc = step_props["action"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            action_desc.contains("not in a numeric step field"),
+            "action description must redirect step text away from the removed numeric field: {action_desc}"
+        );
+        let steps_desc = schema["parameters"]["properties"]["steps"]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            steps_desc.contains("do not add a numeric step field"),
+            "steps description must document array-order numbering: {steps_desc}"
+        );
+
+        // Older callers that still send an explicit step number remain valid at both
+        // schema validation and execution time.
+        let legacy_args = serde_json::json!({
+            "summary": "Legacy explicit numbering",
+            "steps": [{"step": 3, "action": "Keep explicit numbering", "tool": "read_file"}]
+        });
+        let validator = jsonschema::validator_for(&schema).expect("compile plan schema");
+        assert!(validator.is_valid(&legacy_args));
+        let result = execute_plan(&legacy_args).unwrap();
+        assert!(result.contains("Step 3."), "{result}");
+    }
+
+    #[test]
     fn test_plan_empty_steps() {
         let args = serde_json::json!({
             "steps": []
