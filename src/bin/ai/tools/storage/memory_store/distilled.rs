@@ -37,10 +37,7 @@ impl MemoryStore {
         if pending.is_empty() {
             return Ok(Vec::new());
         }
-        if !dry_run {
-            self.ensure_memory_file_for_lock()?;
-        }
-        super::super::with_memory_file_lock(&self.path, || {
+        let update = || {
             let mut entries = self.current_entries_while_locked()?;
             let mut reports = Vec::with_capacity(pending.len());
             let mut touched_ids = FxHashSet::default();
@@ -76,7 +73,12 @@ impl MemoryStore {
                 }
             }
             Ok(reports)
-        })
+        };
+        if dry_run {
+            self.with_existing_lock(update)
+        } else {
+            self.with_lock(update)
+        }
     }
 
     /// Stage an upsert in memory only; callers persist only after every item passes.
@@ -228,7 +230,7 @@ impl MemoryStore {
         scope: &str,
     ) -> Result<Vec<AgentMemoryEntry>, String> {
         let viewer = crate::ai::tools::service::memory::ViewerContext::current();
-        super::super::with_memory_file_lock(&self.path, || {
+        self.with_existing_lock(|| {
             Ok(self
                 .current_entries_while_locked()?
                 .into_iter()
@@ -261,7 +263,7 @@ impl MemoryStore {
 
     pub(crate) fn append(&self, entry: &AgentMemoryEntry) -> Result<(), String> {
         let entry = cap_memory_entry(entry);
-        super::super::with_memory_file_lock(&self.path, || {
+        self.with_lock(|| {
             if should_dedup_learning_entry(&entry)
                 && self.has_recent_duplicate(&entry, 200).unwrap_or(false)
             {
@@ -279,11 +281,10 @@ impl MemoryStore {
         entry: &AgentMemoryEntry,
     ) -> Result<KnowledgeAppendOutcome, String> {
         let entry = cap_memory_entry(entry);
-        self.ensure_memory_file_for_lock()?;
         let key = equivalent_knowledge_key(&entry);
         // Check the fingerprint and duplicate cache under the same lock as scanning/appending.
         // This keeps in-process writers from changing the file between the cache check and append.
-        super::super::with_memory_file_lock(&self.path, || {
+        self.with_lock(|| {
             let fingerprint = memory_file_fingerprint(&self.path);
             let cache_hit = {
                 let mut cache = KNOWLEDGE_DEDUP_CACHE.lock().unwrap();
@@ -323,18 +324,6 @@ impl MemoryStore {
             path_cache.fingerprint = new_fp;
             Ok(KnowledgeAppendOutcome::Appended)
         })
-    }
-
-    fn ensure_memory_file_for_lock(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Failed to create memory dir: {e}"))?;
-        }
-        fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|e| format!("Failed to initialize memory file: {e}"))?;
-        Ok(())
     }
 
     fn append_entry_while_locked(&self, entry: &AgentMemoryEntry) -> Result<(), String> {

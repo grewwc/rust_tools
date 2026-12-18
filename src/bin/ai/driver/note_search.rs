@@ -12,6 +12,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ai::cli::ParsedCli;
 use crate::ai::theme::{BOLD, DIM, RESET};
+use crate::ai::tools::service::memory::normalized_memory_id;
 use crate::ai::tools::storage::memory_store::{AgentMemoryEntry, MemoryStore};
 use crate::ai::types::{App, clear_stream_cancel};
 
@@ -135,8 +136,9 @@ pub(super) async fn handle_note_save(app: &mut App) -> Result<(), Box<dyn std::e
         Err(_) => None,
     };
 
-    let (note_content, note_model): (String, Option<String>) =
-        if let Some(image_path) = &clipboard_image_path {
+    let (note_content, note_model): (String, Option<String>) = if let Some(image_path) =
+        &clipboard_image_path
+    {
         println!("[note] Detected image in clipboard, analyzing...");
 
         let model = crate::ai::models::determine_vl_model(&app.current_model);
@@ -347,9 +349,7 @@ fn build_note_search_retrieval_query(
     question.to_string()
 }
 
-fn build_note_search_history_query(
-    recent_history: &[crate::ai::history::Message],
-) -> String {
+fn build_note_search_history_query(recent_history: &[crate::ai::history::Message]) -> String {
     let snippets = recent_history
         .iter()
         .filter(|message| matches!(message.role.as_str(), "user" | "assistant"))
@@ -430,8 +430,7 @@ fn note_search_candidate_is_relevant(
     if candidate.matched_tokens == 0 {
         return false;
     }
-    candidate.query_token_count <= 2
-        || candidate.matched_tokens * 2 >= candidate.query_token_count
+    candidate.query_token_count <= 2 || candidate.matched_tokens * 2 >= candidate.query_token_count
 }
 
 async fn answer_memo_search(
@@ -479,12 +478,11 @@ async fn answer_memo_search(
     if interactive && select_note_search_candidates(&candidates).is_empty() {
         let history_query = build_note_search_history_query(&recent_history);
         if !history_query.is_empty()
-            && let Ok(fallback) =
-                crate::ai::tools::service::memory::search_memo_candidates_scored(
-                    &history_query,
-                    20,
-                    true,
-                )
+            && let Ok(fallback) = crate::ai::tools::service::memory::search_memo_candidates_scored(
+                &history_query,
+                20,
+                true,
+            )
             && !select_note_search_candidates(&fallback).is_empty()
         {
             candidates = fallback;
@@ -496,7 +494,10 @@ async fn answer_memo_search(
 
     let selected = select_note_search_candidates(&candidates);
     if selected.is_empty() {
-        return Ok(format!("没有在知识库中找到与「{}」相关的 memo 笔记。", question));
+        return Ok(format!(
+            "没有在知识库中找到与「{}」相关的 memo 笔记。",
+            question
+        ));
     }
 
     // Feed the retrieved entries as context so the model answers the user's
@@ -676,16 +677,20 @@ fn consolidation_candidates<'a>(
     // revisions of an edited entry). Collapse by ID to the newest revision so
     // archived copies cannot crowd out other notes or masquerade as duplicates.
     let mut by_id: FxHashMap<&'a str, &'a AgentMemoryEntry> = FxHashMap::default();
+    let mut blocked_ids = FxHashSet::default();
     for entry in all_entries {
-        if entry.priority.unwrap_or(100) >= 200 {
-            continue;
-        }
         // Legacy entries without an ID cannot be precisely replaced by
         // apply_batch_update; the model gets no plan over them.
-        let Some(id) = entry.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        let Some(id) = normalized_memory_id(entry.id.as_deref()) else {
             continue;
         };
-        if !scope.matches(entry) {
+        if entry.priority.unwrap_or(100) >= 200
+            || !scope.matches(entry)
+            || crate::ai::knowledge::distilled::active_distilled_metadata(entry).is_some()
+        {
+            // ID deletion erases all revisions, not just the admitted row.
+            // Never erase a protected, image-backed, distilled, or other-scope revision.
+            blocked_ids.insert(id);
             continue;
         }
         match by_id.get(id) {
@@ -695,31 +700,44 @@ fn consolidation_candidates<'a>(
             }
         }
     }
-    let mut candidates: Vec<&AgentMemoryEntry> = by_id.into_values().collect();
+    let mut candidates: Vec<&AgentMemoryEntry> = by_id
+        .into_iter()
+        .filter(|(id, _)| !blocked_ids.contains(id))
+        .map(|(_, entry)| entry)
+        .collect();
     candidates.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     candidates.truncate(15);
     candidates
 }
 
 fn same_preserved_revision(a: &AgentMemoryEntry, b: &AgentMemoryEntry) -> bool {
-    a.note.trim() == b.note.trim()
+    // Distilled content digests hash the raw note; whitespace-equivalent notes
+    // with different digests must not collapse and hide an active revision.
+    let notes_match = if a.distilled.is_some() || b.distilled.is_some() {
+        a.note == b.note
+    } else {
+        a.note.trim() == b.note.trim()
+    };
+    notes_match
         && a.timestamp == b.timestamp
         && a.category == b.category
         && a.source == b.source
         && a.model == b.model
         && a.tags == b.tags
         && a.priority == b.priority
+        && a.image_path == b.image_path
+        && a.distilled == b.distilled
 }
 
-/// Every distinct revision of an ID across the current file and rotation
-/// archives. Merges append all of them so deleting an ID across archives never
+/// Every distinct revision of a normalized ID across the deletion snapshot.
+/// Merges append all of them so deleting an ID across archives never
 /// drops an archived older revision of an edited note.
 fn consolidation_revisions_by_id(
     all_entries: &[AgentMemoryEntry],
 ) -> FxHashMap<&str, Vec<&AgentMemoryEntry>> {
     let mut by_id: FxHashMap<&str, Vec<&AgentMemoryEntry>> = FxHashMap::default();
     for entry in all_entries {
-        let Some(id) = entry.id.as_deref().filter(|id| !id.trim().is_empty()) else {
+        let Some(id) = normalized_memory_id(entry.id.as_deref()) else {
             continue;
         };
         let revisions = by_id.entry(id).or_default();
@@ -736,9 +754,42 @@ fn consolidation_revisions_by_id(
     by_id
 }
 
-fn consolidation_duplicate_key(
-    entry: &AgentMemoryEntry,
-) -> (String, String, Vec<String>, Option<String>) {
+/// Current entries whose ID is safe to admit to one scope: every deletable
+/// revision in the snapshot must stay within the protected-priority bound,
+/// belong to the scope, and carry no active verified distilled provenance.
+fn consolidation_scope_entries<'a>(
+    all_entries: &[AgentMemoryEntry],
+    revisions_by_id: &FxHashMap<&str, Vec<&'a AgentMemoryEntry>>,
+    scope: ConsolidationScope,
+) -> Vec<AgentMemoryEntry> {
+    all_entries
+        .iter()
+        .filter(|entry| {
+            normalized_memory_id(entry.id.as_deref()).is_some_and(|id| {
+                revisions_by_id.get(id).is_some_and(|revisions| {
+                    revisions.iter().all(|revision| {
+                        revision.priority.unwrap_or(100) < 200
+                            && scope.matches(revision)
+                            && crate::ai::knowledge::distilled::active_distilled_metadata(revision)
+                                .is_none()
+                    })
+                })
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+type ConsolidationDuplicateKey = (
+    String,
+    String,
+    Vec<String>,
+    Option<String>,
+    u8,
+    Option<String>,
+);
+
+fn consolidation_duplicate_key(entry: &AgentMemoryEntry) -> ConsolidationDuplicateKey {
     let mut tags = entry.tags.clone();
     tags.sort();
     (
@@ -746,6 +797,11 @@ fn consolidation_duplicate_key(
         entry.category.clone(),
         tags,
         entry.source.clone(),
+        entry.priority.unwrap_or(100),
+        entry
+            .distilled
+            .as_ref()
+            .map(|metadata| serde_json::to_string(metadata).unwrap_or_default()),
     )
 }
 
@@ -761,12 +817,9 @@ fn filter_safe_duplicate_deletes(
     merge_delete_ids: &FxHashSet<String>,
     revisions_by_id: &FxHashMap<&str, Vec<&AgentMemoryEntry>>,
 ) -> (Vec<String>, usize) {
-    let mut groups: FxHashMap<
-        (String, String, Vec<String>, Option<String>),
-        Vec<String>,
-    > = FxHashMap::default();
+    let mut groups: FxHashMap<ConsolidationDuplicateKey, Vec<String>> = FxHashMap::default();
     for entry in candidates {
-        if let Some(id) = entry.id.as_deref() {
+        if let Some(id) = normalized_memory_id(entry.id.as_deref()) {
             groups
                 .entry(consolidation_duplicate_key(entry))
                 .or_default()
@@ -776,6 +829,7 @@ fn filter_safe_duplicate_deletes(
     let requested: FxHashSet<&str> = requested_delete_ids
         .iter()
         .copied()
+        .filter_map(|id| normalized_memory_id(Some(id)))
         .filter(|id| eligible_ids.contains(id))
         .collect();
 
@@ -795,12 +849,8 @@ fn filter_safe_duplicate_deletes(
             continue;
         }
 
-        let merge_preserves_group = ids
-            .iter()
-            .any(|id| merge_delete_ids.contains(id.as_str()));
-        let has_unrequested_copy = ids
-            .iter()
-            .any(|id| !requested.contains(id.as_str()));
+        let merge_preserves_group = ids.iter().any(|id| merge_delete_ids.contains(id.as_str()));
+        let has_unrequested_copy = ids.iter().any(|id| !requested.contains(id.as_str()));
         let mut retain_first = !merge_preserves_group && !has_unrequested_copy;
         let first_id = ids.first().map(String::as_str);
 
@@ -863,8 +913,12 @@ fn build_consolidation_merge_entries(
             .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter()
+            .filter_map(|id| normalized_memory_id(Some(id)))
             .filter(|id| {
                 eligible_ids.contains(*id)
+                    && revisions_by_id
+                        .get(*id)
+                        .is_some_and(|revisions| !revisions.is_empty())
                     && !merge_delete_ids.contains(*id)
                     && seen_in_item.insert(*id)
             })
@@ -886,8 +940,7 @@ fn build_consolidation_merge_entries(
         for id in &ids {
             if let Some(revisions) = revisions_by_id.get(*id) {
                 for entry in revisions {
-                    merged_priority =
-                        merged_priority.max(entry.priority.unwrap_or(100));
+                    merged_priority = merged_priority.max(entry.priority.unwrap_or(100));
                     for tag in &entry.tags {
                         if !tag.trim().is_empty() {
                             merged_tags.insert(tag.clone());
@@ -940,6 +993,7 @@ async fn consolidate_scope(
     store: &MemoryStore,
     scope: ConsolidationScope,
     candidates: &[&AgentMemoryEntry],
+    snapshot: &[AgentMemoryEntry],
     revisions_by_id: &FxHashMap<&str, Vec<&AgentMemoryEntry>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::Value;
@@ -1030,7 +1084,7 @@ async fn consolidate_scope(
 
     let eligible_ids: FxHashSet<&str> = candidates
         .iter()
-        .filter_map(|entry| entry.id.as_deref())
+        .filter_map(|entry| normalized_memory_id(entry.id.as_deref()))
         .collect();
     let requested_delete_ids: Vec<&str> = plan["delete_ids"]
         .as_array()
@@ -1079,21 +1133,19 @@ async fn consolidate_scope(
     }
 
     let delete_refs: Vec<&str> = delete_id_set.iter().map(String::as_str).collect();
-    match store.apply_batch_update(&delete_refs, &new_entries) {
-        Ok(report) => {
-            if !delete_refs.is_empty() {
-                println!("🗑  [{}] Deleted {} entries", scope.label(), report.deleted);
-            }
-            if !new_entries.is_empty() {
-                println!(
-                    "💾 [{}] Merged {} entries into {} new",
-                    scope.label(),
-                    merged_count,
-                    report.appended
-                );
-            }
-        }
-        Err(err) => eprintln!("[consolidate:{}] Error: {}", scope.label(), err),
+    let report = store
+        .apply_batch_update_if_unchanged(&delete_refs, &new_entries, snapshot, &eligible_ids)
+        .map_err(|err| format!("[consolidate:{}] {err}", scope.label()))?;
+    if !delete_refs.is_empty() {
+        println!("🗑  [{}] Deleted {} entries", scope.label(), report.deleted);
+    }
+    if !new_entries.is_empty() {
+        println!(
+            "💾 [{}] Merged {} entries into {} new",
+            scope.label(),
+            merged_count,
+            report.appended
+        );
     }
 
     Ok(())
@@ -1105,8 +1157,7 @@ async fn consolidate_scope(
 /// distinct source revision alongside the model summary, and model `delete_ids`
 /// only remove exact duplicates whose content remains elsewhere.
 ///
-/// Read the main memory file and rotated archives so eligible archived entries
-/// can also be updated through `apply_batch_update`.
+/// Revalidate the current and archived revisions before committing each plan.
 pub(super) async fn handle_consolidate_knowledge(
     app: &App,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1119,19 +1170,25 @@ pub(super) async fn handle_consolidate_knowledge(
         println!("📭 知识库为空，无需整理。");
         return Ok(());
     }
-    let revisions_by_id = consolidation_revisions_by_id(&all_entries);
+    let snapshot = store
+        .consolidation_snapshot()
+        .map_err(|e| format!("读取失败：{}", e))?;
+    let revisions_by_id = consolidation_revisions_by_id(&snapshot);
 
     let mut scopes_with_candidates = 0usize;
     // Memos run first; even if the later non-memo model request fails, the user's
     // notes were already processed independently.
     for scope in [ConsolidationScope::Memo, ConsolidationScope::OtherKnowledge] {
-        let candidates = consolidation_candidates(&all_entries, scope);
+        // Legacy backups supply preservation evidence, never new candidates.
+        // Check every deletable revision before the bounded admission window.
+        let scope_entries = consolidation_scope_entries(&all_entries, &revisions_by_id, scope);
+        let candidates = consolidation_candidates(&scope_entries, scope);
         if candidates.is_empty() {
             continue;
         }
         scopes_with_candidates += 1;
         println!("📚 整理 {}（{} 条）", scope.label(), candidates.len());
-        consolidate_scope(app, &store, scope, &candidates, &revisions_by_id).await?;
+        consolidate_scope(app, &store, scope, &candidates, &snapshot, &revisions_by_id).await?;
     }
 
     if scopes_with_candidates == 0 {
@@ -1146,9 +1203,7 @@ pub(super) async fn handle_consolidate_knowledge(
 /// Handle --distill-session <zip|session-id>: distill a session into knowledge
 /// entries and exit. Uses model-backed verification inside the persona
 /// memory scope like the other knowledge one-shot commands.
-pub(super) async fn handle_distill_session(
-    app: &App,
-) -> Result<(), Box<dyn std::error::Error>> {
+pub(super) async fn handle_distill_session(app: &App) -> Result<(), Box<dyn std::error::Error>> {
     use crate::ai::history::SessionStore;
     use crate::ai::tools::service::session_distill::{DistillInput, run_distill_source_command};
 
@@ -1157,9 +1212,13 @@ pub(super) async fn handle_distill_session(
     };
     let store = SessionStore::new(app.config.history_file.as_path());
     let input = DistillInput::resolve(value, &super::runtime_ctx::effective_cwd()?, &store)?;
-    let report = run_distill_source_command(app, &input, app.cli.distill_limit, app.cli.distill_dry_run)
-        .await?;
-    println!("{}", crate::ai::tools::service::session_distill::format_report(&report, input.path()));
+    let report =
+        run_distill_source_command(app, &input, app.cli.distill_limit, app.cli.distill_dry_run)
+            .await?;
+    println!(
+        "{}",
+        crate::ai::tools::service::session_distill::format_report(&report, input.path())
+    );
     Ok(())
 }
 
@@ -1800,10 +1859,8 @@ mod tests {
             image_path: None,
             model: None,
         };
-        let revisions_by_id = FxHashMap::from_iter([
-            ("id_a", vec![&entry_a]),
-            ("id_b", vec![&entry_b]),
-        ]);
+        let revisions_by_id =
+            FxHashMap::from_iter([("id_a", vec![&entry_a]), ("id_b", vec![&entry_b])]);
         let (delete_ids, merged_count, new_entries) = build_consolidation_merge_entries(
             "memo",
             Some("test"),
@@ -1937,29 +1994,31 @@ mod tests {
 
     #[test]
     fn consolidation_merge_preserves_archived_revisions_tags_and_priority() {
-        let entry = |id: &str, note: &str, ts: &str, tags: Vec<&str>, prio: u8| {
-            AgentMemoryEntry {
-                distilled: None,
-                id: Some(id.to_string()),
-                timestamp: ts.to_string(),
-                category: "memo".to_string(),
-                note: note.to_string(),
-                tags: tags.into_iter().map(str::to_string).collect(),
-                source: Some("cli_note".to_string()),
-                priority: Some(prio),
-                owner_pid: None,
-                owner_pgid: None,
-                image_path: None,
-                model: None,
-            }
+        let entry = |id: &str, note: &str, ts: &str, tags: Vec<&str>, prio: u8| AgentMemoryEntry {
+            distilled: None,
+            id: Some(id.to_string()),
+            timestamp: ts.to_string(),
+            category: "memo".to_string(),
+            note: note.to_string(),
+            tags: tags.into_iter().map(str::to_string).collect(),
+            source: Some("cli_note".to_string()),
+            priority: Some(prio),
+            owner_pid: None,
+            owner_pgid: None,
+            image_path: None,
+            model: None,
         };
         let latest_a = entry("id_a", "最新步骤", "2026-07-02T00:00:00Z", vec!["ops"], 180);
-        let old_a = entry("id_a", "旧版细节", "2026-07-01T00:00:00Z", vec!["archive"], 150);
+        let old_a = entry(
+            "id_a",
+            "旧版细节",
+            "2026-07-01T00:00:00Z",
+            vec!["archive"],
+            150,
+        );
         let b = entry("id_b", "补充说明", "2026-07-01T00:00:00Z", vec!["ops"], 150);
-        let revisions = FxHashMap::from_iter([
-            ("id_a", vec![&latest_a, &old_a]),
-            ("id_b", vec![&b]),
-        ]);
+        let revisions =
+            FxHashMap::from_iter([("id_a", vec![&latest_a, &old_a]), ("id_b", vec![&b])]);
         let merge_plan = [serde_json::json!({
             "ids": ["id_a", "id_b"],
             "merged_content": "摘要"
@@ -2045,6 +2104,361 @@ mod tests {
         );
         assert!(safe_history.is_empty());
         assert_eq!(skipped_history, 1);
+    }
+
+    #[test]
+    fn consolidation_normalizes_candidates_and_preserves_all_deleted_revisions() {
+        let dir =
+            std::env::temp_dir().join(format!("consolidation_identity_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent_memory.jsonl");
+        let archive = dir.join("agent_memory.jsonl.20260101000000");
+        let backup = dir.join("agent_memory.legacy-migrate-20260101000000.jsonl.bak");
+        let row = |id: &str, note: &str, timestamp: &str| AgentMemoryEntry {
+            id: Some(id.into()),
+            category: "memo".into(),
+            note: note.into(),
+            timestamp: timestamp.into(),
+            priority: Some(150),
+            ..AgentMemoryEntry::default()
+        };
+        let old = row(" a ", "archived unique steps", "2026-01-01T00:00:00Z");
+        let legacy = row("\ta\n", "legacy unique commands", "2026-01-02T00:00:00Z");
+        let latest = row("a", "current unique steps", "2026-03-01T00:00:00Z");
+        let other = row(" b ", "other unique details", "2026-03-02T00:00:00Z");
+        let untouched = row("keep", "unmerged content", "2026-03-03T00:00:00Z");
+        let backup_only = row("backup-only", "not a candidate", "2026-03-04T00:00:00Z");
+        MemoryStore::write_all_entries(&path, &[latest.clone(), other.clone(), untouched.clone()])
+            .unwrap();
+        MemoryStore::write_all_entries(&archive, &[old.clone(), untouched.clone()]).unwrap();
+        MemoryStore::write_all_entries(
+            &backup,
+            &[legacy.clone(), untouched.clone(), backup_only.clone()],
+        )
+        .unwrap();
+        let store = MemoryStore::for_tests_with_path(path.clone());
+        let admitted = store.all_with_archives().unwrap();
+        let candidates = consolidation_candidates(&admitted, ConsolidationScope::Memo);
+        assert_eq!(candidates.len(), 3);
+        assert!(candidates.iter().any(|entry| entry.note == latest.note));
+        assert!(
+            candidates
+                .iter()
+                .all(|entry| entry.id.as_deref() != Some("backup-only"))
+        );
+        let snapshot = store.consolidation_snapshot().unwrap();
+        let revisions = consolidation_revisions_by_id(&snapshot);
+        assert_eq!(revisions.get("a").map(Vec::len), Some(3));
+        let eligible = FxHashSet::from_iter(["a", "b", "keep"]);
+        let plan = serde_json::json!({"ids": [" a ", "a", "\tb\n"], "merged_content": "summary"});
+        let (deleted, count, merged) = build_consolidation_merge_entries(
+            "memo",
+            Some("cli_note"),
+            "test",
+            &[&plan],
+            &eligible,
+            &revisions,
+        );
+        assert_eq!(count, 2);
+        assert_eq!(
+            deleted,
+            FxHashSet::from_iter(["a".to_string(), "b".to_string()])
+        );
+        assert_eq!(merged.len(), 1);
+        for text in [
+            "archived unique steps",
+            "legacy unique commands",
+            "current unique steps",
+            "other unique details",
+        ] {
+            assert!(
+                merged[0].note.contains(text),
+                "missing preserved text: {text}"
+            );
+        }
+        let delete_refs: Vec<&str> = deleted.iter().map(String::as_str).collect();
+        let current_before = std::fs::read(&path).unwrap();
+        let archive_before = std::fs::read(&archive).unwrap();
+        let backup_before = std::fs::read(&backup).unwrap();
+        let mut changed_legacy = legacy.clone();
+        changed_legacy.note = "concurrently changed backup".into();
+        MemoryStore::write_all_entries(
+            &backup,
+            &[changed_legacy, untouched.clone(), backup_only.clone()],
+        )
+        .unwrap();
+        let changed_backup = std::fs::read(&backup).unwrap();
+        let err = store
+            .apply_batch_update_if_unchanged(&delete_refs, &merged, &snapshot, &eligible)
+            .unwrap_err();
+        assert!(err.contains("changed during consolidation"));
+        assert_eq!(std::fs::read(&path).unwrap(), current_before);
+        assert_eq!(std::fs::read(&archive).unwrap(), archive_before);
+        assert_eq!(std::fs::read(&backup).unwrap(), changed_backup);
+        std::fs::write(&backup, backup_before).unwrap();
+        let report = store
+            .apply_batch_update_if_unchanged(&delete_refs, &merged, &snapshot, &eligible)
+            .unwrap();
+        assert_eq!(report.deleted, 4);
+        assert_eq!(report.appended, 1);
+        for file in [&path, &archive, &backup] {
+            let rows: Vec<AgentMemoryEntry> = std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert!(rows.iter().all(|entry| !matches!(
+                normalized_memory_id(entry.id.as_deref()),
+                Some("a" | "b")
+            )));
+            assert!(rows.contains(&untouched));
+            if file == &path {
+                assert!(rows.contains(&merged[0]));
+            }
+            if file == &backup {
+                assert!(rows.contains(&backup_only));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn consolidation_excludes_ids_with_protected_image_or_cross_scope_revisions() {
+        let row = |id: &str, category: &str, priority: u8, image: Option<&str>, timestamp: &str| {
+            AgentMemoryEntry {
+                id: Some(id.into()),
+                category: category.into(),
+                note: "content".into(),
+                priority: Some(priority),
+                image_path: image.map(str::to_string),
+                timestamp: timestamp.into(),
+                ..AgentMemoryEntry::default()
+            }
+        };
+        let entries = vec![
+            row(" recat ", "memo", 150, None, "2026-01-01"),
+            row("recat", "user_memory", 150, None, "2026-03-01"),
+            row("protected", "memo", 255, None, "2026-01-01"),
+            row(" protected ", "memo", 150, None, "2026-03-01"),
+            row("image", "memo", 150, Some("image.png"), "2026-01-01"),
+            row(" image ", "memo", 150, None, "2026-03-01"),
+            row("safe", "memo", 150, None, "2026-03-01"),
+        ];
+        let candidates = consolidation_candidates(&entries, ConsolidationScope::Memo);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id.as_deref(), Some("safe"));
+        assert!(consolidation_candidates(&entries, ConsolidationScope::OtherKnowledge).is_empty());
+    }
+
+    #[test]
+    fn consolidation_duplicate_guard_checks_whitespace_equivalent_revisions() {
+        let row = |id: &str, note: &str| AgentMemoryEntry {
+            id: Some(id.into()),
+            category: "memo".into(),
+            note: note.into(),
+            timestamp: "2026-03-01".into(),
+            priority: Some(150),
+            ..AgentMemoryEntry::default()
+        };
+        let duplicate = row(" dup ", "duplicate");
+        let kept = row("kept", "duplicate");
+        let older = row("\tdup", "unique archived text");
+        let eligible = FxHashSet::from_iter(["dup", "kept"]);
+        let entries = [duplicate.clone(), kept.clone(), older];
+        let (safe, skipped) = filter_safe_duplicate_deletes(
+            &[&duplicate, &kept],
+            &["\tdup\n"],
+            &eligible,
+            &FxHashSet::default(),
+            &consolidation_revisions_by_id(&entries),
+        );
+        assert!(safe.is_empty());
+        assert_eq!(skipped, 1);
+        let copies = [duplicate.clone(), kept.clone()];
+        let (safe, skipped) = filter_safe_duplicate_deletes(
+            &[&duplicate, &kept],
+            &["\tdup\n"],
+            &eligible,
+            &FxHashSet::default(),
+            &consolidation_revisions_by_id(&copies),
+        );
+        assert_eq!(safe, vec!["dup".to_string()]);
+        assert_eq!(skipped, 0);
+    }
+
+    fn distilled_consolidation_entry(id: &str, note: &str) -> AgentMemoryEntry {
+        use crate::ai::knowledge::distilled::{
+            DISTILLED_SCHEMA, DistilledEvidence, DistilledMetadata, digest, entry_content_digest,
+        };
+        let mut entry = AgentMemoryEntry {
+            id: Some(id.into()),
+            category: "project_memory".into(),
+            note: note.into(),
+            timestamp: "2026-03-01".into(),
+            priority: Some(150),
+            ..AgentMemoryEntry::default()
+        };
+        entry.distilled = Some(DistilledMetadata {
+            schema: DISTILLED_SCHEMA,
+            scope: "/project".into(),
+            revision: 1,
+            topic_key: "build".into(),
+            verified: true,
+            content_digest: entry_content_digest(&entry),
+            evidence: vec![DistilledEvidence {
+                source_digest: digest("source-1"),
+                message_id: "message-1".into(),
+                role: "user".into(),
+                quote: note.into(),
+                text_digest: digest(note),
+            }],
+            source_digests: vec![digest("source-1")],
+            previous_revisions: Vec::new(),
+        });
+        entry
+    }
+
+    #[test]
+    fn consolidation_candidates_skip_active_distilled_entries() {
+        let distilled = distilled_consolidation_entry("distilled", "verified decision");
+        let plain = AgentMemoryEntry {
+            id: Some("plain".into()),
+            category: "project_memory".into(),
+            note: "ordinary note".into(),
+            timestamp: "2026-03-01".into(),
+            priority: Some(150),
+            ..AgentMemoryEntry::default()
+        };
+        let entries = [distilled, plain];
+        let candidates = consolidation_candidates(&entries, ConsolidationScope::OtherKnowledge);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn consolidation_duplicate_guard_separates_priority_and_distilled_copies() {
+        let row = |id: &str, priority: u8| AgentMemoryEntry {
+            id: Some(id.into()),
+            category: "memo".into(),
+            note: "duplicate".into(),
+            timestamp: "2026-03-01".into(),
+            priority: Some(priority),
+            ..AgentMemoryEntry::default()
+        };
+        let high = row("high", 150);
+        let low = row("low", 100);
+        let eligible = FxHashSet::from_iter(["high", "low"]);
+        let entries = [high.clone(), low.clone()];
+        let (safe, skipped) = filter_safe_duplicate_deletes(
+            &[&high, &low],
+            &["high"],
+            &eligible,
+            &FxHashSet::default(),
+            &consolidation_revisions_by_id(&entries),
+        );
+        assert!(safe.is_empty());
+        assert_eq!(skipped, 1);
+
+        let mut distilled = distilled_consolidation_entry("distilled-copy", "duplicate");
+        distilled.distilled.as_mut().unwrap().verified = false;
+        let plain = AgentMemoryEntry {
+            id: Some("plain-copy".into()),
+            category: "project_memory".into(),
+            note: "duplicate".into(),
+            timestamp: "2026-03-01".into(),
+            priority: Some(150),
+            ..AgentMemoryEntry::default()
+        };
+        let eligible = FxHashSet::from_iter(["distilled-copy", "plain-copy"]);
+        let entries = [distilled.clone(), plain.clone()];
+        let (safe, skipped) = filter_safe_duplicate_deletes(
+            &[&distilled, &plain],
+            &["distilled-copy"],
+            &eligible,
+            &FxHashSet::default(),
+            &consolidation_revisions_by_id(&entries),
+        );
+        assert!(safe.is_empty());
+        assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn consolidation_revisions_keep_distinct_distilled_snapshots() {
+        let mut first = distilled_consolidation_entry("same", "same note");
+        first.distilled.as_mut().unwrap().revision = 1;
+        let mut second = distilled_consolidation_entry("same", "same note");
+        second.distilled.as_mut().unwrap().revision = 2;
+        let entries = [first, second];
+        let revisions = consolidation_revisions_by_id(&entries);
+        assert_eq!(revisions.get("same").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn consolidation_scope_entries_reject_ids_with_active_distilled_snapshot_revisions() {
+        let plain = AgentMemoryEntry {
+            id: Some("shared".into()),
+            category: "project_memory".into(),
+            note: "ordinary note".into(),
+            timestamp: "2026-03-01".into(),
+            priority: Some(150),
+            ..AgentMemoryEntry::default()
+        };
+        let mut distilled = distilled_consolidation_entry("shared", "verified decision");
+        distilled.timestamp = "2026-03-02".into();
+        let all_entries = [plain.clone()];
+        let snapshot = [plain, distilled];
+        let revisions_by_id = consolidation_revisions_by_id(&snapshot);
+        let scoped = consolidation_scope_entries(
+            &all_entries,
+            &revisions_by_id,
+            ConsolidationScope::OtherKnowledge,
+        );
+        assert!(scoped.is_empty());
+    }
+
+    #[test]
+    fn consolidation_revisions_do_not_collapse_distilled_whitespace_variants() {
+        let active = distilled_consolidation_entry("same", "same note");
+        let mut stale = active.clone();
+        stale.note = "same note ".into();
+        let entries = [stale, active];
+        let revisions = consolidation_revisions_by_id(&entries);
+        assert_eq!(revisions.get("same").map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn consolidation_scope_entries_check_priority_image_and_scope_revisions() {
+        let row = |id: &str, category: &str, priority: u8, image: Option<&str>| AgentMemoryEntry {
+            id: Some(id.into()),
+            category: category.into(),
+            note: format!("{id} note"),
+            timestamp: "2026-03-01".into(),
+            priority: Some(priority),
+            image_path: image.map(str::to_string),
+            ..AgentMemoryEntry::default()
+        };
+        let cross_scope = row("cross", "memo", 150, None);
+        let cross_other = AgentMemoryEntry {
+            timestamp: "2026-03-02".into(),
+            category: "project_memory".into(),
+            ..cross_scope.clone()
+        };
+        let entries = [
+            row("memo_ok", "memo", 150, None),
+            row("protected", "memo", 200, None),
+            row("image", "memo", 150, Some("/tmp/shot.png")),
+            cross_scope,
+            cross_other,
+            row("other", "project_memory", 150, None),
+        ];
+        let revisions_by_id = consolidation_revisions_by_id(&entries);
+        let scoped =
+            consolidation_scope_entries(&entries, &revisions_by_id, ConsolidationScope::Memo);
+        let ids: Vec<&str> = scoped
+            .iter()
+            .filter_map(|entry| entry.id.as_deref())
+            .collect();
+        assert_eq!(ids, vec!["memo_ok"]);
     }
 }
 

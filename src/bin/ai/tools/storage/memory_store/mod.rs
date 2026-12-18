@@ -179,7 +179,7 @@ fn atomic_write_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct AgentMemoryEntry {
     #[serde(default)]
     pub(crate) id: Option<String>,
@@ -236,6 +236,50 @@ impl Default for AgentMemoryEntry {
 
 pub(crate) struct MemoryStore {
     path: PathBuf,
+}
+
+impl MemoryStore {
+    /// All writers and consolidation snapshots share a lock that survives JSONL renames.
+    /// One lock per directory also covers private memory files without leaving a lock per task.
+    pub(crate) fn with_lock<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_lock_impl(true, operation)
+    }
+
+    /// Dry runs take the same directory lock only when it already exists: they
+    /// must not create the memory directory or its lock file, but they must
+    /// still serialize with writers that already use it.
+    pub(crate) fn with_existing_lock<T>(
+        &self,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_lock_impl(false, operation)
+    }
+
+    fn with_lock_impl<T>(
+        &self,
+        create: bool,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let lock_path = parent.join(".memory.lock");
+        if create {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| format!("Failed to create memory dir: {err}"))?;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&lock_path)
+                .map_err(|err| format!("Failed to initialize memory lock: {err}"))?;
+        }
+        with_memory_file_lock(&lock_path, operation)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

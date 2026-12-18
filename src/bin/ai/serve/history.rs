@@ -403,7 +403,8 @@ pub(crate) async fn read_history(
 }
 
 /// Serve the bare message-array shape for a `limit` request: the last `limit`
-/// rows, with `x-history-total` counting the full history. The mobile client
+/// rows, extended back to the latest real user prompt when the cut hides it,
+/// with `x-history-total` counting the full history. The mobile client
 /// maps a tapped user bubble back to its canonical index as
 /// `total - shown.length + bubble_index` for `POST /rewind`, so the header
 /// must describe the whole session even when the body is a tail cut.

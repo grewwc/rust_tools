@@ -1,39 +1,35 @@
-//! 把内联在 `content` 通道里的推理链拆分回 reasoning 通道。
+//! Split content-channel reasoning from the answer at the first `</think>`.
 //!
-//! 某些兼容端点（如火山方舟 `/coding`）的 chat 模板会在 assistant 预填位注入
-//! `<think>`，使模型把推理链写进 `content` 通道、仅以悬空 `</think>` 收尾。
-//! [`ContentThinkDemuxer`] 负责在 `content` 流里检测首个 `</think>`，把它之前
-//! 的文本归入 reasoning 通道、之后的文本留在 content 通道。
-//!
-//! ## 非破坏性 withhold 设计
-//!
-//! 捕获态下 **不向任何通道增量吐出**：所有 content 暂存在缓冲区里，直到
-//! `</think>` 到达才一次性把前缀作为 reasoning 提交。若 `</think>` 始终未到达
-//! （arm 判定错误、fallback 到非预填模型、流中断），[`Self::flush`] 把整段缓冲按
-//! **content** 安全回退——宁可降级为「思考泄漏进正文」也绝不丢失可见答案。
-//!
-//! 代价是捕获期间无增量 thinking 渲染；`</think>` 到达后推理链一次性出现在
-//! thinking 折叠区，随后正文正常流式。对于预填模型这一延迟仅覆盖推理阶段。
+//! Prefilled `<think>` templates can emit reasoning without an opening tag.
+//! Until the closing tag arrives, withhold content rather than guessing its role.
+//! An unconfirmed capture falls back to content to preserve a wrongly armed
+//! model's answer. If the independent reasoning channel mirrors the captured
+//! prefix, an unfinished capture is known reasoning and must stay off the body.
+
+use super::state::{marker_prefix_suffix_len, reasoning_text_milli_tokens};
 
 const CLOSE_TAG: &str = "</think>";
 const CLOSE_TAG_LEN: usize = CLOSE_TAG.len();
-/// 捕获态缓冲区上限（字节）。推理链极少超过此量级；超限说明 `</think>` 大概率
-/// 不会到达（arm 判定错误或 fallback 到非预填模型），此时放弃捕获、把已缓冲
-/// 内容按正文冲刷——宁可降级为「思考泄漏到正文」也不丢失可见答案。
+/// Maximum withheld bytes. Confirmed reasoning can drain without ending capture;
+/// unconfirmed content falls back to passthrough at this bound.
 const CAPTURE_LIMIT: usize = 1 << 21; // 2 MiB
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// 捕获态：缓冲 content，等待首个 `</think>`。
-    Capture,
-    /// 直通态：content 原样放行（初始态 & `</think>` 闭合后）。
+    Capture {
+        /// Bytes already counted, excluding the possible start of a closing tag.
+        reasoning_end: usize,
+        reasoning_milli_tokens: u64,
+        mirrored_end: usize,
+        mirrored_milli_tokens: u64,
+        released_bytes: usize,
+        confirmed_reasoning: bool,
+    },
     Passthrough,
 }
 
 pub(super) struct ContentThinkDemuxer {
     mode: Mode,
-    /// 捕获态下的完整缓冲区。未确认 `</think>` 前不向任何通道吐出（withhold），
-    /// 从而在 `</think>` 始终未到达时可以把整段安全回退为 content。
+    /// Withheld content since the last drain, excluding already released bytes.
     buffer: String,
 }
 
@@ -45,9 +41,18 @@ impl ContentThinkDemuxer {
         }
     }
 
-    /// 置为捕获态：content 开头即被缓冲，直到首个 `</think>`。
+    /// Buffer content until the first `</think>`.
     pub(super) fn arm(&mut self) {
-        self.mode = Mode::Capture;
+        if self.is_passthrough() {
+            self.mode = Mode::Capture {
+                reasoning_end: 0,
+                reasoning_milli_tokens: 0,
+                mirrored_end: 0,
+                mirrored_milli_tokens: 0,
+                released_bytes: 0,
+                confirmed_reasoning: false,
+            };
+        }
     }
 
     /// Whether the demuxer is in passthrough mode. In passthrough the content is
@@ -55,62 +60,141 @@ impl ContentThinkDemuxer {
     /// avoid the per-push full-chunk copy (initial state and after CLOSE_TAG are
     /// both passthrough and cover the vast majority of content chunks).
     pub(super) fn is_passthrough(&self) -> bool {
-        self.mode == Mode::Passthrough
+        matches!(self.mode, Mode::Passthrough)
+    }
+
+    pub(super) fn buffered_reasoning_milli_tokens(&self) -> u64 {
+        match self.mode {
+            Mode::Capture {
+                reasoning_milli_tokens,
+                mirrored_milli_tokens,
+                ..
+            } => reasoning_milli_tokens.saturating_sub(mirrored_milli_tokens),
+            Mode::Passthrough => 0,
+        }
     }
 
     /// Feed a content chunk and return `(reasoning, content)` as owned strings.
     /// Passthrough callers can bypass this method to avoid copying the chunk.
     pub(super) fn push(&mut self, chunk: &str) -> (String, String) {
-        if self.mode == Mode::Passthrough {
+        self.push_with_reasoning(chunk, "", "")
+    }
+
+    /// Independent reasoning confirms mirrored capture and retires duplicate
+    /// watchdog activity, but is never removed from the reasoning channel.
+    pub(super) fn push_with_reasoning(
+        &mut self,
+        chunk: &str,
+        previous_reasoning: &str,
+        reasoning_delta: &str,
+    ) -> (String, String) {
+        let Mode::Capture {
+            reasoning_end,
+            reasoning_milli_tokens,
+            mirrored_end,
+            mirrored_milli_tokens,
+            released_bytes,
+            confirmed_reasoning,
+        } = &mut self.mode
+        else {
             return (String::new(), chunk.to_string());
-        }
+        };
 
         self.buffer.push_str(chunk);
 
-        // Search the new text plus enough of the old tail to find a close tag
-        // split across chunks; earlier bytes have already been searched.
-        let overlap = CLOSE_TAG_LEN - 1;
-        let old_len = self.buffer.len() - chunk.len(); // push 前的合法字节边界
-        let search_start = old_len.saturating_sub(overlap);
-        // 字节索引可能落在多字节 UTF-8 字符（如中文推理链）内部，修正到字符边界，
-        // 避免 `&buffer[search_start..]` 越界 panic。修正只会让搜索区域略变大，
-        // 不会漏检：</think> 是纯 ASCII，其起点必然落在字符边界上。
-        let search_start = self.buffer.floor_char_boundary(search_start);
+        // Compare only the unmatched suffix. Both offsets follow matching UTF-8
+        // characters, so slicing is safe even when channels split chunks differently.
+        if *mirrored_end >= *released_bytes {
+            let buffer_start = *mirrored_end - *released_bytes;
+            let prior = previous_reasoning.get(*mirrored_end..).unwrap_or("");
+            let delta_start = mirrored_end.saturating_sub(previous_reasoning.len());
+            let delta = reasoning_delta.get(delta_start..).unwrap_or("");
+            for (captured, independent) in self.buffer[buffer_start..]
+                .chars()
+                .zip(prior.chars().chain(delta.chars()))
+            {
+                if captured != independent {
+                    break;
+                }
+                *mirrored_end += captured.len_utf8();
+                *mirrored_milli_tokens += if captured.is_ascii() { 250 } else { 1000 };
+            }
+            let stable_len = self.buffer.len() - marker_prefix_suffix_len(&self.buffer, CLOSE_TAG);
+            if stable_len > 0 && *mirrored_end >= *released_bytes + stable_len {
+                *confirmed_reasoning = true;
+            }
+        }
+
+        // Search only new text and the previous partial closing tag.
+        let search_start = *reasoning_end;
         let region = &self.buffer[search_start..];
         if let Some(rel) = region.find(CLOSE_TAG) {
             let idx = search_start + rel;
-            // 安全：idx + CLOSE_TAG_LEN <= buffer.len()（find 保证完整匹配）。
             let reasoning = self.buffer[..idx].to_string();
             let content = self.buffer[idx + CLOSE_TAG_LEN..].to_string();
             self.buffer.clear();
             self.mode = Mode::Passthrough;
-            (reasoning, content)
-        } else {
-            // 缓冲区超限且本次仍未闭合：大概率不会再出现 </think>，放弃捕获，
-            // 按正文冲刷。必须在搜索之后判断，避免同一大 chunk 尾部已有闭合标签时
-            // 误把整段 reasoning 泄漏到可见正文。
-            if self.buffer.len() > CAPTURE_LIMIT {
-                return self.abort();
-            }
-            // 未命中：继续缓冲，不向任何通道吐出（withhold）。
-            (String::new(), String::new())
+            return (reasoning, content);
         }
+        // A closing tag in an oversized chunk still takes precedence over fallback.
+        if self.buffer.len() > CAPTURE_LIMIT {
+            return self.abort();
+        }
+
+        *reasoning_end = self.buffer.len() - marker_prefix_suffix_len(region, CLOSE_TAG);
+        *reasoning_milli_tokens = reasoning_milli_tokens.saturating_add(
+            reasoning_text_milli_tokens(&self.buffer[search_start..*reasoning_end]),
+        );
+        (String::new(), String::new())
     }
 
-    /// 放弃捕获：把已缓冲内容全部按正文冲刷，切回直通态。
+    /// Drain the bounded buffer. Only unconfirmed capture becomes passthrough;
+    /// confirmed reasoning remains captured until a closing tag or stream end.
     pub(super) fn abort(&mut self) -> (String, String) {
+        if let Mode::Capture {
+            reasoning_end,
+            reasoning_milli_tokens,
+            mirrored_end,
+            mirrored_milli_tokens,
+            released_bytes,
+            confirmed_reasoning: true,
+        } = &mut self.mode
+        {
+            // Keep a partial closing tag so a later chunk can still end capture.
+            let keep = marker_prefix_suffix_len(&self.buffer, CLOSE_TAG);
+            let tail = self.buffer.split_off(self.buffer.len() - keep);
+            let reasoning = std::mem::replace(&mut self.buffer, tail);
+            *released_bytes += reasoning.len();
+            // Mirror offsets are absolute over the whole captured stream. Rebase
+            // the match cursor to the new buffer origin so mirror matching and
+            // activity retirement resume once a lagging reasoning channel catches up.
+            *mirrored_end = *released_bytes;
+            *reasoning_end = 0;
+            *reasoning_milli_tokens = 0;
+            *mirrored_milli_tokens = 0;
+            return (reasoning, String::new());
+        }
         let content = std::mem::take(&mut self.buffer);
         self.mode = Mode::Passthrough;
         (String::new(), content)
     }
 
-    /// 流结束冲刷：若仍在捕获态（`</think>` 从未到达），把缓冲按正文回退。
+    /// End capture, preserving unconfirmed fallback but withholding known reasoning.
     pub(super) fn flush(&mut self) -> (String, String) {
-        if self.buffer.is_empty() {
-            return (String::new(), String::new());
+        let confirmed = matches!(
+            self.mode,
+            Mode::Capture {
+                confirmed_reasoning: true,
+                ..
+            }
+        );
+        self.mode = Mode::Passthrough;
+        let text = std::mem::take(&mut self.buffer);
+        if confirmed {
+            (text, String::new())
+        } else {
+            (String::new(), text)
         }
-        // 仍在捕获态 = </think> 未到达：安全回退为 content。
-        self.abort()
     }
 }
 
@@ -211,6 +295,72 @@ mod tests {
         let input = format!("{reasoning}</think>answer");
 
         assert_eq!(d.push(&input), (reasoning, "answer".to_string()));
+    }
+
+    #[test]
+    fn confirmed_mirror_flushes_as_reasoning_without_close_tag() {
+        let mut d = ContentThinkDemuxer::new();
+        d.arm();
+        assert_eq!(
+            d.push_with_reasoning("思", "", "思思"),
+            (String::new(), String::new())
+        );
+        assert_eq!(
+            d.push_with_reasoning("思考", "思思", "考"),
+            (String::new(), String::new())
+        );
+        assert_eq!(d.buffered_reasoning_milli_tokens(), 0);
+        assert_eq!(d.flush(), ("思思考".to_string(), String::new()));
+        assert!(d.is_passthrough());
+    }
+
+    #[test]
+    fn confirmed_capture_limit_keeps_split_closing_tag_private() {
+        let mut d = ContentThinkDemuxer::new();
+        d.arm();
+        let reasoning = "x".repeat(CAPTURE_LIMIT + 1);
+        let input = format!("{reasoning}</thi");
+        assert_eq!(
+            d.push_with_reasoning(&input, "", &reasoning),
+            (reasoning, String::new())
+        );
+        assert!(!d.is_passthrough());
+        assert_eq!(d.push("nk>answer"), (String::new(), "answer".to_string()));
+        assert!(d.is_passthrough());
+    }
+
+    #[test]
+    fn confirmed_abort_rebases_mirror_tracking_after_lagging_reasoning() {
+        let mut d = ContentThinkDemuxer::new();
+        d.arm();
+        // A mirrored prefix confirms the capture before any closing tag arrives.
+        assert_eq!(
+            d.push_with_reasoning("abc", "", "abc"),
+            (String::new(), String::new())
+        );
+        // Content keeps arriving while the independent reasoning channel lags;
+        // crossing the capture limit drains the confirmed prefix.
+        let lagging = "x".repeat(CAPTURE_LIMIT);
+        let (released, content) = d.push_with_reasoning(&lagging, "abc", "");
+        assert_eq!(content, "");
+        assert_eq!(released.len(), "abc".len() + CAPTURE_LIMIT);
+        // Once the independent channel catches up, mirrored bytes are retired
+        // from buffered watchdog activity again instead of staying unretired.
+        let (_, content) = d.push_with_reasoning("yz", "abc", &format!("{lagging}yz"));
+        assert_eq!(content, "");
+        assert_eq!(d.buffered_reasoning_milli_tokens(), 0);
+        assert_eq!(d.flush(), ("yz".to_string(), String::new()));
+    }
+
+    #[test]
+    fn unconfirmed_partial_mirror_preserves_content_fallback() {
+        let mut d = ContentThinkDemuxer::new();
+        d.arm();
+        assert_eq!(
+            d.push_with_reasoning("I answer", "", "I think"),
+            (String::new(), String::new())
+        );
+        assert_eq!(d.flush(), (String::new(), "I answer".to_string()));
     }
 
     #[test]

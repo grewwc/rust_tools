@@ -60,6 +60,8 @@ pub(in crate::ai) enum ThinkingOffCapability {
 #[derive(Default)]
 pub(in crate::ai) struct ThinkingReplayDefaults {
     pub(in crate::ai) tool_call_replay: ToolCallReasoningReplay,
+    /// Limit tool-call reasoning replay to the most recent rounds in a known task.
+    pub(in crate::ai) recent_tool_rounds_only: bool,
     /// Replay completed-answer reasoning by default for this gateway family.
     /// Model registry declarations can enable the same contract elsewhere.
     pub(in crate::ai) answer_replay_with_thinking_and_tools: bool,
@@ -193,6 +195,7 @@ impl ThinkingDialect for EnableThinkingDialect {
 /// effort has no gradation (see [`ThinkingDialect::adapt_effort`]).
 pub(in crate::ai) struct DeepSeekThinkingDialect {
     tool_call_replay: ToolCallReasoningReplay,
+    recent_tool_rounds_only: bool,
 }
 
 impl ThinkingDialect for DeepSeekThinkingDialect {
@@ -212,6 +215,7 @@ impl ThinkingDialect for DeepSeekThinkingDialect {
         // field shape on replayed assistant turns.
         ThinkingReplayDefaults {
             tool_call_replay: self.tool_call_replay,
+            recent_tool_rounds_only: self.recent_tool_rounds_only,
             answer_replay_with_thinking_and_tools: true,
             empty_reasoning_echo: true,
         }
@@ -343,10 +347,13 @@ static ENABLE_THINKING: EnableThinkingDialect = EnableThinkingDialect;
 static ANTHROPIC_THINKING: AnthropicThinkingDialect = AnthropicThinkingDialect;
 static DEEPSEEK_THINKING: DeepSeekThinkingDialect = DeepSeekThinkingDialect {
     tool_call_replay: ToolCallReasoningReplay::ThinkingWithTools,
+    // The official API needs the original reasoning for every tool round in the active task.
+    recent_tool_rounds_only: false,
 };
 // OpenCode also expects a reasoning field on tool rounds with thinking disabled.
 static OPENCODE_DEEPSEEK_THINKING: DeepSeekThinkingDialect = DeepSeekThinkingDialect {
     tool_call_replay: ToolCallReasoningReplay::Always,
+    recent_tool_rounds_only: true,
 };
 static NO_THINKING: NoThinkingDialect = NoThinkingDialect;
 static NO_OFF_SWITCH_THINKING: NoOffSwitchDialect = NoOffSwitchDialect;

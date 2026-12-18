@@ -54,7 +54,7 @@ impl MemoryStore {
         let ids_to_remove: Vec<String> = to_remove.into_iter().flatten().collect();
         if !ids_to_remove.is_empty() {
             let id_set: FxHashSet<String> = ids_to_remove.iter().cloned().collect();
-            super::super::with_memory_file_lock(&self.path, || {
+            self.with_lock(|| {
                 // Same enumeration as all(): the old per-id removal reloaded
                 // through all(), so entries scanned from archives were folded
                 // back into the main file on rewrite. Keep that behavior.
@@ -92,16 +92,16 @@ impl MemoryStore {
     }
 
     /// Rewrite the whole JSONL file (atomic write: tmp → rename).
-    pub(super) fn write_all_entries(
+    pub(crate) fn write_all_entries(
         path: &Path,
         entries: &[AgentMemoryEntry],
     ) -> Result<(), String> {
         let mut output = String::new();
         for entry in entries {
-            if let Ok(s) = serde_json::to_string(entry) {
-                output.push_str(&s);
-                output.push('\n');
-            }
+            let line = serde_json::to_string(entry)
+                .map_err(|err| format!("Failed to serialize memory entry: {err}"))?;
+            output.push_str(&line);
+            output.push('\n');
         }
         atomic_write_file(path, output.as_bytes())
             .map_err(|e| format!("Failed to write memory file: {}", e))
@@ -167,6 +167,10 @@ impl MemoryStore {
     /// Used by --consolidate-knowledge: consolidation must see historical entries moved
     /// into archives by rotation, otherwise they never enter the consolidation view.
     pub(crate) fn all_with_archives(&self) -> Result<Vec<AgentMemoryEntry>, String> {
+        self.with_lock(|| self.all_with_archives_while_locked())
+    }
+
+    pub(super) fn all_with_archives_while_locked(&self) -> Result<Vec<AgentMemoryEntry>, String> {
         let mut entries = Vec::new();
         for p in self.memory_files_to_scan_consolidate()? {
             if !p.exists() {

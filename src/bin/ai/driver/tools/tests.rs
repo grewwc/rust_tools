@@ -1991,6 +1991,13 @@ const INT_BOUND_REGISTRY: &[(&str, &str, Option<i64>, Option<i64>, &str)] = &[
     ),
     (
         "search_overflow",
+        "match_offset",
+        Some(0),
+        None,
+        "scope=canonical ranked query offset; 0 starts sorted matches; bounded by match count",
+    ),
+    (
+        "search_overflow",
         "limit",
         Some(1),
         Some(30),
@@ -2815,6 +2822,7 @@ fn search_overflow_description_stays_in_sync_with_implementation() {
         "view",
         "canonical_index",
         "from",
+        "match_offset",
         "limit",
         "role",
         "content_offset",

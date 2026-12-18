@@ -1,101 +1,77 @@
 use super::*;
-use crate::ai::tools::service::memory::{execute_memory_dedup, execute_memory_gc};
+use crate::ai::tools::service::memory::{
+    execute_memory_dedup, execute_memory_gc, is_retention_protected, normalized_memory_id,
+};
 use crate::commonw::configw;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::json;
-use std::ffi::OsStr;
-use std::io::{BufRead, BufReader};
+use std::fs;
 use std::time::{Duration, SystemTime};
 
-/// Returns true when an archive contains any notebook memo. Such archives must
-/// survive age/count/size cleanup so rotation never discards user-authored notes.
-fn archive_contains_memo_entry(path: &std::path::Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
-        // Fail closed: an unreadable archive is never treated as safe to delete.
-        return true;
-    };
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else {
-            return true;
-        };
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line)
-            && entry.category == "memo"
-        {
-            return true;
-        }
-    }
-    false
-}
+/// Restored memo rows never grow a normalized ID past the current revision plus
+/// one archived revision. Searches and edits already collapse duplicate IDs to
+/// the newest revision, so keeping older copies only re-inflates the file.
+const MAX_MEMO_REVISIONS_PER_ID: usize = 2;
 
 impl MemoryStore {
     pub(crate) fn rotate_if_exceeds(&self, max_bytes: u64) -> Result<bool, String> {
-        let path = self.path().to_path_buf();
-        with_memory_file_lock(&path, || {
-            let meta = match std::fs::metadata(&path) {
+        let path = self.path();
+        self.with_lock(|| {
+            let meta = match fs::metadata(path) {
                 Ok(m) => m,
-                Err(_) => return Ok(false),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(err) => return Err(format!("Failed to stat memory file: {err}")),
             };
             if meta.len() <= max_bytes {
                 return Ok(false);
             }
 
-            // Archive the complete source while retaining retention-protected entries in the
-            // main file, so default current-file recall keeps durable rules and memos available.
-            let content = std::fs::read_to_string(&path)
+            let content = fs::read_to_string(path)
                 .map_err(|e| format!("Failed to read memory file before rotate: {}", e))?;
-
-            let entries: Vec<AgentMemoryEntry> = content
-                .lines()
-                .filter_map(|line| {
-                    let line = line.trim();
-                    if line.is_empty() {
-                        return None;
-                    }
-                    serde_json::from_str::<AgentMemoryEntry>(line).ok()
-                })
-                .collect();
-            let permanent: Vec<&AgentMemoryEntry> = entries
-                .iter()
-                .filter(|e| crate::ai::tools::service::memory::is_retention_protected(e))
-                .collect();
-            let preserved_total = permanent.len();
-            let archived_total = entries.len();
-
-            let ts = chrono::Local::now().format("%Y%m%d%H%M%S").to_string();
-            let mut new_name = path.clone();
-            let ext = new_name
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("jsonl")
-                .to_string();
-            new_name.set_extension(format!("{ext}.{}", ts));
-            std::fs::rename(&path, &new_name)
-                .map_err(|e| format!("Failed to rotate file: {}", e))?;
-
-            // Retain retention-protected entries in the main file in their original order.
             let mut head = String::new();
-            for entry in &permanent {
-                if let Ok(s) = serde_json::to_string(*entry) {
-                    head.push_str(&s);
-                    head.push('\n');
+            let mut preserved_total = 0usize;
+            let mut archived_total = 0usize;
+            let mut evictable_bytes = 0u64;
+            for line in content.split_inclusive('\n') {
+                if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) {
+                    archived_total += 1;
+                    if is_retention_protected(&entry) {
+                        head.push_str(line);
+                        preserved_total += 1;
+                    } else {
+                        evictable_bytes += line.len() as u64;
+                    }
                 }
             }
-            atomic_write_file(&path, head.as_bytes()).map_err(|e| {
-                format!(
-                    "Failed to recreate memory file with permanent entries after rotate: {}",
-                    e
-                )
-            })?;
+            // Once the protected rows fill the live budget, give evictable rows
+            // their own budget so each small append does not rotate the same memos.
+            if evictable_bytes == 0
+                || (head.len() as u64 >= max_bytes && evictable_bytes <= max_bytes)
+            {
+                return Ok(false);
+            }
+
+            // Link the complete snapshot before replacing the main file so a failed
+            // replacement leaves the current rows intact. A collision cannot overwrite an archive.
+            let timestamp = chrono::Local::now().format("%Y%m%d%H%M%S%9f");
+            let mut archive = path.as_os_str().to_os_string();
+            archive.push(format!(".{timestamp}"));
+            let archive = PathBuf::from(archive);
+            fs::hard_link(path, &archive)
+                .map_err(|err| format!("Failed to archive memory file: {err}"))?;
+            if let Err(err) = atomic_write_file(path, head.as_bytes()) {
+                let _ = fs::remove_file(&archive);
+                return Err(format!(
+                    "Failed to replace memory file after rotation: {err}"
+                ));
+            }
 
             trace_memory_event(
                 "memory.rotate",
                 "memory file rotated; permanent entries preserved in head",
                 &[
                     ("path", path.display().to_string()),
-                    ("archive", new_name.display().to_string()),
+                    ("archive", archive.display().to_string()),
                     ("archived_total", archived_total.to_string()),
                     ("preserved_permanent", preserved_total.to_string()),
                     ("max_bytes", max_bytes.to_string()),
@@ -104,7 +80,7 @@ impl MemoryStore {
             );
             // Rotation moves the vast majority of entries to the archive, leaving the index content badly stale.
             // Trigger a rebuild directly here — the main file now holds only permanent entries, so the rebuild is cheap.
-            if let Some(idx) = memory_index_for(&path) {
+            if let Some(idx) = memory_index_for(path) {
                 let _ = idx.rebuild_from_source();
             }
             Ok(true)
@@ -153,7 +129,7 @@ impl MemoryStore {
         max_entries: usize,
         min_keep: usize,
     ) -> Result<(), String> {
-        super::super::with_memory_file_lock(&self.path, || {
+        self.with_lock(|| {
             let content = std::fs::read_to_string(&self.path)
                 .map_err(|e| format!("Failed to read memory file: {}", e))?;
 
@@ -210,18 +186,8 @@ impl MemoryStore {
                 }
             }
 
-            let mut output = String::new();
-            for entry in &entries {
-                if let Ok(s) = serde_json::to_string(entry) {
-                    output.push_str(&s);
-                    output.push('\n');
-                }
-            }
-
             // Replace the main file atomically so readers do not see a partial quota rewrite.
-            atomic_write_file(&self.path, output.as_bytes()).map_err(|e| {
-                format!("Failed to write memory file after quota enforcement: {}", e)
-            })?;
+            Self::write_all_entries(&self.path, &entries)?;
 
             // Rebuild the index after the rewrite; a rebuild failure does not fail quota enforcement.
             if let Some(idx) = memory_index_for(&self.path) {
@@ -247,11 +213,14 @@ impl MemoryStore {
 
     /// Delete an entry by id (returns the deleted entry)
     pub(crate) fn delete_by_id(&self, id: &str) -> Result<Option<AgentMemoryEntry>, String> {
-        super::super::with_memory_file_lock(&self.path, || {
+        let id = normalized_memory_id(Some(id));
+        self.with_lock(|| {
+            let Some(id) = id else {
+                return Ok(None);
+            };
             let content = std::fs::read_to_string(&self.path)
                 .map_err(|e| format!("Failed to read memory file: {}", e))?;
 
-            let mut entries: Vec<AgentMemoryEntry> = Vec::new();
             let mut deleted_entry: Option<AgentMemoryEntry> = None;
 
             for line in content.lines() {
@@ -260,32 +229,23 @@ impl MemoryStore {
                     continue;
                 }
                 if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line) {
-                    let entry_id = entry.id.as_deref().unwrap_or("");
-                    if entry_id == id {
-                        deleted_entry = Some(entry);
+                    if normalized_memory_id(entry.id.as_deref()) == Some(id) {
+                        if deleted_entry
+                            .as_ref()
+                            .is_none_or(|old| old.timestamp <= entry.timestamp)
+                        {
+                            deleted_entry = Some(entry);
+                        }
                         continue;
                     }
-                    entries.push(entry);
                 }
             }
 
-            if deleted_entry.is_none() {
+            let Some(deleted_entry) = deleted_entry else {
                 return Ok(None);
-            }
-
-            let mut output = String::new();
-            for entry in &entries {
-                if let Ok(s) = serde_json::to_string(entry) {
-                    output.push_str(&s);
-                    output.push('\n');
-                }
-            }
-
-            // Consistent with enforce_max_entries: tmp + rename atomic write, avoiding an incomplete main file after a crash.
-            atomic_write_file(&self.path, output.as_bytes())
-                .map_err(|e| format!("Failed to write memory file: {}", e))?;
-
-            Ok(deleted_entry)
+            };
+            self.delete_memo_revisions_while_locked(&deleted_entry)?;
+            Ok(Some(deleted_entry))
         })
     }
 
@@ -312,87 +272,154 @@ impl MemoryStore {
         keep_last: usize,
         max_total_bytes: u64,
     ) -> Result<(), String> {
-        let path = self.path().to_path_buf();
-        let parent = match path.parent() {
-            Some(p) => p.to_path_buf(),
-            None => return Ok(()),
-        };
-        let base = match path.file_name().and_then(OsStr::to_str) {
-            Some(s) => s.to_string(),
-            None => return Ok(()),
-        };
+        self.with_lock(|| {
+            let archives = self.collect_archive_files(false)?;
+            let sizes = archives
+                .iter()
+                .map(|(path, _)| {
+                    fs::metadata(path)
+                        .map(|meta| meta.len())
+                        .map_err(|err| format!("Failed to stat archive {}: {err}", path.display()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let archive_count = archives.len();
+            let mut total: u64 = sizes.iter().sum();
+            let cutoff = (retain_days > 0).then(|| {
+                let seconds = (retain_days as u64).saturating_mul(86_400);
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(seconds))
+                    .unwrap_or(SystemTime::UNIX_EPOCH)
+            });
 
-        let mut archives = Vec::new();
-        for entry in std::fs::read_dir(&parent).map_err(|e| format!("{}", e))? {
-            let entry = entry.map_err(|e| format!("{}", e))?;
-            let file_name = entry.file_name().to_str().unwrap_or("").to_string();
-            if !file_name.starts_with(&(base.clone() + ".")) {
-                continue;
+            let mut expired = Vec::new();
+            for (index, ((path, modified), size)) in archives.into_iter().zip(sizes).enumerate() {
+                if !cutoff.is_some_and(|cutoff| modified < cutoff)
+                    && archive_count - index <= keep_last
+                    && total <= max_total_bytes
+                {
+                    break;
+                }
+                total -= size;
+                expired.push(path);
             }
-            let meta = entry.metadata().map_err(|e| format!("{}", e))?;
-            if !meta.is_file() {
-                continue;
-            }
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let size = meta.len();
-            archives.push((entry.path(), modified, size));
-        }
-
-        if archives.is_empty() {
-            return Ok(());
-        }
-
-        archives.sort_by_key(|(_, modified, _)| *modified);
-
-        // Age-based cleanup
-        if retain_days > 0 {
-            let cutoff = SystemTime::now()
-                .checked_sub(Duration::from_secs((retain_days as u64) * 86400))
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-            for (p, m, _) in archives.clone() {
-                if m < cutoff && !archive_contains_memo_entry(&p) {
-                    let _ = std::fs::remove_file(&p);
+            if !expired.is_empty() {
+                self.recover_archived_protected_rows(&expired)?;
+                for path in expired {
+                    fs::remove_file(&path).map_err(|err| {
+                        format!("Failed to remove expired archive {}: {err}", path.display())
+                    })?;
                 }
             }
-        }
+            Ok(())
+        })
+    }
 
-        // Refresh list after potential deletions
-        let mut archives2 = Vec::new();
-        for (p, m, s) in archives.into_iter() {
-            if p.exists() {
-                archives2.push((p, m, s));
+    /// Restore retention-protected history before removing its rolling archives.
+    /// Exact copies are skipped, so an interrupted cleanup can retry without
+    /// duplicating rows. Memo revisions with the same normalized ID are capped,
+    /// while other retention-protected entries with a canonical ID restore at
+    /// most the newest archived revision and never duplicate an ID already
+    /// present in the current file.
+    fn recover_archived_protected_rows(&self, expired: &[PathBuf]) -> Result<(), String> {
+        let current = match fs::read_to_string(&self.path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("Failed to read current memory: {err}")),
+        };
+        let mut seen = FxHashSet::default();
+        let mut current_memo_revisions: FxHashMap<String, usize> = FxHashMap::default();
+        // Canonical IDs already claimed by a current row. Non-memo protected
+        // entries must not restore an archived revision alongside one of these.
+        let mut occupied_ids: FxHashSet<String> = FxHashSet::default();
+        for line in current.lines() {
+            let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) else {
+                continue;
+            };
+            if let Some(id) = normalized_memory_id(entry.id.as_deref()) {
+                occupied_ids.insert(id.to_string());
+            }
+            if !is_retention_protected(&entry) {
+                continue;
+            }
+            let key = serde_json::to_string(&entry)
+                .map_err(|err| format!("Failed to serialize current memory: {err}"))?;
+            seen.insert(key);
+            if entry.category == "memo"
+                && let Some(id) = normalized_memory_id(entry.id.as_deref())
+            {
+                *current_memo_revisions.entry(id.to_string()).or_insert(0) += 1;
             }
         }
-        if archives2.is_empty() {
-            return Ok(());
-        }
-        archives2.sort_by_key(|(_, modified, _)| *modified);
 
-        // Keep last N
-        if archives2.len() > keep_last {
-            let to_delete = archives2.len() - keep_last;
-            for i in 0..to_delete {
-                let (p, _, _) = &archives2[i];
-                if !archive_contains_memo_entry(p) {
-                    let _ = std::fs::remove_file(p);
+        struct RecoveredRow {
+            timestamp: String,
+            line: String,
+            memo_id: Option<String>,
+            unique_id: Option<String>,
+        }
+
+        let mut recovered = Vec::new();
+        for path in expired {
+            let content = fs::read_to_string(path)
+                .map_err(|err| format!("Failed to read archive {}: {err}", path.display()))?;
+            for line in content.lines() {
+                let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) else {
+                    continue;
+                };
+                if !is_retention_protected(&entry) {
+                    continue;
                 }
+                let key = serde_json::to_string(&entry)
+                    .map_err(|err| format!("Failed to serialize archived memory: {err}"))?;
+                if !seen.insert(key) {
+                    continue;
+                }
+                let canonical_id = normalized_memory_id(entry.id.as_deref()).map(str::to_string);
+                let (memo_id, unique_id) = if entry.category == "memo" {
+                    (canonical_id, None)
+                } else {
+                    (None, canonical_id)
+                };
+                recovered.push(RecoveredRow {
+                    timestamp: entry.timestamp,
+                    line: line.to_string(),
+                    memo_id,
+                    unique_id,
+                });
             }
         }
-
-        // Size cap
-        let mut archives3: Vec<(std::path::PathBuf, SystemTime, u64)> = archives2
-            .into_iter()
-            .filter(|(p, _, _)| p.exists())
-            .collect();
-        archives3.sort_by_key(|(_, m, _)| *m);
-        let mut total: u64 = archives3.iter().map(|(_, _, s)| *s).sum();
-        let mut idx = 0usize;
-        while total > max_total_bytes && idx < archives3.len() {
-            let (p, _, s) = &archives3[idx];
-            if !archive_contains_memo_entry(p) && std::fs::remove_file(p).is_ok() {
-                total = total.saturating_sub(*s);
+        if !recovered.is_empty() {
+            // Prepend recovered rows to preserve the append order of the current file.
+            recovered.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+            let mut retained = Vec::with_capacity(recovered.len());
+            let mut remaining_revisions: FxHashMap<String, usize> = FxHashMap::default();
+            for row in recovered.into_iter().rev() {
+                if let Some(id) = &row.memo_id {
+                    let remaining = remaining_revisions.entry(id.clone()).or_insert_with(|| {
+                        MAX_MEMO_REVISIONS_PER_ID
+                            .saturating_sub(current_memo_revisions.get(id).copied().unwrap_or(0))
+                    });
+                    if *remaining == 0 {
+                        continue;
+                    }
+                    *remaining -= 1;
+                } else if let Some(id) = &row.unique_id
+                    && !occupied_ids.insert(id.clone())
+                {
+                    continue;
+                }
+                retained.push(row);
             }
-            idx += 1;
+            retained.reverse();
+            let mut output = String::new();
+            for row in retained {
+                output.push_str(&row.line);
+                output.push('\n');
+            }
+            output.push_str(&current);
+            atomic_write_file(&self.path, output.as_bytes())
+                .map_err(|err| format!("Failed to restore archived memory rows: {err}"))?;
+            rebuild_index_for_path(&self.path);
         }
         Ok(())
     }

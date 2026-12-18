@@ -1,9 +1,9 @@
 use chrono::{DateTime, Local, Utc};
-use rustc_hash::FxHashMap;
 use rust_tools::cw::SkipSet;
+use rustc_hash::FxHashMap;
 
 use serde_json::Value;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use uuid::Uuid;
 
 use crate::ai::tools::os_tools::GLOBAL_OS;
@@ -265,8 +265,12 @@ pub(crate) fn is_permanent_memory(entry: &AgentMemoryEntry) -> bool {
 /// Entries that age/rotation/quota maintenance must never discard automatically.
 /// User-authored notebook memos are durable notes: being old or having been moved
 /// into a rotation archive is not evidence that the content is useless.
+/// Verified distilled entries are durable semantic evidence as well; their
+/// categories carry default priorities that would otherwise leave them evictable.
 pub(crate) fn is_retention_protected(entry: &AgentMemoryEntry) -> bool {
-    entry.category == "memo" || is_permanent_memory(entry)
+    entry.category == "memo"
+        || is_permanent_memory(entry)
+        || crate::ai::knowledge::distilled::active_distilled_metadata(entry).is_some()
 }
 
 fn parse_priority_arg(args: &Value, field: &str) -> Result<Option<u8>, String> {
@@ -357,23 +361,20 @@ fn load_memory_entries(path: &std::path::Path) -> Result<Vec<AgentMemoryEntry>, 
     Ok(entries)
 }
 
-fn write_memory_entries(
-    path: &std::path::Path,
-    entries: &[AgentMemoryEntry],
-) -> Result<(), String> {
-    let tmp = path.with_extension("jsonl.tmp");
-    {
-        let mut f =
-            std::fs::File::create(&tmp).map_err(|e| format!("Failed to create tmp: {}", e))?;
-        for entry in entries {
-            let line = serde_json::to_string(entry).map_err(|e| format!("{}", e))?;
-            f.write_all(line.as_bytes())
-                .and_then(|_| f.write_all(b"\n"))
-                .map_err(|e| format!("Failed to write tmp: {}", e))?;
-        }
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("Failed to replace memory file: {}", e))?;
-    Ok(())
+/// Return the trimmed ID when it is non-blank. Blank or whitespace-only IDs
+/// count as absent so they can never select or delete multiple entries.
+pub(crate) fn normalized_memory_id(id: Option<&str>) -> Option<&str> {
+    id.map(str::trim).filter(|id| !id.is_empty())
+}
+
+fn latest_memory_index(entries: &[AgentMemoryEntry], id: &str) -> Option<usize> {
+    let id = normalized_memory_id(Some(id))?;
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| normalized_memory_id(entry.id.as_deref()) == Some(id))
+        .max_by(|(_, a), (_, b)| a.timestamp.cmp(&b.timestamp))
+        .map(|(index, _)| index)
 }
 
 /// A scored memo search result.
@@ -412,16 +413,11 @@ pub(crate) fn search_memo_candidates_scored(
     let limit = limit.clamp(1, 50);
     let store = MemoryStore::from_env_or_config();
     // Notes saved via `a -n` are always memo entries; -ns / -nd / -ne only handle this kind.
-    // With include_archives=false, only the current memory file is read: delete/edit can only rewrite the current file,
-    // and archive entries are excluded from candidates even when ai.memory.search_archives.enable is on globally,
-    // otherwise deleting/updating a selected archive entry would fail with "matching memo entry not found".
+    // Delete and edit target current memos, even when global archive search is enabled.
     let results: Vec<AgentMemoryEntry> = if include_archives {
         store.entries_by_category("memo", 100_000, true)?
     } else {
-        load_memory_entries(store.path())?
-            .into_iter()
-            .filter(|e| e.category == "memo")
-            .collect()
+        store.entries_by_category_current_file("memo", usize::MAX)?
     };
     let viewer = ViewerContext::current();
     let qlc = query.to_lowercase();
@@ -436,13 +432,15 @@ pub(crate) fn search_memo_candidates_scored(
     let mut visible: Vec<AgentMemoryEntry> = Vec::new();
     let mut key_to_index: FxHashMap<String, usize> = FxHashMap::default();
     for entry in results.into_iter().filter(|e| viewer.can_see(e)) {
-        let key = match entry.id.as_deref().filter(|id| !id.trim().is_empty()) {
+        let key = match normalized_memory_id(entry.id.as_deref()) {
             Some(id) => format!("id:{id}"),
             None => format!("raw:{}\u{0}{}", entry.timestamp, entry.note),
         };
         match key_to_index.get(&key) {
             Some(&idx) => {
-                if entry.timestamp > visible[idx].timestamp {
+                if entry.timestamp > visible[idx].timestamp
+                    || (!include_archives && entry.timestamp == visible[idx].timestamp)
+                {
                     visible[idx] = entry;
                 }
             }
@@ -527,7 +525,7 @@ pub(crate) fn execute_memory_gc(args: &Value) -> Result<String, String> {
     let min_keep = args["min_keep"].as_u64().unwrap_or(200) as usize;
     let store = MemoryStore::from_env_or_config();
     let path = store.path().to_path_buf();
-    super::super::storage::with_memory_file_lock(&path, || {
+    store.with_lock(|| {
         if !path.exists() {
             return Ok("No memory file".to_string());
         }
@@ -548,16 +546,8 @@ pub(crate) fn execute_memory_gc(args: &Value) -> Result<String, String> {
             return Ok("No entries".to_string());
         }
 
-        // Separate entries exempt from age filtering.
-        let mut permanent: Vec<AgentMemoryEntry> = entries
-            .iter()
-            .filter(|e| is_retention_protected(e))
-            .cloned()
-            .collect();
-        let mut deletable: Vec<AgentMemoryEntry> = entries
-            .into_iter()
-            .filter(|e| !is_retention_protected(&e))
-            .collect();
+        let (permanent, mut deletable): (Vec<_>, Vec<_>) =
+            entries.into_iter().partition(is_retention_protected);
 
         let now = Utc::now();
         let cutoff_secs = max_days * 86400;
@@ -581,6 +571,11 @@ pub(crate) fn execute_memory_gc(args: &Value) -> Result<String, String> {
         };
         let summary_count = summaries.len();
 
+        // Fill the floor from the newest expired entries in file order. Entries
+        // that survived the age filter and retention-protected entries stay kept.
+        let shortfall = min_keep.saturating_sub(permanent.len() + deletable.len() + summary_count);
+        deletable.extend(evicted.into_iter().rev().take(shortfall).rev());
+
         deletable.sort_by(|a, b| {
             let prio_a = a.priority.unwrap_or(100);
             let prio_b = b.priority.unwrap_or(100);
@@ -591,42 +586,12 @@ pub(crate) fn execute_memory_gc(args: &Value) -> Result<String, String> {
             })
         });
 
-        // If age filtering leaves too few entries, reload a recent window from the store.
-        let total_permanent = permanent.len();
-        if deletable.len() + total_permanent + summary_count < min_keep {
-            let all_entries = store.recent(min_keep)?;
-            let new_deletable: Vec<AgentMemoryEntry> = all_entries
-                .iter()
-                .filter(|e| !is_retention_protected(e))
-                .cloned()
-                .collect();
-            let new_permanent: Vec<AgentMemoryEntry> = all_entries
-                .iter()
-                .filter(|e| is_retention_protected(e))
-                .cloned()
-                .collect();
-            permanent = new_permanent;
-            deletable = new_deletable;
-        }
-
         let permanent_count = permanent.len();
         let mut final_entries = permanent;
         final_entries.extend(summaries);
         final_entries.append(&mut deletable);
 
-        let tmp = path.with_extension("jsonl.tmp");
-        {
-            let mut f =
-                std::fs::File::create(&tmp).map_err(|e| format!("Failed to create tmp: {}", e))?;
-            for e in &final_entries {
-                let line = serde_json::to_string(e).map_err(|e| format!("{}", e))?;
-                f.write_all(line.as_bytes())
-                    .and_then(|_| f.write_all(b"\n"))
-                    .map_err(|e| format!("Failed to write tmp: {}", e))?;
-            }
-        }
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| format!("Failed to replace memory file: {}", e))?;
+        MemoryStore::write_all_entries(&path, &final_entries)?;
         crate::ai::tools::storage::memory_store::trace_memory_event(
             "memory.gc",
             "GC pass with summary writeback",
@@ -794,7 +759,7 @@ pub(crate) fn merge_subagent_whitelist(
 pub(crate) fn execute_memory_dedup(_args: &Value) -> Result<String, String> {
     let store = MemoryStore::from_env_or_config();
     let path = store.path().to_path_buf();
-    super::super::storage::with_memory_file_lock(&path, || {
+    store.with_lock(|| {
         if !path.exists() {
             return Ok("No memory file".to_string());
         }
@@ -808,6 +773,11 @@ pub(crate) fn execute_memory_dedup(_args: &Value) -> Result<String, String> {
         let mut seen: SkipSet<(String, String, Vec<String>, Option<String>)> = SkipSet::default();
         let mut deduped: Vec<AgentMemoryEntry> = Vec::with_capacity(entries.len());
         for e in entries.into_iter().rev() {
+            // Memos can have distinct saved revisions with the same text.
+            if e.category == "memo" {
+                deduped.push(e);
+                continue;
+            }
             let key = (
                 e.note.clone(),
                 e.category.clone(),
@@ -827,7 +797,7 @@ pub(crate) fn execute_memory_dedup(_args: &Value) -> Result<String, String> {
 
         let final_entries = deduped;
 
-        write_memory_entries(&path, &final_entries)?;
+        MemoryStore::write_all_entries(&path, &final_entries)?;
 
         crate::ai::tools::storage::memory_store::trace_memory_event(
             "memory.dedup",
@@ -849,10 +819,8 @@ pub(crate) fn execute_memory_dedup(_args: &Value) -> Result<String, String> {
 }
 
 pub(crate) fn execute_memory_update(args: &Value) -> Result<String, String> {
-    let id = args["id"].as_str().ok_or("Missing id")?.trim();
-    if id.is_empty() {
-        return Err("id is empty".to_string());
-    }
+    let raw_id = args["id"].as_str().ok_or("Missing id")?;
+    let id = normalized_memory_id(Some(raw_id)).ok_or("id is empty")?;
 
     let has_content = args.get("content").is_some();
     let has_category = args.get("category").is_some();
@@ -922,7 +890,7 @@ pub(crate) fn execute_memory_update(args: &Value) -> Result<String, String> {
 
     let store = MemoryStore::from_env_or_config();
     let path = store.path().to_path_buf();
-    super::super::storage::with_memory_file_lock(&path, || {
+    store.with_lock(|| {
         if !path.exists() {
             return Err("No memory file".to_string());
         }
@@ -930,13 +898,8 @@ pub(crate) fn execute_memory_update(args: &Value) -> Result<String, String> {
         let mut entries = load_memory_entries(&path)?;
 
         let viewer = ViewerContext::current();
-        let idx = match entries
-            .iter()
-            .rposition(|entry| entry.id.as_deref() == Some(id))
-        {
-            Some(idx) => idx,
-            None => return Err(format!("memory id not found: {id}")),
-        };
+        let idx = latest_memory_index(&entries, id)
+            .ok_or_else(|| format!("memory id not found: {id}"))?;
         if !viewer.can_see(&entries[idx]) {
             return Err("Permission denied: entry owned by another agent".to_string());
         }
@@ -959,49 +922,41 @@ pub(crate) fn execute_memory_update(args: &Value) -> Result<String, String> {
         }
         entry.timestamp = Local::now().to_rfc3339();
 
-        write_memory_entries(&path, &entries)?;
+        MemoryStore::write_all_entries(&path, &entries)?;
 
         Ok(format!("Memory updated: {} (id: {})", path.display(), id))
     })
 }
 
 pub(crate) fn execute_memory_delete(args: &Value) -> Result<String, String> {
-    let id = args["id"].as_str().ok_or("Missing id")?.trim();
-    if id.is_empty() {
-        return Err("id is empty".to_string());
-    }
+    let raw_id = args["id"].as_str().ok_or("Missing id")?;
+    let id = normalized_memory_id(Some(raw_id)).ok_or("id is empty")?;
 
     let store = MemoryStore::from_env_or_config();
     let path = store.path().to_path_buf();
-    super::super::storage::with_memory_file_lock(&path, || {
+    store.with_lock(|| {
         if !path.exists() {
             return Err("No memory file".to_string());
         }
 
-        let mut entries = load_memory_entries(&path)?;
+        let entries = load_memory_entries(&path)?;
         let viewer = ViewerContext::current();
-        let denied = match entries.iter().find(|entry| entry.id.as_deref() == Some(id)) {
-            Some(entry) => !viewer.can_see(entry),
-            None => return Err(format!("memory id not found: {id}")),
-        };
-        if denied {
+        let target = latest_memory_index(&entries, id)
+            .map(|index| &entries[index])
+            .ok_or_else(|| format!("memory id not found: {id}"))?;
+        if !viewer.can_see(target) {
             return Err("Permission denied: entry owned by another agent".to_string());
         }
 
-        let before_len = entries.len();
-        entries.retain(|entry| entry.id.as_deref() != Some(id));
-        if entries.len() == before_len {
-            return Err(format!("memory id not found: {id}"));
-        }
+        store.delete_memo_revisions_while_locked(target)?;
 
-        write_memory_entries(&path, &entries)?;
         Ok(format!("Memory deleted: {} (id: {})", path.display(), id))
     })
 }
 
 /// Edits an existing memo: locates the target (by id first, otherwise exact match on timestamp + original text),
 /// replaces the content with `new_note`, keeps the original id, and updates the timestamp to now (reflecting the recent edit).
-/// Only the first match is modified, to avoid touching duplicated content by mistake.
+/// If archive cleanup recovered earlier revisions, only the newest revision is edited.
 pub(crate) fn update_memo_entry(
     target: &AgentMemoryEntry,
     new_note: &str,
@@ -1012,78 +967,59 @@ pub(crate) fn update_memo_entry(
     }
     let store = MemoryStore::from_env_or_config();
     let path = store.path().to_path_buf();
-    let target_id = target.id.clone().filter(|s| !s.is_empty());
+    let target_id = normalized_memory_id(target.id.as_deref()).map(str::to_string);
     let target_ts = target.timestamp.clone();
     let target_note = target.note.clone();
 
-    super::super::storage::with_memory_file_lock(&path, || {
+    store.with_lock(|| {
         if !path.exists() {
             return Err("No memory file".to_string());
         }
         let mut entries = load_memory_entries(&path)?;
-        let mut updated = false;
-        for e in entries.iter_mut() {
-            let hit = if let Some(id) = target_id.as_deref() {
-                e.id.as_deref() == Some(id)
-            } else {
-                e.id.as_deref().map(|s| s.is_empty()).unwrap_or(true)
-                    && e.timestamp == target_ts
-                    && e.note == target_note
-            };
-            if hit {
-                e.note = new_note.to_string();
-                e.timestamp = Local::now().to_rfc3339();
-                updated = true;
-                break;
-            }
+        let index = if let Some(id) = target_id.as_deref() {
+            latest_memory_index(&entries, id).filter(|&index| entries[index].category == "memo")
+        } else {
+            entries.iter().position(|entry| {
+                normalized_memory_id(entry.id.as_deref()).is_none()
+                    && entry.category == "memo"
+                    && entry.timestamp == target_ts
+                    && entry.note == target_note
+            })
         }
-        if !updated {
-            return Err("matching memo entry not found".to_string());
-        }
-        write_memory_entries(&path, &entries)?;
+        .ok_or("matching memo entry not found")?;
+        entries[index].note = new_note.to_string();
+        entries[index].timestamp = Local::now().to_rfc3339();
+        MemoryStore::write_all_entries(&path, &entries)?;
         Ok(format!("Memory updated: {}", path.display()))
     })
 }
 
-/// Delete entries matching the target id; without an id (legacy data), remove only the
-/// first exact (timestamp, note) match. Returns a description of the deletion result.
+/// Delete a current memo and its searchable archive copies. For ID-less memos,
+/// remove one exact current match and matching copies in the archives.
 pub(crate) fn delete_memo_entry(target: &AgentMemoryEntry) -> Result<String, String> {
     let store = MemoryStore::from_env_or_config();
     let path = store.path().to_path_buf();
-    let target_id = target.id.clone().filter(|s| !s.is_empty());
-    let target_ts = target.timestamp.clone();
-    let target_note = target.note.clone();
+    let target_id = normalized_memory_id(target.id.as_deref());
 
-    super::super::storage::with_memory_file_lock(&path, || {
+    store.with_lock(|| {
         if !path.exists() {
             return Err("No memory file".to_string());
         }
-        let mut entries = load_memory_entries(&path)?;
-        let before_len = entries.len();
-
-        if let Some(id) = target_id.as_deref() {
-            entries.retain(|e| e.id.as_deref() != Some(id));
+        let entries = load_memory_entries(&path)?;
+        let current = if let Some(id) = target_id {
+            latest_memory_index(&entries, id)
+                .map(|index| &entries[index])
+                .filter(|entry| entry.category == "memo")
         } else {
-            // No id: exact match on timestamp + content; delete only the first match to avoid removing duplicates by mistake.
-            let mut removed = false;
-            entries.retain(|e| {
-                if !removed
-                    && e.id.as_deref().map(|s| s.is_empty()).unwrap_or(true)
-                    && e.timestamp == target_ts
-                    && e.note == target_note
-                {
-                    removed = true;
-                    false
-                } else {
-                    true
-                }
-            });
+            entries.iter().find(|entry| {
+                normalized_memory_id(entry.id.as_deref()).is_none()
+                    && entry.category == "memo"
+                    && entry.timestamp == target.timestamp
+                    && entry.note == target.note
+            })
         }
-
-        if entries.len() == before_len {
-            return Err("matching memo entry not found".to_string());
-        }
-        write_memory_entries(&path, &entries)?;
+        .ok_or("matching memo entry not found")?;
+        store.delete_memo_revisions_while_locked(current)?;
         Ok(format!("Memory deleted: {}", path.display()))
     })
 }
@@ -1129,7 +1065,7 @@ pub(crate) fn execute_memory_save(args: &Value) -> Result<String, String> {
 mod tests {
     use super::{
         delete_memo_entry, execute_memory_delete, execute_memory_list_json, execute_memory_save,
-        execute_memory_update, is_memory_visible_to, search_memo_candidates,
+        execute_memory_update, is_memory_visible_to, normalized_memory_id, search_memo_candidates,
         search_memo_candidates_scored, update_memo_entry,
     };
     use crate::ai::test_support::ENV_LOCK;
@@ -1428,8 +1364,7 @@ mod tests {
             ))
             .unwrap();
 
-        let candidates =
-            search_memo_candidates_scored("conciliator 交接文档", 10, true).unwrap();
+        let candidates = search_memo_candidates_scored("conciliator 交接文档", 10, true).unwrap();
         let same_id: Vec<_> = candidates
             .iter()
             .filter(|candidate| candidate.entry.id.as_deref() == Some("same-id"))
@@ -1488,9 +1423,7 @@ mod tests {
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect();
         assert!(
-            remaining
-                .iter()
-                .any(|e| e.id.as_deref() == Some("memo-id")),
+            remaining.iter().any(|e| e.id.as_deref() == Some("memo-id")),
             "old memo must survive age-based GC"
         );
         assert!(
@@ -1505,8 +1438,249 @@ mod tests {
         }
     }
 
+    #[test]
+    fn memory_gc_default_min_keep_preserves_protected_entries_outside_tail() {
+        let _guard = env_lock_guard();
+        let path =
+            std::env::temp_dir().join(format!("rt_memory_gc_{}.jsonl", uuid::Uuid::new_v4()));
+        let entry = |id: &str, category: &str| AgentMemoryEntry {
+            id: Some(id.to_string()),
+            category: category.to_string(),
+            note: id.to_string(),
+            timestamp: "2020-01-01T00:00:00Z".to_string(),
+            ..AgentMemoryEntry::default()
+        };
+        let mut recent = entry("recent", "tool_cache");
+        recent.timestamp = chrono::Utc::now().to_rfc3339();
+        let mut entries = vec![entry("old-memo", "memo"), recent];
+        entries.extend((0..205).map(|i| entry(&format!("cache-{i}"), "tool_cache")));
+        entries.push(entry("durable-rule", "safety_rules"));
+        MemoryStore::write_all_entries(&path, &entries).unwrap();
+
+        let previous = std::env::var_os("RUST_TOOLS_MEMORY_FILE");
+        unsafe { std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path) };
+        let result = super::execute_memory_gc(&serde_json::json!({ "max_days": 1 }));
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("RUST_TOOLS_MEMORY_FILE", value),
+                None => std::env::remove_var("RUST_TOOLS_MEMORY_FILE"),
+            }
+        }
+        result.unwrap();
+        let remaining = super::load_memory_entries(&path).unwrap();
+        cleanup_memory_artifacts(&path);
+
+        assert_eq!(remaining.len(), 200);
+        let contains = |id| {
+            remaining
+                .iter()
+                .any(|entry| entry.id.as_deref() == Some(id))
+        };
+        assert!(contains("old-memo"));
+        assert!(contains("durable-rule"));
+        assert!(contains("recent"));
+        assert!(contains("cache-9"));
+        assert!(contains("cache-204"));
+        assert!(!contains("cache-8"));
+    }
+
+    #[test]
+    fn memo_delete_removes_current_and_searchable_archive_copies() {
+        let _guard = env_lock_guard();
+        let dir = std::env::temp_dir().join(format!("rt_memo_delete_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("agent_memory.jsonl");
+        let archive = dir.join("agent_memory.jsonl.20260101000000");
+        let backup = dir.join("agent_memory.legacy-migrate-20260101000000.jsonl.bak");
+        let entry = |id: Option<&str>, note: &str| AgentMemoryEntry {
+            id: id.map(str::to_string),
+            category: "memo".to_string(),
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            note: note.to_string(),
+            ..AgentMemoryEntry::default()
+        };
+        let current = entry(Some("delete-me"), "edited handover memo");
+        let old_revision = entry(Some("delete-me"), "original handover memo");
+        let legacy = entry(None, "id-less memo");
+        let kept = entry(Some("keep-me"), "other memo");
+        let scoped_delete = entry(Some("scoped-delete"), "memo deleted by the memory service");
+        let forget = entry(Some("forget"), "memo removed by knowledge_forget");
+        let current_rows = [
+            current.clone(),
+            legacy.clone(),
+            kept.clone(),
+            scoped_delete.clone(),
+            forget.clone(),
+        ];
+        let archive_rows = [
+            old_revision,
+            legacy.clone(),
+            kept.clone(),
+            scoped_delete,
+            forget,
+        ];
+        MemoryStore::write_all_entries(&path, &current_rows).unwrap();
+        MemoryStore::write_all_entries(&archive, &archive_rows).unwrap();
+        MemoryStore::write_all_entries(&backup, &archive_rows).unwrap();
+        let backup_content = std::fs::read_to_string(&backup).unwrap();
+        std::fs::write(&backup, format!("\u{a0}{backup_content}")).unwrap();
+
+        let previous = std::env::var_os("RUST_TOOLS_MEMORY_FILE");
+        unsafe { std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path) };
+        let before = search_memo_candidates("memo", 10, true);
+        let deleted = delete_memo_entry(&current);
+        let deleted_legacy = delete_memo_entry(&legacy);
+        let deleted_scoped = execute_memory_delete(&serde_json::json!({ "id": "scoped-delete" }));
+        let forgotten = MemoryStore::from_env_or_config().delete_by_id("forget");
+        let live_results = search_memo_candidates("memo", 10, false);
+        let archive_results = search_memo_candidates("memo", 10, true);
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("RUST_TOOLS_MEMORY_FILE", value),
+                None => std::env::remove_var("RUST_TOOLS_MEMORY_FILE"),
+            }
+        }
+        let archived = super::load_memory_entries(&archive).unwrap();
+        let backed_up = super::load_memory_entries(&backup).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(before.unwrap().len(), 5);
+        deleted.unwrap();
+        deleted_legacy.unwrap();
+        deleted_scoped.unwrap();
+        assert!(forgotten.unwrap().is_some());
+        assert_eq!(live_results.unwrap(), vec![kept.clone()]);
+        assert_eq!(archive_results.unwrap(), vec![kept.clone()]);
+        assert_eq!(archived, vec![kept.clone()]);
+        assert_eq!(backed_up, vec![kept]);
+    }
+
+    #[test]
+    fn memo_delete_by_recategorized_id_removes_archived_and_legacy_revisions() {
+        let _guard = env_lock_guard();
+        let dir = std::env::temp_dir().join(format!("rt_memo_recat_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent_memory.jsonl");
+        let archive = dir.join("agent_memory.jsonl.20260101000000");
+        let backup = dir.join("agent_memory.legacy-migrate-20260101000000.jsonl.bak");
+        let entry = |id: &str, category: &str, note: &str, ts: &str| AgentMemoryEntry {
+            id: Some(id.to_string()),
+            category: category.to_string(),
+            note: note.to_string(),
+            timestamp: ts.to_string(),
+            ..AgentMemoryEntry::default()
+        };
+        let keep = entry("keep-del", "memo", "kept memo", "2026-01-02T00:00:00Z");
+        let blank_a = entry("   ", "memo", "blank memo a", "2026-01-03T00:00:00Z");
+        let blank_b = entry("   ", "memo", "blank memo b", "2026-01-04T00:00:00Z");
+        MemoryStore::write_all_entries(
+            &path,
+            &[
+                entry(
+                    "recat-del",
+                    "user_memory",
+                    "recategorized current",
+                    "2026-03-01T00:00:00Z",
+                ),
+                keep.clone(),
+                blank_a.clone(),
+                blank_b.clone(),
+            ],
+        )
+        .unwrap();
+        MemoryStore::write_all_entries(
+            &archive,
+            &[
+                entry(
+                    "recat-del",
+                    "memo",
+                    "archived recat unique revision",
+                    "2026-01-15T00:00:00Z",
+                ),
+                keep.clone(),
+            ],
+        )
+        .unwrap();
+        MemoryStore::write_all_entries(
+            &backup,
+            &[
+                entry(
+                    "recat-del",
+                    "memo",
+                    "legacy recat unique revision",
+                    "2026-01-10T00:00:00Z",
+                ),
+                keep.clone(),
+            ],
+        )
+        .unwrap();
+
+        let previous = std::env::var_os("RUST_TOOLS_MEMORY_FILE");
+        unsafe { std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path) };
+
+        let before_search = search_memo_candidates("recat unique", 10, true).unwrap();
+        // The current non-memo revision shadows older memos with the same ID.
+        assert!(
+            before_search
+                .iter()
+                .all(|entry| normalized_memory_id(entry.id.as_deref()) != Some("recat-del"))
+        );
+        assert!(
+            search_memo_candidates("recat unique", 10, false)
+                .unwrap()
+                .iter()
+                .all(|entry| normalized_memory_id(entry.id.as_deref()) != Some("recat-del"))
+        );
+
+        let current_before = std::fs::read(&path).unwrap();
+        let err = execute_memory_delete(&serde_json::json!({ "id": "   " })).unwrap_err();
+        assert_eq!(err, "id is empty");
+        let store = MemoryStore::from_env_or_config();
+        assert!(store.delete_by_id(" ").unwrap().is_none());
+        let report = store.apply_batch_update(&["   "], &[]).unwrap();
+        assert_eq!(
+            report,
+            crate::ai::tools::storage::memory_store::MemoryBatchUpdateReport {
+                deleted: 0,
+                appended: 0
+            }
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), current_before);
+
+        execute_memory_delete(&serde_json::json!({ "id": " recat-del " })).unwrap();
+        let after_search = search_memo_candidates("recat unique", 10, true).unwrap();
+        let current_entries = super::load_memory_entries(&path).unwrap();
+        let archived_entries = super::load_memory_entries(&archive).unwrap();
+        let backup_entries = super::load_memory_entries(&backup).unwrap();
+
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("RUST_TOOLS_MEMORY_FILE", value),
+                None => std::env::remove_var("RUST_TOOLS_MEMORY_FILE"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            after_search
+                .iter()
+                .all(|entry| entry.id.as_deref() != Some("recat-del"))
+        );
+        assert!(
+            current_entries
+                .iter()
+                .all(|entry| entry.id.as_deref() != Some("recat-del"))
+        );
+        assert_eq!(current_entries.len(), 3);
+        assert!(current_entries.iter().any(|entry| entry == &keep));
+        assert!(archived_entries.iter().any(|entry| entry == &keep));
+        assert_eq!(archived_entries.len(), 1);
+        assert!(backup_entries.iter().any(|entry| entry == &keep));
+        assert_eq!(backup_entries.len(), 1);
+    }
+
     /// Regression: the -nd/-ne candidate functions read only the current memory file when include_archives=false,
-    /// excluding archive entries (delete/update can only rewrite the current file; otherwise they fail with "matching memo entry not found").
+    /// excluding entries with no current row to edit or delete.
     #[test]
     fn memo_delete_candidates_exclude_archives_and_delete_fails_on_archived() {
         let _guard = env_lock_guard();

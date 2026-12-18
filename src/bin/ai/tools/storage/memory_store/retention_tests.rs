@@ -1,4 +1,3 @@
-
 use super::*;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -284,6 +283,79 @@ fn entries_by_category_include_archives_scans_all_archives() {
 }
 
 #[test]
+fn category_search_resolves_normalized_ids_before_category_and_limit() {
+    let dir = unique_path("category_identity").with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("agent_memory.jsonl");
+    let archive = dir.join("agent_memory.jsonl.20260101000000");
+    write_lines(
+        &archive,
+        &[
+            entry_with_id(" recat ", "memo", "old memo", "2026-01-01T00:00:00Z", 150),
+            entry_with_id("topic", "memo", "old topic", "2026-01-01T00:00:00Z", 150),
+        ],
+    );
+    let latest = entry_with_id(
+        " topic ",
+        "memo",
+        "latest topic",
+        "2026-03-01T00:00:00Z",
+        150,
+    );
+    let blank_a = entry_with_id(" ", "memo", "anonymous a", "2026-02-01T00:00:00Z", 150);
+    let blank_b = entry_with_id("\t", "memo", "anonymous b", "2026-02-02T00:00:00Z", 150);
+    write_lines(
+        &path,
+        &[
+            entry_with_id(
+                "recat",
+                "memo",
+                "recovered memo",
+                "2026-01-02T00:00:00Z",
+                150,
+            ),
+            entry_with_id(
+                "\trecat\n",
+                "user_memory",
+                "recategorized",
+                "2026-03-02T00:00:00Z",
+                150,
+            ),
+            blank_a.clone(),
+            blank_b.clone(),
+            latest.clone(),
+            entry_with_id(
+                "topic",
+                "memo",
+                "late recovered old topic",
+                "2026-01-03T00:00:00Z",
+                150,
+            ),
+        ],
+    );
+    let store = MemoryStore::for_tests_with_path(path);
+    assert_eq!(
+        store.entries_by_category("memo", 3, true).unwrap(),
+        vec![latest.clone(), blank_b.clone(), blank_a.clone()]
+    );
+    assert_eq!(
+        store.entries_by_category_current_file("memo", 3).unwrap(),
+        vec![latest.clone(), blank_b.clone(), blank_a.clone()]
+    );
+    assert_eq!(
+        store.entries_by_category("memo", 1, true).unwrap(),
+        vec![latest]
+    );
+    assert!(
+        store
+            .entries_by_category("memo", 0, true)
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn entries_by_category_current_file_ignores_global_archive_search() {
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()
@@ -377,10 +449,7 @@ fn retention_maintenance_keeps_memo_entries() {
     store.enforce_max_entries(15, 5).unwrap();
     let after_quota = read_entries(&path);
     assert_eq!(
-        after_quota
-            .iter()
-            .filter(|e| e.category == "memo")
-            .count(),
+        after_quota.iter().filter(|e| e.category == "memo").count(),
         2
     );
 
@@ -388,10 +457,7 @@ fn retention_maintenance_keeps_memo_entries() {
     store.rotate_if_exceeds(1024).unwrap();
     let after_rotate = read_entries(&path);
     assert_eq!(
-        after_rotate
-            .iter()
-            .filter(|e| e.category == "memo")
-            .count(),
+        after_rotate.iter().filter(|e| e.category == "memo").count(),
         2
     );
 
@@ -408,32 +474,347 @@ fn retention_maintenance_keeps_memo_entries() {
     }
 }
 
-#[test]
-fn archive_cleanup_keeps_archives_containing_memos() {
-    let path = unique_path("memo_cleanup");
-    write_lines(
-        &path,
-        &[entry("memo", "current", "2026-07-29T00:00:00Z", 150)],
-    );
-    let base = path.file_name().unwrap().to_string_lossy().to_string();
-    let parent = path.parent().unwrap();
-    let memo_archive = parent.join(format!("{base}.20240101000000"));
-    let cache_archive = parent.join(format!("{base}.20240201000000"));
-    write_lines(
-        &memo_archive,
-        &[entry("memo", "历史 memo 必须保留", "2024-01-01T00:00:00Z", 150)],
-    );
-    write_lines(
-        &cache_archive,
-        &[entry("tool_cache", "可丢弃缓存", "2024-02-01T00:00:00Z", 80)],
-    );
+fn distilled_entry(
+    id: &str,
+    category: &str,
+    note: &str,
+    ts: &str,
+) -> AgentMemoryEntry {
+    let mut entry = entry_with_id(id, category, note, ts, 150);
+    let source_digest = "source-1".to_string();
+    entry.distilled = Some(crate::ai::knowledge::distilled::DistilledMetadata {
+        schema: crate::ai::knowledge::distilled::DISTILLED_SCHEMA,
+        scope: "/tmp/project".to_string(),
+        revision: 1,
+        topic_key: format!("topic-{id}"),
+        verified: true,
+        content_digest: crate::ai::knowledge::distilled::entry_content_digest(&entry),
+        evidence: vec![crate::ai::knowledge::distilled::DistilledEvidence {
+            source_digest: source_digest.clone(),
+            message_id: "message-1".to_string(),
+            role: "user".to_string(),
+            quote: "verified conclusion".to_string(),
+            text_digest: "text-1".to_string(),
+        }],
+        source_digests: vec![source_digest],
+        previous_revisions: Vec::new(),
+    });
+    entry
+}
 
+#[test]
+fn retention_protects_verified_distilled_entries() {
+    let path = unique_path("distilled_retention");
+    let mut all = Vec::new();
+    for i in 0..20 {
+        all.push(entry(
+            "tool_stat",
+            &format!("disposable-{i}"),
+            "2024-01-01T00:00:00Z",
+            200,
+        ));
+    }
+    let distilled = distilled_entry(
+        "distilled-1",
+        "decision_log",
+        "verified semantic fact",
+        "2024-01-01T00:00:00Z",
+    );
+    let mut inactive = entry_with_id(
+        "distilled-inactive",
+        "decision_log",
+        "digest no longer matches",
+        "2024-01-01T00:00:00Z",
+        150,
+    );
+    inactive.distilled = distilled.distilled.clone();
+    all.push(distilled.clone());
+    all.push(inactive.clone());
+    write_lines(&path, &all);
+
+    assert!(crate::ai::tools::service::memory::is_retention_protected(&distilled));
+    assert!(!crate::ai::tools::service::memory::is_retention_protected(&inactive));
     let store = MemoryStore::for_tests_with_path(path.clone());
-    // keep_last=0 and max_bytes=0 force cleanup to consider deleting both archives.
+    store.enforce_max_entries(5, 2).unwrap();
+    let after_quota = read_entries(&path);
+    assert_eq!(after_quota.len(), 5);
+    assert!(after_quota.iter().any(|e| e.id.as_deref() == Some("distilled-1")));
+    assert!(!after_quota.iter().any(|e| e.id.as_deref() == Some("distilled-inactive")));
+
+    store.prune_low_value_memories(0.9, 1).unwrap();
+    let after_prune = read_entries(&path);
+    assert!(after_prune.iter().any(|e| e.id.as_deref() == Some("distilled-1")));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn archive_cleanup_enforces_limits_and_preserves_memo_revisions() {
+    let dir = unique_path("memo_cleanup").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let current = entry_with_id("memo", "memo", "current", "2026-07-29T00:00:00Z", 150);
+    let old = entry_with_id("memo", "memo", "old revision", "2024-01-01T00:00:00Z", 150);
+    let archive_only = entry("memo", "archive-only memo", "2024-01-02T00:00:00Z", 150);
+    let size_limited = entry("memo", "memo in large archive", "2024-01-03T00:00:00Z", 150);
+    let cache = entry("tool_cache", "disposable cache", "2024-01-04T00:00:00Z", 80);
+    write_lines(&path, std::slice::from_ref(&current));
+
+    let now = SystemTime::now();
+    let write_archive = |suffix, age_secs, entries: &[AgentMemoryEntry]| {
+        let archive = path.with_extension(format!("jsonl.{suffix}"));
+        write_lines(&archive, entries);
+        let mtime = now - std::time::Duration::from_secs(age_secs);
+        let times = std::fs::FileTimes::new().set_modified(mtime);
+        std::fs::File::open(&archive)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        archive
+    };
+    let aged = write_archive(1, 86_400 * 3, &[archive_only.clone(), cache.clone()]);
+    let over_count = write_archive(2, 300, &[old.clone(), archive_only.clone(), cache.clone()]);
+    let over_size = write_archive(3, 200, &[size_limited.clone(), cache.clone()]);
+    let newest = write_archive(4, 100, &[current.clone(), cache]);
+    let cap = std::fs::metadata(&newest).unwrap().len();
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    store.cleanup_archives(1, usize::MAX, u64::MAX).unwrap();
+    assert!(!aged.exists());
+    assert!(over_count.exists());
+    store.cleanup_archives(0, 2, u64::MAX).unwrap();
+    assert!(!over_count.exists());
+    assert!(over_size.exists());
+    store.cleanup_archives(0, usize::MAX, cap).unwrap();
+    assert!(!over_size.exists());
+    assert!(newest.exists());
+    store.cleanup_archives(0, 0, 0).unwrap();
+    assert!(!newest.exists());
+
+    let mut retained = read_entries(&path);
+    retained.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    assert_eq!(retained, vec![old, archive_only, size_limited, current]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rotate_waits_for_evictable_bytes_when_protected_rows_fill_budget() {
+    let dir = unique_path("rotate_protected").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let memo = entry("memo", &"p".repeat(2048), "2026-01-01T00:00:00Z", 150);
+    let cache = entry("tool_cache", "small", "2026-01-02T00:00:00Z", 80);
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    write_lines(&path, std::slice::from_ref(&memo));
+    assert!(!store.rotate_if_exceeds(1024).unwrap());
+    write_lines(&path, &[memo.clone(), cache]);
+    assert!(!store.rotate_if_exceeds(1024).unwrap());
+    assert!(store.collect_archive_files(false).unwrap().is_empty());
+
+    let cache = entry("tool_cache", &"c".repeat(2048), "2026-01-03T00:00:00Z", 80);
+    write_lines(&path, &[memo.clone(), cache]);
+    assert!(store.rotate_if_exceeds(1024).unwrap());
+    assert!(!store.rotate_if_exceeds(1024).unwrap());
+    assert_eq!(store.collect_archive_files(false).unwrap().len(), 1);
+    assert_eq!(read_entries(&path), vec![memo]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_cleanup_recovers_retention_protected_non_memo_rows() {
+    let dir = unique_path("protected_cleanup").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let current = entry_with_id(
+        "cache-current",
+        "tool_cache",
+        "current cache",
+        "2026-07-29T00:00:00Z",
+        80,
+    );
+    let safety = entry_with_id(
+        "safety-1",
+        "safety_rules",
+        "keep safety guidance",
+        "2024-01-01T00:00:00Z",
+        150,
+    );
+    let preference = entry_with_id(
+        "pref-1",
+        "preference",
+        "keep user preference",
+        "2024-01-02T00:00:00Z",
+        150,
+    );
+    let project = entry_with_id(
+        "project-1",
+        "project_memory",
+        "keep project memory",
+        "2024-01-03T00:00:00Z",
+        100,
+    );
+    let ordinary = entry_with_id(
+        "old-cache",
+        "tool_cache",
+        "expired disposable cache",
+        "2024-01-04T00:00:00Z",
+        80,
+    );
+    write_lines(&path, std::slice::from_ref(&current));
+    let first = path.with_extension("jsonl.1");
+    let second = path.with_extension("jsonl.2");
+    write_lines(
+        &first,
+        &[safety.clone(), ordinary.clone(), preference.clone()],
+    );
+    write_lines(&second, &[safety.clone(), project.clone()]);
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
     store.cleanup_archives(0, 0, 0).unwrap();
 
-    assert!(memo_archive.exists(), "archive containing a memo was deleted");
-    let _ = std::fs::remove_file(&memo_archive);
-    let _ = std::fs::remove_file(&cache_archive);
-    let _ = std::fs::remove_file(&path);
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert_eq!(
+        read_entries(&path),
+        vec![safety, preference, project, current]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_cleanup_keeps_single_newest_distilled_revision_per_id() {
+    let dir = unique_path("distilled_archive_dedup").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let current = distilled_entry(
+        "distilled-current",
+        "decision_log",
+        "current revision",
+        "2026-07-29T00:00:00Z",
+    );
+    let stale = distilled_entry(
+        "distilled-current",
+        "decision_log",
+        "stale revision",
+        "2026-07-28T00:00:00Z",
+    );
+    let archived_old = distilled_entry(
+        "distilled-archived",
+        "decision_log",
+        "older archived revision",
+        "2024-01-01T00:00:00Z",
+    );
+    let archived_new = distilled_entry(
+        "distilled-archived",
+        "decision_log",
+        "newer archived revision",
+        "2024-01-02T00:00:00Z",
+    );
+    write_lines(&path, std::slice::from_ref(&current));
+    let first = path.with_extension("jsonl.1");
+    let second = path.with_extension("jsonl.2");
+    write_lines(&first, &[stale, archived_old]);
+    write_lines(&second, std::slice::from_ref(&archived_new));
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    store.cleanup_archives(0, 0, 0).unwrap();
+
+    let retained = read_entries(&path);
+    let current_rows: Vec<_> = retained
+        .iter()
+        .filter(|entry| entry.id.as_deref() == Some("distilled-current"))
+        .collect();
+    assert_eq!(current_rows.len(), 1);
+    assert_eq!(current_rows[0].note, "current revision");
+    let archived_rows: Vec<_> = retained
+        .iter()
+        .filter(|entry| entry.id.as_deref() == Some("distilled-archived"))
+        .collect();
+    assert_eq!(archived_rows.len(), 1);
+    assert_eq!(archived_rows[0].note, "newer archived revision");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_cleanup_caps_restored_memo_revisions_per_id() {
+    let dir = unique_path("memo_revision_cap").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let current = entry_with_id(
+        "topic-1",
+        "memo",
+        "current topic revision",
+        "2026-02-01T00:00:00Z",
+        150,
+    );
+    write_lines(&path, std::slice::from_ref(&current));
+
+    let topic_revisions: Vec<_> = (1..=5)
+        .map(|day| {
+            entry_with_id(
+                "topic-1",
+                "memo",
+                &format!("topic revision {day}"),
+                &format!("2024-01-0{day}T00:00:00Z"),
+                150,
+            )
+        })
+        .collect();
+    let archive_only_revisions: Vec<_> = (1..=4)
+        .map(|day| {
+            entry_with_id(
+                "archive-only",
+                "memo",
+                &format!("archive revision {day}"),
+                &format!("2024-02-0{day}T00:00:00Z"),
+                150,
+            )
+        })
+        .collect();
+    let idless_a = entry(
+        "memo",
+        "distinct idless memo a",
+        "2024-03-01T00:00:00Z",
+        150,
+    );
+    let idless_b = entry(
+        "memo",
+        "distinct idless memo b",
+        "2024-03-02T00:00:00Z",
+        150,
+    );
+
+    let first = path.with_extension("jsonl.1");
+    let mut first_rows = topic_revisions.clone();
+    first_rows.extend(archive_only_revisions.clone());
+    first_rows.push(idless_a.clone());
+    write_lines(&first, &first_rows);
+    let second = path.with_extension("jsonl.2");
+    write_lines(
+        &second,
+        &[
+            topic_revisions[4].clone(),
+            archive_only_revisions[3].clone(),
+            idless_b.clone(),
+        ],
+    );
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    store.cleanup_archives(0, 0, 0).unwrap();
+
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert_eq!(
+        read_entries(&path),
+        vec![
+            topic_revisions[4].clone(),
+            archive_only_revisions[2].clone(),
+            archive_only_revisions[3].clone(),
+            idless_a,
+            idless_b,
+            current,
+        ]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

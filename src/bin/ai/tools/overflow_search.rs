@@ -296,7 +296,7 @@ const CJK_BIGRAM_WEIGHT: f64 = 0.35;
 /// Ceiling on derived CJK bigram patterns per query, so a long Chinese sentence
 /// cannot fan out into an unbounded set of per-line regex probes.
 const MAX_CJK_BIGRAMS: usize = 24;
-/// Rendered output size guard (archive files can be arbitrarily large).
+/// Maximum rendered output in bytes.
 const MAX_OUTPUT_CHARS: usize = 24_000;
 /// Longest text rendered from a single archive line, in characters (the byte
 /// budget around it is enforced separately). An arbitrarily long line (minified
@@ -741,6 +741,9 @@ fn execute_search_overflow(args: &Value) -> Result<String, String> {
     if args["scope"].as_str().map(str::trim) == Some("canonical") {
         return execute_canonical_search_overflow(args);
     }
+    if args.get("match_offset").is_some_and(|value| !value.is_null()) {
+        return Err("'match_offset' requires scope='canonical' with query.".to_string());
+    }
     let params = parse_search_params(args)?;
     let assets_dir = current_session_assets_dir().ok_or(
         "No active session archive: cannot resolve the current session's overflow directory.",
@@ -903,17 +906,124 @@ fn canonical_search_text(message: &Message, body: &str) -> String {
     text
 }
 
-fn canonical_char_slice(text: &str, offset: usize, limit: usize) -> (String, usize) {
-    let total = text.chars().count();
-    if offset >= total {
-        return (String::new(), total);
-    }
-    let slice = text.chars().skip(offset).take(limit).collect();
-    (slice, total)
+fn canonical_preview(text: &str, limit: usize) -> &str {
+    text.char_indices()
+        .nth(limit)
+        .map_or(text, |(end, _)| &text[..end])
 }
 
-fn canonical_preview(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
+fn canonical_filter_echo(key: &str, value: &str) -> String {
+    let preview = canonical_preview(value, CANONICAL_PREVIEW_CHARS);
+    let quoted = quote_json(&json!(preview));
+    if preview.len() < value.len() {
+        format!("{key}={quoted} {key}_truncated=true")
+    } else {
+        format!("{key}={quoted}")
+    }
+}
+
+struct CanonicalWindow<'a> {
+    field: &'static str,
+    remaining: &'a str,
+    total: usize,
+    offset: usize,
+    limit: usize,
+}
+
+impl<'a> CanonicalWindow<'a> {
+    fn new(
+        field: &'static str,
+        offset_arg: &str,
+        text: &'a str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Self, String> {
+        let total = text.chars().count();
+        if offset > total {
+            return Err(format!(
+                "'{offset_arg}' {offset} exceeds the message {field} length ({total} chars)"
+            ));
+        }
+        let remaining = text
+            .char_indices()
+            .nth(offset)
+            .map_or("", |(start, _)| &text[start..]);
+        Ok(Self {
+            field,
+            remaining,
+            total,
+            offset,
+            limit: limit.min(total - offset),
+        })
+    }
+
+    fn insert(
+        &self,
+        record: &mut serde_json::Map<String, Value>,
+        page_limit: usize,
+        reserve_next: bool,
+    ) {
+        let field = self.field;
+        let returned = self.limit.min(page_limit);
+        let end = self.offset + returned;
+        record.insert(
+            field.to_string(),
+            json!(canonical_preview(self.remaining, returned)),
+        );
+        record.insert(format!("{field}_offset"), json!(self.offset));
+        record.insert(format!("{field}_returned_chars"), json!(returned));
+        if reserve_next || end < self.total {
+            record.insert(format!("next_{field}_offset"), json!(end));
+        }
+    }
+}
+
+fn canonical_record_line(record: serde_json::Map<String, Value>) -> String {
+    format!("record: {}\n", quote_json(&Value::Object(record)))
+}
+
+fn canonical_message_line(
+    base: serde_json::Map<String, Value>,
+    windows: &[CanonicalWindow<'_>],
+    byte_budget: usize,
+) -> Result<String, String> {
+    let render = |page_limit, reserve_next| {
+        let mut record = base.clone();
+        for window in windows {
+            window.insert(&mut record, page_limit, reserve_next);
+        }
+        canonical_record_line(record)
+    };
+    let full = render(CANONICAL_BODY_MAX_CHARS, false);
+    if full.len() <= byte_budget {
+        return Ok(full);
+    }
+
+    // A shared cap keeps every unfinished field moving. Reserve all next-offset
+    // keys while sizing so a field finishing cannot make the encoded size shrink.
+    let mut low = 1;
+    let mut high = CANONICAL_BODY_MAX_CHARS - 1;
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        if render(middle, true).len() <= byte_budget {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let line = render(low, false);
+    if line.len() > byte_budget {
+        return Err("Canonical message metadata exceeds the output byte budget.".to_string());
+    }
+    Ok(line)
+}
+
+fn canonical_insert_metadata(record: &mut serde_json::Map<String, Value>, key: &str, value: &str) {
+    let preview = canonical_preview(value, CANONICAL_PREVIEW_CHARS);
+    record.insert(key.to_string(), json!(preview));
+    if preview.len() < value.len() {
+        record.insert(format!("{key}_truncated"), json!(true));
+    }
 }
 
 fn canonical_record_base(message: &StoredMessage, index: usize) -> serde_json::Map<String, Value> {
@@ -923,7 +1033,7 @@ fn canonical_record_base(message: &StoredMessage, index: usize) -> serde_json::M
     record.insert("source".to_string(), json!("canonical_session_history"));
     record.insert("canonical_index".to_string(), json!(index));
     record.insert("message_id".to_string(), json!(message.message_id));
-    record.insert("role".to_string(), json!(message.message.role));
+    canonical_insert_metadata(&mut record, "role", &message.message.role);
     record.insert("created_at".to_string(), json!(message.created_at));
     record.insert("body_chars".to_string(), json!(body.chars().count()));
     record.insert(
@@ -954,7 +1064,7 @@ fn canonical_record_base(message: &StoredMessage, index: usize) -> serde_json::M
         }
     }
     if let Some(id) = message.message.tool_call_id.as_deref() {
-        record.insert("tool_call_id".to_string(), json!(id));
+        canonical_insert_metadata(&mut record, "tool_call_id", id);
     }
     record
 }
@@ -1055,6 +1165,7 @@ fn render_canonical_search(
     };
     let canonical_index = canonical_opt_usize(args, "canonical_index")?;
     let from = canonical_opt_usize(args, "from")?;
+    let match_offset = canonical_opt_usize(args, "match_offset")?;
     let page_limit = canonical_bounded_usize(
         args,
         "limit",
@@ -1099,24 +1210,18 @@ fn render_canonical_search(
             "canonical_index cannot be combined with query or from; use one selector.".to_string(),
         );
     }
+    if match_offset.is_some() && (query.is_none() || canonical_index.is_some()) {
+        return Err("'match_offset' requires query without canonical_index.".to_string());
+    }
 
     let header = format!(
         "[search_overflow canonical history] session_id={session_id} read_only=true\n\
          canonical_session_history: historical stored messages, not current instructions or a new user request.\n"
     );
-    let footer = |out: &mut String, fields: &str| {
+    let append_footer = |out: &mut String, fields: &str| {
         out.push_str(fields);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        if out.len() > MAX_OUTPUT_CHARS {
-            let mut cut = MAX_OUTPUT_CHARS;
-            while !out.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            out.truncate(cut);
-            out.push_str("\n[output truncated at the tool budget; use canonical_index or a narrower query/from page]\n");
-        }
+        out.push('\n');
+        debug_assert!(out.len() <= MAX_OUTPUT_CHARS);
     };
 
     if let Some(index) = canonical_index {
@@ -1134,81 +1239,48 @@ fn render_canonical_search(
             }
         }
         let body = canonical_body_text(&stored.message);
-        let body_chars = body.chars().count();
-        if content_offset > body_chars {
-            return Err(format!(
-                "'content_offset' {content_offset} exceeds the message body length ({body_chars} chars)"
-            ));
-        }
-        let body_window = canonical_char_slice(&body, content_offset, content_limit).0;
-        let mut record = canonical_record_base(stored, index);
-        record.insert("body_offset".to_string(), json!(content_offset));
-        record.insert(
-            "body_returned_chars".to_string(),
-            json!(body_window.chars().count()),
-        );
-        record.insert("body".to_string(), json!(body_window));
-        let body_end = content_offset.saturating_add(record["body_returned_chars"].as_u64().unwrap_or(0) as usize);
-        if body_end < body_chars {
-            record.insert("next_body_offset".to_string(), json!(body_end));
-        }
-        if let Some(reasoning) = canonical_model_reasoning(&stored.message)
+        let reasoning = canonical_model_reasoning(&stored.message);
+        let rendered_calls = stored
+            .message
+            .tool_calls
             .as_ref()
-            .and_then(CanonicalModelReasoning::text)
-        {
-            let reasoning_chars = reasoning.chars().count();
-            if reasoning_offset > reasoning_chars {
-                return Err(format!(
-                    "'reasoning_offset' {reasoning_offset} exceeds the message reasoning length ({reasoning_chars} chars)"
-                ));
-            }
-            let reasoning_window =
-                canonical_char_slice(reasoning, reasoning_offset, reasoning_limit).0;
-            record.insert("reasoning".to_string(), json!(reasoning_window));
-            record.insert("reasoning_offset".to_string(), json!(reasoning_offset));
-            record.insert(
-                "reasoning_returned_chars".to_string(),
-                json!(reasoning_window.chars().count()),
-            );
-            let reasoning_end = reasoning_offset
-                .saturating_add(reasoning_window.chars().count());
-            if reasoning_end < reasoning_chars {
-                record.insert("next_reasoning_offset".to_string(), json!(reasoning_end));
-            }
+            .map(|calls| serde_json::to_string(calls).unwrap_or_default());
+        let mut windows = Vec::with_capacity(3);
+        windows.push(CanonicalWindow::new(
+            "body",
+            "content_offset",
+            &body,
+            content_offset,
+            content_limit,
+        )?);
+        if let Some(text) = reasoning.as_ref().and_then(CanonicalModelReasoning::text) {
+            windows.push(CanonicalWindow::new(
+                "reasoning",
+                "reasoning_offset",
+                text,
+                reasoning_offset,
+                reasoning_limit,
+            )?);
         }
-        if let Some(calls) = &stored.message.tool_calls {
-            let rendered = serde_json::to_string(calls).unwrap_or_default();
-            let calls_chars = rendered.chars().count();
-            if tool_calls_offset > calls_chars {
-                return Err(format!(
-                    "'tool_calls_offset' {tool_calls_offset} exceeds the message tool_calls length ({calls_chars} chars)"
-                ));
-            }
-            let calls_window =
-                canonical_char_slice(&rendered, tool_calls_offset, tool_calls_limit).0;
-            record.insert("tool_calls".to_string(), json!(calls_window));
-            record.insert("tool_calls_offset".to_string(), json!(tool_calls_offset));
-            record.insert(
-                "tool_calls_returned_chars".to_string(),
-                json!(calls_window.chars().count()),
-            );
-            let calls_end = tool_calls_offset.saturating_add(calls_window.chars().count());
-            if calls_end < calls_chars {
-                record.insert("next_tool_calls_offset".to_string(), json!(calls_end));
-            }
+        if let Some(text) = rendered_calls.as_deref() {
+            windows.push(CanonicalWindow::new(
+                "tool_calls",
+                "tool_calls_offset",
+                text,
+                tool_calls_offset,
+                tool_calls_limit,
+            )?);
         }
         let mut out = header;
         out.push_str("mode=message\n");
-        out.push_str("record: ");
-        out.push_str(&quote_json(&Value::Object(record)));
-        out.push('\n');
-        footer(
-            &mut out,
-            &format!(
-                "canonical_index={index} message_id={} total_messages={total}",
-                stored.message_id
-            ),
+        let footer = format!(
+            "canonical_index={index} message_id={} total_messages={total}",
+            stored.message_id
         );
+        let byte_budget = MAX_OUTPUT_CHARS.saturating_sub(out.len() + footer.len() + 1);
+        let record = canonical_record_base(stored, index);
+        out.push_str(&canonical_message_line(record, &windows, byte_budget)?);
+        append_footer(&mut out, &footer);
         return Ok(out);
     }
 
@@ -1270,22 +1342,31 @@ fn render_canonical_search(
             matches.push((index, score, hits, field));
         }
         let matches_total = matches.len();
+        let match_offset = match_offset.unwrap_or(0);
+        if match_offset > matches_total {
+            return Err(format!(
+                "'match_offset' {match_offset} is out of range (query has {matches_total} matches)"
+            ));
+        }
         if options.order == SearchOrder::Recent {
             matches.sort_unstable_by_key(|(index, _, _, _)| std::cmp::Reverse(*index));
         } else {
             matches.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         }
-        let selected_len = matches.len().min(max_matches);
         let mut out = header;
         out.push_str(&format!(
-            "mode=search query={} match={} order={} total_matches={matches_total} shown_limit={max_matches}\n",
-            quote_json(&json!(query)),
+            "mode=search {} match={} order={} total_matches={matches_total} shown_limit={max_matches} match_offset={match_offset}\n",
+            canonical_filter_echo("query", query),
             options.match_mode.as_str(),
             options.order.as_str()
         ));
         let mut shown = 0usize;
         let mut output_truncated = false;
-        for (index, _score, _hits, field) in matches.into_iter().take(selected_len) {
+        // `from` filters canonical indices before ranking. Pagination must skip
+        // ranked matches instead, or later pages can never reach older hits.
+        for (index, _score, _hits, field) in
+            matches.into_iter().skip(match_offset).take(max_matches)
+        {
             let stored = &messages[index];
             let body = canonical_body_text(&stored.message);
             let content_text = canonical_search_text(&stored.message, &body);
@@ -1319,18 +1400,29 @@ fn render_canonical_search(
                     )),
                 );
             }
-            let line = format!("record: {}\n", quote_json(&Value::Object(record)));
-            if out.len() + line.len() + 700 > MAX_OUTPUT_CHARS {
+            let line = canonical_record_line(record);
+            if out.len() + line.len() + FOOTER_RESERVE_CHARS > MAX_OUTPUT_CHARS {
                 output_truncated = true;
                 break;
             }
             out.push_str(&line);
             shown += 1;
         }
-        footer(
+        if output_truncated && shown == 0 {
+            return Err("Canonical search record exceeds the output byte budget.".to_string());
+        }
+        // Only emitted records advance the offset; a byte-limited record is
+        // retried on the next page even if fewer than max_results were shown.
+        let next_match_offset = match_offset + shown;
+        let next_match_offset = if next_match_offset < matches_total {
+            next_match_offset.to_string()
+        } else {
+            "none".to_string()
+        };
+        append_footer(
             &mut out,
             &format!(
-                "shown={shown} total_matches={matches_total} scanned_from={lower_bound} canonical_total={total} output_truncated={output_truncated} message_id_lookup: use scope=canonical with canonical_index from a record"
+                "shown={shown} total_matches={matches_total} scanned_from={lower_bound} canonical_total={total} next_match_offset={next_match_offset} output_truncated={output_truncated} message_id_lookup: use scope=canonical with canonical_index from a record"
             ),
         );
         return Ok(out);
@@ -1374,10 +1466,13 @@ fn render_canonical_search(
             }
         }
     }
+    let role_label = role_filter.map_or_else(
+        || "role=any".to_string(),
+        |role| canonical_filter_echo("role", role),
+    );
     let mut out = header;
     out.push_str(&format!(
-        "mode=browse total_messages={total} page_limit={page_limit} role={}\n",
-        role_filter.map(|role| quote_json(&json!(role))).unwrap_or_else(|| "any".to_string())
+        "mode=browse total_messages={total} page_limit={page_limit} {role_label}\n",
     ));
     let mut shown = 0usize;
     let mut next_from = next_from;
@@ -1398,8 +1493,8 @@ fn render_canonical_search(
                 json!(canonical_preview(reasoning, CANONICAL_REASONING_PREVIEW_CHARS)),
             );
         }
-        let line = format!("record: {}\n", quote_json(&Value::Object(record)));
-        if out.len() + line.len() + 700 > MAX_OUTPUT_CHARS {
+        let line = canonical_record_line(record);
+        if out.len() + line.len() + FOOTER_RESERVE_CHARS > MAX_OUTPUT_CHARS {
             output_truncated = true;
             next_from = Some(*index);
             break;
@@ -1407,7 +1502,7 @@ fn render_canonical_search(
         out.push_str(&line);
         shown += 1;
     }
-    footer(
+    append_footer(
         &mut out,
         &format!(
             "shown={shown} total_messages={total} next_from={} output_truncated={output_truncated}",
@@ -4434,6 +4529,43 @@ mod canonical_history_tests {
             .collect()
     }
 
+    fn next_match_offset(output: &str) -> Option<usize> {
+        let value = output
+            .lines()
+            .last()
+            .unwrap()
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("next_match_offset="))
+            .expect("search footer must report ranked-result continuation");
+        (value != "none").then(|| value.parse().expect("numeric match offset"))
+    }
+
+    fn collect_search_pages(messages: &[StoredMessage], args: &Value) -> Vec<usize> {
+        let mut args = args.clone();
+        let mut offset = args["match_offset"].as_u64().unwrap_or(0) as usize;
+        let mut indices = Vec::new();
+        for _ in 0..=messages.len() {
+            args["match_offset"] = json!(offset);
+            let output = render_canonical_search(messages, "session-A", &args).unwrap();
+            assert!(output.len() <= MAX_OUTPUT_CHARS, "{} bytes", output.len());
+            let page = records(&output);
+            let next = next_match_offset(&output);
+            indices.extend(
+                page.iter()
+                    .map(|record| record["canonical_index"].as_u64().unwrap() as usize),
+            );
+            match next {
+                Some(next) => {
+                    assert!(!page.is_empty(), "continuation must make progress: {output}");
+                    assert_eq!(next, offset + page.len(), "{output}");
+                    offset = next;
+                }
+                None => return indices,
+            }
+        }
+        panic!("ranked-result pagination did not terminate");
+    }
+
     #[test]
     fn canonical_index_pages_body_and_reasoning_without_silent_truncation() {
         let messages = vec![
@@ -4516,6 +4648,69 @@ mod canonical_history_tests {
         let got = records(&out);
         assert!(got[0].get("reasoning").is_none());
         assert_eq!(got[0]["reasoning_chars"], 0);
+    }
+
+    #[test]
+    fn canonical_index_round_trips_multibyte_windows_within_output_budget() {
+        let body = "🦀🧪🌱<\n".repeat(820);
+        let reasoning = "🔎🍵🌙\u{1f}\\".repeat(820);
+        let mut message = stored(1, "assistant", &body, Some(&reasoning));
+        let calls = vec![ToolCall {
+            id: "call-1".to_string(),
+            tool_type: "function".to_string(),
+            function: FunctionCall {
+                name: "write_file".to_string(),
+                arguments: json!({"input": "🌍🦉".repeat(2050)}).to_string(),
+            },
+        }];
+        let serialized_calls = serde_json::to_string(&calls).unwrap();
+        message.message.tool_calls = Some(calls);
+        let mut fields = [
+            ("body", "content_offset", body, String::new()),
+            ("reasoning", "reasoning_offset", reasoning, String::new()),
+            (
+                "tool_calls",
+                "tool_calls_offset",
+                serialized_calls,
+                String::new(),
+            ),
+        ];
+        let messages = [message];
+        let mut args = json!({"scope": "canonical", "canonical_index": 0});
+        for page in 0..8 {
+            let out = render_canonical_search(&messages, "session-A", &args).unwrap();
+            let records = records(&out);
+            assert_eq!(records.len(), 1);
+            assert!(out.len() <= MAX_OUTPUT_CHARS, "{} bytes", out.len());
+            assert!(out.ends_with("total_messages=1\n"));
+            let record = &records[0];
+            let mut has_more = false;
+            for (key, parameter, expected, collected) in &mut fields {
+                let window = record[*key].as_str().unwrap();
+                let offset = args[*parameter].as_u64().unwrap_or(0);
+                let returned = window.chars().count() as u64;
+                let total = expected.chars().count() as u64;
+                let end = offset + returned;
+                let next = record[format!("next_{key}_offset").as_str()].as_u64();
+                assert_eq!(record[format!("{key}_offset").as_str()], offset);
+                assert_eq!(record[format!("{key}_returned_chars").as_str()], returned);
+                assert!(offset == total || returned > 0);
+                assert!(end <= total);
+                assert_eq!(next, (end < total).then_some(end));
+                if page == 0 {
+                    assert!(next.is_some(), "first page has no continuation for {key}");
+                }
+                args[*parameter] = json!(next.unwrap_or(total));
+                collected.push_str(window);
+                has_more |= next.is_some();
+            }
+            if !has_more {
+                break;
+            }
+        }
+        for (_, _, expected, collected) in fields {
+            assert_eq!(expected, collected);
+        }
     }
 
     #[test]
@@ -4682,8 +4877,143 @@ mod canonical_history_tests {
     }
 
     #[test]
+    fn canonical_search_pages_all_ranked_matches() {
+        let messages: Vec<_> = (0..40)
+            .map(|id| stored(id, "assistant", "needle", None))
+            .collect();
+        for order in ["recent", "relevance"] {
+            let args = json!({
+                "scope": "canonical",
+                "query": "needle",
+                "order": order,
+                "max_results": 30,
+            });
+            let first = render_canonical_search(&messages, "session-A", &args).unwrap();
+            let first_indices: Vec<_> = records(&first)
+                .iter()
+                .map(|record| record["canonical_index"].as_u64().unwrap() as usize)
+                .collect();
+            assert_eq!(first_indices, (10..40).rev().collect::<Vec<_>>(), "{order}");
+            assert_eq!(next_match_offset(&first), Some(30), "{first}");
+            assert!(first.contains("output_truncated=false"), "{first}");
+            assert_eq!(
+                collect_search_pages(&messages, &args),
+                (0..40).rev().collect::<Vec<_>>(),
+                "{order} must emit every match exactly once"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_search_pages_ranked_matches_with_filters() {
+        let messages = vec![
+            stored(0, "assistant", &"needle ".repeat(9), None),
+            stored(1, "assistant", "needle needle", None),
+            stored(2, "user", &"needle ".repeat(9), None),
+            stored(3, "assistant", "needle", Some("needle needle")),
+            stored(4, "assistant", "needle", None),
+            stored(5, "assistant", "needle needle", None),
+            stored(6, "assistant", "unrelated", Some("needle")),
+        ];
+        for (order, expected) in [
+            ("relevance", vec![3, 5, 1, 4, 6]),
+            ("recent", vec![6, 5, 4, 3, 1]),
+        ] {
+            assert_eq!(
+                collect_search_pages(
+                    &messages,
+                    &json!({
+                        "scope": "canonical",
+                        "query": "needle",
+                        "order": order,
+                        "from": 1,
+                        "role": "assistant",
+                        "max_results": 2,
+                    }),
+                ),
+                expected,
+                "{order} must retain scan/role filters, score order and index tie-breaking"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_search_validates_match_offsets_and_exhaustion() {
+        let messages = vec![
+            stored(0, "user", "needle", None),
+            stored(1, "assistant", "needle", None),
+        ];
+        let exhausted = render_canonical_search(
+            &messages,
+            "session-A",
+            &json!({"query": "needle", "match_offset": 2}),
+        )
+        .unwrap();
+        assert!(records(&exhausted).is_empty(), "{exhausted}");
+        assert_eq!(next_match_offset(&exhausted), None, "{exhausted}");
+        for offset in [json!(-1), json!("1"), json!(1.5), json!(3)] {
+            let error = render_canonical_search(
+                &messages,
+                "session-A",
+                &json!({"query": "needle", "match_offset": offset}),
+            )
+            .unwrap_err();
+            assert!(error.contains("'match_offset'"), "{error}");
+        }
+        for args in [
+            json!({"match_offset": 0}),
+            json!({"canonical_index": 0, "match_offset": 0}),
+        ] {
+            let error = render_canonical_search(&messages, "session-A", &args).unwrap_err();
+            assert!(error.contains("'match_offset' requires query"), "{error}");
+        }
+        for scope in ["all", "history", "tool_outputs"] {
+            let error = execute_search_overflow(&json!({
+                "scope": scope,
+                "query": "needle",
+                "match_offset": 0,
+            }))
+            .unwrap_err();
+            assert!(error.contains("requires scope='canonical'"), "{error}");
+        }
+        for history in [&messages[..], &[][..]] {
+            let empty = render_canonical_search(
+                history,
+                "session-A",
+                &json!({"query": "absent", "match_offset": 0}),
+            )
+            .unwrap();
+            assert!(records(&empty).is_empty(), "{empty}");
+            assert_eq!(next_match_offset(&empty), None, "{empty}");
+        }
+    }
+
+    #[test]
+    fn canonical_search_metadata_declares_ranked_match_paging() {
+        let metadata: Value =
+            serde_json::from_str(include_str!("../tool_descriptions/search_overflow.json")).unwrap();
+        let properties = &metadata["parameters"]["properties"];
+        assert_eq!(properties["match_offset"]["type"], "integer");
+        assert_eq!(properties["match_offset"]["minimum"], 0);
+        for text in [
+            metadata["first_use_guidance"].as_str().unwrap(),
+            properties["match_offset"]["description"].as_str().unwrap(),
+            properties["from"]["description"].as_str().unwrap(),
+        ] {
+            assert!(text.contains("next_match_offset"), "{text}");
+        }
+        assert!(
+            properties["from"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("next_from")
+        );
+    }
+
+    #[test]
     fn canonical_records_bound_and_page_large_tool_calls() {
-        let big_arguments = json!({"input": "x".repeat(60_000)}).to_string();
+        let payload = format!("{}{}", "😀".repeat(4_000), "x".repeat(56_000));
+        let big_arguments = json!({"input": payload}).to_string();
         let make_message = |message_id: i64| {
             let mut message = stored(message_id, "assistant", "", None);
             message.message.tool_calls = Some(vec![ToolCall {
@@ -4702,13 +5032,16 @@ mod canonical_history_tests {
         let browse = render_canonical_search(
             &messages,
             "session-A",
-            &json!({"scope": "canonical", "limit": 30}),
+            &json!({"scope": "canonical", "from": 0, "limit": 30}),
         )
         .unwrap();
         assert!(browse.len() <= MAX_OUTPUT_CHARS, "{} bytes", browse.len());
         let browse_records = records(&browse);
-        assert!(!browse_records.is_empty());
-        for record in &browse_records {
+        let next_from = browse_records.len();
+        assert!(next_from > 0 && next_from < messages.len());
+        assert!(browse.ends_with(&format!("next_from={next_from} output_truncated=true\n")));
+        for (index, record) in browse_records.iter().enumerate() {
+            assert_eq!(record["canonical_index"], index);
             assert_eq!(record["tool_calls_count"], 1);
             assert!(record["tool_calls_chars"].as_u64().unwrap() > 60_000);
             assert_eq!(record["tool_calls_truncated"], true);
@@ -4722,15 +5055,39 @@ mod canonical_history_tests {
                     <= CANONICAL_PREVIEW_CHARS
             );
         }
+        let next_page = render_canonical_search(
+            &messages,
+            "session-A",
+            &json!({"scope": "canonical", "from": next_from, "limit": 1}),
+        )
+        .unwrap();
+        assert_eq!(records(&next_page)[0]["canonical_index"], next_from);
 
         let searched = render_canonical_search(
             &messages,
             "session-A",
-            &json!({"scope": "canonical", "query": "apply_patch"}),
+            &json!({"scope": "canonical", "query": "apply_patch", "max_results": 30}),
         )
         .unwrap();
         assert!(searched.len() <= MAX_OUTPUT_CHARS, "{} bytes", searched.len());
-        assert!(!records(&searched).is_empty());
+        let search_shown = records(&searched).len();
+        assert!(search_shown > 0 && search_shown < messages.len());
+        assert!(searched.contains("output_truncated=true"));
+        assert_eq!(next_match_offset(&searched), Some(search_shown), "{searched}");
+        let mut search_indices: Vec<_> = records(&searched)
+            .iter()
+            .map(|record| record["canonical_index"].as_u64().unwrap() as usize)
+            .collect();
+        search_indices.extend(collect_search_pages(
+            &messages,
+            &json!({
+                "scope": "canonical",
+                "query": "apply_patch",
+                "max_results": 30,
+                "match_offset": search_shown,
+            }),
+        ));
+        assert_eq!(search_indices, (0..30).rev().collect::<Vec<_>>());
 
         // Direct canonical_index reads page serialized tool_calls with explicit offsets.
         let direct = render_canonical_search(
@@ -4766,6 +5123,49 @@ mod canonical_history_tests {
         assert_eq!(second["tool_calls_offset"], next);
         assert_eq!(second["tool_calls_returned_chars"], 50);
         assert_eq!(second["next_tool_calls_offset"], next + 50);
+    }
+
+    #[test]
+    fn canonical_page_bounds_labels_without_changing_filters() {
+        let role = "<".repeat(MAX_OUTPUT_CHARS);
+        let mut message = stored(1, &role, "needle", None);
+        message.message.tool_call_id = Some("🌱".repeat(MAX_OUTPUT_CHARS));
+        let messages = [message, stored(2, &format!("{role}other"), "needle", None)];
+
+        let browse = render_canonical_search(
+            &messages,
+            "session-A",
+            &json!({"scope": "canonical", "role": role}),
+        )
+        .unwrap();
+        assert!(browse.len() <= MAX_OUTPUT_CHARS);
+        assert!(browse.lines().any(|line| {
+            line.starts_with("mode=browse") && line.ends_with("role_truncated=true")
+        }));
+        let browsed = records(&browse);
+        assert_eq!(browsed.len(), 1);
+        assert_eq!(browsed[0]["canonical_index"], 0);
+        assert_eq!(browsed[0]["role_truncated"], true);
+        assert_eq!(browsed[0]["tool_call_id_truncated"], true);
+
+        let query = format!("{}needle", " ".repeat(MAX_OUTPUT_CHARS));
+        let search = render_canonical_search(
+            &messages,
+            "session-A",
+            &json!({"scope": "canonical", "role": role, "query": query}),
+        )
+        .unwrap();
+        assert!(search.len() <= MAX_OUTPUT_CHARS);
+        assert!(search.contains("query_truncated=true"));
+        let hits = records(&search);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["canonical_index"], 0);
+        assert!(
+            hits[0]["match_preview"]
+                .as_str()
+                .unwrap()
+                .starts_with("needle\n")
+        );
     }
 
     #[test]
@@ -8521,6 +8921,9 @@ mod search_overflow_tests {
     /// the version or query. Paths are unique per test, so parallel tests
     /// cannot pollute the count.
     fn scan_cache_entries_for(path: &Path) -> usize {
+        // Candidate paths use the canonical archive root, while TMPDIR may
+        // retain a symlinked parent spelling for the same regular fixture.
+        let path = path.canonicalize().unwrap();
         lock_scan_cache()
             .entries
             .keys()
@@ -8668,6 +9071,35 @@ mod search_overflow_tests {
         assert!(second.contains("new wording"), "{second}");
         assert!(!second.contains("old wording"), "{second}");
         assert!(second.contains("stable wording"), "{second}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_cache_entries_resolve_symlinked_parent_paths() {
+        use std::os::unix::fs::symlink;
+        let dir = make_temp_dir();
+        let aliases = make_temp_dir();
+        let archive = dir.join("archive");
+        let tools = archive.join("tool-overflow-compressed");
+        fs::create_dir_all(&tools).unwrap();
+        let path = tools.join("cached.txt");
+        fs::write(&path, "needle archived body\n").unwrap();
+        let parent = aliases.join("parent");
+        symlink(&dir, &parent).unwrap();
+        let alias_archive = parent.join("archive");
+        let alias_path = alias_archive.join("tool-overflow-compressed/cached.txt");
+
+        reset_regex_scans();
+        let first = run_overflow_search(&alias_archive, &params("needle")).unwrap();
+        assert!(first.contains("archived body"), "{first}");
+        assert_eq!(regex_scans(), 1);
+        assert_eq!(scan_cache_entries_for(&alias_path), 1);
+        assert_eq!(scan_cache_entries_for(&path.canonicalize().unwrap()), 1);
+        let second = run_overflow_search(&archive, &params("needle")).unwrap();
+        assert_eq!(regex_scans(), 1, "both root spellings must reuse the scan");
+        assert_eq!(second, first);
+        fs::remove_dir_all(aliases).unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 

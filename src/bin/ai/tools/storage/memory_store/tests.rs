@@ -941,6 +941,183 @@ fn apply_batch_update_deletes_across_rotation_archives() {
 }
 
 #[test]
+fn delete_by_id_and_batch_cover_legacy_backup_and_reject_blank_ids() {
+    let dir = std::env::temp_dir().join(format!("rt_mem_delete_scope_{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&dir).unwrap();
+    let current = dir.join("agent_memory.jsonl");
+    let archive = dir.join("agent_memory.jsonl.20260101000000");
+    let backup = dir.join("agent_memory.legacy-migrate-20260101000000.jsonl.bak");
+    let entry = |id: &str, category: &str, note: &str, ts: &str| AgentMemoryEntry {
+        id: Some(id.to_string()),
+        category: category.to_string(),
+        note: note.to_string(),
+        timestamp: ts.to_string(),
+        ..AgentMemoryEntry::default()
+    };
+    let blank_a = entry("   ", "memo", "blank id memo a", "2026-01-01T00:00:00Z");
+    let blank_b = entry("\t", "memo", "blank id memo b", "2026-01-01T00:00:01Z");
+    let keep = entry("keep", "memo", "kept memo", "2026-01-02T00:00:00Z");
+    MemoryStore::write_all_entries(
+        &current,
+        &[
+            entry("recat", "user_memory", "recategorized current", "2026-03-01T00:00:00Z"),
+            blank_a.clone(),
+            blank_b.clone(),
+            keep.clone(),
+        ],
+    )
+    .unwrap();
+    MemoryStore::write_all_entries(
+        &archive,
+        &[
+            entry("recat", "memo", "archived memo revision", "2026-01-15T00:00:00Z"),
+            keep.clone(),
+        ],
+    )
+    .unwrap();
+    MemoryStore::write_all_entries(
+        &backup,
+        &[
+            entry("recat", "memo", "legacy backup memo revision", "2026-01-10T00:00:00Z"),
+            keep.clone(),
+        ],
+    )
+    .unwrap();
+    let store = MemoryStore::for_tests_with_path(current.clone());
+
+    let current_before = fs::read(&current).unwrap();
+    let archive_before = fs::read(&archive).unwrap();
+    let backup_before = fs::read(&backup).unwrap();
+    assert_eq!(store.delete_by_id("  ").unwrap(), None);
+    assert_eq!(store.delete_by_id("").unwrap(), None);
+    let report = store.apply_batch_update(&[" ", "\t"], &[]).unwrap();
+    assert_eq!(
+        report,
+        MemoryBatchUpdateReport {
+            deleted: 0,
+            appended: 0
+        }
+    );
+    assert_eq!(fs::read(&current).unwrap(), current_before);
+    assert_eq!(fs::read(&archive).unwrap(), archive_before);
+    assert_eq!(fs::read(&backup).unwrap(), backup_before);
+
+    let deleted = store.delete_by_id(" recat ").unwrap().unwrap();
+    assert_eq!(deleted.id.as_deref(), Some("recat"));
+    let read_ids = |path: &std::path::Path| -> Vec<String> {
+        fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<AgentMemoryEntry>(line.trim()).ok())
+            .filter_map(|entry| entry.id)
+            .collect()
+    };
+    assert_eq!(
+        read_ids(&current),
+        vec!["   ".to_string(), "\t".to_string(), "keep".to_string()]
+    );
+    assert_eq!(read_ids(&archive), vec!["keep".to_string()]);
+    assert_eq!(read_ids(&backup), vec!["keep".to_string()]);
+
+    let batch_target = entry("batch_old", "user_memory", "batch current", "2026-03-02T00:00:00Z");
+    MemoryStore::write_all_entries(&current, &[batch_target, blank_a.clone(), blank_b.clone()]).unwrap();
+    MemoryStore::write_all_entries(
+        &backup,
+        &[
+            entry("batch_old", "memo", "batch legacy revision", "2026-01-20T00:00:00Z"),
+            keep.clone(),
+        ],
+    )
+    .unwrap();
+    let report = store.apply_batch_update(&[" batch_old "], &[]).unwrap();
+    assert_eq!(
+        report,
+        MemoryBatchUpdateReport {
+            deleted: 2,
+            appended: 0
+        }
+    );
+    assert_eq!(
+        read_ids(&current),
+        vec!["   ".to_string(), "\t".to_string()]
+    );
+    assert_eq!(read_ids(&backup), vec!["keep".to_string()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn consolidation_batch_rejects_concurrent_edits_before_any_rewrite() {
+    use rustc_hash::FxHashSet;
+
+    let dir = std::env::temp_dir().join(format!("rt_consolidate_{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let archive = path.with_extension("jsonl.20260101000000");
+    let store = MemoryStore::for_tests_with_path(path.clone());
+    let memo = |id: &str, note: &str| AgentMemoryEntry {
+        id: Some(id.to_string()),
+        note: note.to_string(),
+        category: "memo".to_string(),
+        timestamp: "2026-07-01T00:00:00Z".to_string(),
+        ..AgentMemoryEntry::default()
+    };
+    let a = memo("a", "Original A");
+    let b = memo("b", "Original B");
+    let mut archived_a = memo("a", "Older A");
+    archived_a.timestamp = "2026-01-01T00:00:00Z".to_string();
+    MemoryStore::write_all_entries(&path, &[a, b.clone()]).unwrap();
+    MemoryStore::write_all_entries(&archive, &[archived_a]).unwrap();
+    let snapshot = store.all_with_archives().unwrap();
+    let candidates = FxHashSet::from_iter(["a", "b"]);
+
+    // An edit lands while the model is working. Its timestamp is deliberately unchanged.
+    let edited = memo("a", "Concurrent edit A");
+    store
+        .with_lock(|| MemoryStore::write_all_entries(&path, &[edited.clone(), b]))
+        .unwrap();
+    let current_before_commit = fs::read(&path).unwrap();
+    let archive_before_commit = fs::read(&archive).unwrap();
+    let err = store
+        .apply_batch_update_if_unchanged(
+            &["a", "b"],
+            &[memo("merged", "Stale result")],
+            &snapshot,
+            &candidates,
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("entry a changed during consolidation"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), current_before_commit);
+    assert_eq!(fs::read(&archive).unwrap(), archive_before_commit);
+
+    // An unrelated append does not invalidate a plan rebuilt from the fresh snapshot.
+    let current = store.all_with_archives().unwrap();
+    let appended = memo("unrelated", "Another writer's memo");
+    store.append(&appended).unwrap();
+    let merged = memo("merged", "Fresh result");
+    let report = store
+        .apply_batch_update_if_unchanged(
+            &["a", "b"],
+            std::slice::from_ref(&merged),
+            &current,
+            &candidates,
+        )
+        .unwrap();
+    assert_eq!(
+        report,
+        MemoryBatchUpdateReport {
+            deleted: 3,
+            appended: 1
+        }
+    );
+    assert_eq!(store.all_with_archives().unwrap(), vec![appended, merged]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn legacy_rows_without_model_field_still_deserialize() {
     // Rows without `model` must still deserialize, and entries without a model
     // must omit that key when serialized.

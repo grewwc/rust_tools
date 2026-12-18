@@ -5074,6 +5074,7 @@ async fn history_tail_limit_matches_full_read_tail_and_total() {
 
     // The tail cut used to redact and serialize every row before a
     // `split_off`; the SQL window must return the same rows in the same order,
+    // extended back to the latest real user prompt when the tail cut has none,
     // and the header must keep describing the whole session.
     for limit in [0usize, 1, 2, 4, 5, 6, usize::MAX] {
         let (status, header, body) = history_view_response(
@@ -5085,7 +5086,20 @@ async fn history_tail_limit_matches_full_read_tail_and_total() {
         assert_eq!(status, StatusCode::OK, "limit {limit}");
         assert_eq!(header.as_deref(), Some("5"), "limit {limit}");
         let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
-        let start = full.len().saturating_sub(limit);
+        let tail_start = full.len().saturating_sub(limit);
+        // Synthetic user handoffs are not turn boundaries; the production tail
+        // cut extends only to a real user prompt.
+        let is_real_prompt = |row: &serde_json::Value| {
+            row["role"] == "user"
+                && row["reasoning_content"].as_str() != Some("runtime-origin:synthetic-user:v1")
+        };
+        let cut_is_promptless =
+            limit > 0 && !full[tail_start..].iter().any(is_real_prompt);
+        let start = if cut_is_promptless {
+            full.iter().rposition(is_real_prompt).unwrap_or(tail_start)
+        } else {
+            tail_start
+        };
         assert_eq!(rows, full[start..], "limit {limit}");
     }
 
@@ -5101,6 +5115,69 @@ async fn history_tail_limit_matches_full_read_tail_and_total() {
     assert_eq!(body, "[]");
 
     let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[tokio::test]
+async fn history_tail_extends_cut_turn_to_latest_real_prompt() {
+    use axum::http::StatusCode;
+    let state = lifecycle_test_state();
+    seed_rewind_session(
+        &state,
+        "long-turn",
+        &["user", "assistant", "tool", "tool", "tool", "tool"],
+    );
+    let (status, total, body) =
+        history_view_response(&state, "long-turn", history_view_query(Some(2), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total.as_deref(), Some("6"));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0]["role"], "user");
+    assert_eq!(rows[5]["role"], "tool");
+
+    seed_rewind_session(
+        &state,
+        "two-turns",
+        &["user", "assistant", "user", "tool", "tool", "tool"],
+    );
+    let (status, total, body) =
+        history_view_response(&state, "two-turns", history_view_query(Some(2), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total.as_deref(), Some("6"));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+    assert_eq!(rows.len(), 4, "only the latest turn is kept");
+    assert_eq!(rows[0]["role"], "user");
+    assert_eq!(rows[3]["role"], "tool");
+}
+
+#[tokio::test]
+async fn history_tail_does_not_treat_synthetic_user_as_turn_boundary() {
+    use axum::http::StatusCode;
+    let state = lifecycle_test_state();
+    seed_rewind_session(&state, "synthetic-tail", &["user", "assistant", "tool", "tool"]);
+    let store = SessionStore::new(&state.history_file);
+    let path = store.session_history_file("synthetic-tail");
+    let synthetic =
+        crate::ai::history::runtime_synthetic_user_message(serde_json::json!("runtime handoff"));
+    crate::ai::history::append_history_messages(&path, &[synthetic]).expect("seed synthetic");
+
+    let (status, total, body) = history_view_response(
+        &state,
+        "synthetic-tail",
+        history_view_query(Some(2), None, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(total.as_deref(), Some("5"));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&body).expect("rows");
+    // The two-row tail holds a tool row and the synthetic user handoff; neither
+    // is a real prompt, so the window extends back to the real user prompt.
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0]["role"], "user");
+    assert_ne!(
+        rows[0]["reasoning_content"],
+        "runtime-origin:synthetic-user:v1"
+    );
 }
 
 #[tokio::test]
@@ -7348,7 +7425,10 @@ fn serve_history_strips_bare_context_checkpoint_blocks() {
     assert_eq!(checkpoint_only["content"], "");
     let user = super::history::serve_stored_history_message(&stored("user", checkpoint, 12))
         .expect("user history serializes");
-    assert_eq!(user["content"], checkpoint, "only assistant prose is projected");
+    assert_eq!(
+        user["content"], checkpoint,
+        "only assistant prose is projected"
+    );
     let messages = vec![
         stored("user", "question", 1),
         stored("assistant", &answer, 9),

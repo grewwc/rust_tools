@@ -787,6 +787,7 @@ enum Failure {
     CommitFilesCursor,
     Unavailable(Unavailable),
     RepositoryUnavailable,
+    ScratchUnavailable(String),
     Git,
     Busy,
     Timeout,
@@ -804,8 +805,14 @@ fn require_session(store: &SessionStore, id: &str) -> Result<()> {
 }
 
 impl From<io::Error> for Failure {
-    fn from(_: io::Error) -> Self {
-        Self::Git
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::StorageFull {
+            Self::ScratchUnavailable(format!(
+                "temporary changes workspace could not be written: {error}"
+            ))
+        } else {
+            Self::Git
+        }
     }
 }
 
@@ -1084,6 +1091,13 @@ impl Failure {
                     REPOSITORY_UNAVAILABLE,
                 );
             }
+            Self::ScratchUnavailable(message) => {
+                return coded(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "changes_scratch_unavailable",
+                    &message,
+                );
+            }
             Self::Git => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "changes_unavailable",
@@ -1146,6 +1160,7 @@ struct Scope {
     navigation: Option<Navigation>,
     private: Vec<PathBuf>,
     sidecar_dir: PathBuf,
+    scratch_dir: PathBuf,
 }
 
 struct Navigation {
@@ -1197,6 +1212,7 @@ impl Scope {
         let directory = open_directory(&cwd).map_err(|_| Failure::Cwd)?;
         let history = std::path::absolute(&state.history_file)?;
         let sidecar_dir = history.parent().ok_or(Failure::Cwd)?.to_path_buf();
+        let scratch_dir = std::path::absolute(store.session_assets_dir(id).join("tmp"))?;
         let mut scope = Self {
             id: CURRENT_SCOPE.to_string(),
             resolved_cwd,
@@ -1207,6 +1223,7 @@ impl Scope {
             navigation: None,
             private: Vec::new(),
             sidecar_dir: sidecar_dir.canonicalize().unwrap_or(sidecar_dir),
+            scratch_dir,
         };
         scope.protect(store.sessions_root())?;
         scope.protect(&history)?;
@@ -1278,6 +1295,7 @@ impl Scope {
             navigation: None,
             private: self.private.clone(),
             sidecar_dir: self.sidecar_dir.clone(),
+            scratch_dir: self.scratch_dir.clone(),
         })
     }
 
@@ -1959,11 +1977,24 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(prefix: &str) -> io::Result<Self> {
-        let path = std::env::temp_dir()
+        Self::create(&std::env::temp_dir(), prefix)
+    }
+
+    fn create(base: &Path, prefix: &str) -> io::Result<Self> {
+        fs::create_dir_all(base)?;
+        let path = base
             .canonicalize()?
             .join(format!("{prefix}{}", Uuid::new_v4()));
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
+    }
+
+    fn changes(base: &Path) -> Result<Self> {
+        Self::create(base, SCRATCH_PREFIX).map_err(|error| {
+            Failure::ScratchUnavailable(format!(
+                "temporary changes workspace could not be created: {error}"
+            ))
+        })
     }
 
     fn file(&self, name: &str) -> io::Result<File> {
@@ -2274,8 +2305,8 @@ impl RepoLayout {
         command
     }
 
-    fn scratch(&self, git: Git, head: &[u8]) -> Result<Scratch> {
-        let scratch = Scratch::new(SCRATCH_PREFIX)?;
+    fn scratch(&self, git: Git, head: &[u8], base: &Path) -> Result<Scratch> {
+        let scratch = Scratch::changes(base)?;
         for dir in ["refs", "info"] {
             fs::create_dir(scratch.0.join(dir))?;
         }
@@ -2359,7 +2390,7 @@ impl Repo {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let scratch = layout.scratch(git, &head)?;
+        let scratch = layout.scratch(git, &head, &scope.scratch_dir)?;
         let mut index_budget = INDEX_LIMIT;
         copy_index(index, &scratch, "index", true, &mut index_budget)?;
         // Even rev-parse --shared-index-path freshens the original shared
@@ -3166,7 +3197,7 @@ impl ScopeRow {
         let snapshot = Snapshot::read(scope, layout, session_id, git)?;
         let files = snapshot.entries.len();
         git.remaining()?;
-        let branch = scope_branch(git, scope);
+        let branch = snapshot.branch.clone();
         // A missing date does not invalidate a successfully read inventory.
         let updated_at = if snapshot.repo.head.is_empty() {
             scope
@@ -4815,6 +4846,7 @@ struct CommitRepo<'a> {
     git: Git,
     layout: &'a RepoLayout,
     scratch: Scratch,
+    scratch_dir: PathBuf,
     branch: Option<String>,
     head: Option<String>,
     shallow: Vec<u8>,
@@ -4861,7 +4893,11 @@ impl<'a> CommitRepo<'a> {
         if reference != head_ref()? {
             return Err(Failure::Git);
         }
-        let scratch = layout.scratch(git, head.as_deref().unwrap_or_default().as_bytes())?;
+        let scratch = layout.scratch(
+            git,
+            head.as_deref().unwrap_or_default().as_bytes(),
+            &scope.scratch_dir,
+        )?;
         let shallow = read_shallow(layout)?;
         if !shallow.is_empty() {
             scratch.file("shallow")?.write_all(&shallow)?;
@@ -4870,6 +4906,7 @@ impl<'a> CommitRepo<'a> {
             git,
             layout,
             scratch,
+            scratch_dir: scope.scratch_dir.clone(),
             branch,
             head,
             shallow,
@@ -5723,7 +5760,7 @@ impl<'a> CommitDelta<'a> {
         }
         let mut clipped = false;
         if !same_blob {
-            let scratch = Scratch::new(SCRATCH_PREFIX)?;
+            let scratch = Scratch::changes(&repo.scratch_dir)?;
             let input = diff_hunks(
                 repo.git,
                 &scratch,
@@ -5858,6 +5895,7 @@ struct ListReply {
     source: &'static str,
     root_label: String,
     scope: ScopeInfo,
+    branch: Option<String>,
     git_available: bool,
     revision: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5878,6 +5916,7 @@ impl ListReply {
             source: "plain",
             root_label: info.label.clone(),
             scope: info,
+            branch: None,
             git_available: false,
             // Reserve the maximum response overhead before adding rows.
             revision: format!("{PLAIN_REVISION_PREFIX}{:064x}", 0),
@@ -6078,6 +6117,7 @@ struct DetailReply {
 struct Snapshot<'a> {
     scope: &'a Scope,
     repo: Repo,
+    branch: Option<String>,
     revision: String,
     entries: Vec<Entry>,
     comparison: Option<Comparison>,
@@ -6254,6 +6294,7 @@ impl<'a> Snapshot<'a> {
         Ok(Self {
             scope,
             repo,
+            branch: scope_branch(git, scope),
             revision: URL_SAFE_NO_PAD.encode(digest.finalize()),
             entries,
             comparison: None,
@@ -6468,7 +6509,7 @@ impl<'a> Snapshot<'a> {
         if before.text().is_none() || after.as_ref().is_some_and(|file| file.text().is_none()) {
             return Ok(LineStats::Binary);
         }
-        let scratch = Scratch::new(SCRATCH_PREFIX)?;
+        let scratch = Scratch::changes(&self.scope.scratch_dir)?;
         scratch.file("before")?.write_all(&before.bytes)?;
         let after_path = if let Some(after) = after {
             scratch.file("after")?.write_all(&after.bytes)?;
@@ -6550,6 +6591,7 @@ impl<'a> Snapshot<'a> {
             },
             root_label: scope.label.clone(),
             scope,
+            branch: self.branch.clone(),
             git_available: true,
             revision: self.revision.clone(),
             compare: self.comparison.clone(),

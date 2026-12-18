@@ -1324,8 +1324,7 @@ for (const replay of [false, true]) for (const phone of [false, true]) {
       progress: { ...running.progress, latest_activity: "command: cargo test --bin a example" } }]));
 
     const groups = [...box.querySelectorAll(".execution-group")];
-    const expectedRuns = phone ? [[...prefix, "spawn"], ["between", "wait", ...tail.slice(0, -1)]]
-      : [[...prefix, "spawn", "between", "wait", ...tail]];
+    const expectedRuns = [[...prefix, "spawn", "between", "wait", ...(phone ? tail.slice(0, -1) : tail)]];
     assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent),
       expectedRuns.map((run) => `Completed execution · ${run.length}`));
     assert.deepEqual(groups.map((group) => group.querySelector(".execution-items").children.map((node) => node.body.textContent)),
@@ -1346,6 +1345,140 @@ for (const replay of [false, true]) for (const phone of [false, true]) {
     assert.match(progress[0].summary.textContent, /subagents · 2 tasks · 1 active · command: /);
     assert.equal(records.at(-1).parentNode, box, "the latest card stays at the top level");
     assert.equal(phone ? records.at(-1).body.textContent : records.at(-1), phone ? tail.at(-1) : progress[0]);
+  });
+}
+
+function taskPollingRounds() {
+  const worker = structuredTask("polling-worker", 59000);
+  const round = (name, id, reasoning, tasks) => {
+    const call = { id, function: { name, arguments: "{}" } };
+    const tool = { id, ...call.function, phase: "finished", ok: true, output: id };
+    if (tasks) tool.task_report = { ...structuredSubagents(tasks).task_report, operation: name, snapshot: false };
+    const messages = [
+      { role: "assistant", content: "", reasoning_content: reasoning, tool_calls: [call] },
+      { role: "tool", tool_call_id: id, content: id, task_report: tool.task_report },
+    ];
+    return { tool, reasoning, messages };
+  };
+  const rounds = [
+    ...Array.from({ length: 4 }, (_, i) => round("execute_command", `setup-${i}`, "")),
+    round("task_wait", "wait-1", "", [worker]),
+    round("task_wait", "wait-2", "Poll again", [worker]),
+    round("task_status", "status", "Check progress", [worker]),
+    round("task_wait", "wait-3", "Wait again", [worker]),
+  ];
+  return { rounds, worker };
+}
+
+function emitTaskPollingRound(emit, { tool, reasoning }) {
+  if (reasoning) {
+    emit("thinking_start", {});
+    emit("thinking", { text: reasoning });
+    emit("thinking_done", { status: "completed" });
+  }
+  emit("tool", { id: tool.id, name: tool.name, phase: "started" });
+  emit("tool", tool);
+}
+
+for (const phone of [true, false]) {
+  for (const replay of [false, true]) for (const progressFirst of [true, false]) {
+    test(`repeated raw task polling shares one running execution group (phone=${phone}, replay=${replay}, progressFirst=${progressFirst})`, () => {
+      const h = replay ? replayHarness({ realThinking: true, phone }) : streamHarness({ realThinking: true, phone });
+      const box = replay ? h.view.box : h.box;
+      h.context.commitExecutionView();
+      const { rounds, worker } = taskPollingRounds();
+      const emit = h.emit;
+      if (progressFirst) emit("subagent_progress", structuredSubagents([worker]));
+      for (const round of rounds) emitTaskPollingRound(emit, round);
+
+      const groups = [...box.querySelectorAll(".execution-group")];
+      const visible = box.children.filter((card) => card.dataset.subagents !== "true" && card.querySelector("summary"));
+      assert.deepEqual(visible.map((card) => card.querySelector("summary").textContent), ["Completed execution · 10", "✓ task_wait · raw"]);
+      const items = groups[0].querySelector(".execution-items");
+      assert.deepEqual(items.children.map((card) => card.body.textContent), rounds.slice(0, -1).flatMap(({ tool, reasoning }) => [
+        ...(reasoning ? [reasoning] : []), `Arguments\n${tool.arguments}\n\n${tool.output}`,
+      ]).concat(rounds.at(-1).reasoning));
+      const records = executionRecords(box);
+      const raw = records.filter((card) => card.dataset.taskRawTool === "true");
+      assert.deepEqual(raw.map((card) => card.summary.textContent), [
+        "✓ task_wait · raw", "✓ task_wait · raw", "✓ task_status · raw", "✓ task_wait · raw",
+      ]);
+      assert.ok(raw.every((card) => card._taskResult.busy && card.dataset.running === "false"));
+      assert.equal(raw.at(-1).parentNode, box, "only the newest raw card remains outside the group");
+      const progress = records.find((card) => card.dataset.subagents === "true");
+      assert.equal(progress.parentNode, box);
+      assert.equal(progress.details.open, true);
+      assert.equal(progress.dataset.taskBusy, "true");
+      assert.match(replay ? box.querySelector(".pending").textContent : h.pending(), /^(?:◌ )?Processing… · /);
+    });
+  }
+
+  test(`repeated raw task polling shares one group across the history replay seam (phone=${phone})`, async () => {
+    const { rounds } = taskPollingRounds();
+    const prefix = rounds.slice(0, 6);
+    const messages = [{ role: "user", content: "Check the worker", message_id: 1 }, ...prefix.flatMap((round) => round.messages)];
+    const h = retainedHistoryHarness(messages, { phone }), { c, root } = h;
+    await c.loadHistory();
+    const group = root.querySelector(".execution-group"), items = group.querySelector(".execution-items");
+    assert.equal(items.children.length, 7);
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("thinking_start", { user_message: { message_id: 1 } }));
+      for (const round of rounds.slice(6)) {
+        const frames = [];
+        emitTaskPollingRound((kind, data) => frames.push(replaySeamFrame(kind, data)), round);
+        await h.frame(frames.join(""));
+      }
+      assert.deepEqual(root.querySelectorAll(".execution-group"), [group], "replay extends the stored group past active progress");
+      assert.equal(items.children.length, 10);
+      const raw = executionRecords(root).filter((card) => card.dataset.taskRawTool === "true");
+      assert.deepEqual(raw.map((card) => card.body.textContent), ["wait-1", "wait-2", "Arguments\n{}\n\nstatus", "Arguments\n{}\n\nwait-3"]);
+      assert.equal(raw.at(-1).parentNode, c.recoveredView.box);
+      assert.match(c.recoveredView.box.querySelector(".pending").textContent, /^Processing/);
+      messages.push(...rounds.slice(6).flatMap((round) => round.messages));
+      await c.loadHistory();
+      assert.deepEqual(root.querySelectorAll(".execution-group").map((node) => node.querySelector("summary").textContent),
+        ["Completed execution · 11"], "the stored results replace replayed cards in the same run");
+      const committedRaw = executionRecords(root).filter((card) => card.dataset.taskRawTool === "true");
+      assert.deepEqual(committedRaw.map((card) => card._historyToolCall?.id), ["wait-1", "wait-2", "status", "wait-3"]);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+    const cold = retainedHistoryHarness([messages[0], ...rounds.flatMap((round) => round.messages)], { phone });
+    await cold.c.loadHistory();
+    assert.deepEqual(cold.root.querySelectorAll(".execution-group").map((node) => node.querySelector("summary").textContent),
+      ["Completed execution · 11"], "cold history adds the final raw call beside its latest progress panel");
+    const progress = executionRecords(cold.root).find((card) => card.dataset.subagents === "true");
+    assert.equal(progress.dataset.taskBusy, "true");
+    assert.equal(progress.parentNode.classList.contains("execution-items"), false);
+  });
+
+  test(`repeated raw task polling retains the group on unchanged history refresh (phone=${phone})`, async () => {
+    const { rounds } = taskPollingRounds();
+    const messages = [
+      { role: "user", content: "Check the worker" },
+      ...rounds.slice(0, 6).flatMap((round) => round.messages),
+      { role: "tool", content: "Result after progress" },
+      { role: "tool", content: "Latest result" },
+    ];
+    const h = retainedHistoryHarness(messages, { phone }), { root, c } = h;
+    await c.loadHistory();
+
+    const group = root.querySelector(".execution-group");
+    const details = group.querySelector("details");
+    details.open = true;
+    const removeGroup = group.remove.bind(group);
+    let detached = false;
+    group.remove = () => { detached = true; removeGroup(); };
+    await c.loadHistory();
+
+    assert.equal(detached, false, "retained history keeps the open group mounted for its reader");
+    assert.equal(root.querySelector(".execution-group"), group);
+    assert.equal(details.open, true);
+    assert.deepEqual(root.querySelectorAll(".execution-group").map((node) => node.querySelector("summary").textContent),
+      ["Completed execution · 8"]);
   });
 }
 
@@ -6660,6 +6793,102 @@ for (const phone of [false, true]) {
     assert.ok(cards.every((card) => rendered.indexOf(card) < rendered.indexOf(row)),
       "a stored group must stay above the pending input even though the next canonical row follows it");
     assert.equal(row.nextElementSibling.querySelector(".msg.asst.md").textContent, "Command output");
+  });
+
+  test(`a recovery refresh keeps replay below its unacknowledged input (phone=${phone})`, async () => {
+    const messages = [...replaySeamMessages(), { role: "assistant", content: "Previous answer" }]
+      .map((message, index) => ({ ...message, message_id: index + 1 }));
+    const h = retainedHistoryHarness(messages, { phone }), { c, root } = h;
+    await c.loadHistory();
+    const prompt = { role: "user", content: "Fix and audit the result", message_id: messages.length + 1 };
+    const row = c.addUserBubble(prompt.content, undefined, root);
+    // The original stream obtained the input ID before history caught up.
+    row.dataset.messageId = String(prompt.message_id);
+    const previous = row.previousElementSibling;
+    c.pendingUserInputs.set("s", [{
+      row, prompt: prompt.content, settled: true, minIndex: messages.length, submittedIndex: messages.length,
+      afterHistoryKey: previous.dataset.canonicalIdentity, afterHistoryIndex: Number(previous.dataset.canonicalIndex),
+    }]);
+    const attaching = c.attachEvents();
+    try {
+      await h.settle();
+      const call = { id: "audit-read", function: { name: "read_file", arguments: "{}" } };
+      await h.frame(replaySeamFrame("tool", { id: call.id, name: call.function.name, phase: "finished", ok: true,
+        output: "Audit result", user_message: { message_id: prompt.message_id },
+      })
+        + replaySeamFrame("thinking", { text: "Reviewing the audit" }));
+      const { box } = c.recoveredView;
+      const status = box.querySelector(".msg.pending");
+      assert.equal(row.nextElementSibling, box);
+      await c.loadHistory();
+      assert.equal(row.nextElementSibling, box, "an unchanged history response keeps the input above replay");
+      assert.equal(status, box.lastElementChild);
+      assert.equal(status.hidden, false);
+      assert.match(status.textContent, /^Thinking…/);
+
+      messages.push(prompt, { role: "assistant", content: "", message_id: prompt.message_id + 1, tool_calls: [call] },
+        { role: "tool", content: "Audit result", message_id: prompt.message_id + 2, tool_call_id: call.id });
+      await c.loadHistory();
+      assert.equal(row.parentNode, null);
+      const rendered = descendants(root), inputs = root.querySelectorAll(".msg.user");
+      const cards = executionRecords(root).slice(-2);
+      assert.deepEqual(cards.map((node) => node.body.textContent), ["Audit result", "Reviewing the audit"]);
+      assert.ok(rendered.indexOf(inputs[1]) < rendered.indexOf(cards[0]));
+      assert.ok(rendered.indexOf(cards[1]) < rendered.indexOf(status));
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
+  });
+
+  test(`delayed replay stays ahead of its saved answer and yields status to the next prompt (phone=${phone})`, async () => {
+    const messages = replaySeamMessages().map((message, index) => ({ ...message, message_id: index + 1 }));
+    const h = retainedHistoryHarness(messages, { phone }), { c, root } = h;
+    await c.loadHistory();
+    const attaching = c.attachEvents();
+    const timeline = () => descendants(root).flatMap((node) => {
+      if (node.hidden) return [];
+      if (node.matches(".msg.pending")) return ["status"];
+      if (node.matches(".msg.user") || node.matches(".msg.asst.md") || node.matches(".msg.err")) return [node.textContent];
+      return node.body && !node.classList.contains("execution-group") ? [node.body.textContent] : [];
+    });
+    const previous = ["Previous prompt", "old-1", "old-2", "old-3", "Replay-only result", "Replay-only reasoning"];
+    try {
+      await h.settle();
+      await h.frame(replaySeamFrame("tool", {
+        id: "replay-only", name: "read_file", phase: "finished", ok: true, output: "Replay-only result",
+        user_message: { message_id: 1 },
+      }) + replaySeamFrame("thinking", { text: "Replay-only reasoning" }));
+      assert.deepEqual(timeline(), [...previous, "status"]);
+
+      const nextCall = { id: "next", function: { name: "read_file", arguments: "{}" } };
+      messages.push({ role: "assistant", message_id: 6, content: "Previous answer" },
+        { role: "user", message_id: 7, content: "Fix and audit the result" },
+        { role: "assistant", message_id: 8, content: "", tool_calls: [nextCall] },
+        { role: "tool", message_id: 9, content: "Next turn result", tool_call_id: nextCall.id });
+      const expected = [...previous, "Previous answer", "Fix and audit the result", "Next turn result"];
+      await c.loadHistory();
+      assert.deepEqual(timeline(), expected, "history can reach the next turn before replay sees its terminal frame");
+      await c.loadHistory();
+      assert.deepEqual(timeline(), expected, "an unchanged history response preserves both turn boundaries");
+      await h.frame(replaySeamFrame("replace", { text: "Previous answer", message_id: 6 }));
+      assert.deepEqual(timeline(), expected, "the moved replay still recognizes its persisted answer");
+
+      c.addMsg = (role, text, cls) => {
+        assert.equal(role, "err");
+        const node = c.document.createElement("div");
+        node.className = "msg " + cls;
+        node.textContent = text;
+        return root.appendChild(node);
+      };
+      await h.frame(replaySeamFrame("error", { error: "Previous turn failed after saving its answer" }));
+      await attaching;
+      assert.deepEqual(timeline(), [...previous.slice(0, 4), "Previous answer",
+        "Previous turn failed after saving its answer", "Fix and audit the result", "Next turn result"]);
+    } finally {
+      c.abortEvents();
+      await attaching;
+    }
   });
 }
 

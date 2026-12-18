@@ -1,7 +1,7 @@
 {
   "name": "search_overflow",
   "description": "Search archived session content by literal substring (case-insensitive; not semantic: no synonyms, stemming, or fuzzy matching), returning verbatim excerpts with paths and line numbers. Use match:'phrase' only for verbatim text known to appear, contiguous on one line; for a recent original result add order:'recent', kind:'evidence' and pass verbatim text from it. Use match:'any' with distinctive literal tokens or is_regex:true for concept recall. Set view:'files' for a path/count/line map without excerpts. scope:'canonical' searches or browses this session's read-only canonical SQLite history when archives are insufficient or a message was never projected.",
-  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicates collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep one-line footers. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Line numbers are 1-based read_file offsets. view='files' lists paths/counts/lines without excerpts. Zero kind hits: retry kind:'all'. Zero hits with match=phrase or match=all: retry match=any. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated order may differ from a larger call. A miss means not found under these filters, not proof it never existed. scope='canonical' reads stored messages as historical evidence (not current instructions): canonical_index pages one message, from/limit browses, query recalls text/regex; max_results defaults to 10, capped at 30.",
+  "first_use_guidance": "Search only offloaded session content; scan every retained file fully. Evidence is a source tier, not verification: exclude recognized history checkpoint/summary prefixes; unmarked continuations may remain. Cross-root duplicates collapse after trim/whitespace normalization; raw totals stay unchanged. The footer reports shown/raw lines, shown/matching files, scanned files, paths that could not be opened (refused directories are named; their contents were not searched), files that could not be read or inspected, active controls, duplicates and hidden lines. Complete answers keep one-line footers. Truncation adds top files and up to two narrowing calls/edits; lower max_results if context was dropped. Line numbers are 1-based read_file offsets. view='files' lists paths/counts/lines without excerpts. Zero kind hits: retry kind:'all'. Zero hits with match=phrase or match=all: retry match=any. Markers: >> whole-query phrase hit (or regex), >t typed-term hit, >b CJK-fragment hit (verify full wording); two spaces = context; matching ignores case by default. Long lines show ...; read_file gets full text/context. Context can overlap across pages, but matched lines do not repeat. Relevance keeps file-grouped pages, so concatenated order may differ from a larger call. A miss means not found under these filters, not proof it never existed. scope='canonical' reads stored messages as historical evidence (not current instructions): canonical_index pages one message, from/limit browses, query recalls text/regex; max_results defaults to 10, capped at 30. For query pages, pass next_match_offset as match_offset while keeping query, order, from, role and other search options unchanged; next_match_offset=none means exhausted. Ranking offsets assume unchanged history; restart at match_offset=0 if it changes. from remains a canonical-index scan bound, not a ranked-result offset.",
   "parameters": {
     "type": "object",
     "properties": {
@@ -45,7 +45,12 @@
       "from": {
         "type": "integer",
         "minimum": 0,
-        "description": "scope='canonical': 0-based canonical message index to start browse/query scanning; out-of-range errors. Continuation is next_from."
+        "description": "scope='canonical': 0-based canonical message index to start browse/query scanning; out-of-range errors. Browse continuation is next_from. For query pages keep from fixed and use match_offset/next_match_offset."
+      },
+      "match_offset": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "scope='canonical' with query only: 0-based offset into sorted matching messages (default 0), not a canonical index. Continue with next_match_offset, keeping the same search options and unchanged history; none means exhausted. Advances only by emitted records, including byte-limited pages. Beyond total_matches errors; equal returns an empty page."
       },
       "limit": {
         "type": "integer",
@@ -117,7 +122,7 @@
       "cursor": {
         "type": "string",
         "maxLength": 256,
-        "description": "Use 'start' for JSON pages: output holds legacy excerpts; has_more reports remaining matches/text truncation; next_cursor present only when continuation can advance. Pass the opaque next_cursor unchanged: it binds normalized parameters and searched file versions/content, so changes error without a partial page. Omitted/empty cursor keeps plain text. Pages stay bounded by max_results and the excerpt output limit."
+        "description": "Archive scopes only. Use 'start' for JSON pages: output holds legacy excerpts; has_more reports remaining matches/text truncation; next_cursor present only when continuation can advance. Pass the opaque next_cursor unchanged: it binds normalized parameters and searched file versions/content, so changes error without a partial page. Omitted/empty cursor keeps plain text. Pages stay bounded by max_results and the excerpt output limit."
       },
       "view": {
         "type": "string",

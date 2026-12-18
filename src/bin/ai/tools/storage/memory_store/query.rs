@@ -1,5 +1,6 @@
 use super::*;
 use crate::ai::knowledge::indexing::similarity;
+use crate::ai::tools::service::memory::normalized_memory_id;
 use crate::commonw::configw;
 use rustc_hash::FxHashSet;
 use std::collections::VecDeque;
@@ -23,7 +24,92 @@ impl MemoryStore {
                 appended: 0,
             });
         }
-        super::super::with_memory_file_lock(&self.path, || {
+        self.with_lock(|| self.apply_batch_update_while_locked(delete_ids, new_entries, true))
+    }
+
+    /// Delete/add in one locked batch while refusing to erase rows that match
+    /// `protected`, including archived copies of a protected ID. The predicate
+    /// runs under the canonical lock over the exact file set deletion rewrites.
+    /// Returns the skipped normalized IDs alongside the applied report.
+    pub(crate) fn apply_batch_update_guarded(
+        &self,
+        delete_ids: &[&str],
+        new_entries: &[AgentMemoryEntry],
+        protected: impl Fn(&AgentMemoryEntry) -> bool,
+    ) -> Result<(MemoryBatchUpdateReport, Vec<String>), String> {
+        if delete_ids.is_empty() && new_entries.is_empty() {
+            return Ok((
+                MemoryBatchUpdateReport {
+                    deleted: 0,
+                    appended: 0,
+                },
+                Vec::new(),
+            ));
+        }
+        self.with_lock(|| {
+            let protected_ids: FxHashSet<String> = self
+                .consolidation_snapshot_while_locked()?
+                .into_iter()
+                .filter(|entry| protected(entry))
+                .filter_map(|entry| normalized_memory_id(entry.id.as_deref()).map(str::to_string))
+                .collect();
+            let mut allowed: Vec<&str> = Vec::with_capacity(delete_ids.len());
+            let mut skipped: Vec<String> = Vec::new();
+            for raw in delete_ids {
+                match normalized_memory_id(Some(raw)) {
+                    Some(id) if protected_ids.contains(id) => {
+                        if !skipped.iter().any(|existing| existing == id) {
+                            skipped.push(id.to_string());
+                        }
+                    }
+                    _ => allowed.push(*raw),
+                }
+            }
+            let report = self.apply_batch_update_while_locked(&allowed, new_entries, true)?;
+            Ok((report, skipped))
+        })
+    }
+
+    /// Validate all plan inputs, including duplicates the plan relies on keeping.
+    /// Compare full rows and their multiplicities independently of archive order.
+    pub(crate) fn apply_batch_update_if_unchanged(
+        &self,
+        delete_ids: &[&str],
+        new_entries: &[AgentMemoryEntry],
+        snapshot: &[AgentMemoryEntry],
+        candidate_ids: &FxHashSet<&str>,
+    ) -> Result<MemoryBatchUpdateReport, String> {
+        self.with_lock(|| {
+            let current = self.consolidation_snapshot_while_locked()?;
+            let candidate_ids: FxHashSet<&str> = candidate_ids
+                .iter()
+                .copied()
+                .filter_map(|id| normalized_memory_id(Some(id)))
+                .collect();
+            let mut unmatched: FxHashMap<&str, Vec<&AgentMemoryEntry>> = FxHashMap::default();
+            for entry in &current {
+                if let Some(id) = normalized_memory_id(entry.id.as_deref())
+                    .filter(|id| candidate_ids.contains(id))
+                {
+                    unmatched.entry(id).or_default().push(entry);
+                }
+            }
+            let conflict = |id: &str| {
+                format!("Memory entry {id} changed during consolidation. Run --consolidate-knowledge again.")
+            };
+            for entry in snapshot {
+                if let Some(id) = normalized_memory_id(entry.id.as_deref())
+                    .filter(|id| candidate_ids.contains(id))
+                {
+                    let versions = unmatched.entry(id).or_default();
+                    let index = versions.iter().position(|current| *current == entry)
+                        .ok_or_else(|| conflict(id))?;
+                    versions.swap_remove(index);
+                }
+            }
+            if let Some((id, _)) = unmatched.into_iter().find(|(_, versions)| !versions.is_empty()) {
+                return Err(conflict(id));
+            }
             self.apply_batch_update_while_locked(delete_ids, new_entries, true)
         })
     }
@@ -35,20 +121,54 @@ impl MemoryStore {
         new_entries: &[AgentMemoryEntry],
         include_archives: bool,
     ) -> Result<MemoryBatchUpdateReport, String> {
-        let id_set: FxHashSet<&str> = delete_ids.iter().copied().collect();
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| format!("Failed to create memory dir: {err}"))?;
-        }
-        let mut paths = if id_set.is_empty() || !include_archives {
+        let id_set: FxHashSet<&str> = delete_ids
+            .iter()
+            .copied()
+            .filter_map(|id| normalized_memory_id(Some(id)))
+            .collect();
+        let paths = if id_set.is_empty() || !include_archives {
             vec![self.path.clone()]
         } else {
-            self.memory_files_to_scan_consolidate()?
+            self.memory_files_to_scan_for_delete()?
         };
-        if !paths.contains(&self.path) {
-            paths.insert(0, self.path.clone());
-        }
+        self.rewrite_entries_while_locked(paths, new_entries, |entry, _| {
+            normalized_memory_id(entry.id.as_deref()).is_some_and(|id| id_set.contains(id))
+        })
+    }
 
+    /// The caller has located the target in the current file and holds the lock.
+    pub(crate) fn delete_memo_revisions_while_locked(
+        &self,
+        target: &AgentMemoryEntry,
+    ) -> Result<(), String> {
+        let target_id = normalized_memory_id(target.id.as_deref());
+        let mut removed_current_legacy = false;
+        self.rewrite_entries_while_locked(
+            self.memory_files_to_scan_for_delete()?,
+            &[],
+            |entry, current| {
+                if let Some(id) = target_id {
+                    return normalized_memory_id(entry.id.as_deref()) == Some(id);
+                }
+                let matches = normalized_memory_id(entry.id.as_deref()).is_none()
+                    && entry.category == "memo"
+                    && entry.timestamp == target.timestamp
+                    && entry.note == target.note;
+                if current && matches {
+                    return !std::mem::replace(&mut removed_current_legacy, true);
+                }
+                matches
+            },
+        )?;
+        Ok(())
+    }
+
+    fn rewrite_entries_while_locked(
+        &self,
+        paths: Vec<PathBuf>,
+        new_entries: &[AgentMemoryEntry],
+        mut should_delete: impl FnMut(&AgentMemoryEntry, bool) -> bool,
+    ) -> Result<MemoryBatchUpdateReport, String> {
         let mut rewrites = Vec::new();
         let mut deleted_total = 0usize;
         for path in paths {
@@ -70,33 +190,39 @@ impl MemoryStore {
                 .transpose()
                 .map_err(|err| format!("Invalid UTF-8 in memory file {}: {err}", path.display()))?
                 .unwrap_or_default();
-            let mut kept = Vec::new();
+            let mut output = String::new();
             let mut deleted = 0usize;
-            for line in content
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-            {
-                if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line) {
-                    if entry.id.as_deref().is_some_and(|id| id_set.contains(id)) {
-                        deleted += 1;
-                    } else {
-                        kept.push(entry);
-                    }
+            for line in content.split_inclusive('\n') {
+                if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim())
+                    && should_delete(&entry, is_current)
+                {
+                    deleted += 1;
+                } else {
+                    output.push_str(line);
                 }
             }
-            if is_current {
-                kept.extend(new_entries.iter().cloned());
+            let append = is_current && !new_entries.is_empty();
+            if append {
+                if !output.is_empty() && !output.ends_with('\n') {
+                    output.push('\n');
+                }
+                for entry in new_entries {
+                    output.push_str(
+                        &serde_json::to_string(entry)
+                            .map_err(|err| format!("Failed to serialize memory entry: {err}"))?,
+                    );
+                    output.push('\n');
+                }
             }
-            if is_current || deleted > 0 {
+            if append || deleted > 0 {
                 deleted_total += deleted;
-                rewrites.push((path, original, kept));
+                rewrites.push((path, original, output));
             }
         }
 
         let mut committed: Vec<usize> = Vec::new();
-        for (path, _, entries) in &rewrites {
-            if let Err(commit_err) = Self::write_all_entries(path, entries) {
+        for (path, _, output) in &rewrites {
+            if let Err(commit_err) = atomic_write_file(path, output.as_bytes()) {
                 let mut rollback_errors = Vec::new();
                 for &index in committed.iter().rev() {
                     let (written_path, written_original, _) = &rewrites[index];
@@ -169,13 +295,15 @@ impl MemoryStore {
     }
 
     /// Collect archive files (rotated archives + optional legacy migration backups), returned in ascending mtime order.
-    fn collect_archive_files(
+    pub(super) fn collect_archive_files(
         &self,
         include_legacy_backups: bool,
     ) -> Result<Vec<(PathBuf, SystemTime)>, String> {
-        let Some(parent) = self.path.parent() else {
-            return Ok(Vec::new());
-        };
+        let parent = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
         let base = self
             .path
             .file_name()
@@ -194,7 +322,12 @@ impl MemoryStore {
         for entry in fs::read_dir(parent).map_err(|e| format!("{}", e))? {
             let entry = entry.map_err(|e| format!("{}", e))?;
             let file_name = entry.file_name().to_str().unwrap_or("").to_string();
-            let is_rotation_archive = file_name.starts_with(&archive_prefix);
+            let is_rotation_archive =
+                file_name
+                    .strip_prefix(&archive_prefix)
+                    .is_some_and(|suffix| {
+                        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+                    });
             // Legacy migration used to leave the original JSONL as
             // `agent_memory.legacy-migrate-<timestamp>.jsonl.bak`. It does not match
             // the current rotation naming `<base>.{timestamp}`; include it only when an explicit
@@ -212,7 +345,7 @@ impl MemoryStore {
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             archives.push((entry.path(), modified));
         }
-        archives.sort_by_key(|(_, modified)| *modified);
+        archives.sort_by(|(a, mtime_a), (b, mtime_b)| mtime_a.cmp(mtime_b).then_with(|| a.cmp(b)));
         Ok(archives)
     }
 
@@ -227,6 +360,42 @@ impl MemoryStore {
             .collect();
         files.push(self.path.clone());
         Ok(files)
+    }
+
+    /// Delete paths scan every rotated archive and legacy migration backup,
+    /// matching explicit archive retrieval. Consolidation admission keeps its
+    /// narrower `memory_files_to_scan_consolidate` scope.
+    fn memory_files_to_scan_for_delete(&self) -> Result<Vec<PathBuf>, String> {
+        self.memory_files_to_scan(true)
+    }
+
+    /// Preserve and validate every row that an ID-based consolidation can erase,
+    /// including legacy backups that are excluded from candidate admission.
+    pub(crate) fn consolidation_snapshot(&self) -> Result<Vec<AgentMemoryEntry>, String> {
+        self.with_lock(|| self.consolidation_snapshot_while_locked())
+    }
+
+    fn consolidation_snapshot_while_locked(&self) -> Result<Vec<AgentMemoryEntry>, String> {
+        let mut entries = Vec::new();
+        for path in self.memory_files_to_scan_for_delete()? {
+            let file = match fs::File::open(&path) {
+                Ok(file) => file,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to read memory file {}: {err}",
+                        path.display()
+                    ));
+                }
+            };
+            for line in BufReader::new(file).lines() {
+                let line = line.map_err(|err| format!("Failed to read memory file: {err}"))?;
+                if let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) {
+                    entries.push(entry);
+                }
+            }
+        }
+        Ok(entries)
     }
 
     pub(crate) fn entries_by_category(
@@ -261,7 +430,11 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
 
-        let mut window: VecDeque<AgentMemoryEntry> = VecDeque::new();
+        // Select identity revisions across all categories before filtering or
+        // limiting: recategorization must not resurrect an archived memo.
+        let mut entries: Vec<(usize, AgentMemoryEntry)> = Vec::new();
+        let mut by_id: FxHashMap<String, usize> = FxHashMap::default();
+        let mut ordinal = 0usize;
         for path in files()? {
             if !path.exists() {
                 continue;
@@ -278,19 +451,30 @@ impl MemoryStore {
                 let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line) else {
                     continue;
                 };
-                if entry.category != category {
-                    continue;
+                ordinal += 1;
+                if let Some(id) = normalized_memory_id(entry.id.as_deref()) {
+                    if let Some(&index) = by_id.get(id) {
+                        if entries[index].1.timestamp <= entry.timestamp {
+                            // Later scanned rows (especially the current file)
+                            // win equal timestamps, matching update selection.
+                            entries[index] = (ordinal, entry);
+                        }
+                        continue;
+                    }
+                    by_id.insert(id.to_string(), entries.len());
                 }
-                window.push_back(entry);
-                if window.len() > limit {
-                    window.pop_front();
-                }
+                // Blank IDs remain independent legacy records.
+                entries.push((ordinal, entry));
             }
         }
 
-        let mut entries: Vec<AgentMemoryEntry> = window.into_iter().collect();
-        entries.reverse();
-        Ok(entries)
+        entries.retain(|(_, entry)| entry.category == category);
+        entries.sort_by(|a, b| b.0.cmp(&a.0));
+        Ok(entries
+            .into_iter()
+            .take(limit)
+            .map(|(_, entry)| entry)
+            .collect())
     }
 
     pub(crate) fn search(

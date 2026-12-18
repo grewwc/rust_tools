@@ -132,15 +132,21 @@ pub(super) fn normalize_reasoning_content_replay_for_request(
     task_boundary: Option<usize>,
     messages: &mut [Message],
 ) {
-    let thinking_with_tools = thinking_with_tools
-        && models::request_protocol_dialect(model, endpoint)
-            == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
-    let policy = models::reasoning_replay_policy_for_request(model, request_model, endpoint);
+    let chat_completions = models::request_protocol_dialect(model, endpoint)
+        == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
+    let (policy, recent_tool_rounds_only) = reasoning_projection_policy_from_parts(
+        models::reasoning_content_replay_enabled(model),
+        models::model_adapter(model),
+        request_model,
+        endpoint,
+        chat_completions,
+    );
     project_reasoning_content(
         model,
         models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
         policy,
-        thinking_with_tools,
+        recent_tool_rounds_only,
+        thinking_with_tools && chat_completions,
         task_boundary,
         messages,
     );
@@ -175,26 +181,46 @@ pub(super) fn normalize_reasoning_content_replay_from_parts(
     thinking_with_tools: bool,
     messages: &mut [Message],
 ) {
-    let defaults = thinking_dialect_for(adapter_kind, request_model, endpoint).replay_defaults();
     let chat_completions =
         crate::ai::request_protocol::RequestProtocolDialect::infer_from_endpoint(endpoint)
             == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
-    let policy =
-        models::reasoning_replay_policy_from_parts(exact_replay, defaults, chat_completions);
+    let (policy, recent_tool_rounds_only) = reasoning_projection_policy_from_parts(
+        exact_replay,
+        adapter_kind,
+        request_model,
+        endpoint,
+        chat_completions,
+    );
     project_reasoning_content(
         model_tag,
         models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
         policy,
-        thinking_with_tools,
+        recent_tool_rounds_only,
+        thinking_with_tools && chat_completions,
         last_real_user_index(messages),
         messages,
     );
+}
+
+fn reasoning_projection_policy_from_parts(
+    exact_replay: bool,
+    adapter_kind: ApiProvider,
+    request_model: &str,
+    endpoint: &str,
+    chat_completions: bool,
+) -> (models::ReasoningReplayPolicy, bool) {
+    let defaults = thinking_dialect_for(adapter_kind, request_model, endpoint).replay_defaults();
+    let recent_tool_rounds_only = chat_completions && defaults.recent_tool_rounds_only;
+    let policy =
+        models::reasoning_replay_policy_from_parts(exact_replay, defaults, chat_completions);
+    (policy, recent_tool_rounds_only)
 }
 
 fn project_reasoning_content(
     model_tag: &str,
     route: Option<&str>,
     policy: models::ReasoningReplayPolicy,
+    recent_tool_rounds_only: bool,
     thinking_with_tools: bool,
     task_boundary: Option<usize>,
     messages: &mut [Message],
@@ -223,10 +249,7 @@ fn project_reasoning_content(
             None => true,
             Some(boundary) if position <= boundary => false,
             Some(_) if !has_tool_calls => !answer_replayed,
-            // Continuation protocols without an empty echo need every
-            // replayable tool round in the current task.
-            Some(_) if !policy.empty_reasoning_echo => true,
-            Some(_) => recent_tool_rounds > 0,
+            Some(_) => !recent_tool_rounds_only || recent_tool_rounds > 0,
         };
         let reasoning = message
             .reasoning_content
@@ -281,6 +304,7 @@ fn answer_reasoning_echo_requires_replay_eligibility() {
                 answer_replay_with_thinking_and_tools: answer_replay,
                 empty_reasoning_echo: empty_echo,
             },
+            false,
             true,
             None,
             &mut messages,
@@ -349,6 +373,7 @@ fn reasoning_replay_scope_forgets_completed_tasks_and_older_tool_rounds() {
             empty_reasoning_echo: true,
         },
         true,
+        true,
         task_boundary,
         &mut messages,
     );
@@ -378,10 +403,10 @@ fn reasoning_replay_scope_forgets_completed_tasks_and_older_tool_rounds() {
 #[test]
 fn reasoning_replay_window_ignores_tool_rounds_without_replayable_reasoning() {
     use crate::ai::history::compress::encode_route_bound_reasoning;
+    use crate::ai::provider::OPENCODE_DEFAULT_ENDPOINT;
     use crate::ai::types::{FunctionCall, ToolCall};
 
-    let model = "synthetic-model";
-    let route = "synthetic-route";
+    let model = "synthetic-deepseek";
     let tool_round = |round: usize, reasoning: Option<String>| Message {
         tool_calls: Some(vec![ToolCall {
             id: format!("call_{round}"),
@@ -394,32 +419,47 @@ fn reasoning_replay_window_ignores_tool_rounds_without_replayable_reasoning() {
         reasoning_content: reasoning,
         ..Message::text("assistant", "tool narration")
     };
-    for newer_reasoning in [
-        None,
-        Some(String::new()),
-        Some("unattributed reasoning".to_string()),
-        Some(encode_route_bound_reasoning(
-            model,
-            "other-route",
+    for (adapter, endpoint, empty_reasoning_echo, recent_tool_rounds_only) in [
+        (ApiProvider::OpenCode, OPENCODE_DEFAULT_ENDPOINT, true, true),
+        (
+            ApiProvider::Compatible,
+            "https://api.deepseek.com/chat/completions",
             true,
-            "other route's reasoning",
-        )),
-        Some(encode_route_bound_reasoning(
-            "other-model",
-            route,
-            true,
-            "other model's reasoning",
-        )),
-        Some(encode_route_bound_reasoning(model, route, true, "")),
+            false,
+        ),
+        (
+            ApiProvider::Compatible,
+            "https://example.com/v1/chat/completions",
+            false,
+            false,
+        ),
     ] {
-        for empty_reasoning_echo in [true, false] {
+        let route = models::plaintext_reasoning_route(model, endpoint).unwrap();
+        for newer_reasoning in [
+            None,
+            Some(String::new()),
+            Some("unattributed reasoning".to_string()),
+            Some(encode_route_bound_reasoning(
+                model,
+                "other-route",
+                true,
+                "other route's reasoning",
+            )),
+            Some(encode_route_bound_reasoning(
+                "other-model",
+                &route,
+                true,
+                "other model's reasoning",
+            )),
+            Some(encode_route_bound_reasoning(model, &route, true, "")),
+        ] {
             let mut messages = vec![Message::text("user", "current task")];
             messages.extend((0..=KEEP_RECENT_TOOL_CALL_REASONING).map(|round| {
                 tool_round(
                     round,
                     Some(encode_route_bound_reasoning(
                         model,
-                        route,
+                        &route,
                         true,
                         &format!("reasoning {round}"),
                     )),
@@ -429,22 +469,19 @@ fn reasoning_replay_window_ignores_tool_rounds_without_replayable_reasoning() {
                 KEEP_RECENT_TOOL_CALL_REASONING + 1,
                 newer_reasoning.clone(),
             ));
-            project_reasoning_content(
+            normalize_reasoning_content_replay_from_parts(
                 model,
-                Some(route),
-                models::ReasoningReplayPolicy {
-                    tool_call_replay: models::ToolCallReplayMode::Always,
-                    answer_replay_with_thinking_and_tools: true,
-                    empty_reasoning_echo,
-                },
                 true,
-                Some(0),
+                adapter,
+                model,
+                endpoint,
+                true,
                 &mut messages,
             );
 
             let wire = serde_json::to_value(&messages).unwrap();
             for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
-                let expected = if empty_reasoning_echo && round == 0 {
+                let expected = if recent_tool_rounds_only && round == 0 {
                     String::new()
                 } else {
                     format!("reasoning {round}")
@@ -452,7 +489,7 @@ fn reasoning_replay_window_ignores_tool_rounds_without_replayable_reasoning() {
                 assert_eq!(
                     wire[round + 1]["reasoning_content"],
                     expected,
-                    "empty echo: {empty_reasoning_echo}, newer reasoning: {newer_reasoning:?}"
+                    "endpoint: {endpoint}, newer reasoning: {newer_reasoning:?}"
                 );
                 assert_eq!(
                     wire[round + 1]["tool_calls"][0]["id"],

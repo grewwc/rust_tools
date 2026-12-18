@@ -36,12 +36,23 @@ fn armed_demuxer_splits_leaked_reasoning_from_visible_content() {
     let mut current_history = String::new();
 
     // The chain of thought arrives across multiple content chunks, with `</think>` split at a chunk boundary.
-    for payload in [
-        r#"{"choices":[{"delta":{"content":"Let me consolidate. "}}]}"#,
-        r#"{"choices":[{"delta":{"content":"I have enough evidence.</thi"}}]}"#,
-        r#"{"choices":[{"delta":{"content":"nk>## 结论\n不是 bug。"}}]}"#,
+    for (payload, delivers_answer) in [
+        (
+            r#"{"choices":[{"delta":{"content":"Let me consolidate. "}}]}"#,
+            false,
+        ),
+        (
+            r#"{"choices":[{"delta":{"content":"I have enough evidence.</thi"}}]}"#,
+            false,
+        ),
+        (
+            r#"{"choices":[{"delta":{"content":"nk>## 结论\n不是 bug。"}}]}"#,
+            true,
+        ),
     ] {
-        process_stream_payload(
+        let reasoning_before = state.content.reasoning_activity_milli_tokens();
+        let assistant_len_before = state.content.assistant_text.len();
+        let outcome = process_stream_payload(
             &mut app,
             &mut current_history,
             &markers,
@@ -51,6 +62,24 @@ fn armed_demuxer_splits_leaked_reasoning_from_visible_content() {
             payload,
         )
         .unwrap();
+        let reasoning_milli = state.content.reasoning_activity_milli_tokens();
+        let deliverable = note_deliverable_progress(&mut state, assistant_len_before, 0);
+        assert_eq!(deliverable, delivers_answer);
+        assert_eq!(outcome.non_reasoning_progress, delivers_answer);
+        assert_eq!(
+            should_extend_watchdog(
+                outcome.meaningful_progress,
+                outcome.non_reasoning_progress,
+                deliverable,
+                reasoning_milli > reasoning_before,
+                assistant_len_before,
+                state.content.assistant_text.len(),
+                false,
+                reasoning_milli,
+                Duration::from_secs(30),
+            ),
+            delivers_answer,
+        );
     }
 
     // The real answer after `</think>` is the only visible body; the chain of thought must not leak into assistant_text.
@@ -73,6 +102,7 @@ fn demuxer_buffered_content_counts_as_stream_progress() {
     state.content.content_think_demuxer.arm();
     let mut app = test_app();
     let mut current_history = String::new();
+    let reasoning_before = state.content.reasoning_activity_milli_tokens();
 
     let outcome = process_stream_payload(
         &mut app,
@@ -88,6 +118,94 @@ fn demuxer_buffered_content_counts_as_stream_progress() {
     assert!(outcome.meaningful_progress);
     assert!(state.content.assistant_text.is_empty());
     assert!(state.content.reasoning_text.is_empty());
+
+    let reasoning_activity = state.content.reasoning_activity_milli_tokens() - reasoning_before;
+    let extends_watchdog = |elapsed| {
+        should_extend_watchdog(
+            outcome.meaningful_progress,
+            outcome.non_reasoning_progress,
+            false,
+            reasoning_activity > 0,
+            0,
+            state.content.assistant_text.len(),
+            false,
+            reasoning_activity,
+            elapsed,
+        )
+    };
+    assert!(!extends_watchdog(Duration::from_secs(30)));
+    assert!(extends_watchdog(Duration::from_secs(1)));
+    assert!(!outcome.non_reasoning_progress);
+}
+
+#[test]
+fn mirrored_cjk_trickle_does_not_extend_watchdog() {
+    let markers = StreamMarkers::new();
+    let mut state = StreamProcessingState::new();
+    state.content.content_think_demuxer.arm();
+    let mut app = test_app();
+    let mut current_history = String::new();
+
+    for (index, text) in ["思", "思", "考"].into_iter().enumerate() {
+        let payload = format!(
+            r#"{{"choices":[{{"delta":{{"content":"{text}","reasoning_content":"{text}"}}}}]}}"#
+        );
+        let before = state.content.reasoning_activity_milli_tokens();
+        let outcome = process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &payload,
+        )
+        .unwrap();
+        let activity = state.content.reasoning_activity_milli_tokens();
+        assert!(!should_extend_watchdog(
+            outcome.meaningful_progress,
+            outcome.non_reasoning_progress,
+            false,
+            activity > before,
+            0,
+            state.content.assistant_text.len(),
+            false,
+            activity,
+            Duration::from_millis(1_500 * (index as u64 + 1)),
+        ));
+        assert_eq!(activity - before, 1_000);
+    }
+}
+
+#[test]
+fn demuxer_split_close_tag_does_not_add_reasoning_activity() {
+    let markers = StreamMarkers::new();
+    let mut state = StreamProcessingState::new();
+    state.content.content_think_demuxer.arm();
+    let mut app = test_app();
+    let mut current_history = String::new();
+
+    for (payload, has_new_reasoning) in [
+        (r#"{"choices":[{"delta":{"content":"思考"}}]}"#, true),
+        (r#"{"choices":[{"delta":{"content":"</thi"}}]}"#, false),
+        (r#"{"choices":[{"delta":{"content":"nk>"}}]}"#, false),
+    ] {
+        let outcome = process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            payload,
+        )
+        .unwrap();
+        assert_eq!(outcome.meaningful_progress, has_new_reasoning);
+        assert!(!outcome.non_reasoning_progress);
+        assert_eq!(state.content.reasoning_activity_milli_tokens(), 2_000);
+    }
+    assert_eq!(state.content.reasoning_text, "思考");
+    assert!(state.content.assistant_text.is_empty());
 }
 
 #[test]
@@ -114,6 +232,136 @@ fn demuxer_flush_without_close_tag_commits_visible_content() {
 
     assert_eq!(result.assistant_text, "visible fallback without close");
     assert_eq!(current_history, "visible fallback without close");
+}
+
+#[test]
+fn demuxer_mirrored_unclosed_reasoning_stays_out_of_body() {
+    let markers = StreamMarkers::new();
+    let mut state = StreamProcessingState::new();
+    state.content.content_think_demuxer.arm();
+    let mut app = test_app();
+    let mut current_history = String::new();
+
+    for text in ["思", "思", "考"] {
+        let payload = serde_json::json!({
+            "choices": [{"delta": {"content": text, "reasoning_content": text}}]
+        })
+        .to_string();
+        process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &payload,
+        )
+        .unwrap();
+    }
+    assert_eq!(state.content.reasoning_text, "思思考");
+    assert_eq!(state.content.reasoning_activity_milli_tokens(), 3_000);
+    assert!(state.content.assistant_text.is_empty());
+    let result = finalize_stream_response(&mut app, &mut current_history, &markers, state).unwrap();
+    assert_eq!(result.reasoning_text, "思思考");
+    assert!(result.assistant_text.is_empty());
+    assert!(current_history.is_empty());
+}
+
+#[test]
+fn demuxer_mirrored_reasoning_close_does_not_duplicate_history() {
+    let markers = StreamMarkers::new();
+    let mut state = StreamProcessingState::new();
+    state.content.content_think_demuxer.arm();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    for payload in [
+        r#"{"choices":[{"delta":{"content":"思","reasoning_content":"思"}}]}"#,
+        r#"{"choices":[{"delta":{"content":"考</think>answer","reasoning_content":"考"}}]}"#,
+    ] {
+        process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            payload,
+        )
+        .unwrap();
+    }
+    assert_eq!(state.content.reasoning_text, "思考");
+    assert_eq!(state.content.reasoning_activity_milli_tokens(), 2_000);
+    assert_eq!(state.content.assistant_text, "answer");
+    assert_eq!(current_history, "answer");
+}
+
+#[test]
+fn demuxer_distinct_reasoning_and_capture_count_separately() {
+    let markers = StreamMarkers::new();
+    let mut state = StreamProcessingState::new();
+    state.content.content_think_demuxer.arm();
+    let mut app = test_app();
+    process_stream_payload(
+        &mut app,
+        &mut String::new(),
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        r#"{"choices":[{"delta":{"content":"甲","reasoning_content":"乙"}}]}"#,
+    )
+    .unwrap();
+    assert_eq!(state.content.reasoning_text, "乙");
+    assert_eq!(state.content.reasoning_activity_milli_tokens(), 2_000);
+}
+
+#[test]
+fn demuxer_fallback_strips_self_note_before_body_commit() {
+    for text in [
+        "before<meta:self_note></meta:self_note>after",
+        "before<meta:self_note>private</meta:self_note>after",
+        "before<meta:self_note>private",
+    ] {
+        let markers = StreamMarkers::new();
+        let mut state = StreamProcessingState::new();
+        state.content.content_think_demuxer.arm();
+        let mut app = test_app();
+        let mut current_history = String::new();
+        let payload = serde_json::json!({"choices": [{"delta": {"content": text}}]}).to_string();
+        process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &payload,
+        )
+        .unwrap();
+        let result =
+            finalize_stream_response(&mut app, &mut current_history, &markers, state).unwrap();
+        let expected = if text.ends_with("private") {
+            "before"
+        } else {
+            "beforeafter"
+        };
+        assert_eq!(result.assistant_text, expected);
+        assert_eq!(current_history, expected);
+        assert!(!result.assistant_text.contains("meta:self_note"));
+        assert!(!result.assistant_text.contains("private"));
+    }
+}
+
+#[test]
+fn demuxer_cancelled_fallback_strips_self_note() {
+    let mut state = StreamProcessingState::new();
+    state.content.content_think_demuxer.arm();
+    state
+        .content
+        .content_think_demuxer
+        .push("before<meta:self_note>private</meta:self_note>after");
+    let result = cancelled_stream_result(&mut state);
+    assert_eq!(result.assistant_text, "beforeafter");
 }
 
 #[test]
@@ -208,6 +456,7 @@ fn output_text_snapshot_can_finish_a_partially_streamed_demux_capture() {
     )
     .unwrap();
     assert!(state.content.assistant_text.is_empty());
+    let buffered_activity = state.content.reasoning_activity_milli_tokens();
 
     let snapshot = process_stream_payload(
         &mut app,
@@ -224,6 +473,10 @@ fn output_text_snapshot_can_finish_a_partially_streamed_demux_capture() {
     assert_eq!(state.content.assistant_text, "answer");
     assert_eq!(current_history, "answer");
     assert_eq!(state.content.reasoning_text, "reasoning");
+    assert_eq!(
+        state.content.reasoning_activity_milli_tokens(),
+        buffered_activity
+    );
 }
 
 #[test]

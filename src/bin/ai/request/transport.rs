@@ -1761,13 +1761,15 @@ mod budget_tests {
 
             let wire = reasoning_wire(&app, &model, &messages);
             assert!(wire.to_string().contains("Today's date is 2026-12-17."));
-            for label in ["completed_tool", "completed_answer", "active_0"] {
+            for label in ["completed_tool", "completed_answer"] {
                 assert_eq!(
                     reasoning_wire_message(&wire, label)["reasoning_content"],
                     ""
                 );
             }
-            for round in 1..=KEEP_RECENT_TOOL_CALL_REASONING {
+            // The official DeepSeek API needs verbatim reasoning from every
+            // tool round in the current task, including rounds past the window.
+            for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
                 let label = format!("active_{round}");
                 assert_eq!(
                     reasoning_wire_message(&wire, &label)["reasoning_content"],

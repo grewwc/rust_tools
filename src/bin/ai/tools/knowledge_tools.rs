@@ -540,6 +540,12 @@ fn execute_consolidation(args: &Value) -> Result<String, String> {
             for v in source_ids {
                 let Some(sid) = v.as_str() else { continue };
                 if let Some(src) = originals.get(sid) {
+                    if consolidation_protected(src) {
+                        report.push_str(&format!(
+                            "   ⚠️ source_ids references protected entry (kept): {sid}\n"
+                        ));
+                        continue;
+                    }
                     let trimmed = src.note.trim();
                     if !trimmed.is_empty() {
                         preserved_originals.push(format_preserved_source(src, trimmed));
@@ -577,8 +583,18 @@ fn execute_consolidation(args: &Value) -> Result<String, String> {
     }
 
     let id_refs: Vec<&str> = delete_ids.iter().map(String::as_str).collect();
-    let (deleted_count, saved_count) = match store.apply_batch_update(&id_refs, &new_entries) {
-        Ok(result) => {
+    let (deleted_count, saved_count) = match store.apply_batch_update_guarded(
+        &id_refs,
+        &new_entries,
+        consolidation_protected,
+    ) {
+        Ok((result, skipped_protected)) => {
+            if !skipped_protected.is_empty() {
+                report.push_str(&format!(
+                    "   ⚠️ Skipped protected entries (priority >= 200 or verified distilled): {}\n",
+                    skipped_protected.join(", ")
+                ));
+            }
             if preserved_count > 0 {
                 report.push_str(&format!(
                     "   Appended note text from {preserved_count} source entr{} (surrounding whitespace trimmed)\n",
@@ -604,6 +620,13 @@ fn execute_consolidation(args: &Value) -> Result<String, String> {
     }
 
     Ok(report)
+}
+
+/// Model-driven consolidation must not erase verified distilled provenance or
+/// priority-protected rows; explicit deletion uses `knowledge_forget` instead.
+fn consolidation_protected(entry: &AgentMemoryEntry) -> bool {
+    entry.priority.unwrap_or(100) >= 200
+        || crate::ai::knowledge::distilled::active_distilled_metadata(entry).is_some()
 }
 
 inventory::submit!(ToolRegistration {
@@ -1174,6 +1197,84 @@ mod tests {
             .find(|line| line.contains("id: mem_src_2"))
             .unwrap();
         assert!(!src2_header.contains("model:"));
+
+        cleanup_memory_artifacts(&path);
+        unsafe {
+            std::env::remove_var("RUST_TOOLS_MEMORY_FILE");
+        }
+    }
+
+    #[test]
+    fn test_execute_consolidation_skips_protected_and_distilled_entries() {
+        use crate::ai::knowledge::distilled::{
+            DISTILLED_SCHEMA, DistilledEvidence, DistilledMetadata, digest, entry_content_digest,
+        };
+        let _guard = env_lock_guard();
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("rt_knowledge_consolidate_protected_{ts}.jsonl"));
+        unsafe {
+            std::env::set_var("RUST_TOOLS_MEMORY_FILE", &path);
+        }
+
+        let mut priority_protected = test_entry("user_memory", "keep protected priority");
+        priority_protected.id = Some("mem_priority".to_string());
+        priority_protected.priority = Some(200);
+        let mut distilled = test_entry("project_memory", "verified decision");
+        distilled.id = Some("mem_distilled".to_string());
+        distilled.priority = Some(150);
+        distilled.distilled = Some(DistilledMetadata {
+            schema: DISTILLED_SCHEMA,
+            scope: "/project".to_string(),
+            revision: 1,
+            topic_key: "build".to_string(),
+            verified: true,
+            content_digest: entry_content_digest(&distilled),
+            evidence: vec![DistilledEvidence {
+                source_digest: digest("source-1"),
+                message_id: "message-1".to_string(),
+                role: "user".to_string(),
+                quote: "verified decision".to_string(),
+                text_digest: digest("verified decision"),
+            }],
+            source_digests: vec![digest("source-1")],
+            previous_revisions: Vec::new(),
+        });
+        let mut ordinary = test_entry("user_memory", "obsolete note");
+        ordinary.id = Some("mem_plain".to_string());
+        write_entries(&path, &[priority_protected, distilled, ordinary]);
+
+        let report = execute_consolidation(&serde_json::json!({
+            "delete_ids": ["mem_priority", "mem_distilled", "mem_plain"],
+            "save_entries": [{
+                "content": "merged summary",
+                "category": "user_memory",
+                "source_ids": ["mem_distilled"]
+            }]
+        }))
+        .unwrap();
+
+        assert!(report.contains("Skipped protected entries"));
+        assert!(report.contains("mem_priority"));
+        assert!(report.contains("mem_distilled"));
+        assert!(report.contains("Deleted: 1 entries"));
+
+        let entries = read_entries(&path);
+        let ids: Vec<&str> = entries
+            .iter()
+            .filter_map(|entry| entry.id.as_deref())
+            .collect();
+        assert!(ids.contains(&"mem_priority"));
+        assert!(ids.contains(&"mem_distilled"));
+        assert!(!ids.contains(&"mem_plain"));
+        let saved = entries
+            .iter()
+            .find(|entry| entry.note == "merged summary")
+            .unwrap();
+        assert!(!saved.note.contains("verified decision"));
 
         cleanup_memory_artifacts(&path);
         unsafe {

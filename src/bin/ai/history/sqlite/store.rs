@@ -14,13 +14,13 @@ use super::super::types::{
     Message, ROLE_INTERNAL_NOTE, StoredMessage, WAKE_NOTE_DEDUP_SCAN,
     parse_still_waiting_wake_identity,
 };
-use aios_kernel::flock::with_session_state_lock;
 use super::{
     connection::open_history_db,
     migrations::init_history_schema,
     outcomes::{drop_ambiguous_tool_execution_outcomes, prune_orphan_tool_execution_outcomes},
     revision::{bump_history_revision, invalidate_context_snapshot, touch_session_activity},
 };
+use aios_kernel::flock::with_session_state_lock;
 
 /// The canonical lineage and physical snapshot epoch used to fence writes.
 /// Ordinary canonical appends leave both counters unchanged.
@@ -463,7 +463,10 @@ pub(in crate::ai) fn read_stored_messages_sqlite(
 
 /// Read the last `limit` canonical rows together with the full row count.
 /// Equivalent to `read_stored_messages_sqlite(path, 0)` followed by a tail
-/// `split_off`, without decoding the rows the caller would discard.
+/// `split_off`, without decoding the rows the caller would discard. A cut tail
+/// is extended back to the latest real user prompt so a long tool-heavy turn
+/// still exposes the question it answers; the returned rows remain a
+/// contiguous suffix of canonical history.
 pub(in crate::ai) fn read_stored_messages_tail_sqlite(
     path: &Path,
     limit: usize,
@@ -492,11 +495,26 @@ pub(in crate::ai) fn read_stored_messages_tail_sqlite(
         )
         .optional()
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let rows = match first_kept_id {
+    let mut rows = match first_kept_id {
         Some(id) => read_stored_where(&tx, "id >= ?1", &[id], false)?,
         None => read_stored_where(&tx, "id > ?1", &[0], false)?,
     };
-    Ok((total.max(0) as usize, rows))
+    let total = total.max(0) as usize;
+    if !rows.is_empty()
+        && rows.len() < total
+        && !rows.iter().any(|stored| {
+            stored.message.role == "user"
+                && !super::super::is_runtime_synthetic_user_message(&stored.message)
+        })
+    {
+        let boundary = read_stored_where_until(&tx, "role = 'user'", &[], true, |stored| {
+            !super::super::is_runtime_synthetic_user_message(&stored.message)
+        })?;
+        if let Some(boundary) = boundary.first() {
+            rows = read_stored_where(&tx, "id >= ?1", &[boundary.message_id], false)?;
+        }
+    }
+    Ok((total, rows))
 }
 
 /// Read the latest real user turn from canonical history, excluding older turns.
@@ -612,6 +630,55 @@ mod tail_read_tests {
             let actual: Vec<_> = tail.iter().map(shape).collect();
             assert_eq!(actual, expected, "limit {limit}");
         }
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[test]
+    fn tail_read_extends_cut_turn_to_latest_real_user_prompt() {
+        let temp = std::env::temp_dir().join(format!("tail-prompt-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("history.sqlite");
+        let message = |role: &str, text: &str| Message {
+            role: role.into(),
+            content: serde_json::Value::String(text.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        append_history_sqlite(
+            &path,
+            vec![
+                message("user", "real question"),
+                message("assistant", "working"),
+                message("tool", "step one"),
+                crate::ai::history::runtime_synthetic_user_message(serde_json::json!(
+                    "delegated result"
+                )),
+                message("assistant", "step two"),
+                message("tool", "step three"),
+            ],
+        )
+        .unwrap();
+
+        let (total, tail) = read_stored_messages_tail_sqlite(&path, 2).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(tail.len(), 6);
+        assert_eq!(tail[0].message.content.as_str(), Some("real question"));
+        let (_, tail) = read_stored_messages_tail_sqlite(&path, 1).unwrap();
+        assert_eq!(tail.len(), 6);
+
+        append_history_sqlite(
+            &path,
+            vec![
+                message("user", "newer question"),
+                message("tool", "newer step"),
+            ],
+        )
+        .unwrap();
+        let (total, tail) = read_stored_messages_tail_sqlite(&path, 1).unwrap();
+        assert_eq!(total, 8);
+        assert_eq!(tail.len(), 2);
+        assert_eq!(tail[0].message.content.as_str(), Some("newer question"));
         let _ = std::fs::remove_dir_all(temp);
     }
 }

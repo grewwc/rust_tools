@@ -883,6 +883,26 @@ async fn changes_compare_rejects_invalid_branches_without_writes() {
 }
 
 #[tokio::test]
+async fn changes_list_reports_branch_and_detached_head() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "content\n");
+    fixture.commit();
+    fixture.session("one", fixture.repo.clone());
+    let branch = String::from_utf8(Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["symbolic-ref", "--short", "HEAD"],
+    ))
+    .unwrap();
+    let (list, _) = fixture.list("one").await;
+    assert_eq!(list["branch"], branch.trim());
+
+    fixture.git(&["checkout", "--quiet", "--detach"]);
+    let (list, _) = fixture.list("one").await;
+    assert!(list["branch"].is_null(), "{list}");
+}
+
+#[tokio::test]
 async fn changes_compare_branch_tip_changes_and_deletion_are_stale() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "branch content\n");
@@ -1554,6 +1574,45 @@ fn changes_navigation_requires_both_pinned_directory_identities() {
     )
     .unwrap();
     assert!(matches!(scope.verify_directory(), Err(Failure::Stale)));
+}
+
+#[tokio::test]
+async fn changes_scratch_uses_session_assets_and_reports_unavailable_storage() {
+    let fixture = Fixture::without_repository();
+    fixture.file("note.txt", "content\n");
+    fixture.session("one", fixture.repo.clone());
+    let store = SessionStore::new(&fixture.state.history_file);
+    let scope = Scope::new(&fixture.state, &store, "one", CwdPolicy::Effective).unwrap();
+    assert_eq!(
+        scope.scratch_dir,
+        store.session_assets_dir("one").join("tmp")
+    );
+    let scratch = Scratch::changes(&scope.scratch_dir).unwrap();
+    let path = scratch.0.clone();
+    assert!(path.starts_with(&scope.scratch_dir));
+    drop(scratch);
+    assert!(!path.exists());
+
+    let blocked = fixture.scratch.0.join("blocked-temp");
+    fs::write(&blocked, b"not a directory").unwrap();
+    let failure = match Scratch::changes(&blocked) {
+        Ok(scratch) => panic!("unexpected scratch directory: {}", scratch.0.display()),
+        Err(failure) => failure,
+    };
+    let Failure::ScratchUnavailable(message) = &failure else {
+        panic!("expected scratch failure, got {failure:?}");
+    };
+    let message = message.clone();
+    assert!(
+        message.contains("temporary changes workspace could not be created"),
+        "{message}"
+    );
+    let response = failure.response(false);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "changes_scratch_unavailable");
+    assert_eq!(body["error"], message);
 }
 
 #[tokio::test]

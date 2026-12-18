@@ -207,8 +207,8 @@ fn reasoning_activity_rate_meets_floor(milli_tokens: u64, elapsed: Duration) -> 
 /// Whether one processed stream step should extend the idle watchdog.
 ///
 /// Deliverable progress and provider control/non-reasoning progress refresh the timer
-/// immediately (as before). A step whose only progress is hidden reasoning (rendered
-/// reasoning-text deltas or captured reasoning items) refreshes only when the estimated
+/// immediately. A step whose only progress is hidden reasoning (buffered or emitted
+/// reasoning text or captured reasoning items) refreshes only when the estimated
 /// reasoning activity since the previous refresh meets the minimum token rate, so a
 /// healthy slow-thinking stream keeps running while a token every 30s does not keep
 /// the attempt parked.
@@ -232,9 +232,10 @@ fn should_extend_watchdog(
     if !progressed {
         return false;
     }
-    let reasoning_only = reasoning_progress && !deliverable_progress && !non_reasoning_progress;
-    !reasoning_only
-        || reasoning_activity_rate_meets_floor(reasoning_milli_since_refresh, since_refresh)
+    non_reasoning_progress
+        || deliverable_progress
+        || (reasoning_progress
+            && reasoning_activity_rate_meets_floor(reasoning_milli_since_refresh, since_refresh))
 }
 
 fn initial_stream_processing_state(app: &App) -> StreamProcessingState {
@@ -279,9 +280,8 @@ pub(super) async fn stream_response(
             candidate: candidate.to_string(),
             buffered_terminal_output: String::new(),
         });
-    // Reasoners with a prefilled `thinking` template inline their chain in the content channel and only close with a dangling
-    // `response`, never producing reasoning_content. Arm the splitter for such models to pull leaked
-    // reasoning back into reasoning, so the chain is not dumped into visible body together with the final answer.
+    // A prefilled <think> template inlines reasoning in the content channel up to
+    // a dangling </think>. Arm the splitter to separate that reasoning from the answer.
     if models::reasoning_in_content_enabled(&app.current_model) {
         state.content.content_think_demuxer.arm();
     }
@@ -329,11 +329,8 @@ pub(super) async fn stream_response(
             &mut last_tool_arg_bytes,
             now,
         );
-        tool_args_absolute_open_at = update_tool_args_absolute_open_at(
-            &state.content,
-            tool_args_absolute_open_at,
-            now,
-        );
+        tool_args_absolute_open_at =
+            update_tool_args_absolute_open_at(&state.content, tool_args_absolute_open_at, now);
         let tool_args_stall_timeout = if tool_args_stream_stalled(
             tool_args_open_at,
             now,
@@ -418,6 +415,8 @@ pub(super) async fn stream_response(
         let reasoning_milli_now = state.content.reasoning_activity_milli_tokens();
         let reasoning_progress = reasoning_milli_now > reasoning_activity_milli;
         reasoning_activity_milli = reasoning_milli_now;
+        // Deduplication or visible fallback can retire provisional reasoning activity.
+        reasoning_milli_at_refresh = reasoning_milli_at_refresh.min(reasoning_milli_now);
 
         match step {
             StreamChunkStep::Continue {
@@ -607,9 +606,30 @@ fn cancelled_stream_result(state: &mut StreamProcessingState) -> StreamResult {
     // it observes its response delimiter. Ctrl+C must not discard that received
     // prefix merely because the delimiter never arrived.
     let (residual_reasoning, residual_content) = state.content.content_think_demuxer.flush();
+    let residual_reasoning = unseen_suffix(&state.content.reasoning_text, &residual_reasoning);
     state.content.reasoning_text.push_str(&residual_reasoning);
-    state.content.assistant_text.push_str(&residual_content);
     state.content.count_reasoning_delta(&residual_reasoning);
+    let mut events = Vec::new();
+    let markers = StreamMarkers::new();
+    push_text_with_hidden_meta(
+        &mut events,
+        residual_content,
+        false,
+        markers.hidden_begin,
+        markers.hidden_end,
+        &mut state.content.hidden_meta_parse,
+    );
+    flush_hidden_meta(
+        &mut events,
+        markers.hidden_begin,
+        markers.hidden_end,
+        &mut state.content.hidden_meta_parse,
+    );
+    for event in events {
+        if let StreamTextEvent::AppendContent(text) = event {
+            state.content.assistant_text.push_str(&text);
+        }
+    }
 
     if runtime_ctx::terminal_output_enabled() {
         let _ = clear_waiting_hint(state);
@@ -722,7 +742,8 @@ async fn process_pending_tail(
         if !state.framing.sse_event_data.trim().is_empty() {
             let assistant_len_before = state.content.assistant_text.len();
             let tool_arg_bytes_before = total_tool_arg_bytes(&state.content);
-            let should_stop = flush_sse_event(app, current_history, markers, state, adapter)?.should_stop;
+            let should_stop =
+                flush_sse_event(app, current_history, markers, state, adapter)?.should_stop;
             if note_deliverable_progress(state, assistant_len_before, tool_arg_bytes_before) {
                 *attempt_progress = true;
             }
@@ -820,20 +841,27 @@ fn finalize_stream_response(
         markers,
         &mut state,
         String::new(),
-        true,
+        false,
     )?;
 
-    // Flush whatever the inline `response` splitter still holds. Still capturing means `response` never arrived:
-    // under withhold the whole buffer safely falls back as **content** (better to degrade to "thinking leaked into body"
-    // than to lose the visible answer). Always empty for models that never arm the splitter.
+    // Only an unconfirmed capture falls back to body. Mirrored independent
+    // reasoning confirms the prefix and keeps it private even without </think>.
     let (residual_reasoning, residual_content) = state.content.content_think_demuxer.flush();
+    let residual_reasoning = unseen_suffix(&state.content.reasoning_text, &residual_reasoning);
     if !residual_reasoning.is_empty() {
         state.content.reasoning_text.push_str(&residual_reasoning);
         state.content.count_reasoning_delta(&residual_reasoning);
     }
-    if !residual_content.is_empty() {
-        commit_visible_content(app, current_history, markers, &mut state, residual_content)?;
-    }
+    // Demux fallback bypasses incremental extraction, so it must pass through
+    // the same hidden-meta parser before any history or live-body publication.
+    commit_hidden_meta_tail(
+        app,
+        current_history,
+        markers,
+        &mut state,
+        residual_content,
+        true,
+    )?;
 
     if render_terminal {
         // Residue must still go through the dedup/fold/style pipeline; it cannot be written straight to the terminal.
@@ -923,6 +951,25 @@ fn finalize_stream_response(
         }
     }
 
+    // DeepSeek-compatible gateways can continue hidden reasoning on the content
+    // channel after a short `reasoning_content` prefix. When the provider's own
+    // usage says those tokens were reasoning (see
+    // `StreamContentState::reports_body_as_reasoning`), file them back under
+    // reasoning: persisting them as the answer would replay reasoning as an
+    // answer on the next turn and reinforce the leak.
+    let mut body_reported_as_reasoning = false;
+    if let Some((_, _, completion, reasoning)) = usage_snapshot {
+        if state
+            .content
+            .reports_body_as_reasoning(completion, reasoning)
+        {
+            body_reported_as_reasoning = true;
+            let leaked = std::mem::take(&mut state.content.assistant_text);
+            state.content.reasoning_text.push_str(&leaked);
+            state.content.count_reasoning_delta(&leaked);
+        }
+    }
+
     let degenerate_repetition = state
         .content
         .finish_reason_value
@@ -1005,6 +1052,17 @@ fn finalize_stream_response(
             &state.content.response_server_text,
         );
     let outcome = if response_server_mismatch {
+        StreamOutcome::Truncated
+    } else {
+        outcome
+    };
+    // The demoted body was the only visible text: without tool calls there is
+    // nothing left to deliver, so let the turn retry with the corrected history
+    // instead of completing on an empty answer.
+    let outcome = if body_reported_as_reasoning
+        && outcome == StreamOutcome::Completed
+        && tool_calls.is_empty()
+    {
         StreamOutcome::Truncated
     } else {
         outcome
@@ -1992,7 +2050,6 @@ fn process_stream_payload(
     // increments: compute unseen suffixes from the **raw content-channel text before demux**. Deduping only by
     // assistant_text fails once demux is closed: a re-sent `reasoning`answer` prefix no longer matches the visible
     // `answer` body, and reasoning would leak into the body again.
-    let mut content_channel_progress = false;
     if let Some(choice) = chunk.choices.first_mut()
         && !choice.delta.content.is_empty()
     {
@@ -2005,36 +2062,45 @@ fn process_stream_payload(
                 .content
                 .content_replay_text
                 .push_str(&choice.delta.content);
-            content_channel_progress = true;
         }
     }
 
-    // Prefilled `thinking` template splitting: such reasoners write the chain into the content channel and only close with a dangling
-    // `response`. While capturing, withhold — content is buffered in the splitter and not emitted to any channel
-    // incrementally until `response` arrives, when the whole prefix is attributed at once to delta.reasoning_content (reusing
-    // the existing thinking fold & accumulation paths) and the body stays in content. If `response` never arrives,
-    // flush falls back the whole segment as content safely. Models that never arm it pass through with zero impact. Snapshots (.done)
-    // were deduped above on the raw content channel, so only unseen suffixes enter the stateful splitter and nothing is
-    // double-counted. content_channel_progress refreshes the idle timer, so a long withheld chain is not misjudged as
-    // first-packet/idle timeout.
+    // The prefilled <think> template buffers content until </think>. The buffered
+    // prefix contributes only to reasoning activity. Mirror accounting never
+    // rewrites the independent reasoning channel.
+    let reasoning_milli_before = state.content.reasoning_activity_milli_tokens();
     if let Some(choice) = chunk.choices.first_mut()
-        && !choice.delta.content.is_empty()
+        && (!choice.delta.content.is_empty() || !choice.delta.reasoning_content.is_empty())
         // Passthrough (initial state and after CLOSE_TAG) hands content through
         // unchanged: skip the demuxer push to avoid its full-chunk to_string copy.
         && !state.content.content_think_demuxer.is_passthrough()
     {
         state.content.mark_reasoning_started();
-        let (reasoning, content) = state
-            .content
-            .content_think_demuxer
-            .push(&choice.delta.content);
+        let independent_reasoning = match merge_mode {
+            StreamEventMergeMode::Append => choice.delta.reasoning_content.clone(),
+            StreamEventMergeMode::AppendMissingSuffix => unseen_suffix(
+                &state.content.reasoning_text,
+                &choice.delta.reasoning_content,
+            ),
+        };
+        let (reasoning, content) = state.content.content_think_demuxer.push_with_reasoning(
+            &choice.delta.content,
+            &state.content.reasoning_text,
+            &independent_reasoning,
+        );
         choice.delta.content = content;
         if !reasoning.is_empty() {
-            // Consistent with existing semantics: reasoning_content can concatenate with prior reasoning fragments.
+            // Only the generated demux prefix is deduped against reasoning
+            // already retained from the independent provider channel.
+            let reasoning = unseen_suffix(&state.content.reasoning_text, &reasoning);
             choice.delta.reasoning_content =
                 merge_reasoning_fragments(&choice.delta.reasoning_content, &reasoning);
         }
     }
+    let content_channel_progress = chunk
+        .choices
+        .first()
+        .is_some_and(|choice| !choice.delta.content.is_empty());
 
     // reasoning_content dedup: the Responses API re-sends the same reasoning summary through multiple event paths
     // (reasoning_summary_text.{delta,done} and content_part.{added,done} carry identical summary_text). Previously only
@@ -2054,8 +2120,6 @@ fn process_stream_payload(
             unseen_suffix(&state.content.reasoning_text, &original_reasoning)
         }
     };
-    let reasoning_progress = !emitted_reasoning.is_empty();
-
     if !original_reasoning.is_empty() {
         state.content.saw_reasoning_output = true;
         state.content.reasoning_text.push_str(&emitted_reasoning);
@@ -2118,6 +2182,8 @@ fn process_stream_payload(
             return Ok(StreamPayloadOutcome::stop_with_progress());
         }
     }
+    let reasoning_progress =
+        state.content.reasoning_activity_milli_tokens() > reasoning_milli_before;
 
     let recovered_inline_events =
         recover_protocol_only_inline_tool_call_snapshot(&mut chunk, merge_mode, state);
