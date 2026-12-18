@@ -8,9 +8,7 @@ use serde_json::json;
 use std::fs;
 use std::time::{Duration, SystemTime};
 
-/// Restored memo rows never grow a normalized ID past the current revision plus
-/// one archived revision. Searches and edits already collapse duplicate IDs to
-/// the newest revision, so keeping older copies only re-inflates the file.
+/// Memo recovery keeps the newest distinct revisions per normalized ID.
 const MAX_MEMO_REVISIONS_PER_ID: usize = 2;
 
 impl MemoryStore {
@@ -321,18 +319,33 @@ impl MemoryStore {
     /// most the newest archived revision and never duplicate an ID already
     /// present in the current file.
     fn recover_archived_protected_rows(&self, expired: &[PathBuf]) -> Result<(), String> {
+        struct RecoveryRow {
+            timestamp: String,
+            line: String,
+            current_index: Option<usize>,
+            distinct: bool,
+        }
+
+        fn dedup_key(entry: &mut AgentMemoryEntry) -> Result<String, String> {
+            if entry.category == "memo" {
+                entry.id = normalized_memory_id(entry.id.as_deref()).map(str::to_owned);
+            }
+            serde_json::to_string(entry)
+                .map_err(|err| format!("Failed to serialize protected memory: {err}"))
+        }
+
         let current = match fs::read_to_string(&self.path) {
             Ok(content) => content,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(err) => return Err(format!("Failed to read current memory: {err}")),
         };
         let mut seen = FxHashSet::default();
-        let mut current_memo_revisions: FxHashMap<String, usize> = FxHashMap::default();
+        let mut current_memos: FxHashMap<String, Vec<RecoveryRow>> = FxHashMap::default();
         // Canonical IDs already claimed by a current row. Non-memo protected
         // entries must not restore an archived revision alongside one of these.
         let mut occupied_ids: FxHashSet<String> = FxHashSet::default();
-        for line in current.lines() {
-            let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) else {
+        for (index, line) in current.split_inclusive('\n').enumerate() {
+            let Ok(mut entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) else {
                 continue;
             };
             if let Some(id) = normalized_memory_id(entry.id.as_deref()) {
@@ -341,82 +354,109 @@ impl MemoryStore {
             if !is_retention_protected(&entry) {
                 continue;
             }
-            let key = serde_json::to_string(&entry)
-                .map_err(|err| format!("Failed to serialize current memory: {err}"))?;
-            seen.insert(key);
+            let distinct = seen.insert(dedup_key(&mut entry)?);
             if entry.category == "memo"
                 && let Some(id) = normalized_memory_id(entry.id.as_deref())
             {
-                *current_memo_revisions.entry(id.to_string()).or_insert(0) += 1;
+                current_memos
+                    .entry(id.to_owned())
+                    .or_default()
+                    .push(RecoveryRow {
+                        timestamp: entry.timestamp,
+                        line: String::new(),
+                        current_index: Some(index),
+                        distinct,
+                    });
             }
         }
 
-        struct RecoveredRow {
-            timestamp: String,
-            line: String,
-            memo_id: Option<String>,
-            unique_id: Option<String>,
-        }
-
-        let mut recovered = Vec::new();
+        let mut archived_memos: FxHashMap<String, Vec<RecoveryRow>> = FxHashMap::default();
+        let mut other = Vec::new();
         for path in expired {
             let content = fs::read_to_string(path)
                 .map_err(|err| format!("Failed to read archive {}: {err}", path.display()))?;
             for line in content.lines() {
-                let Ok(entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) else {
+                let Ok(mut entry) = serde_json::from_str::<AgentMemoryEntry>(line.trim()) else {
                     continue;
                 };
                 if !is_retention_protected(&entry) {
                     continue;
                 }
-                let key = serde_json::to_string(&entry)
-                    .map_err(|err| format!("Failed to serialize archived memory: {err}"))?;
+                let key = dedup_key(&mut entry)?;
+                let canonical_id = normalized_memory_id(entry.id.as_deref()).map(str::to_string);
+                let memo_rows = if entry.category == "memo" {
+                    canonical_id
+                        .as_ref()
+                        .map(|id| archived_memos.entry(id.clone()).or_default())
+                } else {
+                    None
+                };
                 if !seen.insert(key) {
                     continue;
                 }
-                let canonical_id = normalized_memory_id(entry.id.as_deref()).map(str::to_string);
-                let (memo_id, unique_id) = if entry.category == "memo" {
-                    (canonical_id, None)
-                } else {
-                    (None, canonical_id)
-                };
-                recovered.push(RecoveredRow {
+                let row = RecoveryRow {
                     timestamp: entry.timestamp,
-                    line: line.to_string(),
-                    memo_id,
-                    unique_id,
-                });
+                    line: line.to_owned(),
+                    current_index: None,
+                    distinct: true,
+                };
+                if let Some(rows) = memo_rows {
+                    rows.push(row);
+                } else {
+                    other.push((canonical_id, row));
+                }
             }
         }
-        if !recovered.is_empty() {
-            // Prepend recovered rows to preserve the append order of the current file.
-            recovered.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-            let mut retained = Vec::with_capacity(recovered.len());
-            let mut remaining_revisions: FxHashMap<String, usize> = FxHashMap::default();
-            for row in recovered.into_iter().rev() {
-                if let Some(id) = &row.memo_id {
-                    let remaining = remaining_revisions.entry(id.clone()).or_insert_with(|| {
-                        MAX_MEMO_REVISIONS_PER_ID
-                            .saturating_sub(current_memo_revisions.get(id).copied().unwrap_or(0))
-                    });
-                    if *remaining == 0 {
-                        continue;
-                    }
-                    *remaining -= 1;
-                } else if let Some(id) = &row.unique_id
-                    && !occupied_ids.insert(id.clone())
+
+        other.sort_by(|first, second| first.1.timestamp.cmp(&second.1.timestamp));
+        let mut retained: Vec<_> = other
+            .into_iter()
+            .rev()
+            .filter_map(|(id, row)| id.is_none_or(|id| occupied_ids.insert(id)).then_some(row))
+            .collect();
+        let mut replaced = FxHashSet::default();
+        for (id, mut rows) in archived_memos {
+            rows.extend(current_memos.remove(&id).into_iter().flatten());
+            rows.retain(|row| {
+                if !row.distinct
+                    && let Some(index) = row.current_index
                 {
-                    continue;
+                    replaced.insert(index);
                 }
-                retained.push(row);
+                row.distinct
+            });
+            rows.sort_by_cached_key(|row| {
+                let time = chrono::DateTime::parse_from_rfc3339(&row.timestamp).ok();
+                let fallback = time.is_none().then(|| row.timestamp.clone());
+                (time, fallback, row.current_index)
+            });
+            for (rank, row) in rows.into_iter().rev().enumerate() {
+                match (rank < MAX_MEMO_REVISIONS_PER_ID, row.current_index) {
+                    (true, None) => retained.push(row),
+                    (false, Some(index)) => {
+                        replaced.insert(index);
+                    }
+                    _ => {}
+                }
             }
-            retained.reverse();
+        }
+        if !retained.is_empty() || !replaced.is_empty() {
+            retained.sort_by(|first, second| {
+                first
+                    .timestamp
+                    .cmp(&second.timestamp)
+                    .then_with(|| first.line.cmp(&second.line))
+            });
             let mut output = String::new();
             for row in retained {
                 output.push_str(&row.line);
                 output.push('\n');
             }
-            output.push_str(&current);
+            for (index, line) in current.split_inclusive('\n').enumerate() {
+                if !replaced.contains(&index) {
+                    output.push_str(line);
+                }
+            }
             atomic_write_file(&self.path, output.as_bytes())
                 .map_err(|err| format!("Failed to restore archived memory rows: {err}"))?;
             rebuild_index_for_path(&self.path);

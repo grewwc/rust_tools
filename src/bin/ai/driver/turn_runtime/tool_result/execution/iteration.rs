@@ -671,12 +671,6 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
                 turn_had_tool_error,
                 final_gate_state,
             )?;
-            // Preserve an existing visible narration candidate across tool rounds;
-            // replacing it with shorter narration would lose deduplication of a later
-            // matching final answer.
-            if terminal_dedupe_candidate.is_none() {
-                *terminal_dedupe_candidate = tool_round_candidate.clone();
-            }
             // Commit visible tool-round narration so long waits show progress in
             // the serve UI. Below the iteration cap, a consumed no-tool retry
             // defers further forced-final narration to finalization with its warning.
@@ -689,6 +683,9 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
             ) && let Some(visible_text) = tool_round_candidate.as_deref()
             {
                 crate::ai::background::publish_committed_serve_output(visible_text);
+                if terminal_dedupe_candidate.is_none() {
+                    *terminal_dedupe_candidate = tool_round_candidate;
+                }
             }
             append_auto_image_followup_message(
                 app,

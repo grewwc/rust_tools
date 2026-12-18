@@ -17,7 +17,6 @@ use super::{
         AnthropicXmlToolCallStreamer, BareXmlToolCallStreamer, HermesXmlToolCallStreamer,
         InternalToolCallStreamer, StreamSplitter,
     },
-    think_demux::ContentThinkDemuxer,
     wire_log::StreamWireLog,
 };
 
@@ -533,11 +532,8 @@ pub(super) struct StreamContentState {
     /// nor index) onto that same tool call.
     pub(super) last_indexless_tool_call_key: Option<usize>,
     pub(super) assistant_text: String,
-    /// Raw text already consumed on the content channel (prior to think demux).
-    /// Responses-compatible gateways re-send parts already streamed via
-    /// `output_text.delta` through `content_part.added` in full; dedupe by raw
-    /// content here so a complete `thinking...` response body is not appended
-    /// again as new text once demux is closed.
+    /// Raw content-channel text before normalization, used to deduplicate
+    /// Responses snapshots and overlapping deliveries across event types.
     pub(super) content_replay_text: String,
     pub(super) hidden_meta: String,
     /// Raw `reasoning_content` returned by the model (without the display-only
@@ -577,10 +573,6 @@ pub(super) struct StreamContentState {
     pub(super) bare_xml_tool_call_streamer: BareXmlToolCallStreamer,
     /// Stateful namespace marker normalizer: reassembles a truncated `<｜｜DSML｜｜…>` across chunks.
     pub(super) inline_markup_normalizer: InlineMarkupNormalizer,
-    /// Splits reasoning chains inlined in the content channel (pre-filled `<think>` template) back out into reasoning using a dangling `</think>`.
-    /// Pass-through by default (zero impact on models that are not armed); armed only in `stream_response` for models declaring
-    /// `reasoning_in_content`.
-    pub(super) content_think_demuxer: ContentThinkDemuxer,
 }
 
 /// Whether the delta-assembled body lost its tail in transport: the server copy is
@@ -650,7 +642,6 @@ impl StreamContentState {
             anthropic_tool_call_streamer: AnthropicXmlToolCallStreamer::new(),
             bare_xml_tool_call_streamer: BareXmlToolCallStreamer::new(),
             inline_markup_normalizer: InlineMarkupNormalizer::new(),
-            content_think_demuxer: ContentThinkDemuxer::new(),
         }
     }
 
@@ -679,12 +670,11 @@ impl StreamContentState {
         }
     }
 
-    /// Estimated reasoning activity in millitokens (1/1000 token): emitted deltas,
-    /// captured output items, and reasoning still buffered by the content demuxer.
+    /// Estimated reasoning activity in millitokens (1/1000 token): emitted deltas
+    /// and captured output items.
     pub(super) fn reasoning_activity_milli_tokens(&self) -> u64 {
         self.reasoning_delta_milli_tokens
             .saturating_add(self.reasoning_item_milli_tokens)
-            .saturating_add(self.content_think_demuxer.buffered_reasoning_milli_tokens())
     }
 
     /// Recompute captured reasoning items' estimated activity after a capture or dedup.
@@ -705,47 +695,6 @@ impl StreamContentState {
             self.mark_output_started();
             self.live_output_tokens = self.output_token_estimate.observe(text);
         }
-    }
-
-    /// Whether the provider's own accounting says the text filed as body was
-    /// actually hidden reasoning.
-    ///
-    /// DeepSeek-compatible gateways can send a short `reasoning_content` prefix
-    /// and then continue the same chain of thought on the content channel with
-    /// no `</think>` boundary. Their usage still counts that continuation as
-    /// reasoning: `reasoning_tokens` covers the body we captured, while the
-    /// visible-text share (`completion - reasoning`) is far smaller than the
-    /// body. Persisting such text as the assistant's answer would replay
-    /// reasoning as an answer on the next turn.
-    pub(super) fn reports_body_as_reasoning(
-        &self,
-        completion_tokens: u64,
-        reasoning_tokens: u64,
-    ) -> bool {
-        if reasoning_tokens == 0
-            || completion_tokens == 0
-            || !self.saw_reasoning_output
-            || self.assistant_text.is_empty()
-        {
-            return false;
-        }
-        let body = reasoning_text_milli_tokens(&self.assistant_text);
-        if body == 0 {
-            return false;
-        }
-        let uncovered_reasoning = reasoning_tokens
-            .saturating_mul(1000)
-            .saturating_sub(self.reasoning_activity_milli_tokens());
-        let admitted_text = completion_tokens
-            .saturating_sub(reasoning_tokens)
-            .saturating_mul(1000);
-        // Most of the body must be covered by reasoning the provider counted but
-        // never delivered on the reasoning channel…
-        uncovered_reasoning.saturating_mul(10) >= body.saturating_mul(6)
-            // …and the provider must admit to far less visible text than the body
-            // holds, so a genuine answer (whose text count matches its body) is
-            // never reclassified by a large reasoning count alone.
-            && admitted_text.saturating_mul(2) <= body
     }
 
     /// Start a fresh argument-throughput window, because the receiving hint is about to
@@ -874,8 +823,7 @@ pub(super) struct InternalToolCall {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUDIT_REPORT_HIDDEN_NOTICE, HiddenRegionTerminalFilter, StreamContentState,
-        response_server_text_mismatch,
+        AUDIT_REPORT_HIDDEN_NOTICE, HiddenRegionTerminalFilter, response_server_text_mismatch,
     };
     use crate::ai::request::{DIGEST_BEGIN, DIGEST_END};
     use crate::ai::types::{AUDIT_REPORT_CLOSE, AUDIT_REPORT_OPEN};
@@ -998,50 +946,5 @@ mod tests {
         // Empty client body carries no comparison signal.
         assert!(!response_server_text_mismatch("", "hello world"));
         assert!(!response_server_text_mismatch("   ", "hello world"));
-    }
-
-    fn content_state_with(reasoning: &str, body: &str) -> StreamContentState {
-        let mut state = StreamContentState::new();
-        if !reasoning.is_empty() {
-            state.saw_reasoning_output = true;
-            state.count_reasoning_delta(reasoning);
-        }
-        state.assistant_text.push_str(body);
-        state
-    }
-
-    #[test]
-    fn body_counted_as_reasoning_is_reported() {
-        // A gateway sent a short reasoning prefix and then continued the same
-        // chain of thought on the content channel; usage still counts it as
-        // reasoning (663 reasoning / 150 text tokens for a ~2.6k-char body).
-        let state = content_state_with(
-            "Wait earlier screenshot showed `",
-            &"let me look at the stream code again ".repeat(75),
-        );
-        assert!(state.reports_body_as_reasoning(813, 663));
-    }
-
-    #[test]
-    fn genuine_answer_with_matching_text_count_is_not_reported() {
-        // Reasoning and answer were delivered on their own channels; the
-        // provider's text count matches the body even though it counts more
-        // reasoning than we captured.
-        let state = content_state_with(
-            &"the model reasons here about the task ".repeat(150),
-            "已修复三个问题：子代理状态行、错误卡片和重试按钮。",
-        );
-        assert!(!state.reports_body_as_reasoning(2900, 2260));
-    }
-
-    #[test]
-    fn hidden_reasoning_without_body_leak_is_not_reported() {
-        // The provider counts reasoning it never streamed, but the visible text
-        // count still matches the answer: nothing may be moved off the body.
-        let state = content_state_with(
-            "short summary of hidden reasoning",
-            &"Here is the answer, written out in full. ".repeat(20),
-        );
-        assert!(!state.reports_body_as_reasoning(1000, 880));
     }
 }

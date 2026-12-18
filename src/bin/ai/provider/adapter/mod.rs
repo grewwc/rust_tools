@@ -27,7 +27,7 @@ use super::ApiProvider;
 
 pub(in crate::ai) use compatible::compatible_wire_shapes;
 pub(in crate::ai) use thinking::{
-    ThinkingOffCapability, ThinkingReplayDefaults, ToolCallReasoningReplay,
+    ReasoningReplayScope, ThinkingOffCapability, ThinkingReplayDefaults, ToolCallReasoningReplay,
     reasoning_effort_reduces_thinking_for, thinking_dialect_for, thinking_off_capability_for,
 };
 

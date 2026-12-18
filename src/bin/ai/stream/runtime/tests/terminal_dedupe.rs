@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn deferred_terminal_preview_never_renders_tool_round_prose() {
+    let text = "<think>Literal XML</think> Uncommitted tool narration.";
+    for outcome in [
+        StreamOutcome::ToolCall,
+        StreamOutcome::Completed,
+        StreamOutcome::Cancelled,
+        StreamOutcome::EmptyResponse,
+    ] {
+        assert_eq!(deferred_terminal_preview(&outcome, text, None), None);
+    }
+    assert_eq!(
+        deferred_terminal_preview(&StreamOutcome::Truncated, text, None).as_deref(),
+        Some(text)
+    );
+    assert_eq!(
+        deferred_terminal_preview(&StreamOutcome::Truncated, text, Some(text)),
+        None
+    );
+}
+
+#[test]
 fn terminal_dedupe_recognizes_exact_replayed_tool_round_narration() {
     let mut state = StreamProcessingState::new();
     state.render.terminal_dedupe = Some(TerminalDedupeState {

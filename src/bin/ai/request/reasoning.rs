@@ -26,8 +26,9 @@ use super::super::{
     history::{Message, is_code_inspection_memory_text, is_system_like_role},
     models,
     provider::{
-        ApiProvider, ReasoningEffort, ThinkingOffCapability, adapter_for, compatible_wire_shapes,
-        reasoning_effort_reduces_thinking_for, thinking_dialect_for, thinking_off_capability_for,
+        ApiProvider, ReasoningEffort, ReasoningReplayScope, ThinkingOffCapability, adapter_for,
+        compatible_wire_shapes, reasoning_effort_reduces_thinking_for, thinking_dialect_for,
+        thinking_off_capability_for,
     },
     types::{App, ReasoningItemMap},
 };
@@ -134,7 +135,7 @@ pub(super) fn normalize_reasoning_content_replay_for_request(
 ) {
     let chat_completions = models::request_protocol_dialect(model, endpoint)
         == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
-    let (policy, recent_tool_rounds_only) = reasoning_projection_policy_from_parts(
+    let (policy, scope) = reasoning_projection_policy_from_parts(
         models::reasoning_content_replay_enabled(model),
         models::model_adapter(model),
         request_model,
@@ -145,7 +146,7 @@ pub(super) fn normalize_reasoning_content_replay_for_request(
         model,
         models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
         policy,
-        recent_tool_rounds_only,
+        scope,
         thinking_with_tools && chat_completions,
         task_boundary,
         messages,
@@ -184,7 +185,7 @@ pub(super) fn normalize_reasoning_content_replay_from_parts(
     let chat_completions =
         crate::ai::request_protocol::RequestProtocolDialect::infer_from_endpoint(endpoint)
             == crate::ai::request_protocol::RequestProtocolDialect::ChatCompletions;
-    let (policy, recent_tool_rounds_only) = reasoning_projection_policy_from_parts(
+    let (policy, scope) = reasoning_projection_policy_from_parts(
         exact_replay,
         adapter_kind,
         request_model,
@@ -195,7 +196,7 @@ pub(super) fn normalize_reasoning_content_replay_from_parts(
         model_tag,
         models::plaintext_reasoning_route(request_model, endpoint).as_deref(),
         policy,
-        recent_tool_rounds_only,
+        scope,
         thinking_with_tools && chat_completions,
         last_real_user_index(messages),
         messages,
@@ -208,19 +209,23 @@ fn reasoning_projection_policy_from_parts(
     request_model: &str,
     endpoint: &str,
     chat_completions: bool,
-) -> (models::ReasoningReplayPolicy, bool) {
+) -> (models::ReasoningReplayPolicy, ReasoningReplayScope) {
     let defaults = thinking_dialect_for(adapter_kind, request_model, endpoint).replay_defaults();
-    let recent_tool_rounds_only = chat_completions && defaults.recent_tool_rounds_only;
+    let scope = if chat_completions {
+        defaults.replay_scope
+    } else {
+        ReasoningReplayScope::CurrentTask
+    };
     let policy =
         models::reasoning_replay_policy_from_parts(exact_replay, defaults, chat_completions);
-    (policy, recent_tool_rounds_only)
+    (policy, scope)
 }
 
 fn project_reasoning_content(
     model_tag: &str,
     route: Option<&str>,
     policy: models::ReasoningReplayPolicy,
-    recent_tool_rounds_only: bool,
+    scope: ReasoningReplayScope,
     thinking_with_tools: bool,
     task_boundary: Option<usize>,
     messages: &mut [Message],
@@ -245,11 +250,12 @@ fn project_reasoning_content(
         } else {
             replay_answers
         };
-        let in_scope = match task_boundary {
-            None => true,
-            Some(boundary) if position <= boundary => false,
-            Some(_) if !has_tool_calls => !answer_replayed,
-            Some(_) => !recent_tool_rounds_only || recent_tool_rounds > 0,
+        let in_scope = match (scope, task_boundary) {
+            (ReasoningReplayScope::AllRetained, _) | (_, None) => true,
+            (_, Some(boundary)) if position <= boundary => false,
+            (_, Some(_)) if !has_tool_calls => !answer_replayed,
+            (ReasoningReplayScope::RecentToolRounds, _) => recent_tool_rounds > 0,
+            _ => true,
         };
         let reasoning = message
             .reasoning_content
@@ -304,7 +310,7 @@ fn answer_reasoning_echo_requires_replay_eligibility() {
                 answer_replay_with_thinking_and_tools: answer_replay,
                 empty_reasoning_echo: empty_echo,
             },
-            false,
+            ReasoningReplayScope::CurrentTask,
             true,
             None,
             &mut messages,
@@ -372,7 +378,7 @@ fn reasoning_replay_scope_forgets_completed_tasks_and_older_tool_rounds() {
             answer_replay_with_thinking_and_tools: true,
             empty_reasoning_echo: true,
         },
-        true,
+        ReasoningReplayScope::RecentToolRounds,
         true,
         task_boundary,
         &mut messages,
@@ -644,26 +650,19 @@ fn reasoning_replay_owner_from_message(message: &Message) -> Option<Cow<'_, str>
     Some(Cow::Owned(owner))
 }
 
-/// Select Responses owners in the current task. Tool continuations replay all
-/// available items in the task, and only the newest eligible plain answer replays.
+/// Select all available Responses reasoning owners since the last real user input.
 pub(super) fn reasoning_replay_owners_for_messages(
     messages: &[Message],
     task_boundary: Option<usize>,
     mut can_replay: impl FnMut(&Message, &str) -> bool,
 ) -> ReasoningReplayOwners {
     let mut owners = ReasoningReplayOwners::default();
-    let mut answer_replayed = false;
     let start = task_boundary.map_or(0, |index| index + 1);
     for (position, message) in messages.iter().enumerate().skip(start).rev() {
-        let is_plain_answer = message.tool_calls.as_ref().is_none_or(Vec::is_empty);
-        if task_boundary.is_some() && is_plain_answer && answer_replayed {
-            continue;
-        }
         if let Some(owner) = reasoning_replay_owner_from_message(message)
             && can_replay(message, owner.as_ref())
         {
             owners.insert(position, owner.into_owned());
-            answer_replayed |= is_plain_answer;
         }
     }
     owners

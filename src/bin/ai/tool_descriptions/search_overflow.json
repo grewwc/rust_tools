@@ -50,7 +50,7 @@
       "match_offset": {
         "type": "integer",
         "minimum": 0,
-        "description": "scope='canonical' with query only: 0-based offset into sorted matching messages (default 0), not a canonical index. Continue with next_match_offset, keeping the same search options and unchanged history; none means exhausted. Advances only by emitted records, including byte-limited pages. Beyond total_matches errors; equal returns an empty page."
+        "description": "scope='canonical' with query only: 0-based offset into sorted matches (default 0), not a canonical index. Continue with next_match_offset and the same search options; none means exhausted. Cached rankings exclude later appends. Restart after rewriting history. Advances only by emitted records; beyond total_matches errors."
       },
       "limit": {
         "type": "integer",

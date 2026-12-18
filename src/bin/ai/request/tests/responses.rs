@@ -395,6 +395,31 @@ fn extract_response_text_reads_chat_and_responses_outputs() {
 }
 
 #[test]
+fn extract_response_text_ignores_typed_reasoning_in_snapshots() {
+    let message = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {"type": "reasoning_text", "text": "private reasoning"},
+            {"type": "thinking", "text": "private thinking"},
+            {"type": "redacted_thinking", "text": "not assistant text"},
+            {"type": "output_text", "text": "<think>Literal XML</think>"}
+        ]
+    });
+    let chat = json!({"choices": [{"message": &message}]});
+    let responses = json!({"output": [
+        {"type": "reasoning", "content": [{"type": "text", "text": "private item"}]},
+        message
+    ]});
+    for response in [chat, responses] {
+        assert_eq!(
+            extract_response_text(&response).as_deref(),
+            Some("<think>Literal XML</think>")
+        );
+    }
+}
+
+#[test]
 fn aux_stream_payload_reads_responses_text_and_usage_events() {
     let mut content = String::new();
     let mut usage = None;

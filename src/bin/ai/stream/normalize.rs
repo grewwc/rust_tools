@@ -2,7 +2,8 @@ use crate::ai::{
     provider::ProviderAdapter,
     request::{
         ResponseTerminalStatus, StreamChoice, StreamChunk, StreamDelta, StreamFunctionCall,
-        StreamToolCall, try_parse_anthropic_event, try_parse_stream_chunk_from_value,
+        StreamToolCall, extract_responses_output_text, extract_structured_stream_content_channels,
+        is_reasoning_part, try_parse_anthropic_event, try_parse_stream_chunk_from_value,
     },
 };
 
@@ -44,11 +45,13 @@ pub(super) fn parse_stream_payload(
     // field; the pre-screen keeps ordinary chat-completions chunks from paying
     // for a JSON parse, and a non-Anthropic payload that trips the pre-screen
     // falls through to the existing paths below.
-    if ascii_contains(payload, "message_start")
-        || ascii_contains(payload, "content_block")
-        || ascii_contains(payload, "message_delta")
-        || ascii_contains(payload, "message_stop")
-        || ascii_contains(payload, "ping")
+    if [event_type.unwrap_or_default(), payload].into_iter().any(|source| {
+        ascii_contains(source, "message_start")
+            || ascii_contains(source, "content_block")
+            || ascii_contains(source, "message_delta")
+            || ascii_contains(source, "message_stop")
+            || ascii_contains(source, "ping")
+    })
     {
         if let Some(parsed) = try_parse_anthropic_event(payload, event_type) {
             return parsed;
@@ -61,6 +64,8 @@ pub(super) fn parse_stream_payload(
     // keeps unrelated deltas from paying for a JSON parse here.
     if ascii_contains(payload, "response.output_item.done")
         || ascii_contains(payload, "response.output_item.added")
+        || ascii_contains(payload, "response.content_part.added")
+        || ascii_contains(payload, "response.content_part.done")
         || ascii_contains(payload, "response.completed")
         || ascii_contains(payload, "response.incomplete")
         || ascii_contains(payload, "response.failed")
@@ -70,6 +75,9 @@ pub(super) fn parse_stream_payload(
                 return ParsedStreamPayload::Error(err_msg);
             }
             if let Some(event_type) = value.get("type").and_then(serde_json::Value::as_str) {
+                if let Some(parsed) = parse_content_part_event(event_type, &value) {
+                    return parsed;
+                }
                 // Terminal events can also arrive without a usable SSE `event:` name; missing them
                 // would turn a stopped response into an empty chunk that is silently swallowed
                 // (same reasoning as the output_item branch below).
@@ -139,26 +147,6 @@ fn parse_sse_event_payload(event_type: &str, payload: &str) -> Option<ParsedStre
     if let Some(err_msg) = value.get("error").and_then(extract_error_message) {
         return Some(ParsedStreamPayload::Error(err_msg));
     }
-    /// Concatenate visible output text for reconciliation with streamed output.
-    fn extract_response_server_text(response: &serde_json::Value) -> String {
-        let mut out = String::new();
-        if let Some(items) = response.get("output").and_then(|o| o.as_array()) {
-            for item in items {
-                if item.get("type").and_then(serde_json::Value::as_str) == Some("reasoning") {
-                    continue;
-                }
-                if let Some(parts) = item.get("content").and_then(|c| c.as_array()) {
-                    for part in parts {
-                        if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                            out.push_str(text);
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
-
     if event_type.eq_ignore_ascii_case("response.completed") {
         // Some gateways report the terminal state inside this event instead of emitting a
         // dedicated `response.incomplete` / `response.failed` (status other than `completed`, an
@@ -188,7 +176,7 @@ fn parse_sse_event_payload(event_type: &str, payload: &str) -> Option<ParsedStre
         // the finalize path can reconcile it against the delta-assembled body.
         let server_text = value
             .get("response")
-            .map(extract_response_server_text)
+            .and_then(extract_responses_output_text)
             .unwrap_or_default();
         return Some(ParsedStreamPayload::ResponseTerminal {
             status: ResponseTerminalStatus::Completed,
@@ -409,16 +397,18 @@ fn parse_content_part_event(
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    let text = extract_event_text(part, &["delta", "text", "content"]);
-    if text.is_empty() {
+    let body_part = matches!(part_type.as_str(), "output_text" | "text" | "refusal");
+    if !body_part && !is_reasoning_part(&part_type) {
         return Some(ParsedStreamPayload::Ignore);
     }
-    if part_type == "summary_text" {
-        // Treat summary_text added/done parts as reasoning snapshots so
-        // deduplication appends only text that has not already been seen.
+    let (text, reasoning) = extract_structured_stream_content_channels(part);
+    if !reasoning.is_empty() {
         return Some(ParsedStreamPayload::SnapshotChunk(single_delta_chunk(
-            "", &text,
+            &text, &reasoning,
         )));
+    }
+    if text.is_empty() || !body_part {
+        return Some(ParsedStreamPayload::Ignore);
     }
     if ascii_ends_with(event_type, ".added") {
         // output_text 类型的 content_part.added 同样是协议重发：携带该 part 当前

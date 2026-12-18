@@ -70,11 +70,11 @@ use crate::ai::history::compress::{
     QUERY_MEMORY_INDEX_PREFIX, SOURCE_DIR, decode_persisted_plaintext_reasoning,
     is_persisted_reasoning_replay, is_summary_note_text,
 };
-use crate::ai::history::{
-    Message, SessionStore, StoredMessage, has_runtime_message_metadata, read_stored_messages_sqlite,
-    value_to_string,
-};
 use crate::ai::history::session_snapshot::quote_json;
+use crate::ai::history::{
+    CanonicalHistoryReader, Message, SessionStore, StoredMessage, has_runtime_message_metadata,
+    value_to_string, with_canonical_history_sqlite,
+};
 use crate::ai::tools::common::{
     ToolHistoryPolicy, ToolHistoryPolicyRegistration, ToolLossyCompressPolicy, ToolParallelPolicy,
     ToolParallelPolicyRegistration, ToolPrunePolicy, ToolRegistration, ToolRetryPolicy,
@@ -741,7 +741,10 @@ fn execute_search_overflow(args: &Value) -> Result<String, String> {
     if args["scope"].as_str().map(str::trim) == Some("canonical") {
         return execute_canonical_search_overflow(args);
     }
-    if args.get("match_offset").is_some_and(|value| !value.is_null()) {
+    if args
+        .get("match_offset")
+        .is_some_and(|value| !value.is_null())
+    {
         return Err("'match_offset' requires scope='canonical' with query.".to_string());
     }
     let params = parse_search_params(args)?;
@@ -757,8 +760,8 @@ fn execute_search_overflow(args: &Value) -> Result<String, String> {
 // `scope=canonical` is the complementary guarantee: every canonical message
 // stays addressable by index/id/turn-independent browse and text search, even
 // if it never left the projection or was folded without an archive pass. The
-// database is opened read-only through `read_stored_messages_sqlite`; this
-// path never creates, migrates, or caches session files.
+// database is opened read-only. Browse and indexed reads decode only selected
+// rows; ranked searches stream the source and cache only match metadata.
 
 const CANONICAL_PAGE_DEFAULT: usize = 10;
 const CANONICAL_PAGE_MAX: usize = 30;
@@ -768,12 +771,258 @@ const CANONICAL_BODY_DEFAULT_CHARS: usize = 4_000;
 const CANONICAL_BODY_MAX_CHARS: usize = 4_000;
 const CANONICAL_PREVIEW_CHARS: usize = 240;
 const CANONICAL_REASONING_PREVIEW_CHARS: usize = 160;
+const CANONICAL_RANK_CACHE_ENTRIES: usize = 4;
+const CANONICAL_RANK_CACHE_MAX_MATCHES: usize = 32_768;
 
 fn execute_canonical_search_overflow(args: &Value) -> Result<String, String> {
     let (path, session_id) = current_canonical_history()?;
-    let messages = read_stored_messages_sqlite(&path, 0)
-        .map_err(|e| format!("Cannot read canonical session history: {e}"))?;
-    render_canonical_search(&messages, &session_id, args)
+    read_canonical_search(&path, &session_id, args)
+}
+
+fn read_canonical_search(path: &Path, session_id: &str, args: &Value) -> Result<String, String> {
+    let file_identity = canonical_file_identity(path);
+    canonical_read(with_canonical_history_sqlite(path, |reader| {
+        render_canonical_source(
+            &CanonicalSource::Sqlite {
+                reader,
+                path,
+                file_identity,
+            },
+            session_id,
+            args,
+        )
+    }))?
+}
+
+fn canonical_read<T>(result: std::io::Result<T>) -> Result<T, String> {
+    result.map_err(|error| format!("Cannot read canonical session history: {error}"))
+}
+
+#[cfg(unix)]
+fn canonical_file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn canonical_file_identity(_path: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+enum CanonicalSource<'source> {
+    Sqlite {
+        reader: CanonicalHistoryReader<'source>,
+        path: &'source Path,
+        file_identity: Option<(u64, u64)>,
+    },
+    #[cfg(test)]
+    Fixture(&'source [StoredMessage]),
+}
+
+impl CanonicalSource<'_> {
+    fn total(&self) -> usize {
+        match self {
+            Self::Sqlite { reader, .. } => reader.total,
+            #[cfg(test)]
+            Self::Fixture(messages) => messages.len(),
+        }
+    }
+
+    fn read_index(&self, index: usize) -> Result<Option<StoredMessage>, String> {
+        match self {
+            Self::Sqlite { reader, .. } => canonical_read(reader.read_index(index)),
+            #[cfg(test)]
+            Self::Fixture(messages) => Ok(messages.get(index).cloned()),
+        }
+    }
+
+    fn read_page(
+        &self,
+        from: Option<usize>,
+        limit: usize,
+        role: Option<&str>,
+    ) -> Result<Vec<(usize, StoredMessage)>, String> {
+        match self {
+            Self::Sqlite { reader, .. } => canonical_read(reader.read_page(from, limit, role)),
+            #[cfg(test)]
+            Self::Fixture(messages) => {
+                let matches_role = |(_, stored): &(usize, &StoredMessage)| {
+                    role.is_none_or(|role| stored.message.role == role)
+                };
+                let selected: Vec<_> = if let Some(from) = from {
+                    messages
+                        .iter()
+                        .enumerate()
+                        .skip(from)
+                        .filter(matches_role)
+                        .take(limit)
+                        .collect()
+                } else {
+                    messages
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(matches_role)
+                        .take(limit)
+                        .collect()
+                };
+                let mut selected: Vec<_> = selected
+                    .into_iter()
+                    .map(|(index, stored)| (index, stored.clone()))
+                    .collect();
+                if from.is_none() {
+                    selected.reverse();
+                }
+                Ok(selected)
+            }
+        }
+    }
+
+    fn visit_from(
+        &self,
+        from: usize,
+        visit: impl FnMut(usize, &StoredMessage),
+    ) -> Result<(), String> {
+        match self {
+            Self::Sqlite { reader, .. } => canonical_read(reader.visit_from(from, visit)),
+            #[cfg(test)]
+            Self::Fixture(messages) => {
+                let mut visit = visit;
+                for (index, stored) in messages.iter().enumerate().skip(from) {
+                    visit(index, stored);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn read_matches(
+        &self,
+        matches: &[CanonicalRankedMatch],
+    ) -> Result<FxHashMap<i64, StoredMessage>, String> {
+        let rows = match self {
+            Self::Sqlite { reader, .. } => {
+                let ids: Vec<_> = matches.iter().map(|hit| hit.message_id).collect();
+                canonical_read(reader.read_ids(&ids))?
+            }
+            #[cfg(test)]
+            Self::Fixture(messages) => matches
+                .iter()
+                .map(|hit| messages[hit.index].clone())
+                .collect(),
+        };
+        Ok(rows.into_iter().map(|row| (row.message_id, row)).collect())
+    }
+
+    fn rank_snapshot(&self, fingerprint: [u8; 32]) -> Option<CanonicalRankSnapshot<'_>> {
+        match self {
+            Self::Sqlite {
+                reader,
+                path,
+                file_identity,
+            } => Some(CanonicalRankSnapshot {
+                path,
+                file_identity: (*file_identity)?,
+                generation: reader.generation?,
+                watermark: reader.watermark,
+                total: reader.total,
+                fingerprint,
+            }),
+            #[cfg(test)]
+            Self::Fixture(_) => None,
+        }
+    }
+}
+
+struct CanonicalRankedMatch {
+    index: usize,
+    message_id: i64,
+    score: usize,
+    field: &'static str,
+}
+
+struct CanonicalRankSnapshot<'path> {
+    path: &'path Path,
+    file_identity: (u64, u64),
+    generation: i64,
+    watermark: i64,
+    total: usize,
+    fingerprint: [u8; 32],
+}
+
+struct CanonicalRankCacheEntry {
+    path: PathBuf,
+    file_identity: (u64, u64),
+    generation: i64,
+    watermark: i64,
+    total: usize,
+    fingerprint: [u8; 32],
+    matches: Arc<[CanonicalRankedMatch]>,
+}
+
+static CANONICAL_RANK_CACHE: Mutex<Vec<CanonicalRankCacheEntry>> = Mutex::new(Vec::new());
+
+impl CanonicalRankSnapshot<'_> {
+    fn cached(
+        &self,
+        continuation: bool,
+    ) -> Result<Option<Arc<[CanonicalRankedMatch]>>, String> {
+        let Ok(mut cache) = CANONICAL_RANK_CACHE.lock() else {
+            return Ok(None);
+        };
+        let Some(index) = cache.iter().position(|entry| self.matches_key(entry)) else {
+            return Ok(None);
+        };
+        let entry = &cache[index];
+        if entry.file_identity != self.file_identity
+            || entry.generation != self.generation
+            || self.watermark < entry.watermark
+            || self.total < entry.total
+        {
+            return if continuation {
+                Err(
+                    "Canonical history changed since the search; restart without match_offset."
+                        .to_string(),
+                )
+            } else {
+                Ok(None)
+            };
+        }
+        if !continuation && (self.watermark != entry.watermark || self.total != entry.total) {
+            return Ok(None);
+        }
+        let entry = cache.remove(index);
+        let result = Arc::clone(&entry.matches);
+        cache.push(entry);
+        Ok(Some(result))
+    }
+
+    fn store(&self, matches: &Arc<[CanonicalRankedMatch]>) {
+        let Ok(mut cache) = CANONICAL_RANK_CACHE.lock() else {
+            return;
+        };
+        cache.retain(|entry| !self.matches_key(entry));
+        if matches.len() > CANONICAL_RANK_CACHE_MAX_MATCHES {
+            return;
+        }
+        if cache.len() == CANONICAL_RANK_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push(CanonicalRankCacheEntry {
+            path: self.path.to_path_buf(),
+            file_identity: self.file_identity,
+            generation: self.generation,
+            watermark: self.watermark,
+            total: self.total,
+            fingerprint: self.fingerprint,
+            matches: Arc::clone(matches),
+        });
+    }
+
+    fn matches_key(&self, entry: &CanonicalRankCacheEntry) -> bool {
+        self.path == entry.path && self.fingerprint == entry.fingerprint
+    }
 }
 
 fn current_canonical_history() -> Result<(PathBuf, String), String> {
@@ -830,9 +1079,7 @@ fn canonical_body_text(message: &Message) -> String {
         if let Some(calls) = &message.tool_calls {
             let rendered: Vec<String> = calls
                 .iter()
-                .map(|call| {
-                    format!("{}({})", call.function.name, call.function.arguments)
-                })
+                .map(|call| format!("{}({})", call.function.name, call.function.arguments))
                 .collect();
             body = format!("tool_call: {}", rendered.join(", "));
         } else if message.tool_call_id.is_some() {
@@ -874,18 +1121,14 @@ fn canonical_model_reasoning(message: &Message) -> Option<CanonicalModelReasonin
         .as_deref()
         .filter(|text| !text.trim().is_empty())?;
     if reasoning.starts_with(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX) {
-        return Some(CanonicalModelReasoning::Hidden(
-            "encrypted_replay_hidden",
-        ));
+        return Some(CanonicalModelReasoning::Hidden("encrypted_replay_hidden"));
     }
     if is_persisted_reasoning_replay(reasoning) {
         return Some(
             decode_persisted_plaintext_reasoning(reasoning)
                 .filter(|text| !text.trim().is_empty())
                 .map(|text| CanonicalModelReasoning::Text(text.into()))
-                .unwrap_or(CanonicalModelReasoning::Hidden(
-                    "persisted_replay_hidden",
-                )),
+                .unwrap_or(CanonicalModelReasoning::Hidden("persisted_replay_hidden")),
         );
     }
     Some(CanonicalModelReasoning::Text(reasoning.into()))
@@ -1038,11 +1281,13 @@ fn canonical_record_base(message: &StoredMessage, index: usize) -> serde_json::M
     record.insert("body_chars".to_string(), json!(body.chars().count()));
     record.insert(
         "reasoning_chars".to_string(),
-        json!(reasoning
-            .as_ref()
-            .and_then(CanonicalModelReasoning::text)
-            .map(|text| text.chars().count())
-            .unwrap_or(0)),
+        json!(
+            reasoning
+                .as_ref()
+                .and_then(CanonicalModelReasoning::text)
+                .map(|text| text.chars().count())
+                .unwrap_or(0)
+        ),
     );
     if let Some(state) = reasoning
         .as_ref()
@@ -1140,12 +1385,90 @@ fn canonical_snippet_around(text: &str, byte_offset: usize, max_chars: usize) ->
     text.chars().skip(start).take(max_chars).collect()
 }
 
+fn rank_canonical_matches(
+    source: &CanonicalSource<'_>,
+    from: usize,
+    role: Option<&str>,
+    order: SearchOrder,
+    patterns: &[Regex],
+    require_all: bool,
+) -> Result<Arc<[CanonicalRankedMatch]>, String> {
+    let mut matches = Vec::new();
+    source.visit_from(from, |index, stored| {
+        if role.is_some_and(|role| stored.message.role != role) {
+            return;
+        }
+        let body = canonical_body_text(&stored.message);
+        let content_text = canonical_search_text(&stored.message, &body);
+        let reasoning = canonical_model_reasoning(&stored.message);
+        let reasoning_text = reasoning
+            .as_ref()
+            .and_then(CanonicalModelReasoning::text)
+            .unwrap_or("");
+        let (matched, hits) = if reasoning_text.is_empty() {
+            canonical_match_stats(patterns, require_all, &content_text)
+        } else {
+            canonical_match_stats(
+                patterns,
+                require_all,
+                &format!("{content_text}\n{reasoning_text}"),
+            )
+        };
+        if !matched {
+            return;
+        }
+        let (content_hits, reasoning_hits) = if reasoning_text.is_empty() {
+            (hits, 0)
+        } else {
+            (
+                canonical_match_stats(patterns, require_all, &content_text).1,
+                canonical_match_stats(patterns, require_all, reasoning_text).1,
+            )
+        };
+        let field = match (content_hits > 0, reasoning_hits > 0) {
+            (true, false) => "content",
+            (false, true) => "reasoning",
+            _ => "content+reasoning",
+        };
+        let score = content_hits
+            .saturating_mul(2)
+            .saturating_add(reasoning_hits)
+            .saturating_add(hits);
+        matches.push(CanonicalRankedMatch {
+            index,
+            message_id: stored.message_id,
+            score,
+            field,
+        });
+    })?;
+    if order == SearchOrder::Recent {
+        matches.reverse();
+    } else {
+        matches.sort_unstable_by(|first, second| {
+            second
+                .score
+                .cmp(&first.score)
+                .then_with(|| second.index.cmp(&first.index))
+        });
+    }
+    Ok(matches.into())
+}
+
+#[cfg(test)]
 fn render_canonical_search(
     messages: &[StoredMessage],
     session_id: &str,
     args: &Value,
 ) -> Result<String, String> {
-    let total = messages.len();
+    render_canonical_source(&CanonicalSource::Fixture(messages), session_id, args)
+}
+
+fn render_canonical_source(
+    source: &CanonicalSource<'_>,
+    session_id: &str,
+    args: &Value,
+) -> Result<String, String> {
+    let total = source.total();
     let options: SearchOptions = serde_json::from_value(args.clone()).map_err(|error| {
         format!(
             "Invalid canonical search options: {error}. Use order='relevance'|'recent', match='any'|'all'|'phrase'."
@@ -1166,13 +1489,8 @@ fn render_canonical_search(
     let canonical_index = canonical_opt_usize(args, "canonical_index")?;
     let from = canonical_opt_usize(args, "from")?;
     let match_offset = canonical_opt_usize(args, "match_offset")?;
-    let page_limit = canonical_bounded_usize(
-        args,
-        "limit",
-        CANONICAL_PAGE_DEFAULT,
-        1,
-        CANONICAL_PAGE_MAX,
-    )?;
+    let page_limit =
+        canonical_bounded_usize(args, "limit", CANONICAL_PAGE_DEFAULT, 1, CANONICAL_PAGE_MAX)?;
     let max_matches = canonical_bounded_usize(
         args,
         "max_results",
@@ -1225,7 +1543,7 @@ fn render_canonical_search(
     };
 
     if let Some(index) = canonical_index {
-        let Some(stored) = messages.get(index) else {
+        let Some(stored) = source.read_index(index)? else {
             return Err(format!(
                 "'canonical_index' {index} is out of range (canonical history has {total} messages)"
             ));
@@ -1278,80 +1596,65 @@ fn render_canonical_search(
             stored.message_id
         );
         let byte_budget = MAX_OUTPUT_CHARS.saturating_sub(out.len() + footer.len() + 1);
-        let record = canonical_record_base(stored, index);
+        let record = canonical_record_base(&stored, index);
         out.push_str(&canonical_message_line(record, &windows, byte_budget)?);
         append_footer(&mut out, &footer);
         return Ok(out);
     }
 
     if let Some(query) = query {
-        let (patterns, require_all) = canonical_compiled_patterns(
-            query,
-            args["is_regex"].as_bool().unwrap_or(false),
-            options.match_mode,
-            args["case_sensitive"]
-                .as_bool()
-                .unwrap_or(super::SEARCH_OVERFLOW_CASE_SENSITIVE_DEFAULT),
-        )?;
+        let is_regex = args["is_regex"].as_bool().unwrap_or(false);
+        let case_sensitive = args["case_sensitive"]
+            .as_bool()
+            .unwrap_or(super::SEARCH_OVERFLOW_CASE_SENSITIVE_DEFAULT);
+        let (patterns, require_all) =
+            canonical_compiled_patterns(query, is_regex, options.match_mode, case_sensitive)?;
         let lower_bound = from.unwrap_or(0);
         if lower_bound > total {
             return Err(format!(
                 "'from' index {lower_bound} is out of range (canonical history has {total} messages)"
             ));
         }
-        let mut matches: Vec<(usize, usize, usize, &'static str)> = Vec::new();
-        for (index, stored) in messages.iter().enumerate().skip(lower_bound) {
-            if let Some(role) = role_filter {
-                if stored.message.role != role {
-                    continue;
-                }
-            }
-            let body = canonical_body_text(&stored.message);
-            let content_text = canonical_search_text(&stored.message, &body);
-            let reasoning = canonical_model_reasoning(&stored.message);
-            let reasoning_text = reasoning
-                .as_ref()
-                .and_then(CanonicalModelReasoning::text)
-                .unwrap_or("");
-            let combined = if reasoning_text.is_empty() {
-                content_text.clone()
-            } else {
-                format!("{content_text}\n{reasoning_text}")
-            };
-            let (matched, hits) = canonical_match_stats(&patterns, require_all, &combined);
-            if !matched {
-                continue;
-            }
-            let (_, content_hits) =
-                canonical_match_stats(&patterns, require_all, &content_text);
-            let (_, reasoning_hits) =
-                canonical_match_stats(&patterns, require_all, reasoning_text);
-            let field = if content_hits > 0 && reasoning_hits > 0 {
-                "content+reasoning"
-            } else if content_hits > 0 {
-                "content"
-            } else if reasoning_hits > 0 {
-                "reasoning"
-            } else {
-                "content+reasoning"
-            };
-            let score = content_hits
-                .saturating_mul(2)
-                .saturating_add(reasoning_hits)
-                .saturating_add(hits);
-            matches.push((index, score, hits, field));
-        }
-        let matches_total = matches.len();
         let match_offset = match_offset.unwrap_or(0);
+        let mut fingerprint = Sha256::new();
+        for field in [
+            session_id,
+            query,
+            role_filter.unwrap_or(""),
+            options.match_mode.as_str(),
+            options.order.as_str(),
+        ] {
+            fingerprint.update(field.len().to_le_bytes());
+            fingerprint.update(field.as_bytes());
+        }
+        fingerprint.update(lower_bound.to_le_bytes());
+        fingerprint.update([u8::from(is_regex), u8::from(case_sensitive)]);
+        let snapshot = source.rank_snapshot(fingerprint.finalize().into());
+        let cached = match &snapshot {
+            Some(snapshot) => snapshot.cached(match_offset > 0)?,
+            None => None,
+        };
+        let matches = if let Some(cached) = cached {
+            cached
+        } else {
+            let matches = rank_canonical_matches(
+                source,
+                lower_bound,
+                role_filter,
+                options.order,
+                &patterns,
+                require_all,
+            )?;
+            if let Some(snapshot) = &snapshot {
+                snapshot.store(&matches);
+            }
+            matches
+        };
+        let matches_total = matches.len();
         if match_offset > matches_total {
             return Err(format!(
                 "'match_offset' {match_offset} is out of range (query has {matches_total} matches)"
             ));
-        }
-        if options.order == SearchOrder::Recent {
-            matches.sort_unstable_by_key(|(index, _, _, _)| std::cmp::Reverse(*index));
-        } else {
-            matches.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
         }
         let mut out = header;
         out.push_str(&format!(
@@ -1364,10 +1667,18 @@ fn render_canonical_search(
         let mut output_truncated = false;
         // `from` filters canonical indices before ranking. Pagination must skip
         // ranked matches instead, or later pages can never reach older hits.
-        for (index, _score, _hits, field) in
-            matches.into_iter().skip(match_offset).take(max_matches)
+        let page = &matches[match_offset..matches_total.min(match_offset + max_matches)];
+        let records = source.read_matches(page)?;
+        for &CanonicalRankedMatch {
+            index,
+            message_id,
+            field,
+            ..
+        } in page
         {
-            let stored = &messages[index];
+            let stored = records
+                .get(&message_id)
+                .ok_or("Canonical history changed; restart the search.")?;
             let body = canonical_body_text(&stored.message);
             let content_text = canonical_search_text(&stored.message, &body);
             let reasoning = canonical_model_reasoning(&stored.message);
@@ -1375,9 +1686,13 @@ fn render_canonical_search(
                 .as_ref()
                 .and_then(CanonicalModelReasoning::text)
                 .unwrap_or("");
-            let mut record = canonical_record_base(&stored, index);
+            let mut record = canonical_record_base(stored, index);
             record.insert("match_fields".to_string(), json!(field));
-            let snippet_field = if field == "reasoning" || (field == "content+reasoning" && !content_text.is_empty() && !patterns.iter().any(|p| p.is_match(&content_text))) {
+            let snippet_field = if field == "reasoning"
+                || (field == "content+reasoning"
+                    && !content_text.is_empty()
+                    && !patterns.iter().any(|p| p.is_match(&content_text)))
+            {
                 reasoning_text
             } else {
                 content_text.as_str()
@@ -1438,34 +1753,15 @@ fn render_canonical_search(
             ));
         }
     }
-    let mut selected: Vec<(usize, &StoredMessage)> = Vec::new();
-    let mut next_from = None;
-    match start {
-        None => {
-            selected = messages
-                .iter()
-                .enumerate()
-                .filter(|(_, stored)| role_filter.is_none_or(|role| stored.message.role == role))
-                .collect::<Vec<_>>();
-            let skip = selected.len().saturating_sub(page_limit);
-            selected = selected.into_iter().skip(skip).collect();
-        }
-        Some(start) => {
-            let mut last_scanned = start;
-            for (index, stored) in messages.iter().enumerate().skip(start) {
-                last_scanned = index + 1;
-                if role_filter.is_none_or(|role| stored.message.role == role) {
-                    selected.push((index, stored));
-                    if selected.len() >= page_limit {
-                        break;
-                    }
-                }
-            }
-            if last_scanned < total {
-                next_from = Some(last_scanned);
-            }
-        }
-    }
+    let selected = source.read_page(start, page_limit, role_filter)?;
+    let next_from = if start.is_some() && selected.len() == page_limit {
+        selected
+            .last()
+            .map(|(index, _)| index + 1)
+            .filter(|index| *index < total)
+    } else {
+        None
+    };
     let role_label = role_filter.map_or_else(
         || "role=any".to_string(),
         |role| canonical_filter_echo("role", role),
@@ -1490,7 +1786,10 @@ fn render_canonical_search(
         {
             record.insert(
                 "reasoning_preview".to_string(),
-                json!(canonical_preview(reasoning, CANONICAL_REASONING_PREVIEW_CHARS)),
+                json!(canonical_preview(
+                    reasoning,
+                    CANONICAL_REASONING_PREVIEW_CHARS
+                )),
             );
         }
         let line = canonical_record_line(record);
@@ -4529,6 +4828,114 @@ mod canonical_history_tests {
             .collect()
     }
 
+    #[test]
+    fn canonical_sqlite_browse_and_index_only_decode_selected_rows() {
+        let temp = std::env::temp_dir().join(format!("canonical-browse-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("history.sqlite");
+        crate::ai::history::append_history_messages(
+            &path,
+            &[
+                Message::text("assistant", "unrelated"),
+                Message::text("assistant", "removed"),
+                Message::text("user", "first kept question"),
+                Message::text("assistant", "second reply"),
+                Message::text("user", "latest question"),
+            ],
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "
+            DELETE FROM messages WHERE id = 2;
+            UPDATE messages SET tool_calls = 'malformed tool calls' WHERE id = 1;
+        ",
+        )
+        .unwrap();
+        drop(conn);
+
+        let message = records(
+            &read_canonical_search(&path, "session", &json!({"canonical_index": 1})).unwrap(),
+        );
+        assert_eq!(message[0]["message_id"], 3);
+        assert_eq!(message[0]["body"], "first kept question");
+
+        let page = records(
+            &read_canonical_search(&path, "session", &json!({"role": "user", "limit": 2})).unwrap(),
+        );
+        assert_eq!(
+            page.iter()
+                .map(|row| row["canonical_index"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            [1, 3]
+        );
+        assert_eq!(page[1]["body_preview"], "latest question");
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn canonical_sqlite_ranked_pages_reuse_the_snapshot_after_append() {
+        let temp = std::env::temp_dir().join(format!("canonical-ranked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("history.sqlite");
+        crate::ai::history::append_history_messages(
+            &path,
+            &[
+                Message::text("user", "needle first"),
+                Message::text("assistant", "needle second"),
+            ],
+        )
+        .unwrap();
+        let first = read_canonical_search(
+            &path,
+            "session",
+            &json!({
+                "query": "needle", "order": "recent", "max_results": 1
+            }),
+        )
+        .unwrap();
+        assert_eq!(records(&first)[0]["canonical_index"], 1);
+        assert_eq!(next_match_offset(&first), Some(1));
+
+        crate::ai::history::append_history_messages(
+            &path,
+            &[Message::text("tool", "needle in newly appended evidence")],
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("UPDATE messages SET tool_calls = 'malformed tool calls' WHERE id = 3;")
+            .unwrap();
+        drop(conn);
+        let next = read_canonical_search(
+            &path,
+            "session",
+            &json!({
+                "query": "needle", "order": "recent", "max_results": 1, "match_offset": 1
+            }),
+        )
+        .unwrap();
+        assert_eq!(records(&next)[0]["canonical_index"], 0);
+        assert_eq!(next_match_offset(&next), None);
+        assert!(next.contains("canonical_total=3"));
+        assert!(next.contains("total_matches=2"));
+        crate::ai::history::replace_history_messages(
+            &path,
+            &[Message::text("user", "needle after rewind")],
+        )
+        .unwrap();
+        let stale = read_canonical_search(
+            &path,
+            "session",
+            &json!({
+                "query": "needle", "order": "recent", "max_results": 1, "match_offset": 1
+            }),
+        )
+        .unwrap_err();
+        assert!(stale.contains("restart without match_offset"));
+        std::fs::remove_dir_all(temp).unwrap();
+    }
+
     fn next_match_offset(output: &str) -> Option<usize> {
         let value = output
             .lines()
@@ -4556,7 +4963,10 @@ mod canonical_history_tests {
             );
             match next {
                 Some(next) => {
-                    assert!(!page.is_empty(), "continuation must make progress: {output}");
+                    assert!(
+                        !page.is_empty(),
+                        "continuation must make progress: {output}"
+                    );
                     assert_eq!(next, offset + page.len(), "{output}");
                     offset = next;
                 }
@@ -4782,8 +5192,16 @@ mod canonical_history_tests {
         .unwrap();
         let got_alpha = records(&alpha);
         assert_eq!(got_alpha.len(), 2, "{alpha}");
-        assert!(got_alpha.iter().any(|record| record["canonical_index"] == 1));
-        assert!(got_alpha.iter().any(|record| record["canonical_index"] == 0));
+        assert!(
+            got_alpha
+                .iter()
+                .any(|record| record["canonical_index"] == 1)
+        );
+        assert!(
+            got_alpha
+                .iter()
+                .any(|record| record["canonical_index"] == 0)
+        );
         assert!(
             got_alpha
                 .iter()
@@ -4865,7 +5283,10 @@ mod canonical_history_tests {
             &json!({"scope": "canonical", "query": "x", "match": "phrase", "is_regex": true}),
         )
         .unwrap_err();
-        assert!(err.contains("match='phrase' requires is_regex=false"), "{err}");
+        assert!(
+            err.contains("match='phrase' requires is_regex=false"),
+            "{err}"
+        );
 
         let conflict = render_canonical_search(
             &messages,
@@ -4991,7 +5412,8 @@ mod canonical_history_tests {
     #[test]
     fn canonical_search_metadata_declares_ranked_match_paging() {
         let metadata: Value =
-            serde_json::from_str(include_str!("../tool_descriptions/search_overflow.json")).unwrap();
+            serde_json::from_str(include_str!("../tool_descriptions/search_overflow.json"))
+                .unwrap();
         let properties = &metadata["parameters"]["properties"];
         assert_eq!(properties["match_offset"]["type"], "integer");
         assert_eq!(properties["match_offset"]["minimum"], 0);
@@ -5069,11 +5491,19 @@ mod canonical_history_tests {
             &json!({"scope": "canonical", "query": "apply_patch", "max_results": 30}),
         )
         .unwrap();
-        assert!(searched.len() <= MAX_OUTPUT_CHARS, "{} bytes", searched.len());
+        assert!(
+            searched.len() <= MAX_OUTPUT_CHARS,
+            "{} bytes",
+            searched.len()
+        );
         let search_shown = records(&searched).len();
         assert!(search_shown > 0 && search_shown < messages.len());
         assert!(searched.contains("output_truncated=true"));
-        assert_eq!(next_match_offset(&searched), Some(search_shown), "{searched}");
+        assert_eq!(
+            next_match_offset(&searched),
+            Some(search_shown),
+            "{searched}"
+        );
         let mut search_indices: Vec<_> = records(&searched)
             .iter()
             .map(|record| record["canonical_index"].as_u64().unwrap() as usize)
@@ -5192,18 +5622,8 @@ mod canonical_history_tests {
             })
         );
         let messages = vec![
-            stored(
-                1,
-                "assistant",
-                "first body",
-                Some(&plaintext_marker),
-            ),
-            stored(
-                2,
-                "assistant",
-                "second body",
-                Some(&encrypted_marker),
-            ),
+            stored(1, "assistant", "first body", Some(&plaintext_marker)),
+            stored(2, "assistant", "second body", Some(&encrypted_marker)),
         ];
 
         let searched = render_canonical_search(
@@ -5241,10 +5661,7 @@ mod canonical_history_tests {
         .unwrap();
         let hidden_record = &records(&hidden_body)[0];
         assert!(hidden_record.get("reasoning").is_none());
-        assert_eq!(
-            hidden_record["reasoning_state"],
-            "encrypted_replay_hidden"
-        );
+        assert_eq!(hidden_record["reasoning_state"], "encrypted_replay_hidden");
         assert!(!hidden_body.contains("cipher-secret"));
         assert!(!hidden_body.contains(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX));
     }

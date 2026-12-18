@@ -474,12 +474,7 @@ fn retention_maintenance_keeps_memo_entries() {
     }
 }
 
-fn distilled_entry(
-    id: &str,
-    category: &str,
-    note: &str,
-    ts: &str,
-) -> AgentMemoryEntry {
+fn distilled_entry(id: &str, category: &str, note: &str, ts: &str) -> AgentMemoryEntry {
     let mut entry = entry_with_id(id, category, note, ts, 150);
     let source_digest = "source-1".to_string();
     entry.distilled = Some(crate::ai::knowledge::distilled::DistilledMetadata {
@@ -532,18 +527,34 @@ fn retention_protects_verified_distilled_entries() {
     all.push(inactive.clone());
     write_lines(&path, &all);
 
-    assert!(crate::ai::tools::service::memory::is_retention_protected(&distilled));
-    assert!(!crate::ai::tools::service::memory::is_retention_protected(&inactive));
+    assert!(crate::ai::tools::service::memory::is_retention_protected(
+        &distilled
+    ));
+    assert!(!crate::ai::tools::service::memory::is_retention_protected(
+        &inactive
+    ));
     let store = MemoryStore::for_tests_with_path(path.clone());
     store.enforce_max_entries(5, 2).unwrap();
     let after_quota = read_entries(&path);
     assert_eq!(after_quota.len(), 5);
-    assert!(after_quota.iter().any(|e| e.id.as_deref() == Some("distilled-1")));
-    assert!(!after_quota.iter().any(|e| e.id.as_deref() == Some("distilled-inactive")));
+    assert!(
+        after_quota
+            .iter()
+            .any(|e| e.id.as_deref() == Some("distilled-1"))
+    );
+    assert!(
+        !after_quota
+            .iter()
+            .any(|e| e.id.as_deref() == Some("distilled-inactive"))
+    );
 
     store.prune_low_value_memories(0.9, 1).unwrap();
     let after_prune = read_entries(&path);
-    assert!(after_prune.iter().any(|e| e.id.as_deref() == Some("distilled-1")));
+    assert!(
+        after_prune
+            .iter()
+            .any(|e| e.id.as_deref() == Some("distilled-1"))
+    );
 
     let _ = std::fs::remove_file(&path);
 }
@@ -733,6 +744,50 @@ fn archive_cleanup_keeps_single_newest_distilled_revision_per_id() {
         .collect();
     assert_eq!(archived_rows.len(), 1);
     assert_eq!(archived_rows[0].note, "newer archived revision");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_cleanup_replaces_an_older_memo_revision_across_batches() {
+    let dir = unique_path("memo_revision_across_batches").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let latest = entry_with_id("memo-1", "memo", "current", "2026-01-03T00:00:00Z", 150);
+    let middle = entry_with_id(" memo-1 ", "memo", "middle", "2026-01-02T00:00:00Z", 150);
+    let oldest = entry_with_id("memo-1", "memo", "oldest", "2026-01-01T00:00:00Z", 150);
+    write_lines(&path, std::slice::from_ref(&latest));
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    let first = path.with_extension("jsonl.1");
+    write_lines(&first, std::slice::from_ref(&oldest));
+    store.cleanup_archives(0, 0, 0).unwrap();
+    assert_eq!(read_entries(&path), [oldest, latest.clone()]);
+
+    let second = path.with_extension("jsonl.2");
+    write_lines(&second, std::slice::from_ref(&middle));
+    store.cleanup_archives(0, 0, 0).unwrap();
+    assert!(!second.exists());
+    assert_eq!(read_entries(&path), [middle, latest]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn archive_cleanup_deduplicates_current_memos_when_archive_only_contains_copies() {
+    let dir = unique_path("memo_duplicate_archive").with_extension("");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("memory.jsonl");
+    let latest = entry_with_id("memo-1", "memo", "current", "2026-01-03T00:00:00Z", 150);
+    let middle = entry_with_id("memo-1", "memo", "middle", "2026-01-02T00:00:00Z", 150);
+    let oldest = entry_with_id("memo-1", "memo", "oldest", "2026-01-01T00:00:00Z", 150);
+    write_lines(&path, &[oldest, middle.clone(), latest.clone(), latest.clone()]);
+    let archive = path.with_extension("jsonl.1");
+    write_lines(&archive, std::slice::from_ref(&latest));
+    let store = MemoryStore::for_tests_with_path(path.clone());
+
+    store.cleanup_archives(0, 0, 0).unwrap();
+
+    assert!(!archive.exists());
+    assert_eq!(read_entries(&path), [middle, latest]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

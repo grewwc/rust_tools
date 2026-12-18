@@ -85,13 +85,13 @@ pub(in crate::ai) use sqlite::MarkMessageUpdate;
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::fork_history_for_subagent;
 pub(in crate::ai) use sqlite::read_previous_turn_messages_sqlite;
+pub(in crate::ai) use sqlite::{
+    CanonicalHistoryReader, read_rewind_ledger_messages_sqlite, with_canonical_history_sqlite,
+    with_rewind_user_messages_sqlite,
+};
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::{
     read_all_messages_sqlite, read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,
-};
-pub(in crate::ai) use sqlite::{
-    read_rewind_ledger_messages_sqlite, read_stored_messages_sqlite,
-    with_rewind_user_messages_sqlite,
 };
 
 /// Prepare an independent history file for a sub-agent. First dispatch forks
@@ -891,8 +891,7 @@ fn context_projection_fingerprint(
     // v52: discard inferred DeepSeek routes and rebuild eligible tool reasoning.
     // v53: keep recorded routes independent of registry policy and defer tool reasoning billing.
     // v54: request projections slide old unmarked reasoning on every build,
-    // drop obsolete first-use tool guidance in forgotten spans, and use the
-    // default four-turn forgetting window unless configured higher.
+    // and drop obsolete first-use tool guidance in forgotten spans.
     const PROJECTION_VERSION: u8 = 54;
     projection_cache_key(
         PROJECTION_VERSION,

@@ -6,9 +6,9 @@ pub(in crate::ai) use adapter::{
     openai_adapter, opencode_adapter,
 };
 pub(in crate::ai) use adapter::{
-    ProviderAdapter, ThinkingOffCapability, ThinkingReplayDefaults, ToolCallReasoningReplay,
-    adapter_for, compatible_wire_shapes, reasoning_effort_reduces_thinking_for,
-    thinking_dialect_for, thinking_off_capability_for,
+    ProviderAdapter, ReasoningReplayScope, ThinkingOffCapability, ThinkingReplayDefaults,
+    ToolCallReasoningReplay, adapter_for, compatible_wire_shapes,
+    reasoning_effort_reduces_thinking_for, thinking_dialect_for, thinking_off_capability_for,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize, Default)]

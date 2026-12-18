@@ -575,6 +575,7 @@ impl ToolExecutor for RoundToolExecutorAdapter {
                         output.execution_outcomes.push(None);
                     } else {
                         let result = execute_tool_calls_with_suppressed_read_only_calls(
+                            &app.os,
                             &self.session_id,
                             &snapshot,
                             &self.shared_mcp_client,
@@ -602,6 +603,7 @@ impl ToolExecutor for RoundToolExecutorAdapter {
                 return Ok(output);
             }
             let result = execute_tool_calls_with_suppressed_read_only_calls(
+                &app.os,
                 &self.session_id,
                 &snapshot,
                 &self.shared_mcp_client,

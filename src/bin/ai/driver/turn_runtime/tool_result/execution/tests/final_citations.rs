@@ -643,9 +643,8 @@ fn citation_rewrite_commits_only_the_accepted_final() {
 
 #[test]
 fn citation_reopen_does_not_resurrect_rejected_draft_after_tool_round() {
-    // A rejected conclusion is transactionally hidden. A verification tool round
-    // may establish its own live-narration dedupe candidate, but it must never
-    // resurrect the rejected draft as already-visible terminal content.
+    // Neither a rejected conclusion nor a verification tool round's provisional
+    // text counts as already-visible terminal content.
     let root = std::env::temp_dir().join(format!(
         "citation-reopen-dedupe-{}",
         uuid::Uuid::new_v4().simple()
@@ -701,8 +700,7 @@ fn citation_reopen_does_not_resurrect_rejected_draft_after_tool_round() {
         assert!(matches!(first_step, TurnLoopStep::Continue));
         assert_eq!(terminal_dedupe_candidate, None);
 
-        // Step 2: the model verifies with a tool round. Its narration is visible
-        // and therefore becomes the only valid dedupe candidate.
+        // Step 2: verify with a tool round without publishing its provisional text.
         let second_step = handle_iteration_execution(
             &mut app,
             "fix the bug",
@@ -711,7 +709,7 @@ fn citation_reopen_does_not_resurrect_rejected_draft_after_tool_round() {
             IterationExecution::ToolCall(ToolCallExecution {
                 stream_result: crate::ai::types::StreamResult {
                     outcome: crate::ai::types::StreamOutcome::ToolCall,
-                    assistant_text: "核对计数器定义区块的行号，确保最终引用精确。".to_string(),
+                    assistant_text: draft.to_string(),
                     tool_calls: vec![test_tool_call(
                         "call_verify",
                         TEST_REPLAY_TOOL,
@@ -740,10 +738,7 @@ fn citation_reopen_does_not_resurrect_rejected_draft_after_tool_round() {
         )
         .unwrap();
         assert!(matches!(second_step, TurnLoopStep::Continue));
-        assert_eq!(
-            terminal_dedupe_candidate.as_deref(),
-            Some("核对计数器定义区块的行号，确保最终引用精确。")
-        );
+        assert_eq!(terminal_dedupe_candidate, None);
 
         // Step 3: the model re-answers verbatim. The accepted answer plus warning
         // is now the sole terminal commit; the rejected first draft was never shown.

@@ -4,15 +4,15 @@
 //! overflow/summary archives remain the recovery source. Helpers here only
 //! touch request-projection messages after archival has completed.
 
-use super::*;
 use super::super::types::has_runtime_message_metadata;
+use super::*;
 
 /// Default number of recent real-user tasks retained verbatim by projection.
 /// Older completed spans are summarized and archived at a turn boundary even
 /// while the request is still below `history.max_chars`, so a long session does
 /// not keep every completed task resident by default. `ai.history.keep_last`
 /// overrides this value.
-pub(in crate::ai) const DEFAULT_HISTORY_KEEP_LAST: usize = 4;
+pub(in crate::ai) const DEFAULT_HISTORY_KEEP_LAST: usize = 64;
 
 /// Runtime-generated notes that can be dropped from a forgotten completed
 /// span. User side-notes and real user messages are never matched here; they
@@ -30,13 +30,12 @@ pub(in crate::ai) fn is_disposable_runtime_projection_note(message: &Message) ->
             .is_some_and(|text| text.starts_with("[tool_first_use_guidance name="))
 }
 
-/// Completed user tasks do not replay model reasoning into later requests.
+/// Drop unbound model reasoning from completed user tasks.
 /// Keep provider-owned exact/encrypted replay state while its message remains
 /// in the projection: it is protocol state, not free-form narration, and the
 /// provider contract forbids trimming it independently of the message. The
 /// request layer applies the task/round replay scope to those markers, so
-/// completed-task state is omitted from the destination request without
-/// mutating its protocol-bearing history message.
+/// each provider can replay the state it needs without mutating history.
 pub(in crate::ai) fn forget_completed_task_reasoning(messages: &mut [Message]) {
     let Some(current_user) = last_real_user_index(messages) else {
         return;
@@ -109,14 +108,12 @@ mod tests {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "ai-forgetting-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir = std::env::temp_dir().join(format!("ai-forgetting-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let mut messages = Vec::new();
-        for turn in 0..6usize {
+        let last_turn = DEFAULT_HISTORY_KEEP_LAST + 1;
+        for turn in 0..=last_turn {
             messages.push(message("user", format!("task input {turn}")));
             if turn == 0 {
                 messages.push(side_note("Keep the original side constraint."));
@@ -126,7 +123,7 @@ mod tests {
                 ));
             }
             let mut answer = message("assistant", format!("task answer {turn}"));
-            if turn == 0 || turn == 5 {
+            if turn == 0 || turn == last_turn {
                 answer.reasoning_content = Some(format!("reasoning for task {turn}"));
             }
             messages.push(answer);
@@ -179,19 +176,14 @@ mod tests {
         assert_eq!(retained_users.len(), DEFAULT_HISTORY_KEEP_LAST);
         assert_eq!(
             retained_users,
-            vec![
-                "task input 2",
-                "task input 3",
-                "task input 4",
-                "task input 5"
-            ]
+            (2..=last_turn)
+                .map(|turn| format!("task input {turn}"))
+                .collect::<Vec<_>>()
         );
         assert!(
-            projected
-                .iter()
-                .any(|message| is_side_note_message(message)
-                    && value_to_string(&message.content)
-                        .contains("Keep the original side constraint.")),
+            projected.iter().any(|message| is_side_note_message(message)
+                && value_to_string(&message.content)
+                    .contains("Keep the original side constraint.")),
             "user side-notes remain protected"
         );
         assert!(
@@ -219,11 +211,11 @@ mod tests {
         );
         let current_answer = projected
             .iter()
-            .find(|message| value_to_string(&message.content).contains("task answer 5"))
+            .find(|message| value_to_string(&message.content) == format!("task answer {last_turn}"))
             .expect("current-task answer remains");
         assert_eq!(
             current_answer.reasoning_content.as_deref(),
-            Some("reasoning for task 5")
+            Some(format!("reasoning for task {last_turn}").as_str())
         );
 
         let archived = snapshot_files(&dir);
@@ -247,13 +239,11 @@ mod tests {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let dir = std::env::temp_dir().join(format!(
-            "ai-forgetting-fallback-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("ai-forgetting-fallback-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut messages = Vec::new();
-        for turn in 0..6usize {
+        for turn in 0..DEFAULT_HISTORY_KEEP_LAST + 2 {
             messages.push(message(
                 "user",
                 format!("task input {turn} {}", "x".repeat(120)),

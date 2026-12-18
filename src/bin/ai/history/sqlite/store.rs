@@ -461,6 +461,156 @@ pub(in crate::ai) fn read_stored_messages_sqlite(
     read_stored_where(&conn, "id > ?1", &[after_message_id], false)
 }
 
+pub(in crate::ai) struct CanonicalHistoryReader<'conn> {
+    conn: &'conn Connection,
+    pub(in crate::ai) total: usize,
+    pub(in crate::ai) generation: Option<i64>,
+    pub(in crate::ai) watermark: i64,
+}
+
+pub(in crate::ai) fn with_canonical_history_sqlite<R>(
+    path: &Path,
+    read: impl FnOnce(CanonicalHistoryReader<'_>) -> R,
+) -> io::Result<R> {
+    let mut conn = super::connection::open_history_db_read_only(path)?;
+    let tx = conn.transaction().map_err(io::Error::other)?;
+    let total: i64 = tx
+        .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+        .map_err(io::Error::other)?;
+    let watermark = tx
+        .query_row("SELECT COALESCE(MAX(id), 0) FROM messages", [], |row| {
+            row.get(0)
+        })
+        .map_err(io::Error::other)?;
+    let generation = super::revision::history_generation(&tx).ok();
+    Ok(read(CanonicalHistoryReader {
+        conn: &tx,
+        total: usize::try_from(total).map_err(io::Error::other)?,
+        generation,
+        watermark,
+    }))
+}
+
+impl CanonicalHistoryReader<'_> {
+    fn id_at(&self, index: usize) -> io::Result<Option<i64>> {
+        if index >= self.total {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT id FROM messages ORDER BY id LIMIT 1 OFFSET ?1",
+                [i64::try_from(index).unwrap_or(i64::MAX)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io::Error::other)
+    }
+
+    pub(in crate::ai) fn read_index(&self, index: usize) -> io::Result<Option<StoredMessage>> {
+        let Some(id) = self.id_at(index)? else {
+            return Ok(None);
+        };
+        read_stored_where(self.conn, "id = ?1", &[id], false).map(|mut rows| rows.pop())
+    }
+
+    pub(in crate::ai) fn read_ids(&self, ids: &[i64]) -> io::Result<Vec<StoredMessage>> {
+        read_stored_ids(self.conn, ids)
+    }
+
+    pub(in crate::ai) fn visit_from(
+        &self,
+        from: usize,
+        mut visit: impl FnMut(usize, &StoredMessage),
+    ) -> io::Result<()> {
+        let Some(first_id) = self.id_at(from)? else {
+            return Ok(());
+        };
+        let mut index = from;
+        visit_stored_where(self.conn, "id >= ?1", &[first_id], false, |stored| {
+            visit(index, &stored);
+            index += 1;
+            false
+        })
+    }
+
+    pub(in crate::ai) fn read_page(
+        &self,
+        from: Option<usize>,
+        limit: usize,
+        role: Option<&str>,
+    ) -> io::Result<Vec<(usize, StoredMessage)>> {
+        let (first_id, order) = if let Some(from) = from {
+            let Some(id) = self.id_at(from)? else {
+                return Ok(Vec::new());
+            };
+            (id, "ASC")
+        } else {
+            (i64::MIN, "DESC")
+        };
+        let mut selection = self
+            .conn
+            .prepare(&format!(
+                "SELECT id FROM messages WHERE id >= ?1 AND (?2 IS NULL OR role = ?2)
+             ORDER BY id {order} LIMIT ?3"
+            ))
+            .map_err(io::Error::other)?;
+        let mut ids = selection
+            .query_map(
+                params![first_id, role, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(io::Error::other)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(io::Error::other)?;
+        if from.is_none() {
+            ids.reverse();
+        }
+        let Some(&first_selected) = ids.first() else {
+            return Ok(Vec::new());
+        };
+        let count_between = |lower, upper| -> io::Result<usize> {
+            let count: i64 = self
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM messages WHERE id >= ?1 AND id < ?2",
+                    params![lower, upper],
+                    |row| row.get(0),
+                )
+                .map_err(io::Error::other)?;
+            usize::try_from(count).map_err(io::Error::other)
+        };
+        let mut index = match (from, role) {
+            (Some(from), Some(_)) => from + count_between(first_id, first_selected)?,
+            (Some(from), None) => from,
+            (None, None) => self.total - ids.len(),
+            (None, Some(_)) => {
+                let suffix: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM messages WHERE id >= ?1",
+                        [first_selected],
+                        |row| row.get(0),
+                    )
+                    .map_err(io::Error::other)?;
+                self.total - usize::try_from(suffix).map_err(io::Error::other)?
+            }
+        };
+        let rows = self.read_ids(&ids)?;
+        let mut page = Vec::with_capacity(rows.len());
+        for (position, row) in rows.into_iter().enumerate() {
+            page.push((index, row));
+            if let Some(&next_id) = ids.get(position + 1) {
+                index += if role.is_some() {
+                    count_between(ids[position], next_id)?
+                } else {
+                    1
+                };
+            }
+        }
+        Ok(page)
+    }
+}
+
 /// Read the last `limit` canonical rows together with the full row count.
 /// Equivalent to `read_stored_messages_sqlite(path, 0)` followed by a tail
 /// `split_off`, without decoding the rows the caller would discard. A cut tail
@@ -692,8 +842,15 @@ pub(in crate::ai) fn read_stored_messages_by_ids_sqlite(
         return Ok(Vec::new());
     }
     let conn = super::connection::open_history_db_read_only(path)?;
+    read_stored_ids(&conn, ids)
+}
+
+fn read_stored_ids(conn: &Connection, ids: &[i64]) -> io::Result<Vec<StoredMessage>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let placeholders = vec!["?"; ids.len()].join(",");
-    read_stored_where(&conn, &format!("id IN ({placeholders})"), ids, false)
+    read_stored_where(conn, &format!("id IN ({placeholders})"), ids, false)
 }
 
 /// Select conclusions within a real user turn, or count backwards through all
@@ -787,6 +944,29 @@ fn read_stored_where_until(
     descending: bool,
     mut stop: impl FnMut(&StoredMessage) -> bool,
 ) -> io::Result<Vec<StoredMessage>> {
+    let mut out = Vec::new();
+    visit_stored_where(conn, predicate, ids, descending, |stored| {
+        if stop(&stored) {
+            out.clear();
+            out.push(stored);
+            true
+        } else {
+            if !descending {
+                out.push(stored);
+            }
+            false
+        }
+    })?;
+    Ok(out)
+}
+
+fn visit_stored_where(
+    conn: &Connection,
+    predicate: &str,
+    ids: &[i64],
+    descending: bool,
+    mut stop: impl FnMut(StoredMessage) -> bool,
+) -> io::Result<()> {
     let timestamp_column = if conn
         .prepare("SELECT * FROM messages LIMIT 0")
         .map_err(|e| io::Error::other(e.to_string()))?
@@ -824,17 +1004,13 @@ fn read_stored_where_until(
             })
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let mut out = Vec::new();
     for row in rows {
         let stored = row.map_err(|e| io::Error::other(e.to_string()))?;
-        if stop(&stored) {
-            return Ok(vec![stored]);
-        }
-        if !descending {
-            out.push(stored);
+        if stop(stored) {
+            break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(in crate::ai) fn read_message_watermark_sqlite(path: &Path) -> io::Result<i64> {

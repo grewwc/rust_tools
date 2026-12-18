@@ -68,6 +68,7 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round(
     }
 )]
 pub(in crate::ai::driver::turn_runtime) fn execute_tool_calls_for_round(
+    kernel: &aios_kernel::kernel::SharedKernel,
     session_id: &str,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
@@ -77,6 +78,7 @@ pub(in crate::ai::driver::turn_runtime) fn execute_tool_calls_for_round(
     _iteration: usize,
 ) -> Result<ExecuteToolCallsResult, Box<dyn std::error::Error>> {
     tools::execute_tool_calls(
+        kernel,
         session_id,
         mcp_client,
         shared_mcp_client,
@@ -359,6 +361,7 @@ pub(in crate::ai::driver::turn_runtime) fn terminal_dedupe_candidate_from_assist
 }
 
 pub(in crate::ai::driver::turn_runtime) fn execute_tool_calls_with_suppressed_read_only_calls(
+    kernel: &aios_kernel::kernel::SharedKernel,
     session_id: &str,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
@@ -370,6 +373,7 @@ pub(in crate::ai::driver::turn_runtime) fn execute_tool_calls_with_suppressed_re
 ) -> Result<ExecuteToolCallsResult, Box<dyn std::error::Error>> {
     if suppressed_results.is_empty() {
         return execute_tool_calls_for_round(
+            kernel,
             session_id,
             mcp_client,
             shared_mcp_client,
@@ -396,6 +400,7 @@ pub(in crate::ai::driver::turn_runtime) fn execute_tool_calls_with_suppressed_re
         }
     } else {
         execute_tool_calls_for_round(
+            kernel,
             session_id,
             mcp_client,
             shared_mcp_client,

@@ -430,6 +430,89 @@ fn stream_response_discards_valid_tools_on_any_explicit_truncation_signal() {
 }
 
 #[test]
+fn high_reasoning_usage_never_reclassifies_an_unmarked_answer() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    crate::ai::driver::signal::clear_request_interrupt();
+    let mut app = test_app();
+    let mut state = StreamProcessingState::new();
+    let reasoning = "Thinking about the changes.";
+    let body = format!(
+        "{}The final fix is ready.",
+        "Working through the change. ".repeat(48)
+    );
+    state.content.finish_reason_seen = true;
+    state.content.finish_reason_value = Some("stop".into());
+    state.content.saw_reasoning_output = true;
+    state.content.reasoning_text = reasoning.into();
+    state.content.count_reasoning_delta(reasoning);
+    state.content.assistant_text = body.clone();
+    state.pending_llm_usage = Some((
+        String::new(),
+        serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": 400,
+            "total_tokens": 500,
+            "completion_tokens_details": {"reasoning_tokens": 300}
+        }))
+        .unwrap(),
+    ));
+    let result =
+        finalize_stream_response(&mut app, &mut String::new(), &StreamMarkers::new(), state)
+            .unwrap();
+    assert_eq!(result.outcome, StreamOutcome::Completed);
+    assert_eq!(result.assistant_text, body);
+    assert_eq!(result.reasoning_text, reasoning);
+}
+
+#[test]
+fn missing_completion_usage_does_not_withhold_a_valid_body() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    crate::ai::driver::signal::clear_request_interrupt();
+    let mut app = test_app();
+    let answer = format!(
+        "<think>Literal XML</think>{}",
+        (0..25)
+            .map(|index| format!("Verified finding {index} supports the final answer. "))
+            .collect::<String>()
+    );
+    let markers = StreamMarkers::new();
+    let mut state = initial_stream_processing_state(&app);
+    let mut history = String::new();
+    let adapter = provider::adapter_for(
+        provider::ApiProvider::Alibaba,
+        provider::ALIBABA_DEFAULT_ENDPOINT,
+    );
+    for payload in [
+        serde_json::json!({"choices": [{"delta": {"reasoning_content": "I will check."}}]}),
+        serde_json::json!({"choices": [{"delta": {"content": answer}}]}),
+        serde_json::json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+        serde_json::json!({"choices": [], "usage": {
+            "prompt_tokens": 100, "completion_tokens_details": {"reasoning_tokens": 490}
+        }}),
+    ] {
+        process_stream_payload(
+            &mut app,
+            &mut history,
+            &markers,
+            &mut state,
+            adapter,
+            None,
+            &payload.to_string(),
+        )
+        .unwrap();
+    }
+    let result = finalize_stream_response(&mut app, &mut history, &markers, state).unwrap();
+    assert_eq!(result.outcome, StreamOutcome::Completed);
+    assert_eq!(result.usage_completion_tokens, 490);
+    assert_eq!(result.assistant_text, answer);
+    assert_eq!(history, answer);
+}
+
+#[test]
 fn stream_end_flush_restores_unclosed_bare_xml_candidate() {
     let mut app = test_app();
     let markers = StreamMarkers::new();

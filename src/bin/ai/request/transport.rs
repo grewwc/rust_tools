@@ -1569,7 +1569,7 @@ mod budget_tests {
                 Some(expected),
                 "route {upstream} at {endpoint}"
             );
-            assert_eq!(projected[1].reasoning_content.as_deref(), Some(""));
+            assert_eq!(projected[1].reasoning_content.as_deref(), Some(expected));
             assert_eq!(projected[3].reasoning_content.as_deref(), Some(""));
         }
     }
@@ -1764,11 +1764,9 @@ mod budget_tests {
             for label in ["completed_tool", "completed_answer"] {
                 assert_eq!(
                     reasoning_wire_message(&wire, label)["reasoning_content"],
-                    ""
+                    label
                 );
             }
-            // The official DeepSeek API needs verbatim reasoning from every
-            // tool round in the current task, including rounds past the window.
             for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
                 let label = format!("active_{round}");
                 assert_eq!(
@@ -2741,7 +2739,7 @@ mod budget_tests {
         for (model, tools_enabled, expected_reasoning) in [
             (deepseek, false, None),
             (anthropic.as_str(), true, None),
-            (deepseek, true, Some("")),
+            (deepseek, true, Some(reasoning.as_str())),
         ] {
             let core = prepare_projection_core_with_thinking(
                 &app,
@@ -2847,7 +2845,7 @@ mod budget_tests {
             let previous = &core.messages[core.messages.len() - 2];
             assert_eq!(
                 previous.reasoning_content.as_deref(),
-                Some("")
+                Some(reasoning.as_str())
             );
             assert_eq!(previous.content.as_str(), Some(answer.as_str()));
             outcomes.push((rebuilt.before_chars, rebuilt.after_chars, rebuilt.messages));
@@ -3194,7 +3192,15 @@ mod budget_tests {
         messages.push(recorded_replay_question(json!([
             {"type":"text", "text":"Second question"}
         ])));
-        let mut expected_ids = Vec::new();
+        let intermediate_id = "rs_projection_intermediate";
+        messages.push(Message {
+            reasoning_content: Some(encoded(intermediate_id)),
+            ..Message::text("assistant", "Interim answer")
+        });
+        messages.push(crate::ai::history::runtime_synthetic_user_message(json!(
+            "Continue with the tool result."
+        )));
+        let mut expected_ids = vec![intermediate_id.to_string()];
         for round in 0..=KEEP_RECENT_TOOL_CALL_REASONING {
             let id = format!("rs_projection_round_{round}");
             messages.extend(reasoning_tool_round(

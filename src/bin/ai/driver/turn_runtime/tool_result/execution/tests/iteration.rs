@@ -269,7 +269,11 @@ fn tool_call_round_persists_hidden_context_checkpoint() {
     .unwrap();
 
     assert!(matches!(step, TurnLoopStep::Continue));
-    assert_eq!(terminal_dedupe_candidate.as_deref(), Some("先读文件。"));
+    assert_eq!(terminal_dedupe_candidate, None);
+    assert!(turn_messages.iter().any(|message| {
+        message.content.as_str() == Some("先读文件。")
+            && message.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+    }));
     let checkpoint_marker = turn_messages
         .iter()
         .find_map(|message| {

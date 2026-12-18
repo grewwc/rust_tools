@@ -15,10 +15,11 @@ use chrono::{Duration, Utc};
 use rust_tools::commonw::FastSet;
 use serde_json::json;
 use std::fs;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct ReceiptGateFixture {
+    kernel: aios_kernel::kernel::SharedKernel,
     root: std::path::PathBuf,
     skills: std::path::PathBuf,
     manifest: std::path::PathBuf,
@@ -43,6 +44,7 @@ impl ReceiptGateFixture {
         observer: Option<&mut dyn super::ToolExecutionObserver>,
     ) -> super::ExecuteToolCallsResult {
         execute_tool_calls(
+            &self.kernel,
             "receipt-gate",
             &McpClient::new(),
             &self.shared_mcp,
@@ -113,7 +115,6 @@ fn with_receipt_gate_fixture(test: impl FnOnce(&ReceiptGateFixture)) {
     let _env = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let (_kernel_guard, _kernel, _pid) = setup_tool_kernel();
     let root = std::env::temp_dir().join(format!("receipt-gate-{}", uuid::Uuid::new_v4()));
     let skills = root.join("skills");
     let manifest = skills.join("demo/SKILL.md");
@@ -152,6 +153,7 @@ fn with_receipt_gate_fixture(test: impl FnOnce(&ReceiptGateFixture)) {
         Arc::new(Vec::new()),
     );
     let fixture = ReceiptGateFixture {
+        kernel: app.os.clone(),
         root,
         skills,
         manifest,
@@ -678,33 +680,13 @@ fn malformed_tool_name_returns_a_bounded_error_without_echoing_source_text() {
     );
 }
 
-static TOOL_KERNEL_TEST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
-struct ToolKernelTestGuard {
-    _lock: MutexGuard<'static, ()>,
-}
-
-impl Drop for ToolKernelTestGuard {
-    fn drop(&mut self) {
-        if let Ok(mut g) = crate::ai::tools::os_tools::GLOBAL_OS.lock() {
-            *g = None;
-        }
-    }
-}
-
-fn setup_tool_kernel() -> (ToolKernelTestGuard, aios_kernel::kernel::SharedKernel, u64) {
-    let lock = TOOL_KERNEL_TEST_LOCK.lock().unwrap();
-    if let Ok(mut g) = crate::ai::tools::os_tools::GLOBAL_OS.lock() {
-        *g = None;
-    }
-    let guard = ToolKernelTestGuard { _lock: lock };
+fn setup_tool_kernel() -> (aios_kernel::kernel::SharedKernel, u64) {
     let kernel = crate::ai::driver::new_local_kernel();
     let root = {
         let mut os = kernel.lock().unwrap();
         os.begin_foreground("fg".to_string(), "goal".to_string(), 10, usize::MAX, None)
     };
-    crate::ai::tools::os_tools::init_os_tools_globals(kernel.clone());
-    (guard, kernel, root)
+    (kernel, root)
 }
 
 #[test]
@@ -791,7 +773,7 @@ fn parallel_batch_not_formed_for_single_readonly_call() {
 
 #[test]
 fn execute_tool_calls_rejects_tools_hidden_from_current_turn_schema() {
-    let (_guard, kernel, root) = setup_tool_kernel();
+    let (kernel, root) = setup_tool_kernel();
     let path = std::env::temp_dir().join(format!(
         "turn-schema-{}.txt",
         SystemTime::now()
@@ -806,6 +788,7 @@ fn execute_tool_calls_rejects_tools_hidden_from_current_turn_schema() {
     let allowed_tool_names: FastSet<String> = FastSet::default();
     let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(McpClient::new()));
     let result = execute_tool_calls(
+        &kernel,
         "sess-turn-schema",
         &McpClient::new(),
         &shared_mcp,
@@ -858,7 +841,7 @@ fn unavailable_tool_error_omits_enable_hint_when_enable_tools_is_hidden() {
 
 #[test]
 fn execute_tool_calls_preflights_kernel_tool_quota_before_running_tool() {
-    let (_guard, kernel, root) = setup_tool_kernel();
+    let (kernel, root) = setup_tool_kernel();
     {
         let mut os = kernel.lock().unwrap();
         let mut lim = ResourceLimit::unlimited();
@@ -880,6 +863,7 @@ fn execute_tool_calls_preflights_kernel_tool_quota_before_running_tool() {
     let allowed_tool_names: FastSet<String> = ["read_file".to_string()].into_iter().collect();
     let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(McpClient::new()));
     let result = execute_tool_calls(
+        &kernel,
         "sess-tool-quota",
         &McpClient::new(),
         &shared_mcp,

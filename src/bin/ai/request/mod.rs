@@ -99,6 +99,7 @@ pub(crate) use builder::{
     build_content, build_reference_content, materialize_image_references, materialize_references,
 };
 pub(crate) use protocol::extract_response_text;
+pub(in crate::ai) use protocol::extract_responses_output_text;
 #[cfg(test)]
 use protocol::responses_reasoning_replay_stats;
 pub(crate) use reasoning::model_effort_graded;
@@ -118,6 +119,7 @@ pub(crate) use types::{
     RequestBody, StreamChoice, StreamChunk, StreamDelta, StreamFunctionCall, StreamToolCall,
     StreamUsage, merge_reasoning_fragments,
 };
+pub(in crate::ai) use types::{extract_structured_stream_content_channels, is_reasoning_part};
 pub(in crate::ai) use wire_parse::{
     ParsedStreamPayload, ResponseTerminalStatus, try_parse_anthropic_event,
     try_parse_stream_chunk_from_value, try_parse_stream_chunk_loose,

@@ -40,10 +40,8 @@ pub(in crate::ai) enum ParsedStreamPayload {
     },
     /// `content_part.added` (output_text type) carries the complete text that currently
     /// exists in that part, overlapping with the incremental `output_text.delta`. This is
-    /// a multi-path protocol re-delivery rather than new model content. It is still parsed
-    /// in delta form (think_demux splitting, etc. still apply), but the stream layer
-    /// additionally deduplicates content against the unseen suffix to avoid rendering the
-    /// body twice across event paths.
+    /// a multi-path protocol re-delivery rather than new model content. The stream layer
+    /// processes only the unseen suffix to avoid rendering the body twice across event paths.
     ReplayedChunk(StreamChunk),
     SnapshotChunk(StreamChunk),
     /// A `reasoning` output item of the Responses protocol, opened or finished. `item` carries the
@@ -139,8 +137,15 @@ pub(in crate::ai) fn try_parse_anthropic_event(
             .map(ParsedStreamPayload::Chunk),
         "content_block_start" => {
             let block = value.get("content_block")?;
-            if block.get("type").and_then(Value::as_str) != Some("tool_use") {
-                return Some(ParsedStreamPayload::Ignore);
+            match block.get("type").and_then(Value::as_str) {
+                Some("tool_use") => {}
+                Some("thinking") | Some("text") => {
+                    return try_parse_stream_chunk_from_value(json!({
+                        "choices": [{"delta": {"content": [block]}}]
+                    }))
+                    .map(ParsedStreamPayload::Chunk);
+                }
+                _ => return Some(ParsedStreamPayload::Ignore),
             }
             let index = value.get("index").and_then(Value::as_u64);
             let id = block.get("id").and_then(Value::as_str).unwrap_or_default();

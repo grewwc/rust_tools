@@ -725,6 +725,7 @@ mod tests {
         let shared_mcp = Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
         let execute = || {
             crate::ai::driver::tools::execute_tool_calls(
+                &kernel,
                 "targeted-sigint",
                 &mcp,
                 &shared_mcp,

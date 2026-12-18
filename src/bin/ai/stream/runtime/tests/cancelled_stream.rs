@@ -27,16 +27,23 @@ fn cancelled_stream_result_finalizes_active_thinking_fold() {
 }
 
 #[test]
-fn cancelled_stream_result_flushes_unclassified_content_reasoner_tail() {
+fn cancelled_stream_result_preserves_literal_thinking_tags() {
+    let mut app = test_app();
     let mut state = StreamProcessingState::new();
-    state.content.content_think_demuxer.arm();
-    let (reasoning, content) = state.content.content_think_demuxer.push("unfinished reply");
-    assert!(reasoning.is_empty());
-    assert!(content.is_empty());
+    process_stream_payload(
+        &mut app,
+        &mut String::new(),
+        &StreamMarkers::new(),
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        r#"{"choices":[{"delta":{"content":"<think>unfinished reply"}}]}"#,
+    )
+    .unwrap();
 
     let result = cancelled_stream_result(&mut state);
 
-    assert_eq!(result.assistant_text, "unfinished reply");
+    assert_eq!(result.assistant_text, "<think>unfinished reply");
     assert!(result.reasoning_text.is_empty());
 }
 

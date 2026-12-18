@@ -748,9 +748,6 @@ fn reasoning_only_final_response_retries_up_to_max_before_forcing_synthesis() {
 
 #[test]
 fn forced_final_hallucinated_tool_call_is_rejected_without_consuming_quota() {
-    let _env_guard = crate::ai::test_support::ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
     let mut app = test_app_with_tools(&["read_file"]);
     let pid = {
         let mut os = app.os.lock().unwrap();
@@ -760,10 +757,8 @@ fn forced_final_hallucinated_tool_call_is_rejected_without_consuming_quota() {
         os.rlimit_set(pid, lim).unwrap();
         pid
     };
-    crate::ai::tools::os_tools::init_os_tools_globals(app.os.clone());
-
-    let path = std::env::temp_dir().join(format!("forced-final-{}.txt", pid));
-    std::fs::write(&path, "hello").unwrap();
+    let path = std::env::temp_dir().join(format!("forced-final-{}.txt", uuid::Uuid::new_v4()));
+    let arguments = serde_json::json!({ "file_path": path }).to_string();
 
     let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
     let mut messages = Vec::new();
@@ -787,7 +782,7 @@ fn forced_final_hallucinated_tool_call_is_rejected_without_consuming_quota() {
                     tool_type: "function".to_string(),
                     function: FunctionCall {
                         name: "read_file".to_string(),
-                        arguments: format!(r#"{{"file_path":"{}"}}"#, path.to_string_lossy()),
+                        arguments: arguments.clone(),
                     },
                 }],
                 assistant_text: String::new(),
@@ -865,7 +860,7 @@ fn forced_final_hallucinated_tool_call_is_rejected_without_consuming_quota() {
                     tool_type: "function".to_string(),
                     function: FunctionCall {
                         name: "read_file".to_string(),
-                        arguments: format!(r#"{{"file_path":"{}"}}"#, path.to_string_lossy()),
+                        arguments,
                     },
                 }],
                 assistant_text: "I still need one more read.".to_string(),
@@ -909,11 +904,6 @@ fn forced_final_hallucinated_tool_call_is_rejected_without_consuming_quota() {
     {
         let os = app.os.lock().unwrap();
         assert_eq!(os.rusage_get(pid).unwrap().tool_calls, 0);
-    }
-
-    let _ = std::fs::remove_file(&path);
-    if let Ok(mut guard) = crate::ai::tools::os_tools::GLOBAL_OS.lock() {
-        *guard = None;
     }
 }
 

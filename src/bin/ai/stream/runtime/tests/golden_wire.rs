@@ -126,6 +126,7 @@
         // OpenAI-style streaming tool call: name arrives first, arguments arrive
         // as fragments across subsequent deltas, then finish_reason=tool_calls.
         let result = drive(vec![
+            r#"{"choices":[{"delta":{"content":"PROVISIONAL_TOOL_ROUND_TEXT_NOT_FOR_TERMINAL"}}]}"#.to_string(),
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#.to_string(),
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"file_path\":"}}]}}]}"#.to_string(),
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Cargo.toml\"}"}}]}}]}"#.to_string(),
@@ -135,6 +136,10 @@
         .await;
 
         assert_eq!(result.outcome, StreamOutcome::ToolCall);
+        assert_eq!(
+            result.assistant_text,
+            "PROVISIONAL_TOOL_ROUND_TEXT_NOT_FOR_TERMINAL"
+        );
         assert_eq!(result.tool_calls.len(), 1);
         let call = &result.tool_calls[0];
         assert_eq!(call.id, "call_1");

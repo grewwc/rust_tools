@@ -483,7 +483,20 @@ fn stream_delta_from_value(value: &Value) -> StreamDelta {
     }
 }
 
-fn extract_structured_stream_content_channels(value: &Value) -> (String, String) {
+pub(in crate::ai) fn is_reasoning_part(kind: &str) -> bool {
+    [
+        "thinking",
+        "redacted_thinking",
+        "summary_text",
+        "reasoning",
+        "reasoning_text",
+        "reasoning_content",
+    ]
+    .iter()
+    .any(|known| kind.trim().eq_ignore_ascii_case(known))
+}
+
+pub(in crate::ai) fn extract_structured_stream_content_channels(value: &Value) -> (String, String) {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => (String::new(), String::new()),
         Value::String(s) => (s.clone(), String::new()),
@@ -503,19 +516,18 @@ fn extract_structured_stream_content_channels(value: &Value) -> (String, String)
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
-                .trim()
-                .to_ascii_lowercase();
-            if matches!(
-                item_type.as_str(),
-                "summary_text" | "reasoning" | "reasoning_text" | "reasoning_content"
-            ) {
+                .trim();
+            if item_type.eq_ignore_ascii_case("redacted_thinking") {
+                return (String::new(), String::new());
+            }
+            if is_reasoning_part(item_type) {
                 return (String::new(), extract_reasoning_details_text(value));
             }
-            for key in ["text", "content", "delta", "refusal"] {
+            for key in ["text", "output_text", "content", "delta", "refusal"] {
                 if let Some(inner) = map.get(key) {
-                    let (content, _) = extract_structured_stream_content_channels(inner);
-                    if !content.is_empty() {
-                        return (content, String::new());
+                    let (content, reasoning) = extract_structured_stream_content_channels(inner);
+                    if !content.is_empty() || !reasoning.is_empty() {
+                        return (content, reasoning);
                     }
                 }
             }
@@ -541,6 +553,7 @@ fn extract_reasoning_details_text(value: &Value) -> String {
                 "summary_text",
                 "reasoning_text",
                 "reasoning",
+                "thinking",
                 "summary",
             ],
         ),

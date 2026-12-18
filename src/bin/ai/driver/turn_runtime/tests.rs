@@ -3235,6 +3235,7 @@ fn pb_driver_cached_window_read_round(
     let mcp = crate::ai::mcp::McpClient::new();
     let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
     let result = crate::ai::driver::tools::execute_tool_calls(
+        &crate::ai::driver::new_local_kernel(),
         "read-coverage-cache",
         &mcp,
         &shared_mcp,

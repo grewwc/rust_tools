@@ -441,16 +441,7 @@ pub(crate) fn extract_response_text(v: &Value) -> Option<String> {
     if let Some(text) = v.get("output_text").and_then(Value::as_str) {
         return Some(text.to_string());
     }
-    if let Some(output) = v.get("output").and_then(Value::as_array) {
-        let mut out = String::new();
-        for item in output {
-            append_responses_output_item_text(&mut out, item);
-        }
-        if !out.is_empty() {
-            return Some(out);
-        }
-    }
-    None
+    extract_responses_output_text(v)
 }
 
 fn extract_chat_choices_text(v: &Value) -> Option<String> {
@@ -463,48 +454,19 @@ fn extract_chat_choices_text(v: &Value) -> Option<String> {
 }
 
 fn extract_content_text(content: &Value) -> Option<String> {
-    match content {
-        Value::String(s) => Some(s.to_string()),
-        Value::Array(parts) => {
-            let mut out = String::new();
-            for part in parts {
-                append_content_part_text(&mut out, part);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
+    matches!(content, Value::String(_) | Value::Array(_) | Value::Object(_))
+        .then(|| super::types::extract_structured_stream_content_channels(content).0)
 }
 
-fn append_responses_output_item_text(out: &mut String, item: &Value) {
-    if let Some(content) = item.get("content") {
-        match content {
-            Value::Array(parts) => {
-                for part in parts {
-                    append_content_part_text(out, part);
-                }
-            }
-            Value::String(text) => out.push_str(text),
-            _ => {}
+pub(in crate::ai) fn extract_responses_output_text(response: &Value) -> Option<String> {
+    let mut out = String::new();
+    for item in response.get("output")?.as_array()? {
+        let kind = item.get("type").and_then(Value::as_str).unwrap_or_default();
+        if matches!(kind, "message" | "output_text" | "text" | "refusal") {
+            out.push_str(&super::types::extract_structured_stream_content_channels(item).0);
         }
-        return;
     }
-
-    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-    if matches!(item_type, "output_text" | "text" | "refusal") {
-        append_content_part_text(out, item);
-    }
-}
-
-fn append_content_part_text(out: &mut String, part: &Value) {
-    if let Some(text) = part
-        .get("text")
-        .or_else(|| part.get("output_text"))
-        .or_else(|| part.get("refusal"))
-        .and_then(Value::as_str)
-    {
-        out.push_str(text);
-    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn responses_content_type_for_role(role: &str) -> &'static str {
@@ -1160,7 +1122,7 @@ mod messages_body_tests {
     }
 
     #[test]
-    fn messages_body_forgets_completed_task_tool_thinking() {
+    fn messages_body_replays_every_active_tool_round_but_not_completed_tasks() {
         use crate::ai::history::compress::encode_route_bound_reasoning;
 
         const MODEL: &str = "synthetic-test-tag";
@@ -1189,9 +1151,17 @@ mod messages_body_tests {
             tool_round("call_old", "completed tool"),
             json!({"role": "tool", "tool_call_id": "call_old", "content": "done"}),
             json!({"role": "user", "content": "current task"}),
-            tool_round("call_current", "current tool"),
-            json!({"role": "tool", "tool_call_id": "call_current", "content": "done"}),
         ]);
+        for round in 0..=crate::ai::history::compress::KEEP_RECENT_TOOL_CALL_REASONING {
+            let id = format!("call_current_{round}");
+            messages.extend(json_messages_to_request_messages(&[
+                tool_round(&id, &format!("current tool {round}")),
+                json!({"role": "tool", "tool_call_id": id, "content": "done"}),
+            ]));
+        }
+        messages.push(crate::ai::history::runtime_synthetic_user_message(json!(
+            "A runtime handoff, not a new task."
+        )));
         crate::ai::request::reasoning::normalize_reasoning_content_replay_from_parts(
             MODEL,
             false,
@@ -1204,7 +1174,7 @@ mod messages_body_tests {
         assert!(messages[1].reasoning_content.is_none());
         assert_eq!(
             messages[4].reasoning_content.as_deref(),
-            Some("current tool thinking")
+            Some("current tool 0 thinking")
         );
 
         let request = RequestBody {
@@ -1239,9 +1209,7 @@ mod messages_body_tests {
                     message["role"] == "assistant"
                         && message["content"]
                             .as_array()
-                            .is_some_and(|blocks| {
-                                blocks.iter().any(|block| block["text"] == text)
-                            })
+                            .is_some_and(|blocks| blocks.iter().any(|block| block["text"] == text))
                 })
                 .and_then(|message| message["content"].as_array())
                 .unwrap()
@@ -1251,12 +1219,15 @@ mod messages_body_tests {
                 .iter()
                 .any(|block| block["type"] == "thinking")
         );
-        assert!(
-            blocks_for("current tool")
-                .iter()
-                .any(|block| block["type"] == "thinking"
-                    && block["thinking"] == "current tool thinking")
-        );
+        for round in 0..=crate::ai::history::compress::KEEP_RECENT_TOOL_CALL_REASONING {
+            let blocks = blocks_for(&format!("current tool {round}"));
+            assert_eq!(blocks[0]["type"], "thinking");
+            assert_eq!(
+                blocks[0]["thinking"],
+                format!("current tool {round} thinking")
+            );
+            assert_eq!(blocks.last().unwrap()["type"], "tool_use");
+        }
     }
 
     #[test]

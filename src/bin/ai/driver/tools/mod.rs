@@ -1,4 +1,5 @@
 use crate::ai::tools::storage::memory_store::MAX_NOTE_BYTES;
+use aios_kernel::kernel::SharedKernel;
 use chrono::{DateTime, Duration, Local, Utc};
 use rust_tools::commonw::FastSet;
 use rust_tools::cw::SkipMap;
@@ -22,7 +23,6 @@ use crate::ai::{
     ports::ToolExecOutput,
     tools as builtin_tools,
     tools::decision_receipts::VerifiedDecision,
-    tools::os_tools::GLOBAL_OS,
     tools::registry::common::{
         ToolParallelPolicy, ToolRetryPolicy, tool_parallel_policy, tool_retry_policy,
     },
@@ -1031,16 +1031,13 @@ fn print_run_status(
     }
 }
 
-fn reserve_current_process_tool_call_budget(tool_call: &ToolCall) -> Result<(), RunOneResult> {
+fn reserve_current_process_tool_call_budget(
+    kernel: &SharedKernel,
+    tool_call: &ToolCall,
+) -> Result<(), RunOneResult> {
     use aios_kernel::primitives::{ResourceUsageDelta, RlimitDim, RlimitVerdict};
 
-    let Ok(guard) = GLOBAL_OS.lock() else {
-        return Ok(());
-    };
-    let Some(os_arc) = guard.as_ref() else {
-        return Ok(());
-    };
-    let Ok(mut os) = os_arc.lock() else {
+    let Ok(mut os) = kernel.lock() else {
         return Ok(());
     };
     let Some(pid) = os.current_process_id() else {
@@ -1142,13 +1139,13 @@ pub(super) async fn run_session_distill(
     if let Err(result) = confirm_tool_execution(tool_call, &prepared.args) {
         return result;
     }
-    if let Some(result) = process_tool_denial(tool_call) {
+    if let Some(result) = process_tool_denial(&app.os, tool_call) {
         return result;
     }
     if let Err(result) = verify_prepared_decision(tool_call, &mut prepared) {
         return result;
     }
-    if let Err(result) = reserve_current_process_tool_call_budget(tool_call) {
+    if let Err(result) = reserve_current_process_tool_call_budget(&app.os, tool_call) {
         return result;
     }
     let result = crate::ai::tools::session_distill_tools::execute_with_app(app, &prepared.args)
@@ -1169,9 +1166,8 @@ pub(super) async fn run_session_distill(
     )
 }
 
-fn process_tool_denial(tool_call: &ToolCall) -> Option<RunOneResult> {
-    let guard = GLOBAL_OS.lock().ok()?;
-    let os = guard.as_ref()?.lock().ok()?;
+fn process_tool_denial(kernel: &SharedKernel, tool_call: &ToolCall) -> Option<RunOneResult> {
+    let os = kernel.lock().ok()?;
     let proc = os.get_process(os.current_process_id()?)?;
     if proc.allowed_tools.is_empty() || proc.allowed_tools.contains(&tool_call.function.name) {
         return None;
@@ -1192,6 +1188,7 @@ fn process_tool_denial(tool_call: &ToolCall) -> Option<RunOneResult> {
 }
 
 fn run_one(
+    kernel: &SharedKernel,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
     session_id: &str,
@@ -1202,6 +1199,7 @@ fn run_one(
     let ((route, mut result), report) =
         crate::ai::tools::task_tools::capture_task_report(&tool_call.function.name, || {
             run_one_inner(
+                kernel,
                 mcp_client,
                 shared_mcp_client,
                 session_id,
@@ -1220,6 +1218,7 @@ fn run_one(
 }
 
 fn run_one_inner(
+    kernel: &SharedKernel,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
     session_id: &str,
@@ -1250,7 +1249,7 @@ fn run_one_inner(
     }
 
     let side_note = tool_call.function.name == "send_side_note";
-    if !side_note && let Some(result) = process_tool_denial(tool_call) {
+    if !side_note && let Some(result) = process_tool_denial(kernel, tool_call) {
         return (prepared.route, result);
     }
     // Check at the individual dispatch, after permissions and earlier batch calls.
@@ -1323,7 +1322,7 @@ fn run_one_inner(
         let _ = std::io::stdout().flush();
     }
 
-    if let Err(run_result) = reserve_current_process_tool_call_budget(tool_call) {
+    if let Err(run_result) = reserve_current_process_tool_call_budget(kernel, tool_call) {
         return (prepared.route, run_result);
     }
 
@@ -1358,6 +1357,7 @@ fn run_one_inner(
 }
 
 pub(super) fn execute_tool_calls(
+    kernel: &SharedKernel,
     session_id: &str,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
@@ -1368,6 +1368,7 @@ pub(super) fn execute_tool_calls(
     if tokio::runtime::Handle::try_current().is_ok() {
         return tokio::task::block_in_place(|| {
             execute_tool_calls_inner(
+                kernel,
                 session_id,
                 mcp_client,
                 shared_mcp_client,
@@ -1378,6 +1379,7 @@ pub(super) fn execute_tool_calls(
         });
     }
     execute_tool_calls_inner(
+        kernel,
         session_id,
         mcp_client,
         shared_mcp_client,
@@ -1388,6 +1390,7 @@ pub(super) fn execute_tool_calls(
 }
 
 fn execute_tool_calls_inner(
+    kernel: &SharedKernel,
     session_id: &str,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
@@ -1437,6 +1440,7 @@ fn execute_tool_calls_inner(
                 );
             }
             let batch_results = run_parallel_readonly_batch(
+                kernel,
                 mcp_client,
                 shared_mcp_client,
                 session_id,
@@ -1476,6 +1480,7 @@ fn execute_tool_calls_inner(
             None,
         );
         let (route, run_result) = run_one(
+            kernel,
             mcp_client,
             shared_mcp_client,
             session_id,
@@ -1652,6 +1657,7 @@ fn parallel_safe_batch_len(mcp_client: &McpClient, tool_calls: &[ToolCall]) -> u
 /// Publish dispatched/started callbacks before workers run without observers;
 /// the caller publishes finished callbacks in input order after joining.
 fn run_parallel_readonly_batch(
+    kernel: &SharedKernel,
     mcp_client: &McpClient,
     shared_mcp_client: &SharedMcpClient,
     session_id: &str,
@@ -1685,6 +1691,7 @@ fn run_parallel_readonly_batch(
                     });
                     let mut no_observer: Option<&mut dyn ToolExecutionObserver> = None;
                     run_one(
+                        kernel,
                         mcp_client,
                         shared_mcp_client,
                         session_id,
