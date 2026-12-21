@@ -5838,6 +5838,56 @@ async fn changes_sync_pushes_ahead_and_fast_forwards_behind() {
 }
 
 #[tokio::test]
+async fn changes_sync_publishes_new_local_branch_and_sets_upstream() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    let remote = fixture.remote();
+    fixture.session("one", fixture.repo.clone());
+    fixture.git(&["switch", "--quiet", "-c", "feature/new-work"]);
+    fs::write(fixture.repo.join("note.txt"), "two\n").unwrap();
+    let local = fixture.commit_named("local work");
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pushed", "{body}");
+    assert_eq!(body["branch"], "feature/new-work");
+    assert_eq!(body["upstream"], "origin/feature/new-work");
+    assert_eq!(body["ahead"], 0);
+    assert_eq!(body["behind"], 0);
+
+    assert_eq!(fixture.oid("refs/remotes/origin/feature/new-work"), local);
+    let pushed = Fixture::git_at(
+        &remote,
+        &[],
+        &["rev-parse", "refs/heads/feature/new-work"],
+    );
+    assert_eq!(as_git_str(trimmed_line(&pushed)).unwrap(), local);
+    let remote_cfg = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["config", "--get", "branch.feature/new-work.remote"],
+    );
+    assert_eq!(String::from_utf8_lossy(&remote_cfg).trim(), "origin");
+    let merge_cfg = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["config", "--get", "branch.feature/new-work.merge"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&merge_cfg).trim(),
+        "refs/heads/feature/new-work"
+    );
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "up_to_date", "{body}");
+    assert_eq!(body["upstream"], "origin/feature/new-work");
+}
+
+#[tokio::test]
 async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "one\n");

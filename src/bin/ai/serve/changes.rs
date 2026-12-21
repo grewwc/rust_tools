@@ -3987,6 +3987,7 @@ struct SyncTarget {
     merge_ref: String,
     upstream_ref: String,
     upstream_label: String,
+    new_upstream: bool,
 }
 
 fn sync_target(git: Git, directory: &Arc<File>) -> Result<SyncTarget> {
@@ -4008,37 +4009,44 @@ fn sync_target(git: Git, directory: &Arc<File>) -> Result<SyncTarget> {
         .ok_or(Failure::Git)?
         .to_string();
     let remote_key = format!("branch.{branch}.remote");
-    let remote = git.run(
+    let remote_output = git.run(
         git.in_directory(directory)
             .args(["config", "--get", remote_key.as_str()]),
         PROBE_LIMIT,
     )?;
-    if remote.code() != Some(0) {
-        return Err(Failure::NoUpstream);
-    }
-    let remote = remote
-        .data
-        .text()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .ok_or(Failure::NoUpstream)?
-        .to_string();
     let merge_key = format!("branch.{branch}.merge");
-    let merge = git.run(
+    let merge_output = git.run(
         git.in_directory(directory)
             .args(["config", "--get-all", merge_key.as_str()]),
         PROBE_LIMIT,
     )?;
-    if merge.code() != Some(0) {
-        return Err(Failure::NoUpstream);
-    }
-    let merge_ref = merge
-        .data
-        .text()
-        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
-        .filter(|name| name.starts_with("refs/heads/"))
-        .ok_or(Failure::NoUpstream)?
-        .to_string();
+    let new_upstream = match (remote_output.code(), merge_output.code()) {
+        (Some(1), Some(1)) => true,
+        (Some(0), Some(0)) => false,
+        _ => return Err(Failure::NoUpstream),
+    };
+    let (remote, merge_ref) = if new_upstream {
+        (
+            sync_publish_remote(git, directory, &branch)?,
+            format!("refs/heads/{branch}"),
+        )
+    } else {
+        let remote = remote_output
+            .data
+            .text()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or(Failure::NoUpstream)?
+            .to_string();
+        let merge_ref = merge_output
+            .data
+            .text()
+            .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+            .filter(|name| name.starts_with("refs/heads/"))
+            .ok_or(Failure::NoUpstream)?
+            .to_string();
+        (remote, merge_ref)
+    };
     if remote.starts_with('-')
         || remote
             .chars()
@@ -4066,7 +4074,52 @@ fn sync_target(git: Git, directory: &Arc<File>) -> Result<SyncTarget> {
         merge_ref,
         upstream_ref,
         upstream_label,
+        new_upstream,
     })
+}
+
+fn sync_publish_remote(git: Git, directory: &Arc<File>, branch: &str) -> Result<String> {
+    let remotes = git.run(git.in_directory(directory).args(["remote"]), PROBE_LIMIT)?;
+    if remotes.code() != Some(0) {
+        return Err(Failure::NoUpstream);
+    }
+    let names: Vec<String> = remotes
+        .data
+        .text()
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    for key in [
+        format!("branch.{branch}.pushRemote"),
+        "remote.pushDefault".to_string(),
+    ] {
+        let value = git.run(
+            git.in_directory(directory)
+                .args(["config", "--get", key.as_str()]),
+            PROBE_LIMIT,
+        )?;
+        match value.code() {
+            Some(0) => {
+                let remote = value.data.text().map(str::trim).unwrap_or_default();
+                if remote.is_empty() || !names.iter().any(|name| name == remote) {
+                    return Err(Failure::NoUpstream);
+                }
+                return Ok(remote.to_string());
+            }
+            Some(1) => {}
+            _ => return Err(Failure::NoUpstream),
+        }
+    }
+    if names.iter().any(|name| name == "origin") {
+        return Ok("origin".to_string());
+    }
+    match names.as_slice() {
+        [only] => Ok(only.clone()),
+        _ => Err(Failure::NoUpstream),
+    }
 }
 
 fn sync_head(git: Git, directory: &Arc<File>) -> Result<String> {
@@ -4115,6 +4168,41 @@ fn sync_counts(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<(u
         .and_then(|value| value.parse().ok())
         .ok_or(Failure::Git)?;
     Ok((ahead, behind))
+}
+
+fn sync_upstream_exists(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<bool> {
+    let spec = format!("{upstream_ref}^{{commit}}");
+    let output = git.run(
+        git.in_directory(directory)
+            .args(["rev-parse", "--verify", "--quiet", spec.as_str()]),
+        PROBE_LIMIT,
+    )?;
+    match output.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Failure::Git),
+    }
+}
+
+fn sync_set_upstream(git: Git, directory: &Arc<File>, target: &SyncTarget) -> Result<()> {
+    let remote_key = format!("branch.{}.remote", target.branch);
+    let merge_key = format!("branch.{}.merge", target.branch);
+    for (key, value) in [
+        (remote_key.as_str(), target.remote.as_str()),
+        (merge_key.as_str(), target.merge_ref.as_str()),
+    ] {
+        let output = git.run(
+            git.in_directory(directory)
+                .args(["config", "--local", "--replace-all", key, value]),
+            PROBE_LIMIT,
+        )?;
+        if output.code() != Some(0) {
+            return Err(Failure::SyncFailed(
+                "could not configure branch upstream".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn sync_worktree_clean(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<bool> {
@@ -4227,7 +4315,12 @@ fn sync_fetch(git: Git, directory: &Arc<File>, target: &SyncTarget) -> Result<Gi
     let mut command = fetch.network_command_in(directory);
     let uploadpack = format!("remote.{}.uploadpack=git-upload-pack", target.remote);
     command.args(["-c", uploadpack.as_str()]);
-    command.args(["fetch", "--prune", "--no-recurse-submodules"]);
+    command.args([
+        "fetch",
+        "--prune",
+        "--no-recurse-submodules",
+        target.remote.as_str(),
+    ]);
     fetch.run_sync(&mut command).map_err(|error| match error {
         Failure::Timeout => Failure::SyncFailed(
             "fetch timed out; upstream did not respond and the local branch was not changed"
@@ -4359,7 +4452,13 @@ fn write_sync(
     if sync_head(sync, &layout.root_directory)? != head {
         return Err(Failure::BranchChanged);
     }
-    let (ahead, behind) = sync_counts(sync, &layout.root_directory, &target.upstream_ref)?;
+    let upstream_exists =
+        sync_upstream_exists(sync, &layout.root_directory, &target.upstream_ref)?;
+    let (ahead, behind) = if !upstream_exists && target.new_upstream {
+        (1, 0)
+    } else {
+        sync_counts(sync, &layout.root_directory, &target.upstream_ref)?
+    };
     if ahead > 0 && behind > 0 {
         return Err(Failure::Diverged);
     }
@@ -4403,6 +4502,19 @@ fn write_sync(
             return Err(Failure::SyncFailed(sync_error("push", &pushed)));
         }
         status = "pushed";
+    }
+    if target.new_upstream {
+        sync_set_upstream(sync, &layout.root_directory, &target)?;
+        let configured = sync_target(sync, &layout.root_directory)?;
+        if configured.branch != target.branch
+            || configured.remote != target.remote
+            || configured.upstream_ref != target.upstream_ref
+            || configured.new_upstream
+        {
+            return Err(Failure::SyncFailed(
+                "upstream configuration could not be verified".to_string(),
+            ));
+        }
     }
     let (ahead, behind) = sync_counts(sync, &layout.root_directory, &target.upstream_ref)?;
     if ahead != 0 || behind != 0 {
