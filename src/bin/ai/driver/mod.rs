@@ -50,7 +50,6 @@ mod auto_talk;
 mod background_dispatch;
 pub mod commands;
 #[cfg(all(feature = "serve", unix))]
-mod commit_message;
 pub mod decision_log;
 pub(crate) mod discuss;
 mod distilled_recall;
@@ -347,9 +346,6 @@ pub(in crate::ai) async fn run_with_cli(
     mut cli: cli::ParsedCli,
 ) -> Result<(), Box<dyn std::error::Error>> {
     cli.validate_add_dirs()?;
-    #[cfg(all(feature = "serve", unix))]
-    let commit_message_prompt =
-        crate::ai::serve::commit_message::read_commit_message_prompt(cli.session.as_deref())?;
     crate::ai::tools::task_tools::backends::backend_registry();
     aios_kernel::kernel::register_current_pid_provider(current_task_pid);
 
@@ -645,18 +641,6 @@ pub(in crate::ai) async fn run_with_cli(
         llm_middlewares: Vec::new(),
         hooks: Default::default(),
     };
-    #[cfg(all(feature = "serve", unix))]
-    if let Some(prompt) = commit_message_prompt {
-        if app.cli.model.as_deref() != Some(app.current_model.as_str()) {
-            return Err("Invalid commit-message child model.".into());
-        }
-        if let commit_message::Outcome::UnexpectedToolCall =
-            commit_message::run(&app, prompt).await?
-        {
-            std::process::exit(crate::ai::serve::commit_message::UNEXPECTED_TOOL_CALL_EXIT);
-        }
-        return Ok(());
-    }
     commands::session::restore_session_local_runtime_state(&mut app)?;
     if let Some(notice) = startup_notice {
         println!("{notice}");
@@ -1495,6 +1479,11 @@ async fn run_loop(
             }
         }
 
+        // Generated command followups retain the exact submitted command for
+        // title generation and canonical persistence; trailing questions stay
+        // ordinary real user input.
+        let mut forced_user_request = None;
+
         // ── Local-command fast path ──
         // Dispatch commands that do not depend on skill/agent manifests first
         // (/usage, /help, /model, ...). When matched and no forced_question is
@@ -1504,8 +1493,8 @@ async fn run_loop(
         // conversation still need the manifests loaded.
         let allow_commands = commands::command_routing_allowed(&reply_selectors);
         if allow_commands && try_handle_local_command(app, &question)? {
-            if let Some(rest) = app.forced_question.take() {
-                question = rest;
+            if let Some(forced) = app.forced_question.take() {
+                (question, forced_user_request) = forced.into_turn_parts();
             } else {
                 if handle_post_command(app, &mut should_quit) {
                     return Ok(());
@@ -1565,8 +1554,8 @@ async fn run_loop(
         {
             // For /skills <name> <rest>, the parsed rest replaces the question and the
             // conversation continues.
-            if let Some(rest) = app.forced_question.take() {
-                question = rest;
+            if let Some(forced) = app.forced_question.take() {
+                (question, forced_user_request) = forced.into_turn_parts();
             } else {
                 if handle_post_command(app, &mut should_quit) {
                     return Ok(());
@@ -1589,7 +1578,11 @@ async fn run_loop(
             // and the main request; once written to the store, the prompt update
             // channel notifies the frontend, and later request headers read the latest
             // title directly.
-            turn_runtime::maybe_generate_session_title_for_input(app, &question).await;
+            turn_runtime::maybe_generate_session_title_for_input(
+                app,
+                forced_user_request.as_deref().unwrap_or(&question),
+            )
+            .await;
         }
 
         // ── Goal mode wait state ──
@@ -1737,12 +1730,13 @@ async fn run_loop(
                 runtime_ctx::PERSONA_MEMORY_PATH.scope(
                     persona_memory_path,
                     TASK_PID.scope(fg_pid, async {
-                        let outcome = turn_runtime::run_turn(
+                        let outcome = turn_runtime::run_turn_with_forced_followup(
                             app,
                             mcp_client,
                             &*skill_manifests,
                             history_count,
                             question,
+                            forced_user_request,
                             attachments_text,
                             reply_selectors,
                             next_model,

@@ -31,7 +31,15 @@ fn format_replies(replies: &[talk::TalkMessage]) -> String {
     replies
         .iter()
         .enumerate()
-        .map(|(i, m)| format!("── [reply {}/{}] from={} ──\n{}", i + 1, replies.len(), m.from_session, m.body))
+        .map(|(i, m)| {
+            format!(
+                "── [reply {}/{}] from={} ──\n{}",
+                i + 1,
+                replies.len(),
+                m.from_session,
+                m.body
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -66,8 +74,7 @@ pub(crate) fn execute_discuss_start(args: &Value) -> Result<String, String> {
         );
     }
     let members = arg_string_list(args, &["members"], "members", true)?.unwrap_or_default();
-    let roles =
-        arg_string_list(args, &["roles", "stances"], "roles", false)?.unwrap_or_default();
+    let roles = arg_string_list(args, &["roles", "stances"], "roles", false)?.unwrap_or_default();
     let max_rounds = arg_u64(
         args,
         &["max_rounds", "rounds"],
@@ -92,7 +99,10 @@ pub(crate) fn execute_discuss_start(args: &Value) -> Result<String, String> {
         out.state.room, out.state.max_rounds, out.state.topic
     );
     for (m, live, note) in &out.deliveries {
-        s.push_str(&format!("- {m} [{}]: {note}\n", if *live { "live" } else { "inactive" }));
+        s.push_str(&format!(
+            "- {m} [{}]: {note}\n",
+            if *live { "live" } else { "inactive" }
+        ));
     }
     if !out.state.spawned.is_empty() {
         s.push_str(&format!(
@@ -128,28 +138,10 @@ pub(crate) fn execute_discuss_collect(args: &Value) -> Result<String, String> {
         ));
     }
     let round = state.round;
-    // Wake pass first: inactive members that have not been woken this round
-    // get a headless one-shot; their replies land in the host inbox below.
-    let mut wake_notes = Vec::new();
-    if wake {
-        for m in state.members.clone() {
-            let note = discuss::wake_member(&store, &history_file, &mut state, &m, None);
-            if !note.contains("already woken") {
-                wake_notes.push(note);
-            }
-        }
-        // Persist the woken set even if the collect below finds nothing. A
-        // failure here must not fail the collect: the woken set is an
-        // idempotence optimization, not truth.
-        let _ = discuss::save_state(&history_file, &state);
-    }
-    // Replies are already in the transcript: collect_round appends every
-    // newly drained reply before the next poll, so a killed wait loses
-    // nothing already drained.
-    let out = discuss::collect_round(&history_file, &state.room, &state.members, timeout);
-    // A wake that produced no reply must not block the next collect: release
-    // dead wake marks so silent inactive members are re-woken on retry.
-    discuss::release_dead_wakes(&history_file, &mut state, &out.missing);
+    // Collection drains waiting replies before its single wake pass and
+    // includes replies persisted by earlier collects of this same round.
+    let out =
+        discuss::collect_discuss_round(&store, &history_file, &mut state, timeout, wake, None);
     let mut s = format!(
         "Room '{}' round {}/{} collect: {} reply(ies), {} missing.\n",
         state.room,
@@ -158,12 +150,19 @@ pub(crate) fn execute_discuss_collect(args: &Value) -> Result<String, String> {
         out.replies.len(),
         out.missing.len()
     );
-    for n in &wake_notes {
+    for n in &out.wake_notes {
         s.push_str(&format!("(wake) {n}\n"));
     }
     s.push_str(&format_replies(&out.replies));
+    if let Some(warning) = &out.persistence_warning {
+        s.push_str(&format!("\n\nWarning: {warning}."));
+    }
     if out.canceled {
-        s.push_str("Collect canceled by user (Ctrl+C). Replies above are already in the room transcript; re-run discuss_collect to keep waiting for the missing members.\n");
+        if out.persistence_warning.is_some() {
+            s.push_str("Collect canceled by user (Ctrl+C). Replies above were returned but not all reached the room transcript; re-run discuss_collect to retry persistence and keep waiting for missing members.\n");
+        } else {
+            s.push_str("Collect canceled by user (Ctrl+C). Replies above are already in the room transcript; re-run discuss_collect to keep waiting for the missing members.\n");
+        }
     }
     if !out.missing.is_empty() {
         s.push_str(&format!(
@@ -224,8 +223,8 @@ pub(crate) fn execute_discuss_end(args: &Value) -> Result<String, String> {
 /// and the transcript tail. Never wakes members or drains the inbox, so it is
 /// safe to call any time — including right after resuming the host session.
 pub(crate) fn execute_discuss_status(args: &Value) -> Result<String, String> {
-    let room = arg_str(args, &["room"])?
-        .ok_or_else(|| "room must not be empty (from discuss_start)")?;
+    let room =
+        arg_str(args, &["room"])?.ok_or_else(|| "room must not be empty (from discuss_start)")?;
     let (_, history_file) = current_ctx()?;
     let st = discuss::room_status(&history_file, room)?;
     // Formatting is shared with the `/discuss status` local command so both
@@ -255,10 +254,8 @@ mod tests {
 
     #[test]
     fn invalid_arg_roles_type_is_reported() {
-        let err = execute_discuss_start(
-            &json!({"topic": "t", "members": ["m"], "roles": "pro"}),
-        )
-        .unwrap_err();
+        let err = execute_discuss_start(&json!({"topic": "t", "members": ["m"], "roles": "pro"}))
+            .unwrap_err();
         assert!(err.contains("roles must be an array of strings"), "{err}");
     }
 
@@ -266,9 +263,8 @@ mod tests {
     fn both_members_and_member_count_are_rejected_with_a_clear_error() {
         // With member_count, an empty member string must report the either/or
         // violation before per-item validation.
-        let err =
-            execute_discuss_start(&json!({"topic": "t", "member_count": 3, "members": [""]}))
-                .unwrap_err();
+        let err = execute_discuss_start(&json!({"topic": "t", "member_count": 3, "members": [""]}))
+            .unwrap_err();
         assert!(err.contains("not both"), "{err}");
         assert!(!err.contains("members[0]"), "{err}");
     }
@@ -283,9 +279,8 @@ mod tests {
     fn empty_members_array_with_member_count_is_not_a_both_error() {
         // An empty members array counts as absent (same as arg_string_list and
         // the driver's `use_explicit`), so member_count alone stays valid.
-        let err =
-            execute_discuss_start(&json!({"topic": "t", "member_count": 2, "members": []}))
-                .unwrap_err();
+        let err = execute_discuss_start(&json!({"topic": "t", "member_count": 2, "members": []}))
+            .unwrap_err();
         assert!(!err.contains("not both"), "{err}");
     }
 }

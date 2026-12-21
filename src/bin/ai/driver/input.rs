@@ -3110,6 +3110,25 @@ mod tests {
         assert_eq!(rewind.keep_messages, 3);
         assert_eq!(rewind.removed_messages, 2);
 
+        // A synthetic host is neither a grep anchor nor a second user ordinal.
+        assert!(
+            plan_history_rewind(
+                &app,
+                HistoryRewindTarget::Grep("runtime image follow-up".into())
+            )
+            .is_err()
+        );
+        let rewind = plan_history_rewind(&app, HistoryRewindTarget::UserOrdinal(1))
+            .expect("the real command remains the first rewind anchor");
+        assert_eq!(rewind.keep_messages, 0);
+        assert_eq!(rewind.removed_messages, 5);
+        apply_history_rewind(&mut app, rewind).unwrap();
+        assert!(
+            history::build_message_arr(usize::MAX, &history_path)
+                .unwrap()
+                .is_empty()
+        );
+
         let _ = std::fs::remove_file(history_path);
     }
 
@@ -3268,7 +3287,7 @@ mod tests {
         app.session_history_file = history_path.clone();
         app.session_id = "sess-rewind".to_string();
         app.forced_skills = vec!["demo-skill".to_string()];
-        app.forced_question = Some("follow this branch".to_string());
+        app.forced_question = Some(crate::ai::types::ForcedQuestion::user("follow this branch"));
         app.attached_image_files = vec!["/tmp/demo.png".to_string()];
         app.last_skill_bias = Some(SkillBiasMemory {
             skill_name: "demo-skill".to_string(),

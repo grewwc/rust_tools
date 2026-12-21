@@ -19,12 +19,12 @@ mod turn_signals;
 mod types;
 
 pub(super) use finalize::SUBAGENT_PARENT_AGENT_TEAM_MODE;
-pub(super) use orchestrator::run_turn;
+pub(super) use orchestrator::{run_turn, run_turn_with_forced_followup};
 // `/history last` replay (driver/input.rs, serve/chat.rs) paints the stored
 // body through the same display-only post-processing as the live turn path
 // (finalize.rs).
-pub(in crate::ai) use output_postprocess::postprocess_terminal_text;
 pub(crate) use orchestrator::{checkpoint, progress};
+pub(in crate::ai) use output_postprocess::postprocess_terminal_text;
 #[cfg(test)]
 use persistence::persist_pending_turn_messages;
 pub(crate) use prepare::QuestionShape;
@@ -261,8 +261,7 @@ fn token_limit_chars(tokens: usize) -> usize {
 /// summary admission.
 pub(in crate::ai::driver::turn_runtime) fn llm_summary_char_threshold(model: &str) -> usize {
     let limits = crate::ai::request::ContextLimits::for_model(model, None);
-    token_limit_chars(limits.input_allowance_tokens)
-        .max(MID_TURN_COMPRESS_HARD_FLOOR)
+    token_limit_chars(limits.input_allowance_tokens).max(MID_TURN_COMPRESS_HARD_FLOOR)
 }
 
 /// Character equivalent of the measured soft target, bounded below by the soft
@@ -271,8 +270,7 @@ pub(in crate::ai::driver::turn_runtime) fn llm_summary_char_threshold(model: &st
 /// same; it does not measure the normalized request's token usage itself.
 pub(in crate::ai::driver::turn_runtime) fn token_window_char_ceiling(model: &str) -> usize {
     let limits = crate::ai::request::ContextLimits::for_model(model, None);
-    token_limit_chars(limits.soft_target_tokens)
-        .max(MID_TURN_COMPRESS_SOFT_FLOOR)
+    token_limit_chars(limits.soft_target_tokens).max(MID_TURN_COMPRESS_SOFT_FLOOR)
 }
 pub(in crate::ai) use debug::report_agent_hang_debug;
 

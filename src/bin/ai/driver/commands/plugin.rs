@@ -154,7 +154,9 @@ pub fn try_handle_plugin_invocation(app: &mut App, input: &str) -> bool {
     let Some(command) = plugins::find_command(name) else {
         return false;
     };
-    app.forced_question = Some(command.render(arguments));
+    app.forced_question = Some(crate::ai::types::ForcedQuestion::user(
+        command.render(arguments),
+    ));
     true
 }
 

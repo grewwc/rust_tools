@@ -2482,6 +2482,33 @@ function indexedHistoryHarness(options = {}) {
   return h;
 }
 
+test("/task and /discuss render the real command once and hide the synthetic host prompt", async () => {
+  const origin = "runtime-origin:synthetic-user:v1";
+  for (const command of ["/task 2 improve tests", "/discuss 2 tabs vs spaces"]) {
+    const hostPrompt = "generated host prompt for " + command;
+    const messages = [
+      { role: "user", content: command },
+      { role: "user", content: hostPrompt, reasoning_content: origin },
+      { role: "assistant", content: "working" },
+    ];
+    const h = indexedHistoryHarness({ messages, total: "3" });
+    const projected = h.context.historyRowsOf(messages, 3, false);
+    assert.equal(projected.shownCount, 3, "hidden host prompts retain their canonical slot");
+    assert.deepEqual(Array.from(projected.rows, (row) => row.historyIndex), [0, 2]);
+    assert.equal(projected.rows.some((row) => row.message.content === hostPrompt), false);
+
+    const optimistic = h.context.addUserBubble(command, undefined, h.root);
+    h.context.pendingUserInputs.set("s", [{
+      row: optimistic, prompt: command, minIndex: 0, settled: true, submittedIndex: 0,
+    }]);
+    await h.context.loadHistory();
+    assert.deepEqual(h.rendered, [command, "working"]);
+    assert.deepEqual(renderedKeys(h.root), [command, "working"], command);
+    assert.equal(h.context.pendingUserInputs.has("s"), false, "the canonical command acknowledges optimistic input");
+    assert.equal(h.retired.includes(optimistic), true, "the local command bubble is retired");
+  }
+});
+
 test("session history renders stored null tool arguments without losing later rows", async () => {
   const messages = [
     { role: "assistant", content: null, tool_calls: [{

@@ -1,6 +1,6 @@
 use colored::Colorize;
 
-use crate::ai::types::App;
+use crate::ai::types::{App, ForcedQuestion};
 
 /// Builds the initial goal-mode prompt: wraps the user's goal into an explicit
 /// user message with instructions to keep executing.
@@ -78,7 +78,10 @@ pub fn try_handle_goal_command(
     if !rest.is_empty() {
         app.goal_mode = Some(rest.to_string());
         let prompt = build_goal_prompt(rest);
-        app.forced_question = Some(prompt);
+        app.forced_question = Some(ForcedQuestion::generated_followup(
+            prompt,
+            input.to_string(),
+        ));
         println!(
             "{} Goal mode activated. Goal: {}",
             "[goal]".cyan().bold(),
@@ -188,13 +191,12 @@ mod tests {
         let mut app = test_app();
         assert!(try_handle_goal_command(&mut app, "/goal refactor the auth module").unwrap());
         assert_eq!(app.goal_mode.as_deref(), Some("refactor the auth module"));
-        assert!(app.forced_question.is_some());
-        assert!(
-            app.forced_question
-                .as_ref()
-                .unwrap()
-                .contains("refactor the auth module")
+        let forced = app.forced_question.expect("goal prompt");
+        assert_eq!(
+            forced.user_request(),
+            Some("/goal refactor the auth module")
         );
+        assert!(forced.contains("refactor the auth module"));
     }
 
     #[test]

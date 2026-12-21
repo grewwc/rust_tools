@@ -1994,7 +1994,9 @@ mod tests {
             forced_skills: vec!["example-upload-md".to_string()],
             forced_skill_source: None,
             pending_skill_continuation: None,
-            forced_question: Some("把 markdown 发到示例文档服务".to_string()),
+            forced_question: Some(crate::ai::types::ForcedQuestion::user(
+                "把 markdown 发到示例文档服务",
+            )),
             attached_image_files: vec!["/tmp/demo.png".to_string()],
             shutdown: Arc::new(AtomicBool::new(false)),
             streaming: Arc::new(AtomicBool::new(false)),

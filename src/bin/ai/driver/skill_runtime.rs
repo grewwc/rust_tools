@@ -740,6 +740,17 @@ fn builtin_tools_for_skill(
     skills: &[&SkillManifest],
     active_agent: Option<&AgentManifest>,
 ) -> Vec<ToolDef> {
+    // Pure agents are tool-free Q&A by default. A pure manifest may pin only
+    // the single `execute_command` tool (used by command-driven auxiliary
+    // tasks), and gets no default groups, baseline, skill, native, or control
+    // tools; anything else pinned on a pure agent is ignored.
+    if let Some(agent) = active_agent.filter(|agent| agent.pure) {
+        return if agent.tools.iter().any(|name| name == "execute_command") {
+            super::super::tools::get_tool_definitions_by_names(&["execute_command".to_string()])
+        } else {
+            Vec::new()
+        };
+    }
     // A skill's builtin disable flag wins over the other manifests; native
     // phone actions are governed separately by the client.
     if skills.iter().any(|s| s.disable_builtin_tools) {
@@ -933,6 +944,9 @@ fn select_mcp_tools(
     skills: &[&SkillManifest],
     active_agent: Option<&AgentManifest>,
 ) -> Vec<ToolDef> {
+    if active_agent.is_some_and(|agent| agent.pure) {
+        return Vec::new();
+    }
     // If any active skill disables mcp, disable mcp entirely
     if skills.iter().any(|skill| skill.disable_mcp_tools) {
         return Vec::new();
@@ -1926,10 +1940,15 @@ fn build_skill_turn_guard(
     super::super::tools::enable_tools::set_hidden_group_declared(hidden_group_declared);
 
     let mut builtin_tools = builtin_tools_for_skill(skills, active_agent.as_ref());
+    // Pure mode renders the minimal baseline prompt and carries no tools
+    // beyond at most an explicit `execute_command` pin; it also never injects
+    // driver control, session-inspection, or skill-authoring tools, nor reuses
+    // tools enabled in earlier turns.
+    let pure_mode = active_agent.as_ref().is_some_and(|agent| agent.pure);
     // Externally downloaded skills cannot pre-declare this runtime's ask/handoff
     // protocol via manifest tool lists. The driver injects it for top-level skill
     // handoffs and ordinary interactive turns per should_inject_request_user_input.
-    if should_inject_request_user_input(skills, &app.goal_mode, app.cli.background) {
+    if !pure_mode && should_inject_request_user_input(skills, &app.goal_mode, app.cli.background) {
         builtin_tools.extend(crate::ai::tools::get_tool_definitions_by_names(&[
             "request_user_input".to_string(),
         ]));
@@ -1939,6 +1958,7 @@ fn build_skill_turn_guard(
     // Subagents retain lazy routing; keyword matching below still controls
     // guidance for vaguer session/history references.
     if crate::ai::driver::runtime_ctx::current_subagent_depth() == 0
+        && !pure_mode
         && !builtin_tools.is_empty()
         && session_id_referenced(question)
     {
@@ -1979,6 +1999,7 @@ fn build_skill_turn_guard(
     // update a skill, make the group visible so the model can call
     // `save_skill` instead of hand-writing `.skill`/`SKILL.md` files.
     if crate::ai::driver::runtime_ctx::current_subagent_depth() == 0
+        && !pure_mode
         && !builtin_tools.is_empty()
         && skill_authoring_referenced(question)
     {
@@ -2000,15 +2021,15 @@ fn build_skill_turn_guard(
     // including tools enabled via `enable_tools` in earlier turns; otherwise
     // the hidden-tool catalogs keep advertising loaded tools as "not loaded"
     // and tool-gated guidance sections never render for them.
-    let loaded_tools: Vec<ToolDef> = match app.agent_context.as_ref() {
-        Some(ctx) => merge_with_runtime_enabled_tools(builtin_tools, mcp_tools, &ctx.tools),
-        None => builtin_tools.into_iter().chain(mcp_tools).collect(),
+    let loaded_tools: Vec<ToolDef> = if pure_mode {
+        builtin_tools.into_iter().chain(mcp_tools).collect()
+    } else {
+        match app.agent_context.as_ref() {
+            Some(ctx) => merge_with_runtime_enabled_tools(builtin_tools, mcp_tools, &ctx.tools),
+            None => builtin_tools.into_iter().chain(mcp_tools).collect(),
+        }
     };
     let available_tools = available_tool_names(&loaded_tools, &[]);
-    // Pure mode is a prompt-construction decision only: tool selection, session
-    // state, and persistence are unchanged. It is driven by the active agent's
-    // `pure` flag, so switching agents (CLI, /agent, task) switches rendering.
-    let pure_mode = active_agent.as_ref().is_some_and(|agent| agent.pure);
     let ctx = PromptContext {
         goal_mode: app.goal_mode.clone(),
     };

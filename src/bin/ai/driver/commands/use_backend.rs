@@ -248,7 +248,7 @@ pub(crate) fn try_handle_use_command(
     let Some(arg) = arg else {
         print_use_state(app);
         if prompt.is_some_and(|prompt| !prompt.is_empty()) {
-            app.forced_question = prompt.map(str::to_string);
+            app.forced_question = prompt.map(crate::ai::types::ForcedQuestion::user);
         }
         return Ok(true);
     };
@@ -261,7 +261,7 @@ pub(crate) fn try_handle_use_command(
     super::session::persist_session_runtime_state(app);
     print_use_state(app);
     if prompt.is_some_and(|prompt| !prompt.is_empty()) {
-        app.forced_question = prompt.map(str::to_string);
+        app.forced_question = prompt.map(crate::ai::types::ForcedQuestion::user);
     }
     Ok(true)
 }
@@ -317,7 +317,7 @@ pub(crate) fn try_handle_subagent_command(
     let Some(arg) = arg else {
         print_use_state(app);
         if prompt.is_some_and(|prompt| !prompt.is_empty()) {
-            app.forced_question = prompt.map(str::to_string);
+            app.forced_question = prompt.map(crate::ai::types::ForcedQuestion::user);
         }
         return Ok(true);
     };
@@ -333,7 +333,7 @@ pub(crate) fn try_handle_subagent_command(
     super::session::persist_session_runtime_state(app);
     print_use_state(app);
     if prompt.is_some_and(|prompt| !prompt.is_empty()) {
-        app.forced_question = prompt.map(str::to_string);
+        app.forced_question = prompt.map(crate::ai::types::ForcedQuestion::user);
     }
     Ok(true)
 }
@@ -612,6 +612,14 @@ mod tests {
     }
 
     #[test]
+    fn subagent_command_trailing_prompt_stays_real_user_question() {
+        let mut app = test_app();
+        assert!(try_handle_subagent_command(&mut app, "/subagent\ninspect runtime").unwrap());
+        assert_eq!(app.forced_question.as_deref(), Some("inspect runtime"));
+        assert!(app.forced_question.unwrap().user_request().is_none());
+    }
+
+    #[test]
     fn use_command_preserves_other_sticky_skills_and_deduplicates_agent_team() {
         let mut app = test_app();
         app.session_default_skills = vec![
@@ -670,7 +678,7 @@ mod tests {
         app.current_agent = "parent-agent".to_string();
         app.forced_skills = vec!["agent-team".to_string(), "forced-skill".to_string()];
         app.forced_skill_source = Some(crate::ai::types::ForcedSkillSource::InlineReference);
-        app.forced_question = Some("pending prompt".to_string());
+        app.forced_question = Some(crate::ai::types::ForcedQuestion::user("pending prompt"));
         app.cli.reasoning_effort_override = Some(None);
         let history = [Message {
             role: "user".to_string(),
@@ -821,7 +829,7 @@ mod tests {
         app.current_agent = "parent-agent".to_string();
         app.forced_skills = vec!["forced-skill".to_string()];
         app.forced_skill_source = Some(crate::ai::types::ForcedSkillSource::InlineReference);
-        app.forced_question = Some("pending prompt".to_string());
+        app.forced_question = Some(crate::ai::types::ForcedQuestion::user("pending prompt"));
         for input in [
             "/reset extra",
             ":reset extra",
@@ -928,6 +936,13 @@ mod tests {
         );
         assert_eq!(app.session_default_skills, ["agent-team"]);
         assert_eq!(app.forced_question.as_deref(), Some("帮我做一个xxx任务"));
+        assert!(
+            app.forced_question
+                .as_ref()
+                .unwrap()
+                .user_request()
+                .is_none()
+        );
         let stored = SessionStore::new(&history_file)
             .read_session_serve_config(&app.session_id)
             .unwrap();

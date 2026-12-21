@@ -71,6 +71,36 @@ fn request_error_live_frame_preserves_original_detail() {
     }
 }
 
+#[test]
+fn command_output_live_frames_preserve_multiline_utf8_text() {
+    use crate::ai::background::{ServeLiveKind, serve_json_frames};
+
+    for text in [
+        "/task status\n房间: alpha\n状态: 完成".to_string(),
+        format!("第一行\n{}\n末行🙂", "界🙂".repeat(1500)),
+    ] {
+        assert!(text.contains('\n'));
+        let frames = serve_json_frames(ServeLiveKind::CommandOutput, &text);
+        let wire = frames
+            .iter()
+            .flat_map(|(kind, payload)| test_frame(*kind, payload.as_bytes()))
+            .collect::<Vec<_>>();
+        let mut decoder = ServeFrameDecoder::default();
+        let events = wire
+            .chunks(83)
+            .flat_map(|chunk| decoder.push(chunk))
+            .collect::<Vec<_>>();
+        assert_eq!(events, vec![ServeLiveEvent::CommandOutput(text.clone())]);
+        assert!(decoder.finish().is_empty());
+
+        let sse = live_event(ServeLiveEvent::CommandOutput(text.clone()))
+            .expect("local command output has a Web UI event");
+        assert_eq!(sse.kind, "command_output");
+        let payload: serde_json::Value = serde_json::from_str(&sse.data).unwrap();
+        assert_eq!(payload["text"].as_str(), Some(text.as_str()));
+    }
+}
+
 #[tokio::test]
 async fn request_error_history_recovers_display_detail_without_changing_body() {
     let state = lifecycle_test_state();
@@ -4580,7 +4610,10 @@ async fn serve_app_returns_mobile_client() {
         .to_str()
         .expect("etag header")
         .to_string();
-    assert!(etag.starts_with("W/\""), "the page validator is a weak etag");
+    assert!(
+        etag.starts_with("W/\""),
+        "the page validator is a weak etag"
+    );
     let body = String::from_utf8(
         axum::body::to_bytes(resp.into_body(), usize::MAX)
             .await
@@ -4657,7 +4690,10 @@ async fn serve_app_returns_mobile_client() {
         compressed.headers()[axum::http::header::CONTENT_ENCODING],
         "gzip"
     );
-    assert_eq!(compressed.headers()[axum::http::header::ETAG], etag.as_str());
+    assert_eq!(
+        compressed.headers()[axum::http::header::ETAG],
+        etag.as_str()
+    );
     let bytes = axum::body::to_bytes(compressed.into_body(), usize::MAX)
         .await
         .expect("gzip body");
@@ -4667,7 +4703,10 @@ async fn serve_app_returns_mobile_client() {
         &mut decoded,
     )
     .expect("decode gzip page");
-    assert_eq!(decoded, body, "the cached gzip copy must match the identity page");
+    assert_eq!(
+        decoded, body,
+        "the cached gzip copy must match the identity page"
+    );
 }
 
 /// The publish name is a Rust constant while the package is built by gradle;
@@ -7410,7 +7449,10 @@ fn serve_history_strips_bare_context_checkpoint_blocks() {
     assert_eq!(checkpoint_only["content"], "");
     let user = super::history::serve_stored_history_message(&stored("user", checkpoint, 12))
         .expect("user history serializes");
-    assert_eq!(user["content"], checkpoint, "only assistant prose is projected");
+    assert_eq!(
+        user["content"], checkpoint,
+        "only assistant prose is projected"
+    );
     let messages = vec![
         stored("user", "question", 1),
         stored("assistant", &answer, 9),

@@ -431,6 +431,21 @@ test("request_error dispatches a non-terminal diagnostic detail", () => {
   assert.deepEqual(rows, ["request failed: 502 Bad Gateway"]);
 });
 
+test("command_output dispatches only typed nonempty text in live and replay", () => {
+  const h = harness();
+  for (const source of ["live", "replay"]) {
+    const rows = [];
+    const view = { commandOutput(text) { rows.push(text); } };
+    h.context.dispatchExecutionEvent("command_output", JSON.stringify({ text: "first\n第二行" }), view, source);
+    for (const payload of ["not json", JSON.stringify({ text: "" }), JSON.stringify({ text: 7 }), "null"]) {
+      h.context.dispatchExecutionEvent("command_output", payload, view, source);
+    }
+    h.context.dispatchExecutionEvent("", "kindless child stdout", view, source);
+    h.context.dispatchExecutionEvent("unknown_command_output", JSON.stringify({ text: "diagnostic" }), view, source);
+    assert.deepEqual(rows, ["first\n第二行"], source);
+  }
+});
+
 for (const rendered of [false, true]) test(`history recovery ${rendered ? "preserves" : "replaces"} the live error (history already rendered=${rendered})`, async () => {
   const h = harness();
   if (rendered) await h.recoverHistory();

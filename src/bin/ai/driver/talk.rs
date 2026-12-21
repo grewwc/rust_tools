@@ -260,9 +260,7 @@ pub fn push_talk(
         None => None,
         Some(r) => {
             if r.chars().count() > MAX_ROOM_CHARS {
-                return Err(format!(
-                    "talk room exceeds {MAX_ROOM_CHARS} characters"
-                ));
+                return Err(format!("talk room exceeds {MAX_ROOM_CHARS} characters"));
             }
             Some(r.to_string())
         }
@@ -350,8 +348,11 @@ pub fn drain_talk(history_file: &Path) -> Vec<TalkMessage> {
     let file = talk_inbox_file(history_file);
     // uuid suffix: two drains of the same inbox in one process must not share
     // a temp name (foreground + subagent turns can overlap).
-    let tmp =
-        file.with_extension(format!("drain.{}.{}.tmp", std::process::id(), uuid::Uuid::new_v4().simple()));
+    let tmp = file.with_extension(format!(
+        "drain.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let renamed = fs::rename(&file, &tmp).is_ok();
     let content = if renamed {
         match fs::read_to_string(&tmp) {
@@ -406,31 +407,35 @@ fn parse_talk_lines(content: &str) -> Vec<TalkMessage> {
     out
 }
 
-/// Best-effort append of undisplayed messages for a later read.
-/// Serialize them in their existing order and append after any newer mail
-/// already queued while the original messages were being displayed.
-pub fn requeue_talk(history_file: &Path, msgs: &[TalkMessage]) {
+/// Append undisplayed messages for a later read, preserving their order after
+/// any newer mail queued while the original messages were being displayed.
+pub fn try_requeue_talk(history_file: &Path, msgs: &[TalkMessage]) -> Result<(), String> {
     if msgs.is_empty() {
-        return;
+        return Ok(());
     }
     let file = talk_inbox_file(history_file);
     if let Some(parent) = file.parent() {
-        let _ = fs::create_dir_all(parent);
+        fs::create_dir_all(parent).map_err(|e| format!("create talk inbox dir: {e}"))?;
     }
     let mut buf = String::new();
     for m in msgs {
-        if let Ok(line) = serde_json::to_string(m) {
-            buf.push_str(&line);
-            buf.push('\n');
-        }
-    }
-    if buf.is_empty() {
-        return;
+        let line = serde_json::to_string(m).map_err(|e| format!("encode talk message: {e}"))?;
+        buf.push_str(&line);
+        buf.push('\n');
     }
     use std::io::Write;
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&file) {
-        let _ = f.write_all(buf.as_bytes());
-    }
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .map_err(|e| format!("open talk inbox file: {e}"))?;
+    f.write_all(buf.as_bytes())
+        .map_err(|e| format!("write talk inbox file: {e}"))
+}
+
+/// Best-effort requeue for display paths that cannot surface a write error.
+pub fn requeue_talk(history_file: &Path, msgs: &[TalkMessage]) {
+    let _ = try_requeue_talk(history_file, msgs);
 }
 
 /// Non-destructive read of this session's inbox: same parsing as `drain_talk`
@@ -491,8 +496,7 @@ mod tests {
 
     // No tempfile dependency in this project; reuse the existing std::env::temp_dir + uuid pattern.
     fn temp_dir() -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("talk_test_{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!("talk_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -604,18 +608,23 @@ mod tests {
                 .to_string();
         assert_eq!(take_room_card_skills(&mut card), vec!["s1", "s2"]);
         assert!(!card.contains("@skills:"), "mention leaked: {card}");
-        assert!(card.contains("Assigned skills: s1, s2"), "NL line kept: {card}");
+        assert!(
+            card.contains("Assigned skills: s1, s2"),
+            "NL line kept: {card}"
+        );
 
         // Discuss card: same handling.
-        let mut card2 =
-            "[discuss room=r round=1/2 host=h]\n@skills:pro\nTopic: t".to_string();
+        let mut card2 = "[discuss room=r round=1/2 host=h]\n@skills:pro\nTopic: t".to_string();
         assert_eq!(take_room_card_skills(&mut card2), vec!["pro"]);
         assert!(!card2.contains("@skill"), "discuss mention leaked: {card2}");
 
         // Arbitrary peer mail must not force skill activation.
         let mut mail = "please use @skills:coding for this".to_string();
         assert!(take_room_card_skills(&mut mail).is_empty());
-        assert!(mail.contains("@skills:coding"), "peer body was touched: {mail}");
+        assert!(
+            mail.contains("@skills:coding"),
+            "peer body was touched: {mail}"
+        );
 
         // A card without mentions extracts nothing.
         let mut plain = "[task room=r round=1/2 host=h]\nGoal: x".to_string();
@@ -650,7 +659,15 @@ mod tests {
     #[test]
     fn room_is_logged_on_sender_side_only() {
         let (dir, store, from_hist, peer_hist) = fixture();
-        let res = push_talk(&store, &from_hist, "sess-b", Some("argue-1"), "point", false).unwrap();
+        let res = push_talk(
+            &store,
+            &from_hist,
+            "sess-b",
+            Some("argue-1"),
+            "point",
+            false,
+        )
+        .unwrap();
         assert!(res.room_log.is_some());
         let room_file = talk_room_file(&from_hist, "argue-1");
         assert_eq!(res.room_log.unwrap(), room_file);

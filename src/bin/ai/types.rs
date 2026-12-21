@@ -165,6 +165,69 @@ impl Clone for App {
     }
 }
 
+/// A command-supplied question and the persistence origin it must use.
+///
+/// Most trailing questions are real user input. Generated host prompts instead
+/// carry the exact submitted command so preparation can persist the real command
+/// before the runtime-synthetic followup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ForcedQuestion {
+    User(String),
+    GeneratedFollowup {
+        prompt: String,
+        user_request: String,
+    },
+}
+
+impl ForcedQuestion {
+    pub(super) fn user(question: impl Into<String>) -> Self {
+        Self::User(question.into())
+    }
+
+    pub(super) fn generated_followup(prompt: String, user_request: String) -> Self {
+        Self::GeneratedFollowup {
+            prompt,
+            user_request,
+        }
+    }
+
+    /// Returns the executable question and, for generated followups, the real
+    /// submitted command that must precede it in canonical history.
+    pub(super) fn into_turn_parts(self) -> (String, Option<String>) {
+        match self {
+            Self::User(question) => (question, None),
+            Self::GeneratedFollowup {
+                prompt,
+                user_request,
+            } => (prompt, Some(user_request)),
+        }
+    }
+
+    pub(super) fn user_request(&self) -> Option<&str> {
+        match self {
+            Self::User(_) => None,
+            Self::GeneratedFollowup { user_request, .. } => Some(user_request),
+        }
+    }
+}
+
+impl std::fmt::Display for ForcedQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+impl std::ops::Deref for ForcedQuestion {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::User(question) => question,
+            Self::GeneratedFollowup { prompt, .. } => prompt,
+        }
+    }
+}
+
 pub(super) struct App {
     pub(super) cli: ParsedCli,
     pub(super) config: AppConfig,
@@ -203,8 +266,8 @@ pub(super) struct App {
     /// user input via `request_user_input`. Consumed by the next ordinary user
     /// message; an explicit skill selection or session switch overwrites/clears it.
     pub(super) pending_skill_continuation: Option<PendingSkillContinuation>,
-    /// When /skills <name>... <rest>, <rest> is used as this turn's question.
-    pub(super) forced_question: Option<String>,
+    /// Command-supplied question plus its real-user/generated-followup origin.
+    pub(super) forced_question: Option<ForcedQuestion>,
     pub(super) attached_image_files: Vec<String>,
     pub(super) shutdown: Arc<AtomicBool>,
     pub(super) streaming: Arc<AtomicBool>,

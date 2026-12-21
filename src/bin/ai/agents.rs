@@ -38,6 +38,7 @@ const BUILTIN_AGENTS: &[(&str, &str)] = &[
     ),
     ("sharp.agent", include_str!("builtin_agents/sharp.agent")),
     ("pure.agent", include_str!("builtin_agents/pure.agent")),
+    ("commit.agent", include_str!("builtin_agents/commit.agent")),
 ];
 const PROJECT_INSTRUCTION_FILENAMES: &[&str] = &[
     "AGENTS.md",

@@ -3,10 +3,10 @@ use colored::Colorize;
 use crate::ai::{
     driver::{talk, task},
     history::SessionStore,
-    types::App,
+    types::{App, ForcedQuestion},
 };
 
-use super::{apply_embedded_skills, split_combined_command};
+use super::{apply_embedded_skills, print_command_output, split_combined_command};
 
 /// Builds the host prompt that drives the multi-worker task room after
 /// `/task` sets it as the forced question (same mechanism as `/goal`).
@@ -43,11 +43,13 @@ enum TaskCommand {
 
 /// Detailed help for `/task` (also reachable via `/help task`).
 pub(crate) fn print_task_help() {
-    println!("Split a goal across worker sessions; the host decomposes it.");
-    println!("  /task [N] <goal>          start work (1-8 workers, host picks when omitted)");
-    println!("  /task status [room]       show task progress (read-only)");
-    println!("  /task help                show this help");
-    println!("Combine with skills in one send: put /task first, /skills lines after.");
+    print_command_output(concat!(
+        "Split a goal across worker sessions; the host decomposes it.\n",
+        "  /task [N] <goal>          start work (1-8 workers, host picks when omitted)\n",
+        "  /task status [room]       show task progress (read-only)\n",
+        "  /task help                show this help\n",
+        "Combine with skills in one send: put /task first, /skills lines after."
+    ));
 }
 
 /// Bare host-tool names that must not silently become a goal: a lone
@@ -141,7 +143,7 @@ pub fn try_handle_task_command(
     let cmd = match parsed {
         Ok(cmd) => cmd,
         Err(usage) => {
-            println!("{usage}");
+            print_command_output(&usage);
             return Ok(true);
         }
     };
@@ -153,7 +155,10 @@ pub fn try_handle_task_command(
             // `<sessions_root>/<id>.assets/pending-room-skills.json`.
             let history_file = store.session_history_file(&app.session_id);
             let prompt = build_task_host_prompt(&goal, worker_count);
-            app.forced_question = Some(prompt);
+            app.forced_question = Some(ForcedQuestion::generated_followup(
+                prompt,
+                input.to_string(),
+            ));
             apply_embedded_skills(app, &embedded, true);
             // Snapshot the skills selected for this command (embedded lines or
             // an earlier `/skills` pick) so the room started during the host
@@ -187,27 +192,27 @@ pub fn try_handle_task_command(
                     let rooms = task::list_rooms(&history_file);
                     match rooms.len() {
                         0 => {
-                            println!(
+                            print_command_output(&format!(
                                 "{} This session owns no task rooms yet. Start one with /task <goal>.",
                                 "[task]".dimmed()
-                            );
+                            ));
                             return Ok(true);
                         }
                         1 => rooms.into_iter().next().unwrap_or_default(),
                         _ => {
-                            println!(
+                            print_command_output(&format!(
                                 "{} Multiple rooms: {}. Rerun with /task status <room>.",
                                 "[task]".yellow(),
                                 rooms.join(", ")
-                            );
+                            ));
                             return Ok(true);
                         }
                     }
                 }
             };
             match task::room_status(&history_file, &room) {
-                Ok(st) => println!("{}", task::format_room_status(&st)),
-                Err(error) => println!("{} {error}", "[task]".red()),
+                Ok(st) => print_command_output(&task::format_room_status(&st)),
+                Err(error) => print_command_output(&format!("{} {error}", "[task]".red())),
             }
             Ok(true)
         }
@@ -382,6 +387,7 @@ mod tests {
             let mut app = test_app();
             assert!(try_handle_task_command(&mut app, input).unwrap());
             let question = app.forced_question.expect("start must set a host prompt");
+            assert_eq!(question.user_request(), Some(input));
             assert!(question.contains("fix login"), "goal lost: {question}");
             assert!(!question.contains("s1"), "skills line leaked: {question}");
             assert_eq!(app.forced_skills, vec!["s1", "s2"]);
@@ -414,6 +420,23 @@ mod tests {
     }
 
     #[test]
+    fn start_preserves_counted_and_multiline_commands() {
+        for input in ["/task 3 goal", "/task first line\nsecond line"] {
+            let mut app = test_app();
+            assert!(try_handle_task_command(&mut app, input).unwrap());
+            let forced = app.forced_question.expect("host prompt");
+            assert_eq!(forced.user_request(), Some(input));
+            assert_ne!(&*forced, input);
+        }
+
+        for input in ["/task", "/task status"] {
+            let mut app = test_app();
+            assert!(try_handle_task_command(&mut app, input).unwrap());
+            assert!(app.forced_question.is_none(), "non-turn command: {input}");
+        }
+    }
+
+    #[test]
     fn combined_status_keeps_skills_for_next_turn() {
         use crate::ai::types::ForcedSkillSource;
         let mut app = test_app();
@@ -437,5 +460,39 @@ mod tests {
         assert!(!try_handle_task_command(&mut app, "hello\n/task fix login").unwrap());
         assert!(app.forced_question.is_none());
         assert!(app.forced_skills.is_empty());
+    }
+
+    #[test]
+    fn command_output_frames_cover_help_status_errors_and_embedded_skills() {
+        use crate::ai::background::{self, ServeLiveKind};
+
+        for (input, expected) in [
+            ("/task help", "Split a goal across worker sessions"),
+            ("/task", "Usage: /task"),
+            ("/task 0 goal", "Worker count must be 1-"),
+            ("/task status", "owns no task rooms yet"),
+            (
+                "/task status\n/skills s1",
+                "Skills selected for next turn: s1",
+            ),
+        ] {
+            let mut app = test_app();
+            let (handled, frames) = background::capture_serve_frames(|| {
+                background::with_serve_live_streaming_for_test(true, || {
+                    try_handle_task_command(&mut app, input)
+                })
+            });
+            assert!(handled.unwrap(), "command was not handled: {input}");
+            let output = frames
+                .iter()
+                .filter(|(kind, _)| *kind == ServeLiveKind::CommandOutput)
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(output.contains(expected), "{input}: {output:?}");
+            if input.contains("/skills") {
+                assert!(output.contains("owns no task rooms yet"), "{output:?}");
+            }
+        }
     }
 }

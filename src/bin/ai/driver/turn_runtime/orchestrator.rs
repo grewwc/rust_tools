@@ -1150,8 +1150,7 @@ impl TurnSupervisor {
         // the exact/coarse detectors' one-shot ability to warn about repeated paging patterns.
         let round_had_mutation = round_has_mutation(progress_messages);
         let round_had_project_mutation = round_has_project_mutation(progress_messages);
-        let round_had_delivered_task_output =
-            round_has_delivered_task_output(progress_messages);
+        let round_had_delivered_task_output = round_has_delivered_task_output(progress_messages);
         let mut added_new_target = false;
         for t in extract_round_resource_targets(progress_messages) {
             if self.progress.seen_targets.insert(t) {
@@ -1361,6 +1360,40 @@ impl TurnSupervisor {
     }
 }
 
+/// Runs an ordinary turn without a generated command followup.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ai::driver) async fn run_turn(
+    app: &mut App,
+    mcp_client: &SharedMcpClient,
+    skill_manifests: &[crate::ai::skills::SkillManifest],
+    history_count: usize,
+    question: String,
+    attachments_text: String,
+    reply_selectors: Vec<history::reply_reference::ReplySelector>,
+    next_model: String,
+    precomputed_ocr: Option<crate::ai::driver::model::OcrExtraction>,
+    parked_foreground_wait_guard: Option<crate::ai::driver::signal::ParkedForegroundWaitGuard>,
+    one_shot_mode: bool,
+    should_quit: bool,
+) -> Result<TurnOutcome, Box<dyn std::error::Error>> {
+    run_turn_with_forced_followup(
+        app,
+        mcp_client,
+        skill_manifests,
+        history_count,
+        question,
+        None,
+        attachments_text,
+        reply_selectors,
+        next_model,
+        precomputed_ocr,
+        parked_foreground_wait_guard,
+        one_shot_mode,
+        should_quit,
+    )
+    .await
+}
+
 #[crate::ai::agent_hang_span(
     "pre-fix",
     "A",
@@ -1383,12 +1416,13 @@ impl TurnSupervisor {
         "elapsed_ms": __agent_hang_elapsed_ms,
     }
 )]
-pub(in crate::ai::driver) async fn run_turn(
+pub(in crate::ai::driver) async fn run_turn_with_forced_followup(
     app: &mut App,
     mcp_client: &SharedMcpClient,
     skill_manifests: &[crate::ai::skills::SkillManifest],
     history_count: usize,
     mut question: String,
+    forced_user_request: Option<String>,
     attachments_text: String,
     reply_selectors: Vec<history::reply_reference::ReplySelector>,
     next_model: String,
@@ -1476,6 +1510,8 @@ pub(in crate::ai::driver) async fn run_turn(
     let result = crate::ai::driver::commands::audit::AUDIT_SCOPE_CONTEXT.scope(audit_scope, async {
         let mut question_origin = if resume_turn {
             TurnQuestionOrigin::SchedulerResume
+        } else if let Some(user_request) = forced_user_request {
+            TurnQuestionOrigin::ForcedFollowup { user_request }
         } else {
             TurnQuestionOrigin::User
         };

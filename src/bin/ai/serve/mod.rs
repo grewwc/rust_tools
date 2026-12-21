@@ -1090,6 +1090,8 @@ enum ServeLiveEvent {
     CompressionDone,
     /// Diagnostic text for a model request that ended the turn's round.
     RequestError(String),
+    /// Display-only text emitted by an explicitly handled local command.
+    CommandOutput(String),
 }
 
 /// Incremental parser for serve-live frames (`[kind: u8][len: u32 BE][payload]`):
@@ -1135,6 +1137,7 @@ enum ServeJsonKind {
     Tool,
     SubagentProgress,
     RequestError,
+    CommandOutput,
 }
 
 #[cfg(feature = "serve")]
@@ -1235,6 +1238,7 @@ impl ServeFrameDecoder {
             ServeJsonKind::Tool => ServeLiveEvent::Tool(pending.text),
             ServeJsonKind::SubagentProgress => ServeLiveEvent::SubagentProgress(pending.text),
             ServeJsonKind::RequestError => ServeLiveEvent::RequestError(pending.text),
+            ServeJsonKind::CommandOutput => ServeLiveEvent::CommandOutput(pending.text),
         })
     }
 
@@ -1257,6 +1261,7 @@ impl ServeFrameDecoder {
             "tool" => ServeJsonKind::Tool,
             "subagent_progress" => ServeJsonKind::SubagentProgress,
             "request_error" => ServeJsonKind::RequestError,
+            "command_output" => ServeJsonKind::CommandOutput,
             _ => return,
         };
         self.pending_json = Some(PendingServeJson {
@@ -1311,7 +1316,8 @@ impl ServeFrameDecoder {
                 || kind == background::ServeLiveKind::Tool as u8
                 || kind == background::ServeLiveKind::CompressionStart as u8
                 || kind == background::ServeLiveKind::CompressionDone as u8
-                || kind == background::ServeLiveKind::RequestError as u8;
+                || kind == background::ServeLiveKind::RequestError as u8
+                || kind == background::ServeLiveKind::CommandOutput as u8;
             let known = known
                 || kind == background::ServeLiveKind::JsonStart as u8
                 || kind == background::ServeLiveKind::JsonChunk as u8
@@ -1468,6 +1474,9 @@ impl ServeFrameDecoder {
                 k if k == background::ServeLiveKind::RequestError as u8 => {
                     Some(ServeLiveEvent::RequestError(payload))
                 }
+                k if k == background::ServeLiveKind::CommandOutput as u8 => {
+                    Some(ServeLiveEvent::CommandOutput(payload))
+                }
                 k if k == background::ServeLiveKind::CompressionStart as u8 => {
                     Some(ServeLiveEvent::CompressionStart)
                 }
@@ -1582,6 +1591,10 @@ fn live_event(event: ServeLiveEvent) -> Option<ServeSse> {
         ServeLiveEvent::RequestError(detail) => Some(ServeSse::new(
             "request_error",
             serde_json::json!({"error": detail}).to_string(),
+        )),
+        ServeLiveEvent::CommandOutput(text) => Some(ServeSse::new(
+            "command_output",
+            serde_json::json!({"text": text}).to_string(),
         )),
         ServeLiveEvent::OutputComplete => None,
     }
@@ -2215,9 +2228,7 @@ async fn drain_active_turns(state: &ServeState) {
         if let Ok(mut turns) = state.active_turns.lock() {
             let adopted = state.adopted_turns.lock().ok();
             turns.retain(|id, pid| {
-                !adopted
-                    .as_ref()
-                    .is_some_and(|adopted| adopted.contains(id))
+                !adopted.as_ref().is_some_and(|adopted| adopted.contains(id))
                     || turn_pid_alive(*pid)
             });
         }
@@ -2317,9 +2328,7 @@ pub(in crate::ai) async fn run_serve(
         "[serve] restored {} persisted session working directories",
         restored_cwds.len()
     );
-    let active_turns_file = ctl::state_dir()
-        .ok()
-        .map(|dir| dir.join(ACTIVE_TURNS_FILE));
+    let active_turns_file = ctl::state_dir().ok().map(|dir| dir.join(ACTIVE_TURNS_FILE));
     let (restored_active_turns, adopted_turns) =
         restore_active_turns(&history_file, active_turns_file.as_deref());
     if !restored_active_turns.is_empty() {

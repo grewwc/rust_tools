@@ -28,9 +28,21 @@ use std::sync::Arc;
 
 use crate::ai::{
     agents::AgentManifest,
+    background::{self, ServeLiveKind},
     skills::SkillManifest,
     types::{App, ForcedSkillSource},
 };
+
+/// Print explicit local-command output exactly once on the active client.
+/// Serve children have no terminal, so typed frames replace stdout only while
+/// the live FIFO is active; ordinary REPL and direct CLI output is unchanged.
+pub(crate) fn print_command_output(text: &str) {
+    if background::serve_live_streaming() {
+        background::publish_serve_json_frame(ServeLiveKind::CommandOutput, text);
+    } else {
+        println!("{text}");
+    }
+}
 
 pub use agent::try_handle_agent_command;
 pub use checkpoint::try_handle_checkpoint_command;
@@ -457,9 +469,9 @@ pub fn try_handle_local_command(
                 .map(|kind| format!("/{kind}"))
                 .collect::<Vec<_>>()
                 .join(" and ");
-            println!(
+            print_command_output(&format!(
                 "Ambiguous input: this message contains multiple main commands ({names}). Send one main command per message (optional /skills lines are fine); nothing was started."
-            );
+            ));
             return Ok(true);
         }
     }
@@ -748,9 +760,12 @@ pub(crate) fn apply_embedded_skills(app: &mut App, names: &[String], same_turn: 
         ForcedSkillSource::SkillsCommandNextTurn
     });
     if same_turn {
-        println!("Skills for this session: {}", names.join(", "));
+        print_command_output(&format!("Skills for this session: {}", names.join(", ")));
     } else {
-        println!("Skills selected for next turn: {}", names.join(", "));
+        print_command_output(&format!(
+            "Skills selected for next turn: {}",
+            names.join(", ")
+        ));
     }
 }
 

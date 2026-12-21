@@ -3058,6 +3058,7 @@ fn render_turn_stream_to_with_width(
                 | "delta"
                 | "confirm_request"
                 | "replace"
+                | "command_output"
                 | "subagent_progress"
                 | "compression_start"
                 | "compression_done"
@@ -3190,6 +3191,40 @@ fn render_turn_stream_to_with_width(
                     tty,
                     out,
                 );
+            }
+            "command_output" => {
+                hide_answer_pending_status(&mut answer_pending_drawn, &mut line_open, tty, out);
+                if tty {
+                    let _ = markdown.flush_pending_to(out);
+                }
+                close_thinking_status(
+                    &mut thinking_active,
+                    &mut line_open,
+                    thinking_summary(thinking_newlines, thinking_chars),
+                    &mut thinking_region,
+                    tty,
+                    out,
+                    &mut observer_rows,
+                );
+                let text = serde_json::from_str::<serde_json::Value>(payload)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("text")?
+                            .as_str()
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string)
+                    });
+                if let Some(text) = text {
+                    close_open_line(&mut line_open, out);
+                    let _ = write!(out, "{text}");
+                    if !text.ends_with('\n') {
+                        let _ = writeln!(out);
+                    }
+                    line_open = false;
+                    observer_rows.last_thinking_summary = None;
+                    let _ = out.flush();
+                }
             }
             // Text progress already serves the terminal; do not print web UI JSON.
             "tool" => {}
@@ -5811,6 +5846,18 @@ mod tests {
     }
 
     #[test]
+    fn sse_command_output_prints_text_once_without_json() {
+        let body = "event: command_output\ndata: {\"text\":\"first line\\n第二行🙂\"}\n\nevent: done\ndata: \n\n";
+        let resp = reqwest::blocking::get(serve_body_once(body)).expect("get canned SSE");
+        let mut buf = Vec::new();
+        render_turn_stream_to(resp, &mut buf, false).expect("render");
+        let out = String::from_utf8(buf).expect("utf8");
+        assert_eq!(out, "first line\n第二行🙂\n");
+        assert_eq!(out.matches("first line").count(), 1);
+        assert!(!out.contains("command_output"));
+    }
+
+    #[test]
     fn confirm_answer_body_matches_server_shape() {
         // Wire shape of `turn::ConfirmAnswerReq`: the daemon matches on
         // (id, token) and relays `allow` as one yes/no line on stdin.
@@ -7445,9 +7492,8 @@ mod tests {
         // stripped for piped output.
         let cache_plain = "  ↳ cache · 4.1k/22.0k tokens · 19% hit";
         let speed_plain = "  ↳ speed · reasoning 1.6k tok @ 48.4 tok/s";
-        let expected = format!(
-            "ok\n{cache_plain}\n{speed_plain}\n{done}\n{running}\n{long_cmd}\n{failed}\n"
-        );
+        let expected =
+            format!("ok\n{cache_plain}\n{speed_plain}\n{done}\n{running}\n{long_cmd}\n{failed}\n");
         let body = format!(
             "event: delta\ndata: {{\"delta\": \"ok\"}}\n\ndata: {cache}\n\ndata: {speed}\n\ndata: {done}\n\ndata: {running}\n\ndata: {long_cmd}\n\ndata: {failed}\n\nevent: done\ndata: \n\n"
         );

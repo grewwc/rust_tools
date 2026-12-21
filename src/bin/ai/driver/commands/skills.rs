@@ -370,7 +370,7 @@ pub fn try_handle_skills_command(
                 // /skills <name>... <rest>: rest becomes this turn's question.
                 app.forced_skills = names;
                 app.forced_skill_source = Some(ForcedSkillSource::SkillsCommandInline);
-                app.forced_question = Some(rest);
+                app.forced_question = Some(crate::ai::types::ForcedQuestion::user(rest));
                 return Ok(true);
             } else {
                 app.forced_skills = names.clone();
@@ -384,7 +384,7 @@ pub fn try_handle_skills_command(
         }
     }
     if let Some(question) = trailing_question {
-        app.forced_question = Some(question.to_string());
+        app.forced_question = Some(crate::ai::types::ForcedQuestion::user(question));
     }
     Ok(true)
 }
@@ -633,7 +633,8 @@ mod tests {
                 }
                 app.forced_skills = vec!["docs-review".to_string()];
                 app.forced_skill_source = Some(ForcedSkillSource::SkillsCommandNextTurn);
-                app.forced_question = Some("pending question".to_string());
+                app.forced_question =
+                    Some(crate::ai::types::ForcedQuestion::user("pending question"));
                 let mut available = Arc::new(manifests());
                 let input = format!("/skills {action}{arguments}");
                 assert!(try_handle_skills_command(&mut app, &input, &mut available).unwrap());
@@ -642,6 +643,11 @@ mod tests {
                     app.forced_question.as_deref(),
                     question.or(Some("pending question")),
                     "{input}"
+                );
+                assert!(
+                    app.forced_question
+                        .as_ref()
+                        .is_none_or(|question| question.user_request().is_none())
                 );
                 assert_eq!(app.forced_skills, ["docs-review"]);
                 assert_eq!(

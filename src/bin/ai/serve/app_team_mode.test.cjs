@@ -55,7 +55,7 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
     const el = {
       tagName: tag, children: [], parentNode: null, attrs: {}, dataset: {}, style: {}, value: "", title: "",
       hidden: false, disabled: false, tabIndex: tag === "button" || tag === "input" ? 0 : -1,
-      classList: { add: (...names) => names.forEach((n) => classes.add(n)), remove: (...names) => names.forEach((n) => classes.delete(n)), toggle: (name, on) => on ? classes.add(name) : classes.delete(name) },
+      classList: { add: (...names) => names.forEach((n) => classes.add(n)), remove: (...names) => names.forEach((n) => classes.delete(n)), contains: (name) => classes.has(name), toggle: (name, on) => on ? classes.add(name) : classes.delete(name) },
       set textContent(value) { text = String(value); el.children = []; },
       get textContent() { return text; },
       setAttribute(key, value) { el.attrs[key] = String(value); },
@@ -78,12 +78,14 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
       querySelectorAll(selector) {
         const found = [];
         const walk = (parent) => parent.children.forEach((child) => {
-          if ((selector === "button, input" && ["button", "input"].includes(child.tagName)) || (selector === '[role="radio"]' && child.attrs.role === "radio")) found.push(child);
+          if ((selector === "button, input" && ["button", "input"].includes(child.tagName)) || (selector === '[role="radio"]' && child.attrs.role === "radio")
+              || (selector.startsWith(".") && child.classList.contains(selector.slice(1)))) found.push(child);
           walk(child);
         });
         walk(el);
         return nodeList(found);
       },
+      querySelector(selector) { return this.querySelectorAll(selector).item(0); },
     };
     return el;
   }

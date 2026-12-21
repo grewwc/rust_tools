@@ -282,6 +282,48 @@ test("wheel over the rail rolls its own ticks under the pointer without scrollin
   assert.equal(h.msgs.scrollTop, 0);
 });
 
+test("wheel up over the rail asks for older history when it reaches the top", () => {
+  const turns = Array.from({ length: 60 }, (_, i) => ({ prompt: "prompt " + i }));
+  const h = harness({ turns });
+  h.msgs.scrollHeight = 2000;
+  h.msgs.clientHeight = 800;
+  h.rail.clientHeight = 200;
+  h.rail.scrollHeight = 60 * 12;
+  h.context.syncPromptRail();
+  h.buttons().forEach((button, index) => {
+    button.getBoundingClientRect = () => {
+      const top = 100 + index * 12 - h.rail.scrollTop;
+      return { top, bottom: top + 10, height: 10, width: 22 };
+    };
+  });
+  let olderLoads = 0;
+  h.context.loadOlderHistory = () => { olderLoads++; };
+  h.rail.scrollTop = 40;
+  h.rail.dispatch("wheel", { deltaY: -40, deltaMode: 0, clientY: 160, preventDefault() {} });
+  assert.equal(h.rail.scrollTop, 0);
+  assert.equal(olderLoads, 1, "reaching the top while wheeling up requests older history");
+  h.rail.dispatch("wheel", { deltaY: -40, deltaMode: 0, clientY: 160, preventDefault() {} });
+  assert.equal(olderLoads, 2, "overscrolling past the top keeps requesting the next older page");
+  h.rail.dispatch("wheel", { deltaY: 40, deltaMode: 0, clientY: 160, preventDefault() {} });
+  assert.equal(olderLoads, 2, "wheeling down never requests older history");
+  h.rail.scrollTop = h.rail.scrollHeight - h.rail.clientHeight;
+  h.rail.dispatch("wheel", { deltaY: 40, deltaMode: 0, clientY: 160, preventDefault() {} });
+  assert.equal(olderLoads, 2, "pushing down at the bottom leaves older loading untouched");
+
+  const short = harness({ turns: [{ prompt: "one" }] });
+  short.msgs.scrollHeight = 400;
+  short.msgs.clientHeight = 400;
+  short.rail.clientHeight = 200;
+  short.rail.scrollHeight = 200;
+  short.context.syncPromptRail();
+  let shortLoads = 0;
+  short.context.loadOlderHistory = () => { shortLoads++; };
+  short.rail.dispatch("wheel", { deltaY: -40, deltaMode: 0, preventDefault() {} });
+  assert.equal(shortLoads, 1, "an unscrollable rail also forwards upward wheel to older history");
+  short.rail.dispatch("wheel", { deltaY: 40, deltaMode: 0, preventDefault() {} });
+  assert.equal(shortLoads, 1, "downward wheel on a short rail stays local");
+});
+
 test("wheel over a short rail drives a continuous squeeze-and-spring on the rail column", () => {
   const h = harness({ turns: [{ prompt: "one" }, { prompt: "two" }, { prompt: "three" }, { prompt: "four" }] });
   h.msgs.scrollHeight = 400;

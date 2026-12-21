@@ -160,6 +160,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
       node.parentNode = this;
     },
     querySelectorAll(selector) { return nodeList(descendants(this).filter((child) => child.matches?.(selector))); },
+    querySelector(selector) { return this.querySelectorAll(selector).item(0); },
   };
   function node() {
     const classes = new Set();
@@ -244,6 +245,13 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
       clearInterval(id) { intervals.delete(id); },
     } : {}),
   });
+  context.addMsg = (role, text, cls, parent = box) => {
+    const item = context.document.createElement("div");
+    item.className = "msg " + cls;
+    item.dataset.role = role;
+    item.textContent = text;
+    return parent.appendChild(item);
+  };
   loadReplyReferenceHelpers(context, script);
   vm.runInContext(script.slice(script.indexOf("// BEGIN execution model"), script.indexOf("// END execution model")), context);
   context.turns.set("s", context.liveEntry);
@@ -324,6 +332,14 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
       }
     },
     flush: () => vm.runInContext("flushPaint();", context),
+    finishEmpty() {
+      context.finished = true;
+      context.turnError = false;
+      const finishStart = script.indexOf("    if (!finished && !turnError)", start);
+      const finishEnd = script.indexOf("  } catch (e)", finishStart);
+      assert.ok(finishStart > 0 && finishEnd > finishStart, "missing live completion block");
+      vm.runInContext(script.slice(finishStart, finishEnd), context);
+    },
     titles: () => executionRecords(box).map((item) => item.summary.textContent),
     bodies: () => executionRecords(box).map((item) => item.body.textContent),
     pending: () => vm.runInContext("phaseBubble.textContent", context),
@@ -815,6 +831,42 @@ function sessionIsolationHarness(messages, phone) {
     script.indexOf("function syncSessionCreationControls(")), c);
   return { ...h, newButton, prompt };
 }
+
+test("live command output renders plain rows and suppresses only its empty trailing bubble", () => {
+  const h = streamHarness();
+  const first = "Skills selected for next turn: s1\n/task status\n<b>not markup</b>";
+  h.emit("command_output", { text: first });
+  h.emit("command_output", { text: "[task] This session owns no task rooms yet." });
+  h.emit("", "kindless child stdout must stay invisible");
+  h.emit("done", "");
+  h.finishEmpty();
+
+  const rows = h.box.querySelectorAll(".live-command-output");
+  assert.equal(rows.length, 2, "combined skills and status output both render");
+  assert.equal(rows[0].textContent, first);
+  assert.equal(rows[0].innerHTML, "", "HTML-looking command text stays text content");
+  assert.equal(rows[0].classList.contains("err"), false);
+  assert.equal(rows[1].textContent, "[task] This session owns no task rooms yet.");
+  const visibleText = h.box.children.map((child) => child.textContent || "").join("\n");
+  assert.doesNotMatch(visibleText, /\(empty reply\)|kindless child stdout/);
+
+  const empty = streamHarness();
+  empty.emit("done", "");
+  empty.finishEmpty();
+  assert.match(empty.reply(), /\(empty reply\)/, "a genuinely empty model response keeps its placeholder");
+});
+
+test("replay command output renders escaped multiline text and ignores kindless stdout", () => {
+  const h = replayHarness();
+  const text = "/discuss status\n房间 <b>alpha</b>\n状态: 完成";
+  h.emit("command_output", { text });
+  h.emit("", "arbitrary child diagnostic");
+  const rows = h.view.box.querySelectorAll(".live-command-output");
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].textContent, text);
+  assert.equal(rows[0].innerHTML, "");
+  assert.doesNotMatch(h.view.box.textContent, /arbitrary child diagnostic/);
+});
 
 test("request error detail survives replay completion and history reload", async () => {
   const detail = "request failed: 502 Bad Gateway upstream reset";

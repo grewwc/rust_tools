@@ -652,6 +652,29 @@ fn executor_group_defers_process_primitives_but_keeps_core_editing() {
 }
 
 #[test]
+fn pure_agents_have_no_default_tools_and_commit_pins_only_execute_command() {
+    let agents = crate::ai::agents::load_all_agents();
+    let pure = agents
+        .iter()
+        .find(|agent| agent.name == "pure")
+        .expect("pure agent is built in");
+    assert!(
+        builtin_tools_for_skill(&[], Some(pure)).is_empty(),
+        "a pure agent without explicit pins must carry no tools"
+    );
+    let commit = agents
+        .iter()
+        .find(|agent| agent.name == "commit")
+        .expect("commit agent is built in");
+    assert!(commit.pure);
+    let names = builtin_tools_for_skill(&[], Some(commit))
+        .into_iter()
+        .map(|tool| tool.function.name)
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["execute_command"]);
+}
+
+#[test]
 fn manifest_groups_union_explicit_tools_keeps_delegation_subset_resident() {
     // Merge group expansion with explicit tool pins: this fixture keeps a
     // delegation subset resident without loading the full task or agent_team

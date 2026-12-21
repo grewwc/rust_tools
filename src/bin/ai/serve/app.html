@@ -16088,7 +16088,8 @@ if ($("msgs") && typeof $("msgs").addEventListener === "function") {
 }
 // The rail keeps a fixed, centered box and scrolls its own tick list inside:
 // hovering and wheeling rolls the ticks under the pointer instead of moving
-// the page, and the tick under the mouse stays the selected one.
+// the page, and the tick under the mouse stays the selected one. Wheeling up
+// past the top edge asks the transcript for an older history window.
 if ($("promptrail") && typeof $("promptrail").addEventListener === "function") {
   $("promptrail").addEventListener("wheel", (event) => {
     const rail = $("promptrail");
@@ -16103,12 +16104,14 @@ if ($("promptrail") && typeof $("promptrail").addEventListener === "function") {
     const direction = delta > 0 ? "down" : "up";
     if (maxScroll <= 0) {
       promptRailBump(rail, direction);
+      if (direction === "up" && typeof loadOlderHistory === "function") loadOlderHistory();
       return;
     }
     const before = Number(rail.scrollTop) || 0;
     const next = Math.max(0, Math.min(maxScroll, before + delta));
     rail.scrollTop = next;
     if (next === before) promptRailBump(rail, direction);
+    if (direction === "up" && next <= 0 && typeof loadOlderHistory === "function") loadOlderHistory();
     promptRailSyncPointer(event.clientY);
   }, { passive: false });
   $("promptrail").addEventListener("mousemove", (event) => {
@@ -18566,6 +18569,10 @@ function recoveredProgressView(sid = sessionId) {
       const row = addMsg("err", text, "asst err live-request-error", box);
       box.insertBefore(row, phaseBubble);
     },
+    commandOutput(text) {
+      const row = addMsg("command", text, "asst command-output live-command-output", box);
+      box.insertBefore(row, phaseBubble);
+    },
     phase(text, waiting) { activity.setPhase(text, waiting); paintPhase(); },
     finish(reason = "ended", source = null) {
       flushAnswerPaint();
@@ -18709,6 +18716,11 @@ const EXECUTION_EVENT_HANDLERS = Object.freeze({
     withParsedExecutionEvent(event, (value) => {
       const text = value.error || "";
       if (text) view.requestError(text);
+    });
+  },
+  command_output(event, view) {
+    withParsedExecutionEvent(event, (value) => {
+      if (typeof value.text === "string" && value.text) view.commandOutput(value.text);
     });
   },
   delta(event, view, policy) { dispatchAnswerEvent(event, view, policy, "delta", "delta"); },
@@ -20330,6 +20342,13 @@ async function send() {
       });
       schedulePaint();
     },
+    commandOutput(text) {
+      mutateTranscript(() => {
+        const row = addMsg("command", text, "asst command-output live-command-output", box);
+        box.insertBefore(row, phaseBubble);
+      });
+      schedulePaint();
+    },
   };
   // END live event view
   // After acceptance the server keeps the turn running even if this page goes
@@ -20465,7 +20484,7 @@ async function send() {
       // A turn that ended on a tool round can leave an empty trailing bubble
       // after earlier prose segments were sealed: drop it instead of labelling
       // the whole reply empty.
-      if (answerBubbles.length > 1) bubble.remove();
+      if (answerBubbles.length > 1 || box.querySelector(".live-command-output")) bubble.remove();
       else { bubble.hidden = false; bubble.innerHTML = "<span style='color:var(--dim)'>(empty reply)</span>"; }
     }
   } catch (e) {

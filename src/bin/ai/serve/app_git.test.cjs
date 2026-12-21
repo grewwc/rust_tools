@@ -49,7 +49,17 @@ function harness({ sid = "s1", images = [], respond } = {}) {
       },
       focus() { document.activeElement = el; },
       addEventListener(type, listener) { el["on" + type] = listener; },
-      querySelectorAll() { return []; },
+      querySelectorAll(selector) {
+        if (!selector.startsWith(".")) return [];
+        const name = selector.slice(1), found = [];
+        const walk = (parent) => parent.children.forEach((child) => {
+          if (child.classList.contains(name)) found.push(child);
+          walk(child);
+        });
+        walk(el);
+        return found;
+      },
+      querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
       setAttribute(name, value) { el.attrs[name] = String(value); },
       removeAttribute(name) { delete el.attrs[name]; },
     };

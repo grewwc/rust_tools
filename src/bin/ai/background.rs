@@ -663,6 +663,10 @@ pub(crate) enum ServeLiveKind {
     /// frames. The serve daemon forwards it as a non-terminal Web UI row; it
     /// never enters canonical history.
     RequestError = 25,
+    /// Display-only output from an explicitly handled local slash command.
+    /// JSON-framed so multiline UTF-8 output survives FIFO chunking; arbitrary
+    /// child stdout never uses this kind and remains invisible to the Web UI.
+    CommandOutput = 26,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -883,7 +887,10 @@ pub(crate) fn serve_json_frames(kind: ServeLiveKind, text: &str) -> Vec<(ServeLi
         ServeLiveKind::Tool => "tool",
         ServeLiveKind::SubagentProgress => "subagent_progress",
         ServeLiveKind::RequestError => "request_error",
-        _ => panic!("only tool, subagent progress, and request error JSON events support chunking"),
+        ServeLiveKind::CommandOutput => "command_output",
+        _ => panic!(
+            "only tool, subagent progress, request error, and command output JSON events support chunking"
+        ),
     };
     let mut chunks = Vec::new();
     let mut start = 0;

@@ -563,6 +563,77 @@ async fn scheduler_resume_origin_keeps_worker_results_outside_user_envelopes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generated_commands_persist_real_command_before_synthetic_host() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for command in ["/task 3 goal", "/discuss 2 topic", "/goal refine parser"] {
+        let mut fixture = TurnFixture::new(vec![ScriptedTurn::final_text("Host completed.")]);
+        tokio::time::timeout(Duration::from_secs(20), fixture.run_loop(command))
+            .await
+            .expect("generated-command run_loop timed out")
+            .expect("generated-command run_loop failed");
+
+        let history = fixture.history();
+        let users: Vec<_> = history
+            .iter()
+            .filter(|(message, _)| message.role == "user")
+            .map(|(message, _)| message)
+            .collect();
+        assert_eq!(users.len(), 2, "{command}: {history:?}");
+        assert_eq!(
+            crate::ai::history::value_to_string(&users[0].content),
+            command
+        );
+        assert!(!crate::ai::history::is_runtime_synthetic_user_message(
+            users[0]
+        ));
+        assert!(crate::ai::history::is_runtime_synthetic_user_message(
+            users[1]
+        ));
+        assert_eq!(
+            users
+                .iter()
+                .filter(|message| !crate::ai::history::is_runtime_synthetic_user_message(message))
+                .count(),
+            1
+        );
+
+        let requests = fixture.server.requests();
+        assert_eq!(requests.len(), 1, "{command}");
+        let messages = request_messages(&requests[0]);
+        let real_index = messages
+            .iter()
+            .position(|message| {
+                message["role"] == "user"
+                    && crate::ai::history::value_to_string(&message["content"]).contains(command)
+            })
+            .expect("real command in request");
+        let host = messages
+            .iter()
+            .skip(real_index + 1)
+            .find(|message| message["role"] == "user")
+            .expect("synthetic host follows real command");
+        let host_text = crate::ai::history::value_to_string(&host["content"]);
+        assert!(
+            host_text.contains("goal")
+                || host_text.contains("topic")
+                || host_text.contains("refine parser")
+        );
+        assert!(!host_text.contains(crate::ai::history::CURRENT_USER_INPUT_OPEN));
+        assert_eq!(
+            messages
+                .iter()
+                .rposition(|message| message["role"] == "user"),
+            messages
+                .iter()
+                .position(|message| std::ptr::eq(message, host)),
+            "generated host must drive execution"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skills_pin_trailing_question_answers_and_survives_next_turn() {
     let _guard = crate::ai::test_support::ENV_LOCK
         .lock()

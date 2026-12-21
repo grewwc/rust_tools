@@ -306,7 +306,7 @@ pub fn try_handle_model_command(
         if let Some(question) = inline_question {
             // Model unchanged but an inline question was given: the question
             // still feeds this turn.
-            app.forced_question = Some(question);
+            app.forced_question = Some(crate::ai::types::ForcedQuestion::user(question));
             return Ok(true);
         }
         println!(
@@ -339,7 +339,7 @@ pub fn try_handle_model_command(
         },
     );
     if let Some(question) = inline_question {
-        app.forced_question = Some(question);
+        app.forced_question = Some(crate::ai::types::ForcedQuestion::user(question));
     }
     Ok(true)
 }
@@ -464,6 +464,7 @@ mod tests {
         assert_eq!(app.current_model, target);
         assert_eq!(app.cli.model.as_deref(), Some(target.as_str()));
         assert_eq!(app.forced_question.as_deref(), Some(question));
+        assert!(app.forced_question.unwrap().user_request().is_none());
     }
 
     #[test]

@@ -3,10 +3,10 @@ use colored::Colorize;
 use crate::ai::{
     driver::{discuss, talk},
     history::SessionStore,
-    types::App,
+    types::{App, ForcedQuestion},
 };
 
-use super::{apply_embedded_skills, split_combined_command};
+use super::{apply_embedded_skills, print_command_output, split_combined_command};
 
 /// Default member count for a bare `/discuss <topic>`.
 const DEFAULT_DISCUSS_MEMBERS: usize = 3;
@@ -31,11 +31,13 @@ enum DiscussCommand {
 
 /// Detailed help for `/discuss` (also reachable via `/help discuss`).
 pub(crate) fn print_discuss_help() {
-    println!("Host a multi-session debate across worker sessions.");
-    println!("  /discuss [N] <topic>      start a debate (1-8 members, default 3)");
-    println!("  /discuss status [room]    show discussion progress (read-only)");
-    println!("  /discuss help             show this help");
-    println!("Combine with skills in one send: put /discuss first, /skills lines after.");
+    print_command_output(concat!(
+        "Host a multi-session debate across worker sessions.\n",
+        "  /discuss [N] <topic>      start a debate (1-8 members, default 3)\n",
+        "  /discuss status [room]    show discussion progress (read-only)\n",
+        "  /discuss help             show this help\n",
+        "Combine with skills in one send: put /discuss first, /skills lines after."
+    ));
 }
 
 /// Bare host-tool names that must not silently become a topic: a lone
@@ -131,7 +133,7 @@ pub fn try_handle_discuss_command(
     let cmd = match parsed {
         Ok(cmd) => cmd,
         Err(usage) => {
-            println!("{usage}");
+            print_command_output(&usage);
             return Ok(true);
         }
     };
@@ -146,7 +148,10 @@ pub fn try_handle_discuss_command(
             // `<sessions_root>/<id>.assets/pending-room-skills.json`.
             let history_file = store.session_history_file(&app.session_id);
             let prompt = build_discuss_host_prompt(&topic, member_count);
-            app.forced_question = Some(prompt);
+            app.forced_question = Some(ForcedQuestion::generated_followup(
+                prompt,
+                input.to_string(),
+            ));
             apply_embedded_skills(app, &embedded, true);
             // Snapshot the skills selected for this command (embedded lines or
             // an earlier `/skills` pick) so the room started during the host
@@ -173,27 +178,27 @@ pub fn try_handle_discuss_command(
                     let rooms = discuss::list_rooms(&history_file);
                     match rooms.len() {
                         0 => {
-                            println!(
+                            print_command_output(&format!(
                                 "{} This session owns no discussion rooms yet. Start one with /discuss <topic>.",
                                 "[discuss]".dimmed()
-                            );
+                            ));
                             return Ok(true);
                         }
                         1 => rooms.into_iter().next().unwrap_or_default(),
                         _ => {
-                            println!(
+                            print_command_output(&format!(
                                 "{} Multiple rooms: {}. Rerun with /discuss status <room>.",
                                 "[discuss]".yellow(),
                                 rooms.join(", ")
-                            );
+                            ));
                             return Ok(true);
                         }
                     }
                 }
             };
             match discuss::room_status(&history_file, &room) {
-                Ok(st) => println!("{}", discuss::format_room_status(&st)),
-                Err(error) => println!("{} {error}", "[discuss]".red()),
+                Ok(st) => print_command_output(&discuss::format_room_status(&st)),
+                Err(error) => print_command_output(&format!("{} {error}", "[discuss]".red())),
             }
             Ok(true)
         }
@@ -376,6 +381,7 @@ mod tests {
             let mut app = test_app();
             assert!(try_handle_discuss_command(&mut app, input).unwrap());
             let question = app.forced_question.expect("start must set a host prompt");
+            assert_eq!(question.user_request(), Some(input));
             assert!(
                 question.contains("tabs vs spaces"),
                 "topic lost: {question}"
@@ -414,6 +420,17 @@ mod tests {
     }
 
     #[test]
+    fn start_preserves_counted_and_multiline_commands() {
+        for input in ["/discuss 2 topic", "/discuss first line\nsecond line"] {
+            let mut app = test_app();
+            assert!(try_handle_discuss_command(&mut app, input).unwrap());
+            let forced = app.forced_question.expect("host prompt");
+            assert_eq!(forced.user_request(), Some(input));
+            assert_ne!(&*forced, input);
+        }
+    }
+
+    #[test]
     fn combined_status_keeps_skills_for_next_turn() {
         use crate::ai::types::ForcedSkillSource;
         let mut app = test_app();
@@ -432,5 +449,42 @@ mod tests {
         assert!(!try_handle_discuss_command(&mut app, "hello\n/discuss x").unwrap());
         assert!(app.forced_question.is_none());
         assert!(app.forced_skills.is_empty());
+    }
+
+    #[test]
+    fn command_output_frames_cover_help_status_errors_and_embedded_skills() {
+        use crate::ai::background::{self, ServeLiveKind};
+
+        for (input, expected) in [
+            ("/discuss help", "Host a multi-session debate"),
+            ("/discuss", "Usage: /discuss"),
+            ("/discuss 0 topic", "Member count must be 1-"),
+            ("/discuss status", "owns no discussion rooms yet"),
+            (
+                "/discuss status\n/skills s1",
+                "Skills selected for next turn: s1",
+            ),
+        ] {
+            let mut app = test_app();
+            let (handled, frames) = background::capture_serve_frames(|| {
+                background::with_serve_live_streaming_for_test(true, || {
+                    try_handle_discuss_command(&mut app, input)
+                })
+            });
+            assert!(handled.unwrap(), "command was not handled: {input}");
+            let output = frames
+                .iter()
+                .filter(|(kind, _)| *kind == ServeLiveKind::CommandOutput)
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(output.contains(expected), "{input}: {output:?}");
+            if input.contains("/skills") {
+                assert!(
+                    output.contains("owns no discussion rooms yet"),
+                    "{output:?}"
+                );
+            }
+        }
     }
 }

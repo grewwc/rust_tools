@@ -24,6 +24,19 @@ pub(super) enum TurnQuestionOrigin {
         /// Direct audits have not prepared the original user command yet.
         user_request: Option<String>,
     },
+    ForcedFollowup {
+        user_request: String,
+    },
+}
+
+fn original_user_request(origin: &TurnQuestionOrigin) -> Option<&str> {
+    match origin {
+        TurnQuestionOrigin::AuditFollowup {
+            user_request: Some(user_request),
+        }
+        | TurnQuestionOrigin::ForcedFollowup { user_request } => Some(user_request),
+        _ => None,
+    }
 }
 
 fn user_turn_message(content: Value, origin: &TurnQuestionOrigin) -> Message {
@@ -36,7 +49,9 @@ fn user_turn_message(content: Value, origin: &TurnQuestionOrigin) -> Message {
             reasoning_content: None,
         },
         TurnQuestionOrigin::SchedulerResume => Message::scheduler_notice(content),
-        TurnQuestionOrigin::AuditFollowup { .. } => runtime_synthetic_user_message(content),
+        TurnQuestionOrigin::AuditFollowup { .. } | TurnQuestionOrigin::ForcedFollowup { .. } => {
+            runtime_synthetic_user_message(content)
+        }
     }
 }
 
@@ -574,7 +589,14 @@ pub(super) async fn prepare_turn(
     // attachments are intentionally NOT inlined here: they are persisted as
     // `reference` parts below so a later reader of history can tell the user's
     // own words apart from attachment content.
-    let persisted_question_text = assemble_effective_question(question, "", ocr_pair);
+    let original_user_request = original_user_request(question_origin);
+    // A generated followup is runtime text only. Its real command, prepared
+    // below, owns OCR and every attachment instead of duplicating them here.
+    let persisted_question_text = if original_user_request.is_some() {
+        question.to_string()
+    } else {
+        assemble_effective_question(question, "", ocr_pair)
+    };
     let cfg = crate::commonw::configw::get_all_config();
     // The critic block is final-review guidance layered on the standard prompt
     // stack. A pure agent renders no stack to review against, so it stays out.
@@ -717,15 +739,16 @@ pub(super) async fn prepare_turn(
         messages.extend(task_evidence_handoff_messages(&ledger));
     }
     // Keep the per-turn reminder on the question message for stable replay.
-    // Audit followups store it inline. User input and scheduler notices record
-    // it separately to preserve their canonical body.
+    // Synthetic-only followups store it inline. Real user input records it
+    // separately; when a real command precedes a synthetic host, only that real
+    // command receives the reminder.
     let context_reminder = skill_turn.context_reminder();
     // The request copy materializes images; canonical history keeps immutable
     // session-asset references so later reads and summaries can distinguish
     // user text from attached content.
-    let persisted_user_content = if scheduler_resume {
-        // The notice takes no attachments. The preceding user message owns its
-        // assets and replays them through the history projection above.
+    let persisted_user_content = if scheduler_resume || original_user_request.is_some() {
+        // Scheduler notices and generated followups take no attachments. The
+        // preceding real user message owns their assets and replays them above.
         Value::String(persisted_question_text)
     } else {
         let mut content = request::build_reference_content(
@@ -744,7 +767,9 @@ pub(super) async fn prepare_turn(
     let mut user_message = user_turn_message(persisted_user_content, question_origin);
     // Request track: inline images and structured file/reply snapshots plus the reminder.
     let mut request_user_message = user_turn_message(user_content, question_origin);
-    if let Some(reminder) = context_reminder.as_deref() {
+    if original_user_request.is_none()
+        && let Some(reminder) = context_reminder.as_deref()
+    {
         record_user_turn_reminder(&mut user_message, reminder);
         // The request track records the reminder the same way as the persisted
         // track, so request normalization materializes it once for both and the
@@ -769,15 +794,13 @@ pub(super) async fn prepare_turn(
     // envelope then wraps only the user's content and the instruction stays
     // outside it.
     let mut turn_messages = Vec::with_capacity(8);
-    if let TurnQuestionOrigin::AuditFollowup {
-        user_request: Some(user_request),
-    } = question_origin
-    {
-        // The direct foreground audit ran before preparation. Persist its real
-        // command once, then keep the generated result/fix stage synthetic.
+    if let Some(user_request) = original_user_request {
+        // The command ran before preparation. Persist its real request once,
+        // then keep the generated host/result/fix stage synthetic.
+        let original_question = assemble_effective_question(user_request, "", ocr_pair);
         let mut content = request::build_reference_content(
             next_model,
-            user_request,
+            &original_question,
             &app.attached_image_files,
             attachments_text,
             attachment_assets_dir.as_path(),
@@ -873,10 +896,7 @@ fn verification_reminder_text(
     Some(text)
 }
 
-pub(super) fn refresh_verification_reminder(
-    app: &App,
-    messages: &mut Vec<Message>,
-) -> bool {
+pub(super) fn refresh_verification_reminder(app: &App, messages: &mut Vec<Message>) -> bool {
     use crate::ai::tools::storage::mutation_log;
     let summary = mutation_log::verification_reminder_summary();
     let pending =
@@ -1369,13 +1389,21 @@ mod tests {
                     ),
                     synthetic
                 );
-                if synthetic {
+                let has_real_command = matches!(
+                    origin,
+                    TurnQuestionOrigin::AuditFollowup {
+                        user_request: Some(_)
+                    }
+                );
+                if synthetic && !has_real_command {
                     let reminder = prepared
                         .skill_turn
                         .context_reminder()
                         .expect("turn reminder");
                     assert!(current.content.as_str().unwrap().starts_with(&reminder));
                     assert_eq!(current.content, prepared.messages.last().unwrap().content);
+                } else if synthetic {
+                    assert_eq!(current.content.as_str(), Some(text));
                 }
                 let outgoing = crate::ai::request::normalize_messages_for_request_for_test(
                     std::slice::from_ref(prepared.messages.last().unwrap()),
@@ -1493,6 +1521,166 @@ mod tests {
         let persisted = user_turn_message(content.clone(), &TurnQuestionOrigin::User);
         assert_eq!(persisted.role, "user");
         assert_eq!(persisted.content, content);
+    }
+
+    #[tokio::test]
+    async fn forced_followup_real_command_owns_attachments_and_request_reminder() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        for vision in [true, false] {
+            let root = std::env::temp_dir().join(format!(
+                "forced-followup-{}-{}",
+                vision,
+                uuid::Uuid::new_v4()
+            ));
+            let mut app = crate::ai::driver::tests::test_app("build");
+            app.config.history_file = root.join("history.sqlite");
+            app.session_history_file = app.config.history_file.clone();
+            app.session_id = format!("forced-followup-{vision}");
+            app.config.history_max_chars = 1_000_000;
+            app.cli.background = true;
+            app.observers.clear();
+            let assets = crate::ai::history::SessionStore::new(&app.config.history_file)
+                .session_assets_dir(&app.session_id);
+            std::fs::create_dir_all(&assets).unwrap();
+            let image = assets.join("command.png");
+            std::fs::write(&image, b"forced followup fixture image").unwrap();
+            app.attached_image_files = vec![image.to_string_lossy().into_owned()];
+            let model = crate::ai::model_names::all()
+                .into_iter()
+                .find(|model| crate::ai::models::supports_image_input(&model.key) == vision)
+                .expect("matching model fixture");
+            let ocr = (!vision).then(|| crate::ai::driver::model::OcrExtraction {
+                tool_name: "fixture image parser".into(),
+                content: "visible screenshot text".into(),
+                images: vec![crate::ai::driver::model::OcrImageSummary {
+                    file_name: "command.png".into(),
+                    extracted_chars: 23,
+                    error: None,
+                }],
+            });
+            let command = if vision {
+                "/task 3 goal\nsecond line"
+            } else {
+                "/discuss 2 topic"
+            };
+            let host = "generated host prompt without user attachments";
+            let mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
+            let mut prepared = super::prepare_turn(
+                &mut app,
+                &mcp,
+                &[],
+                usize::MAX,
+                1,
+                host,
+                &TurnQuestionOrigin::ForcedFollowup {
+                    user_request: command.into(),
+                },
+                "",
+                &[],
+                &model.key,
+                ocr,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(prepared.turn_messages.len(), 2);
+            let real = &prepared.turn_messages[0];
+            let synthetic = &prepared.turn_messages[1];
+            assert!(!crate::ai::history::is_runtime_synthetic_user_message(real));
+            assert!(crate::ai::history::is_runtime_synthetic_user_message(
+                synthetic
+            ));
+            assert!(
+                crate::ai::history::value_to_string(&real.content).contains(command),
+                "real command lost: {:?}",
+                real.content
+            );
+            assert_eq!(synthetic.content.as_str(), Some(host));
+            assert_eq!(
+                crate::ai::history::user_input_turn_count(&prepared.turn_messages),
+                1
+            );
+            assert_eq!(
+                crate::ai::history::last_real_user_index(&prepared.turn_messages),
+                Some(0)
+            );
+
+            let real_index = crate::ai::history::last_real_user_index(&prepared.messages).unwrap();
+            assert_eq!(
+                prepared.messages[real_index + 1].content.as_str(),
+                Some(host)
+            );
+            let reminder = prepared
+                .skill_turn
+                .context_reminder()
+                .expect("turn reminder")
+                .to_string();
+            let projected =
+                crate::ai::request::normalize_messages_for_request_for_test(&prepared.messages);
+            let real_wire = projected
+                .iter()
+                .find(|message| {
+                    message.role == "user"
+                        && crate::ai::history::value_to_string(&message.content).contains(command)
+                })
+                .expect("projected real command");
+            let host_wire = projected
+                .iter()
+                .find(|message| {
+                    message.role == "user"
+                        && crate::ai::history::value_to_string(&message.content) == host
+                })
+                .expect("projected synthetic host");
+            let real_text = crate::ai::history::value_to_string(&real_wire.content);
+            let host_text = crate::ai::history::value_to_string(&host_wire.content);
+            assert!(real_text.contains(crate::ai::history::CURRENT_USER_INPUT_OPEN));
+            assert!(real_text.contains(&reminder));
+            assert!(!host_text.contains(crate::ai::history::CURRENT_USER_INPUT_OPEN));
+            assert!(!host_text.contains(&reminder));
+            assert!(real_wire.reasoning_content.is_none());
+            assert!(host_wire.reasoning_content.is_none());
+            if vision {
+                let image_count = |message: &Message| {
+                    message
+                        .content
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|part| part["type"] == "image_url")
+                        .count()
+                };
+                assert_eq!(image_count(real_wire), 1);
+                assert_eq!(image_count(host_wire), 0);
+                assert!(
+                    real.content.as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| part["type"] == "reference")
+                    })
+                );
+            } else {
+                assert!(real_text.contains("visible screenshot text"));
+                assert!(!host_text.contains("visible screenshot text"));
+            }
+
+            assert!(super::super::persistence::persist_pending_turn_messages(
+                &app,
+                false,
+                &prepared.turn_messages,
+                &mut 0,
+            ));
+            let records =
+                crate::ai::history::read_previous_turn_messages_sqlite(&app.session_history_file)
+                    .unwrap();
+            let stored: Vec<_> = records
+                .iter()
+                .map(|record| record.message.clone())
+                .collect();
+            assert_eq!(stored, prepared.turn_messages);
+            assert_eq!(crate::ai::history::user_input_turn_count(&stored), 1);
+            prepared.skill_turn.restore_agent_context(&mut app);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 
     #[test]
@@ -2281,10 +2469,7 @@ mod tests {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        let root = std::env::temp_dir().join(format!(
-            "skill-reference-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let root = std::env::temp_dir().join(format!("skill-reference-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         let mut app = crate::ai::driver::tests::test_app("build");
         app.config.history_file = root.join("history.sqlite");
@@ -2297,9 +2482,7 @@ mod tests {
         app.forced_skill_source = Some(crate::ai::types::ForcedSkillSource::InlineReference);
         app.session_default_skills = vec!["session-default".to_string()];
         let model = app.current_model.clone();
-        let mcp = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::ai::mcp::McpClient::new(),
-        ));
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
         let manifests: Vec<crate::ai::skills::SkillManifest> = [
             ("review", "Review carefully."),
             ("session-default", "Apply the session default."),
@@ -2358,7 +2541,10 @@ mod tests {
                     && part.get("kind").and_then(Value::as_str) == Some("skill")
             })
         });
-        assert!(!request_has_skill, "request materialization must drop skill provenance");
+        assert!(
+            !request_has_skill,
+            "request materialization must drop skill provenance"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
