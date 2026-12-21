@@ -300,6 +300,7 @@ pub(super) fn prepare_tool_messages_structured(
     let session_calls = SessionSnapshotCalls::new(messages);
     let indices = tool_message_indices(messages);
     let protected_indices = recent_tool_group_message_indices(messages, keep_recent_groups);
+    let mut archive_index = overflow_dir.map(CommandArchiveIndex::new);
     // Older byte-identical copies are left for the dedup back-reference pass:
     // spilling them first replaces the content with an archive stub, and dedup
     // refuses to fold an already-archived stub, so the "reuse the canonical
@@ -384,12 +385,20 @@ pub(super) fn prepare_tool_messages_structured(
                 // does not mint a new file every time (consistent with Path C's
                 // reuse logic).
                 let existing_asset_path = overflow_dir.and_then(|dir| {
+                    let archive_index = archive_index.as_mut()?;
                     message
                         .tool_call_id
                         .as_deref()
                         .and_then(|id| id_to_tool_args.get(id))
                         .and_then(|args| {
-                            preserved_tool_overflow_path_in_arguments(name, args, dir, cwd, &text)
+                            preserved_tool_overflow_path_in_arguments(
+                                name,
+                                args,
+                                dir,
+                                cwd,
+                                &text,
+                                archive_index,
+                            )
                         })
                 });
                 let reused_existing = existing_asset_path.is_some();
@@ -403,6 +412,9 @@ pub(super) fn prepare_tool_messages_structured(
                         )
                     })
                 }) {
+                    if !reused_existing && let Some(index) = archive_index.as_mut() {
+                        index.note_written(&path);
+                    }
                     let recall_lines = message
                         .tool_call_id
                         .as_deref()
@@ -419,6 +431,9 @@ pub(super) fn prepare_tool_messages_structured(
                     if stub.chars().count() >= text.chars().count() {
                         if !reused_existing {
                             let _ = std::fs::remove_file(&path);
+                            if let Some(index) = archive_index.as_mut() {
+                                index.note_removed(&path);
+                            }
                         }
                     } else {
                         message.content = Value::String(stub);
@@ -488,6 +503,7 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
     let id_to_tool_name = build_tool_call_name_index(messages);
     let id_to_tool_args = build_tool_call_arguments_index(messages);
     let session_calls = SessionSnapshotCalls::new(messages);
+    let mut archive_index = overflow_dir.map(CommandArchiveIndex::new);
     let mut capped = 0;
     for idx in tool_message_indices(messages) {
         if keep_recent_groups > 0 && protected.contains(&idx) {
@@ -522,10 +538,18 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
         // the model forever re-reading along new pointers: an unbounded chain.
         // Consistent with Path C's reuse logic.
         let existing_asset_path = overflow_dir.and_then(|dir| {
+            let archive_index = archive_index.as_mut()?;
             tool_call_id
                 .and_then(|id| id_to_tool_args.get(id))
                 .and_then(|args| {
-                    preserved_tool_overflow_path_in_arguments(tool_name, args, dir, cwd, &text)
+                    preserved_tool_overflow_path_in_arguments(
+                        tool_name,
+                        args,
+                        dir,
+                        cwd,
+                        &text,
+                        archive_index,
+                    )
                 })
         });
         let wrote_new_archive = existing_asset_path.is_none();
@@ -542,6 +566,9 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
         // request-side copy of evidence that canonical history cannot restore
         // to this projection.
         let Some(path) = archived else { continue };
+        if wrote_new_archive && let Some(index) = archive_index.as_mut() {
+            index.note_written(&path);
+        }
         let replacement = if let Some(snapshot) = snapshot {
             build_session_snapshot_pointer(&path, &snapshot)
         } else {
@@ -554,6 +581,9 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
         if replacement.chars().count() >= text.chars().count() {
             if wrote_new_archive {
                 let _ = std::fs::remove_file(&path);
+                if let Some(index) = archive_index.as_mut() {
+                    index.note_removed(&path);
+                }
             }
             continue;
         }
@@ -583,18 +613,23 @@ pub(super) fn enforce_protected_precision_group_budget(
     };
     let id_to_tool_name = build_tool_call_name_index(messages);
     let id_to_tool_args = build_tool_call_arguments_index(messages);
+    let mut archive_index = CommandArchiveIndex::new(overflow_dir);
 
     for group in recent_tool_result_groups(messages, keep_recent_groups) {
-        let mut precision_results: Vec<(usize, String)> = group
+        let mut precision_results: Vec<(usize, String, usize, bool)> = group
             .into_iter()
             .filter_map(|idx| {
                 let tool_name = messages[idx]
                     .tool_call_id
                     .as_deref()
                     .and_then(|id| id_to_tool_name.get(id))?;
-                tool_history_policy(tool_name)
-                    .counts_toward_precision_inline_budget()
-                    .then(|| (idx, tool_name.clone()))
+                if !tool_history_policy(tool_name).counts_toward_precision_inline_budget() {
+                    return None;
+                }
+                let text = value_to_string(&messages[idx].content);
+                let chars = text.chars().count();
+                let billable = !text.trim().is_empty() && !is_preserved_tool_overflow_stub(&text);
+                Some((idx, tool_name.clone(), chars, billable))
             })
             .collect();
 
@@ -604,17 +639,14 @@ pub(super) fn enforce_protected_precision_group_budget(
         // spills of other results in the same group.
         let mut total_chars = precision_results
             .iter()
-            .map(|(idx, _)| value_to_string(&messages[*idx].content))
-            .filter(|text| !text.trim().is_empty() && !is_preserved_tool_overflow_stub(text))
-            .map(|text| text.chars().count())
+            .filter(|(_, _, _, billable)| *billable)
+            .map(|(_, _, chars, _)| *chars)
             .sum::<usize>();
-        precision_results.sort_unstable_by_key(|(idx, _)| {
-            std::cmp::Reverse(value_to_string(&messages[*idx].content).chars().count())
-        });
+        precision_results.sort_unstable_by_key(|(_, _, chars, _)| std::cmp::Reverse(*chars));
 
         // Spill the largest results first, freeing enough space with the fewest
         // stubs; the rest of the group's evidence stays fully visible.
-        for (idx, tool_name) in precision_results {
+        for (idx, tool_name, _, _) in precision_results {
             if total_chars <= inline_budget {
                 break;
             }
@@ -652,6 +684,7 @@ pub(super) fn enforce_protected_precision_group_budget(
                         overflow_dir,
                         cwd,
                         &text,
+                        &mut archive_index,
                     )
                 });
             let (path, wrote_new) = if let Some(path) = existing_asset_path {
@@ -667,6 +700,9 @@ pub(super) fn enforce_protected_precision_group_budget(
                 };
                 (path, true)
             };
+            if wrote_new {
+                archive_index.note_written(&path);
+            }
             let recall_lines = messages[idx]
                 .tool_call_id
                 .as_deref()
@@ -685,6 +721,7 @@ pub(super) fn enforce_protected_precision_group_budget(
             if stub_chars >= text_len {
                 if wrote_new {
                     let _ = std::fs::remove_file(&path);
+                    archive_index.note_removed(&path);
                 }
                 continue;
             }
@@ -718,6 +755,7 @@ pub(super) fn spill_protected_precision_to_fit(
     };
     let id_to_tool_name = build_tool_call_name_index(messages);
     let id_to_tool_args = build_tool_call_arguments_index(messages);
+    let mut archive_index = CommandArchiveIndex::new(overflow_dir);
     let mut candidates = messages
         .iter()
         .enumerate()
@@ -742,6 +780,7 @@ pub(super) fn spill_protected_precision_to_fit(
                     overflow_dir,
                     cwd,
                     &text,
+                    &mut archive_index,
                 )
             });
             (!text.trim().is_empty()
@@ -784,6 +823,9 @@ pub(super) fn spill_protected_precision_to_fit(
             };
             (path, true)
         };
+        if wrote_new_archive {
+            archive_index.note_written(&path);
+        }
         let recall_lines = messages[idx]
             .tool_call_id
             .as_deref()
@@ -799,12 +841,14 @@ pub(super) fn spill_protected_precision_to_fit(
             } else {
                 if wrote_new_archive {
                     let _ = std::fs::remove_file(&path);
+                    archive_index.note_removed(&path);
                 }
                 continue;
             }
         } else {
             if wrote_new_archive {
                 let _ = std::fs::remove_file(&path);
+                archive_index.note_removed(&path);
             }
             continue;
         };
@@ -908,9 +952,8 @@ pub(super) fn build_tool_call_arguments_index(messages: &[Message]) -> FxHashMap
 /// session, so keeping a pointer to them would let historical results change
 /// with their source. Both ends are canonicalized before the directory check
 /// to keep `..` or symlinks from crossing the boundary.
-fn preserved_tool_overflow_read_file_path(arguments: &str, overflow_dir: &Path) -> Option<PathBuf> {
-    let args = serde_json::from_str::<Value>(arguments).ok()?;
-    let raw_path = value_string_from_keys(&args, &["file_path", "path", "filePath"])?;
+fn preserved_tool_overflow_read_file_path(args: &Value, overflow_dir: &Path) -> Option<PathBuf> {
+    let raw_path = value_string_from_keys(args, &["file_path", "path", "filePath"])?;
     archived_asset_path_from_raw(&raw_path, overflow_dir)
 }
 
@@ -935,13 +978,14 @@ fn preserved_tool_overflow_path_in_arguments(
     overflow_dir: &Path,
     cwd: Option<&Path>,
     result_text: &str,
+    archive_index: &mut CommandArchiveIndex,
 ) -> Option<PathBuf> {
     let args = serde_json::from_str::<Value>(arguments).ok()?;
     match tool_name {
-        "read_file" => preserved_tool_overflow_read_file_path(arguments, overflow_dir),
+        "read_file" => preserved_tool_overflow_read_file_path(&args, overflow_dir),
         "execute_command" => {
             let command = crate::ai::tools::service::execute_command_arg(&args)?;
-            archived_asset_path_in_command(command, overflow_dir, cwd, result_text)
+            archive_index.find_in_command(command, cwd, result_text)
         }
         _ => None,
     }
@@ -1022,81 +1066,179 @@ fn archived_asset_bare_name_from_raw(raw_path: &str, preserved_dir: &Path) -> Op
     Some(canonical)
 }
 
-/// Recognizes paths that "read this session's archived asset" inside the
-/// `command` string of execute_command. Matches absolute paths of archive
-/// direct children, paths relative to effective_cwd, or bare file names.
-///
-/// A filename match alone only proves the command *mentioned* the archive,
-/// not that the result *is* the archive: `awk`/`diff`/multi-input `cat` and
-/// pipes transform their inputs, and pointing such a result at one input
-/// file mislabels it as the full historical output. Reuse therefore also
-/// requires the archived bytes to equal `expected_output` (edge-whitespace
-/// insensitive: command results are stored trimmed, so a pure `cat` matches
-/// while any transformed or multi-input result falls through to a fresh
-/// content-addressed archive). Keep directory order when choosing the first
-/// byte-identical match; unmentioned regular files need no canonicalization.
+/// Cached view of `tool-overflow-compressed/` shared by every archive lookup
+/// within one compression pass. Directory scanning and `file_type` probing are
+/// paid once; newly written or rolled-back archives keep the view current.
+struct CommandArchiveIndex {
+    preserved_dir: PathBuf,
+    loaded: bool,
+    entries: Vec<CommandArchiveEntry>,
+    seen_paths: FxHashSet<PathBuf>,
+}
+
+struct CommandArchiveEntry {
+    path: PathBuf,
+    file_name: Option<String>,
+    regular_file: bool,
+}
+
+impl CommandArchiveIndex {
+    fn new(overflow_dir: &Path) -> Self {
+        Self {
+            preserved_dir: overflow_dir.join(PRESERVED_TOOL_OVERFLOW_DIR),
+            loaded: false,
+            entries: Vec::new(),
+            seen_paths: FxHashSet::default(),
+        }
+    }
+
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
+            return;
+        }
+        let Ok(preserved_dir) = self.preserved_dir.canonicalize() else {
+            return;
+        };
+        self.preserved_dir = preserved_dir;
+        let Ok(read_dir) = std::fs::read_dir(&self.preserved_dir) else {
+            return;
+        };
+        self.loaded = true;
+        for entry in read_dir.flatten() {
+            let path = entry.path();
+            let file_name = entry.file_name().to_str().map(str::to_owned);
+            let regular_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+            self.seen_paths.insert(path.clone());
+            self.entries.push(CommandArchiveEntry {
+                path,
+                file_name,
+                regular_file,
+            });
+        }
+    }
+
+    /// Registers an archive written during this pass so a later read-back can
+    /// reuse it without rescanning the directory.
+    fn note_written(&mut self, path: &Path) {
+        if !self.loaded {
+            return;
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            return;
+        };
+        if let Some(parent) = canonical.parent() {
+            self.preserved_dir = parent.to_path_buf();
+        }
+        if !self.seen_paths.insert(canonical.clone()) {
+            return;
+        }
+        let file_name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned);
+        self.entries.push(CommandArchiveEntry {
+            path: canonical,
+            file_name,
+            regular_file: true,
+        });
+    }
+
+    /// Removes a speculative archive that was rejected after being written.
+    fn note_removed(&mut self, path: &Path) {
+        if !self.loaded {
+            return;
+        }
+        let Some(name) = path.file_name() else {
+            return;
+        };
+        self.entries
+            .retain(|entry| entry.path.file_name() != Some(name));
+        self.seen_paths
+            .retain(|seen| seen.file_name() != Some(name));
+    }
+
+    /// Recognizes paths that "read this session's archived asset" inside the
+    /// `command` string of execute_command. Matches absolute paths of archive
+    /// direct children, paths relative to effective_cwd, or bare file names.
+    ///
+    /// A filename match alone only proves the command *mentioned* the archive,
+    /// not that the result *is* the archive: `awk`/`diff`/multi-input `cat` and
+    /// pipes transform their inputs, and pointing such a result at one input
+    /// file mislabels it as the full historical output. Reuse therefore also
+    /// requires the archived bytes to equal `expected_output` (edge-whitespace
+    /// insensitive: command results are stored trimmed, so a pure `cat` matches
+    /// while any transformed or multi-input result falls through to a fresh
+    /// content-addressed archive). Keep directory order when choosing the first
+    /// byte-identical match; unmentioned regular files need no canonicalization.
+    fn find_in_command(
+        &mut self,
+        command: &str,
+        cwd: Option<&Path>,
+        expected_output: &str,
+    ) -> Option<PathBuf> {
+        #[cfg(test)]
+        let _stage = super::cpu_profile_tests::StageTimer::start("archive_command_lookup");
+        self.ensure_loaded();
+        let expected_output = expected_output.trim();
+        for entry in &self.entries {
+            // A regular direct child's canonical path retains its entry name. Any
+            // mentioned absolute or nonempty relative path must contain that name.
+            // Symlinks may resolve to a different name, so keep the original checks
+            // for them, unknown file types, and non-UTF-8 names. A cwd equal to this
+            // file makes the relative path empty (which every command contains).
+            if let Some(name) = entry.file_name.as_deref()
+                && !command.contains(name)
+                && entry.regular_file
+                && cwd.is_none_or(|cwd| cwd != entry.path.as_path())
+            {
+                continue;
+            }
+            let path = &entry.path;
+            if !path.is_file() {
+                continue;
+            }
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            // Consistent with the read_file path (archived_asset_path_from_raw):
+            // reject symlink targets pointing outside the
+            // `tool-overflow-compressed` directory.
+            if !canonical.is_file() || canonical.parent() != Some(self.preserved_dir.as_path()) {
+                continue;
+            }
+            let abs = canonical.to_string_lossy();
+            let mentioned = command.contains(abs.as_ref())
+                || cwd
+                    .and_then(|cwd| canonical.strip_prefix(cwd).ok())
+                    .and_then(|rel| rel.to_str())
+                    .is_some_and(|rel_str| command.contains(rel_str))
+                || canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| command.contains(name));
+            // Mentioned but not byte-identical: a transformed or multi-input
+            // result. Keep scanning (another archive may match) instead of
+            // mislabeling this input as the full historical output.
+            if mentioned
+                && std::fs::read_to_string(&canonical)
+                    .is_ok_and(|archived| archived.trim() == expected_output)
+            {
+                return Some(canonical);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
 fn archived_asset_path_in_command(
     command: &str,
     overflow_dir: &Path,
     cwd: Option<&Path>,
     expected_output: &str,
 ) -> Option<PathBuf> {
-    #[cfg(test)]
-    let _stage = super::cpu_profile_tests::StageTimer::start("archive_command_lookup");
-    let preserved_dir = overflow_dir
-        .join(PRESERVED_TOOL_OVERFLOW_DIR)
-        .canonicalize()
-        .ok()?;
-    for entry in std::fs::read_dir(&preserved_dir).ok()?.flatten() {
-        // A regular direct child's canonical path retains its entry name. Any
-        // mentioned absolute or nonempty relative path must contain that name.
-        // Symlinks may resolve to a different name, so keep the original checks
-        // for them, unknown file types, and non-UTF-8 names. A cwd equal to this
-        // file makes the relative path empty (which every command contains).
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| !command.contains(name))
-            && entry.file_type().is_ok_and(|kind| kind.is_file())
-            && cwd.is_none_or(|cwd| cwd != entry.path())
-        {
-            continue;
-        }
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Ok(canonical) = path.canonicalize() else {
-            continue;
-        };
-        // Consistent with the read_file path (archived_asset_path_from_raw):
-        // reject symlink targets pointing outside the
-        // `tool-overflow-compressed` directory.
-        if !canonical.is_file() || canonical.parent() != Some(preserved_dir.as_path()) {
-            continue;
-        }
-        let abs = canonical.to_string_lossy().into_owned();
-        let mentioned = command.contains(&abs)
-            || cwd
-                .as_ref()
-                .and_then(|cwd| canonical.strip_prefix(cwd).ok())
-                .and_then(|rel| rel.to_str())
-                .is_some_and(|rel_str| command.contains(rel_str))
-            || canonical
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| command.contains(name));
-        // Mentioned but not byte-identical: a transformed or multi-input
-        // result. Keep scanning (another archive may match) instead of
-        // mislabeling this input as the full historical output.
-        if mentioned
-            && std::fs::read_to_string(&canonical)
-                .is_ok_and(|archived| archived.trim() == expected_output.trim())
-        {
-            return Some(canonical);
-        }
-    }
-    None
+    let mut index = CommandArchiveIndex::new(overflow_dir);
+    index.find_in_command(command, cwd, expected_output)
 }
 
 /// Whether the tool's registered history policy forbids lossy compression.

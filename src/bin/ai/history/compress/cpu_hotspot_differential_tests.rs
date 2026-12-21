@@ -318,3 +318,64 @@ fn command_archive_prefilter_matches_sequential_lookup() {
         );
     }
 }
+
+#[test]
+fn command_archive_index_retries_failed_initial_load() {
+    let root = LookupAssets(
+        std::env::temp_dir().join(format!("ai-archive-lookup-retry-{}", uuid::Uuid::new_v4())),
+    );
+    let evidence = "preserved evidence 支付\n";
+    let mut index = CommandArchiveIndex::new(&root.0);
+    assert_eq!(index.find_in_command("cat later.txt", None, evidence), None);
+
+    let dir = root.0.join(PRESERVED_TOOL_OVERFLOW_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let later = dir.join("later.txt");
+    std::fs::write(&later, evidence).unwrap();
+
+    assert_eq!(
+        index.find_in_command("cat later.txt", None, evidence),
+        Some(later.canonicalize().unwrap())
+    );
+}
+
+#[test]
+fn command_archive_index_tracks_written_and_removed_archives() {
+    let root = LookupAssets(std::env::temp_dir().join(format!(
+        "ai-archive-lookup-mutations-{}",
+        uuid::Uuid::new_v4()
+    )));
+    let dir = root.0.join(PRESERVED_TOOL_OVERFLOW_DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let evidence = "preserved evidence 支付\n";
+    let existing = dir.join("existing.txt");
+    std::fs::write(&existing, evidence).unwrap();
+    let mut index = CommandArchiveIndex::new(&root.0);
+    assert_eq!(
+        index.find_in_command("cat existing.txt", None, evidence),
+        Some(existing.canonicalize().unwrap())
+    );
+
+    let written = dir.join("written.txt");
+    std::fs::write(&written, evidence).unwrap();
+    index.note_written(&written);
+    assert_eq!(
+        index.find_in_command("cat written.txt", None, evidence),
+        Some(written.canonicalize().unwrap())
+    );
+
+    std::fs::remove_file(&written).unwrap();
+    index.note_removed(&written);
+    assert_eq!(
+        index.find_in_command("cat written.txt", None, evidence),
+        None
+    );
+
+    // Recreating the path without registering it proves the cached entry itself
+    // was removed rather than merely skipped because the file was absent.
+    std::fs::write(&written, evidence).unwrap();
+    assert_eq!(
+        index.find_in_command("cat written.txt", None, evidence),
+        None
+    );
+}
