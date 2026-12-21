@@ -24,7 +24,7 @@ use super::revision::{
 };
 use super::store::{
     RecentTurnWindow, decode_message_content, decode_tool_calls, read_messages_since_id,
-    read_messages_with_sql,
+    read_messages_with_sql, read_messages_with_sql_params,
 };
 use super::{ContextHistory, SnapshotReadMeta, SnapshotStamp};
 use aios_kernel::flock::with_session_state_lock_until;
@@ -931,16 +931,24 @@ pub(in crate::ai) fn build_message_arr_sqlite(
     };
     init_history_schema(&conn)?;
 
-    let messages = read_messages_with_sql(
+    let Some(limit) = i64::try_from(history_count).ok() else {
+        return Ok(read_messages_with_sql(
+            &conn,
+            "SELECT role, content, tool_calls, tool_call_id, reasoning_content
+             FROM messages
+             ORDER BY id ASC",
+        )?);
+    };
+    let mut messages = read_messages_with_sql_params(
         &conn,
         "SELECT role, content, tool_calls, tool_call_id, reasoning_content
          FROM messages
-         ORDER BY id ASC",
+         ORDER BY id DESC
+         LIMIT ?1",
+        params![limit],
     )?;
-    if history_count >= messages.len() {
-        return Ok(messages);
-    }
-    Ok(messages[messages.len() - history_count..].to_vec())
+    messages.reverse();
+    Ok(messages)
 }
 
 pub(in crate::ai) fn read_recent_messages_sqlite(

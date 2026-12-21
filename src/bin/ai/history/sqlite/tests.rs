@@ -172,6 +172,50 @@ fn stored_message_missing_timestamps_stay_absent() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn build_message_arr_returns_canonical_tail_in_order() {
+    let dir = std::env::temp_dir().join(format!("build-message-tail-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    let mut assistant = msg("assistant", "second");
+    assistant.reasoning_content = Some("reasoning".to_string());
+    let mut tool = tool_msg("call-1", "third");
+    tool.reasoning_content = Some(ROLE_INTERNAL_NOTE.to_string());
+    append_history_sqlite(
+        &path,
+        vec![
+            msg("user", "first"),
+            assistant,
+            tool,
+            msg("assistant", "fourth"),
+            msg("user", "fifth"),
+        ],
+    )
+    .unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("DELETE FROM messages WHERE id = 2", [])
+        .unwrap();
+    drop(conn);
+
+    let full = build_message_arr_sqlite(usize::MAX, &path).unwrap();
+    assert_eq!(full.len(), 4);
+    assert_eq!(full[0].content, Value::String("first".to_string()));
+    assert_eq!(full[1].content, Value::String("third".to_string()));
+    for limit in [0, 1, 2, 3, 4, 5, usize::MAX] {
+        let tail = build_message_arr_sqlite(limit, &path).unwrap();
+        let expected = if limit >= full.len() {
+            &full[..]
+        } else {
+            &full[full.len() - limit..]
+        };
+        assert_eq!(tail, expected, "limit {limit}");
+    }
+
+    let missing = dir.join("missing.db");
+    assert!(build_message_arr_sqlite(2, &missing).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn tool_msg(id: &str, text: &str) -> Message {
     let mut message = msg("tool", text);
     message.tool_call_id = Some(id.to_string());

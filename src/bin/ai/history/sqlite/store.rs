@@ -397,8 +397,16 @@ pub(super) fn read_messages_with_sql(
     conn: &Connection,
     sql: &str,
 ) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
+    read_messages_with_sql_params(conn, sql, [])
+}
+
+pub(super) fn read_messages_with_sql_params<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
     let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(params, |row| {
         let role: String = row.get(0)?;
         let content: String = row.get(1)?;
         let tool_calls: Option<String> = row.get(2)?;
