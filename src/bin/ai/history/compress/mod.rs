@@ -47,10 +47,10 @@ use tool_groups::first_trim_candidate;
 #[cfg(test)]
 use tool_groups::{FOLDED_TOOL_GROUP_ARCHIVE_DIR, fold_early_tool_groups};
 use tool_groups::{
-    MID_TURN_LLM_SUMMARY_KEEP_RECENT_TOOL_GROUPS, ToolGroupFoldPlan, count_tool_group_anchors,
-    first_trim_candidate_with_budget, is_protected_leading_system_like_message,
-    plan_early_tool_groups, plan_early_tool_groups_with_budget, recent_tool_group_message_indices,
-    recent_tool_result_groups,
+    MID_TURN_LLM_SUMMARY_KEEP_RECENT_TOOL_GROUPS, ToolGroupFoldPlan, ToolGroupFoldPlanner,
+    count_tool_group_anchors, first_trim_candidate_with_budget,
+    is_protected_leading_system_like_message, plan_early_tool_groups,
+    recent_tool_group_message_indices, recent_tool_result_groups,
 };
 #[cfg(test)]
 use tool_overflow::try_spill_preserved_message_to_stub;

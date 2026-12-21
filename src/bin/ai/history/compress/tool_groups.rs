@@ -101,6 +101,22 @@ impl ToolGroupFoldPlan {
         self.folded_groups
     }
 
+    #[cfg(test)]
+    pub(super) fn planned_archives(&self) -> Vec<(String, String)> {
+        let mut archives = self
+            .archives
+            .iter()
+            .map(|archive| {
+                (
+                    archive.path().to_string_lossy().to_string(),
+                    archive.content().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        archives.sort();
+        archives
+    }
+
     pub(super) fn commit(&self) -> bool {
         self.archives.iter().all(PlannedArchiveWrite::commit)
             && self
@@ -285,7 +301,7 @@ fn plan_tool_call_group_fold(
     let archive_file_path = if let Some(dir) = overflow_dir {
         let group_messages = group
             .iter()
-            .filter_map(|idx| messages.get(*idx).cloned())
+            .filter_map(|idx| messages.get(*idx))
             .collect::<Vec<_>>();
         let raw_messages = serde_json::to_string_pretty(&group_messages).ok()?;
         let content = format!("{FOLDED_GROUP_ARCHIVE_HEADER}{raw_messages}\n```\n");
@@ -1115,17 +1131,10 @@ fn extract_file_path_args(arguments: &str) -> Vec<String> {
 /// compressed out of history, the path disappears with it, so the protection scope
 /// is naturally bounded (usually 1–3 files).
 fn collect_pending_patch_paths(messages: &[Message]) -> FxHashSet<String> {
-    // tool_call_id → tool result text
-    let mut result_by_id: FxHashMap<String, String> = FxHashMap::default();
-    for m in messages {
-        if m.role == "tool" {
-            if let Some(id) = m.tool_call_id.clone() {
-                result_by_id.insert(id, value_to_string(&m.content));
-            }
-        }
-    }
-    // path → whether the most recent apply_patch succeeded
-    let mut last_state: FxHashMap<String, bool> = FxHashMap::default();
+    // Collect apply_patch targets first so histories without apply_patch calls
+    // never materialize any tool result content; only results matching a patch
+    // call id are stringified below.
+    let mut patch_calls: Vec<(&str, Vec<String>)> = Vec::new();
     for m in messages {
         if m.role != "assistant" {
             continue;
@@ -1141,11 +1150,33 @@ fn collect_pending_patch_paths(messages: &[Message]) -> FxHashSet<String> {
             if paths.is_empty() {
                 continue;
             }
-            let result = result_by_id.get(&tc.id).map(String::as_str).unwrap_or("");
-            let succeeded = result.trim_start().starts_with("Successfully patched");
-            for path in paths {
-                last_state.insert(path, succeeded);
-            }
+            patch_calls.push((tc.id.as_str(), paths));
+        }
+    }
+    if patch_calls.is_empty() {
+        return FxHashSet::default();
+    }
+    let wanted_ids: FxHashSet<&str> = patch_calls.iter().map(|(id, _)| *id).collect();
+    // tool_call_id → tool result text (later duplicate rows overwrite earlier ones)
+    let mut result_by_id: FxHashMap<&str, String> = FxHashMap::default();
+    for m in messages {
+        if m.role != "tool" {
+            continue;
+        }
+        let Some(id) = m.tool_call_id.as_deref() else {
+            continue;
+        };
+        if wanted_ids.contains(id) {
+            result_by_id.insert(id, value_to_string(&m.content));
+        }
+    }
+    // path → whether the most recent apply_patch succeeded
+    let mut last_state: FxHashMap<String, bool> = FxHashMap::default();
+    for (id, paths) in patch_calls {
+        let result = result_by_id.get(id).map(String::as_str).unwrap_or("");
+        let succeeded = result.trim_start().starts_with("Successfully patched");
+        for path in paths {
+            last_state.insert(path, succeeded);
         }
     }
     last_state
@@ -1153,6 +1184,205 @@ fn collect_pending_patch_paths(messages: &[Message]) -> FxHashSet<String> {
         .filter(|(_, ok)| !*ok)
         .map(|(p, _)| p)
         .collect()
+}
+
+/// Cached fold output for one assistant tool group. The stub and archives are
+/// pure functions of the unchanged group messages, overflow sink, protected
+/// call ids, and char budget, so progressive keep windows can reuse them
+/// instead of re-planning the same group once per window.
+#[derive(Clone)]
+struct CachedGroupFold {
+    stub: Message,
+    archives: Vec<PlannedArchiveWrite>,
+}
+
+/// Reuses invariant fold inputs and per-group fold plans across the
+/// progressive keep windows planned over one unchanged message snapshot.
+pub(super) struct ToolGroupFoldPlanner<'a> {
+    messages: &'a [Message],
+    overflow_dir: Option<&'a Path>,
+    protected_tool_call_ids: &'a FxHashSet<String>,
+    char_budget: CharBudget,
+    group_anchors: Vec<usize>,
+    // Invariant inputs and per-group results are derived lazily: windows that
+    // return before folding must not pay for retention, pending-patch, or
+    // session-snapshot scans that they never use.
+    answered_group_anchors: Option<Vec<usize>>,
+    pending_patch_paths: Option<FxHashSet<String>>,
+    session_calls: Option<SessionSnapshotCalls>,
+    group_plans: FxHashMap<usize, Option<CachedGroupFold>>,
+}
+
+impl<'a> ToolGroupFoldPlanner<'a> {
+    pub(super) fn new(
+        messages: &'a [Message],
+        overflow_dir: Option<&'a Path>,
+        protected_tool_call_ids: &'a FxHashSet<String>,
+        char_budget: CharBudget,
+    ) -> Self {
+        // Locate the start of every assistant(tool_calls) message as a tool group anchor.
+        let group_anchors: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, m)| {
+                let has_calls = m
+                    .tool_calls
+                    .as_ref()
+                    .map(|calls| !calls.is_empty())
+                    .unwrap_or(false);
+                (m.role == "assistant" && has_calls).then_some(idx)
+            })
+            .collect();
+        Self {
+            messages,
+            overflow_dir,
+            protected_tool_call_ids,
+            char_budget,
+            group_anchors,
+            answered_group_anchors: None,
+            pending_patch_paths: None,
+            session_calls: None,
+            group_plans: FxHashMap::default(),
+        }
+    }
+
+    fn cached_group_fold(&mut self, anchor: usize, group: &[usize]) -> Option<CachedGroupFold> {
+        if let Some(cached) = self.group_plans.get(&anchor) {
+            return cached.clone();
+        }
+        let messages = self.messages;
+        // Keep reads of pending patch targets verbatim so retries can reconstruct
+        // exact patch context. Protection ends when a later patch succeeds or the
+        // relevant call leaves the projection.
+        let pending_patch_paths = self
+            .pending_patch_paths
+            .get_or_insert_with(|| collect_pending_patch_paths(messages));
+        let session_calls = self
+            .session_calls
+            .get_or_insert_with(|| SessionSnapshotCalls::new(messages));
+        let fold = if group_reads_pending_patch_target(messages, group, &*pending_patch_paths) {
+            None
+        } else {
+            plan_tool_call_group_fold(
+                messages,
+                group,
+                self.overflow_dir,
+                &*session_calls,
+                self.char_budget,
+            )
+            .map(|(stub, archives)| CachedGroupFold { stub, archives })
+        };
+        self.group_plans.insert(anchor, fold.clone());
+        fold
+    }
+
+    pub(super) fn plan(&mut self, keep_recent_groups: usize) -> ToolGroupFoldPlan {
+        if self.group_anchors.len() <= keep_recent_groups {
+            return ToolGroupFoldPlan::unchanged(self.messages);
+        }
+        // When keep_recent_groups=0, fold all tool groups (fold_before_anchor takes
+        // the end of the messages). Otherwise stop at the oldest protected answered
+        // group; if fewer answers than the window exist, protect all of them.
+        let fold_before_anchor = if keep_recent_groups == 0 {
+            self.messages.len()
+        } else {
+            // Count only answered groups toward retention, matching the protection
+            // used by result compression. Unanswered anchors before the boundary
+            // may still fold, but their checkpoints must not describe completed
+            // activity.
+            let messages = self.messages;
+            let answered_group_anchors = self.answered_group_anchors.get_or_insert_with(|| {
+                recent_tool_groups_with_anchors(messages, messages.len())
+                    .into_iter()
+                    .rev()
+                    .map(|(anchor, _)| anchor)
+                    .collect()
+            });
+            if answered_group_anchors.is_empty() {
+                return ToolGroupFoldPlan::unchanged(self.messages);
+            }
+            let boundary = answered_group_anchors
+                .len()
+                .saturating_sub(keep_recent_groups);
+            answered_group_anchors[boundary]
+        };
+
+        let mut out: Vec<Message> = Vec::with_capacity(self.messages.len());
+        let mut folded_groups = 0usize;
+        let mut archives = Vec::new();
+        let mut idx = 0usize;
+        while idx < self.messages.len() {
+            let message = &self.messages[idx];
+            let has_calls = message
+                .tool_calls
+                .as_ref()
+                .map(|calls| !calls.is_empty())
+                .unwrap_or(false);
+            // Only assistant(tool_calls) groups inside the fold region (earlier than
+            // the recent retention window) are folded.
+            if idx < fold_before_anchor && message.role == "assistant" && has_calls {
+                let tool_call_ids: FxHashSet<&str> = message
+                    .tool_calls
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|tc| tc.id.as_str())
+                    .collect();
+                if tool_call_ids
+                    .iter()
+                    .any(|id| self.protected_tool_call_ids.contains(*id))
+                {
+                    out.push(message.clone());
+                    idx += 1;
+                    continue;
+                }
+                // Collect matching consecutive responses without crossing a protocol boundary.
+                let mut group = vec![idx];
+                let mut cursor = idx + 1;
+                while cursor < self.messages.len() && self.messages[cursor].role == "tool" {
+                    match self.messages[cursor].tool_call_id.as_deref() {
+                        Some(id) if tool_call_ids.contains(id) => group.push(cursor),
+                        _ => break,
+                    }
+                    cursor += 1;
+                }
+                if let Some(fold) = self.cached_group_fold(idx, &group) {
+                    out.push(fold.stub);
+                    archives.extend(fold.archives);
+                    folded_groups += 1;
+                    idx = cursor;
+                    continue;
+                }
+                // read_file groups targeting pending-patch paths and groups whose
+                // planned fold is rejected stay verbatim; advance past the whole
+                // group in one step, matching the per-message push order.
+                for &gi in &group {
+                    out.push(self.messages[gi].clone());
+                }
+                idx = cursor;
+                continue;
+            }
+            out.push(message.clone());
+            idx += 1;
+        }
+        ToolGroupFoldPlan {
+            messages: out,
+            folded_groups,
+            archives,
+            evidence_window: None,
+        }
+    }
+}
+
+pub(super) fn plan_early_tool_groups_with_budget(
+    messages: &[Message],
+    keep_recent_groups: usize,
+    overflow_dir: Option<&Path>,
+    protected_tool_call_ids: &FxHashSet<String>,
+    char_budget: CharBudget,
+) -> ToolGroupFoldPlan {
+    ToolGroupFoldPlanner::new(messages, overflow_dir, protected_tool_call_ids, char_budget)
+        .plan(keep_recent_groups)
 }
 
 /// Whether this tool group contains a `read_file` call whose `file_path` is
@@ -1205,136 +1435,6 @@ pub(super) fn plan_early_tool_groups(
         protected_tool_call_ids,
         CharBudget::Payload,
     )
-}
-
-pub(super) fn plan_early_tool_groups_with_budget(
-    messages: &[Message],
-    keep_recent_groups: usize,
-    overflow_dir: Option<&Path>,
-    protected_tool_call_ids: &FxHashSet<String>,
-    char_budget: CharBudget,
-) -> ToolGroupFoldPlan {
-    // Locate the start of every assistant(tool_calls) message as a tool group anchor.
-    let group_anchors: Vec<usize> = messages
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, m)| {
-            let has_calls = m
-                .tool_calls
-                .as_ref()
-                .map(|calls| !calls.is_empty())
-                .unwrap_or(false);
-            (m.role == "assistant" && has_calls).then_some(idx)
-        })
-        .collect();
-    if group_anchors.len() <= keep_recent_groups {
-        return ToolGroupFoldPlan::unchanged(messages);
-    }
-    // Count only answered groups toward retention, matching the protection used
-    // by result compression. Unanswered anchors before the boundary may still
-    // fold, but their checkpoints must not describe completed activity.
-    let answered_group_anchors: Vec<usize> =
-        recent_tool_groups_with_anchors(messages, messages.len())
-            .into_iter()
-            .rev()
-            .map(|(anchor, _)| anchor)
-            .collect();
-    if keep_recent_groups > 0 && answered_group_anchors.is_empty() {
-        return ToolGroupFoldPlan::unchanged(messages);
-    }
-    // When keep_recent_groups=0, fold all tool groups (fold_before_anchor takes
-    // the end of the messages). Otherwise stop at the oldest protected answered
-    // group; if fewer answers than the window exist, protect all of them.
-    let fold_before_anchor = if keep_recent_groups == 0 {
-        messages.len()
-    } else {
-        let boundary = answered_group_anchors
-            .len()
-            .saturating_sub(keep_recent_groups);
-        answered_group_anchors[boundary]
-    };
-
-    // Keep reads of pending patch targets verbatim so retries can reconstruct
-    // exact patch context. Protection ends when a later patch succeeds or the
-    // relevant call leaves the projection.
-    let pending_patch_paths = collect_pending_patch_paths(messages);
-    let session_calls = SessionSnapshotCalls::new(messages);
-
-    let mut out: Vec<Message> = Vec::with_capacity(messages.len());
-    let mut folded_groups = 0usize;
-    let mut archives = Vec::new();
-    let mut idx = 0usize;
-    while idx < messages.len() {
-        let message = &messages[idx];
-        let has_calls = message
-            .tool_calls
-            .as_ref()
-            .map(|calls| !calls.is_empty())
-            .unwrap_or(false);
-        // Only assistant(tool_calls) groups inside the fold region (earlier than
-        // the recent retention window) are folded.
-        if idx < fold_before_anchor && message.role == "assistant" && has_calls {
-            let tool_call_ids: FxHashSet<&str> = message
-                .tool_calls
-                .as_ref()
-                .unwrap()
-                .iter()
-                .map(|tc| tc.id.as_str())
-                .collect();
-            if tool_call_ids
-                .iter()
-                .any(|id| protected_tool_call_ids.contains(*id))
-            {
-                out.push(message.clone());
-                idx += 1;
-                continue;
-            }
-            // Collect matching consecutive responses without crossing a protocol boundary.
-            let mut group = vec![idx];
-            let mut cursor = idx + 1;
-            while cursor < messages.len() && messages[cursor].role == "tool" {
-                match messages[cursor].tool_call_id.as_deref() {
-                    Some(id) if tool_call_ids.contains(id) => group.push(cursor),
-                    _ => break,
-                }
-                cursor += 1;
-            }
-            // read_file groups targeting pending-patch paths skip folding and are
-            // kept verbatim. This must be checked before building the stub so no
-            // pointless archive plan is generated for a group that would never be
-            // adopted anyway.
-            if group_reads_pending_patch_target(messages, &group, &pending_patch_paths) {
-                for &gi in &group {
-                    out.push(messages[gi].clone());
-                }
-                idx = cursor;
-                continue;
-            }
-            if let Some((stub, group_archives)) =
-                plan_tool_call_group_fold(
-                    messages,
-                    &group,
-                    overflow_dir,
-                    &session_calls,
-                    char_budget,
-                )
-            {
-                out.push(stub);
-                archives.extend(group_archives);
-                folded_groups += 1;
-                idx = cursor;
-                continue;
-            }
-        }
-        out.push(message.clone());
-        idx += 1;
-    }
-    ToolGroupFoldPlan {
-        messages: out,
-        folded_groups,
-        archives,
-        evidence_window: None,
-    }
 }
 
 /// Number of `assistant(tool_calls)` group anchors, matching the collection in

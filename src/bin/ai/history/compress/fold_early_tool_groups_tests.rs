@@ -189,6 +189,140 @@ fn resolve_stub_locator_for_test(
 }
 
 #[test]
+fn cached_group_planner_matches_independent_window_plans() {
+    let dir = std::env::temp_dir().join(format!("ai-fold-cache-{}", uuid::Uuid::new_v4()));
+    let messages = single_turn_with_groups(12, 8_000);
+    let protected = FxHashSet::default();
+    let mut planner =
+        ToolGroupFoldPlanner::new(&messages, Some(&dir), &protected, CharBudget::Payload);
+    for keep_recent in [4usize, 2, 1, 0, 2] {
+        let cached = planner.plan(keep_recent);
+        let fresh = super::tool_groups::plan_early_tool_groups_with_budget(
+            &messages,
+            keep_recent,
+            Some(&dir),
+            &protected,
+            CharBudget::Payload,
+        );
+        assert_eq!(
+            serde_json::to_string(cached.messages()).unwrap(),
+            serde_json::to_string(fresh.messages()).unwrap(),
+            "messages must match for keep_recent={keep_recent}"
+        );
+        assert_eq!(
+            cached.folded_groups(),
+            fresh.folded_groups(),
+            "folded count must match for keep_recent={keep_recent}"
+        );
+        if keep_recent == 4 {
+            assert!(
+                cached.folded_groups() > 0,
+                "the fixture must exercise actual group folding, not a vacuous no-op"
+            );
+            assert!(
+                cached.messages().len() < messages.len(),
+                "folded output must shorten the message list"
+            );
+        }
+        assert_eq!(
+            cached.planned_archives(),
+            fresh.planned_archives(),
+            "archives must match for keep_recent={keep_recent}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cached_group_planner_keeps_pending_patch_read_verbatim_across_windows() {
+    let dir = std::env::temp_dir().join(format!("ai-fold-cache-pending-{}", uuid::Uuid::new_v4()));
+    let mut messages = vec![msg("system", "s"), msg("user", "改代码")];
+    messages.push(assistant_call_args(
+        "call-rf",
+        "read_file",
+        r#"{"file_path":"/a.rs"}"#,
+    ));
+    messages.push(tool_result_for_fold(
+        "call-rf",
+        "PENDING_READ_SENTINEL\nOutput preserved for non-compressible tool `read_file`.\n- file_path: /a.rs\n- use read_file to inspect exact content.",
+    ));
+    messages.push(assistant_call_args(
+        "call-ap",
+        "apply_patch",
+        r#"{"file_path":"/a.rs","patch":"@@ @@\n-x\n+y\n"}"#,
+    ));
+    messages.push(tool_result(
+        "call-ap",
+        "Error: apply_patch failed: context mismatch: patch hunk could not be located.",
+    ));
+    for i in 0..6 {
+        let id = format!("call-{i}");
+        messages.push(assistant_call(&id, "text_grep"));
+        messages.push(tool_result_for_fold(&id, "recent"));
+    }
+    let mut protected = FxHashSet::default();
+    protected.insert("call-0".to_string());
+    let mut planner =
+        ToolGroupFoldPlanner::new(&messages, Some(&dir), &protected, CharBudget::Payload);
+    let mut folded_any = false;
+    for keep_recent in [4usize, 2, 1, 0, 2] {
+        let cached = planner.plan(keep_recent);
+        let fresh = super::tool_groups::plan_early_tool_groups_with_budget(
+            &messages,
+            keep_recent,
+            Some(&dir),
+            &protected,
+            CharBudget::Payload,
+        );
+        assert_eq!(
+            serde_json::to_string(cached.messages()).unwrap(),
+            serde_json::to_string(fresh.messages()).unwrap(),
+            "messages must match for keep_recent={keep_recent}"
+        );
+        assert_eq!(
+            cached.folded_groups(),
+            fresh.folded_groups(),
+            "folded count must match for keep_recent={keep_recent}"
+        );
+        assert_eq!(
+            cached.planned_archives(),
+            fresh.planned_archives(),
+            "archives must match for keep_recent={keep_recent}"
+        );
+        let has_read_file = cached.messages().iter().any(|m| {
+            m.role == "assistant"
+                && m.tool_calls
+                    .as_ref()
+                    .and_then(|calls| calls.first())
+                    .map(|call| call.function.name == "read_file")
+                    .unwrap_or(false)
+        });
+        assert!(
+            has_read_file,
+            "pending-patch read_file group must stay inline for keep_recent={keep_recent}"
+        );
+        let has_protected_call = cached.messages().iter().any(|m| {
+            m.role == "assistant"
+                && m.tool_calls
+                    .as_ref()
+                    .and_then(|calls| calls.first())
+                    .map(|call| call.id == "call-0")
+                    .unwrap_or(false)
+        });
+        assert!(
+            has_protected_call,
+            "protected tool_call_id group must stay inline for keep_recent={keep_recent}"
+        );
+        folded_any |= cached.folded_groups() > 0;
+    }
+    assert!(
+        folded_any,
+        "other groups must still fold while the cached read_file group stays verbatim"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn folded_group_archive_uses_short_content_hash_name() {
     let dir = std::env::temp_dir().join(format!("ai-fold-short-name-{}", uuid::Uuid::new_v4()));
     let messages = single_turn_with_groups(6, 8_000);

@@ -47,82 +47,85 @@ pub(in crate::ai) fn fold_noncompressible_tool_groups_to_fit_with_budget(
     //      historical deep-fold endpoint are preserved even when nothing fits.
     // Keep at most one candidate plan; re-plan only if the selected window
     // differs from the remembered candidate.
-    let mut floor_safe_fitting_keep: Option<usize> = None;
-    let mut fitting_keep: Option<usize> = None;
-    let mut deepest_reducing_keep: Option<usize> = None;
     // Anchor count is likewise invariant while this loop only reads messages;
     // planning (which deep-clones the entire history) is skipped outright for
     // windows whose plan would be `ToolGroupFoldPlan::unchanged`.
     let anchor_count = count_tool_group_anchors(messages);
-    // Plan reuse: a plan is a pure function of the unchanged messages, so the
-    // last reducing candidate can be committed directly when its window is the
-    // chosen one instead of being discarded and re-planned afterwards. This
-    // retains one candidate between rungs rather than a whole-history clone
-    // for every window; selection does not depend on which plan is retained.
-    let mut last_reducing_plan: Option<(usize, ToolGroupFoldPlan)> = None;
-    for &keep_recent in progressive_fold_windows().iter() {
-        if anchor_count <= keep_recent {
-            continue;
-        }
-        // Compare the final evidence window, including its recovery pointer,
-        // before reducing the number of recent verbatim tool groups.
-        let plan = plan_early_tool_groups_with_budget(
-            messages,
-            keep_recent,
-            overflow_dir,
-            protected_tool_call_ids,
-            budget,
-        )
-        .with_capped_evidence(overflow_dir);
-        if plan.folded_groups() == 0 {
-            continue;
-        }
-        // A plan must net a strict decrease; drop it otherwise and keep tightening
-        // keep_recent to guard against livelock where the group count changes but
-        // the char count does not.
-        let plan_total = budget.messages_chars(plan.messages());
-        if plan_total >= base_total {
-            continue;
-        }
-        deepest_reducing_keep = Some(keep_recent);
-        let plan_fits = plan_total <= max_chars;
-        let floor_safe = plan_fits
-            && protected_tail_message_chars_with_budget(plan.messages(), keep_recent, budget)
-                >= MIN_PROTECTED_TAIL_CHARS;
-        if plan_fits {
-            if fitting_keep.is_none() {
+    let chosen_plan = {
+        let mut floor_safe_fitting_keep: Option<usize> = None;
+        let mut fitting_keep: Option<usize> = None;
+        let mut deepest_reducing_keep: Option<usize> = None;
+        // Plan reuse: a plan is a pure function of the unchanged messages, so the
+        // last reducing candidate can be committed directly when its window is the
+        // chosen one instead of being discarded and re-planned afterwards. This
+        // retains one candidate between rungs rather than a whole-history clone
+        // for every window; selection does not depend on which plan is retained.
+        let mut last_reducing_plan: Option<(usize, ToolGroupFoldPlan)> = None;
+        // Shares invariant fold inputs and per-group fold plans across windows so
+        // each group is planned, serialized, and hashed once per snapshot instead
+        // of once per progressive window.
+        let mut planner: Option<ToolGroupFoldPlanner<'_>> = None;
+        for &keep_recent in progressive_fold_windows().iter() {
+            if anchor_count <= keep_recent {
+                continue;
+            }
+            let planner = planner.get_or_insert_with(|| {
+                ToolGroupFoldPlanner::new(messages, overflow_dir, protected_tool_call_ids, budget)
+            });
+            // Compare the final evidence window, including its recovery pointer,
+            // before reducing the number of recent verbatim tool groups.
+            let plan = planner.plan(keep_recent).with_capped_evidence(overflow_dir);
+            if plan.folded_groups() == 0 {
+                continue;
+            }
+            // A plan must net a strict decrease; drop it otherwise and keep tightening
+            // keep_recent to guard against livelock where the group count changes but
+            // the char count does not.
+            let plan_total = budget.messages_chars(plan.messages());
+            if plan_total >= base_total {
+                continue;
+            }
+            deepest_reducing_keep = Some(keep_recent);
+            let plan_fits = plan_total <= max_chars;
+            let floor_safe = plan_fits
+                && protected_tail_message_chars_with_budget(plan.messages(), keep_recent, budget)
+                    >= MIN_PROTECTED_TAIL_CHARS;
+            if plan_fits && fitting_keep.is_none() {
                 fitting_keep = Some(keep_recent);
             }
+            last_reducing_plan = Some((keep_recent, plan));
+            if floor_safe {
+                floor_safe_fitting_keep = Some(keep_recent);
+                break;
+            }
         }
-        last_reducing_plan = Some((keep_recent, plan));
-        if floor_safe {
-            floor_safe_fitting_keep = Some(keep_recent);
-            break;
-        }
-    }
-    let chosen = floor_safe_fitting_keep
-        .or(fitting_keep)
-        .or(deepest_reducing_keep);
-    let mut made_progress = false;
-    if let Some(keep_recent) = chosen {
+        let chosen = floor_safe_fitting_keep
+            .or(fitting_keep)
+            .or(deepest_reducing_keep);
         // Reuse the remembered plan when it was built for the chosen window;
         // the only case it is not (a first fitting window superseded by later
         // reducing windows) falls back to the single re-plan, which produces a
         // byte-identical plan because the messages have not changed since the
         // selection loop ran.
-        let plan = match last_reducing_plan.take() {
+        chosen.map(|keep_recent| match last_reducing_plan.take() {
             Some((window, plan)) if window == keep_recent => plan,
             _ => {
-                plan_early_tool_groups_with_budget(
-                    messages,
-                    keep_recent,
-                    overflow_dir,
-                    protected_tool_call_ids,
-                    budget,
-                )
-                .with_capped_evidence(overflow_dir)
+                let plan = match planner.as_mut() {
+                    Some(planner) => planner.plan(keep_recent),
+                    None => ToolGroupFoldPlanner::new(
+                        messages,
+                        overflow_dir,
+                        protected_tool_call_ids,
+                        budget,
+                    )
+                    .plan(keep_recent),
+                };
+                plan.with_capped_evidence(overflow_dir)
             }
-        };
+        })
+    };
+    let mut made_progress = false;
+    if let Some(plan) = chosen_plan {
         if plan.folded_groups() > 0
             && budget.messages_chars(plan.messages()) < base_total
             && plan.commit()
@@ -158,7 +161,12 @@ pub(in crate::ai) fn trim_removable_messages_batch(
     max_chars: usize,
     overflow_dir: Option<&Path>,
 ) -> bool {
-    trim_removable_messages_batch_with_budget(messages, max_chars, overflow_dir, CharBudget::Payload)
+    trim_removable_messages_batch_with_budget(
+        messages,
+        max_chars,
+        overflow_dir,
+        CharBudget::Payload,
+    )
 }
 
 pub(in crate::ai) fn trim_removable_messages_batch_with_budget(

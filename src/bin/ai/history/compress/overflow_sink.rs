@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -18,17 +19,25 @@ use super::{
 #[derive(Clone)]
 pub(super) struct PlannedArchiveWrite {
     path: PathBuf,
-    content: String,
+    content: Arc<str>,
 }
 
 impl PlannedArchiveWrite {
     pub(super) fn new(path: PathBuf, content: String) -> Self {
-        Self { path, content }
+        Self {
+            path,
+            content: content.into(),
+        }
     }
 
     #[cfg(test)]
     pub(super) fn content(&self) -> &str {
         &self.content
+    }
+
+    #[cfg(test)]
+    pub(super) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Publish the synced bytes or reuse an existing exact copy. Leave a
