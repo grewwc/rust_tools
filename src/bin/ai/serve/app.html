@@ -16821,6 +16821,9 @@ async function loadHistory(prefetched, canCommit = () => true) {
   const forSession = prefetched?.sessionId ?? sessionId;
   const base = executionBase();
   if (forSession !== sessionId || !canCommit()) return;
+  // A rewind conceals the old tail before its request settles. Do not let a
+  // concurrent history poll render the pre-rewind rows back into the transcript.
+  if (typeof rewindPendingFor === "function" && rewindPendingFor(forSession, base)) return;
   ensureTranscriptOwner(forSession, base);
   if (typeof beginTranscriptScroll === "function"
       && (!transcriptScrollState || transcriptScrollState.sessionId !== forSession)) beginTranscriptScroll(forSession);
@@ -17636,22 +17639,107 @@ function retireRewoundView(sid, base, live, eventController, staleBoxAtStart) {
   if (eventController && eventSession === sid && eventAbort === eventController) abortEvents();
   if (staleBoxAtStart && staleSession === sid && staleBox === staleBoxAtStart) stopStaleFollow();
 }
+// A pending rewind owns only the transcript tail that was mounted at confirmation.
+// Hiding instead of detaching lets a failed request restore the exact live view,
+// while the owner key keeps a response from touching another session or server.
+var rewindPendingViews = new Map();
+function rewindViewKey(sid, base) { return base + "\n" + sid; }
+function rewindPendingFor(sid, base) { return rewindPendingViews.get(rewindViewKey(sid, base)); }
+function rejectOverlappingRewind(sid, base) {
+  if (!rewindPendingFor(sid, base)) return false;
+  note("rewind already pending for this session", { visible: true });
+  return true;
+}
+function clearRewoundView(pending) {
+  const key = rewindViewKey(pending.sid, pending.base);
+  if (rewindPendingViews.get(key) === pending) rewindPendingViews.delete(key);
+}
+function concealRewoundView(sid, base, index, epoch, live, inputs) {
+  const pending = { sid, base, index, epoch, root: null, rows: [] };
+  rewindPendingViews.set(rewindViewKey(sid, base), pending);
+  if (sid !== sessionId || base !== executionBase() || epoch !== runEpoch) return pending;
+  const root = $("msgs"), owner = root?._transcriptOwner;
+  if (!root || owner && (owner.sessionId !== sid || owner.base !== base)) return pending;
+  pending.root = root;
+  if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).restore();
+  const children = Array.from(root.children);
+  const hasCanonicalIndex = (node, exact) => {
+    const value = Number(node.dataset?.canonicalIndex);
+    if (Number.isFinite(value) && (exact ? value === index : value >= index)) return true;
+    return Array.from(node.children || []).some((child) => hasCanonicalIndex(child, exact));
+  };
+  let start = children.findIndex((row) => hasCanonicalIndex(row, true));
+  if (start < 0) start = children.findIndex((row) => hasCanonicalIndex(row, false));
+  const affected = new Set(start < 0 ? [] : children.slice(start));
+  const include = (node) => {
+    if (!node) return;
+    while (node.parentNode && node.parentNode !== root) node = node.parentNode;
+    if (node.parentNode === root) affected.add(node);
+  };
+  include(live?.box);
+  for (const input of inputs) include(input.row);
+  for (const row of affected) {
+    const style = row.style;
+    const display = style?.getPropertyValue ? style.getPropertyValue("display") : style?.display || "";
+    const displayPriority = style?.getPropertyPriority ? style.getPropertyPriority("display") : "";
+    pending.rows.push({ row, hidden: row.hidden, display, displayPriority });
+    row.hidden = true;
+    // `.turn` and `.user-msg-row` set display in the stylesheet; an inline
+    // important declaration is needed to conceal those rows in a real browser.
+    if (typeof style?.setProperty === "function") style.setProperty("display", "none", "important");
+    else if (style) style.display = "none";
+  }
+  // Invalidate a fetch that captured the old canonical tail before this mask.
+  historyLoadSeq++;
+  return pending;
+}
+function restoreRewoundView(pending) {
+  // A newer send changes the epoch, not ownership of the rows captured here.
+  // The pending identity and session/base/root guards still isolate late responses.
+  if (!pending?.root || rewindPendingViews.get(rewindViewKey(pending.sid, pending.base)) !== pending
+      || pending.sid !== sessionId || pending.base !== executionBase()
+      || $("msgs") !== pending.root) return;
+  const owner = pending.root._transcriptOwner;
+  if (owner && (owner.sessionId !== pending.sid || owner.base !== pending.base)) return;
+  for (const { row, hidden, display, displayPriority } of pending.rows) {
+    row.hidden = hidden;
+    const style = row.style;
+    if (!style) continue;
+    if (display) {
+      if (typeof style.setProperty === "function") style.setProperty("display", display, displayPriority);
+      else style.display = display;
+    } else if (typeof style.removeProperty === "function") style.removeProperty("display");
+    else style.display = "";
+  }
+  if (typeof executionGroupsFor === "function") executionGroupsFor(pending.root, true).sync();
+}
 async function rewindTo(index, preview, targetSession = sessionId) {
   const targetBase = executionBase(), targetInputsMap = pendingUserInputs;
+  const targetWasCurrent = targetSession === sessionId;
+  if (rejectOverlappingRewind(targetSession, targetBase)) return;
   const targetInputs = new Set(targetInputsMap.get(targetSession) || []);
   const targetLive = executionState(targetSession, targetBase).liveEntry;
   const targetEvent = eventAbort, targetStale = staleBox, targetEpoch = runEpoch;
   const short = preview.length > 80 ? preview.slice(0, 79) + "…" : preview;
   if (!(await askRewind(short))) return;
-  if (targetBase !== executionBase()) return;
+  // Confirmation is non-modal on desktop; a new send or session selection may
+  // have moved the conversation while it was open. Background targets remain
+  // valid, but a confirmation opened in the current session belongs to that session.
+  if (targetBase !== executionBase() || targetEpoch !== runEpoch
+      || (targetWasCurrent && targetSession !== sessionId)) return;
+  if (rejectOverlappingRewind(targetSession, targetBase)) return;
+  const pending = concealRewoundView(targetSession, targetBase, index, targetEpoch, targetLive, targetInputs);
   // The server stops any turn still running for this session before it
   // truncates, so the response can trail the click; keep the status line
   // showing the request instead of leaving the button apparently dead.
   note("正在撤回…", { visible: true });
+  let res, accepted = false;
   try {
-    const res = await (await api("/sessions/" + targetSession + "/rewind", {
+    res = await (await api("/sessions/" + targetSession + "/rewind", {
       method: "POST", body: JSON.stringify({ message_index: index }),
     })).json();
+    accepted = true;
+    clearRewoundView(pending);
     const retireInputs = (inputs) => {
       const current = inputs.get(targetSession) || [];
       for (const input of targetInputs) {
@@ -17667,14 +17755,36 @@ async function rewindTo(index, preview, targetSession = sessionId) {
     if (pendingUserInputs !== targetInputsMap) retireInputs(pendingUserInputs);
     retireRewoundView(targetSession, targetBase, targetLive, targetEvent, targetStale);
     if (targetBase !== executionBase()) return;
-    await loadSessions();
-    if (sessionId !== targetSession) { note("rewound the background session"); return; }
+    if (sessionId !== targetSession) {
+      void loadSessions();
+      note("rewound the background session");
+      return;
+    }
+    // The transcript is the user-visible commit; the session list can follow.
+    // Concealed rows stay hidden if this refresh fails and its retry is pending.
     await loadHistory();
+    void loadSessions();
     if (sessionId === targetSession && targetBase === executionBase() && targetEpoch === runEpoch) {
       addMsg("ok", "rewound: removed " + res.removed + " message(s).", "asst");
     }
   } catch (e) {
-    if (sessionId === targetSession && targetBase === executionBase()) addMsg("err", "rewind failed: " + e.message, "asst err");
+    if (!accepted && sessionId === targetSession && targetBase === executionBase()) {
+      // Only the active owner may restore rows; a newer pending rewind keeps
+      // both its mask and history suppression intact.
+      restoreRewoundView(pending);
+      clearRewoundView(pending);
+      // A response can be lost after the server truncated. Reconcile after the
+      // optimistic restore, without reviving a newer live turn.
+      try { await loadHistory(); } catch (_) {}
+    } else {
+      clearRewoundView(pending);
+    }
+    if (sessionId === targetSession && targetBase === executionBase()
+        && (!accepted || targetEpoch === runEpoch)) {
+      // A failed POST still concerns this session after a newer send. Keep the
+      // epoch guard for a post-success history error, but not for this failure.
+      addMsg("err", (accepted ? "history failed: " : "rewind failed: ") + e.message, "asst err");
+    }
   }
 }
 

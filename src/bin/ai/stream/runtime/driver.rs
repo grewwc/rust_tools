@@ -62,44 +62,133 @@ pub(super) fn collected_tool_call_matches(
     }
 }
 
-/// Return the character count of a verbatim repetition loop at the text tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DegenerateRepetition {
+    pub(super) pattern_chars: usize,
+    pub(super) repeats: usize,
+}
+
+impl DegenerateRepetition {
+    pub(super) fn suffix_chars(self) -> usize {
+        self.pattern_chars.saturating_mul(self.repeats)
+    }
+}
+
+/// Detect a verbatim repetition loop at the text tail and return both the pattern
+/// width and the number of consecutive copies in the full repeated suffix.
 /// Only fragments with enough alphanumeric content count, excluding separator
-/// lines and Markdown punctuation. The bounded tail scan keeps per-chunk work
-/// independent of the full response length; callers can strip the returned tail
-/// before retrying or finalizing partial output.
+/// lines and Markdown punctuation. The bounded tail scan finds the pattern in
+/// constant time; only a real match walks backward to measure the whole run.
+pub(super) fn degenerate_repetition_tail(text: &str) -> Option<DegenerateRepetition> {
+    const TAIL_CHARS: usize = MAX_REASONING_REPEAT_CHARS * REASONING_REPEAT_COUNT;
+
+    // This guard runs after every streamed fragment, so keep the common ASCII
+    // path allocation-free: the trailing bytes are the trailing characters
+    // whenever they are all ASCII.
+    let tail = if text.len() > TAIL_CHARS {
+        &text.as_bytes()[text.len() - TAIL_CHARS..]
+    } else {
+        text.as_bytes()
+    };
+    if tail.is_ascii() {
+        let pattern_len =
+            degenerate_repetition_pattern_len_in(tail, |byte: u8| byte.is_ascii_alphanumeric())?;
+        let bytes = text.as_bytes();
+        let pattern = &bytes[bytes.len() - pattern_len..];
+        let mut pos = bytes.len();
+        let mut repeats = 0;
+        while pos >= pattern_len && &bytes[pos - pattern_len..pos] == pattern {
+            pos -= pattern_len;
+            repeats += 1;
+        }
+        return Some(DegenerateRepetition {
+            pattern_chars: pattern_len,
+            repeats,
+        });
+    }
+    degenerate_repetition_strip_len_unicode(text)
+}
+
+/// Return the character count of the entire repeated suffix at the text tail.
+/// Callers that only need a boolean can use [`has_degenerate_repetition`].
 pub(super) fn degenerate_repetition_strip_len(text: &str) -> Option<usize> {
-    let mut chars = text
-        .chars()
-        .rev()
-        .take(MAX_REASONING_REPEAT_CHARS * REASONING_REPEAT_COUNT)
-        .collect::<Vec<_>>();
-    chars.reverse();
+    degenerate_repetition_tail(text).map(DegenerateRepetition::suffix_chars)
+}
+
+fn degenerate_repetition_strip_len_unicode(text: &str) -> Option<DegenerateRepetition> {
+    const TAIL_CHARS: usize = MAX_REASONING_REPEAT_CHARS * REASONING_REPEAT_COUNT;
+    let mut tail = ['\0'; TAIL_CHARS];
+    let mut len = 0;
+    for ch in text.chars().rev().take(TAIL_CHARS) {
+        tail[TAIL_CHARS - 1 - len] = ch;
+        len += 1;
+    }
+    let tail = &tail[TAIL_CHARS - len..];
+    let pattern_len = degenerate_repetition_pattern_len_in(tail, char::is_alphanumeric)?;
+    let pattern: Vec<char> = tail[len - pattern_len..].iter().rev().copied().collect();
+    let mut matched = 0;
+    let mut repeats = 0;
+    for ch in text.chars().rev() {
+        if ch == pattern[matched] {
+            matched += 1;
+            if matched == pattern_len {
+                matched = 0;
+                repeats += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(DegenerateRepetition {
+        pattern_chars: pattern_len,
+        repeats,
+    })
+}
+
+fn degenerate_repetition_pattern_len_in<T: Copy + PartialEq + Into<char>>(
+    chars: &[T],
+    mut is_alphanumeric: impl FnMut(T) -> bool,
+) -> Option<usize> {
     let max_pattern_len = (chars.len() / REASONING_REPEAT_COUNT).min(MAX_REASONING_REPEAT_CHARS);
     if max_pattern_len < MIN_REASONING_REPEAT_CHARS {
         return None;
     }
 
+    let last = chars[chars.len() - 1];
     for pattern_len in MIN_REASONING_REPEAT_CHARS..=max_pattern_len {
+        // Three identical copies share the same final element. Reject almost
+        // every candidate with two element checks before comparing full slices.
+        if chars[chars.len() - 1 - pattern_len] != last
+            || chars[chars.len() - 1 - pattern_len * 2] != last
+        {
+            continue;
+        }
         let repeated_len = pattern_len * REASONING_REPEAT_COUNT;
         let repeated = &chars[chars.len() - repeated_len..];
         let pattern = &repeated[..pattern_len];
         // Compare equality first: the alphanumeric scan visits every char of every candidate
         // pattern, while a non-repeating tail usually diverges on the first compared char.
-        if repeated[pattern_len..pattern_len * 2] != *pattern
-            || repeated[pattern_len * 2..] != *pattern
+        if &repeated[pattern_len..pattern_len * 2] != pattern
+            || &repeated[pattern_len * 2..] != pattern
         {
             continue;
         }
-        if pattern.iter().filter(|ch| ch.is_alphanumeric()).count() < MIN_REASONING_REPEAT_CHARS / 2
+        if pattern.iter().filter(|&&ch| is_alphanumeric(ch)).count()
+            < MIN_REASONING_REPEAT_CHARS / 2
         {
             continue;
         }
-        if is_fold_placeholder_repeat_pattern(pattern) {
+        if is_fold_placeholder_repeat_chars(pattern) {
             continue;
         }
-        return Some(repeated_len);
+        return Some(pattern_len);
     }
     None
+}
+
+fn is_fold_placeholder_repeat_chars<T: Copy + Into<char>>(pattern: &[T]) -> bool {
+    let chars = pattern.iter().map(|&ch| ch.into()).collect::<Vec<char>>();
+    is_fold_placeholder_repeat_pattern(&chars)
 }
 
 pub(super) fn is_fold_placeholder_repeat_pattern(pattern: &[char]) -> bool {

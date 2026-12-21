@@ -154,13 +154,6 @@ pub(in crate::ai) fn keep_recent_user_turns_when_trimming_with_budget(
 /// low-budget target must adopt the sub-48K three-turn protection policy from the
 /// start; otherwise the third-most-recent user turn may already have been deleted
 /// before the total crosses 48K.
-pub(in crate::ai) fn keep_recent_user_turns_for_batch(
-    messages: &[Message],
-    budget: usize,
-) -> usize {
-    keep_recent_user_turns_for_batch_with_budget(messages, budget, CharBudget::Payload)
-}
-
 pub(in crate::ai) fn keep_recent_user_turns_for_batch_with_budget(
     messages: &[Message],
     budget: usize,

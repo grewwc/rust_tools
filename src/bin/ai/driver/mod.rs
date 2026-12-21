@@ -49,7 +49,6 @@ mod audit_recovery;
 mod auto_talk;
 mod background_dispatch;
 pub mod commands;
-#[cfg(all(feature = "serve", unix))]
 pub mod decision_log;
 pub(crate) mod discuss;
 mod distilled_recall;

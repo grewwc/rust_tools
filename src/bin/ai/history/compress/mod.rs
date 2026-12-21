@@ -305,15 +305,6 @@ pub(in crate::ai) fn billed_persisted_reasoning_replay_chars(message: &Message) 
     BillableCounts::text(reasoning).chars()
 }
 
-pub(in crate::ai) fn messages_billed_persisted_reasoning_replay_chars(
-    messages: &[Message],
-) -> usize {
-    messages
-        .iter()
-        .map(billed_persisted_reasoning_replay_chars)
-        .sum()
-}
-
 /// Billable chars that remain in the history budget after removing the
 /// untrimmable persisted reasoning replay overhead.
 pub(in crate::ai) fn message_history_budget_chars(message: &Message) -> usize {

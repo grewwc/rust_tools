@@ -389,8 +389,20 @@ function replayHarness(options) {
   const live = streamHarness(options), { context, storage } = live;
   function node() {
     let text = "", markup = "";
+    const style = {
+      display: "", displayPriority: "",
+      getPropertyValue(name) { return name === "display" ? this.display : ""; },
+      getPropertyPriority(name) { return name === "display" ? this.displayPriority : ""; },
+      setProperty(name, value, priority = "") {
+        if (name === "display") { this.display = String(value); this.displayPriority = priority; }
+      },
+      removeProperty(name) {
+        if (name !== "display") return "";
+        const value = this.display; this.display = ""; this.displayPriority = ""; return value;
+      },
+    };
     const item = {
-      children: [], dataset: {}, hidden: false, scrollTop: 0, className: "", classList: {
+      children: [], dataset: {}, hidden: false, scrollTop: 0, style, className: "", classList: {
         add(name) { if (!this.contains(name)) item.className = (item.className + " " + name).trim(); },
         remove(name) { item.className = item.className.split(/\s+/).filter((part) => part !== name).join(" "); },
         contains(name) { return item.className.split(/\s+/).includes(name); },
@@ -832,6 +844,24 @@ function sessionIsolationHarness(messages, phone) {
   return { ...h, newButton, prompt };
 }
 
+function visibleTranscriptText(root) {
+  const text = [];
+  const visit = (node) => {
+    const display = node.style?.getPropertyValue ? node.style.getPropertyValue("display") : node.style?.display;
+    if (node.hidden || display === "none") return;
+    if (!node.children?.length) { text.push(node.textContent || ""); return; }
+    for (const child of node.children) visit(child);
+  };
+  visit(root);
+  return text.join("\n");
+}
+
+function assertTranscriptVisibility(root, visible = [], concealed = []) {
+  const text = visibleTranscriptText(root);
+  for (const expected of visible) assert.ok(text.includes(expected), `expected visible transcript row: ${expected}`);
+  for (const expected of concealed) assert.ok(!text.includes(expected), `expected concealed transcript row: ${expected}`);
+}
+
 test("live command output renders plain rows and suppresses only its empty trailing bubble", () => {
   const h = streamHarness();
   const first = "Skills selected for next turn: s1\n/task status\n<b>not markup</b>";
@@ -1099,10 +1129,391 @@ for (const phone of [false, true]) {
     await c.rewindTo(2, "rewind here");
     assert.equal(c.turns.has("s"), false, "the rewound turn must stop being live");
     assert.equal(box.parentNode, null, "the erased turn's box must not be re-attached");
-    assert.doesNotMatch(h.root.textContent, /erased answer|unfinished feed trace/);
-    assert.match(h.root.textContent, /kept answer/);
+    assertTranscriptVisibility(h.root, ["kept answer"], ["rewind here", "erased answer", "unfinished feed trace"]);
     assert.deepEqual(notices, [["ok", "rewound: removed 3 message(s).", "asst"]]);
     assert.equal(c.pendingUserInputs.has("s"), false);
+  });
+
+  test(`rewind conceals the target tail before the response arrives (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "tool", content: "erased tool row" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    const box = c.document.createElement("div");
+    box.className = "turn";
+    fixtureFold(() => c.document.createElement("div"), "thinking", "unfinished feed trace", box);
+    h.root.appendChild(box);
+    const input = { row: c.document.createElement("div"), prompt: "rewind here", minIndex: 2, settled: true };
+    input.row.className = "msg user pending";
+    input.row.textContent = "pending rewind input";
+    h.root.appendChild(input.row);
+    c.pendingUserInputs.set("s", [input]);
+    c.turns.set("s", { box, userInput: input, lastEventAt: Date.now() });
+    c.removeDisplayedNode = (node) => node.remove();
+    c.revokePreviews = () => {};
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    let finish;
+    c.api = (url) => {
+      if (url.endsWith("/rewind")) return new Promise((resolve) => {
+        finish = () => resolve({ json: async () => ({ removed: 3 }) });
+      });
+      assert.match(url, /\/history\?limit=/);
+      const kept = messages.slice(0, 2);
+      return Promise.resolve({ headers: { get: () => String(kept.length) }, json: async () => kept });
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.ok(finish, "the rewind request is still pending");
+    const targetRow = h.root.children.find((row) => row.textContent.includes("rewind here"));
+    assert.ok(targetRow, "the target row is mounted before concealment");
+    for (const row of [targetRow, box, input.row]) {
+      assert.equal(row.hidden, true, "the row is hidden while the request is pending");
+      assert.equal(row.style.getPropertyValue("display"), "none", "inline display wins the transcript CSS");
+      assert.equal(row.style.getPropertyPriority("display"), "important");
+    }
+    assertTranscriptVisibility(h.root, ["kept answer"],
+      ["rewind here", "erased tool row", "erased answer", "unfinished feed trace", "pending rewind input"]);
+    finish();
+    await rewinding;
+    assertTranscriptVisibility(h.root, ["kept answer"],
+      ["rewind here", "erased tool row", "erased answer", "unfinished feed trace", "pending rewind input"]);
+    assert.equal(input.row.parentNode, null, "a successful rewind retires the pending input row");
+    assert.equal(c.pendingUserInputs.has("s"), false);
+    assert.equal(c.turns.has("s"), false);
+  });
+
+  test(`rewind reconciles history before a slow session refresh (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    c.askRewind = async () => true;
+    let releaseSessions, sessionsStarted = false, historyReads = 0;
+    c.loadSessions = () => {
+      sessionsStarted = true;
+      return new Promise((resolve) => { releaseSessions = resolve; });
+    };
+    c.api = async (url) => {
+      if (url.endsWith("/rewind")) return { json: async () => ({ removed: 2 }) };
+      assert.match(url, /\/history\?limit=/);
+      historyReads++;
+      const kept = messages.slice(0, 2);
+      return { headers: { get: () => String(kept.length) }, json: async () => kept };
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    let completed = false;
+    const rewinding = c.rewindTo(2, "rewind here").then(() => { completed = true; });
+    for (let i = 0; i < 8 && !completed; i++) await h.settle();
+    assert.equal(historyReads, 1, "canonical history is refreshed before the session list");
+    assert.equal(sessionsStarted, true, "the nonessential session refresh starts after history");
+    assert.equal(completed, true, "rewind completion does not wait for the session list");
+    assertTranscriptVisibility(h.root, ["kept answer"], ["rewind here", "erased answer"]);
+    releaseSessions();
+    await rewinding;
+  });
+
+  test(`failed rewind restores the concealed transcript and reloads history (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    const box = c.document.createElement("div");
+    box.className = "turn";
+    fixtureFold(() => c.document.createElement("div"), "thinking", "unfinished feed trace", box);
+    h.root.appendChild(box);
+    const input = { row: c.document.createElement("div"), prompt: "pending draft", minIndex: 2, settled: true };
+    input.row.className = "msg user pending";
+    input.row.textContent = "pending rewind input";
+    h.root.appendChild(input.row);
+    const styledRow = c.document.createElement("div");
+    styledRow.className = "turn";
+    styledRow.textContent = "styled tail";
+    styledRow.hidden = true;
+    styledRow.style.setProperty("display", "flex", "important");
+    h.root.appendChild(styledRow);
+    c.pendingUserInputs.set("s", [input]);
+    const entry = { box, userInput: input, lastEventAt: Date.now() };
+    c.turns.set("s", entry);
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    let rejectRewind, historyReads = 0;
+    c.api = (url) => {
+      if (url.endsWith("/rewind")) return new Promise((_, reject) => { rejectRewind = reject; });
+      assert.match(url, /\/history\?limit=/);
+      historyReads++;
+      return Promise.resolve({ headers: { get: () => String(messages.length) }, json: async () => messages });
+    };
+    const notices = [];
+    c.addMsg = (role, text, cls) => { notices.push([role, text, cls]); };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.equal(input.row.hidden, true, "the mounted pending input is concealed");
+    assert.equal(input.row.style.getPropertyValue("display"), "none");
+    assert.equal(styledRow.style.getPropertyValue("display"), "none");
+    assertTranscriptVisibility(h.root, ["kept answer"],
+      ["rewind here", "erased answer", "unfinished feed trace", "pending rewind input"]);
+    rejectRewind(new Error("network down"));
+    await rewinding;
+    assert.equal(historyReads, 1, "failure reloads the canonical transcript");
+    assertTranscriptVisibility(h.root,
+      ["kept answer", "rewind here", "erased answer", "unfinished feed trace", "pending rewind input"]);
+    assert.equal(input.row.parentNode, h.root, "a failed rewind restores the pending input row");
+    assert.equal(input.row.hidden, false);
+    assert.equal(input.row.style.getPropertyValue("display"), "");
+    assert.equal(input.row.style.getPropertyPriority("display"), "");
+    assert.equal(styledRow.hidden, true, "the original non-default hidden state is restored");
+    assert.equal(styledRow.style.getPropertyValue("display"), "flex");
+    assert.equal(styledRow.style.getPropertyPriority("display"), "important");
+    assert.equal(c.turns.get("s"), entry, "a failed rewind keeps the original live turn");
+    assert.equal(box.parentNode, h.root);
+    assert.deepEqual(notices, [["err", "rewind failed: network down", "asst err"]]);
+  });
+
+  test(`failed rewind restores its rows after a newer send (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    const targetRow = h.root.children.find((row) => row.textContent.includes("rewind here"));
+    const answerRow = h.root.children.find((row) => row.textContent.includes("erased answer"));
+    assert.ok(targetRow && answerRow, "the saved tail is mounted before the rewind");
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    let rejectRewind, historyReads = 0;
+    c.api = (url) => {
+      if (url.endsWith("/rewind")) return new Promise((_, reject) => { rejectRewind = reject; });
+      assert.match(url, /\/history\?limit=/);
+      historyReads++;
+      return Promise.resolve({ headers: { get: () => String(messages.length) }, json: async () => messages });
+    };
+    const notices = [];
+    const addMsg = c.addMsg;
+    c.addMsg = (role, text, cls, parent) => {
+      notices.push([role, text, cls]);
+      return addMsg(role, text, cls, parent);
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.ok(rejectRewind, "the rewind request is still pending");
+    assertTranscriptVisibility(h.root, ["keep this", "kept answer"], ["rewind here", "erased answer"]);
+
+    // Model a new send's later rows and epoch advance; none belong to the
+    // pending rewind's restoration set.
+    const newInput = { row: c.document.createElement("div"), prompt: "new turn prompt", minIndex: 4, settled: false };
+    newInput.row.className = "msg user pending";
+    newInput.row.textContent = "new turn prompt";
+    const newBox = c.document.createElement("div");
+    newBox.className = "turn";
+    const newAnswer = c.document.createElement("div");
+    newAnswer.className = "msg asst md";
+    newAnswer.textContent = "new turn answer";
+    newBox.appendChild(newAnswer);
+    h.root.appendChild(newInput.row);
+    h.root.appendChild(newBox);
+    const newEntry = { box: newBox, userInput: newInput, lastEventAt: Date.now() };
+    c.turns.set("s", newEntry);
+    c.pendingUserInputs.set("s", [newInput]);
+    c.runEpoch++;
+    assertTranscriptVisibility(h.root, ["keep this", "kept answer", "new turn prompt", "new turn answer"],
+      ["rewind here", "erased answer"]);
+
+    rejectRewind(new Error("network down"));
+    await rewinding;
+    assert.equal(historyReads, 1, "failure reloads the canonical transcript");
+    assertTranscriptVisibility(h.root,
+      ["keep this", "kept answer", "rewind here", "erased answer", "new turn prompt", "new turn answer", "rewind failed: network down"]);
+    assert.equal(targetRow.hidden, false, "the original target row is visible again");
+    assert.equal(answerRow.hidden, false, "the original answer row is visible again");
+    assert.equal(targetRow.style.getPropertyValue("display"), "");
+    assert.equal(targetRow.style.getPropertyPriority("display"), "");
+    assert.equal(answerRow.style.getPropertyValue("display"), "");
+    assert.equal(answerRow.style.getPropertyPriority("display"), "");
+    assert.equal(newBox.parentNode, h.root, "the newer turn remains mounted");
+    assert.equal(newInput.row.parentNode, h.root, "the newer input remains mounted");
+    assert.equal(c.turns.get("s"), newEntry, "the newer turn remains live");
+    assert.equal(c.pendingUserInputs.get("s")?.[0], newInput, "the newer input remains pending");
+    assert.deepEqual(notices, [["err", "rewind failed: network down", "asst err"]]);
+  });
+
+  test(`successful rewind stays concealed when history refresh fails (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    const box = c.document.createElement("div");
+    box.className = "turn";
+    fixtureFold(() => c.document.createElement("div"), "thinking", "unfinished feed trace", box);
+    h.root.appendChild(box);
+    const input = { row: c.document.createElement("div"), prompt: "rewind here", minIndex: 2, settled: true };
+    input.row.className = "msg user pending";
+    input.row.textContent = "pending rewind input";
+    h.root.appendChild(input.row);
+    c.pendingUserInputs.set("s", [input]);
+    c.turns.set("s", { box, userInput: input, lastEventAt: Date.now() });
+    c.removeDisplayedNode = (node) => node.remove();
+    c.revokePreviews = () => {};
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    c.api = async (url) => {
+      if (url.endsWith("/rewind")) return { json: async () => ({ removed: 2 }) };
+      assert.match(url, /\/history\?limit=/);
+      throw new Error("history offline");
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    await c.rewindTo(2, "rewind here");
+    assertTranscriptVisibility(h.root, ["kept answer", "history failed: history offline"],
+      ["rewind here", "erased answer", "unfinished feed trace", "pending rewind input"]);
+    assert.equal(input.row.parentNode, null, "success retires the pending input even when history refresh fails");
+    assert.equal(c.pendingUserInputs.has("s"), false);
+    assert.equal(box.parentNode, null, "a failed history refresh cannot reattach the retired live view");
+    assert.equal(c.turns.has("s"), false);
+    c.pauseHistoryRetry("s");
+  });
+
+  test(`overlapping rewind is rejected without restoring the active mask (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    const notes = [], errors = [];
+    c.note = (text) => notes.push(text);
+    c.addMsg = (role, text, cls) => errors.push([role, text, cls]);
+    let rejectFirst, rewindRequests = 0, historyReads = 0;
+    c.api = (url) => {
+      if (url.endsWith("/rewind")) {
+        rewindRequests++;
+        return new Promise((_, reject) => { rejectFirst = reject; });
+      }
+      assert.match(url, /\/history\?limit=/);
+      historyReads++;
+      return Promise.resolve({ headers: { get: () => String(messages.length) }, json: async () => messages });
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const first = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.equal(rewindRequests, 1);
+    const targetRow = h.root.children.find((row) => row.textContent.includes("rewind here"));
+    assert.ok(targetRow);
+    await c.rewindTo(2, "rewind here");
+    assert.equal(rewindRequests, 1, "the second attempt cannot replace the active request");
+    assert.deepEqual(notes, ["正在撤回…", "rewind already pending for this session"]);
+    assert.equal(targetRow.style.getPropertyValue("display"), "none", "the active mask stays concealed");
+    rejectFirst(new Error("first failed"));
+    await first;
+    assert.equal(historyReads, 1, "the failed owner reloads canonical history");
+    assertTranscriptVisibility(h.root, ["kept answer", "rewind here", "erased answer"]);
+    assert.deepEqual(errors, [["err", "rewind failed: first failed", "asst err"]]);
+  });
+
+  test(`rewind aborts when confirmation survives a session switch (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    let confirm, rewindRequests = 0;
+    c.askRewind = () => new Promise((resolve) => { confirm = () => resolve(true); });
+    c.loadSessions = async () => {};
+    c.api = async (url) => {
+      if (url.endsWith("/rewind")) {
+        rewindRequests++;
+        return { json: async () => ({ removed: 2 }) };
+      }
+      assert.match(url, /\/history\?limit=/);
+      const rows = url.includes("/sessions/b/") ? [{ role: "assistant", content: "B answer" }] : messages;
+      return { headers: { get: () => String(rows.length) }, json: async () => rows };
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.ok(confirm, "confirmation is still open");
+    c.switchSession("b", false);
+    await c.loadHistory();
+    assert.equal(c.sessionId, "b");
+    assertTranscriptVisibility(h.root, ["B answer"], ["kept answer", "rewind here", "erased answer"]);
+    confirm();
+    await rewinding;
+    assert.equal(rewindRequests, 0, "a session switch prevents the rewind POST");
+    assertTranscriptVisibility(h.root, ["B answer"], ["kept answer", "rewind here", "erased answer"]);
+    const rowB = h.root.children.find((row) => row.textContent.includes("B answer"));
+    assert.ok(rowB);
+    assert.equal(rowB.hidden, false, "the new session was never concealed");
+    assert.notEqual(rowB.style.getPropertyValue("display"), "none");
+  });
+
+  test(`rewind aborts when the epoch changes during confirmation (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+      { role: "user", content: "rewind here" },
+      { role: "assistant", content: "erased answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    let confirm, rewindRequests = 0;
+    c.askRewind = () => new Promise((resolve) => { confirm = () => resolve(true); });
+    c.loadSessions = async () => {};
+    c.api = async (url) => {
+      if (url.endsWith("/rewind")) {
+        rewindRequests++;
+        return { json: async () => ({ removed: 2 }) };
+      }
+      assert.match(url, /\/history\?limit=/);
+      return { headers: { get: () => String(messages.length) }, json: async () => messages };
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.ok(confirm, "confirmation is still open");
+    c.runEpoch++;
+    confirm();
+    await rewinding;
+    assert.equal(rewindRequests, 0, "an epoch change prevents the rewind POST");
+    assertTranscriptVisibility(h.root, ["kept answer", "rewind here", "erased answer"]);
+    const targetRow = h.root.children.find((row) => row.textContent.includes("rewind here"));
+    assert.equal(targetRow.style.getPropertyValue("display"), "", "the existing transcript was never concealed");
   });
 
   test(`a late rewind response cannot retire a newer turn (phone=${phone})`, async () => {

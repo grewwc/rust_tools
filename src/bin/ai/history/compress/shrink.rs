@@ -139,13 +139,6 @@ pub(in crate::ai) fn fold_noncompressible_tool_groups_to_fit_with_budget(
 /// `keep_recent` groups with matching results - i.e. the structured evidence
 /// kept outside folding under that window size (assistant anchors excluded,
 /// matching what recent_tool_group_message_indices returns).
-pub(in crate::ai) fn protected_tail_message_chars(
-    messages: &[Message],
-    keep_recent: usize,
-) -> usize {
-    protected_tail_message_chars_with_budget(messages, keep_recent, CharBudget::Payload)
-}
-
 pub(in crate::ai) fn protected_tail_message_chars_with_budget(
     messages: &[Message],
     keep_recent: usize,

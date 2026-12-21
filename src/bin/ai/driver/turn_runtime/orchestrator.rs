@@ -134,6 +134,11 @@ const TARGET_RESCAN_HARD_THRESHOLD: u32 = 4;
 /// necessarily triggers within 4 rounds; a legitimate re-read spread across many rounds after
 /// context compression expires the count and never accumulates to the hard threshold.
 const TARGET_RESCAN_WINDOW_ROUNDS: usize = 8;
+/// Redundant-window re-read count window (in rounds): when a target has not produced a redundant
+/// read for more than this many rounds, its count expires on the next redundant read and restarts
+/// from 1. Coverage is retained: only the escalation episode decays, not the evidence used to judge
+/// whether a returned window is redundant.
+const REDUNDANT_READ_WINDOW_ROUNDS: usize = 8;
 /// Redundant-window re-read thresholds. A `read_file` window whose every returned complete line
 /// matches the earlier content fingerprints cannot add information. Changed overlapping content,
 /// paging (advancing windows), and reading a new target never count. The 3rd redundant
@@ -678,9 +683,11 @@ struct ProgressLedger {
     /// Per-target complete line content fingerprints from actual `read_file` results. A changed
     /// overlapping line invalidates the entire target's old coverage before recording new lines.
     read_coverage: FxHashMap<String, FxHashMap<usize, [u8; 32]>>,
-    /// Per-target count of redundant window re-reads in this turn. Unlike `consecutive_no_progress`
-    /// it is not reset by new bytes from other windows; a direct edit or changed overlap clears it.
-    redundant_read_counts: FxHashMap<String, u32>,
+    /// Per-target redundant window re-read counts and the iteration of the last billed read. Unlike
+    /// `consecutive_no_progress`, counts are not reset by new bytes from other windows or new targets;
+    /// a direct edit or changed overlap clears them. A count expires lazily when the next redundant
+    /// read is more than REDUNDANT_READ_WINDOW_ROUNDS rounds after the last billed read.
+    redundant_read_counts: FxHashMap<String, (u32, usize)>,
     /// Targets that already received the redundant-read advisory.
     redundant_read_note_targets: FxHashSet<String>,
 }
@@ -763,6 +770,7 @@ impl ProgressLedger {
             return ToolLoopSignal::None;
         }
         let mut signal = ToolLoopSignal::None;
+        let mut billed_targets = FxHashSet::default();
         for window in extract_round_read_windows(messages) {
             let coverage = self.read_coverage.entry(window.target.clone()).or_default();
             let content_changed =
@@ -804,20 +812,32 @@ impl ProgressLedger {
             if window.has_partial_line || iteration <= free_explore_rounds {
                 continue;
             }
-            let reads = self
+            // Multiple covered windows for one target in a single round are one redundant-read
+            // episode. Later windows still participate in coverage and content-change checks above.
+            if !billed_targets.insert(window.target.clone()) {
+                continue;
+            }
+            let entry = self
                 .redundant_read_counts
                 .entry(window.target.clone())
-                .or_insert(0);
-            *reads += 1;
-            if *reads >= REDUNDANT_READ_HARD_THRESHOLD {
-                return ToolLoopSignal::RedundantReadHard(window.target, *reads);
+                .or_insert((0, iteration));
+            if iteration.saturating_sub(entry.1) > REDUNDANT_READ_WINDOW_ROUNDS {
+                entry.0 = 0;
+                // A fresh episode must receive its own soft notice before escalating to hard-stop.
+                self.redundant_read_note_targets.remove(&window.target);
             }
-            if *reads >= REDUNDANT_READ_SOFT_THRESHOLD
+            entry.0 += 1;
+            entry.1 = iteration;
+            let reads = entry.0;
+            if reads >= REDUNDANT_READ_HARD_THRESHOLD {
+                return ToolLoopSignal::RedundantReadHard(window.target, reads);
+            }
+            if reads >= REDUNDANT_READ_SOFT_THRESHOLD
                 && self
                     .redundant_read_note_targets
                     .insert(window.target.clone())
             {
-                signal = ToolLoopSignal::RedundantRead(window.target, *reads);
+                signal = ToolLoopSignal::RedundantRead(window.target, reads);
             }
         }
         signal

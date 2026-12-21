@@ -377,17 +377,6 @@ pub(super) fn plugin_skill_roots() -> Vec<(String, PathBuf)> {
     roots
 }
 
-pub(super) fn plugin_agent_roots() -> Vec<(String, PathBuf)> {
-    let mut roots = Vec::new();
-    for plugin in enabled_plugins() {
-        let InstalledPlugin {
-            name, agents_roots, ..
-        } = plugin;
-        roots.extend(agents_roots.into_iter().map(|root| (name.clone(), root)));
-    }
-    roots
-}
-
 pub(super) fn plugin_mcp_files() -> Vec<(String, PathBuf)> {
     let mut files = Vec::new();
     for plugin in enabled_plugins() {
@@ -1177,7 +1166,9 @@ struct MarketplaceEntry {
 #[serde(untagged)]
 enum MarketplaceSource {
     Path(String),
-    Object(serde_json::Value),
+    /// The payload exists only so untagged deserialization accepts object-shaped
+    /// sources and routes them to the explicit unsupported-source error.
+    Object(#[allow(dead_code)] serde_json::Value),
 }
 
 #[cfg(test)]

@@ -308,10 +308,6 @@ pub(super) fn tokenize_shell_words_for_coarse(command: &str) -> Vec<String> {
     tokens
 }
 
-pub(super) fn coarse_shell_segment_signature(segment: &str) -> Option<String> {
-    coarse_shell_segment_signature_with(segment, true)
-}
-
 fn coarse_shell_segment_signature_with(
     segment: &str,
     include_search_patterns: bool,
@@ -349,10 +345,6 @@ pub(super) fn normalize_ls_segment(tokens: &[String]) -> String {
         paths.push(".".to_string());
     }
     format!("ls:{}", paths.join(","))
-}
-
-pub(super) fn normalize_search_segment(program: &str, tokens: &[String]) -> String {
-    normalize_search_segment_with(program, tokens, true)
 }
 
 #[derive(Clone, Copy)]

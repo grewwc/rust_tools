@@ -1175,3 +1175,541 @@ fn reasoning_text_delta_contributes_activity_tokens() {
     // 13 ASCII chars * 250 millitokens per char (4 chars/token).
     assert_eq!(state.content.reasoning_activity_milli_tokens(), 13 * 250);
 }
+
+#[test]
+fn split_bare_checkpoint_repetition_waits_for_closing_tag() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    let first = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{phrase}{phrase}")}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &first,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+
+    let second = serde_json::json!({
+        "choices": [{"delta": {"content": phrase}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &second,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.finish_reason_value.is_none());
+
+    let closing = serde_json::json!({
+        "choices": [{"delta": {"content": "</context_checkpoint>"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &closing,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.finish_reason_value.is_none());
+    assert!(state.content.assistant_text.is_empty());
+    assert!(state.content.hidden_meta.contains(&phrase.repeat(3)));
+}
+
+#[test]
+fn four_repeated_checkpoint_records_wait_for_later_closing_tag() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    let first = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{phrase}{phrase}{phrase}{phrase}")}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &first,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+
+    let partial_close = serde_json::json!({
+        "choices": [{"delta": {"content": "</context_check"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &partial_close,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+
+    let closing = serde_json::json!({
+        "choices": [{"delta": {"content": "point>"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &closing,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.assistant_text.is_empty());
+    assert!(state.content.hidden_meta.contains(&phrase.repeat(4)));
+}
+
+#[test]
+fn fifth_repeated_record_with_partial_closing_tag_does_not_stop() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    let records = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{}", phrase.repeat(4))}}]
+    })
+    .to_string();
+    assert!(
+        !process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &records,
+        )
+        .unwrap()
+        .should_stop
+    );
+
+    let fifth_and_partial_close = serde_json::json!({
+        "choices": [{"delta": {"content": format!("{phrase}</context_check")}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &fifth_and_partial_close,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+
+    let rest = serde_json::json!({
+        "choices": [{"delta": {"content": "point>"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &rest,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.hidden_meta.contains(&phrase.repeat(5)));
+}
+
+#[test]
+fn repeated_checkpoint_records_keep_a_later_distinct_conclusion() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    let records = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{phrase}{phrase}{phrase}{phrase}")}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &records,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+
+    let conclusion = serde_json::json!({
+        "choices": [{"delta": {"content": "健康检查通过"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &conclusion,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+
+    let closing = serde_json::json!({
+        "choices": [{"delta": {"content": "</context_checkpoint>"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &closing,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.assistant_text.is_empty());
+    assert!(state.content.hidden_meta.contains(&phrase.repeat(4)));
+    assert!(state.content.hidden_meta.contains("健康检查通过"));
+}
+
+#[test]
+fn repeated_checkpoint_records_keep_conclusion_sharing_repeated_prefix() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "Health checks are still pending.";
+    let records = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{}", phrase.repeat(4))}}]
+    })
+    .to_string();
+    assert!(
+        !process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &records,
+        )
+        .unwrap()
+        .should_stop
+    );
+
+    for part in ["Health checks ", "passed."] {
+        let chunk = serde_json::json!({
+            "choices": [{"delta": {"content": part}}]
+        })
+        .to_string();
+        let outcome = process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &chunk,
+        )
+        .unwrap();
+        assert!(!outcome.should_stop, "unexpected stop on {part:?}");
+        assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+    }
+
+    let closing = serde_json::json!({
+        "choices": [{"delta": {"content": "</context_checkpoint>"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &closing,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.assistant_text.is_empty());
+    assert!(state.content.hidden_meta.contains(&phrase.repeat(4)));
+    assert!(
+        state
+            .content
+            .hidden_meta
+            .contains("Health checks passed.")
+    );
+}
+
+#[test]
+fn fifth_repeated_record_same_frame_keeps_following_conclusion() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "Health checks are still pending. ";
+    let records = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{}", phrase.repeat(4))}}]
+    })
+    .to_string();
+    assert!(
+        !process_stream_payload(
+            &mut app,
+            &mut current_history,
+            &markers,
+            &mut state,
+            provider::openai_adapter(),
+            None,
+            &records,
+        )
+        .unwrap()
+        .should_stop
+    );
+
+    let fifth_and_conclusion = serde_json::json!({
+        "choices": [{"delta": {"content": format!("{phrase}Health checks passed.")}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &fifth_and_conclusion,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_open);
+
+    let closing = serde_json::json!({
+        "choices": [{"delta": {"content": "</context_checkpoint>"}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &closing,
+    )
+    .unwrap();
+    assert!(!outcome.should_stop);
+    assert!(!state.content.hidden_meta_parse.bare_checkpoint_open);
+    assert!(state.content.assistant_text.is_empty());
+    assert!(state.content.hidden_meta.contains(&phrase.repeat(5)));
+    assert!(state.content.hidden_meta.contains("Health checks passed."));
+}
+
+#[test]
+fn oversized_open_bare_checkpoint_stops_and_drops_body() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    // Exceeds the 64 KiB bare-checkpoint body limit enforced while buffering.
+    let repeats = 70_000 / phrase.len() + 2;
+    let payload = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{}", phrase.repeat(repeats))}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &payload,
+    )
+    .unwrap();
+    assert!(outcome.should_stop);
+    assert_eq!(
+        state.content.finish_reason_value.as_deref(),
+        Some(DEGENERATE_REPETITION_FINISH_REASON)
+    );
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_body.is_empty());
+    assert!(state.content.hidden_meta_parse.bare_checkpoint_overflowed);
+    assert!(state.content.assistant_text.is_empty());
+}
+
+#[test]
+fn oversized_bare_checkpoint_with_same_frame_close_still_stops() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let body = "x".repeat(70_000);
+    let payload = serde_json::json!({
+        "choices": [{"delta": {"content": format!("<context_checkpoint>{body}</context_checkpoint>")}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &payload,
+    )
+    .unwrap();
+    // The limit is checked while the body accumulates, so a closing tag in the
+    // same frame cannot turn an oversized checkpoint into a saved one.
+    assert!(outcome.should_stop);
+    assert_eq!(
+        state.content.finish_reason_value.as_deref(),
+        Some(DEGENERATE_REPETITION_FINISH_REASON)
+    );
+    assert!(state.content.hidden_meta.is_empty());
+    assert!(state.content.assistant_text.is_empty());
+}
+
+#[test]
+fn overflow_latch_survives_a_second_checkpoint_in_the_same_frame() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let body = "x".repeat(70_000);
+    let payload = serde_json::json!({
+        "choices": [{"delta": {"content": format!(
+            "<context_checkpoint>{body}</context_checkpoint><context_checkpoint>short</context_checkpoint>"
+        )}}]
+    })
+    .to_string();
+    let outcome = process_stream_payload(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        provider::openai_adapter(),
+        None,
+        &payload,
+    )
+    .unwrap();
+    // The overflow latch belongs to the response, not to one checkpoint, so a
+    // following checkpoint opening in the same frame cannot clear it.
+    assert!(outcome.should_stop);
+}
+
+#[test]
+fn restored_bare_checkpoint_body_runs_degenerate_repetition_guard() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    let partial_close = "</context_check";
+    state.content.assistant_text = format!("prefix {phrase}");
+    state.content.hidden_meta_parse.bare_checkpoint_open = true;
+    state.content.hidden_meta_parse.bare_checkpoint_body = phrase.repeat(5);
+    state.content.hidden_meta_parse.bare_checkpoint_close_match =
+        partial_close.chars().count();
+
+    commit_hidden_meta_tail(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        String::new(),
+        true,
+    )
+    .unwrap();
+
+    // The repeated body is trimmed before the incomplete closing tag is
+    // restored, so the tag suffix cannot hide the repeated tail.
+    assert_eq!(
+        state.content.assistant_text,
+        format!("prefix {partial_close}")
+    );
+    assert_eq!(
+        state.content.finish_reason_value.as_deref(),
+        Some(DEGENERATE_REPETITION_FINISH_REASON)
+    );
+    assert!(!state.content.assistant_text.contains(phrase));
+}
+
+#[test]
+fn long_bare_checkpoint_repetition_is_fully_removed_before_restore() {
+    let markers = StreamMarkers::new();
+    let mut app = test_app();
+    let mut current_history = String::new();
+    let mut state = StreamProcessingState::new();
+    let phrase = "repeat sentence for detection. ";
+    state.content.assistant_text = "prefix ".to_string();
+    state.content.hidden_meta_parse.bare_checkpoint_open = true;
+    state.content.hidden_meta_parse.bare_checkpoint_body = phrase.repeat(5300);
+
+    commit_hidden_meta_tail(
+        &mut app,
+        &mut current_history,
+        &markers,
+        &mut state,
+        String::new(),
+        true,
+    )
+    .unwrap();
+
+    assert_eq!(state.content.assistant_text, "prefix ");
+    assert_eq!(
+        state.content.finish_reason_value.as_deref(),
+        Some(DEGENERATE_REPETITION_FINISH_REASON)
+    );
+    assert!(!state.content.assistant_text.contains(phrase));
+}

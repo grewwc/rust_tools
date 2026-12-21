@@ -5888,6 +5888,110 @@ async fn changes_sync_publishes_new_local_branch_and_sets_upstream() {
 }
 
 #[tokio::test]
+async fn changes_sync_publishes_a_new_branch_from_a_single_branch_clone() {
+    let mut fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    let remote = fixture.remote();
+    let clone = fixture.scratch.0.join("single");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            "--single-branch",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    fixture.repo = clone.clone();
+    fixture.session("one", clone.clone());
+    let initial_fetch = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["config", "--get-all", "remote.origin.fetch"],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&initial_fetch).trim(),
+        "+refs/heads/main:refs/remotes/origin/main"
+    );
+    fixture.git(&["switch", "--quiet", "-c", "feature/new-work"]);
+    fs::write(fixture.repo.join("note.txt"), "two\n").unwrap();
+    let local = fixture.commit_named("local work");
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pushed", "{body}");
+    assert_eq!(body["upstream"], "origin/feature/new-work");
+    assert_eq!(fixture.oid("refs/remotes/origin/feature/new-work"), local);
+    let pushed = Fixture::git_at(
+        &remote,
+        &[],
+        &["rev-parse", "refs/heads/feature/new-work"],
+    );
+    assert_eq!(as_git_str(trimmed_line(&pushed)).unwrap(), local);
+    let fetch = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["config", "--get-all", "remote.origin.fetch"],
+    );
+    let fetch = String::from_utf8_lossy(&fetch);
+    assert!(
+        fetch.contains("+refs/heads/feature/new-work:refs/remotes/origin/feature/new-work"),
+        "{fetch}"
+    );
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "up_to_date", "{body}");
+}
+
+#[tokio::test]
+async fn changes_sync_repairs_a_missing_tracking_refspec() {
+    let mut fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    let remote = fixture.remote();
+    let clone = fixture.scratch.0.join("single");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            "--single-branch",
+            "--branch",
+            "main",
+            remote.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    fixture.repo = clone.clone();
+    fixture.session("one", clone.clone());
+    fixture.git(&["switch", "--quiet", "-c", "feature/new-work"]);
+    fs::write(fixture.repo.join("note.txt"), "two\n").unwrap();
+    let local = fixture.commit_named("local work");
+    fixture.git_remote(&["push", "--quiet", "origin", "feature/new-work"]);
+    fixture.git(&["config", "branch.feature/new-work.remote", "origin"]);
+    fixture.git(&[
+        "config",
+        "branch.feature/new-work.merge",
+        "refs/heads/feature/new-work",
+    ]);
+
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "up_to_date", "{body}");
+    assert_eq!(fixture.oid("refs/remotes/origin/feature/new-work"), local);
+}
+
+#[tokio::test]
 async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
     let fixture = Fixture::new();
     fixture.file("note.txt", "one\n");

@@ -70,7 +70,6 @@ pub(super) const DEGENERATE_REPETITION_FINISH_REASON: &str = "degenerate_repetit
 /// Bound accumulated tool-call arguments across the turn to prevent unbounded
 /// memory growth when argument generation never finishes.
 pub(super) const MAX_TOOL_ARG_BYTES: usize = 1 << 20; // 1 MiB
-
 /// When `ai.prompt_cache.show_metrics` (default on) is set and this request hit the prompt
 /// cache, print one line of cache-hit metrics. OpenAI / DashScope etc. cache server-side;
 /// this just visualizes the `cached_tokens` they already reported.

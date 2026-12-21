@@ -1,4 +1,5 @@
 use super::{
+    CONTEXT_CHECKPOINT_CLOSE, CONTEXT_CHECKPOINT_OPEN,
     splitter::{
         self, AnthropicXmlToolCallStreamer, BareXmlToolCallStreamer, HermesXmlToolCallStreamer,
         InternalToolCallStreamEvent, InternalToolCallStreamer,
@@ -545,6 +546,138 @@ mod tests {
             "before<meta:selfafter",
             "secret</meta:self",
         );
+    }
+
+    #[test]
+    fn bare_checkpoint_is_routed_to_hidden_meta() {
+        assert_hidden_meta_stream_splits(
+            "before<context_checkpoint>\nsummary: Saved\nBody line\n</context_checkpoint>after",
+            "beforeafter",
+            "<context_checkpoint>\nsummary: Saved\nBody line\n</context_checkpoint>",
+        );
+        assert_hidden_meta_stream_splits(
+            "before<context_checkpoint>\nsummary: A\n</context_checkpoint>middle<context_checkpoint>\nsummary: B\n</context_checkpoint>after",
+            "beforemiddleafter",
+            "<context_checkpoint>\nsummary: A\n</context_checkpoint><context_checkpoint>\nsummary: B\n</context_checkpoint>",
+        );
+    }
+
+    #[test]
+    fn bare_checkpoint_inside_self_note_keeps_wrapper_semantics() {
+        assert_hidden_meta_stream_splits(
+            "<meta:self_note><context_checkpoint>\nsummary: Wrapped\nBody\n</context_checkpoint></meta:self_note>",
+            "",
+            "<context_checkpoint>\nsummary: Wrapped\nBody\n</context_checkpoint>",
+        );
+    }
+
+    #[test]
+    fn unclosed_bare_checkpoint_restores_body_without_marker() {
+        assert_hidden_meta_stream_splits(
+            "Done.\n<context_checkpoint>\nsummary: still streaming",
+            "Done.\n\nsummary: still streaming",
+            "",
+        );
+    }
+
+    #[test]
+    fn bare_checkpoint_markers_in_code_remain_literal() {
+        for example in [
+            "```text\n<context_checkpoint>literal</context_checkpoint>\n```\n",
+            "`<context_checkpoint>literal</context_checkpoint>`\n",
+            "> ~~~text\n> <context_checkpoint>literal</context_checkpoint>\n> ~~~\n",
+        ] {
+            assert_hidden_meta_stream_splits(example, example, "");
+        }
+    }
+
+    #[test]
+    fn bare_checkpoint_and_self_note_both_route_to_hidden_meta() {
+        assert_hidden_meta_stream_splits(
+            "A<context_checkpoint>\nsummary: S\nB\n</context_checkpoint>C<meta:self_note>note</meta:self_note>D",
+            "ACD",
+            "<context_checkpoint>\nsummary: S\nB\n</context_checkpoint>note",
+        );
+    }
+
+    #[test]
+    fn bare_checkpoint_opened_in_reasoning_does_not_swallow_answer_content() {
+        let mut state = HiddenMetaParseState::default();
+        let mut events = Vec::new();
+        push_text_with_hidden_meta(
+            &mut events,
+            "<context_checkpoint>reasoning".to_string(),
+            true,
+            "<meta:self_note>",
+            "</meta:self_note>",
+            &mut state,
+        );
+        push_text_with_hidden_meta(
+            &mut events,
+            "final answer".to_string(),
+            false,
+            "<meta:self_note>",
+            "</meta:self_note>",
+            &mut state,
+        );
+        flush_hidden_meta(
+            &mut events,
+            "<meta:self_note>",
+            "</meta:self_note>",
+            &mut state,
+        );
+        let mut visible = String::new();
+        let mut hidden = String::new();
+        for event in events {
+            match event {
+                StreamTextEvent::AppendContent(text) => visible.push_str(&text),
+                StreamTextEvent::AppendHiddenMeta(text) => hidden.push_str(&text),
+                StreamTextEvent::AppendThinking(_) => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(visible, "final answer");
+        assert_eq!(hidden, "");
+    }
+
+    #[test]
+    fn open_marker_probe_stays_in_the_channel_where_it_started() {
+        let mut state = HiddenMetaParseState::default();
+        let mut events = Vec::new();
+        push_text_with_hidden_meta(
+            &mut events,
+            "thinking<co".to_string(),
+            true,
+            "<meta:self_note>",
+            "</meta:self_note>",
+            &mut state,
+        );
+        push_text_with_hidden_meta(
+            &mut events,
+            "ntinued".to_string(),
+            false,
+            "<meta:self_note>",
+            "</meta:self_note>",
+            &mut state,
+        );
+        flush_hidden_meta(
+            &mut events,
+            "<meta:self_note>",
+            "</meta:self_note>",
+            &mut state,
+        );
+        let mut thinking = String::new();
+        let mut content = String::new();
+        for event in events {
+            match event {
+                StreamTextEvent::AppendThinking(text) => thinking.push_str(&text),
+                StreamTextEvent::AppendContent(text) => content.push_str(&text),
+                StreamTextEvent::AppendHiddenMeta(_) => panic!("unexpected hidden meta"),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(thinking, "thinking<co");
+        assert_eq!(content, "ntinued");
     }
 
     #[test]
@@ -1453,23 +1586,61 @@ impl HiddenMetaMarkdownState {
     }
 }
 
+/// Bounds the buffered body of an unclosed bare `<context_checkpoint>` while it
+/// accumulates, so the limit depends on total received bytes rather than on how
+/// SSE frames split them. Repetition is judged separately on the complete text.
+const MAX_BARE_CHECKPOINT_BODY_BYTES: usize = 64 * 1024;
+
+fn push_bare_checkpoint_body(state: &mut HiddenMetaParseState, ch: char) {
+    if state.bare_checkpoint_overflowed {
+        return;
+    }
+    if state.bare_checkpoint_body.len() + ch.len_utf8() > MAX_BARE_CHECKPOINT_BODY_BYTES {
+        state.bare_checkpoint_overflowed = true;
+        state.bare_checkpoint_body.clear();
+        return;
+    }
+    state.bare_checkpoint_body.push(ch);
+}
+
+/// Restore an unclosed bare checkpoint body to visible assistant content.
+fn restore_open_bare_checkpoint(
+    events: &mut Vec<StreamTextEvent>,
+    state: &mut HiddenMetaParseState,
+) {
+    let body = std::mem::take(&mut state.bare_checkpoint_body);
+    let partial_close: String = CONTEXT_CHECKPOINT_CLOSE
+        .chars()
+        .take(state.bare_checkpoint_close_match)
+        .collect();
+    state.bare_checkpoint_close_match = 0;
+    state.bare_checkpoint_open = false;
+    if std::mem::take(&mut state.bare_checkpoint_overflowed) {
+        return;
+    }
+    // Emit the body before the incomplete tag: repetition trimming must see the
+    // repeated run at the tail, and a tag suffix would hide it.
+    if !body.is_empty() {
+        events.push(StreamTextEvent::AppendContent(body));
+    }
+    if !partial_close.is_empty() {
+        events.push(StreamTextEvent::AppendContent(partial_close));
+    }
+}
+
 pub(super) fn flush_hidden_meta(
     events: &mut Vec<StreamTextEvent>,
-    hidden_begin: &str,
+    _hidden_begin: &str,
     hidden_end: &str,
     state: &mut HiddenMetaParseState,
 ) {
-    if state.hidden_begin_match != 0 {
-        let text = hidden_begin
-            .chars()
-            .take(state.hidden_begin_match)
-            .collect();
-        events.push(if state.hidden_begin_thinking {
+    if !state.open_marker_probe.is_empty() {
+        let text = std::mem::take(&mut state.open_marker_probe);
+        events.push(if state.open_marker_thinking {
             StreamTextEvent::AppendThinking(text)
         } else {
             StreamTextEvent::AppendContent(text)
         });
-        state.hidden_begin_match = 0;
     }
     if state.hidden_end_match != 0 {
         events.push(StreamTextEvent::AppendHiddenMeta(
@@ -1477,6 +1648,49 @@ pub(super) fn flush_hidden_meta(
         ));
         state.hidden_end_match = 0;
     }
+    if state.bare_checkpoint_open {
+        restore_open_bare_checkpoint(events, state);
+    }
+}
+
+/// Project a complete text through the same hidden-meta/checkpoint rules used by
+/// streaming parsing, returning only the visible assistant body. Reconciliation
+/// uses this on both the delta-assembled body and the server snapshot so literal
+/// tags inside Markdown code stay visible while real hidden regions agree.
+pub(super) fn visible_body_after_hidden_meta(text: &str) -> String {
+    let mut state = HiddenMetaParseState::default();
+    let mut events = Vec::new();
+    push_text_with_hidden_meta(
+        &mut events,
+        text.to_string(),
+        false,
+        super::state::HIDDEN_META_OPEN,
+        super::state::HIDDEN_META_CLOSE,
+        &mut state,
+    );
+    flush_hidden_meta(
+        &mut events,
+        super::state::HIDDEN_META_OPEN,
+        super::state::HIDDEN_META_CLOSE,
+        &mut state,
+    );
+    let mut visible = String::new();
+    for event in events {
+        if let StreamTextEvent::AppendContent(chunk) = event {
+            visible.push_str(&chunk);
+        }
+    }
+    visible
+}
+
+fn open_marker_probe_is_prefix(
+    probe: &str,
+    hidden_begin: &str,
+    checkpoint_begin: &str,
+) -> bool {
+    !probe.is_empty()
+        && ((probe.len() < hidden_begin.len() && hidden_begin.starts_with(probe))
+            || (probe.len() < checkpoint_begin.len() && checkpoint_begin.starts_with(probe)))
 }
 
 pub(super) fn push_text_with_hidden_meta(
@@ -1490,9 +1704,22 @@ pub(super) fn push_text_with_hidden_meta(
     if text.is_empty() {
         return;
     }
+    if !hidden_meta_parse.open_marker_probe.is_empty()
+        && hidden_meta_parse.open_marker_thinking != is_thinking
+    {
+        let probe = std::mem::take(&mut hidden_meta_parse.open_marker_probe);
+        events.push(if hidden_meta_parse.open_marker_thinking {
+            StreamTextEvent::AppendThinking(probe)
+        } else {
+            StreamTextEvent::AppendContent(probe)
+        });
+    }
+    if is_thinking && hidden_meta_parse.bare_checkpoint_open {
+        restore_open_bare_checkpoint(events, hidden_meta_parse);
+    }
 
-    let hb: Vec<char> = hidden_begin.chars().collect();
     let he: Vec<char> = hidden_end.chars().collect();
+    let cc: Vec<char> = CONTEXT_CHECKPOINT_CLOSE.chars().collect();
     let mut visible = String::new();
     let mut hidden = String::new();
 
@@ -1516,56 +1743,119 @@ pub(super) fn push_text_with_hidden_meta(
     };
 
     for ch in text.chars() {
-        if !hidden_meta_parse.hidden_open {
-            let markdown = if is_thinking {
-                &mut hidden_meta_parse.thinking_markdown
-            } else {
-                &mut hidden_meta_parse.content_markdown
-            };
-            let in_code = markdown.push(ch);
-            if hidden_meta_parse.hidden_begin_match > 0
-                && (in_code || ch != hb[hidden_meta_parse.hidden_begin_match])
+        if hidden_meta_parse.bare_checkpoint_open {
+            if hidden_meta_parse.bare_checkpoint_close_match < cc.len()
+                && ch == cc[hidden_meta_parse.bare_checkpoint_close_match]
             {
-                visible.extend(hb.iter().take(hidden_meta_parse.hidden_begin_match));
-                hidden_meta_parse.hidden_begin_match = 0;
-            }
-            if in_code {
-                visible.push(ch);
-                continue;
-            }
-            if hidden_meta_parse.hidden_begin_match < hb.len()
-                && ch == hb[hidden_meta_parse.hidden_begin_match]
-            {
-                if hidden_meta_parse.hidden_begin_match == 0 {
-                    hidden_meta_parse.hidden_begin_thinking = is_thinking;
-                }
-                hidden_meta_parse.hidden_begin_match += 1;
-                if hidden_meta_parse.hidden_begin_match == hb.len() {
-                    flush_visible(events, &mut visible, is_thinking);
-                    hidden_meta_parse.hidden_open = true;
-                    hidden_meta_parse.hidden_begin_match = 0;
+                hidden_meta_parse.bare_checkpoint_close_match += 1;
+                if hidden_meta_parse.bare_checkpoint_close_match == cc.len() {
+                    if !hidden_meta_parse.bare_checkpoint_overflowed {
+                        hidden.push_str(CONTEXT_CHECKPOINT_OPEN);
+                        hidden.push_str(&hidden_meta_parse.bare_checkpoint_body);
+                        hidden.push_str(CONTEXT_CHECKPOINT_CLOSE);
+                    }
+                    hidden_meta_parse.bare_checkpoint_body.clear();
+                    hidden_meta_parse.bare_checkpoint_close_match = 0;
+                    hidden_meta_parse.bare_checkpoint_open = false;
+                    flush_hidden(events, &mut hidden);
                 }
             } else {
-                visible.push(ch);
+                if hidden_meta_parse.bare_checkpoint_close_match > 0 {
+                    let prefix: Vec<char> = cc
+                        .iter()
+                        .take(hidden_meta_parse.bare_checkpoint_close_match)
+                        .copied()
+                        .collect();
+                    for prefix_ch in prefix {
+                        push_bare_checkpoint_body(hidden_meta_parse, prefix_ch);
+                    }
+                    hidden_meta_parse.bare_checkpoint_close_match = 0;
+                }
+                if cc.first() == Some(&ch) {
+                    hidden_meta_parse.bare_checkpoint_close_match = 1;
+                } else {
+                    push_bare_checkpoint_body(hidden_meta_parse, ch);
+                }
             }
-        } else if hidden_meta_parse.hidden_end_match < he.len()
-            && ch == he[hidden_meta_parse.hidden_end_match]
-        {
-            hidden_meta_parse.hidden_end_match += 1;
-            if hidden_meta_parse.hidden_end_match == he.len() {
-                flush_hidden(events, &mut hidden);
-                hidden_meta_parse.hidden_open = false;
-                hidden_meta_parse.hidden_end_match = 0;
+            continue;
+        }
+        if hidden_meta_parse.hidden_open {
+            if hidden_meta_parse.hidden_end_match < he.len()
+                && ch == he[hidden_meta_parse.hidden_end_match]
+            {
+                hidden_meta_parse.hidden_end_match += 1;
+                if hidden_meta_parse.hidden_end_match == he.len() {
+                    flush_hidden(events, &mut hidden);
+                    hidden_meta_parse.hidden_open = false;
+                    hidden_meta_parse.hidden_end_match = 0;
+                }
+            } else {
+                if hidden_meta_parse.hidden_end_match > 0 {
+                    hidden.extend(he.iter().take(hidden_meta_parse.hidden_end_match));
+                    hidden_meta_parse.hidden_end_match = 0;
+                }
+                if he.first() == Some(&ch) {
+                    hidden_meta_parse.hidden_end_match = 1;
+                } else {
+                    hidden.push(ch);
+                }
             }
+            continue;
+        }
+        let markdown = if is_thinking {
+            &mut hidden_meta_parse.thinking_markdown
         } else {
-            if hidden_meta_parse.hidden_end_match > 0 {
-                hidden.extend(he.iter().take(hidden_meta_parse.hidden_end_match));
-                hidden_meta_parse.hidden_end_match = 0;
-            }
-            if he.first() == Some(&ch) {
-                hidden_meta_parse.hidden_end_match = 1;
+            &mut hidden_meta_parse.content_markdown
+        };
+        let in_code = markdown.push(ch);
+        if in_code {
+            visible.push_str(&hidden_meta_parse.open_marker_probe);
+            hidden_meta_parse.open_marker_probe.clear();
+            visible.push(ch);
+            continue;
+        }
+        if hidden_meta_parse.open_marker_probe.is_empty() {
+            if ch == '<' {
+                hidden_meta_parse.open_marker_probe.push(ch);
+                hidden_meta_parse.open_marker_thinking = is_thinking;
             } else {
-                hidden.push(ch);
+                visible.push(ch);
+            }
+            continue;
+        }
+        hidden_meta_parse.open_marker_probe.push(ch);
+        loop {
+            let probe = hidden_meta_parse.open_marker_probe.as_str();
+            if probe == hidden_begin {
+                hidden_meta_parse.open_marker_probe.clear();
+                flush_visible(events, &mut visible, is_thinking);
+                hidden_meta_parse.hidden_open = true;
+                hidden_meta_parse.hidden_end_match = 0;
+                break;
+            }
+            // Bare checkpoint blocks are parsed from visible assistant content only.
+            // Treating a bare marker opened in reasoning as channel-agnostic would
+            // swallow later final-answer text into the hidden note and drop it from
+            // the recorded response.
+            if !is_thinking && probe == CONTEXT_CHECKPOINT_OPEN {
+                hidden_meta_parse.open_marker_probe.clear();
+                flush_visible(events, &mut visible, is_thinking);
+                hidden_meta_parse.bare_checkpoint_open = true;
+                hidden_meta_parse.bare_checkpoint_close_match = 0;
+                hidden_meta_parse.bare_checkpoint_body.clear();
+                break;
+            }
+            if open_marker_probe_is_prefix(probe, hidden_begin, CONTEXT_CHECKPOINT_OPEN) {
+                break;
+            }
+            let mut chars = hidden_meta_parse.open_marker_probe.chars();
+            let Some(first) = chars.next() else {
+                break;
+            };
+            visible.push(first);
+            hidden_meta_parse.open_marker_probe = chars.as_str().to_string();
+            if hidden_meta_parse.open_marker_probe.is_empty() {
+                break;
             }
         }
     }

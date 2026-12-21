@@ -75,6 +75,66 @@ fn degenerate_repetition_strip_len_cleans_visible_content_runaway() {
 }
 
 #[test]
+fn degenerate_repetition_strip_len_removes_the_whole_repeated_suffix() {
+    let phrase = "repeat sentence for detection. ";
+    let text = format!("before {}", phrase.repeat(5));
+    let repetition = degenerate_repetition_tail(&text).expect("repeated suffix");
+    assert_eq!(repetition.repeats, 5);
+    assert_eq!(
+        degenerate_repetition_strip_len(&text),
+        Some(phrase.len() * 5)
+    );
+    assert_eq!(
+        text.len() - degenerate_repetition_strip_len(&text).unwrap(),
+        "before ".len()
+    );
+}
+
+#[test]
+fn degenerate_repetition_strip_len_removes_whole_unicode_suffix() {
+    let phrase = "需要先确认当前上下文是否仍然有效。";
+    let text = format!("结论：{}", phrase.repeat(4));
+    let repetition = degenerate_repetition_tail(&text).expect("repeated suffix");
+    assert_eq!(repetition.repeats, 4);
+    assert_eq!(
+        degenerate_repetition_strip_len(&text),
+        Some(phrase.chars().count() * 4)
+    );
+}
+
+#[test]
+fn degenerate_repetition_detects_ascii_tail_at_max_pattern_length() {
+    let mut state = 0x1234_5678u32;
+    let pattern: String = (0..MAX_REASONING_REPEAT_CHARS)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            char::from(b'a' + (state % 26) as u8)
+        })
+        .collect();
+    let expected = MAX_REASONING_REPEAT_CHARS * REASONING_REPEAT_COUNT;
+
+    let long_ascii_prefix = "x".repeat(4_000);
+    let ascii_tail = format!("{long_ascii_prefix}{}", pattern.repeat(3));
+    assert_eq!(degenerate_repetition_strip_len(&ascii_tail), Some(expected));
+
+    let non_ascii_prefix = "前置说明".repeat(300);
+    let mixed_tail = format!("{non_ascii_prefix}{}", pattern.repeat(3));
+    assert_eq!(degenerate_repetition_strip_len(&mixed_tail), Some(expected));
+}
+
+#[test]
+fn degenerate_repetition_detects_unicode_tail_beyond_character_window() {
+    let pattern = "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉";
+    let text = format!("{}{}", "假".repeat(2_000), pattern.repeat(3));
+    assert_eq!(
+        degenerate_repetition_strip_len(&text),
+        Some(pattern.chars().count() * REASONING_REPEAT_COUNT)
+    );
+}
+
+#[test]
 fn thinking_fold_defaults_to_configured_lines_for_tty() {
     assert_eq!(
         resolve_thinking_fold_max_visible_lines(true, None),

@@ -3510,7 +3510,7 @@ fn redundant_read_counts_reset_on_edit() {
     );
     assert_eq!(
         supervisor.progress.redundant_read_counts.get(file),
-        Some(&1)
+        Some(&(1, 30))
     );
     messages.push(pb_write_file_msg(file, "edit"));
     messages.push(pb_tool_result("edit", "Successfully wrote file."));
@@ -3549,7 +3549,7 @@ fn redundant_read_counts_reset_on_truncation_retry() {
     );
     assert_eq!(
         supervisor.progress.redundant_read_counts.get(file),
-        Some(&1)
+        Some(&(1, 30))
     );
     supervisor.progress.reset_after_truncation();
     assert!(supervisor.progress.redundant_read_counts.is_empty());
@@ -3578,7 +3578,7 @@ fn redundant_reads_cleared_by_pathless_apply_patch() {
     supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
     assert_eq!(
         supervisor.progress.redundant_read_counts.get(file),
-        Some(&1)
+        Some(&(1, 30))
     );
     messages.push(pb_task_tool_msg(
         "apply_patch",
@@ -3600,6 +3600,196 @@ fn redundant_reads_cleared_by_pathless_apply_patch() {
         ToolLoopSignal::None
     );
     assert!(supervisor.progress.redundant_read_counts.is_empty());
+}
+
+#[test]
+fn redundant_read_window_expires_stale_counts() {
+    let mut ledger = ProgressLedger::default();
+    let mut messages = Vec::new();
+    let file = "src/windowed-redundant.rs";
+    pb_window_read_round(&mut messages, file, 100, 50, "initial");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 30, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    for (iteration, id) in [(31, "reread-1"), (32, "reread-2")] {
+        pb_window_read_round(&mut messages, file, 110, 20, id);
+        assert_eq!(
+            ledger.observe_round_reads(&messages, iteration, PROGRESS_FREE_EXPLORE_ROUNDS),
+            ToolLoopSignal::None
+        );
+    }
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(2, 32)));
+    let coverage_before = ledger.read_coverage.get(file).cloned().unwrap();
+
+    let expired_iteration = 32 + REDUNDANT_READ_WINDOW_ROUNDS + 1;
+    pb_window_read_round(&mut messages, file, 110, 20, "expired-reread");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, expired_iteration, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    assert_eq!(
+        ledger.redundant_read_counts.get(file),
+        Some(&(1, expired_iteration))
+    );
+    assert_eq!(ledger.read_coverage.get(file), Some(&coverage_before));
+}
+
+#[test]
+fn redundant_read_window_decay_rearms_soft_notice() {
+    let mut ledger = ProgressLedger::default();
+    let mut messages = Vec::new();
+    let file = "src/redundant-episode.rs";
+    pb_window_read_round(&mut messages, file, 100, 50, "initial");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 30, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    for reads in 1..=REDUNDANT_READ_SOFT_THRESHOLD {
+        pb_window_read_round(&mut messages, file, 110, 20, &format!("episode-1-{reads}"));
+        let signal = ledger.observe_round_reads(
+            &messages,
+            30 + reads as usize,
+            PROGRESS_FREE_EXPLORE_ROUNDS,
+        );
+        if reads == REDUNDANT_READ_SOFT_THRESHOLD {
+            assert_eq!(signal, ToolLoopSignal::RedundantRead(file.into(), reads));
+        } else {
+            assert_eq!(signal, ToolLoopSignal::None);
+        }
+    }
+    assert!(ledger.redundant_read_note_targets.contains(file));
+
+    let expired_iteration = 33 + REDUNDANT_READ_WINDOW_ROUNDS + 1;
+    pb_window_read_round(&mut messages, file, 110, 20, "episode-2-first");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, expired_iteration, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None,
+        "the first read in a fresh episode must not inherit the old hard-stop ladder"
+    );
+    assert_eq!(
+        ledger.redundant_read_counts.get(file),
+        Some(&(1, expired_iteration))
+    );
+    assert!(!ledger.redundant_read_note_targets.contains(file));
+
+    for reads in 2..=REDUNDANT_READ_SOFT_THRESHOLD {
+        pb_window_read_round(&mut messages, file, 110, 20, &format!("episode-2-{reads}"));
+        let signal = ledger.observe_round_reads(
+            &messages,
+            expired_iteration + reads as usize,
+            PROGRESS_FREE_EXPLORE_ROUNDS,
+        );
+        if reads == REDUNDANT_READ_SOFT_THRESHOLD {
+            assert_eq!(
+                signal,
+                ToolLoopSignal::RedundantRead(file.into(), reads),
+                "the fresh episode must emit its own soft notice"
+            );
+        } else {
+            assert_eq!(signal, ToolLoopSignal::None);
+        }
+    }
+}
+
+#[test]
+fn redundant_read_counts_within_window_ignore_unrelated_progress() {
+    let mut ledger = ProgressLedger::default();
+    let mut messages = Vec::new();
+    let file = "src/progress-independent.rs";
+    pb_window_read_round(&mut messages, file, 100, 50, "initial");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 30, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    pb_window_read_round(&mut messages, file, 110, 20, "redundant-1");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 31, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(1, 31)));
+
+    pb_window_read_round(&mut messages, "src/new-target.rs", 1, 5, "new-target");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 32, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(1, 31)));
+
+    // A fresh, non-overlapping window adds evidence without invalidating the old coverage or count.
+    pb_window_read_round(&mut messages, file, 200, 5, "new-evidence");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 33, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(1, 31)));
+
+    pb_window_read_round(&mut messages, file, 120, 10, "redundant-2");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 34, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(2, 34)));
+}
+
+#[test]
+fn redundant_read_bills_each_target_once_per_round() {
+    let mut ledger = ProgressLedger::default();
+    let mut messages = Vec::new();
+    let file = "src/batched-redundant.rs";
+    pb_window_read_round(&mut messages, file, 100, 50, "initial");
+    assert_eq!(
+        ledger.observe_round_reads(&messages, 30, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::None
+    );
+    for (iteration, id) in [(31, "before-batch-1"), (32, "before-batch-2")] {
+        pb_window_read_round(&mut messages, file, 110, 20, id);
+        assert_eq!(
+            ledger.observe_round_reads(&messages, iteration, PROGRESS_FREE_EXPLORE_ROUNDS),
+            ToolLoopSignal::None
+        );
+    }
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(2, 32)));
+
+    let windows = [(101, 40), (105, 30), (110, 20), (120, 10)];
+    let mut round = pb_task_tool_msg(
+        "read_file",
+        serde_json::json!({"path": file, "offset": windows[0].0, "limit": windows[0].1}),
+        "batch-0",
+    );
+    for (index, (offset, limit)) in windows.iter().enumerate().skip(1) {
+        let extra = pb_task_tool_msg(
+            "read_file",
+            serde_json::json!({"path": file, "offset": offset, "limit": limit}),
+            &format!("batch-{index}"),
+        );
+        round
+            .tool_calls
+            .as_mut()
+            .unwrap()
+            .extend(extra.tool_calls.unwrap());
+    }
+    messages.push(round);
+    for (index, (_, limit)) in windows.iter().enumerate() {
+        messages.push(pb_tool_result(
+            &format!("batch-{index}"),
+            &"line\n".repeat(*limit),
+        ));
+    }
+    let round_messages = current_tool_round_messages(&messages);
+    assert_eq!(round_messages.len(), windows.len() + 1);
+    assert_eq!(
+        round_messages[0].tool_calls.as_ref().unwrap().len(),
+        windows.len()
+    );
+
+    // Without per-round billing, four windows would advance count 2 -> 6 and hard-stop. Only the
+    // first window may bill, so this round emits the soft notice and stops at count 3.
+    assert_eq!(
+        ledger.observe_round_reads(&round_messages, 33, PROGRESS_FREE_EXPLORE_ROUNDS),
+        ToolLoopSignal::RedundantRead(file.into(), REDUNDANT_READ_SOFT_THRESHOLD)
+    );
+    assert_eq!(ledger.redundant_read_counts.get(file), Some(&(3, 33)));
 }
 
 struct ReadCoverageFixture(PathBuf);
@@ -3744,7 +3934,7 @@ fn assert_driver_cache_changed_content_resets_redundant_reads(restore_mtime: boo
             }
             assert_eq!(
                 supervisor.progress.redundant_read_counts.get(&target),
-                Some(&3)
+                Some(&(3, 30))
             );
             for version in 1..=8 {
                 std::fs::write(&path, ReadCoverageFixture::content(version)).unwrap();
@@ -3913,7 +4103,7 @@ fn pb_seed_redundant_middle_reads(
     }
     assert_eq!(
         supervisor.progress.redundant_read_counts.get("window.rs"),
-        Some(&3)
+        Some(&(3, 30))
     );
     assert!(
         supervisor
@@ -3955,7 +4145,10 @@ fn redundant_reads_reset_after_command_updates_same_middle_window() {
         messages.push(pb_tool_result("command-update", &text));
         assert_eq!(supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS), ToolLoopSignal::None);
         // A command name alone cannot prove a file changed; only the returned read can.
-        assert_eq!(supervisor.progress.redundant_read_counts.get("window.rs"), Some(&3));
+        assert_eq!(
+            supervisor.progress.redundant_read_counts.get("window.rs"),
+            Some(&(3, 30))
+        );
         pb_read_coverage_gap_rounds(&mut supervisor, &mut messages, "command");
 
         let text = pb_executed_window_read_round(&mut messages, 100, 5, "updated-window");
@@ -4003,7 +4196,10 @@ fn redundant_reads_reset_after_yielded_background_update_without_direct_edit() {
         messages.push(pb_tool_result("background-completed", &completed));
         assert!(!round_has_direct_mutation_tool(&messages));
         assert_eq!(supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS), ToolLoopSignal::None);
-        assert_eq!(supervisor.progress.redundant_read_counts.get("window.rs"), Some(&3));
+        assert_eq!(
+            supervisor.progress.redundant_read_counts.get("window.rs"),
+            Some(&(3, 30))
+        );
 
         let text = pb_executed_window_read_round(&mut messages, 100, 5, "background-updated-window");
         assert!(text.contains("version-1 line-100"));
@@ -4110,7 +4306,10 @@ fn read_coverage_normalizes_display_but_preserves_content_whitespace() {
             ToolLoopSignal::None
         );
         if id == "raw" {
-            assert_eq!(ledger.redundant_read_counts.get("whitespace.rs"), Some(&1));
+            assert_eq!(
+                ledger.redundant_read_counts.get("whitespace.rs"),
+                Some(&(1, 30))
+            );
         } else {
             assert!(!ledger.redundant_read_counts.contains_key("whitespace.rs"));
         }
@@ -4277,7 +4476,10 @@ fn read_coverage_uses_returned_snapshot_when_file_changes_before_observation() {
             ledger.observe_round_reads(&messages, 30, PROGRESS_FREE_EXPLORE_ROUNDS),
             ToolLoopSignal::None
         );
-        assert_eq!(ledger.redundant_read_counts.get("window.rs"), Some(&1));
+        assert_eq!(
+            ledger.redundant_read_counts.get("window.rs"),
+            Some(&(1, 30))
+        );
 
         let text = pb_executed_window_read_round(&mut messages, 100, 5, "snapshot-1");
         assert!(text.contains("version-1 line-100"));

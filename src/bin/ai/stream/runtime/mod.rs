@@ -589,7 +589,10 @@ fn flush_inline_markup_normalizer_on_cancel(state: &mut StreamProcessingState) {
     );
     for event in events {
         match event {
-            StreamTextEvent::AppendContent(text) => state.content.assistant_text.push_str(&text),
+            StreamTextEvent::AppendContent(mut text) => {
+                trim_degenerate_repetition_before_restore(state, &mut text);
+                state.content.assistant_text.push_str(&text);
+            }
             StreamTextEvent::AppendHiddenMeta(text) => state.content.hidden_meta.push_str(&text),
             _ => {}
         }
@@ -1447,6 +1450,65 @@ fn flush_inline_markup_normalizer(
     Ok(deferred_bare_xml)
 }
 
+fn truncate_trailing_chars(text: &mut String, repeated_len: usize) {
+    let keep = text.chars().count().saturating_sub(repeated_len);
+    *text = text.chars().take(keep).collect();
+}
+
+fn mark_degenerate_visible_repetition(state: &mut StreamProcessingState) {
+    state.content.finish_reason_seen = true;
+    state.content.finish_reason_value = Some(DEGENERATE_REPETITION_FINISH_REASON.to_string());
+    if runtime_ctx::terminal_output_enabled() {
+        let _ = finalize_live_folds_before_diagnostic(state);
+        side_note_input::print_output_stderr_line(
+            "\n  ⚠ 检测到模型输出重复循环，停止当前响应并自动重试…",
+        );
+    }
+}
+
+/// Stop after the frame in which the parser's buffered bare-checkpoint body
+/// exceeded its byte limit. The parser enforces the limit while accumulating,
+/// so the decision depends on total received bytes, not on SSE framing: a
+/// closing tag in the same frame cannot turn an oversized checkpoint into a
+/// saved one. Repetition is judged separately on the complete text at stream end.
+fn stop_for_oversized_bare_checkpoint(state: &mut StreamProcessingState) -> bool {
+    if !state.content.hidden_meta_parse.bare_checkpoint_overflowed {
+        return false;
+    }
+    state.content.finish_reason_seen = true;
+    state.content.finish_reason_value = Some(DEGENERATE_REPETITION_FINISH_REASON.to_string());
+    if runtime_ctx::terminal_output_enabled() {
+        let _ = finalize_live_folds_before_diagnostic(state);
+        side_note_input::print_output_stderr_line(
+            "\n  ⚠ 上下文检查点正文超过上限，判定输出退化，停止当前响应并自动重试…",
+        );
+    }
+    true
+}
+
+fn trim_degenerate_repetition_before_restore(
+    state: &mut StreamProcessingState,
+    text: &mut String,
+) -> bool {
+    let mut combined = String::with_capacity(state.content.assistant_text.len() + text.len());
+    combined.push_str(&state.content.assistant_text);
+    combined.push_str(text);
+    let Some(repeated_len) = degenerate_repetition_strip_len(&combined) else {
+        return false;
+    };
+    let keep = combined.chars().count().saturating_sub(repeated_len);
+    let assistant_chars = state.content.assistant_text.chars().count();
+    if keep <= assistant_chars {
+        state.content.assistant_text =
+            state.content.assistant_text.chars().take(keep).collect();
+        text.clear();
+    } else {
+        *text = text.chars().take(keep - assistant_chars).collect();
+    }
+    mark_degenerate_visible_repetition(state);
+    true
+}
+
 fn commit_hidden_meta_tail(
     app: &mut App,
     current_history: &mut String,
@@ -1475,11 +1537,19 @@ fn commit_hidden_meta_tail(
     for event in events {
         match event {
             StreamTextEvent::AppendHiddenMeta(text) => state.content.hidden_meta.push_str(&text),
-            StreamTextEvent::AppendContent(text) => {
+            StreamTextEvent::AppendContent(mut text) => {
                 // Finalization has already closed the terminal fold. Recovered
                 // body text must also leave thinking before history is committed.
                 state.content.thinking_open = false;
-                commit_visible_content(app, current_history, markers, state, text)?;
+                if finish {
+                    // Only restored (unclosed) bare checkpoint bodies become visible
+                    // content; checking here instead of while buffering avoids racing a
+                    // closing tag that arrives in the next network chunk.
+                    trim_degenerate_repetition_before_restore(state, &mut text);
+                }
+                if !text.is_empty() {
+                    commit_visible_content(app, current_history, markers, state, text)?;
+                }
             }
             other => render_thinking_event(markers, state, &other)?,
         }
@@ -2193,6 +2263,9 @@ fn process_stream_payload(
     }
 
     if events.is_empty() {
+        if stop_for_oversized_bare_checkpoint(state) {
+            return Ok(StreamPayloadOutcome::stop_with_progress());
+        }
         return Ok(StreamPayloadOutcome {
             should_stop: false,
             meaningful_progress,
@@ -2245,25 +2318,18 @@ fn process_stream_payload(
                 if let Some(repeated_len) =
                     degenerate_repetition_strip_len(&state.content.assistant_text)
                 {
-                    // Drop the looped tail (at most MAX_REASONING_REPEAT_CHARS * REASONING_REPEAT_COUNT chars) from the
-                    // partial text: without this, the junk would ride into the retry/finalize as "partial progress" and
-                    // could be persisted, poisoning the next request exactly like the original incident.
-                    let keep = state.content.assistant_text.chars().count() - repeated_len;
-                    state.content.assistant_text =
-                        state.content.assistant_text.chars().take(keep).collect();
-                    state.content.finish_reason_seen = true;
-                    state.content.finish_reason_value =
-                        Some(DEGENERATE_REPETITION_FINISH_REASON.to_string());
-                    if runtime_ctx::terminal_output_enabled() {
-                        let _ = finalize_live_folds_before_diagnostic(state);
-                        side_note_input::print_output_stderr_line(
-                            "\n  ⚠ 检测到模型输出重复循环，停止当前响应并自动重试…",
-                        );
-                    }
+                    // Drop the entire looped suffix from the partial text: without this, the junk would ride into
+                    // the retry/finalize as "partial progress" and could be persisted, poisoning the next request.
+                    truncate_trailing_chars(&mut state.content.assistant_text, repeated_len);
+                    mark_degenerate_visible_repetition(state);
                     return Ok(StreamPayloadOutcome::stop_with_progress());
                 }
             }
         }
+    }
+
+    if stop_for_oversized_bare_checkpoint(state) {
+        return Ok(StreamPayloadOutcome::stop_with_progress());
     }
 
     // Keep streaming until explicit stream end ([DONE]/EOF) or the outer loop's

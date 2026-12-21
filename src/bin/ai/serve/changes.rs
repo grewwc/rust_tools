@@ -4122,6 +4122,152 @@ fn sync_publish_remote(git: Git, directory: &Arc<File>, branch: &str) -> Result<
     }
 }
 
+fn sync_fetch_refspec_coverage(
+    git: Git,
+    directory: &Arc<File>,
+    target: &SyncTarget,
+) -> Result<(bool, bool)> {
+    if target.remote == "." {
+        return Ok((true, false));
+    }
+    let key = format!("remote.{}.fetch", target.remote);
+    let existing = git.run(
+        git.in_directory(directory)
+            .args(["config", "--get-all", key.as_str()]),
+        PROBE_LIMIT,
+    )?;
+    let refspecs = match existing.code() {
+        Some(0) => existing.data.text().unwrap_or_default(),
+        Some(1) => "",
+        _ => return Err(Failure::Git),
+    };
+    let mut covered = false;
+    let mut excluded = false;
+    for line in refspecs.lines() {
+        let spec = line.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        if let Some(pattern) = spec.strip_prefix('^') {
+            if sync_ref_pattern_matches(pattern, &target.merge_ref) {
+                excluded = true;
+            }
+            continue;
+        }
+        let spec = spec.strip_prefix('+').unwrap_or(spec);
+        let Some((from, to)) = spec.split_once(':') else {
+            continue;
+        };
+        if sync_refspec_maps(from, to, &target.merge_ref, &target.upstream_ref) {
+            covered = true;
+        }
+    }
+    Ok((covered && !excluded, excluded))
+}
+
+fn sync_ensure_fetch_refspec(
+    git: Git,
+    directory: &Arc<File>,
+    target: &SyncTarget,
+) -> Result<()> {
+    let (covered, excluded) = sync_fetch_refspec_coverage(git, directory, target)?;
+    if covered {
+        return Ok(());
+    }
+    if excluded {
+        return Err(Failure::SyncFailed(format!(
+            "remote {} fetch refspec excludes {}",
+            target.remote, target.branch
+        )));
+    }
+    if target.remote == "." {
+        return Ok(());
+    }
+    let key = format!("remote.{}.fetch", target.remote);
+    for reference in [&target.merge_ref, &target.upstream_ref] {
+        let check = git.run(
+            git.in_directory(directory)
+                .args(["check-ref-format", reference.as_str()]),
+            PROBE_LIMIT,
+        )?;
+        if check.code() != Some(0) {
+            return Err(Failure::SyncFailed(
+                "cannot establish upstream tracking for this branch".to_string(),
+            ));
+        }
+    }
+    let refspec = format!("+{}:{}", target.merge_ref, target.upstream_ref);
+    let added = git.run(
+        git.in_directory(directory).args([
+            "config",
+            "--local",
+            "--add",
+            key.as_str(),
+            refspec.as_str(),
+        ]),
+        PROBE_LIMIT,
+    )?;
+    if added.code() != Some(0) {
+        return Err(Failure::SyncFailed(
+            "could not configure upstream fetch tracking".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn sync_remote_branch_exists(
+    git: Git,
+    directory: &Arc<File>,
+    target: &SyncTarget,
+) -> bool {
+    if target.remote == "." {
+        return false;
+    }
+    let probe = git.limited(SYNC_FETCH_TIME_LIMIT);
+    let mut command = probe.network_command_in(directory);
+    let uploadpack = format!("remote.{}.uploadpack=git-upload-pack", target.remote);
+    command.args(["-c", uploadpack.as_str()]);
+    command.args([
+        "ls-remote",
+        "--exit-code",
+        "--heads",
+        target.remote.as_str(),
+        target.merge_ref.as_str(),
+    ]);
+    matches!(probe.run_sync(&mut command), Ok(output) if output.code() == Some(0))
+}
+
+fn sync_ref_pattern_matches(pattern: &str, value: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) if !suffix.contains('*') => {
+            value.len() >= prefix.len() + suffix.len()
+                && value.starts_with(prefix)
+                && value.ends_with(suffix)
+        }
+        Some(_) => false,
+        None => pattern == value,
+    }
+}
+
+fn sync_refspec_maps(from: &str, to: &str, source: &str, destination: &str) -> bool {
+    match (from.split_once('*'), to.split_once('*')) {
+        (None, None) => from == source && to == destination,
+        (Some((from_prefix, from_suffix)), Some((to_prefix, to_suffix)))
+            if !from_suffix.contains('*') && !to_suffix.contains('*') =>
+        {
+            if source.len() < from_prefix.len() + from_suffix.len()
+                || !source.starts_with(from_prefix)
+                || !source.ends_with(from_suffix)
+            {
+                return false;
+            }
+            let middle = &source[from_prefix.len()..source.len() - from_suffix.len()];
+            !middle.is_empty() && destination == format!("{to_prefix}{middle}{to_suffix}")
+        }
+        _ => false,
+    }
+}
+
 fn sync_head(git: Git, directory: &Arc<File>) -> Result<String> {
     let head = git.run(
         git.in_directory(directory)
@@ -4452,9 +4598,32 @@ fn write_sync(
     if sync_head(sync, &layout.root_directory)? != head {
         return Err(Failure::BranchChanged);
     }
-    let upstream_exists =
+    let mut upstream_exists =
         sync_upstream_exists(sync, &layout.root_directory, &target.upstream_ref)?;
+    if !upstream_exists && !target.new_upstream {
+        let (covered, _) = sync_fetch_refspec_coverage(sync, &layout.root_directory, &target)?;
+        if !covered && sync_remote_branch_exists(sync, &layout.root_directory, &target) {
+            sync_ensure_fetch_refspec(sync, &layout.root_directory, &target)?;
+            let refetched = sync_fetch(sync, &layout.root_directory, &target)?;
+            if refetched.code() != Some(0) {
+                return Err(Failure::SyncFailed(sync_error("fetch", &refetched)));
+            }
+            verify_scope()?;
+            let after_refetch = sync_target(sync, &layout.root_directory)?;
+            if after_refetch.branch != target.branch
+                || after_refetch.upstream_ref != target.upstream_ref
+            {
+                return Err(Failure::BranchChanged);
+            }
+            if sync_head(sync, &layout.root_directory)? != head {
+                return Err(Failure::BranchChanged);
+            }
+            upstream_exists =
+                sync_upstream_exists(sync, &layout.root_directory, &target.upstream_ref)?;
+        }
+    }
     let (ahead, behind) = if !upstream_exists && target.new_upstream {
+        sync_ensure_fetch_refspec(sync, &layout.root_directory, &target)?;
         (1, 0)
     } else {
         sync_counts(sync, &layout.root_directory, &target.upstream_ref)?
@@ -4504,6 +4673,18 @@ fn write_sync(
         status = "pushed";
     }
     if target.new_upstream {
+        sync_ensure_fetch_refspec(sync, &layout.root_directory, &target)?;
+        if !sync_upstream_exists(sync, &layout.root_directory, &target.upstream_ref)? {
+            let refetched = sync_fetch(sync, &layout.root_directory, &target)?;
+            if refetched.code() != Some(0) {
+                return Err(Failure::SyncFailed(sync_error("fetch", &refetched)));
+            }
+        }
+        if !sync_upstream_exists(sync, &layout.root_directory, &target.upstream_ref)? {
+            return Err(Failure::SyncFailed(
+                "upstream tracking ref could not be established".to_string(),
+            ));
+        }
         sync_set_upstream(sync, &layout.root_directory, &target)?;
         let configured = sync_target(sync, &layout.root_directory)?;
         if configured.branch != target.branch

@@ -75,16 +75,6 @@ pub(in crate::ai) enum ToolCallReasoningReplay {
     ThinkingWithTools,
 }
 
-impl ToolCallReasoningReplay {
-    pub(in crate::ai) fn enabled(self, registry_opt_in: bool, thinking_with_tools: bool) -> bool {
-        match self {
-            Self::RegistryOptIn => registry_opt_in,
-            Self::Always => true,
-            Self::ThinkingWithTools => thinking_with_tools,
-        }
-    }
-}
-
 /// Wire encoding dialect for the thinking switch and reasoning replay.
 pub(in crate::ai) trait ThinkingDialect: Sync {
     /// Encodes the logical switch `enable` into request-body fields. An empty

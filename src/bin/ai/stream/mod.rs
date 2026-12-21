@@ -37,10 +37,10 @@ pub(crate) fn project_visible_body(text: &str) -> String {
     ))
 }
 
-/// A `context_checkpoint` block belongs inside `<meta:self_note>`, where the
-/// stream strips it and saves its body as a hidden note. Models occasionally
-/// write the block straight into the body; it is a memo, not an answer, so the
-/// displayed transcript drops it. Canonical history keeps the original bytes.
+/// Streaming routes both wrapped and bare `context_checkpoint` blocks into
+/// hidden metadata so their bodies are saved as checkpoints. This terminal
+/// projection covers text that never went through the streaming path and legacy
+/// messages whose canonical history kept the original bytes.
 pub(crate) fn strip_context_checkpoint_blocks(text: &str) -> String {
     let mut filter = state::HiddenRegionTerminalFilter::strip(
         CONTEXT_CHECKPOINT_OPEN,

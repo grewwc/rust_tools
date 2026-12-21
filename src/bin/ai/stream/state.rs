@@ -25,6 +25,8 @@ use super::{
 /// header/footer labels at terminal display time; see `ThinkingFoldState` and the markdown renderer).
 pub(super) const THINKING_TAG_TEXT: &str = "╭─ thinking";
 pub(super) const END_THINKING_TAG_TEXT: &str = "╰─ done thinking";
+pub(super) const HIDDEN_META_OPEN: &str = "<meta:self_note>";
+pub(super) const HIDDEN_META_CLOSE: &str = "</meta:self_note>";
 
 pub(super) struct StreamMarkers {
     pub(super) thinking_tag: String,
@@ -40,8 +42,8 @@ impl StreamMarkers {
         Self {
             thinking_tag: THINKING_TAG_TEXT.to_string(),
             end_thinking_tag: END_THINKING_TAG_TEXT.to_string(),
-            hidden_begin: "<meta:self_note>",
-            hidden_end: "</meta:self_note>",
+            hidden_begin: HIDDEN_META_OPEN,
+            hidden_end: HIDDEN_META_CLOSE,
             subagent_fold_header: None,
             subagent_fold_footer: None,
         }
@@ -583,17 +585,30 @@ pub(super) struct StreamContentState {
     pub(super) content_think_demuxer: ContentThinkDemuxer,
 }
 
+/// Project the raw server snapshot to the visible form the client assembled:
+/// hidden `<meta:self_note>` regions and bare context checkpoints are not part
+/// of the delta-assembled assistant body even though the snapshot carries them.
+/// This reuses the streaming parser so literal tags inside Markdown code stay
+/// visible and nested/unclosed regions follow the same rules as the live stream.
+fn reconciliation_text(text: &str) -> String {
+    let without_digest = crate::ai::request::strip_digest_blocks(text);
+    super::extract::visible_body_after_hidden_meta(&without_digest)
+}
+
 /// Whether the delta-assembled body lost its tail in transport: the server copy is
-/// longer, the client body is its strict prefix, and the missing tail carries
-/// non-whitespace content. Both sides go through the same digest-strip + trim
-/// normalization used for display. Any other difference (rephrasing, reordering,
-/// extra whitespace) is not machine-decidable and must never trigger a retry.
+/// longer, the client body is its strict prefix after hidden-region normalization,
+/// and the missing tail carries non-whitespace content. Any other difference
+/// (rephrasing, reordering, extra whitespace) is not machine-decidable and must
+/// never trigger a retry.
 pub(super) fn response_server_text_mismatch(client_text: &str, server_text: &str) -> bool {
     if server_text.is_empty() {
         return false;
     }
+    // The client body is already the visible output of the streaming parser;
+    // running hidden-region parsing over it again would reinterpret restored
+    // literal text (for example `<meta:self_note>` inside an unclosed checkpoint).
     let client = crate::ai::request::strip_digest_blocks(client_text);
-    let server = crate::ai::request::strip_digest_blocks(server_text);
+    let server = reconciliation_text(server_text);
     let (client, server) = (client.trim(), server.trim());
     if client.is_empty() || client == server {
         return false;
@@ -731,9 +746,15 @@ impl StreamContentState {
 #[derive(Default)]
 pub(super) struct HiddenMetaParseState {
     pub(super) hidden_open: bool,
-    pub(super) hidden_begin_match: usize,
+    pub(super) open_marker_probe: String,
+    pub(super) open_marker_thinking: bool,
     pub(super) hidden_end_match: usize,
-    pub(super) hidden_begin_thinking: bool,
+    pub(super) bare_checkpoint_open: bool,
+    pub(super) bare_checkpoint_body: String,
+    pub(super) bare_checkpoint_close_match: usize,
+    /// The buffered bare-checkpoint body passed its byte limit; the stream
+    /// stops after this frame and the body is discarded instead of restored.
+    pub(super) bare_checkpoint_overflowed: bool,
     pub(super) content_markdown: super::extract::HiddenMetaMarkdownState,
     pub(super) thinking_markdown: super::extract::HiddenMetaMarkdownState,
 }
@@ -955,5 +976,57 @@ mod tests {
         // Empty client body carries no comparison signal.
         assert!(!response_server_text_mismatch("", "hello world"));
         assert!(!response_server_text_mismatch("   ", "hello world"));
+        // Hidden regions are absent from the client body but present in the server
+        // snapshot; both sides share the same projection before prefix comparison.
+        let checkpoint = "<context_checkpoint>\nsummary: Saved\nbody\n</context_checkpoint>";
+        assert!(!response_server_text_mismatch(
+            "answer",
+            &format!("answer{checkpoint}")
+        ));
+        assert!(response_server_text_mismatch(
+            "answer",
+            &format!("answer{checkpoint} lost tail")
+        ));
+        assert!(!response_server_text_mismatch(
+            "answer",
+            "answer<meta:self_note>private</meta:self_note>"
+        ));
+        assert!(!response_server_text_mismatch(
+            "answer",
+            "answer<meta:self_note>unclosed private"
+        ));
+        // An unclosed bare checkpoint restores its body on both sides, so a
+        // substantive missing tail is still detected.
+        assert!(response_server_text_mismatch(
+            "answer",
+            "answer<context_checkpoint>\nsummary: partial\nlost tail"
+        ));
+        // Tags inside Markdown code are literal text on both sides; losing the
+        // code tail must still be reported instead of normalized away.
+        let indented_checkpoint =
+            "    <context_checkpoint>\n    summary: literal\n    </context_checkpoint>";
+        assert!(response_server_text_mismatch(
+            "answer",
+            &format!("answer\n{indented_checkpoint}")
+        ));
+        // A literal `<meta:self_note>` mention inside a complete checkpoint summary
+        // is checkpoint body text, not a hidden-region opener.
+        let checkpoint_with_literal_meta = "<context_checkpoint>\nsummary: mentions <meta:self_note> marker\nbody\n</context_checkpoint>";
+        assert!(!response_server_text_mismatch(
+            "answer",
+            &format!("answer{checkpoint_with_literal_meta}")
+        ));
+        assert!(response_server_text_mismatch(
+            "answer",
+            &format!("answer{checkpoint_with_literal_meta}lost tail")
+        ));
+        // An unclosed bare checkpoint is restored verbatim by the live stream;
+        // the already-restored client body must not be reparsed as hidden markup.
+        let unclosed_restored =
+            "answer\nsummary: mentions <meta:self_note> literal\nbody";
+        assert!(!response_server_text_mismatch(
+            unclosed_restored,
+            "answer<context_checkpoint>\nsummary: mentions <meta:self_note> literal\nbody"
+        ));
     }
 }

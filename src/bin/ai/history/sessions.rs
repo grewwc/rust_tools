@@ -1361,14 +1361,6 @@ impl SessionStore {
         remove_session_write_root_sqlite(&self.session_history_file(session_id), root)
     }
 
-    /// Whether an LLM-generated title already exists.
-    pub(in crate::ai) fn has_generated_title(&self, session_id: &str) -> bool {
-        self.read_session_title_with_origin(session_id)
-            .ok()
-            .flatten()
-            .is_some_and(|title| title.origin == SessionTitleOrigin::Model)
-    }
-
     pub(in crate::ai) fn read_all_messages(&self, session_id: &str) -> io::Result<Vec<Message>> {
         Self::validate_session_id(session_id)?;
         let path = self.session_history_file(session_id);
