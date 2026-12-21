@@ -2,7 +2,7 @@
 //! Recorded task continuations require terminal publication and the actual backend run to end.
 
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
 use rust_tools::commonw::FastMap;
 
@@ -22,6 +22,7 @@ static SESSIONS: LazyLock<Mutex<FastMap<BackendId, SessionIndex>>> =
     LazyLock::new(|| Mutex::new(FastMap::default()));
 static ACTIVE_RUNS: LazyLock<Mutex<FastMap<(BackendId, String), SessionSlot>>> =
     LazyLock::new(|| Mutex::new(FastMap::default()));
+static ACTIVE_RUNS_CONDVAR: LazyLock<Condvar> = LazyLock::new(Condvar::new);
 
 /// Owned by the actual blocking runner, including time spent queued on the blocking pool.
 /// Aborting its async waiter does not make a still-running CLI resumable.
@@ -75,7 +76,21 @@ impl Drop for BackendRunGuard {
             active.remove(&key);
         }
         drop(active);
+        ACTIVE_RUNS_CONDVAR.notify_all();
         crate::ai::driver::notify_scheduler();
+    }
+}
+
+/// Wait until the actual backend runner has released its guard. Aborting the async waiter is not
+/// enough: a TraeCLI `spawn_blocking` worker can still drain queued events into the progress slot.
+/// Callers must invoke this outside the kernel lock, then take their terminal evidence snapshot.
+pub(crate) fn wait_for_backend_run(backend: BackendId, task_id: &str) {
+    let key = (backend, task_id.to_string());
+    let mut active = lock_unpoisoned(&ACTIVE_RUNS);
+    while active.contains_key(&key) {
+        active = ACTIVE_RUNS_CONDVAR
+            .wait(active)
+            .unwrap_or_else(|poison| poison.into_inner());
     }
 }
 

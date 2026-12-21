@@ -85,19 +85,10 @@ impl TraeCliOutcome {
     /// acknowledgment of a background notification) must not hide an earlier
     /// report. Nothing is trimmed or capped.
     pub(crate) fn parent_payload(&self) -> String {
-        if self.messages.len() <= 1 {
-            return self.result.clone();
-        }
-        let total = self.messages.len();
-        let mut payload = String::new();
-        for (index, message) in self.messages.iter().enumerate() {
-            if index > 0 {
-                payload.push_str("\n\n");
-            }
-            payload.push_str(&format!("[Subagent message {}/{total}]\n", index + 1));
-            payload.push_str(message);
-        }
-        payload
+        crate::ai::driver::runtime_ctx::format_subagent_message_payload(
+            &self.messages,
+            &self.result,
+        )
     }
 }
 
@@ -254,9 +245,7 @@ fn session_mcp_config_override(spec: &ExternalSubagentSpec) -> Option<String> {
 /// Render the backend-neutral `SessionMcpServerSpec` in TraeCLI's `-c` TOML
 /// override syntax. Future external backends reuse the same descriptor with
 /// their own config format instead of duplicating the launch arguments.
-fn render_session_mcp_override(
-    server: &crate::ai::session_mcp::SessionMcpServerSpec,
-) -> String {
+fn render_session_mcp_override(server: &crate::ai::session_mcp::SessionMcpServerSpec) -> String {
     let args = server
         .args
         .iter()
@@ -498,7 +487,36 @@ async fn run_traecli_subagent_with(
     binary: &str,
     startup_timeout: Duration,
 ) -> Result<TraeCliOutcome, String> {
-    run_traecli_subagent_with_session(spec, cancel, binary, startup_timeout, None, None).await
+    run_traecli_subagent_with_session(
+        spec,
+        cancel,
+        binary,
+        startup_timeout,
+        TRAECLI_IDLE_TIMEOUT,
+        None,
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn run_traecli_subagent_with_timeouts(
+    spec: &ExternalSubagentSpec,
+    cancel: Arc<AtomicBool>,
+    binary: &str,
+    startup_timeout: Duration,
+    idle_timeout: Duration,
+) -> Result<TraeCliOutcome, String> {
+    run_traecli_subagent_with_session(
+        spec,
+        cancel,
+        binary,
+        startup_timeout,
+        idle_timeout,
+        None,
+        None,
+    )
+    .await
 }
 
 /// The registered adapter supplies a session slot explicitly so failures retain
@@ -514,6 +532,7 @@ pub(super) async fn run_traecli_subagent_with_events(
         cancel,
         &traecli_binary(),
         TRAECLI_STARTUP_TIMEOUT,
+        TRAECLI_IDLE_TIMEOUT,
         Some(session_slot),
         Some(evidence_slot),
     )
@@ -525,6 +544,7 @@ async fn run_traecli_subagent_with_session(
     cancel: Arc<AtomicBool>,
     binary: &str,
     startup_timeout: Duration,
+    idle_timeout: Duration,
     supplied_session_slot: Option<TraeCliSessionSlot>,
     evidence_slot: Option<TraeCliEvidenceSlot>,
 ) -> Result<TraeCliOutcome, String> {
@@ -576,11 +596,12 @@ async fn run_traecli_subagent_with_session(
             // Blocking workers do not inherit Tokio task locals. Carry the task and session
             // scopes so checkpoint events use the same persistence/notification path.
             let run = || {
-                run_traecli_blocking_with_evidence(
+                run_traecli_blocking_with_timeouts(
                     &owned,
                     worker_cancel,
                     &binary,
                     startup_timeout,
+                    idle_timeout,
                     vec![worker_slot, worker_attempt_slot],
                     worker_evidence_slot,
                 )
@@ -607,10 +628,13 @@ async fn run_traecli_subagent_with_session(
         if cancel.load(Ordering::Acquire) || error == "traecli subagent cancelled" {
             return Err("traecli subagent cancelled".to_string());
         }
-        // Missing final output does not prove the run failed: tools may already
-        // have mutated state. Return the incomplete result without replaying it.
+        // Missing final output or a watchdog-detected stall does not prove the
+        // run failed: tools may already have mutated state. Return the
+        // incomplete result without replaying it; the captured session remains
+        // available for backend_continue_from.
         if error.starts_with("traecli produced no result event")
             || error == "traecli produced an empty result"
+            || error.starts_with(TRAECLI_IDLE_TIMEOUT_ERROR)
         {
             return Err(error);
         }
@@ -655,6 +679,15 @@ async fn run_traecli_subagent_with_session(
 /// an unresponsive CLI reports failure promptly. Any nonempty stdout line
 /// disables this watchdog.
 const TRAECLI_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
+/// Bound post-startup silence while no item is in flight, such as a model
+/// request whose stream never resumes. Active items (commands, tools, and
+/// streaming responses) keep this watchdog disabled so long-running work is
+/// not killed. Normal turns complete within seconds; the observed silent stall
+/// exceeded nine minutes.
+const TRAECLI_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Error prefix for a watchdog-detected stall. The retry loop returns this
+/// failure without replaying the prompt.
+const TRAECLI_IDLE_TIMEOUT_ERROR: &str = "traecli emitted no events for ";
 const TRAECLI_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const TRAECLI_MAX_RETRIES: usize = 2;
 const TRAECLI_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -756,6 +789,26 @@ fn run_traecli_blocking_with_evidence(
     session_slots: Vec<TraeCliSessionSlot>,
     evidence_slot: Option<TraeCliEvidenceSlot>,
 ) -> Result<TraeCliOutcome, String> {
+    run_traecli_blocking_with_timeouts(
+        spec,
+        cancel,
+        binary,
+        startup_timeout,
+        TRAECLI_IDLE_TIMEOUT,
+        session_slots,
+        evidence_slot,
+    )
+}
+
+fn run_traecli_blocking_with_timeouts(
+    spec: &ExternalSubagentSpec,
+    cancel: Arc<AtomicBool>,
+    binary: &str,
+    startup_timeout: Duration,
+    idle_timeout: Duration,
+    session_slots: Vec<TraeCliSessionSlot>,
+    evidence_slot: Option<TraeCliEvidenceSlot>,
+) -> Result<TraeCliOutcome, String> {
     let with_sandbox_hint = |mut error: String, stderr: &str| {
         if let Some(hint) = read_only_sandbox_hint(spec, true, &[error.as_str(), stderr]) {
             error.push_str(hint);
@@ -826,6 +879,7 @@ fn run_traecli_blocking_with_evidence(
     });
 
     let started_at = Instant::now();
+    let mut last_event_at = started_at;
     let mut stdout_text = String::new();
     let mut active_items = TraeCliActiveItems::default();
     let mut saw_event = false;
@@ -835,11 +889,21 @@ fn run_traecli_blocking_with_evidence(
                 continue;
             }
             saw_event = true;
+            last_event_at = Instant::now();
             record_traecli_event(spec, &line, &mut stdout_text, &mut active_items);
         }
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
+            // The reader can have queued events that the loop has not parsed yet. Drain them before
+            // releasing BackendRunGuard so the parent's terminal snapshot includes this evidence.
+            drain_stdout_events(
+                stdout_handle,
+                &stdout_rx,
+                spec,
+                &mut stdout_text,
+                &mut active_items,
+            );
             return Err("traecli subagent cancelled".to_string());
         }
         match child
@@ -850,11 +914,13 @@ fn run_traecli_blocking_with_evidence(
             None if !saw_event && started_at.elapsed() >= startup_timeout => {
                 let _ = child.kill();
                 let _ = child.wait();
-                if let Some(handle) = stdout_handle {
-                    if handle.is_finished() {
-                        let _ = handle.join();
-                    }
-                }
+                drain_stdout_events(
+                    stdout_handle,
+                    &stdout_rx,
+                    spec,
+                    &mut stdout_text,
+                    &mut active_items,
+                );
                 let stderr_text = take_stderr_snapshot(stderr_handle, &stderr_shared);
                 let detail = truncate_head(stderr_text.trim(), 1_000);
                 let error = if detail.is_empty() {
@@ -866,6 +932,34 @@ fn run_traecli_blocking_with_evidence(
                     format!(
                         "traecli did not emit a startup event within {}s: {detail}",
                         startup_timeout.as_secs()
+                    )
+                };
+                return Err(with_sandbox_hint(error, &stderr_text));
+            }
+            None if saw_event
+                && active_items.phase().is_none()
+                && last_event_at.elapsed() >= idle_timeout =>
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+                drain_stdout_events(
+                    stdout_handle,
+                    &stdout_rx,
+                    spec,
+                    &mut stdout_text,
+                    &mut active_items,
+                );
+                let stderr_text = take_stderr_snapshot(stderr_handle, &stderr_shared);
+                let detail = truncate_head(stderr_text.trim(), 1_000);
+                let error = if detail.is_empty() {
+                    format!(
+                        "{TRAECLI_IDLE_TIMEOUT_ERROR}{}s while awaiting a backend response",
+                        idle_timeout.as_secs()
+                    )
+                } else {
+                    format!(
+                        "{TRAECLI_IDLE_TIMEOUT_ERROR}{}s while awaiting a backend response: {detail}",
+                        idle_timeout.as_secs()
                     )
                 };
                 return Err(with_sandbox_hint(error, &stderr_text));
@@ -1114,19 +1208,26 @@ fn record_traecli_event(
     if let Ok(value) = serde_json::from_str::<Value>(line) {
         if let Some(kind) = value.get("type").and_then(Value::as_str) {
             let (phase, activity) = traecli_event_progress(kind, &value, active_items);
-            publish_traecli_activity(spec, phase, &activity);
+            let mut checkpoints = Vec::new();
             if kind == "item.completed"
                 && let Some(item) = value.get("item")
                 && item.get("type").and_then(Value::as_str) == Some("agent_message")
                 && let Some(text) = item.get("text").and_then(Value::as_str)
                 && let Some(slot) = spec.phase_slot.as_ref()
             {
-                traecli_message_text(text, |summary, body| {
-                    crate::ai::driver::runtime_ctx::publish_subagent_checkpoint_to_slot(
-                        slot, summary, body,
-                    );
+                let remaining = traecli_message_text(text, |summary, body| {
+                    checkpoints.push((summary.to_string(), body.to_string()));
                 });
+                crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
+                    slot, &remaining,
+                );
+                for (summary, body) in checkpoints {
+                    crate::ai::driver::runtime_ctx::publish_subagent_checkpoint_to_slot(
+                        slot, &summary, &body,
+                    );
+                }
             }
+            publish_traecli_activity(spec, phase, &activity);
         }
     }
     if !stdout.is_empty() {
@@ -2660,6 +2761,46 @@ exit {exit_code}"#,
     }
 
     #[test]
+    fn streamed_agent_messages_are_retained_for_terminal_evidence() {
+        let mut spec = test_spec();
+        let slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
+        spec.phase_slot = Some(slot.clone());
+        let mut stdout = String::new();
+        let mut active_items = TraeCliActiveItems::default();
+        for text in [
+            "first completed finding".to_string(),
+            "<context_checkpoint>\nsummary: Saved finding\ncheckpoint body\n</context_checkpoint>"
+                .to_string(),
+            "second completed finding".to_string(),
+        ] {
+            record_traecli_event(
+                &spec,
+                &serde_json::json!({
+                    "type": "item.completed",
+                    "item": {"type": "agent_message", "text": text}
+                })
+                .to_string(),
+                &mut stdout,
+                &mut active_items,
+            );
+        }
+
+        let payload = crate::ai::driver::runtime_ctx::subagent_partial_evidence_payload(&slot)
+            .expect("completed messages must survive for terminal publication");
+        let (messages, checkpoint) = payload.split_once("Saved checkpoint excerpt").unwrap();
+        assert!(messages.contains("[Subagent message 1/2]\nfirst completed finding"));
+        assert!(messages.contains("[Subagent message 2/2]\nsecond completed finding"));
+        assert!(!messages.contains("checkpoint body"));
+        assert!(checkpoint.contains("checkpoint body"));
+        assert_eq!(
+            crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&slot)
+                .unwrap()
+                .checkpoint_revision,
+            1
+        );
+    }
+
+    #[test]
     fn parse_exec_json_keeps_final_answer_separate_from_checkpoints() {
         let output = r#"{"type":"item.completed","item":{"type":"agent_message","text":"final answer"}}
 {"type":"item.completed","item":{"type":"agent_message","text":"<context_checkpoint>\nsummary: Finding\ncheckpoint body\n</context_checkpoint>"}}"#;
@@ -2995,6 +3136,197 @@ sleep 2.5
 
     #[cfg(unix)]
     #[test]
+    fn idle_watchdog_fails_a_silent_stream_after_startup() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("traecli-idle-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("stalled.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+/bin/echo '{"type":"thread.started","thread_id":"t1"}'
+/bin/echo '{"type":"item.completed","item":{"id":"r1","type":"reasoning"}}'
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let started = Instant::now();
+        let err = run_traecli_blocking_with_timeouts(
+            &test_spec(),
+            Arc::new(AtomicBool::new(false)),
+            script.to_str().unwrap(),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+            Vec::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.starts_with(TRAECLI_IDLE_TIMEOUT_ERROR), "{err}");
+        assert!(err.contains("while awaiting a backend response"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "idle watchdog took {:?}",
+            started.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_watchdog_drains_queued_agent_message_before_timeout() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "traecli-idle-evidence-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("queued-on-timeout.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+parent=$$
+/bin/echo '{"type":"thread.started","thread_id":"t1"}'
+/bin/echo '{"type":"item.completed","item":{"id":"r1","type":"reasoning"}}'
+(
+    # Emit only after the watchdog has killed and reaped the direct child. The
+    # reader therefore queues this message during the timeout drain, not the
+    # top-of-loop drain.
+    while kill -0 "$parent" 2>/dev/null; do
+        sleep 0.01
+    done
+    /bin/echo '{"type":"item.completed","item":{"type":"agent_message","text":"queued watchdog finding"}}'
+) &
+exec sleep 30
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let mut spec = test_spec();
+        let slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
+        spec.phase_slot = Some(slot.clone());
+        let err = run_traecli_blocking_with_timeouts(
+            &spec,
+            Arc::new(AtomicBool::new(false)),
+            script.to_str().unwrap(),
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            Vec::new(),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.starts_with(TRAECLI_IDLE_TIMEOUT_ERROR), "{err}");
+        let payload = crate::ai::driver::runtime_ctx::subagent_partial_evidence_payload(&slot)
+            .expect("queued agent message must survive the idle timeout");
+        assert!(payload.contains("queued watchdog finding"), "{payload}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_watchdog_does_not_kill_an_active_command() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("traecli-active-{}-{}", std::process::id(), line!()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("active.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+/bin/echo '{"type":"thread.started","thread_id":"t1"}'
+/bin/echo '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"sleep 1"}}'
+sleep 1
+/bin/echo '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"sleep 1","exit_code":0}}'
+/bin/echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+"#,
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+
+        let started = Instant::now();
+        let outcome = run_traecli_blocking_with_timeouts(
+            &test_spec(),
+            Arc::new(AtomicBool::new(false)),
+            script.to_str().unwrap(),
+            Duration::from_secs(2),
+            Duration::from_millis(200),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome.result, "ok");
+        assert!(
+            started.elapsed() >= Duration::from_millis(900),
+            "the idle watchdog killed an active command"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traecli_idle_timeout_is_not_replayed() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        let script = retry_test_script(
+            r#"/bin/echo '{"type":"thread.started","thread_id":"stalled-session"}'
+/bin/echo '{"type":"item.completed","item":{"id":"r1","type":"reasoning"}}'
+exec sleep 30"#,
+        );
+        let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
+        let started = Instant::now();
+        let error = crate::ai::driver::runtime_ctx::SUBAGENT_TASK_ID
+            .scope(
+                task_id.clone(),
+                run_traecli_subagent_with_timeouts(
+                    &test_spec(),
+                    Arc::new(AtomicBool::new(false)),
+                    script.to_str().unwrap(),
+                    Duration::from_secs(2),
+                    Duration::from_millis(200),
+                ),
+            )
+            .await
+            .unwrap_err();
+        assert!(error.starts_with(TRAECLI_IDLE_TIMEOUT_ERROR), "{error}");
+        assert!(!error.contains("after 3 attempts"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "idle timeout retried instead of failing fast: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            std::fs::read_to_string(script.with_extension("count")).unwrap(),
+            "1\n"
+        );
+        assert_eq!(
+            record_traecli_session(&task_id, None).as_deref(),
+            Some("stalled-session")
+        );
+        assert_eq!(
+            resolve_continue_target(&task_id).unwrap(),
+            "stalled-session"
+        );
+        forget_traecli_session(&task_id);
+        remove_retry_test_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn inherited_stdio_does_not_hang_after_child_exit() {
         let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
         use std::os::unix::fs::PermissionsExt;
@@ -3166,7 +3498,10 @@ sleep 2.5
                 override_value.starts_with("mcp_servers.a_session={ command = "),
                 "{override_value}"
             );
-            assert!(override_value.contains("--session-mcp-server"), "{override_value}");
+            assert!(
+                override_value.contains("--session-mcp-server"),
+                "{override_value}"
+            );
             assert!(
                 override_value.contains("\"/home/user/.history_file.sqlite\""),
                 "{override_value}"
@@ -3198,8 +3533,10 @@ sleep 2.5
             "{override_value}"
         );
         assert!(
-            !override_value
-                .contains(&format!("\"{}\"", spec.cwd.join("data/history.sqlite").display())),
+            !override_value.contains(&format!(
+                "\"{}\"",
+                spec.cwd.join("data/history.sqlite").display()
+            )),
             "{override_value}"
         );
     }

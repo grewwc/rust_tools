@@ -3256,16 +3256,10 @@ fn start_background_task(
                 backend.run(context, events, backend_cancel).await
             }
         };
-        // External execution failures use empty output and default progress;
-        // backend sessions are captured independently.
+        // Execution failure and assistant-authored evidence are independent; retain any completed
+        // messages or checkpoints supplied by the backend alongside the terminal error.
         let (captured_output, response_for_validation, progress) =
-            if outcome.execution_error.is_some()
-                && execution_mode == task_tools::ExecutionMode::External
-            {
-                (String::new(), String::new(), default_progress.to_string())
-            } else {
-                (outcome.parent_payload, outcome.validation_body, outcome.progress)
-            };
+            (outcome.parent_payload, outcome.validation_body, outcome.progress);
         let result = outcome.execution_error.map_or(Ok(()), Err);
         let backend_session = outcome.backend_session;
         if let Some(session) = &backend_session {

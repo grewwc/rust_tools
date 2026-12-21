@@ -553,10 +553,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
                 backend.run(context, events, backend_cancel).await
             }
         };
-        // External failures retain the existing empty-body contract; kernel
-        // evidence remains in the driver's result slot for recovery below.
-        if outcome.execution_error.is_none()
-            || execution_mode == task_tools::ExecutionMode::KernelDriver
+        // Preserve backend-supplied partial evidence on failure as well as successful final text.
         {
             let mut guard = backend_result_slot.lock().await;
             guard.parent_payload = outcome.parent_payload;

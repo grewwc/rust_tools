@@ -241,9 +241,10 @@ impl Outcome {
             .and_then(runtime_ctx::subagent_progress_state_snapshot);
         Self {
             execution_error: Some(error),
-            parent_payload: progress_snapshot
+            parent_payload: events
+                .phase_slot
                 .as_ref()
-                .and_then(|snapshot| snapshot.checkpoint_excerpt.clone())
+                .and_then(runtime_ctx::subagent_partial_evidence_payload)
                 .unwrap_or_default(),
             progress: progress_snapshot
                 .as_ref()

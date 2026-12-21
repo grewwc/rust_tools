@@ -499,6 +499,14 @@ pub(crate) fn execute_task_wait(args: &Value) -> Result<String, String> {
             }
         }
     }
+    // Do not snapshot a blocking backend's evidence until its queued output has been drained.
+    // Waiting here is outside the kernel critical section below.
+    for tid in &task_ids {
+        let entry = entries.get(tid).expect("validated");
+        if entry.started_at.elapsed() > SUBAGENT_WALL_CLOCK_TIMEOUT {
+            backend_session::wait_for_backend_run(entry.backend.unwrap_or_default(), tid);
+        }
+    }
     let wait_result = with_os_kernel(|os| {
         for tid in &task_ids {
             let entry = entries.get(tid).expect("validated");
@@ -775,14 +783,18 @@ pub(super) fn write_terminal_subagent_result(
     // state alone does not stop the Future inside the hosting process. Only then terminate the
     // kernel process and publish the terminal result.
     let cancelled = status == TaskTerminalStatus::Cancelled.as_str();
-    let partial_output = cancelled
+    let retain_partial_output = cancelled || status == TaskTerminalStatus::Timeout.as_str();
+    let partial_output = retain_partial_output
         .then(|| {
-            task_progress_slot(task_id)
-                .and_then(|slot| {
-                    crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&slot)
-                })
-                .as_ref()
-                .and_then(cancellation_partial_output)
+            task_progress_slot(task_id).and_then(|slot| {
+                crate::ai::driver::runtime_ctx::subagent_partial_evidence_payload(&slot).or_else(
+                    || {
+                        crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&slot)
+                            .as_ref()
+                            .and_then(cancellation_activity_output)
+                    },
+                )
+            })
         })
         .flatten();
     let _ = os.kill_process(pid, format!("{}: {}", status, reason));
@@ -811,18 +823,11 @@ pub(super) fn write_terminal_subagent_result(
     os.set_current_pid(original);
 }
 
-/// Running backends keep unfinished assistant text locally. Preserve their shared checkpoint
-/// excerpt, or an activity line, with explicit provenance rather than presenting it as a final answer.
-fn cancellation_partial_output(
+/// With no completed message or checkpoint, retain the latest activity as diagnostic progress
+/// rather than presenting it as a final answer.
+fn cancellation_activity_output(
     snapshot: &crate::ai::driver::runtime_ctx::SubagentProgressSnapshot,
 ) -> Option<String> {
-    if let Some(excerpt) = snapshot.checkpoint_excerpt.as_deref()
-        && !excerpt.trim().is_empty()
-    {
-        return Some(format!(
-            "Saved checkpoint excerpt (partial result):\n{excerpt}"
-        ));
-    }
     snapshot
         .timeline
         .iter()
@@ -2002,6 +2007,12 @@ mod tests {
                     last_progress_persisted_at: None,
                 };
                 insert_task_entry_for_test(task_id.clone(), entry.clone());
+                let progress_slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
+                crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
+                    &progress_slot,
+                    "retained terminal evidence",
+                );
+                lock_unpoisoned(&TASK_PROGRESS_REGISTRY).insert(task_id.clone(), progress_slot);
                 let error = "original terminal reason";
                 write_terminal_subagent_result(
                     &mut os,
@@ -2022,6 +2033,16 @@ mod tests {
                 let cancelled = status == TaskTerminalStatus::Cancelled;
                 assert_eq!(result.error.as_deref(), (!cancelled).then_some(error));
                 assert_eq!(result.cancel_reason.as_deref(), cancelled.then_some(error));
+                if cancelled || status == TaskTerminalStatus::Timeout {
+                    assert!(
+                        result
+                            .partial_output
+                            .as_deref()
+                            .unwrap()
+                            .contains("retained terminal evidence")
+                    );
+                    assert!(result.output.contains("retained terminal evidence"));
+                }
                 assert_eq!(
                     result.backend_session.as_deref(),
                     known_session.then_some(session)

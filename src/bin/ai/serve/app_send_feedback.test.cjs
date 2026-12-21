@@ -33,6 +33,43 @@ function assertControl(h, blocked = !h.c.canSend()) {
   assert.equal(button.getAttribute("aria-disabled"), String(blocked));
   if (blocked) assert.equal(button.title, button.getAttribute("aria-label"), "the blocked control describes its action");
 }
+function mountComposerEditor(h) {
+  const c = h.c, prompt = h.elements.prompt;
+  h.elements.cmdmenu.contains = () => false;
+  const editor = h.document.createElement("div");
+  h.elements.promptedit = editor;
+  const wireEvents = (node) => {
+    const listeners = new Map();
+    node.addEventListener = (type, handler) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(handler);
+    };
+    node.dispatchEvent = (event) => {
+      event.target ||= node;
+      for (const handler of listeners.get(event.type) || []) handler(event);
+      return true;
+    };
+  };
+  wireEvents(prompt);
+  wireEvents(editor);
+  prompt.value = "";
+  prompt.selectionStart = prompt.selectionEnd = 0;
+  prompt.setSelectionRange = function(start, end) { this.selectionStart = start; this.selectionEnd = end; };
+  vm.runInContext(script.slice(
+    script.indexOf("function createPromptHistory("), script.indexOf("function setPromptValue("),
+  ), c);
+  c.promptHistory = c.createPromptHistory(prompt);
+  Object.assign(c, {
+    promptEditorSyncSelection() {}, renderPromptPreview() {}, handlePromptPaste() {}, flushLayout() {},
+    growPrompt() {}, scheduleGrow() {}, refreshCommandMenu() {}, closeCommandMenu() {},
+    composerBox() { return null; }, watchComposerBox() {}, pendingShare: "", pendingAppend: "",
+  });
+  const start = script.indexOf('$("prompt").addEventListener("compositionstart"');
+  const end = script.indexOf('document.addEventListener("pointerdown"', start);
+  assert.ok(start >= 0 && end > start, "the real composer editor handlers are loaded");
+  vm.runInContext(script.slice(start, end), c);
+  return editor;
+}
 function assertRejected(h, draft, { blocked = !h.c.canSend(), requests = 0 } = {}) {
   assert.equal(h.elements.prompt.value, draft, "a rejected attempt preserves the draft");
   assert.equal(h.requests.length, requests, "a rejected attempt cannot start a model turn");
@@ -54,6 +91,31 @@ test("an idle send click starts the ordinary turn and clears its draft", async (
   assert.equal(h.requests[0].body.model, "selected-model");
   assert.equal(h.elements.prompt.value, "");
   assert.equal(h.c.executionState().live, true);
+  await h.accept();
+  h.reader.frame('event: done\ndata: {}\n\n');
+  h.reader.eof();
+  await submitted;
+  await h.dispose();
+});
+
+test("a final editor input commits a dropped composition before the real send click", async () => {
+  const h = harness(), c = h.c, prompt = h.elements.prompt;
+  const editor = mountComposerEditor(h);
+  editor.dispatchEvent({ type: "compositionstart" });
+  editor.dispatchEvent({ type: "beforeinput", inputType: "insertCompositionText", data: "no test?", isComposing: true });
+  // A blur can precede the final input when the send button takes focus.
+  editor.dispatchEvent({ type: "focusout" });
+  editor.dispatchEvent({ type: "input", inputType: "insertText", data: "no test?", isComposing: false });
+  assert.equal(prompt.value, "no test?");
+  assert.equal(c.promptComposing, false);
+  assert.equal(c.canSend(), true);
+  // A late compositionend must not insert the committed text a second time.
+  editor.dispatchEvent({ type: "compositionend", data: "no test?" });
+  assert.equal(prompt.value, "no test?");
+  const submitted = h.elements.send.onclick();
+  await settle();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].body.prompt, "no test?");
   await h.accept();
   h.reader.frame('event: done\ndata: {}\n\n');
   h.reader.eof();

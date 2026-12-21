@@ -136,6 +136,7 @@ pub(crate) fn reap_timed_out_subagents() {
                     e.completion_futex_addr,
                     e.abort_handle.clone(),
                     e.cancel_stream.clone(),
+                    e.backend,
                 )
             })
             .collect::<Vec<_>>()
@@ -145,16 +146,22 @@ pub(crate) fn reap_timed_out_subagents() {
     }
     // Signal cancellation and request abort before taking the kernel lock; abort does not wait
     // for the worker Future to finish.
-    for (_, _, _, _, _, abort_handle, cancel_stream) in &candidates {
+    for (_, _, _, _, _, abort_handle, cancel_stream, _) in &candidates {
         cancel_stream.store(true, Ordering::Release);
         if let Some(handle) = abort_handle {
             handle.abort();
         }
     }
+    // A blocking backend can outlive its aborted async waiter. Let it drain queued evidence before
+    // taking the terminal snapshot, but never wait while holding the kernel lock.
+    for (task_id, _, _, _, _, _, _, backend) in &candidates {
+        backend_session::wait_for_backend_run(backend.unwrap_or_default(), task_id);
+    }
     // Step 3: hold only the kernel lock and check each process; if still running, kill it + write
     // the timeout terminal state.
     let _ = with_os_kernel(|os| {
-        for (task_id, session_id, pid, result_channel_id, completion_futex_addr, _, _) in candidates
+        for (task_id, session_id, pid, result_channel_id, completion_futex_addr, _, _, _) in
+            candidates
         {
             if !is_task_pending(os, pid)? {
                 // The process already ended (completed normally / failed / killed by someone
@@ -780,7 +787,7 @@ fn execute_task_cancel_with_progress(
         // Recheck terminal state under the kernel lock before cancellation so results published
         // after preflight remain intact. Finished tasks keep their real result and resources
         // for `task_wait` / `task_status` collection.
-        let was_pending = with_os_kernel(|os| {
+        let cancellation_requested = with_os_kernel(|os| {
             if !task_state_snapshot(os, entry.result_channel_id, entry.pid)?.1 {
                 return Ok(false);
             }
@@ -790,17 +797,31 @@ fn execute_task_cancel_with_progress(
             if let Some(handle) = &entry.abort_handle {
                 handle.abort();
             }
-            write_terminal_subagent_result(
-                os,
-                &tid,
-                entry.pid,
-                entry.result_channel_id,
-                entry.completion_futex_addr,
-                TaskTerminalStatus::Cancelled.as_str(),
-                &reason,
-            );
             Ok(true)
         })?;
+        let was_pending = if cancellation_requested {
+            // The blocking TraeCLI worker drains queued stdout after the async waiter is aborted.
+            // Wait outside the kernel lock so its progress updates cannot deadlock with collection.
+            backend_session::wait_for_backend_run(entry.backend.unwrap_or_default(), &tid);
+            // Another terminal path may have won while the backend was stopping.
+            with_os_kernel(|os| {
+                if !task_state_snapshot(os, entry.result_channel_id, entry.pid)?.1 {
+                    return Ok(false);
+                }
+                write_terminal_subagent_result(
+                    os,
+                    &tid,
+                    entry.pid,
+                    entry.result_channel_id,
+                    entry.completion_futex_addr,
+                    TaskTerminalStatus::Cancelled.as_str(),
+                    &reason,
+                );
+                Ok(true)
+            })?
+        } else {
+            false
+        };
         if was_pending {
             record_uncollected_terminal_status(
                 &entry.session_id,
@@ -1243,6 +1264,92 @@ mod optimization_gate_tests {
             assert_eq!(
                 selected["payload"]["partial_output"],
                 terminal["partial_output"]
+            );
+        });
+    }
+
+    #[test]
+    fn task_cancel_force_preserves_completed_backend_messages_without_a_checkpoint() {
+        with_cancellation_test_context(|| {
+            let tasks = register_pending_tasks();
+            let task_id = &tasks.0[0];
+            cancellation_progress(task_id, None);
+            let slot = task_progress_slot(task_id).unwrap();
+            crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
+                &slot,
+                "first saved finding",
+            );
+            crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
+                &slot,
+                "second saved finding",
+            );
+            execute_task_cancel(&json!({"task_ids": [task_id], "force": true})).unwrap();
+
+            let entry = with_task_entry(task_id, Clone::clone).unwrap();
+            let result = with_os_kernel(|os| read_task_result(os, entry.result_channel_id, false))
+                .unwrap()
+                .unwrap();
+            let partial = result.partial_output.as_deref().unwrap();
+            assert!(partial.contains("Completed backend messages (partial result; unverified):"));
+            assert!(partial.contains("[Subagent message 1/2]\nfirst saved finding"));
+            assert!(partial.contains("[Subagent message 2/2]\nsecond saved finding"));
+            assert!(!partial.contains("Saved checkpoint excerpt"));
+            assert_eq!(result.output, partial);
+            assert_eq!(
+                crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&slot)
+                    .unwrap()
+                    .checkpoint_revision,
+                0
+            );
+        });
+    }
+
+    #[test]
+    fn task_cancel_waits_for_live_backend_messages_before_terminal_snapshot() {
+        with_cancellation_test_context(|| {
+            let tasks = register_pending_tasks();
+            let task_id = tasks.0[0].clone();
+            let mut entry = with_task_entry(&task_id, Clone::clone).unwrap();
+            entry.backend = Some(BackendId::TRAECLI);
+            let worker_cancel = entry.cancel_stream.clone();
+            insert_task_entry_for_test(task_id.clone(), entry);
+            let slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
+            lock_unpoisoned(&TASK_PROGRESS_REGISTRY).insert(task_id.clone(), slot.clone());
+            let session_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let run_guard = backend_session::BackendRunGuard::start(
+                BackendId::TRAECLI,
+                &task_id,
+                session_slot,
+                None,
+            )
+            .unwrap();
+            let worker_slot = slot.clone();
+            let worker = std::thread::spawn(move || {
+                while !worker_cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                // Simulate output already queued by the blocking backend when cancellation aborts
+                // its async waiter. The terminal snapshot must wait for this append and guard drop.
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
+                    &worker_slot,
+                    "queued live finding",
+                );
+                drop(run_guard);
+            });
+
+            execute_task_cancel(&json!({"task_ids": [&task_id], "force": true})).unwrap();
+            worker.join().unwrap();
+            let entry = with_task_entry(&task_id, Clone::clone).unwrap();
+            let result = with_os_kernel(|os| read_task_result(os, entry.result_channel_id, false))
+                .unwrap()
+                .unwrap();
+            assert!(
+                result
+                    .partial_output
+                    .as_deref()
+                    .unwrap()
+                    .contains("queued live finding")
             );
         });
     }

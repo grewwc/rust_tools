@@ -170,9 +170,22 @@ fn execution_outcome(
     if let Some(final_body) = final_body {
         // The parent sees every assistant message of a multi-turn run; response
         // validation, handoff parsing, and verification extraction keep reading
-        // the final assistant text alone.
-        outcome.parent_payload = final_body.parent_payload();
-        outcome.validation_body = final_body.result;
+        // the final assistant text alone. A failed parse can contain only a
+        // checkpoint, so never replace retained slot evidence with an empty body.
+        let parsed_payload = final_body.parent_payload();
+        if !parsed_payload.trim().is_empty() {
+            if outcome.parent_payload.trim().is_empty() {
+                outcome.parent_payload = parsed_payload;
+            } else if !outcome.parent_payload.contains(parsed_payload.trim()) {
+                outcome
+                    .parent_payload
+                    .push_str("\n\nParsed backend messages (partial result; unverified):\n");
+                outcome.parent_payload.push_str(&parsed_payload);
+            }
+        }
+        if !final_body.result.trim().is_empty() {
+            outcome.validation_body = final_body.result;
+        }
         outcome.progress = final_body
             .num_turns
             .map(|turns| format!("traecli turns {turns}"))
@@ -205,6 +218,54 @@ mod tests {
         assert_eq!(outcome.validation_body, "  final evidence\n");
         assert_eq!(outcome.progress, "traecli turns 2");
         assert_eq!(outcome.backend_session.as_deref(), Some("streamed-session"));
+    }
+
+    #[test]
+    fn failed_execution_keeps_streamed_messages_without_a_parsed_outcome() {
+        let slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
+        crate::ai::driver::runtime_ctx::append_subagent_completed_message_to_slot(
+            &slot,
+            "partial finding",
+        );
+        let events = Events {
+            phase_slot: Some(slot),
+            ..Events::default()
+        };
+        let outcome = execution_outcome(Err("backend stalled".to_string()), None, &events);
+        assert_eq!(outcome.execution_error.as_deref(), Some("backend stalled"));
+        assert!(outcome.parent_payload.contains("partial finding"));
+        assert!(
+            outcome
+                .parent_payload
+                .contains("partial result; unverified")
+        );
+    }
+
+    #[test]
+    fn failed_execution_preserves_checkpoint_when_parsed_result_is_empty() {
+        let slot = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
+        crate::ai::driver::runtime_ctx::publish_subagent_checkpoint_to_slot(
+            &slot,
+            "Saved finding",
+            "checkpoint-only evidence",
+        );
+        let events = Events {
+            phase_slot: Some(slot),
+            ..Events::default()
+        };
+        // A checkpoint-only agent_message followed by turn.completed parses to an empty result.
+        let parsed = runner::TraeCliOutcome {
+            num_turns: Some(1),
+            ..runner::TraeCliOutcome::default()
+        };
+        let outcome = execution_outcome(
+            Err("traecli produced an empty result".to_string()),
+            Some(parsed),
+            &events,
+        );
+        assert!(outcome.parent_payload.contains("checkpoint-only evidence"));
+        assert!(outcome.parent_payload.contains("Saved checkpoint excerpt"));
+        assert!(outcome.validation_body.is_empty());
     }
 
     #[test]

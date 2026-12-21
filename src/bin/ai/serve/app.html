@@ -21010,10 +21010,12 @@ function wire() {
     editBox.addEventListener("compositionupdate", (event) => {
       composingText = typeof event.data === "string" ? event.data : "";
     });
-    editBox.addEventListener("compositionend", (event) => {
+    const commitPromptEditorComposition = (event) => {
+      const range = promptEditorComposition;
+      // A final input may be followed by compositionend; the first commit wins.
+      if (!range && !promptComposing) return;
       const prompt = $("prompt");
       const data = typeof event.data === "string" ? event.data : "";
-      const range = promptEditorComposition;
       promptEditorComposition = null;
       if (prompt && range) {
         const value = String(prompt.value || "");
@@ -21038,6 +21040,13 @@ function wire() {
       refreshComposerControls();
       renderPromptPreview();
       settlePromptComposition();
+    };
+    editBox.addEventListener("compositionend", commitPromptEditorComposition);
+    editBox.addEventListener("input", (event) => {
+      if (!promptEditorComposition || event.isComposing) return;
+      // WebView can drop compositionend while still delivering the committed
+      // input. Use its data even if focusout already cleared the send guard.
+      commitPromptEditorComposition(event);
     });
     editBox.addEventListener("focusout", () => {
       if (promptComposing) { promptComposing = false; refreshComposerControls(); settlePromptComposition(); }

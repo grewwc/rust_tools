@@ -71,6 +71,9 @@ const SUBAGENT_PROGRESS_TIMELINE_CAPACITY: usize = 12;
 const SUBAGENT_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 const SUBAGENT_CHECKPOINT_EXCERPT_MAX_CHARS: usize = 800;
 const SUBAGENT_CHECKPOINT_EXCERPT_MAX_LINES: usize = 8;
+const SUBAGENT_COMPLETED_MESSAGE_CAPACITY: usize = 8;
+const SUBAGENT_COMPLETED_MESSAGE_MAX_CHARS: usize = 4_000;
+const SUBAGENT_COMPLETED_MESSAGE_TRUNCATED_MARKER: &str = "\n… [message truncated]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -212,6 +215,8 @@ pub(crate) struct SubagentProgress {
     phase: String,
     checkpoint_summary: Option<String>,
     checkpoint_excerpt: Option<String>,
+    completed_messages: Vec<String>,
+    completed_messages_omitted: u64,
     checkpoint_revision: u64,
     delivered_checkpoint_revision: u64,
     started_at: Instant,
@@ -237,6 +242,8 @@ impl SubagentProgress {
             phase,
             checkpoint_summary: None,
             checkpoint_excerpt: None,
+            completed_messages: Vec::new(),
+            completed_messages_omitted: 0,
             checkpoint_revision: 0,
             delivered_checkpoint_revision: 0,
             started_at: now,
@@ -277,6 +284,25 @@ impl SubagentProgress {
             timeline: self.timeline.iter().cloned().collect(),
         }
     }
+}
+
+/// Keep every completed assistant message when a later short message would otherwise hide earlier
+/// evidence. A single message retains its original bytes; an empty message list uses the supplied
+/// fallback so backend error text keeps its existing representation.
+pub(crate) fn format_subagent_message_payload(messages: &[String], fallback: &str) -> String {
+    if messages.len() <= 1 {
+        return fallback.to_string();
+    }
+    let total = messages.len();
+    let mut payload = String::new();
+    for (index, message) in messages.iter().enumerate() {
+        if index > 0 {
+            payload.push_str("\n\n");
+        }
+        payload.push_str(&format!("[Subagent message {}/{total}]\n", index + 1));
+        payload.push_str(message);
+    }
+    payload
 }
 
 /// Unlike `SubagentResultSlot`, this uses a synchronous lock: subagent writes never span an `.await`,
@@ -715,6 +741,72 @@ pub(crate) fn new_subagent_progress_slot() -> SubagentPhaseSlot {
     Arc::new(std::sync::Mutex::new(SubagentProgress::new("starting")))
 }
 
+/// Retain completed backend messages outside the explicit checkpoint carrier. Cancellation can
+/// abort the async adapter before it returns parsed evidence, but this slot remains task-owned.
+/// Keep only the most recent messages and bound each body so a noisy backend cannot grow the slot
+/// without limit; the payload records both kinds of omission.
+pub(crate) fn append_subagent_completed_message_to_slot(slot: &SubagentPhaseSlot, message: &str) {
+    if message.trim().is_empty() {
+        return;
+    }
+    let message = if message.chars().count() > SUBAGENT_COMPLETED_MESSAGE_MAX_CHARS {
+        let keep = SUBAGENT_COMPLETED_MESSAGE_MAX_CHARS
+            - SUBAGENT_COMPLETED_MESSAGE_TRUNCATED_MARKER.chars().count();
+        let mut truncated = message.chars().take(keep).collect::<String>();
+        truncated.push_str(SUBAGENT_COMPLETED_MESSAGE_TRUNCATED_MARKER);
+        truncated
+    } else {
+        message.to_string()
+    };
+    if let Ok(mut guard) = slot.lock() {
+        if guard.completed_messages.len() == SUBAGENT_COMPLETED_MESSAGE_CAPACITY {
+            guard.completed_messages.remove(0);
+            guard.completed_messages_omitted = guard.completed_messages_omitted.saturating_add(1);
+        }
+        guard.completed_messages.push(message);
+    }
+}
+
+/// Combine assistant-authored partial evidence without presenting it as a final answer. Explicit
+/// checkpoints remain separate from ordinary completed messages and neither advances the other's
+/// revision or delivery state.
+pub(crate) fn subagent_partial_evidence_payload(slot: &SubagentPhaseSlot) -> Option<String> {
+    let guard = slot.lock().ok()?;
+    let mut sections = Vec::new();
+    if !guard.completed_messages.is_empty() {
+        let fallback = guard
+            .completed_messages
+            .last()
+            .map(String::as_str)
+            .unwrap_or_default();
+        let mut messages = String::new();
+        if guard.completed_messages_omitted > 0 {
+            messages.push_str(&format!(
+                "[Earlier completed messages omitted: {}; retaining the most recent {}]\n\n",
+                guard.completed_messages_omitted,
+                guard.completed_messages.len()
+            ));
+        }
+        messages.push_str(&format_subagent_message_payload(
+            &guard.completed_messages,
+            fallback,
+        ));
+        sections.push(format!(
+            "Completed backend messages (partial result; unverified):\n{messages}"
+        ));
+    }
+    if let Some(excerpt) = guard
+        .checkpoint_excerpt
+        .as_deref()
+        .filter(|excerpt| !excerpt.trim().is_empty())
+    {
+        sections.push(format!(
+            "Saved checkpoint excerpt (partial result):\n{excerpt}"
+        ));
+    }
+    (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
 pub(crate) fn subagent_progress_snapshot(slot: &SubagentPhaseSlot) -> Option<String> {
     subagent_progress_state_snapshot(slot).map(|progress| progress.display_status_line())
 }
@@ -1135,11 +1227,12 @@ mod tests {
             AUDIT_SUBAGENT_HARD_TIMEOUT, AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
             FAST_AUDIT_SUBAGENT_HARD_TIMEOUT, FAST_AUDIT_SUBAGENT_WRAP_UP_LEAD_TIME,
         };
-        let budget_secs = |deadline: Instant| {
-            deadline.saturating_duration_since(before).as_secs()
-        };
+        let budget_secs = |deadline: Instant| deadline.saturating_duration_since(before).as_secs();
         assert_eq!(budget_secs(normal), SUBAGENT_MODEL_REQUEST_BUDGET.as_secs());
-        assert_eq!(budget_secs(wrap_up), SUBAGENT_WRAP_UP_REQUEST_BUDGET.as_secs());
+        assert_eq!(
+            budget_secs(wrap_up),
+            SUBAGENT_WRAP_UP_REQUEST_BUDGET.as_secs()
+        );
         // Audit budgets must fit inside the parent wait window and stop before the
         // foreground wraps up or hard-cuts the child.
         assert_eq!(
@@ -1237,6 +1330,57 @@ mod tests {
                 2
             );
         });
+    }
+
+    #[test]
+    fn completed_messages_are_partial_evidence_not_checkpoints() {
+        let slot = new_subagent_progress_slot();
+        append_subagent_completed_message_to_slot(&slot, "first finding");
+        append_subagent_completed_message_to_slot(&slot, "later acknowledgment");
+        publish_subagent_checkpoint_to_slot(&slot, "Saved finding", "checkpoint body");
+
+        let payload = subagent_partial_evidence_payload(&slot).unwrap();
+        assert!(payload.contains("[Subagent message 1/2]\nfirst finding"));
+        assert!(payload.contains("[Subagent message 2/2]\nlater acknowledgment"));
+        assert!(payload.contains("Saved checkpoint excerpt (partial result):\ncheckpoint body"));
+        assert_eq!(
+            subagent_progress_state_snapshot(&slot)
+                .unwrap()
+                .checkpoint_revision,
+            1
+        );
+    }
+
+    #[test]
+    fn completed_message_retention_is_bounded_and_marks_omissions() {
+        let slot = new_subagent_progress_slot();
+        for index in 0..(SUBAGENT_COMPLETED_MESSAGE_CAPACITY + 3) {
+            append_subagent_completed_message_to_slot(&slot, &format!("finding-{index}"));
+        }
+        append_subagent_completed_message_to_slot(
+            &slot,
+            &"x".repeat(SUBAGENT_COMPLETED_MESSAGE_MAX_CHARS + 100),
+        );
+
+        let guard = slot.lock().unwrap();
+        assert_eq!(
+            guard.completed_messages.len(),
+            SUBAGENT_COMPLETED_MESSAGE_CAPACITY
+        );
+        assert_eq!(guard.completed_messages_omitted, 4);
+        assert!(
+            guard
+                .completed_messages
+                .iter()
+                .all(|message| message.chars().count() <= SUBAGENT_COMPLETED_MESSAGE_MAX_CHARS)
+        );
+        drop(guard);
+
+        let payload = subagent_partial_evidence_payload(&slot).unwrap();
+        assert!(payload.contains("Earlier completed messages omitted: 4"));
+        assert!(!payload.contains("finding-0"));
+        assert!(payload.contains("finding-9"));
+        assert!(payload.contains(SUBAGENT_COMPLETED_MESSAGE_TRUNCATED_MARKER));
     }
 
     #[test]
