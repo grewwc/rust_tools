@@ -7,7 +7,7 @@ use std::{
 
 use crate::ai::config_schema::AiConfig;
 use crate::ai::shell_quote::shell_single_quote;
-use crate::ai::tools::storage::command_runner;
+use crate::ai::tools::storage::{command_output, command_runner};
 use crate::cmd::run::CommandRunResult;
 
 use super::command_session::{non_empty_str_arg, resolve_session_yield};
@@ -953,9 +953,53 @@ fn confirm_git_confirm_gated_if_needed(command: &str) -> Result<(), String> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CommandOutcome {
+    Success,
+    Failure(i32),
+    TimedOut,
+    Cancelled,
+    Stalled,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CommandOutputMetadata {
+    pub outcome: CommandOutcome,
+    pub timeout_secs: u64,
+    pub pty_merged: bool,
+    pub stdout_bytes: usize,
+    pub stderr_bytes: usize,
+    pub stdout_lossy: bool,
+    pub stderr_lossy: bool,
+}
+
+const STALL_EXPLANATION: &str = "Command appears to be waiting for interactive input and was terminated: it kept running without producing output for a sustained period. This usually means the command is interactive — e.g. a QR-code login, a password prompt, or a menu — and cannot proceed without human input; or its output is buffered by a pipe (like `| tail`), which only flushes when the command exits, so nothing was visible. If the command is a long-running server or daemon, start it with `yield_time_ms` and poll it with `command_session`. For login flows, prefer the CLI's non-blocking options (e.g. `--begin`/`--complete`, `--qr-image`, `--no-terminal-qr`, `-y`).";
+
 fn format_command_result(output: CommandRunResult, timeout_secs: u64) -> String {
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    format_command_result_with_pty(output, timeout_secs, false)
+}
+
+fn format_command_result_with_pty(
+    output: CommandRunResult,
+    timeout_secs: u64,
+    pty_merged: bool,
+) -> String {
+    let assets = crate::ai::tools::storage::file_store::current_session_assets_dir();
+    format_command_result_with_assets(output, timeout_secs, pty_merged, assets.as_deref())
+}
+
+fn format_command_result_with_assets(
+    output: CommandRunResult,
+    timeout_secs: u64,
+    pty_merged: bool,
+    session_assets: Option<&Path>,
+) -> String {
+    let stdout_bytes = output.stdout.len();
+    let stderr_bytes = output.stderr.len();
+    let stdout_lossy = std::str::from_utf8(&output.stdout).is_err();
+    let stderr_lossy = std::str::from_utf8(&output.stderr).is_err();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let stdout_trimmed = stdout.trim();
     let stderr_trimmed = stderr.trim();
     let combined = if stdout_trimmed.is_empty() {
@@ -966,7 +1010,7 @@ fn format_command_result(output: CommandRunResult, timeout_secs: u64) -> String 
         format!("{stdout_trimmed}\n{stderr_trimmed}")
     };
 
-    if output.stalled {
+    let (full_result, outcome) = if output.stalled {
         // A no-output stall may be waiting for human input or buffering output.
         // Include captured output so the caller can distinguish it from an
         // ordinary timeout before retrying.
@@ -978,11 +1022,9 @@ fn format_command_result(output: CommandRunResult, timeout_secs: u64) -> String 
                 combined.trim()
             )
         };
-        let msg = "Command appears to be waiting for interactive input and was terminated: it kept running without producing output for a sustained period. This usually means the command is interactive — e.g. a QR-code login, a password prompt, or a menu — and cannot proceed without human input; or its output is buffered by a pipe (like `| tail`), which only flushes when the command exits, so nothing was visible. If the command is a long-running server or daemon, start it with `yield_time_ms` and poll it with `command_session`. For login flows, prefer the CLI's non-blocking options (e.g. `--begin`/`--complete`, `--qr-image`, `--no-terminal-qr`, `-y`).";
-        return truncate_chars(&format!("{msg}\n{partial}"), MAX_COMMAND_OUTPUT_CHARS);
-    }
-
-    if output.timed_out || output.cancelled {
+        let msg = STALL_EXPLANATION;
+        (format!("{msg}\n{partial}"), CommandOutcome::Stalled)
+    } else if output.timed_out || output.cancelled {
         let reason = if output.timed_out {
             format!("Command timed out after {timeout_secs}s and was terminated.")
         } else {
@@ -996,32 +1038,454 @@ fn format_command_result(output: CommandRunResult, timeout_secs: u64) -> String 
                 combined.trim()
             )
         };
-        return truncate_chars(&format!("{reason}\n{partial}"), MAX_COMMAND_OUTPUT_CHARS);
+        let outcome = if output.timed_out {
+            CommandOutcome::TimedOut
+        } else {
+            CommandOutcome::Cancelled
+        };
+        (format!("{reason}\n{partial}"), outcome)
+    } else {
+        let status = output
+            .status
+            .expect("completed command must carry a status");
+        if status.success() {
+            let combined = combined.trim();
+            // Make a successful empty result explicit so the caller can distinguish
+            // it from a command that did not run before deciding whether to retry.
+            let result = if combined.is_empty() {
+                "(command succeeded with exit code 0 and produced no output)".to_string()
+            } else {
+                combined.to_string()
+            };
+            (result, CommandOutcome::Success)
+        } else {
+            let code = status.code().unwrap_or(-1);
+            (
+                format!("Exit code: {code}\n{stdout_trimmed}\n{stderr_trimmed}"),
+                CommandOutcome::Failure(code),
+            )
+        }
+    };
+    let metadata = CommandOutputMetadata {
+        outcome,
+        timeout_secs,
+        pty_merged,
+        stdout_bytes,
+        stderr_bytes,
+        stdout_lossy,
+        stderr_lossy,
+    };
+    finalize_command_output(full_result, &stdout, &stderr, metadata, session_assets)
+}
+
+/// Finalize a one-shot command result. The complete streams are archived before
+/// the model-visible result is reduced to its fixed character budget.
+pub(super) fn finalize_command_output(
+    full_result: String,
+    stdout: &str,
+    stderr: &str,
+    metadata: CommandOutputMetadata,
+    session_assets: Option<&Path>,
+) -> String {
+    if full_result.chars().count() <= MAX_COMMAND_OUTPUT_CHARS {
+        return full_result;
     }
 
-    let status = output
-        .status
-        .expect("completed command must carry a status");
-    if status.success() {
-        let combined = combined.trim();
-        // Make a successful empty result explicit so the caller can distinguish
-        // it from a command that did not run before deciding whether to retry.
-        if combined.is_empty() {
-            "(command succeeded with exit code 0 and produced no output)".to_string()
-        } else {
-            truncate_chars(combined, MAX_COMMAND_OUTPUT_CHARS)
-        }
+    let archive_body = build_command_output_archive(stdout, stderr, metadata);
+    let archive = session_assets
+        .ok_or_else(|| "no active session assets".to_string())
+        .and_then(|assets| {
+            command_output::write_command_output_archive(assets, &archive_body)
+                .map_err(|error| error.to_string())
+        });
+    let status = command_outcome_summary(metadata.outcome, metadata.timeout_secs);
+    let lossy_notice = if metadata.stdout_lossy || metadata.stderr_lossy {
+        "Output contained non-UTF-8 bytes; captured text uses UTF-8 lossy decoding (original byte counts are recorded when archived).\n"
     } else {
-        truncate_chars(
-            &format!(
-                "Exit code: {}\n{}\n{}",
-                status.code().unwrap_or(-1),
-                stdout_trimmed,
-                stderr_trimmed
-            ),
-            MAX_COMMAND_OUTPUT_CHARS,
-        )
+        ""
+    };
+    let notice = match archive {
+        Ok(locator) => format!(
+            "{status}\n{lossy_notice}[command output truncated; full output archived]\n- file_path: {locator}\nUse `read_file` with this file_path to recover exact output, or `search_overflow` to search the archive.\n"
+        ),
+        Err(_) => format!(
+            "{status}\n{lossy_notice}[command output truncated; archive failed; full output unavailable]\n"
+        ),
+    };
+    let preview_budget = MAX_COMMAND_OUTPUT_CHARS.saturating_sub(notice.chars().count());
+    let preview_payload = command_output_preview_payload(&full_result, stdout, stderr, metadata);
+    let preview_content = preview_payload.as_deref().unwrap_or(full_result.as_str());
+    let preview = command_output_preview(preview_content, preview_budget);
+    let result = format!("{notice}{preview}");
+    if result.chars().count() <= MAX_COMMAND_OUTPUT_CHARS {
+        result
+    } else {
+        bounded_head_tail(&result, MAX_COMMAND_OUTPUT_CHARS)
     }
+}
+
+/// Build the payload-only preview for outcomes whose formatted result also
+/// carries a status header. `None` preserves the caller's existing payload-only
+/// result (and the successful-result path) without copying a large string.
+fn command_output_preview_payload(
+    full_result: &str,
+    stdout: &str,
+    stderr: &str,
+    metadata: CommandOutputMetadata,
+) -> Option<String> {
+    if stdout.is_empty() && stderr.is_empty() {
+        return None;
+    }
+    let stdout = stdout.trim();
+    let stderr = stderr.trim();
+    let (header, payload) = match metadata.outcome {
+        CommandOutcome::Success => return None,
+        CommandOutcome::Failure(code) => {
+            (format!("Exit code: {code}"), format!("{stdout}\n{stderr}"))
+        }
+        CommandOutcome::TimedOut | CommandOutcome::Cancelled | CommandOutcome::Stalled => {
+            let combined = if stdout.is_empty() {
+                stderr.to_string()
+            } else if stderr.is_empty() {
+                stdout.to_string()
+            } else {
+                format!("{stdout}\n{stderr}")
+            };
+            let partial = if combined.is_empty() {
+                "(no output was captured before termination)".to_string()
+            } else {
+                format!("Partial output captured before termination:\n{combined}")
+            };
+            let header = match metadata.outcome {
+                CommandOutcome::TimedOut => format!(
+                    "Command timed out after {}s and was terminated.",
+                    metadata.timeout_secs
+                ),
+                CommandOutcome::Cancelled => "Command was cancelled and terminated.".to_string(),
+                CommandOutcome::Stalled => STALL_EXPLANATION.to_string(),
+                CommandOutcome::Success | CommandOutcome::Failure(_) => unreachable!(),
+            };
+            (header, partial)
+        }
+    };
+    // A payload-only caller may legitimately have output that starts with the
+    // same words as a status header. Preserve its original formatting; only
+    // remove a header when the formatted result is distinct from that payload.
+    if full_result == payload || full_result.trim() == payload.trim() {
+        return None;
+    }
+    full_result.starts_with(&header).then_some(payload)
+}
+
+fn command_outcome_summary(outcome: CommandOutcome, timeout_secs: u64) -> String {
+    match outcome {
+        CommandOutcome::Success => "Command succeeded.".to_string(),
+        CommandOutcome::Failure(code) => format!("Exit code: {code}"),
+        CommandOutcome::TimedOut => {
+            format!("Command timed out after {timeout_secs}s and was terminated.")
+        }
+        CommandOutcome::Cancelled => "Command was cancelled and terminated.".to_string(),
+        CommandOutcome::Stalled => STALL_EXPLANATION.to_string(),
+    }
+}
+
+fn command_outcome_name(outcome: CommandOutcome) -> &'static str {
+    match outcome {
+        CommandOutcome::Success => "success",
+        CommandOutcome::Failure(_) => "nonzero_exit",
+        CommandOutcome::TimedOut => "timeout",
+        CommandOutcome::Cancelled => "cancelled",
+        CommandOutcome::Stalled => "stalled",
+    }
+}
+
+fn build_command_output_archive(
+    stdout: &str,
+    stderr: &str,
+    metadata: CommandOutputMetadata,
+) -> String {
+    let exit_code = match metadata.outcome {
+        CommandOutcome::Failure(code) => code.to_string(),
+        CommandOutcome::Success => "0".to_string(),
+        _ => "none".to_string(),
+    };
+    let mut body = String::new();
+    body.push_str("# Command output archive\n");
+    body.push_str("format_version: 1\n");
+    body.push_str("tool: execute_command\n");
+    body.push_str(&format!(
+        "outcome: {}\n",
+        command_outcome_name(metadata.outcome)
+    ));
+    body.push_str(&format!("exit_code: {exit_code}\n"));
+    body.push_str(&format!("timeout_secs: {}\n", metadata.timeout_secs));
+    body.push_str(&format!("pty_merged: {}\n", metadata.pty_merged));
+    body.push_str(&format!("stdout_bytes: {}\n", metadata.stdout_bytes));
+    body.push_str(&format!("stderr_bytes: {}\n", metadata.stderr_bytes));
+    body.push_str(&format!("stdout_chars: {}\n", stdout.chars().count()));
+    body.push_str(&format!("stderr_chars: {}\n", stderr.chars().count()));
+    body.push_str(&format!("stdout_lossy: {}\n", metadata.stdout_lossy));
+    body.push_str(&format!("stderr_lossy: {}\n", metadata.stderr_lossy));
+    body.push_str("\n--- begin stdout ---\n");
+    body.push_str(stdout);
+    body.push_str("\n--- end stdout ---\n--- begin stderr ---\n");
+    body.push_str(stderr);
+    body.push_str("\n--- end stderr ---\n");
+    body
+}
+
+fn command_output_preview(content: &str, budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let blocks = diagnostic_blocks(content);
+    if blocks.is_empty() {
+        return bounded_head_tail(content, budget);
+    }
+
+    let tail_budget = (budget / 4).min(4_000);
+    let tail = take_tail_chars(content, tail_budget);
+    let tail_section = format!("\n... [final output tail] ...\n{tail}");
+    let diagnostic_budget = budget.saturating_sub(tail_section.chars().count());
+    let selected = select_diagnostic_blocks(&blocks, diagnostic_budget);
+    let preview = format!("{selected}{tail_section}");
+    if preview.chars().count() <= budget {
+        preview
+    } else {
+        bounded_head_tail(&preview, budget)
+    }
+}
+
+fn select_diagnostic_blocks(blocks: &[String], budget: usize) -> String {
+    if budget == 0 {
+        return String::new();
+    }
+    let joined = blocks.join("\n\n");
+    if joined.chars().count() <= budget {
+        return joined;
+    }
+    if blocks.len() == 1 {
+        return bounded_head_tail(&blocks[0], budget);
+    }
+
+    let omitted = blocks.len() - 2;
+    let marker = if omitted == 0 {
+        "\n... [diagnostic blocks truncated; see the archive for complete output] ...\n".to_string()
+    } else {
+        format!(
+            "\n... [omitted {omitted} diagnostic block(s); see the archive for complete output] ...\n"
+        )
+    };
+    let available = budget.saturating_sub(marker.chars().count());
+    let first_budget = available / 2;
+    let last_budget = available - first_budget;
+    format!(
+        "{}{}{}",
+        bounded_head_tail(&blocks[0], first_budget),
+        marker,
+        bounded_head_tail(&blocks[blocks.len() - 1], last_budget)
+    )
+}
+
+fn diagnostic_blocks(content: &str) -> Vec<String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut ranges = Vec::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        if is_rust_test_block_start(trimmed) {
+            let start = index;
+            index += 1;
+            while index < lines.len()
+                && !is_rust_test_block_start(lines[index].trim_start())
+                && lines[index].trim_start() != "failures:"
+                && !lines[index].trim_start().starts_with("test result:")
+            {
+                index += 1;
+            }
+            let text = lines[start..index].join("\n");
+            if contains_failure_signal(&text) {
+                ranges.push((start, index));
+            }
+            continue;
+        }
+        if is_compiler_error_start(trimmed) {
+            let start = index;
+            index += 1;
+            while index < lines.len() {
+                let next = lines[index];
+                let next_trimmed = next.trim_start();
+                if is_compiler_error_start(next_trimmed)
+                    || next_trimmed.starts_with("warning:")
+                    || next_trimmed.starts_with("could not compile")
+                    || next_trimmed == "failures:"
+                    || next_trimmed.starts_with("test result:")
+                    || is_rust_test_block_start(next_trimmed)
+                {
+                    break;
+                }
+                if next_trimmed.is_empty()
+                    && lines
+                        .get(index + 1)
+                        .is_some_and(|following| !is_diagnostic_continuation(following))
+                {
+                    break;
+                }
+                index += 1;
+            }
+            ranges.push((start, index));
+            continue;
+        }
+        if trimmed == "failures:" {
+            let start = index;
+            index += 1;
+            while index < lines.len() {
+                let next = lines[index];
+                let next_trimmed = next.trim_start();
+                if next_trimmed.starts_with("test result:") {
+                    index += 1;
+                    break;
+                }
+                if !next_trimmed.is_empty() && !next.starts_with(' ') && !next.starts_with('\t') {
+                    break;
+                }
+                index += 1;
+            }
+            ranges.push((start, index));
+            continue;
+        }
+        if (trimmed.starts_with("test ") && trimmed.contains("FAILED"))
+            || trimmed.starts_with("test result: FAILED")
+            || trimmed.starts_with("could not compile")
+        {
+            ranges.push((index, index + 1));
+            index += 1;
+            continue;
+        }
+        if trimmed.contains("panicked at") || trimmed.starts_with("assertion") {
+            let start = index;
+            index += 1;
+            while index < lines.len()
+                && (lines[index].starts_with(' ')
+                    || lines[index].starts_with('\t')
+                    || lines[index].trim_start().starts_with("left:")
+                    || lines[index].trim_start().starts_with("right:"))
+            {
+                index += 1;
+            }
+            ranges.push((start, index));
+            continue;
+        }
+        index += 1;
+    }
+
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some((_, previous_end)) = merged.last_mut()
+            // Ranges are half-open: adjacency is not overlap. Keep consecutive
+            // failures as separate blocks so representative selection can count
+            // and preserve the first and last diagnostics independently.
+            && start < *previous_end
+        {
+            *previous_end = (*previous_end).max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+        .into_iter()
+        .map(|(start, end)| lines[start..end].join("\n"))
+        .collect()
+}
+
+fn is_rust_test_block_start(line: &str) -> bool {
+    let line = line.trim_end();
+    line.starts_with("---- ") && line.ends_with(" stdout ----")
+}
+
+fn contains_failure_signal(text: &str) -> bool {
+    text.contains("panicked at")
+        || text.contains("assertion")
+        || text.contains("FAILED")
+        || text.contains("left:")
+        || text.contains("right:")
+        || text.contains("diff")
+}
+
+fn is_compiler_error_start(line: &str) -> bool {
+    line.starts_with("error[") || line.starts_with("error:")
+}
+
+fn is_diagnostic_continuation(line: &str) -> bool {
+    line.starts_with(' ')
+        || line.starts_with('\t')
+        || line.trim_start().starts_with("-->")
+        || line.trim_start().starts_with('|')
+        || line.trim_start().starts_with('=')
+        || line.trim_start().starts_with("help:")
+        || line.trim_start().starts_with("note:")
+}
+
+fn take_head_chars(content: &str, count: usize) -> String {
+    content.chars().take(count).collect()
+}
+
+fn take_tail_chars(content: &str, count: usize) -> String {
+    content
+        .chars()
+        .rev()
+        .take(count)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+/// A strict-budget variant of the historical 75/25 projection. Unlike
+/// `truncate_chars`, its explanatory marker is included in `max_chars`.
+fn bounded_head_tail(content: &str, max_chars: usize) -> String {
+    let total_chars = content.chars().count();
+    if total_chars <= max_chars {
+        return content.to_string();
+    }
+    if max_chars == 0 {
+        return String::new();
+    }
+
+    let mut payload = max_chars;
+    for _ in 0..8 {
+        let head_chars = payload * 3 / 4;
+        let tail_chars = payload - head_chars;
+        let marker = format!(
+            "\n... [truncated: omitted middle; showing first {head_chars} and last {tail_chars} of {total_chars} chars; expected matches may be there, not absent. Do not re-run near-identical variants; narrow the query instead (e.g. `grep -c` or a more specific pattern). To page a local file, prefer `read_file` with offset/limit; `sed -n 'START,ENDp'` only for line paging, `head -c`/`tail -c +N` for byte windows or non-text files.]\n"
+        );
+        let marker_chars = marker.chars().count();
+        if payload.saturating_add(marker_chars) <= max_chars {
+            return format!(
+                "{}{}{}",
+                take_head_chars(content, head_chars),
+                marker,
+                take_tail_chars(content, tail_chars)
+            );
+        }
+        payload = max_chars.saturating_sub(marker_chars);
+    }
+
+    let marker = "\n... [truncated; omitted middle] ...\n";
+    if marker.chars().count() >= max_chars {
+        return take_tail_chars(content, max_chars);
+    }
+    let payload = max_chars - marker.chars().count();
+    let head_chars = payload * 3 / 4;
+    let tail_chars = payload - head_chars;
+    format!(
+        "{}{}{}",
+        take_head_chars(content, head_chars),
+        marker,
+        take_tail_chars(content, tail_chars)
+    )
 }
 
 /// Detect direct or wrapped `sleep` programs, including simple shell `-c` bodies.
@@ -1065,6 +1529,15 @@ const SLEEP_WARNING: &str = "Note: this command runs `sleep`, which blocks the w
 dead time — it is expensive. Use it only when truly necessary (e.g. waiting for a server to \
 accept connections); prefer starting the work with `yield_time_ms` and polling it with \
 `command_session`, or `task_wait` for subagent tasks.";
+
+fn prepend_sleep_warning(output: String) -> String {
+    let combined = format!("{SLEEP_WARNING}\n{output}");
+    if combined.chars().count() <= MAX_COMMAND_OUTPUT_CHARS {
+        combined
+    } else {
+        bounded_head_tail(&combined, MAX_COMMAND_OUTPUT_CHARS)
+    }
+}
 
 fn execute_command_inner<F>(args: &Value, mut on_chunk: F) -> Result<String, String>
 where
@@ -1136,7 +1609,7 @@ where
             || output.cancelled
             || output.stalled
             || output.status.is_some_and(|status| !status.success());
-        let formatted = format_command_result(output, timeout);
+        let formatted = format_command_result_with_pty(output, timeout, pseudo_terminal);
         if failed {
             Err(formatted)
         } else {
@@ -1144,8 +1617,9 @@ where
         }
     };
     if contains_sleep(&command) {
-        let prepend = |output| format!("{SLEEP_WARNING}\n{output}");
-        result.map(&prepend).map_err(prepend)
+        result
+            .map(prepend_sleep_warning)
+            .map_err(prepend_sleep_warning)
     } else {
         result
     }
@@ -1165,9 +1639,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_COMMAND_INPUT_BYTES, MAX_COMMAND_OUTPUT_CHARS, SLEEP_WARNING,
-        confirm_gated_git_subcommand, confirm_git_confirm_gated_if_needed, contains_sleep,
-        execute_command, format_command_result, materialize_safe_shell_substitutions,
+        CommandOutcome, CommandOutputMetadata, MAX_COMMAND_INPUT_BYTES, MAX_COMMAND_OUTPUT_CHARS,
+        SLEEP_WARNING, STALL_EXPLANATION, confirm_gated_git_subcommand,
+        confirm_git_confirm_gated_if_needed,
+        contains_sleep, execute_command, finalize_command_output, format_command_result,
+        format_command_result_with_assets, materialize_safe_shell_substitutions,
         resolve_command_timeout, truncate_chars,
     };
     use crate::cmd::run::CommandRunResult;
@@ -2173,6 +2649,388 @@ mod tests {
         );
         assert!(out.contains("no output was captured"), "out: {out}");
         assert!(out.contains("waiting for interactive input"), "out: {out}");
+    }
+
+    fn command_metadata(
+        outcome: CommandOutcome,
+        stdout: &str,
+        stderr: &str,
+    ) -> CommandOutputMetadata {
+        CommandOutputMetadata {
+            outcome,
+            timeout_secs: 30,
+            pty_merged: false,
+            stdout_bytes: stdout.len(),
+            stderr_bytes: stderr.len(),
+            stdout_lossy: false,
+            stderr_lossy: false,
+        }
+    }
+
+    fn finalize_text(
+        full_result: String,
+        stdout: &str,
+        stderr: &str,
+        outcome: CommandOutcome,
+        assets: Option<&std::path::Path>,
+    ) -> String {
+        finalize_command_output(
+            full_result,
+            stdout,
+            stderr,
+            command_metadata(outcome, stdout, stderr),
+            assets,
+        )
+    }
+
+    fn read_command_archive(assets: &std::path::Path, rendered: &str) -> String {
+        let locator = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix("- file_path: "))
+            .expect("archive locator");
+        let name = locator
+            .strip_prefix("session-asset:tool-overflow/")
+            .expect("typed command archive locator");
+        fs::read_to_string(assets.join("tool-overflow").join(name)).expect("read command archive")
+    }
+
+    #[test]
+    fn command_output_status_headers_are_not_repeated_for_all_outcomes() {
+        let assets = temporary_file_path("command_output_status_headers");
+        let payload = format!(
+            "PAYLOAD_HEAD\n{}PAYLOAD_TAIL",
+            "x".repeat(MAX_COMMAND_OUTPUT_CHARS)
+        );
+        let cases = [
+            (
+                CommandOutcome::Failure(17),
+                format!("Exit code: 17\n{payload}"),
+                "Exit code: 17",
+            ),
+            (
+                CommandOutcome::TimedOut,
+                format!(
+                    "Command timed out after 30s and was terminated.\nPartial output captured before termination:\n{payload}"
+                ),
+                "Command timed out after 30s and was terminated.",
+            ),
+            (
+                CommandOutcome::Cancelled,
+                format!(
+                    "Command was cancelled and terminated.\nPartial output captured before termination:\n{payload}"
+                ),
+                "Command was cancelled and terminated.",
+            ),
+            (
+                CommandOutcome::Stalled,
+                format!(
+                    "{}\nPartial output captured before termination:\n{payload}",
+                    STALL_EXPLANATION
+                ),
+                STALL_EXPLANATION,
+            ),
+        ];
+        for (outcome, full_result, status) in cases {
+            for archive_succeeds in [true, false] {
+                let rendered = finalize_text(
+                    full_result.clone(),
+                    &payload,
+                    "",
+                    outcome,
+                    if archive_succeeds {
+                        Some(assets.as_path())
+                    } else {
+                        None
+                    },
+                );
+                assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+                assert_eq!(
+                    rendered.matches(status).count(),
+                    1,
+                    "status should appear once (archived={archive_succeeds}): {rendered}"
+                );
+                assert!(rendered.contains("PAYLOAD_HEAD"), "{rendered}");
+                assert!(rendered.contains("PAYLOAD_TAIL"), "{rendered}");
+                if !matches!(outcome, CommandOutcome::Failure(_)) {
+                    assert_eq!(
+                        rendered
+                            .matches("Partial output captured before termination:")
+                            .count(),
+                        1,
+                        "partial marker should appear once: {rendered}"
+                    );
+                }
+                if archive_succeeds {
+                    assert!(rendered.contains("session-asset:tool-overflow/"));
+                } else {
+                    assert!(rendered.contains("archive failed; full output unavailable"));
+                    assert!(!rendered.contains("session-asset:tool-overflow/"));
+                }
+            }
+        }
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_exact_limit_and_one_over_limit() {
+        let assets = temporary_file_path("command_output_exact_boundary");
+        let at_limit = "x".repeat(MAX_COMMAND_OUTPUT_CHARS);
+        let rendered = finalize_text(
+            at_limit.clone(),
+            &at_limit,
+            "",
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert_eq!(rendered, at_limit);
+        assert!(!assets.join("tool-overflow").exists());
+
+        let one_over = "x".repeat(MAX_COMMAND_OUTPUT_CHARS + 1);
+        let rendered = finalize_text(
+            one_over.clone(),
+            &one_over,
+            "",
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert_eq!(rendered.matches("Command succeeded.").count(), 1);
+        assert!(rendered.contains("session-asset:tool-overflow/"));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_at_or_below_limit_is_not_archived() {
+        let assets = temporary_file_path("command_output_small");
+        for size in [MAX_COMMAND_OUTPUT_CHARS - 1, MAX_COMMAND_OUTPUT_CHARS] {
+            let stdout = "x".repeat(size);
+            let rendered = finalize_text(
+                stdout.clone(),
+                &stdout,
+                "",
+                CommandOutcome::Success,
+                Some(&assets),
+            );
+            assert_eq!(rendered, stdout);
+        }
+        assert!(!assets.join("tool-overflow").exists());
+    }
+
+    #[test]
+    fn command_output_over_limit_archives_full_streams_and_bounds_inline() {
+        let assets = temporary_file_path("command_output_archive");
+        let marker = "MIDDLE_OUTPUT_MARKER_7f3a";
+        let stdout = format!(
+            "{}{}{}",
+            "head\n".repeat(3_000),
+            marker,
+            "tail\n".repeat(3_000)
+        );
+        let stderr = "stderr-complete-marker\n".to_string();
+        let rendered = finalize_text(
+            stdout.clone(),
+            &stdout,
+            &stderr,
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(rendered.contains("session-asset:tool-overflow/"));
+        assert!(rendered.contains("read_file"));
+        assert!(rendered.contains("search_overflow"));
+        let archive = read_command_archive(&assets, &rendered);
+        assert!(archive.contains(marker));
+        assert!(archive.contains(stdout.as_str()));
+        assert!(archive.contains("stderr-complete-marker"));
+        assert!(archive.contains("stdout_bytes:"));
+        assert!(archive.contains("stderr_chars:"));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_rust_failure_blocks_survive_middle_truncation() {
+        let assets = temporary_file_path("command_output_rust_failure");
+        let failure = "---- tests::middle_failure stdout ----\nthread 'tests::middle_failure' panicked at src/lib.rs:42:9:\nassertion `left == right` failed\n  left: expected\n  right: actual\nfailures:\n    tests::middle_failure\ntest result: FAILED. 1 failed; 0 passed\n";
+        let stdout = format!(
+            "{}{}{}",
+            "before\n".repeat(2_500),
+            failure,
+            "after\n".repeat(2_500)
+        );
+        let rendered = finalize_text(
+            format!("Exit code: 101\n{stdout}\n"),
+            &stdout,
+            "",
+            CommandOutcome::Failure(101),
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert_eq!(rendered.matches("Exit code: 101").count(), 1);
+        for expected in [
+            "tests::middle_failure",
+            "panicked at",
+            "assertion `left == right` failed",
+            "left: expected",
+            "right: actual",
+            "test result: FAILED",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected}: {rendered}"
+            );
+        }
+        let archive = read_command_archive(&assets, &rendered);
+        assert!(archive.contains("before\n"));
+        assert!(archive.contains(failure));
+        assert!(archive.contains("outcome: nonzero_exit"));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_compiler_diagnostics_survive_middle_truncation() {
+        let assets = temporary_file_path("command_output_compiler");
+        let diagnostic = "error[E0308]: mismatched types\n --> src/main.rs:10:5\n  |\n10 |     missing()\n  |     ^^^^^^^ expected `u32`, found `()`\n\nerror: aborting due to previous error\n\ncould not compile `demo` (bin \"demo\")\n";
+        let stdout = format!(
+            "{}{}{}",
+            "prefix\n".repeat(2_500),
+            diagnostic,
+            "suffix\n".repeat(2_500)
+        );
+        let rendered = finalize_text(
+            format!("Exit code: 101\n{stdout}\n"),
+            &stdout,
+            "",
+            CommandOutcome::Failure(101),
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(rendered.contains("error[E0308]: mismatched types"));
+        assert!(rendered.contains("--> src/main.rs:10:5"));
+        assert!(rendered.contains("could not compile `demo`"));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_diagnostic_overflow_keeps_representative_blocks() {
+        let assets = temporary_file_path("command_output_diagnostic_overflow");
+        let mut stdout = String::new();
+        for index in 0..8 {
+            stdout.push_str(&format!(
+                "---- tests::failure_{index} stdout ----\nthread 'tests::failure_{index}' panicked at src/lib.rs:{index}:1:\n{}\n",
+                "assertion diff padding\n".repeat(150)
+            ));
+        }
+        let rendered = finalize_text(
+            stdout.clone(),
+            &stdout,
+            "",
+            CommandOutcome::Failure(101),
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert_eq!(rendered.matches("Exit code: 101").count(), 1);
+        assert!(rendered.contains("tests::failure_0"));
+        assert!(rendered.contains("tests::failure_7"));
+        assert!(rendered.contains("omitted 6 diagnostic block(s)"));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_without_diagnostics_uses_bounded_head_tail_fallback() {
+        let assets = temporary_file_path("command_output_fallback");
+        let stdout = format!(
+            "HEAD_MARKER\n{}TAIL_MARKER",
+            "x".repeat(MAX_COMMAND_OUTPUT_CHARS)
+        );
+        let rendered = finalize_text(
+            stdout.clone(),
+            &stdout,
+            "",
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(rendered.contains("HEAD_MARKER"));
+        assert!(rendered.contains("TAIL_MARKER"));
+        assert!(rendered.contains("truncated: omitted middle"));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_archive_failure_has_no_fake_locator() {
+        let blocker = temporary_file_path("command_output_archive_blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let assets = blocker.join("assets");
+        let stdout = "x".repeat(MAX_COMMAND_OUTPUT_CHARS + 1);
+        let rendered = finalize_text(
+            stdout.clone(),
+            &stdout,
+            "",
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(rendered.contains("archive failed; full output unavailable"));
+        assert!(!rendered.contains("session-asset:tool-overflow/"));
+        fs::remove_file(blocker).unwrap();
+    }
+
+    #[test]
+    fn command_output_unicode_and_long_single_line_stay_bounded() {
+        let assets = temporary_file_path("command_output_unicode");
+        let stdout = "界".repeat(MAX_COMMAND_OUTPUT_CHARS + 100);
+        let rendered = finalize_text(
+            stdout.clone(),
+            &stdout,
+            "",
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(read_command_archive(&assets, &rendered).contains(stdout.as_str()));
+
+        let long_line = format!("{}{}{}", "h".repeat(9_000), "MIDDLE", "t".repeat(9_000));
+        let rendered = finalize_text(
+            long_line.clone(),
+            &long_line,
+            "",
+            CommandOutcome::Success,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(rendered.contains("truncated"));
+        assert!(read_command_archive(&assets, &rendered).contains(long_line.as_str()));
+        fs::remove_dir_all(assets).unwrap();
+    }
+
+    #[test]
+    fn command_output_timeout_marks_lossy_bytes_and_pty_merge() {
+        let assets = temporary_file_path("command_output_timeout");
+        let mut stdout = vec![b'x'; MAX_COMMAND_OUTPUT_CHARS];
+        stdout.push(0xff);
+        let rendered = format_command_result_with_assets(
+            CommandRunResult {
+                status: None,
+                stdout,
+                stderr: b"last diagnostic\n\xff".to_vec(),
+                timed_out: true,
+                cancelled: false,
+                stalled: false,
+            },
+            30,
+            true,
+            Some(&assets),
+        );
+        assert!(rendered.chars().count() <= MAX_COMMAND_OUTPUT_CHARS);
+        assert!(rendered.contains("timed out after 30s"));
+        assert!(rendered.contains("non-UTF-8"));
+        let archive = read_command_archive(&assets, &rendered);
+        assert!(archive.contains("outcome: timeout"));
+        assert!(archive.contains("pty_merged: true"));
+        assert!(archive.contains("stdout_lossy: true"));
+        assert!(archive.contains("stderr_lossy: true"));
+        assert!(archive.contains("last diagnostic"));
+        fs::remove_dir_all(assets).unwrap();
     }
 
     // ---- resolve_command_timeout ----

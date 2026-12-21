@@ -687,7 +687,7 @@ test("a live user bubble resolves the canonical index before rewinding", async (
   await actions[0].onclick({ stopPropagation() {} });
   assert.deepEqual(rewinds, [[10, "repeat", "session-1"]]);
   assert.deepEqual(notes, []);
-  assert.match(script, /addLiveUserBubble\(text\.trim\(\) \? text : "\(images only\)", prompt, sid, rewindFloor, images\);/);
+  assert.match(script, /addLiveUserBubble\(text\.trim\(\) \? text : "\(images only\)", prompt, sid, rewindFloor, images, skillSelection\.skills\);/);
 });
 
 test("rewind action is visible on both layouts", () => {

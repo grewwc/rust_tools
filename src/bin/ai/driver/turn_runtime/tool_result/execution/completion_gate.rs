@@ -42,8 +42,9 @@ pub(in crate::ai::driver::turn_runtime) struct CompletionEvidenceState {
     /// asserting “no check observed” would be false and would tempt the model to
     /// defensively restate its conclusions.
     pub(super) successful_post_mutation_activity: bool,
-    /// Whether a known check failed after the mutation. Later benign calls do not
-    /// clear the failure; the gate warns regardless of the final response's wording.
+    /// Whether a known check failed after the mutation without a later successful
+    /// behavior check at the same mutation revision. Later benign calls and scope-only
+    /// reviews do not clear the failure; the gate warns regardless of the final response's wording.
     pub(super) successful_post_mutation_failed_check: bool,
 }
 
@@ -180,6 +181,12 @@ pub(in crate::ai::driver::turn_runtime) fn completion_evidence_state(
                     state.successful_post_mutation_verification = true;
                     state.successful_post_mutation_scope_review |= effect.scope_review;
                     state.successful_post_mutation_behavior_check |= effect.behavior_check;
+                    // A later successful behavior check supersedes an earlier failure
+                    // at the same mutation revision. Benign activity and scope-only
+                    // reviews deliberately leave the failure evidence untouched.
+                    if effect.behavior_check {
+                        state.successful_post_mutation_failed_check = false;
+                    }
                 }
             }
             // Command-level “post-mutation activity”: a successful command that ran after
@@ -190,7 +197,8 @@ pub(in crate::ai::driver::turn_runtime) fn completion_evidence_state(
             // an “no check observed” assertion would be false and would tempt the model
             // to restate conclusions.
             // Conversely, output reporting a known check failure is recorded separately;
-            // later benign calls must not clear it.
+            // later benign calls must not clear it, while a later successful behavior
+            // check clears it in the verification branch above.
             if had_mutation_before_command {
                 if command_has_failed_known_check {
                     state.successful_post_mutation_failed_check = true;
@@ -302,7 +310,8 @@ pub(in crate::ai::driver::turn_runtime) fn completion_evidence_gate_action(
     // reopens an honest answer (annoying). The provable tool record carries
     // everything the gate needs:
     //   - no provable tool-level mutation   -> nothing to verify -> Allow
-    //   - known check failure               -> provable fact     -> Warn
+    //   - known check failure without a later successful behavior check
+    //     -> provable unrecovered failure -> Warn
     //   - any successful post-mutation work -> the model did something after the
     //     change -> Allow (asserting "no check observed" would be false)
     //   - otherwise (mutation, then nothing, then a final) -> the change is

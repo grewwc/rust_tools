@@ -3,6 +3,100 @@
 use super::super::*;
 use super::common::*;
 
+fn test_sha256_hex(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(content.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn archived_read_stub(locator: &str, canonical_result: &str) -> String {
+    format!(
+        "[[PRESERVED_TOOL_OVERFLOW_STUB_V1]]\n\
+         Output preserved for tool `read_file` (context-budget fold). Full historical result saved to session asset:\n\
+         - file_path: {locator}\n\
+         [COMPRESSED: excerpt]\n\
+         - coverage: partial preview; file_path contains the archived historical result\n\
+         - fingerprint: sha={}\n\
+         - original_file_path: tmp/archived-read.rs\n\
+         Preview (head):\narchived preview",
+        &test_sha256_hex(canonical_result)[..12]
+    )
+}
+
+fn archived_read_setup(
+    args: Value,
+    canonical_result: &str,
+) -> (PathBuf, String, ToolCall, Vec<Message>, Vec<Message>) {
+    let root = std::env::temp_dir().join(format!(
+        "archived-read-rejection-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let archive_dir = root.join("tool-overflow-compressed");
+    fs::create_dir_all(&archive_dir).unwrap();
+    fs::write(archive_dir.join("read.txt"), canonical_result).unwrap();
+    let locator = "session-asset:tool-overflow-compressed/read.txt".to_string();
+    let previous = test_tool_call("call_previous", "read_file", args);
+    let canonical = vec![
+        assistant_tool_call_message(previous.clone()),
+        tool_result_message("call_previous", canonical_result),
+    ];
+    let projection = vec![
+        assistant_tool_call_message(previous.clone()),
+        tool_result_message(
+            "call_previous",
+            &archived_read_stub(&locator, canonical_result),
+        ),
+    ];
+    (root, locator, previous, canonical, projection)
+}
+
+fn folded_read_projection(
+    root: &Path,
+    previous: &ToolCall,
+    canonical_result: &str,
+    archived_result: &Message,
+) -> (String, Message) {
+    let group_dir = root.join("folded-tool-groups");
+    fs::create_dir_all(&group_dir).unwrap();
+    let group_locator = "session-asset:folded-tool-groups/group.md".to_string();
+    let group = vec![
+        assistant_tool_call_message(previous.clone()),
+        archived_result.clone(),
+    ];
+    let group_json = serde_json::to_string_pretty(&group).unwrap();
+    fs::write(
+        group_dir.join("group.md"),
+        format!("raw_message_json:\n```json\n{group_json}\n```\n"),
+    )
+    .unwrap();
+    let content = "compressed_tool_round: 1 tool calls (folded for context budget)\n\
+                   [compressed-tool-evidence]\n\
+                   assistant_checkpoint: earlier read";
+    let provenance = serde_json::json!({
+        "sources": [{
+            "id": previous.id.as_str(),
+            "name": previous.function.name.as_str(),
+            "arguments_sha256": test_sha256_hex(&previous.function.arguments),
+            "result_sha256": test_sha256_hex(canonical_result),
+        }],
+        "content_sha256": test_sha256_hex(content),
+        "archive_file_path": group_locator.clone(),
+        "offloaded": false,
+    });
+    let note = Message {
+        role: ROLE_INTERNAL_NOTE.to_string(),
+        content: Value::String(content.to_string()),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: Some(format!(
+            "runtime-origin:folded-tool-evidence:v1:{provenance}"
+        )),
+    };
+    (group_locator, note)
+}
+
 #[test]
 fn cmd_alias_raw_consumers_preserve_mutation_verification_and_replay_checks() {
     use crate::ai::driver::turn_runtime::iteration;
@@ -299,6 +393,519 @@ fn compressed_read_result_is_not_used_as_duplicate_anchor() {
     assert!(
         duplicate_read_only_call_ids_with_context(&messages, &turn_messages, &[current]).is_empty()
     );
+}
+
+#[test]
+fn archived_read_file_exact_duplicate_returns_verified_locator() {
+    let args = serde_json::json!({
+        "file_path": "tmp/archived-read.rs",
+        "offset": 1,
+        "limit": 3,
+        "use_line_numbers": true
+    });
+    let canonical_result = "     1\tfn one() {}\n     2\tfn two() {}\n     3\tfn three() {}\n";
+    let (root, locator, _previous, canonical, projection) =
+        archived_read_setup(args.clone(), canonical_result);
+    let current = test_tool_call("call_current", "read_file", args);
+
+    let suppressed = duplicate_read_only_suppressions_with_assets(
+        &projection,
+        &canonical,
+        std::slice::from_ref(&current),
+        &root,
+    );
+    let message = suppressed.get("call_current").expect("archived duplicate");
+    assert!(message.contains("call_previous"), "{message}");
+    assert!(message.contains(&locator), "{message}");
+    assert!(message.contains("No file was read again"), "{message}");
+    assert!(
+        !message.contains("fn one()"),
+        "must not reinsert archived body"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archived_read_file_unverified_locators_and_call_id_reuse_fail_open() {
+    let args = serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 1});
+    let canonical_result = "     1\tfn one() {}\n";
+    let current = test_tool_call("call_current", "read_file", args.clone());
+
+    for mutation in ["content", "fingerprint", "missing"] {
+        let (root, _locator, _previous, canonical, mut projection) =
+            archived_read_setup(args.clone(), canonical_result);
+        match mutation {
+            "content" => fs::write(
+                root.join("tool-overflow-compressed/read.txt"),
+                "     1\tfn tampered() {}\n",
+            )
+            .unwrap(),
+            "fingerprint" => {
+                projection[1].content = Value::String(
+                    projection[1]
+                        .content
+                        .as_str()
+                        .unwrap()
+                        .replace(&test_sha256_hex(canonical_result)[..12], "000000000000"),
+                );
+            }
+            "missing" => fs::remove_file(root.join("tool-overflow-compressed/read.txt")).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                std::slice::from_ref(&current),
+                &root,
+            )
+            .is_empty(),
+            "{mutation} archive must allow a fresh read"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    let (root, _locator, _previous, mut canonical, projection) =
+        archived_read_setup(args.clone(), canonical_result);
+    canonical.push(assistant_tool_call_message(test_tool_call(
+        "call_previous",
+        "read_file",
+        serde_json::json!({"file_path": "tmp/other.rs", "offset": 1, "limit": 1}),
+    )));
+    canonical.push(tool_result_message("call_previous", "     1\tother\n"));
+    assert!(
+        duplicate_read_only_suppressions_with_assets(
+            &projection,
+            &canonical,
+            std::slice::from_ref(&current),
+            &root,
+        )
+        .is_empty(),
+        "a reused call id must not select an archived anchor"
+    );
+
+    let (root, _locator, _previous, canonical, mut projection) =
+        archived_read_setup(args.clone(), canonical_result);
+    projection.push(assistant_tool_call_message(test_tool_call(
+        "call_previous",
+        "read_file",
+        serde_json::json!({"file_path": "tmp/other.rs", "offset": 1, "limit": 1}),
+    )));
+    assert!(
+        duplicate_read_only_suppressions_with_assets(
+            &projection,
+            &canonical,
+            std::slice::from_ref(&current),
+            &root,
+        )
+        .is_empty(),
+        "an ambiguous projection call id must not authenticate a raw stub"
+    );
+
+    let non_read_previous = test_tool_call("call_previous", TEST_REPLAY_TOOL, args.clone());
+    let non_read_current = test_tool_call("call_current", TEST_REPLAY_TOOL, args);
+    let non_read_canonical = vec![
+        assistant_tool_call_message(non_read_previous.clone()),
+        tool_result_message("call_previous", canonical_result),
+    ];
+    let non_read_projection = vec![
+        assistant_tool_call_message(non_read_previous),
+        tool_result_message(
+            "call_previous",
+            &archived_read_stub(
+                "session-asset:tool-overflow-compressed/read.txt",
+                canonical_result,
+            ),
+        ),
+    ];
+    assert!(
+        duplicate_read_only_suppressions_with_assets(
+            &non_read_projection,
+            &non_read_canonical,
+            &[non_read_current],
+            &root,
+        )
+        .is_empty(),
+        "the archived extension is read_file-only"
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archived_read_file_full_overlap_is_suppressed_but_partial_overlap_executes() {
+    let args = serde_json::json!({
+        "file_path": "tmp/archived-read.rs",
+        "offset": 10,
+        "limit": 3,
+        "use_line_numbers": true
+    });
+    let canonical_result = "    10\tfn ten() {}\n    11\tfn eleven() {}\n    12\tfn twelve() {}\n";
+    let (root, locator, _previous, canonical, projection) =
+        archived_read_setup(args.clone(), canonical_result);
+
+    for covered in [
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 10, "limit": 2}),
+        serde_json::json!({"file_path": "./tmp/archived-read.rs", "offset": 11, "limit": 2}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 12, "limit": 1}),
+    ] {
+        let current = test_tool_call("call_covered", "read_file", covered);
+        let suppressed = duplicate_read_only_suppressions_with_assets(
+            &projection,
+            &canonical,
+            &[current],
+            &root,
+        );
+        assert!(
+            suppressed
+                .get("call_covered")
+                .is_some_and(|message| message.contains("fully covered")),
+            "{suppressed:?}"
+        );
+    }
+
+    for fresh in [
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 9, "limit": 1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 12, "limit": 2}),
+        serde_json::json!({"file_path": "tmp/other.rs", "offset": 11, "limit": 1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 11, "limit": 1, "char_offset": 1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 11, "limit": 1, "use_line_numbers": false}),
+        serde_json::json!({"file_path": locator, "offset": 1, "limit": 1}),
+    ] {
+        let current = test_tool_call("call_fresh", "read_file", fresh);
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                &[current],
+                &root,
+            )
+            .is_empty(),
+            "partially new, differently rendered, or archive-recall reads must execute"
+        );
+    }
+
+    let mid_line_result = "    10\tabcdef…\n... [truncated: capped at 64 chars; line 10 truncated mid-line. Continue same line: offset=10, char_offset=6, limit=1.]";
+    let (mid_line_root, _locator, _previous, mid_line_canonical, mid_line_projection) =
+        archived_read_setup(args, mid_line_result);
+    let current = test_tool_call(
+        "call_mid_line",
+        "read_file",
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 10, "limit": 1}),
+    );
+    assert!(
+        duplicate_read_only_suppressions_with_assets(
+            &mid_line_projection,
+            &mid_line_canonical,
+            &[current],
+            &mid_line_root,
+        )
+        .is_empty(),
+        "a partial line cannot prove line-window coverage"
+    );
+
+    let _ = fs::remove_dir_all(mid_line_root);
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archived_read_file_rejects_handler_unsupported_current_arguments() {
+    let canonical_result = "     1\tone\n     2\ttwo\n     3\tthree\n";
+    let (root, _locator, _previous, canonical, projection) = archived_read_setup(
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 3}),
+        canonical_result,
+    );
+
+    for (label, args) in [
+        (
+            "camelCase alias",
+            serde_json::json!({"filePath": "tmp/archived-read.rs", "offset": 2, "limit": 1}),
+        ),
+        (
+            "non-string primary path",
+            serde_json::json!({
+                "file_path": 123,
+                "path": "tmp/archived-read.rs",
+                "offset": 2,
+                "limit": 1,
+            }),
+        ),
+    ] {
+        let current = test_tool_call("call_invalid", "read_file", args);
+        assert!(read_only_tool_signature(&current).is_none(), "{label}");
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                std::slice::from_ref(&current),
+                &root,
+            )
+            .is_empty(),
+            "{label} must execute and return the handler error"
+        );
+        let round = vec![
+            assistant_tool_call_message(current),
+            tool_result_message("call_invalid", "     2\ttwo\n"),
+        ];
+        assert!(
+            crate::ai::driver::turn_runtime::progress::extract_round_read_windows(&round)
+                .is_empty(),
+            "{label} must not create progress coverage"
+        );
+        assert!(
+            crate::ai::driver::turn_runtime::progress::extract_round_from_top_read_targets(&round)
+                .is_empty(),
+            "{label} must not create a from-top rescan target"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archived_read_file_window_edges_follow_handler_defaults() {
+    let canonical_result = "     1\tone\n     2\ttwo\n     3\tthree\n";
+    let (root, _locator, _previous, canonical, projection) = archived_read_setup(
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 3}),
+        canonical_result,
+    );
+
+    for args in [
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 0, "limit": 1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": -1, "limit": 1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": "invalid", "limit": 1}),
+    ] {
+        let current = test_tool_call("call_covered_edge", "read_file", args);
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                &[current],
+                &root,
+            )
+            .contains_key("call_covered_edge"),
+            "zero and invalid offsets use the handler's first-line default"
+        );
+    }
+
+    for args in [
+        serde_json::json!({"file_path": "tmp/archived-read.rs"}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 0}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": -1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": "invalid"}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": u64::MAX, "limit": 1}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": u64::MAX}),
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 1, "char_offset": 1}),
+    ] {
+        let current = test_tool_call("call_fresh_edge", "read_file", args);
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                &[current],
+                &root,
+            )
+            .is_empty(),
+            "default, empty, oversized, and character-offset windows must not be over-suppressed"
+        );
+    }
+
+    for (label, args, expect_from_top) in [
+        (
+            "negative offset uses the handler default",
+            serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": -1}),
+            true,
+        ),
+        (
+            "oversized offset is not a from-top read",
+            serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": u64::MAX}),
+            false,
+        ),
+    ] {
+        let current = test_tool_call("call_from_top_edge", "read_file", args);
+        let round = vec![
+            assistant_tool_call_message(current),
+            tool_result_message("call_from_top_edge", canonical_result),
+        ];
+        let expected = if expect_from_top {
+            vec!["tmp/archived-read.rs".to_string()]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(
+            crate::ai::driver::turn_runtime::progress::extract_round_from_top_read_targets(&round),
+            expected,
+            "{label}"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archived_read_file_archive_recall_is_not_used_as_an_anchor() {
+    let canonical_result = "     1\tarchived body\n";
+    let alias = "session-asset:tool-overflow-compressed/read.txt";
+    let (root, locator, _previous, _canonical, _projection) = archived_read_setup(
+        serde_json::json!({"file_path": alias, "offset": 1, "limit": 1}),
+        canonical_result,
+    );
+    for target in [
+        alias.to_string(),
+        root.join("tool-overflow-compressed/read.txt")
+            .display()
+            .to_string(),
+        "read.txt".to_string(),
+    ] {
+        let args = serde_json::json!({"file_path": target, "offset": 1, "limit": 1});
+        let previous = test_tool_call("call_previous", "read_file", args.clone());
+        let current = test_tool_call("call_current", "read_file", args);
+        let canonical = vec![
+            assistant_tool_call_message(previous.clone()),
+            tool_result_message("call_previous", canonical_result),
+        ];
+        let projection = vec![
+            assistant_tool_call_message(previous),
+            tool_result_message(
+                "call_previous",
+                &archived_read_stub(&locator, canonical_result),
+            ),
+        ];
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                &[current],
+                &root,
+            )
+            .is_empty(),
+            "archive recall must remain a real read so recovery is never chained"
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn archived_read_file_mutation_invalidates_exact_and_coverage() {
+    let args = serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 3});
+    let canonical_result = "     1\tone\n     2\ttwo\n     3\tthree\n";
+    let (root, _locator, _previous, mut canonical, mut projection) =
+        archived_read_setup(args.clone(), canonical_result);
+    let write = test_tool_call(
+        "call_write",
+        "write_file",
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "content": "changed"}),
+    );
+    canonical.extend([
+        assistant_tool_call_message(write.clone()),
+        tool_result_message("call_write", "wrote 7 bytes"),
+    ]);
+    projection.extend([
+        assistant_tool_call_message(write),
+        tool_result_message("call_write", "wrote 7 bytes"),
+    ]);
+
+    for current_args in [
+        args,
+        serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 2, "limit": 1}),
+    ] {
+        let current = test_tool_call("call_current", "read_file", current_args);
+        assert!(
+            duplicate_read_only_suppressions_with_assets(
+                &projection,
+                &canonical,
+                &[current],
+                &root,
+            )
+            .is_empty()
+        );
+    }
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn folded_read_group_and_progressively_archived_note_retain_recovery() {
+    let args = serde_json::json!({"file_path": "tmp/archived-read.rs", "offset": 1, "limit": 1});
+    let canonical_result = "     1\tfn one() {}\n";
+    let (root, raw_locator, previous, canonical, projection) =
+        archived_read_setup(args.clone(), canonical_result);
+    let current = test_tool_call("call_current", "read_file", args);
+    let (_group_locator, note) =
+        folded_read_projection(&root, &previous, canonical_result, &projection[1]);
+    let folded_projection = vec![note.clone()];
+    let suppressed = duplicate_read_only_suppressions_with_assets(
+        &folded_projection,
+        &canonical,
+        std::slice::from_ref(&current),
+        &root,
+    );
+    assert!(
+        suppressed
+            .get("call_current")
+            .is_some_and(|message| message.contains(&raw_locator)),
+        "a fold containing a spill stub must return the precise raw locator: {suppressed:?}"
+    );
+    let mut tampered_note = note.clone();
+    tampered_note.content = Value::String(format!(
+        "{}\nassistant_checkpoint: altered",
+        tampered_note.content.as_str().unwrap()
+    ));
+    assert!(
+        duplicate_read_only_suppressions_with_assets(
+            &[tampered_note],
+            &canonical,
+            std::slice::from_ref(&current),
+            &root,
+        )
+        .is_empty(),
+        "a note whose content no longer matches provenance must fail open"
+    );
+
+    let overflow_path = root.join("overflow-history.md");
+    let note_json = serde_json::to_string_pretty(&note).unwrap();
+    fs::write(
+        &overflow_path,
+        format!("raw_message_json:\n```json\n{note_json}\n```\n"),
+    )
+    .unwrap();
+    let overflow_projection = vec![Message {
+        role: ROLE_INTERNAL_NOTE.to_string(),
+        content: Value::String(format!(
+            "[archive-pointer-v2]\narchive_file_path: {}\n",
+            overflow_path.display()
+        )),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    }];
+    let suppressed = duplicate_read_only_suppressions_with_assets(
+        &overflow_projection,
+        &canonical,
+        std::slice::from_ref(&current),
+        &root,
+    );
+    assert!(
+        suppressed
+            .get("call_current")
+            .is_some_and(|message| message.contains(&raw_locator)),
+        "an evidence-window overflow note must retain the same recovery path"
+    );
+
+    let (_group_locator, full_note) = folded_read_projection(
+        &root,
+        &previous,
+        canonical_result,
+        &tool_result_message("call_previous", canonical_result),
+    );
+    let suppressed =
+        duplicate_read_only_suppressions_with_assets(&[full_note], &canonical, &[current], &root);
+    assert!(
+        suppressed
+            .get("call_current")
+            .is_some_and(|message| message.contains("session-asset:folded-tool-groups/group.md")),
+        "a fold containing the full result must point to its group archive"
+    );
+
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

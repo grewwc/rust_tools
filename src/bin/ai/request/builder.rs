@@ -142,10 +142,52 @@ fn attachment_asset_key(
     Ok(relative.to_string_lossy().into_owned())
 }
 
+/// Records per-turn skill selections as persisted reference parts on the user
+/// message. Requests drop these parts during materialization: skill
+/// instructions ride in the system prompt instead of the replayed message.
+pub(crate) fn append_skill_references(content: &mut Value, skills: &[String]) {
+    let mut names: Vec<String> = Vec::new();
+    for raw in skills {
+        let name = raw.trim();
+        if name.is_empty()
+            || names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    if names.is_empty() {
+        return;
+    }
+    let skill_parts: Vec<Value> = names
+        .into_iter()
+        .map(|name| {
+            json!({
+                "type": "reference",
+                "kind": "skill",
+                "name": name,
+            })
+        })
+        .collect();
+    match content {
+        Value::Array(parts) => parts.extend(skill_parts),
+        Value::String(text) => {
+            let text = std::mem::take(text);
+            let mut parts = vec![json!({ "type": "text", "text": text })];
+            parts.extend(skill_parts);
+            *content = Value::Array(parts);
+        }
+        _ => {}
+    }
+}
+
 /// Materializes persisted reference parts for a request. Image references read
 /// an immutable session asset, and file references replay their write-time text
 /// snapshot. Legacy path references deliberately become a marker instead of
-/// rereading a mutable source file. Returns whether any part changed.
+/// rereading a mutable source file. Skill references are display provenance and
+/// are dropped. Returns whether any part changed.
 pub(crate) fn materialize_references(
     content: &mut Value,
     attachment_assets_dir: Option<&Path>,
@@ -203,7 +245,8 @@ fn materialize_selected_references(
     for part in parts.drain(..) {
         let is_ref = part.get("type").and_then(Value::as_str) == Some("reference");
         let kind = part.get("kind").and_then(Value::as_str).unwrap_or("");
-        if !is_ref || !selection.includes(kind) {
+        let is_skill_ref = is_ref && kind == "skill";
+        if !is_ref || (!selection.includes(kind) && !is_skill_ref) {
             out.push(part);
             continue;
         }
@@ -220,6 +263,7 @@ fn materialize_selected_references(
             .unwrap_or("attachment")
             .to_string();
         match kind {
+            "skill" => {}
             "image" => {
                 let asset = part.get("asset").and_then(Value::as_str);
                 match resolve_attachment_asset(attachment_assets_dir, asset).and_then(fs::read) {

@@ -253,8 +253,9 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // The snapshot also carries the session id's selection exception inside the
   // otherwise non-selectable bar, and the finished-turn footer's quiet
   // elapsed-time hint, plus the desktop prompt rail and its hover card (the
-  // sidebar prompt index it replaces is gone) and the live composer editor.
-  assert.equal(Buffer.byteLength(css), 121979);
+  // sidebar prompt index it replaces is gone), the live composer editor, and
+  // skill chips on sent user bubbles.
+  assert.equal(Buffer.byteLength(css), 122352);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "e11da7179c9a17db785807c554b167d3d6d97e9922abf12bb5246eacd782378e");
+    "390a1e1f8ac14d37294ade720e916bcce4a633a767d95f907c283e718edf8a4f");
 });

@@ -999,6 +999,159 @@ fn completion_evidence_gate_allows_command_level_mutation_with_same_command_chec
 }
 
 #[test]
+fn completion_evidence_gate_allows_recovered_behavior_check_and_later_verification() {
+    let mutation = test_tool_call(
+        "call_patch",
+        "apply_patch",
+        serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: /tmp/project/lib.rs\n@@\n-old\n+new\n*** End Patch"
+        }),
+    );
+    let mut turn_messages = vec![
+        assistant_tool_call_message(mutation),
+        tool_result_message("call_patch", "Successfully patched 1 file."),
+    ];
+    for (id, command, output) in [
+        (
+            "call_initial_check",
+            "cargo check --bin a",
+            "Finished `dev` profile target(s)",
+        ),
+        (
+            "call_failed_check",
+            "cargo test --bin a first_filter second_filter",
+            "Error: execute_command failed: Exit code: 1\n\nerror: unexpected argument 'second_filter' found",
+        ),
+        (
+            "call_recovered_check",
+            "cargo test --bin a skill_references",
+            "test result: ok. 3 passed; 0 failed; 0 ignored",
+        ),
+        (
+            "call_scope_review",
+            "git diff -- src/lib.rs",
+            "diff --git a/src/lib.rs b/src/lib.rs",
+        ),
+    ] {
+        turn_messages.push(assistant_tool_call_message(test_tool_call(
+            id,
+            "execute_command",
+            serde_json::json!({ "command": command }),
+        )));
+        turn_messages.push(tool_result_message(id, output));
+    }
+
+    let evidence = completion_evidence_state(&turn_messages);
+    assert!(evidence.successful_post_mutation_verification);
+    assert!(!evidence.successful_post_mutation_failed_check);
+
+    let (mut app, base) =
+        super::outstanding::test_app_with_session_and_tools(&["apply_patch", "execute_command"]);
+    let shared_mcp = std::sync::Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new()));
+    let mut messages = turn_messages.clone();
+    let mut persisted_turn_messages = 0usize;
+    let mut final_assistant_text = String::new();
+    let mut final_assistant_recorded = false;
+    let mut force_final_response = false;
+    let mut terminal_dedupe_candidate = None;
+    let mut turn_had_tool_error = false;
+
+    let step = handle_iteration_execution(
+        &mut app,
+        "fix the bug",
+        &mcp_snapshot(&shared_mcp),
+        &shared_mcp,
+        IterationExecution::FinalResponse(crate::ai::types::StreamResult {
+            outcome: crate::ai::types::StreamOutcome::Completed,
+            assistant_text: "Implemented and verified.".to_string(),
+            skip_response_drain: true,
+            ..Default::default()
+        }),
+        &mut messages,
+        &mut turn_messages,
+        false,
+        &mut persisted_turn_messages,
+        &mut final_assistant_text,
+        &mut final_assistant_recorded,
+        &mut force_final_response,
+        &mut terminal_dedupe_candidate,
+        true,
+        2,
+        16,
+        0,
+        &mut turn_had_tool_error,
+    )
+    .unwrap();
+
+    assert!(matches!(step, TurnLoopStep::Break));
+    assert!(final_assistant_recorded);
+    assert_eq!(final_assistant_text, "Implemented and verified.");
+    assert!(!final_assistant_text.contains(COMPLETION_EVIDENCE_WARNING));
+    assert!(!messages.iter().any(|message| {
+        message.role == ROLE_INTERNAL_NOTE
+            && message
+                .content
+                .as_str()
+                .is_some_and(|text| text.starts_with(COMPLETION_EVIDENCE_REQUIRED_MARKER))
+    }));
+    assert!(!turn_messages.iter().any(|message| {
+        message.role == ROLE_INTERNAL_NOTE
+            && message
+                .content
+                .as_str()
+                .is_some_and(|text| text.starts_with(COMPLETION_EVIDENCE_UNVERIFIED_NOTE))
+    }));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn completion_evidence_gate_warns_when_failure_follows_successful_check() {
+    let mut turn_messages = vec![
+        assistant_tool_call_message(test_tool_call(
+            "call_write",
+            "write_file",
+            serde_json::json!({ "file_path": "/tmp/project/lib.rs", "content": "new" }),
+        )),
+        tool_result_message("call_write", "Successfully wrote to /tmp/project/lib.rs"),
+    ];
+    for (id, command, output) in [
+        (
+            "call_successful_check",
+            "cargo test --bin a skill_references",
+            "test result: ok. 3 passed; 0 failed; 0 ignored",
+        ),
+        (
+            "call_later_failure",
+            "cargo check --bin a",
+            "Error: execute_command failed: Exit code: 101\n\nerror: could not compile `rust_tools`",
+        ),
+    ] {
+        turn_messages.push(assistant_tool_call_message(test_tool_call(
+            id,
+            "execute_command",
+            serde_json::json!({ "command": command }),
+        )));
+        turn_messages.push(tool_result_message(id, output));
+    }
+    let mut messages = turn_messages.clone();
+
+    let evidence = completion_evidence_state(&turn_messages);
+    assert!(evidence.successful_post_mutation_verification);
+    assert!(evidence.successful_post_mutation_failed_check);
+    assert_eq!(
+        completion_evidence_gate_action(
+            &mut messages,
+            &turn_messages,
+            "Implemented and verified.",
+            false,
+            2,
+            16,
+        ),
+        CompletionEvidenceGateAction::Warn
+    );
+}
+
+#[test]
 fn completion_evidence_gate_warns_after_failed_check_even_with_later_activity() {
     // A known failed check followed by a benign command must still Warn:
     // later activity does not erase the failure evidence.

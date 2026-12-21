@@ -893,12 +893,13 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The session id keeps native selection inside the otherwise non-selectable bar,
 // and the finished-turn footer carries its quiet elapsed-time hint. The desktop
 // prompt rail replaced the sidebar prompt index, so its shared rule is gone.
-// The live composer editor adds shared and phone styles.
+// The live composer editor adds shared and phone styles, and sent user bubbles
+// retain their skill chips in the shared surface.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "2c57422042451396bd79466bd32cc6b6001b84a91d04e4254905fc13ebc39292",
+    "caf9e957b686f2dba528b2b9d6144c7fcc463a435d3e8cb6f882bc94838463dd",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -908,7 +909,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "2c57422042451396bd79466bd32cc6b6001b84a91d04e4254905fc13ebc39292",
+    "caf9e957b686f2dba528b2b9d6144c7fcc463a435d3e8cb6f882bc94838463dd",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1214,7 +1215,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "c983d01d7cfca0bee1328ff0ab935e3a59831f8d2a8ae981a29ce629ce584d7a",
+    "8a9c3bceb804e4d1044e5301596c74487e3cd88bec6ef97b523da3cb491a4b6a",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

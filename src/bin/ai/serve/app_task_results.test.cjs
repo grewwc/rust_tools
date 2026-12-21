@@ -488,6 +488,24 @@ test("live result and structured progress share one card; clocks use numeric ela
   assertTask(panel, done);
 });
 
+test("subagent status durations floor aged fractional samples to whole seconds", () => {
+  const h = harness();
+  const running = reportedTask("task_fractional", {
+    status: "running", active: true, output: undefined, elapsed_ms: 109000.5,
+    progress: { ...reportedTask("task_fractional").progress, latest_activity: "read_file Cargo.toml", sequence: 2, stale_for_ms: 15000.5 },
+  });
+  h.emit("live", "raw progress", "task_wait", {
+    task_report: report([running], { wait: { reason: "parked", waited_ms: 12500.75 } }),
+  });
+  const panel = taskCard(h), card = panel.parentNode;
+  const clock = vm.runInContext("subagentClocks.get(card)", Object.assign(h.context, { card }));
+  clock.paint(1250.37);
+  const texts = (selector) => Array.from(panel.querySelectorAll(selector), (row) => row.textContent);
+  assert.ok(texts(".task-status").includes("running 1m49s"), "elapsed status keeps whole seconds");
+  assert.ok(texts(".task-wait").includes("wait · parked · waited 12s"), "wait duration keeps whole seconds");
+  assert.ok(texts(".task-meta").includes("updates 2 · last activity 15s ago"), "activity age keeps whole seconds");
+});
+
 test("a live card states its snapshot age instead of presenting a frozen phase as current", () => {
   // The turn publishes a frame as each progress event lands, so the age note
   // only marks silence: it must not appear for a recent snapshot, and must

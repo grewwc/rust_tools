@@ -510,6 +510,10 @@ pub(in crate::ai) fn value_to_string(v: &Value) -> String {
                     "reference" if obj.get("kind").and_then(|k| k.as_str()) == Some("message") => {
                         text_parts.push(crate::ai::history::reply_reference::marker(item));
                     }
+                    "reference" if obj.get("kind").and_then(|k| k.as_str()) == Some("skill") => {
+                        let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("skill");
+                        text_parts.push(format!("[Skill: {name}]"));
+                    }
                     "reference" if tool_overflow::is_preserved_image_payload_pointer_part(item) => {
                         text_parts.push("[Runtime-archived image attachment]".to_string());
                     }

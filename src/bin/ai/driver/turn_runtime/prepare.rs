@@ -404,6 +404,13 @@ pub(super) async fn prepare_turn(
     precomputed_ocr: Option<crate::ai::driver::model::OcrExtraction>,
 ) -> Result<TurnPreparation, Box<dyn std::error::Error>> {
     let scheduler_resume = matches!(question_origin, TurnQuestionOrigin::SchedulerResume);
+    // Explicit selections from the input box (or `/skills` command) survive on
+    // the persisted user message after the activation pipeline consumes them.
+    let requested_message_skills = if scheduler_resume {
+        Vec::new()
+    } else {
+        app.forced_skills.clone()
+    };
     let original_question;
     let control_question = if scheduler_resume {
         original_question = crate::ai::driver::runtime_ctx::scheduler_original_question();
@@ -513,6 +520,22 @@ pub(super) async fn prepare_turn(
     }
     let mut skill_turn =
         skill_turn_result.map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+    let message_skills = if scheduler_resume {
+        Vec::new()
+    } else {
+        // Keep explicit selection order for compatibility, then add the resolved
+        // turn-start set (session defaults and continuations) in activation order.
+        let mut names = requested_message_skills;
+        for name in skill_turn.matched_skill_names() {
+            if !names
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.clone());
+            }
+        }
+        names
+    };
 
     {
         let now = chrono::Local::now();
@@ -713,6 +736,7 @@ pub(super) async fn prepare_turn(
             attachment_assets_dir.as_path(),
         )?;
         crate::ai::history::reply_reference::append_frozen(&mut content, frozen_replies);
+        request::append_skill_references(&mut content, &message_skills);
         content
     };
     let mut user_content = persisted_user_content.clone();
@@ -759,6 +783,7 @@ pub(super) async fn prepare_turn(
             attachment_assets_dir.as_path(),
         )?;
         crate::ai::history::reply_reference::append_frozen(&mut content, frozen_replies);
+        request::append_skill_references(&mut content, &message_skills);
         let mut original_user = user_turn_message(content, &TurnQuestionOrigin::User);
         if let Some(reminder) = context_reminder.as_deref() {
             crate::ai::history::attach_request_reminder(&mut original_user, reminder);
@@ -2249,5 +2274,91 @@ mod tests {
         );
         assert!(super::session_origin_fact(&path, "sid", &replayed).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn persisted_user_message_records_effective_skill_references() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let root = std::env::temp_dir().join(format!(
+            "skill-reference-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let mut app = crate::ai::driver::tests::test_app("build");
+        app.config.history_file = root.join("history.sqlite");
+        app.session_history_file = app.config.history_file.clone();
+        app.session_id = "skill-reference".into();
+        app.config.history_max_chars = 1_000_000;
+        app.cli.background = true;
+        app.observers.clear();
+        app.forced_skills = vec!["review".to_string()];
+        app.forced_skill_source = Some(crate::ai::types::ForcedSkillSource::InlineReference);
+        app.session_default_skills = vec!["session-default".to_string()];
+        let model = app.current_model.clone();
+        let mcp = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::ai::mcp::McpClient::new(),
+        ));
+        let manifests: Vec<crate::ai::skills::SkillManifest> = [
+            ("review", "Review carefully."),
+            ("session-default", "Apply the session default."),
+        ]
+        .into_iter()
+        .map(|(name, prompt)| {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "version": "1.0.0",
+                "prompt": prompt
+            }))
+            .expect("skill manifest")
+        })
+        .collect();
+        let prepared = super::prepare_turn(
+            &mut app,
+            &mcp,
+            &manifests,
+            usize::MAX,
+            1,
+            "review this change",
+            &TurnQuestionOrigin::User,
+            "",
+            &[],
+            &model,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let persisted = prepared
+            .turn_messages
+            .last()
+            .expect("persisted user message");
+        let persisted_parts = persisted
+            .content
+            .as_array()
+            .expect("skill provenance makes persisted content structured");
+        let skill_names: Vec<&str> = persisted_parts
+            .iter()
+            .filter(|part| {
+                part.get("type").and_then(Value::as_str) == Some("reference")
+                    && part.get("kind").and_then(Value::as_str) == Some("skill")
+            })
+            .filter_map(|part| part.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(skill_names, vec!["review", "session-default"]);
+        assert_eq!(
+            crate::ai::history::compress::value_to_string(&persisted.content),
+            "review this change [Skill: review] [Skill: session-default]"
+        );
+        let request = prepared.messages.last().expect("request user message");
+        let request_has_skill = request.content.as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part.get("type").and_then(Value::as_str) == Some("reference")
+                    && part.get("kind").and_then(Value::as_str) == Some("skill")
+            })
+        });
+        assert!(!request_has_skill, "request materialization must drop skill provenance");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

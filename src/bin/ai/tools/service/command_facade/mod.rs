@@ -314,17 +314,58 @@ fn member_matches(pattern: &str, name: &str) -> bool {
 }
 
 fn render_success(output: String) -> String {
+    let assets = crate::ai::tools::storage::file_store::current_session_assets_dir();
+    render_success_with_assets(output, assets.as_deref())
+}
+
+fn render_success_with_assets(output: String, session_assets: Option<&Path>) -> String {
     if output.trim().is_empty() {
-        "(command succeeded with exit code 0 and produced no output)".to_string()
-    } else {
-        super::command::truncate_chars(&output, super::command::MAX_COMMAND_OUTPUT_CHARS)
+        return "(command succeeded with exit code 0 and produced no output)".to_string();
     }
+    let metadata = super::command::CommandOutputMetadata {
+        outcome: super::command::CommandOutcome::Success,
+        timeout_secs: 0,
+        pty_merged: false,
+        stdout_bytes: output.len(),
+        stderr_bytes: 0,
+        stdout_lossy: false,
+        stderr_lossy: false,
+    };
+    super::command::finalize_command_output(
+        output.clone(),
+        &output,
+        "",
+        metadata,
+        session_assets,
+    )
 }
 
 fn render_failure(code: i32, stdout: &str, stderr: &str) -> String {
-    super::command::truncate_chars(
-        &format!("Exit code: {code}\n{}\n{}", stdout.trim(), stderr.trim()),
-        super::command::MAX_COMMAND_OUTPUT_CHARS,
+    let assets = crate::ai::tools::storage::file_store::current_session_assets_dir();
+    render_failure_with_assets(code, stdout, stderr, assets.as_deref())
+}
+
+fn render_failure_with_assets(
+    code: i32,
+    stdout: &str,
+    stderr: &str,
+    session_assets: Option<&Path>,
+) -> String {
+    let metadata = super::command::CommandOutputMetadata {
+        outcome: super::command::CommandOutcome::Failure(code),
+        timeout_secs: 0,
+        pty_merged: false,
+        stdout_bytes: stdout.len(),
+        stderr_bytes: stderr.len(),
+        stdout_lossy: false,
+        stderr_lossy: false,
+    };
+    super::command::finalize_command_output(
+        format!("Exit code: {code}\n{}\n{}", stdout.trim(), stderr.trim()),
+        stdout,
+        stderr,
+        metadata,
+        session_assets,
     )
 }
 
@@ -428,6 +469,45 @@ mod tests {
             assert_eq!(String::from_utf8_lossy(&chunks), error);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn facade_renderers_share_bounded_archive_finalizer() {
+        let assets = temp_dir("renderer_archive");
+        let stdout = format!("{}{}", "x".repeat(super::super::command::MAX_COMMAND_OUTPUT_CHARS), "tail");
+        let success = render_success_with_assets(stdout.clone(), Some(&assets));
+        assert!(success.chars().count() <= super::super::command::MAX_COMMAND_OUTPUT_CHARS);
+        assert!(success.contains("session-asset:tool-overflow/"));
+        let success_name = success
+            .lines()
+            .find_map(|line| line.strip_prefix("- file_path: "))
+            .unwrap()
+            .strip_prefix("session-asset:tool-overflow/")
+            .unwrap();
+        assert!(fs::read_to_string(assets.join("tool-overflow").join(success_name))
+            .unwrap()
+            .contains(stdout.as_str()));
+
+        let failure_stdout = format!(
+            "{}{}",
+            "prefix\n".repeat(2_500),
+            "error[E0308]: mismatched types\n --> src/main.rs:1:1\n  |\n1 | bad\n  | ^^^\n"
+        );
+        let failure = render_failure_with_assets(1, &failure_stdout, "stderr-marker", Some(&assets));
+        assert!(failure.chars().count() <= super::super::command::MAX_COMMAND_OUTPUT_CHARS);
+        assert_eq!(failure.matches("Exit code: 1").count(), 1);
+        assert!(failure.contains("error[E0308]: mismatched types"));
+        assert!(failure.contains("session-asset:tool-overflow/"));
+        let failure_name = failure
+            .lines()
+            .find_map(|line| line.strip_prefix("- file_path: "))
+            .unwrap()
+            .strip_prefix("session-asset:tool-overflow/")
+            .unwrap();
+        let archive = fs::read_to_string(assets.join("tool-overflow").join(failure_name)).unwrap();
+        assert!(archive.contains(failure_stdout.as_str()));
+        assert!(archive.contains("stderr-marker"));
+        fs::remove_dir_all(assets).unwrap();
     }
 
     #[test]

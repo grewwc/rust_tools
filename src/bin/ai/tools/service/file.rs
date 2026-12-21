@@ -4,8 +4,8 @@ use serde_json::Value;
 
 use crate::ai::tools::common::ToolStreamWriter;
 use crate::ai::tools::storage::file_store::{
-    FileStore, current_session_assets_dir, is_read_file_overflow_artifact,
-    session_asset_for_alias, session_overflow_asset_for_bare_name,
+    FileStore, current_session_assets_dir, is_read_file_overflow_artifact, session_asset_for_alias,
+    session_overflow_asset_for_bare_name,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,11 +188,48 @@ fn image_read_redirect_message(file_path: &str) -> String {
     )
 }
 
+pub(crate) const READ_FILE_DEFAULT_OFFSET: u64 = 1;
+pub(crate) const READ_FILE_DEFAULT_LIMIT: u64 = 200;
+pub(crate) const READ_FILE_DEFAULT_CHAR_OFFSET: u64 = 0;
+pub(crate) const READ_FILE_DEFAULT_USE_LINE_NUMBERS: bool = true;
+
+pub(crate) struct ReadFileWindowArgs<'a> {
+    pub(crate) file_path: &'a str,
+    pub(crate) offset: u64,
+    pub(crate) limit: u64,
+    pub(crate) char_offset: u64,
+    pub(crate) use_line_numbers: bool,
+}
+
 fn resolve_file_path_arg(args: &Value) -> Result<&str, String> {
     args.get("file_path")
         .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing file_path".to_string())
+}
+
+/// Parse the arguments shared by the read handler and read-coverage checks.
+/// Keep the handler's path precedence and numeric fallback semantics intact.
+pub(crate) fn parse_read_file_window_args(args: &Value) -> Result<ReadFileWindowArgs<'_>, String> {
+    Ok(ReadFileWindowArgs {
+        file_path: resolve_file_path_arg(args)?,
+        offset: args
+            .get("offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(READ_FILE_DEFAULT_OFFSET),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(READ_FILE_DEFAULT_LIMIT),
+        char_offset: args
+            .get("char_offset")
+            .and_then(Value::as_u64)
+            .unwrap_or(READ_FILE_DEFAULT_CHAR_OFFSET),
+        use_line_numbers: args
+            .get("use_line_numbers")
+            .and_then(Value::as_bool)
+            .unwrap_or(READ_FILE_DEFAULT_USE_LINE_NUMBERS),
+    })
 }
 
 /// For `temp=true`, reject absolute paths and keep only the filename of relative paths.
@@ -226,10 +263,13 @@ fn execute_read_file_with_assets(
     args: &Value,
     assets: Option<&std::path::Path>,
 ) -> Result<String, String> {
-    let file_path = resolve_file_path_arg(args)?;
+    let read_args = parse_read_file_window_args(args)?;
+    let file_path = read_args.file_path;
     let alias_path = assets.and_then(|assets| session_asset_for_alias(file_path, assets));
     if file_path.starts_with("session-asset:") && alias_path.is_none() {
-        return Err("Invalid session asset reference or no active session asset directory".to_string());
+        return Err(
+            "Invalid session asset reference or no active session asset directory".to_string(),
+        );
     }
     let store = FileStore::new(
         alias_path
@@ -257,18 +297,16 @@ fn execute_read_file_with_assets(
         return Ok(image_read_redirect_message(file_path));
     }
 
-    let offset = args["offset"].as_u64().unwrap_or(1) as usize;
-    let char_offset = args["char_offset"].as_u64().unwrap_or(0) as usize;
+    let offset = read_args.offset as usize;
+    let char_offset = read_args.char_offset as usize;
     // Keep the default window small to limit mid-turn overflow pressure.
     // Callers can page with offset/limit; the notice below reports the
     // continuation point from the lines actually shown.
-    let limit = args["limit"].as_u64().unwrap_or(200) as usize;
+    let limit = read_args.limit as usize;
     // Numbered lines by default (grounding axis); with use_line_numbers=false, return raw content,
     // so the result can feed directly into apply_patch as exact source text or into other tools.
-    let use_line_numbers = should_render_read_file_line_numbers(
-        store.path(),
-        args["use_line_numbers"].as_bool().unwrap_or(true),
-    );
+    let use_line_numbers =
+        should_render_read_file_line_numbers(store.path(), read_args.use_line_numbers);
 
     // Files above FULL_READ_MAX_BYTES are streamed through the bounded windowed reader (chunked
     // reads under the shared kernel lock) instead of being read whole: a huge file read under the
@@ -1115,9 +1153,7 @@ mod tests {
         let skills = crate::ai::skills::skills_dir();
         assert!(skill_manifest_write_hint(&skills.join("demo.skill")).is_some());
         assert!(skill_manifest_write_hint(&skills.join("demo/SKILL.md")).is_some());
-        assert!(
-            skill_manifest_write_hint(&skills.join("demo/references/guide.md")).is_none()
-        );
+        assert!(skill_manifest_write_hint(&skills.join("demo/references/guide.md")).is_none());
         assert!(skill_manifest_write_hint(&std::env::temp_dir().join("demo.skill")).is_none());
     }
 
@@ -1148,9 +1184,10 @@ mod tests {
                 assert_eq!(read(&alias).unwrap(), directory);
                 let absolute = assets.join(directory).join(name);
                 assert_eq!(read(absolute.to_str().unwrap()).unwrap(), directory);
-                assert!(execute_read_file_with_assets(
-                    &serde_json::json!({"file_path": alias}), None,
-                ).is_err());
+                assert!(
+                    execute_read_file_with_assets(&serde_json::json!({"file_path": alias}), None,)
+                        .is_err()
+                );
             }
             let wrong_absolute = cwd.join("wrong-directory").join(name);
             assert!(read(wrong_absolute.to_str().unwrap()).is_err());
@@ -1690,6 +1727,50 @@ mod tests {
     }
 
     #[test]
+    fn test_command_output_locator_reads_middle_archive_text() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let root = make_temp_path("command_output_locator");
+        let assets = root.join("session.assets");
+        let stdout = format!(
+            "{}{}{}",
+            "head\n".repeat(3_000),
+            "READ_MIDDLE_COMMAND_MARKER\n",
+            "tail\n".repeat(3_000)
+        );
+        let metadata = super::super::command::CommandOutputMetadata {
+            outcome: super::super::command::CommandOutcome::Success,
+            timeout_secs: 0,
+            pty_merged: false,
+            stdout_bytes: stdout.len(),
+            stderr_bytes: 0,
+            stdout_lossy: false,
+            stderr_lossy: false,
+        };
+        let rendered = super::super::command::finalize_command_output(
+            stdout.clone(),
+            &stdout,
+            "",
+            metadata,
+            Some(&assets),
+        );
+        let locator = rendered
+            .lines()
+            .find_map(|line| line.strip_prefix("- file_path: "))
+            .expect("command archive locator");
+        let read = execute_read_file_with_assets(
+            &serde_json::json!({
+                "file_path": locator,
+                "use_line_numbers": false,
+                "limit": 10_000,
+            }),
+            Some(&assets),
+        )
+        .expect("read command archive through locator");
+        assert!(read.contains("READ_MIDDLE_COMMAND_MARKER"), "{read}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn test_read_file_preserves_session_archive_rendering_rules() {
         let session_assets = make_temp_path("overflow_history_assets").with_extension("assets");
         fs::create_dir_all(&session_assets).unwrap();
@@ -1948,6 +2029,74 @@ mod tests {
         assert!(written.exists(), "file should exist at {written:?}");
         let _ = temp_registry::unregister(&written.display().to_string());
         let _ = fs::remove_file(&written);
+    }
+
+    #[test]
+    fn read_file_window_parser_preserves_handler_argument_semantics() {
+        let default_args = serde_json::json!({"file_path": "tmp/x"});
+        let defaults = parse_read_file_window_args(&default_args).expect("default read arguments");
+        assert_eq!(defaults.offset, READ_FILE_DEFAULT_OFFSET);
+        assert_eq!(defaults.limit, READ_FILE_DEFAULT_LIMIT);
+        assert_eq!(defaults.char_offset, READ_FILE_DEFAULT_CHAR_OFFSET);
+        assert_eq!(
+            defaults.use_line_numbers,
+            READ_FILE_DEFAULT_USE_LINE_NUMBERS
+        );
+
+        let alias_args = serde_json::json!({
+            "path": "tmp/x",
+            "offset": 0,
+            "limit": 0,
+            "use_line_numbers": false,
+        });
+        let alias = parse_read_file_window_args(&alias_args).expect("path alias and zero values");
+        assert_eq!(alias.file_path, "tmp/x");
+        assert_eq!(alias.offset, 0);
+        assert_eq!(alias.limit, 0);
+        assert!(!alias.use_line_numbers);
+
+        let fallback_args = serde_json::json!({
+            "file_path": "tmp/x",
+            "offset": -1,
+            "limit": "invalid",
+            "char_offset": -1,
+            "use_line_numbers": "invalid",
+        });
+        let fallback = parse_read_file_window_args(&fallback_args)
+            .expect("invalid numeric types use handler defaults");
+        assert_eq!(fallback.offset, READ_FILE_DEFAULT_OFFSET);
+        assert_eq!(fallback.limit, READ_FILE_DEFAULT_LIMIT);
+        assert_eq!(fallback.char_offset, READ_FILE_DEFAULT_CHAR_OFFSET);
+        assert_eq!(
+            fallback.use_line_numbers,
+            READ_FILE_DEFAULT_USE_LINE_NUMBERS
+        );
+
+        let oversized_args = serde_json::json!({
+            "file_path": "tmp/x",
+            "offset": u64::MAX,
+            "limit": u64::MAX,
+            "char_offset": u64::MAX,
+        });
+        let oversized = parse_read_file_window_args(&oversized_args)
+            .expect("u64 values remain available for checked driver conversion");
+        assert_eq!(oversized.offset, u64::MAX);
+        assert_eq!(oversized.limit, u64::MAX);
+        assert_eq!(oversized.char_offset, u64::MAX);
+
+        for args in [
+            serde_json::json!({"filePath": "tmp/x"}),
+            serde_json::json!({"file_path": 123, "path": "tmp/x"}),
+        ] {
+            assert_eq!(
+                parse_read_file_window_args(&args).err().as_deref(),
+                Some("Missing file_path")
+            );
+            assert_eq!(
+                execute_read_file_with_assets(&args, None).err().as_deref(),
+                Some("Missing file_path")
+            );
+        }
     }
 
     #[test]

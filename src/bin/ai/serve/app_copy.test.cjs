@@ -683,6 +683,113 @@ test("user copy ignores repeated taps while the clipboard is pending and permits
   assert.equal(button.disabled, false);
 });
 
+test("skill references render on user bubbles without changing text or copy output", async () => {
+  const copied = [], h = harness({ clipboard: { writeText: async (text) => copied.push(text) } });
+  for (const [start, end] of [
+    ["function isRuntimeSyntheticUser(", "// History is the only durable trace"],
+    ["function attachUserRewind(", "// A rewind deletes the quoted input"],
+    ["// BEGIN execution event dispatcher", "// END execution event dispatcher"],
+    ["function renderHistoryRow(", "// A session the server reports"],
+  ]) vm.runInContext(between(start, end), h.context);
+
+  const raw = "review this document";
+  const content = [
+    { type: "text", text: raw },
+    { type: "reference", kind: "skill", name: "review" },
+    { type: "reference", kind: "skill", name: "build" },
+  ];
+  h.context.renderHistoryRow({
+    message: { role: "user", content, created_at: 1700000003 },
+    text: h.context.textOf(content, true).trim(),
+    historyIndex: 7,
+  }, h.msgs);
+  const bubble = h.msgs.querySelector(".msg.user");
+  assert.ok(bubble);
+  assert.equal(bubble.dataset.question, raw);
+  assert.deepEqual(
+    Array.from(bubble.querySelectorAll(".user-skill-chip")).map((chip) => chip.textContent),
+    ["skill: review", "skill: build"],
+  );
+  assert.equal(bubble.querySelector(".user-skills").getAttribute("aria-label"), "Skills");
+  assert.equal(h.context.textOf(content), raw);
+  assert.equal(await h.tap(bubble.querySelector("[data-copy-user]")), true);
+  assert.deepEqual(copied, [raw]);
+
+  const live = h.context.addLiveUserBubble(raw, raw, "s", 8, [], ["review", "draft"]);
+  assert.deepEqual(
+    Array.from(live.querySelectorAll(".user-skill-chip")).map((chip) => chip.textContent),
+    ["skill: review", "skill: draft"],
+  );
+  assert.equal(await h.tap(live.querySelector("[data-copy-user]")), true);
+  assert.deepEqual(copied, [raw, raw]);
+
+  const plain = h.context.addUserBubble("plain", 9, h.msgs, { role: "user", content: "plain" });
+  assert.equal(plain.querySelector(".user-skills"), null);
+
+  const legacy = h.context.addUserBubble("legacy question", 10, h.msgs, {
+    role: "user",
+    content: "legacy question",
+    reasoning_content: "runtime-origin:request-reminder:v1:<system-reminder>\n"
+      + "Active skill at turn start: legacy-skill.\n"
+      + "Treat its instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.\n"
+      + "</system-reminder>",
+  });
+  assert.deepEqual(
+    Array.from(legacy.querySelectorAll(".user-skill-chip")).map((chip) => chip.textContent),
+    ["skill: legacy-skill"],
+  );
+  assert.equal(legacy.dataset.question, "legacy question");
+});
+
+test("skill history prefers structured names and keeps legacy parsing bounded", () => {
+  const h = harness();
+  for (const [start, end] of [
+    ["function isRuntimeSyntheticUser(", "// History is the only durable trace"],
+    ["function attachUserRewind(", "// A rewind deletes the quoted input"],
+    ["// BEGIN execution event dispatcher", "// END execution event dispatcher"],
+    ["function renderHistoryRow(", "// A session the server reports"],
+  ]) vm.runInContext(between(start, end), h.context);
+
+  const origin = "runtime-origin:request-reminder:v1:";
+  const reminder = (body) => origin + "<system-reminder>\n" + body + "\n</system-reminder>";
+  const single = (name) => "Active skill at turn start: " + name + ".\n"
+    + "Treat its instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.";
+  const multiple = (names) => "Active skills at turn start (in activation order):\n"
+    + names.map((name, index) => "  " + (index + 1) + ". " + name).join("\n")
+    + "\nTreat their instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.";
+  const chips = (bubble) => Array.from(bubble.querySelectorAll(".user-skill-chip")).map((chip) => chip.textContent);
+  let historyIndex = 20;
+  const addLegacy = (body) => h.context.addUserBubble("legacy", historyIndex++, h.msgs, {
+    role: "user", content: "legacy", reasoning_content: reminder(body),
+  });
+
+  const structuredName = "structured.\nname";
+  const structured = h.context.addUserBubble("structured", historyIndex++, h.msgs, {
+    role: "user",
+    content: [
+      { type: "text", text: "structured" },
+      { type: "reference", kind: "skill", name: structuredName },
+    ],
+    reasoning_content: reminder(single("legacy-name")),
+  });
+  assert.deepEqual(chips(structured), ["skill: " + structuredName]);
+
+  for (const name of ["plain", "punct,semi;paren(test)", "trailing.", "multi.line", "line\nbreak", "line.\nbreak"]) {
+    assert.deepEqual(chips(addLegacy(single(name))), ["skill: " + name], name);
+  }
+
+  const ordinaryMultiple = ["alpha", "punct,semi;paren(test)", "trailing.", "multi.line"];
+  assert.deepEqual(
+    chips(addLegacy(multiple(ordinaryMultiple))),
+    ordinaryMultiple.map((name) => "skill: " + name),
+  );
+
+  // Multi-skill legacy text has no escaping: an embedded newline is still
+  // interpreted as a row boundary rather than recovered as part of the name.
+  assert.deepEqual(chips(addLegacy(multiple(["line\nbreak", "second"]))), ["skill: line", "skill: second"]);
+  assert.deepEqual(chips(addLegacy(multiple(["line.\nbreak", "second"]))), ["skill: line.", "skill: second"]);
+});
+
 test("user copy uses the assistant geometry and mobile chrome has explicit selection boundaries", () => {
   const css = html.match(/<style>([\s\S]*?)<\/style>/)[1];
   assert.match(css, /\.msg\.user \.answer-copy,\s*\.msg\.md \.answer-copy \{[^}]*min-width:52px;[^}]*min-height:32px;/);

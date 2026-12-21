@@ -589,9 +589,10 @@ pub(super) fn first_path_token(cmd: &str) -> Option<String> {
 /// with omitted/0/1 offset, and `execute_command` calls whose output starts at
 /// the file top (`cat`/`head`/`less`/`more`/`view`/`nl`/`tail -c +1`/
 /// `sed -n 1,` and similar, excluding pipeline stages that skip the start).
-pub(super) fn extract_round_from_top_read_targets(
+pub(crate) fn extract_round_from_top_read_targets(
     messages: &[crate::ai::history::Message],
 ) -> Vec<String> {
+    use crate::ai::tools::service::file::{READ_FILE_DEFAULT_OFFSET, parse_read_file_window_args};
     use serde_json::Value;
     let Some(last_assistant) = messages.iter().rev().find(|m| m.role == "assistant") else {
         return Vec::new();
@@ -623,20 +624,13 @@ pub(super) fn extract_round_from_top_read_targets(
         let Ok(args) = serde_json::from_str::<Value>(call.function.arguments.as_str()) else {
             continue;
         };
-        let Some(map) = args.as_object() else {
-            continue;
-        };
         match call.function.name.as_str() {
             "read_file" => {
-                let Some(path) = ["file_path", "path"]
-                    .iter()
-                    .find_map(|key| map.get(*key).and_then(|v| v.as_str()))
-                else {
+                let Ok(read_args) = parse_read_file_window_args(&args) else {
                     continue;
                 };
-                let offset = map.get("offset").and_then(|v| v.as_i64());
-                if offset.is_none() || offset == Some(0) || offset == Some(1) {
-                    out.push(normalize_rescan_path(path));
+                if read_args.offset <= READ_FILE_DEFAULT_OFFSET {
+                    out.push(normalize_rescan_path(read_args.file_path));
                 }
             }
             "execute_command" => {
@@ -689,14 +683,14 @@ pub(super) fn extract_round_mutated_targets(
 
 /// A line window that `read_file` actually returned to the model this round.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ReadWindow {
-    pub(super) target: String,
+pub(crate) struct ReadWindow {
+    pub(crate) target: String,
     /// 1-based first line of the window.
-    pub(super) start: usize,
+    pub(crate) start: usize,
     /// Exact content fingerprints of the complete lines returned, without display line numbers.
-    pub(super) line_fingerprints: Vec<[u8; 32]>,
+    pub(crate) line_fingerprints: Vec<[u8; 32]>,
     /// A partial line or ambiguous raw notice may contain evidence outside the complete lines.
-    pub(super) has_partial_line: bool,
+    pub(crate) has_partial_line: bool,
 }
 
 /// Bind coverage to the returned snapshot, never a later stat/read of the file. A command or
@@ -717,8 +711,8 @@ fn rendered_read_line_fingerprints(
             && (line.contains(". Continue: offset=")
                 || line.contains("truncated mid-line. Continue same line: offset="))
     });
-    let has_partial_line = notice
-        .is_some_and(|line| line.contains("truncated mid-line. Continue same line: offset="));
+    let has_partial_line =
+        notice.is_some_and(|line| line.contains("truncated mid-line. Continue same line: offset="));
     if notice.is_some() {
         lines.pop();
     }
@@ -747,7 +741,10 @@ fn rendered_read_line_fingerprints(
         .collect();
     // Raw suffixes lack the display-layer provenance of numbered output. If the omitted
     // notice might be source text, matching the remaining lines cannot prove redundancy.
-    (fingerprints, has_partial_line || (notice.is_some() && !numbered))
+    (
+        fingerprints,
+        has_partial_line || (notice.is_some() && !numbered),
+    )
 }
 
 /// Extract the line windows `read_file` actually returned this round. Failed, blocked, running,
@@ -755,9 +752,10 @@ fn rendered_read_line_fingerprints(
 /// only it can establish coverage or prove a later window redundant. The window ends at the
 /// rendered line count, not the requested `limit`, because the character cap can stop rendering
 /// early.
-pub(super) fn extract_round_read_windows(
+pub(crate) fn extract_round_read_windows(
     messages: &[crate::ai::history::Message],
 ) -> Vec<ReadWindow> {
+    use crate::ai::tools::service::file::{READ_FILE_DEFAULT_OFFSET, parse_read_file_window_args};
     use serde_json::Value;
     let Some(last_assistant) = messages.iter().rev().find(|m| m.role == "assistant") else {
         return Vec::new();
@@ -788,38 +786,25 @@ pub(super) fn extract_round_read_windows(
         let Ok(args) = serde_json::from_str::<Value>(call.function.arguments.as_str()) else {
             continue;
         };
-        let Some(map) = args.as_object() else {
+        let Ok(read_args) = parse_read_file_window_args(&args) else {
             continue;
         };
-        let Some(path) = ["file_path", "path"]
-            .iter()
-            .find_map(|key| map.get(*key).and_then(|v| v.as_str()))
-        else {
+        // Offset 0 is treated as the first line, matching the handler's saturating start.
+        let Ok(start) = usize::try_from(read_args.offset.max(READ_FILE_DEFAULT_OFFSET)) else {
             continue;
         };
-        // The tool defaults offset to 1 and limit to 200; offset 0 is treated as the first line.
-        let start = map
-            .get("offset")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .max(1) as usize;
         // A char-offset continuation pages inside one line; line coverage cannot express which
         // characters it returned, so it proves nothing about later line windows.
-        if map.get("char_offset").and_then(|v| v.as_u64()).unwrap_or(0) > 0 {
+        if read_args.char_offset > 0 {
             continue;
         }
-        let (line_fingerprints, has_partial_line) = rendered_read_line_fingerprints(
-            text,
-            start,
-            map.get("use_line_numbers")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(true),
-        );
+        let (line_fingerprints, has_partial_line) =
+            rendered_read_line_fingerprints(text, start, read_args.use_line_numbers);
         if line_fingerprints.is_empty() {
             continue;
         }
         out.push(ReadWindow {
-            target: normalize_rescan_path(path),
+            target: normalize_rescan_path(read_args.file_path),
             start,
             line_fingerprints,
             has_partial_line,

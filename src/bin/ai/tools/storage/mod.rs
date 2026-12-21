@@ -7,6 +7,7 @@ use aios_kernel::flock::{FlockGuard, FlockMode};
 use aios_kernel::process_registry::{ProcessRegistry, kill_pgids};
 
 pub(crate) mod changes;
+pub(crate) mod command_output;
 pub(crate) mod command_runner;
 pub(crate) mod command_session;
 pub(in crate::ai) mod decision_receipts;

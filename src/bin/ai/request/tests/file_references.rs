@@ -47,6 +47,68 @@ fn build_reference_content_degrades_to_string_without_files() {
 }
 
 #[test]
+fn skill_references_persist_for_history_and_strip_from_requests() {
+    let mut content = Value::String("review please".to_string());
+    append_skill_references(
+        &mut content,
+        &[
+            "review".to_string(),
+            "Build".to_string(),
+            "review".to_string(),
+            " ".to_string(),
+        ],
+    );
+    let parts = content.as_array().unwrap();
+    assert_eq!(parts.len(), 3, "one text part plus two deduped skill refs");
+    assert_eq!(
+        parts[0],
+        serde_json::json!({"type": "text", "text": "review please"})
+    );
+    assert_eq!(
+        parts[1],
+        serde_json::json!({"type": "reference", "kind": "skill", "name": "review"})
+    );
+    assert_eq!(
+        parts[2],
+        serde_json::json!({"type": "reference", "kind": "skill", "name": "Build"})
+    );
+    assert_eq!(
+        crate::ai::history::compress::value_to_string(&content),
+        "review please [Skill: review] [Skill: Build]"
+    );
+
+    let mut request = content.clone();
+    assert!(materialize_image_references(&mut request, None));
+    assert_eq!(
+        request,
+        serde_json::json!([{"type": "text", "text": "review please"}])
+    );
+    let mut request = content;
+    assert!(materialize_references(&mut request, None));
+    assert_eq!(
+        request,
+        serde_json::json!([{"type": "text", "text": "review please"}])
+    );
+
+    let mut plain = Value::String("plain".to_string());
+    append_skill_references(&mut plain, &[]);
+    assert_eq!(plain, Value::String("plain".to_string()));
+}
+
+#[test]
+fn skill_references_preserve_multiline_names() {
+    let mut content = Value::String("review please".to_string());
+    append_skill_references(&mut content, &["line.\nbreak".to_string()]);
+    assert_eq!(
+        content,
+        serde_json::json!([
+            {"type": "text", "text": "review please"},
+            {"type": "reference", "kind": "skill", "name": "line.\nbreak"}
+        ])
+    );
+}
+
+#[test]
 fn materialize_references_roundtrips_reference_back_to_inline_image() {
     let Some(model) = first_openai_vl_model_name() else {
         eprintln!(

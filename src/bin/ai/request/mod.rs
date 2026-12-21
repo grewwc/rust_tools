@@ -97,7 +97,8 @@ pub(in crate::ai) fn messages_wire_for_test(
 
 #[allow(unused_imports)]
 pub(crate) use builder::{
-    build_content, build_reference_content, materialize_image_references, materialize_references,
+    append_skill_references, build_content, build_reference_content,
+    materialize_image_references, materialize_references,
 };
 pub(crate) use protocol::extract_response_text;
 #[cfg(test)]

@@ -1,6 +1,6 @@
 {
   "name": "execute_command",
-  "description": "Start a shell command. Commands are safety-audited and may require user confirmation. Confirmation requires a local terminal or serve confirmation channel, regardless of `pty`. Nonzero exits report the exit code. Truncated output reports shown/total counts; narrow or page instead of rerunning variants.",
+  "description": "Start a shell command. Commands are safety-audited and may require user confirmation. Confirmation requires a local terminal or serve confirmation channel, regardless of `pty`. Nonzero exits report the exit code. Oversized output is archived before truncation when session storage is available; use the returned session-asset file_path with read_file or search_overflow to recover exact output. Inline output remains bounded and reports shown/total counts; narrow or page instead of rerunning variants.",
   "first_use_guidance": "Use `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.",
   "raw_body_parameter": "command",
   "parameters": {

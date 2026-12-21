@@ -3738,6 +3738,26 @@ mod search_overflow_tests {
         dir
     }
 
+    #[test]
+    fn command_output_live_archive_is_searchable() {
+        let dir = make_temp_dir();
+        let body = "# Command output archive\nformat_version: 1\n\n--- begin stdout ---\nSEARCH_MIDDLE_COMMAND_MARKER\n--- end stdout ---\n";
+        let locator = crate::ai::tools::storage::command_output::write_command_output_archive(
+            &dir, body,
+        )
+        .expect("write command archive");
+        assert!(locator.starts_with("session-asset:tool-overflow/"));
+        let args = serde_json::json!({
+            "query": "SEARCH_MIDDLE_COMMAND_MARKER",
+            "context_lines": 0,
+            "max_results": 5,
+        });
+        let output = run_overflow_search(&dir, &parse_search_params(&args).unwrap()).unwrap();
+        assert!(output.contains("SEARCH_MIDDLE_COMMAND_MARKER"), "{output}");
+        assert!(output.contains("tool-overflow"), "{output}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Unix change time of `path` as the `(seconds, nanoseconds)` pair the
     /// cache version is keyed on.
     #[cfg(unix)]
