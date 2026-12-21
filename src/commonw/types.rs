@@ -1,6 +1,6 @@
-//! 通用类型定义
+//! Common type definitions
 //!
-//! 本模块定义项目中广泛使用的高性能集合类型。
+//! This module defines the high-performance collection types used widely across the project.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -9,17 +9,17 @@ use std::{
 
 use rustc_hash::FxHasher;
 
-/// 高性能 HashMap 类型别名
+/// High-performance HashMap type alias
 ///
-/// 使用 `FxHasher`（来自 `rustc-hash` crate）作为哈希函数，
-/// 在大多数场景下比标准的 `HashMap` 更快。
+/// Uses `FxHasher` (from the `rustc-hash` crate) as the hash function,
+/// which is faster than the standard `HashMap` in most scenarios.
 ///
-/// # 类型参数
+/// # Type parameters
 ///
-/// * `K` - 键类型
-/// * `V` - 值类型
+/// * `K` - key type
+/// * `V` - value type
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::commonw::FastMap;
@@ -33,34 +33,34 @@ use rustc_hash::FxHasher;
 /// assert_eq!(map.len(), 3);
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 平均时间复杂度：
-///   - 插入：O(1)
-///   - 查找：O(1)
-///   - 删除：O(1)
-/// - 空间复杂度：O(n)
+/// - Average time complexity:
+///   - insert: O(1)
+///   - lookup: O(1)
+///   - remove: O(1)
+/// - Space complexity: O(n)
 ///
-/// # 注意事项
+/// # Notes
 ///
-/// - `FxHasher` 不是加密安全的，不适用于需要抗哈希碰撞攻击的场景
-/// - 对于大多数应用程序场景，`FxHasher` 提供更好的性能
+/// - `FxHasher` is not cryptographically secure and is unsuitable where resistance to hash-collision attacks is required
+/// - For most application scenarios, `FxHasher` offers better performance
 ///
-/// # 参见
+/// # See also
 ///
-/// - [`FastSet`] - 基于 FxHasher 的 HashSet 类型别名
+/// - [`FastSet`] - HashSet type alias based on FxHasher
 pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 
-/// 高性能 HashSet 类型别名
+/// High-performance HashSet type alias
 ///
-/// 使用 `FxHasher`（来自 `rustc-hash` crate）作为哈希函数，
-/// 在大多数场景下比标准的 `HashSet` 更快。
+/// Uses `FxHasher` (from the `rustc-hash` crate) as the hash function,
+/// which is faster than the standard `HashSet` in most scenarios.
 ///
-/// # 类型参数
+/// # Type parameters
 ///
-/// * `T` - 元素类型
+/// * `T` - element type
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::commonw::FastSet;
@@ -75,22 +75,22 @@ pub type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
 /// assert_eq!(set.len(), 3);
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 平均时间复杂度：
-///   - 插入：O(1)
-///   - 查找：O(1)
-///   - 删除：O(1)
-/// - 空间复杂度：O(n)
+/// - Average time complexity:
+///   - insert: O(1)
+///   - lookup: O(1)
+///   - remove: O(1)
+/// - Space complexity: O(n)
 ///
-/// # 注意事项
+/// # Notes
 ///
-/// - `FxHasher` 不是加密安全的，不适用于需要抗哈希碰撞攻击的场景
-/// - 对于大多数应用程序场景，`FxHasher` 提供更好的性能
+/// - `FxHasher` is not cryptographically secure and is unsuitable where resistance to hash-collision attacks is required
+/// - For most application scenarios, `FxHasher` offers better performance
 ///
-/// # 参见
+/// # See also
 ///
-/// - [`FastMap`] - 基于 FxHasher 的 HashMap 类型别名
+/// - [`FastMap`] - HashMap type alias based on FxHasher
 pub type FastSet<T> = HashSet<T, BuildHasherDefault<FxHasher>>;
 
 #[cfg(test)]

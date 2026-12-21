@@ -877,6 +877,7 @@ fn successful_write_legacy_pointers_fold_during_hard_budget_minimization() {
             &mut messages,
             Some(&overflow_dir),
             &FxHashSet::default(),
+            CharBudget::Payload,
         );
         let text = folded_write_note(&messages).content.as_str().unwrap();
         assert!(text.contains(&format!(
@@ -946,9 +947,116 @@ fn successful_write_legacy_pointer_protection_keeps_pairs_unfolded() {
             &mut messages,
             (case != "no_sink").then_some(overflow_dir.as_path()),
             &protected,
+            CharBudget::Payload,
         );
         assert_eq!(messages, originals, "{case} legacy pairs must not fold");
         assert!(!overflow_dir.join(OVERFLOW_HISTORY_FILENAME).exists());
         let _ = std::fs::remove_dir_all(overflow_dir);
     }
+}
+
+#[test]
+fn successful_write_history_budget_excludes_replay_from_fold_gate() {
+    let payload_dir = temp_overflow_dir();
+    let history_dir = temp_overflow_dir();
+    let medium_args = format!(
+        r#"{{"file_path": "/tmp/med.txt", "content": "{}"}}"#,
+        "m".repeat(160)
+    );
+    let mut assistant = assistant_call_args("call-m", "write_file", &medium_args);
+    assistant.reasoning_content = Some(encode_reasoning_replay_state(
+        "fixture-model",
+        &"r".repeat(4_000),
+    ));
+    let mut messages = vec![
+        msg("system", "s"),
+        msg("user", "do"),
+        assistant,
+        tool_result("call-m", "Successfully wrote to /tmp/med.txt"),
+    ];
+    for i in 0..KEEP_RECENT_TOOL_GROUPS {
+        let id = format!("history-recent-{i}");
+        messages.push(assistant_call_args(
+            &id,
+            "text_grep",
+            &format!(r#"{{"pattern": "{i}"}}"#),
+        ));
+        messages.push(tool_result(&id, &format!("no match {i}")));
+    }
+    let originals = messages.clone();
+    let history_chars = CharBudget::History.messages_chars(&messages);
+    assert!(CharBudget::Payload.messages_chars(&messages) > history_chars);
+
+    let mut payload_messages = messages.clone();
+    shrink_successful_write_arguments(
+        &mut payload_messages,
+        Some(&payload_dir),
+        &FxHashSet::default(),
+    );
+    assert_call_pair_removed(&payload_messages, "call-m");
+
+    let compressed = shrink_messages_to_fit_with_budget(
+        messages,
+        history_chars,
+        Some(&history_dir),
+        None,
+        &FxHashSet::default(),
+        CharBudget::History,
+    );
+    assert_eq!(
+        compressed, originals,
+        "persisted replay must not make a History-budget fold look reducing"
+    );
+    assert!(!history_dir.join(OVERFLOW_HISTORY_FILENAME).exists());
+    let _ = std::fs::remove_dir_all(payload_dir);
+    let _ = std::fs::remove_dir_all(history_dir);
+}
+
+#[test]
+fn successful_write_fold_counts_first_archive_note_in_size_gate() {
+    let overflow_dir = temp_overflow_dir();
+    let write_pair = |content_chars: usize| {
+        let args = format!(
+            r#"{{"file_path": "/tmp/out.txt", "content": "{}"}}"#,
+            "x".repeat(content_chars)
+        );
+        vec![
+            assistant_call_args("call-w", "write_file", &args),
+            tool_result("call-w", "Successfully wrote to /tmp/out.txt"),
+        ]
+    };
+    let mut calibration = vec![msg("system", "s"), msg("user", "do")];
+    calibration.extend(write_pair(5_000));
+    append_recent_groups(&mut calibration, KEEP_RECENT_TOOL_GROUPS);
+    shrink_successful_write_arguments(&mut calibration, Some(&overflow_dir), &FxHashSet::default());
+    let evidence_note_chars = message_billable_chars(folded_write_note(&calibration));
+    let archive_note_chars = calibration
+        .iter()
+        .find(|message| is_archive_note_message(message))
+        .map(message_billable_chars)
+        .expect("the first fold inserts an archive note");
+    assert!(archive_note_chars > 0);
+    std::fs::remove_dir_all(&overflow_dir).unwrap();
+
+    let base_pair_chars = messages_total_chars(&write_pair(0));
+    let original_pair_chars = evidence_note_chars + archive_note_chars;
+    let content_chars = original_pair_chars
+        .checked_sub(base_pair_chars)
+        .expect("the evidence and archive notes exceed the empty write pair");
+    assert!(content_chars > 160);
+    let pair = write_pair(content_chars);
+    assert_eq!(messages_total_chars(&pair), original_pair_chars);
+    assert!(evidence_note_chars < original_pair_chars);
+
+    let mut messages = vec![msg("system", "s"), msg("user", "do")];
+    messages.extend(pair);
+    append_recent_groups(&mut messages, KEEP_RECENT_TOOL_GROUPS);
+    let originals = messages.clone();
+    shrink_successful_write_arguments(&mut messages, Some(&overflow_dir), &FxHashSet::default());
+    assert_eq!(
+        messages, originals,
+        "a fold that only breaks even after the first archive note must not commit"
+    );
+    assert!(!overflow_dir.join(OVERFLOW_HISTORY_FILENAME).exists());
+    let _ = std::fs::remove_dir_all(overflow_dir);
 }

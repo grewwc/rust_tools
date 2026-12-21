@@ -87,7 +87,7 @@ pub(in crate::ai) struct OcrImageSummary {
 }
 
 /// Runs OCR on the attached images and returns Markdown content that can be spliced into the prompt.
-/// 返回格式: "<!-- OCR_IMAGE: filename -->\nocr_text\n<!-- /OCR_IMAGE -->"
+/// Return format: "<!-- OCR_IMAGE: filename -->\nocr_text\n<!-- /OCR_IMAGE -->"
 pub fn ocr_images_for_attached_input(
     mcp_client: &SharedMcpClient,
     image_files: &[String],

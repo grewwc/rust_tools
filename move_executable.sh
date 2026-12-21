@@ -48,7 +48,7 @@ for bin in $NEED; do
 
     dst="$INSTALL_DIR/$bin"
 
-    # 先删除已存在的文件（包括软链接）
+    # Remove any existing file first (including symlinks)
     if [ -e "$dst" ] || [ -L "$dst" ]; then
         rm -f "$dst"
     fi

@@ -197,16 +197,16 @@ fn save_context_checkpoint(
     summary: &str,
     body: &str,
 ) -> std::io::Result<std::path::PathBuf> {
-    // 与其余会话资产（overflow、tool_overflow、task-evidence）保持一致：
-    // 基于 config.history_file 定位资产根，避免 session_history_file 导致 root 偏移到嵌套目录。
+    // Consistent with the other session assets (overflow, tool_overflow, task-evidence):
+    // locate the asset root from config.history_file, avoiding session_history_file shifting the root into a nested directory.
     let assets_dir = SessionStore::new(app.config.history_file.as_path())
         .session_assets_dir(&app.session_id)
         .join("context-checkpoints");
     save_context_checkpoint_in_dir(&assets_dir, index, summary, body)
 }
 
-/// 先把 checkpoint 写入同目录临时文件并 fsync，再原子改名。
-/// marker 只会在此函数成功后写入 history，因此模型不会拿到半写入或不存在的正文路径。
+/// Write the checkpoint to a temp file in the same directory, fsync it, then atomically rename.
+/// The marker is written to history only after this succeeds, so the model never gets a half-written or non-existent body path.
 fn save_context_checkpoint_in_dir(
     assets_dir: &Path,
     index: usize,
@@ -587,16 +587,16 @@ fn smart_truncate_to_sentence(text: &str, cap_chars: usize) -> String {
     if total <= cap_chars {
         return text.to_string();
     }
-    // 句子边界候选字符（中英文都覆盖）
+    // Candidate sentence-boundary characters (covering Chinese and English)
     const BOUNDARY_CHARS: &[char] = &['。', '！', '？', '\n', '.', '!', '?'];
-    // 在 [cap*0.6, cap] 区间里找最靠右的边界——窗口宽到 40% 才能在
-    // 较短 narration 里大概率命中至少一个 sentence break。
+    // Find the rightmost boundary in [cap*0.6, cap] -- a 40%-wide window is needed so that
+    // even short narration likely contains at least one sentence break.
     let lower = cap_chars * 6 / 10;
     let mut last_boundary: Option<usize> = None;
     let chars: Vec<char> = text.chars().take(cap_chars).collect();
     for (i, ch) in chars.iter().enumerate() {
         if i >= lower && BOUNDARY_CHARS.contains(ch) {
-            last_boundary = Some(i + 1); // 含边界字符本身
+            last_boundary = Some(i + 1); // include the boundary character itself
         }
     }
     let cut = last_boundary.unwrap_or(cap_chars);
@@ -2594,7 +2594,7 @@ mod tests {
 
     #[test]
     fn smart_truncate_falls_back_to_char_cap_when_no_boundary() {
-        // 整段没有任何句号/换行：必须退化为按字符 cap 切并加显式标记。
+        // No period/newline in the whole segment: must fall back to cutting at the character cap with an explicit marker.
         let text = "x".repeat(200);
         let out = smart_truncate_to_sentence(&text, 50);
         assert!(out.starts_with(&"x".repeat(50)));

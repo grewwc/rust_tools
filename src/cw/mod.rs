@@ -1,45 +1,45 @@
-//! # 容器和数据结构 (Container Tools)
+//! # Containers and data structures
 //!
-//! 本模块提供多种常用的数据结构和容器实现，包括队列、栈、树、图、哈希表等。
+//! This module provides a variety of common data structures and containers, including queues, stacks, trees, graphs, hash maps, and more.
 //!
-//! ## 数据结构列表
+//! ## Data structure list
 //!
-//! ### 基础数据结构
+//! ### Basic data structures
 //!
-//! - [`queue::Queue`] - 先进先出队列
-//! - [`stack::Stack`] - 后进先出栈
-//! - [`deque_list::DequeList`] - 双端队列
+//! - [`queue::Queue`] - FIFO queue
+//! - [`stack::Stack`] - LIFO stack
+//! - [`deque_list::DequeList`] - double-ended queue
 //!
-//! ### 映射和集合
+//! ### Maps and sets
 //!
-//! - [`ordered_map::OrderedMap`] - 保持插入顺序的映射
-//! - [`ordered_set::OrderedSet`] - 保持插入顺序的集合
-//! - [`tree_map::TreeMap`] - 基于树的有序映射
-//! - [`tree_set::TreeSet`] - 基于树的有序集合
-//! - [`concurrent_hash_map::ConcurrentHashMap`] - 并发安全的哈希映射
+//! - [`ordered_map::OrderedMap`] - map preserving insertion order
+//! - [`ordered_set::OrderedSet`] - set preserving insertion order
+//! - [`tree_map::TreeMap`] - tree-based ordered map
+//! - [`tree_set::TreeSet`] - tree-based ordered set
+//! - [`concurrent_hash_map::ConcurrentHashMap`] - concurrent-safe hash map
 //!
-//! ### 高级数据结构
+//! ### Advanced data structures
 //!
-//! - [`lru_cache::LruCache`] - LRU（最近最少使用）缓存
-//! - [`priority_queue::MaxPriorityQueue`] / [`priority_queue::MinPriorityQueue`] - 优先队列
-//! - [`bloom_filter::BloomFilter`] - 布隆过滤器
-//! - [`counter::Counter`] - 计数器（元素频率统计）
-//! - [`zset::ZSet`] - 有序集合（带分数排序）
-//! - [`uf::UF`] - 并查集（Union-Find）
-//! - [`trie::Trie`] - 前缀树（字典树）
-//! - [`skip_list::SkipMap`] / [`skip_list::SkipSet`] - 跳表
-//! - [`rb_tree::RbTree`] - 红黑树（API 风格）
+//! - [`lru_cache::LruCache`] - LRU (least recently used) cache
+//! - [`priority_queue::MaxPriorityQueue`] / [`priority_queue::MinPriorityQueue`] - priority queues
+//! - [`bloom_filter::BloomFilter`] - Bloom filter
+//! - [`counter::Counter`] - counter (element frequency counting)
+//! - [`zset::ZSet`] - ordered set (sorted by score)
+//! - [`uf::UF`] - union-find
+//! - [`trie::Trie`] - prefix tree (trie)
+//! - [`skip_list::SkipMap`] / [`skip_list::SkipSet`] - skip list
+//! - [`rb_tree::RbTree`] - red-black tree (API style)
 //!
-//! ### 图结构
+//! ### Graph structures
 //!
-//! - [`graph::DirectedGraph`] / [`graph::UndirectedGraph`] - 有向图/无向图
-//! - [`graph::WeightedDirectedGraph`] / [`graph::WeightedUndirectedGraph`] - 带权图
-//! - [`graph::Edge`] - 边
-//! - [`graph::Mst`] - 最小生成树
+//! - [`graph::DirectedGraph`] / [`graph::UndirectedGraph`] - directed/undirected graph
+//! - [`graph::WeightedDirectedGraph`] / [`graph::WeightedUndirectedGraph`] - weighted graph
+//! - [`graph::Edge`] - edge
+//! - [`graph::Mst`] - minimum spanning tree
 //!
-//! ## 使用示例
+//! ## Usage examples
 //!
-//! ### 队列
+//! ### Queue
 //!
 //! ```rust
 //! use rust_tools::cw::Queue;
@@ -53,36 +53,36 @@
 //! assert_eq!(queue.dequeue(), Some(2));
 //! ```
 //!
-//! ### LRU 缓存
+//! ### LRU cache
 //!
 //! ```rust
 //! use rust_tools::cw::LruCache;
 //!
-//! let mut cache = LruCache::new(2); // 容量为 2
+//! let mut cache = LruCache::new(2); // capacity 2
 //! cache.put(1, "a");
 //! cache.put(2, "b");
-//! cache.get(1); // 访问键 1，使其成为最近使用的
-//! cache.put(3, "c"); // 键 2 会被淘汰
+//! cache.get(1); // access key 1, making it most recently used
+//! cache.put(3, "c"); // key 2 is evicted
 //!
 //! assert!(cache.get(2).is_none());
 //! assert_eq!(cache.get(1), Some("a"));
 //! ```
 //!
-//! ### 布隆过滤器
+//! ### Bloom filter
 //!
 //! ```rust
 //! use rust_tools::cw::BloomFilter;
 //!
-//! let mut bf = BloomFilter::new(1000, 3); // 1000 位，3 个哈希函数
+//! let mut bf = BloomFilter::new(1000, 3); // 1000 bits, 3 hash functions
 //! bf.insert(&"hello".to_string());
 //! bf.insert(&"world".to_string());
 //!
 //! assert!(bf.contains(&"hello".to_string()));
 //! assert!(bf.contains(&"world".to_string()));
-//! assert!(!bf.contains(&"rust".to_string())); // 可能为 false positive
+//! assert!(!bf.contains(&"rust".to_string())); // may be a false positive
 //! ```
 //!
-//! ### 计数器
+//! ### Counter
 //!
 //! ```rust
 //! use rust_tools::cw::Counter;
@@ -96,7 +96,7 @@
 //! assert_eq!(counter.get(&'o'), 2);
 //! ```
 //!
-//! ### 有序集合
+//! ### Ordered set
 //!
 //! ```rust
 //! use rust_tools::cw::OrderedSet;
@@ -106,7 +106,7 @@
 //! set.insert(1);
 //! set.insert(2);
 //!
-//! // 保持插入顺序
+//! // preserve insertion order
 //! let vec: Vec<_> = set.iter().collect();
 //! assert_eq!(vec, [&3, &1, &2]);
 //! ```
@@ -130,7 +130,7 @@ pub mod trie;
 pub mod uf;
 pub mod zset;
 
-// 重新导出常用类型
+// Re-export commonly used types
 pub use bloom_filter::BloomFilter;
 pub use counter::Counter;
 pub use deque_list::DequeList;

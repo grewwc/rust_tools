@@ -1494,7 +1494,7 @@ pub(crate) fn extract_forced_skill_references(question: &mut String) -> Vec<Stri
             continue;
         }
 
-        // 读取 `@` 之后的非空白 token。
+        // Read the non-whitespace token after `@`.
         let mut idx = i + 1;
         let mut token = String::new();
         while idx < chars.len() && !chars[idx].is_whitespace() {
@@ -1512,7 +1512,7 @@ pub(crate) fn extract_forced_skill_references(question: &mut String) -> Vec<Stri
             "skill:".len()
         };
         if name.is_some_and(|n| !n.is_empty()) {
-            // 用原始大小写截取 skill 名（保持与 manifest 匹配时的展示一致）。
+            // Slice the skill name with its original casing (consistent with how it is displayed when matched against the manifest).
             let raw_name: String = token.chars().skip(prefix_len).collect();
             if !selected.iter().any(|n| n.eq_ignore_ascii_case(&raw_name)) {
                 selected.push(raw_name);
@@ -1608,14 +1608,14 @@ fn extract_inline_image_paths(question: &mut String) -> Vec<String> {
     images
 }
 
-/// 粘贴图片的占位符只保留文件名（`paste-xxxx.png`，便于在编辑器中阅读），
-/// 实际文件保存在 `<session>.assets/` 目录下。这里把这类裸文件名回挂到
-/// 会话 assets 目录，得到可读取的绝对路径；已是存在的绝对/相对路径则原样保留。
+/// The placeholder for a pasted image keeps only the file name (`paste-xxxx.png`, readable in an editor),
+/// while the actual file lives in the `<session>.assets/` directory. This maps such bare file names back to
+/// the session assets directory to get a readable absolute path; an existing absolute/relative path is kept as-is.
 fn resolve_inline_image_path(raw: &str, assets_dir: &Path) -> String {
     if Path::new(raw).is_file() {
         return raw.to_string();
     }
-    // 仅对"纯文件名"（不含路径分隔符）做 assets 目录回挂，避免误改用户显式给出的路径。
+    // Only map "bare file names" (no path separator) into the assets directory, avoiding changes to paths the user gave explicitly.
     if !raw.contains('/') && !raw.contains('\\') {
         let candidate = assets_dir.join(raw);
         if candidate.is_file() {
@@ -1937,15 +1937,15 @@ mod tests {
         let full = dir.join(file_name);
         std::fs::write(&full, b"x").unwrap();
 
-        // 裸文件名应回挂到 assets 目录的真实路径。
+        // A bare file name should map to the real path in the assets directory.
         let resolved = resolve_inline_image_path(file_name, &dir);
         assert_eq!(resolved, full.to_string_lossy());
 
-        // 不存在的文件名保持原样（不臆造路径）。
+        // A non-existent file name is kept as-is (no invented path).
         let missing = resolve_inline_image_path("paste-missing.png", &dir);
         assert_eq!(missing, "paste-missing.png");
 
-        // 已是存在的绝对路径原样保留。
+        // An existing absolute path is kept as-is.
         let abs = resolve_inline_image_path(&full.to_string_lossy(), &dir);
         assert_eq!(abs, full.to_string_lossy());
 
@@ -1979,17 +1979,17 @@ mod tests {
 
     #[test]
     fn extract_forced_skill_reference_ignores_midword_and_bare() {
-        // 词中间的 `@` 不是边界，不应被当作技能引用。
+        // An `@` inside a word is not a boundary and must not count as a skill reference.
         let mut q = "email@skills:foo".to_string();
         assert!(extract_forced_skill_references(&mut q).is_empty());
-        // 裸 `@skills`（无 `:name`）不构成显式选择。
+        // A bare `@skills` (without `:name`) is not an explicit selection.
         let mut q2 = "@skills".to_string();
         assert!(extract_forced_skill_references(&mut q2).is_empty());
     }
 
     #[test]
     fn extract_forced_skill_references_accumulates_multiple_and_dedupes() {
-        // 多次引用累加、保持顺序、去重。
+        // Multiple references accumulate, preserving order and deduplicating.
         let mut q =
             "@skills:code-review @skills:docs-review @skills:Code-Review 帮我看看".to_string();
         let names = extract_forced_skill_references(&mut q);
@@ -2819,7 +2819,7 @@ mod tests {
         let mut app = test_app();
         app.session_history_file = history_path.clone();
 
-        // 第一轮：工具调用步骤（带 tool_calls、空 content）+ 最终结论。
+        // First round: a tool-call step (with tool_calls, empty content) + the final conclusion.
         let tool_step = Message {
             role: "assistant".to_string(),
             content: Value::String(String::new()),
@@ -3120,7 +3120,7 @@ mod tests {
         let mut app = test_app();
         app.session_history_file = history_path.clone();
 
-        // 最后一轮只到工具调用步骤（尚未产出结论），replay 应回退到上一轮结论。
+        // The last round ends at a tool-call step (no conclusion yet); replay should fall back to the previous round's conclusion.
         let tool_step = Message {
             role: "assistant".to_string(),
             content: Value::String(String::new()),

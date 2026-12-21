@@ -21,8 +21,8 @@ impl ProviderAdapter for CompatibleAdapter {
     }
 
     fn enable_search_field(&self, requested: Option<bool>) -> Option<bool> {
-        // 默认（DashScope）透传 enable_search。非 DashScope 端点由调用方
-        // 直接覆盖为 None，见 compatible_wire_shapes。
+        // By default (DashScope) pass enable_search through. For non-DashScope endpoints the caller
+        // overrides it to None directly, see compatible_wire_shapes.
         requested
     }
 

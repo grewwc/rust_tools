@@ -12,12 +12,12 @@ use libc;
 
 const MCP_POLL_SLICE_MS: u64 = 100;
 
-/// 将文件描述符设置为非阻塞模式。
+/// Sets the file descriptor to non-blocking mode.
 ///
-/// 这样 `BufReader::fill_buf()` 在管道暂无数据时返回 `WouldBlock`
-/// 而非无限阻塞，使 `read_line_with_timeout_buf` 能先检查内部缓冲区
-/// 是否已有完整一行（之前 fill_buf 可能已将多行数据读入缓冲区），
-/// 再决定是否需要 `wait_fd_readable` 等待新数据。
+/// This way `BufReader::fill_buf()` returns `WouldBlock` when the pipe has no data
+/// instead of blocking forever, letting `read_line_with_timeout_buf` first check whether the internal buffer
+/// already holds a complete line (an earlier fill_buf may have read several lines into it),
+/// and then decide whether `wait_fd_readable` needs to wait for new data.
 #[cfg(unix)]
 pub(in crate::ai) fn set_fd_nonblocking(fd: i32) -> std::io::Result<()> {
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -124,12 +124,12 @@ pub(super) fn read_line_with_timeout_buf<R: std::io::Read>(
             return Err(format!("MCP response timeout after {} ms", timeout_ms));
         }
 
-        // 先尝试从 BufReader 内部缓冲区读取。
-        // 当之前 fill_buf 已将多行数据读入内部缓冲区时（例如
-        // id:null 冗余确认和 tools/list 响应同时到达），fd 不再
-        // 可读，wait_fd_readable 会不必要地阻塞/超时。
-        // fd 已设为非阻塞模式，fill_buf 在管道暂无数据时返回
-        // WouldBlock 而非无限阻塞。
+        // First try reading from BufReader's internal buffer.
+        // When an earlier fill_buf read several lines into the internal buffer (e.g.
+        // an id:null redundant acknowledgement and a tools/list response arriving together), the fd is no longer
+        // readable, and wait_fd_readable would block/time out unnecessarily.
+        // The fd is non-blocking, so fill_buf returns
+        // WouldBlock instead of blocking forever when the pipe has no data.
         match stdout.fill_buf() {
             Ok(available) if available.is_empty() => {
                 return Err("MCP server closed the stream unexpectedly".to_string());

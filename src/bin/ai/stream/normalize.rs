@@ -199,8 +199,8 @@ fn parse_sse_event_payload(event_type: &str, payload: &str) -> Option<ParsedStre
             server_text,
         });
     }
-    // OpenAI Responses API 错误/不完整事件——必须显式处理，否则会 fallthrough
-    // 到 parse_provider_chunk 被当成空 chunk 静默丢弃。
+    // OpenAI Responses API error/incomplete events -- must be handled explicitly, otherwise they fall through
+    // to parse_provider_chunk and are silently dropped as empty chunks.
     if event_type.eq_ignore_ascii_case("response.failed") {
         let msg = value
             .get("response")
@@ -214,7 +214,7 @@ fn parse_sse_event_payload(event_type: &str, payload: &str) -> Option<ParsedStre
         let response = value.get("response").unwrap_or(&fallback);
         return Some(incomplete_response_payload(response));
     }
-    // 部分 provider 用 SSE event: error 携带错误对象
+    // Some providers carry the error object in an SSE event: error
     if event_type.eq_ignore_ascii_case("error") {
         let msg = extract_error_message(&value)
             .unwrap_or_else(|| "stream error event (no detail)".to_string());
@@ -421,11 +421,11 @@ fn parse_content_part_event(
         )));
     }
     if ascii_ends_with(event_type, ".added") {
-        // output_text 类型的 content_part.added 同样是协议重发：携带该 part 当前
-        // 已存在的完整文本，与 output_text.delta 增量重叠。按增量格式解析但标记为
-        // 重发（ReplayedChunk），由流层对 content 做未见后缀去重，避免正文跨事件
-        // 路径重复渲染（用户可见"结论输出两遍"）。output_text 的 .done 保持
-        // SnapshotChunk 不变（快照去重已覆盖）。
+        // content_part.added of type output_text is likewise a protocol replay: it carries the part's current
+        // full text, overlapping the output_text.delta increments. It is parsed as an increment but marked as
+        // a replay (ReplayedChunk); the stream layer deduplicates content by unseen suffix, avoiding visible text
+        // duplication across event paths (the user-visible "answer printed twice"). output_text's .done stays
+        // a SnapshotChunk (snapshot dedup already covers it).
         return Some(ParsedStreamPayload::ReplayedChunk(single_delta_chunk(
             &text, "",
         )));
@@ -597,7 +597,7 @@ fn stream_chunk_with_delta(delta: StreamDelta) -> StreamChunk {
 }
 
 fn extract_output_index(value: &serde_json::Value) -> usize {
-    // 优先使用 provider 显式提供的 output_index
+    // Prefer the output_index explicitly provided by the provider
     if let Some(idx) = value
         .get("output_index")
         .and_then(serde_json::Value::as_u64)
@@ -711,12 +711,12 @@ fn extract_event_text(value: &serde_json::Value, preferred_keys: &[&str]) -> Str
     }
 }
 
-/// 从一个 JSON value（通常是 `error` 字段的值）提取可读错误信息。
+/// Extracts a readable error message from a JSON value (usually the value of an `error` field).
 ///
-/// 支持的格式：
+/// Supported formats:
 /// - `{"message": "..."}` / `{"message": "...", "type": "..."}` / `{"code": "...", "message": "..."}`
 /// - `"string message"`
-/// - 其他对象：回退到 JSON 序列化
+/// - other objects: fall back to JSON serialization
 fn extract_error_message(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::String(s) => {
@@ -832,7 +832,7 @@ mod tests {
 
     #[test]
     fn no_event_line_non_reasoning_done_falls_through_to_adapter() {
-        // 非 reasoning 的 output_item.done 不应被补路径截获，仍走 adapter 宽松解析。
+        // Non-reasoning output_item.done must not be captured by the completion path; it still goes through lenient adapter parsing.
         let payload = r#"{"type":"response.output_item.done","sequence_number":1,"item":{"id":"msg_1","type":"message","content":[{"type":"output_text","text":"hi"}]}}"#;
         match parse_stream_payload(provider::opencode_adapter(), payload, None) {
             ParsedStreamPayload::Chunk(_) => {}
@@ -1225,8 +1225,8 @@ mod tests {
             payload,
             Some("response.content_part.added"),
         ) {
-            // added 事件携带 part 已存在的完整文本，属协议重发，标记为
-            // ReplayedChunk 由流层对 content 做未见后缀去重。
+            // The added event carries the part's existing full text, a protocol replay, marked as
+            // ReplayedChunk; the stream layer deduplicates content by unseen suffix.
             ParsedStreamPayload::ReplayedChunk(chunk) => {
                 assert_eq!(chunk.choices[0].delta.content, "hello");
             }
@@ -1236,8 +1236,8 @@ mod tests {
 
     #[test]
     fn content_part_done_event_stays_snapshot_content_chunk() {
-        // output_text 的 .done 保持 SnapshotChunk（快照去重已覆盖），不受 added
-        // 重发标记影响。
+        // output_text's .done stays a SnapshotChunk (snapshot dedup already covers it) and is unaffected by the added
+        // replay marker.
         let payload = r#"{"part":{"type":"output_text","text":"done text"}}"#;
         match parse_stream_payload(
             provider::openai_adapter(),
@@ -1433,8 +1433,8 @@ mod tests {
 
     #[test]
     fn error_object_in_payload_is_not_silently_swallowed() {
-        // provider 在流中途返回 {"error":{"message":"rate limited","type":"server_error"}}
-        // 此前 StreamChunk 的 #[serde(default)] 会把它反序列化为空 chunk 静默丢弃。
+        // The provider returns {"error":{"message":"rate limited","type":"server_error"}} mid-stream
+        // Previously StreamChunk's #[serde(default)] deserialized it into an empty chunk and silently dropped it.
         let payload = r#"{"error":{"message":"rate limited","type":"server_error"}}"#;
         match parse_stream_payload(provider::openai_adapter(), payload, None) {
             ParsedStreamPayload::Error(msg) => {
@@ -1481,7 +1481,7 @@ mod tests {
 
     #[test]
     fn usage_only_chunk_without_error_field_still_ignored() {
-        // OpenAI 尾包：choices 为空但带 usage，不应被误判为 error
+        // OpenAI trailing packet: choices is empty but usage is present; must not be misjudged as an error
         let payload = r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
         match parse_stream_payload(provider::openai_adapter(), payload, None) {
             ParsedStreamPayload::Chunk(chunk) => {

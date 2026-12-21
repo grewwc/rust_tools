@@ -27,7 +27,7 @@ use crate::ai::{
     types::{App, AppConfig},
 };
 
-/// 会话标题请求的超时（秒）。后台辅助任务，用宽松超时避免阻塞主流程。
+/// Timeout for session-title requests (seconds). A background auxiliary task, given a generous timeout so it does not block the main flow.
 pub(super) const SESSION_TITLE_REQUEST_TIMEOUT_SECS: u64 = 90;
 pub(super) const SESSION_TITLE_BODY_TIMEOUT_SECS: u64 = 45;
 const HISTORY_SUMMARY_USER_PREFIX: &str = "Please compress the earlier conversation below:\n\n";
@@ -218,7 +218,7 @@ fn is_exported_message_heading(line: &str) -> bool {
         .any(|prefix| line.starts_with(prefix))
 }
 
-/// 从被截断的中段提取关键行时保留消息角色，避免把助手旧结论误当成工具事实。
+/// Preserve message roles when extracting key lines from a truncated middle section, so old assistant conclusions are not mistaken for tool facts.
 fn extract_middle_keypoints(
     middle_segment: &str,
     initial_heading: Option<&str>,
@@ -877,8 +877,8 @@ mod session_title_tests {
                 tool_call_id: None,
                 reasoning_content: None,
             },
-            // agent-team 等多子代理场景：子代理证据交接被写成运行时合成的 user 消息，
-            // 不应以「用户: …」的形式混入标题转录。
+            // In multi-subagent scenarios such as agent-team: subagent evidence handoffs are written as runtime-synthesized user messages,
+            // and must not leak into the title transcript as "user: ...".
             runtime_synthetic_user_message(Value::String(
                 "[Subagent evidence] 子代理交接内容...".to_string(),
             )),

@@ -93,8 +93,8 @@ pub(super) struct ExecuteToolCallsResult {
 }
 
 impl ExecuteToolCallsResult {
-    /// 转换为端口输出：透传真实派发的全部字段，供 ToolExecutor 链无损失消费
-    /// （`assistant_messages` 恒为空，由中间件链在需要时填充）。
+    /// Converts to port output: passes through all fields of the real dispatch for lossless consumption by the ToolExecutor chain
+    /// (`assistant_messages` is always empty and filled by the middleware chain when needed).
     pub(super) fn into_tool_exec_output(self) -> ToolExecOutput {
         let ExecuteToolCallsResult {
             executed_tool_calls,
@@ -698,7 +698,7 @@ fn remediation_hint(
             || err_lower.contains("missing patch")
             || err_lower.contains("patch target mismatch"))
     {
-        // 根据具体错误类型给出差异化建议，避免模型收到泛化提示后仍然反复犯同类错误
+        // Give differentiated advice per error type, so the model does not keep making the same mistake after a generic hint
         let specific_hint = if err_lower.contains("context mismatch") {
             "Hunk context does not match the file. Re-read the file with `read_file` first, then build hunk context from the EXACT raw text (no line numbers, no truncation notices)."
         } else if err_lower.contains("ambiguous patch") {
@@ -963,8 +963,8 @@ fn finalize_execution_result(
         },
     };
     if run_result.executed && !run_result.ok {
-        // 仅统计会反映到"工具可靠性"的失败，避免把参数错误/用户取消
-        // 错误地当作工具本身不稳定，导致路由/惩罚劣化。
+        // Count only failures that reflect "tool reliability", so argument errors/user cancellation are not
+        // wrongly treated as tool instability and degrade routing/penalties.
         if matches!(
             failure_kind,
             Some(ToolFailureKind::Transient | ToolFailureKind::Permanent)
@@ -1016,9 +1016,9 @@ fn print_run_status(
         ));
     }
 
-    // 部分工具的输出对用户有较高可见性价值，额外把其内容回显到终端。
-    // 具体哪些工具回显由工具自身提交的 `ToolDisplayConfig` 控制，
-    // 这里不感知具体工具名，便于后续扩展。
+    // Some tools' output has high visibility value for the user, so echo it to the terminal as well.
+    // Which tools echo is controlled by the `ToolDisplayConfig` each tool submits,
+    // so this code does not know specific tool names, easing future extension.
     if run_result.ok || run_result.cached {
         echo_tool_args(name, &tool_call.function.arguments);
     }
@@ -1418,14 +1418,14 @@ fn execute_tool_calls_inner(
             break;
         }
 
-        // 当模型在一轮里批量发出多个只读、无副作用、且永不触发 barrier 的工具
-        // 调用时，把这些连续调用并行执行以降低延迟。
+        // When the model emits several read-only, side-effect-free tool calls that never trigger a barrier
+        // in one round, execute these consecutive calls in parallel to reduce latency.
         //
-        // 例外：`read_file` 这类源码 grounding 工具必须强制
-        // 串行。它的本地执行本身很快，但返回体积大、进入上下文的成本高；若同轮
-        // 批量并行，极易放大证据面、冲击 history 预算，并诱导模型继续“读更多”
-        // 而不是基于已有证据收敛。任何带副作用 / 需要 barrier / 流式输出的工具
-        // 也继续走原有顺序路径。
+        // Exception: source-grounding tools like `read_file` must be forced
+        // serial. Local execution is fast, but the returned payload is large and expensive to put into context; if run
+        // in parallel in the same round, it easily amplifies the evidence surface, strains the history budget, and induces the model to "read more"
+        // instead of converging on existing evidence. Any tool with side effects / requiring a barrier / streaming output
+        // also stays on the original sequential path.
         let batch_len = parallel_safe_batch_len(mcp_client, &tool_calls[idx..]);
         if batch_len >= 2 {
             let batch = &tool_calls[idx..idx + batch_len];
@@ -1606,7 +1606,7 @@ fn tool_execution_outcome(
     }
 }
 
-/// 上限：单批并行只读工具的并发度，避免模型一次发起几十个调用时打满线程。
+/// Limit: concurrency of one batch of parallel read-only tools, avoiding thread exhaustion when the model issues dozens of calls at once.
 const PARALLEL_READONLY_MAX_CONCURRENCY: usize = 8;
 
 /// A tool may run in a parallel batch only when its registered policy is
@@ -1633,7 +1633,7 @@ fn is_parallel_safe_tool_call(mcp_client: &McpClient, tool_call: &ToolCall) -> b
     barrier::rule_is_never(&route, name)
 }
 
-/// 返回从切片头部开始、连续可并行执行的工具数量（上限受并发度约束）。
+/// Returns the number of consecutive parallelizable tools from the head of the slice (capped by the concurrency limit).
 fn parallel_safe_batch_len(mcp_client: &McpClient, tool_calls: &[ToolCall]) -> usize {
     let mut len = 0usize;
     for tool_call in tool_calls {
@@ -1667,10 +1667,10 @@ fn run_parallel_readonly_batch(
         }
     }
 
-    // 批次线程是 `std::thread::scope` 创建的原始 OS 线程，tokio task-local
-    // `DRIVER_CTX` 在这些线程上不可见。先在 driver 任务内捕获上下文，再在每条
-    // 批次线程安装回退，否则依赖会话上下文的只读工具（如 search_overflow 解析
-    // session assets 目录）在批量并行时会硬失败。
+    // Batch threads are raw OS threads created by `std::thread::scope`; tokio task-local
+    // `DRIVER_CTX` is not visible on them. Capture the context in the driver task first, then install
+    // it as a fallback on each batch thread; otherwise read-only tools that depend on session context (e.g. search_overflow resolving
+    // the session assets directory) fail hard when run in parallel batches.
     let batch_ctx = crate::ai::driver::runtime_ctx::try_current();
     std::thread::scope(|scope| {
         let handles: Vec<_> = batch

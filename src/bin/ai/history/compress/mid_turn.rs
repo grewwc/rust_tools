@@ -208,6 +208,12 @@ pub(in crate::ai) fn messages_total_chars_pub(messages: &[Message]) -> usize {
     messages_total_chars(messages)
 }
 
+/// Budget measure used by history-budget gates: billable chars minus
+/// untrimmable persisted reasoning replay.
+pub(in crate::ai) fn messages_history_budget_chars_pub(messages: &[Message]) -> usize {
+    super::messages_history_budget_chars(messages)
+}
+
 pub(in crate::ai) const CONTEXT_COMPACTION_STATE_PREFIX: &str = "[runtime context state]";
 
 pub(in crate::ai) const CONTEXT_COMPACTION_STATE: &str = "[runtime context state]\n\

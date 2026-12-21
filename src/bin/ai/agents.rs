@@ -62,8 +62,8 @@ const PROJECT_INSTRUCTION_MAX_DOC_CHARS: usize = 8_000;
 const PROJECT_INSTRUCTION_MAX_TOTAL_CHARS: usize = 16_000;
 const TARGET_SCOPED_INSTRUCTION_MAX_TOTAL_CHARS: usize = 16_000;
 
-/// 已识别的项目语言/构建体系类型，用来在 system prompt 里给 agent 一些
-/// 默认约定（构建/测试命令、惯用工具等），减少"摸索式"工具调用。
+/// A recognized project language/build-system type, used to give the agent some
+/// default conventions in the system prompt (build/test commands, idiomatic tools), reducing exploratory tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProjectKind {
     Rust,
@@ -76,8 +76,8 @@ pub(super) enum ProjectKind {
 }
 
 impl ProjectKind {
-    /// system prompt 里展示给 LLM 的简短描述（语言 + 推荐构建/测试命令）。
-    /// 注意：这里只是默认建议，仓库根的 AGENTS.md 等指令文件可覆盖。
+    /// Short description shown to the LLM in the system prompt (language + recommended build/test commands).
+    /// Note: these are only defaults; instruction files such as the repository-root AGENTS.md can override them.
     pub(super) fn prompt_hint(self) -> &'static str {
         match self {
             ProjectKind::Rust => {
@@ -112,16 +112,16 @@ impl ProjectKind {
     }
 }
 
-/// 从 `cwd` 起向上查找直到 root marker，根据命中的 manifest 文件推断项目类型。
-/// 返回首个命中的类型；若全部不命中返回 None。
-/// 与 `project_instruction_search_scope` 共用 ancestor 遍历语义。
+/// Walks upward from `cwd` until a root marker, inferring the project type from the manifest files found.
+/// Returns the first matching type, or None if none match.
+/// Shares ancestor-traversal semantics with `project_instruction_search_scope`.
 pub(super) fn detect_project_kind(cwd: &Path) -> Option<ProjectKind> {
     let home_dir = std::env::var_os("HOME").map(PathBuf::from);
     for dir in cwd.ancestors() {
         if home_dir.as_deref() == Some(dir) && dir != cwd {
             break;
         }
-        // 优先级：Cargo > go.mod > pyproject > package.json > pom > gradle > Gemfile
+        // Priority: Cargo > go.mod > pyproject > package.json > pom > gradle > Gemfile
         if dir.join("Cargo.toml").is_file() {
             return Some(ProjectKind::Rust);
         }
@@ -143,7 +143,7 @@ pub(super) fn detect_project_kind(cwd: &Path) -> Option<ProjectKind> {
         if dir.join("Gemfile").is_file() {
             return Some(ProjectKind::Ruby);
         }
-        // 命中 root marker（如裸 .git）但没有上述 manifest 时停止上溯。
+        // On a root marker (e.g. a bare .git) without any of those manifests, stop walking up.
         if has_project_root_marker(dir) {
             return None;
         }
@@ -429,9 +429,9 @@ pub(super) fn load_project_instruction_docs() -> Vec<ProjectInstructionDoc> {
     load_project_instruction_docs_from(&cwd)
 }
 
-/// 加载已经被本轮工具调用触达的目标文件所适用、但 cwd 基础范围尚未包含的 scoped
-/// 指令。这样从仓库根启动时，读取 `src/bin/ai/driver/foo.rs` 后，下一次模型请求能
-/// 同时看到 `src/bin/ai/AGENTS.md` 与 `src/bin/ai/driver/AGENTS.md`。
+/// Loads scoped instructions that apply to target files already touched by this turn's tool calls but are not
+/// yet covered by the cwd-based scope. Thus, when started from the repository root, after reading `src/bin/ai/driver/foo.rs` the next model request
+/// sees both `src/bin/ai/AGENTS.md` and `src/bin/ai/driver/AGENTS.md`.
 pub(super) fn load_scoped_project_instruction_docs_for_targets(
     targets: &[PathBuf],
 ) -> Vec<ProjectInstructionDoc> {
@@ -674,7 +674,7 @@ fn load_project_instruction_docs_from(cwd: &Path) -> Vec<ProjectInstructionDoc> 
         return docs;
     }
 
-    // 锁中毒走 uncached 路径，不影响正确性。
+    // A poisoned lock takes the uncached path and does not affect correctness.
     load_project_instruction_docs_uncached(cwd)
 }
 

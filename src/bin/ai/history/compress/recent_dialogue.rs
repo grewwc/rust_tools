@@ -14,6 +14,14 @@ pub(super) struct RecentDialogue(Vec<usize>);
 
 impl RecentDialogue {
     pub(super) fn new(messages: &[Message], budget: usize) -> Self {
+        Self::new_with_budget(messages, budget, CharBudget::Payload)
+    }
+
+    pub(super) fn new_with_budget(
+        messages: &[Message],
+        budget: usize,
+        char_budget: CharBudget,
+    ) -> Self {
         let mut turns = messages
             .iter()
             .enumerate()
@@ -35,9 +43,10 @@ impl RecentDialogue {
             latest,
             messages.len(),
             answer_budget,
+            char_budget,
         ));
         for (index, message) in prior.into_iter().chain(turns) {
-            let chars = message_billable_chars(message);
+            let chars = char_budget.message_chars(message);
             if chars > user_budget
                 || message
                     .content
@@ -51,7 +60,13 @@ impl RecentDialogue {
             retained.push(index);
             user_budget -= chars;
             if prior.is_some_and(|(prior_index, _)| index == prior_index) {
-                retained.extend(answer_index(messages, index, latest, answer_budget));
+                retained.extend(answer_index(
+                    messages,
+                    index,
+                    latest,
+                    answer_budget,
+                    char_budget,
+                ));
             }
         }
         Self(retained)
@@ -70,18 +85,27 @@ impl RecentDialogue {
     }
 }
 
-fn answer_index(messages: &[Message], start: usize, end: usize, budget: usize) -> Option<usize> {
+fn answer_index(
+    messages: &[Message],
+    start: usize,
+    end: usize,
+    budget: usize,
+    char_budget: CharBudget,
+) -> Option<usize> {
     let index = (start + 1..end).rev().find(|&i| is_answer(messages, i))?;
     let message = &messages[index];
     // Request projection bills deferred answer reasoning when it decodes the marker.
-    let replay_chars = message
-        .reasoning_content
-        .as_deref()
-        .filter(|reasoning| {
-            !reasoning.starts_with(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
-                && is_persisted_reasoning_replay(reasoning)
-        })
-        .map_or(0, |reasoning| reasoning.chars().count());
+    let replay_chars = match char_budget {
+        CharBudget::History => 0,
+        CharBudget::Payload => message
+            .reasoning_content
+            .as_deref()
+            .filter(|reasoning| {
+                !reasoning.starts_with(PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
+                    && is_persisted_reasoning_replay(reasoning)
+            })
+            .map_or(0, |reasoning| reasoning.chars().count()),
+    };
     (value_len_chars(&message.content) + replay_chars <= budget).then_some(index)
 }
 
@@ -135,5 +159,25 @@ mod tests {
         assert!(!dialogue.contains(2));
         assert!(dialogue.contains(4));
         assert!(!dialogue.contains(5));
+    }
+
+    #[test]
+    fn history_budget_excludes_answer_replay_from_dialogue_protection() {
+        let marker = encode_encrypted_reasoning_replay_state(
+            "fixture-model",
+            None,
+            &[serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_recent_dialogue_budget",
+                "encrypted_content": "x".repeat(4_000),
+            })],
+        );
+        let mut answer = message("assistant", "answer");
+        answer.reasoning_content = Some(marker);
+        let messages = vec![message("user", "question"), answer];
+        assert!(!RecentDialogue::new(&messages, 1_000).contains(1));
+        assert!(
+            RecentDialogue::new_with_budget(&messages, 1_000, CharBudget::History).contains(1)
+        );
     }
 }

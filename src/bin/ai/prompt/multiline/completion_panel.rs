@@ -106,7 +106,7 @@ fn should_submit_immediately(line: &str) -> bool {
         return false;
     }
     let mut tokens = trimmed.split_whitespace();
-    let _ = tokens.next(); // 跳过 `/model`
+    let _ = tokens.next(); // skip `/model`
     let Some(second) = tokens.next() else {
         return false;
     };
@@ -114,9 +114,9 @@ fn should_submit_immediately(line: &str) -> bool {
     if matches!(second, "current" | "help" | "list") {
         return false;
     }
-    // `effort` 单独使用（查询）OK；带 level 时也 OK；
-    // 但当用户只选中"effort"自身时，下一步还要选 level，
-    // 所以这里要求 `effort` 后必须有第三个 token 才提交。
+    // `effort` alone (query) is OK; with a level it is also OK;
+    // but when the user selects only "effort" itself, the next step still needs a level,
+    // so a third token after `effort` is required before submitting.
     if second == "effort" {
         return tokens.next().is_some();
     }

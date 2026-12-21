@@ -401,9 +401,9 @@ fn dir_has_sqlite_files(dir: &std::path::Path) -> bool {
         .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sqlite"))
 }
 
-/// 扫描 sessions 目录下的所有 `*.pid` 文件，返回 (session_id, pid, alive) 列表。
-/// 同时兼容旧版 `<session_id>.pid` 和新版 `<session_id>.<pid>.pid`；会自动清理
-/// PID 已死的残留文件。
+/// Scans all `*.pid` files under the sessions directory, returning a list of (session_id, pid, alive).
+/// Handles both the legacy `<session_id>.pid` and the new `<session_id>.<pid>.pid`; automatically cleans up
+/// leftover files whose PID is dead.
 pub(in crate::ai) fn scan_session_pids(
     sessions_root: &std::path::Path,
 ) -> io::Result<Vec<(String, i32, bool)>> {
@@ -445,7 +445,7 @@ pub(in crate::ai) fn scan_session_pids(
             .map_or(stem, |(session_id, _)| session_id);
         found.push((session_id.to_string(), pid, alive));
     }
-    // 按 session_id 排序保证输出稳定
+    // Sort by session_id for stable output
     found.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(found)
 }
@@ -459,7 +459,7 @@ pub(in crate::ai) fn scan_all_session_pids(
     let base = resolve_sessions_base(sessions_root);
     let mut all = scan_session_pids(&base)?;
 
-    // 扫描基目录下的所有 *.sessions 子目录
+    // Scan all *.sessions subdirectories under the base directory
     if let Ok(entries) = fs::read_dir(&base) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -473,8 +473,8 @@ pub(in crate::ai) fn scan_all_session_pids(
         }
     }
 
-    // 去重：同一个 session_id / PID 可能在多个目录出现，保留一份即可；
-    // 同一 session 的不同进程必须全部保留。
+    // Deduplicate: the same session_id / PID may appear in several directories, keep one copy;
+    // but all processes of the same session must be kept.
     all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     all.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     Ok(all)
@@ -491,7 +491,7 @@ pub(in crate::ai) fn discover_lsof_sessions(
     if pids.is_empty() {
         return Vec::new();
     }
-    // lsof -p 接受逗号分隔的 PID 列表
+    // lsof -p accepts a comma-separated PID list
     let joined = pids
         .iter()
         .map(|p| p.to_string())
@@ -509,8 +509,8 @@ pub(in crate::ai) fn discover_lsof_sessions(
     let text = String::from_utf8_lossy(&output.stdout);
     let mut found: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
 
-    // lsof -F 输出格式：每条记录由多个单字母前缀行组成。
-    // p=PID, c=command, n=file path。我们关注 n 行中含 .sqlite 的。
+    // lsof -F output format: each record consists of several single-letter-prefixed lines.
+    // p=PID, c=command, n=file path. We care about n lines containing .sqlite.
     let mut current_pid: Option<i32> = None;
     for line in text.lines() {
         match line.chars().next() {
@@ -518,8 +518,8 @@ pub(in crate::ai) fn discover_lsof_sessions(
                 current_pid = line[1..].trim().parse().ok();
             }
             Some('n') if line.contains(".sqlite") => {
-                // 从文件路径提取 session_id：取文件名去掉 .sqlite 后缀
-                // 也匹配 .sqlite-wal / .sqlite-shm
+                // Extract session_id from the file path: take the file name without the .sqlite suffix
+                // also matches .sqlite-wal / .sqlite-shm
                 if let Some(pid) = current_pid {
                     let path = std::path::Path::new(&line[1..]);
                     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
@@ -545,7 +545,7 @@ pub(in crate::ai) fn tty_map_for_pids(pids: &[i32]) -> FxHashMap<i32, bool> {
     if pids.is_empty() {
         return map;
     }
-    // macOS `ps -p` 接受逗号分隔的 PID 列表，一次返回所有进程的 tty。
+    // macOS `ps -p` accepts a comma-separated PID list and returns the tty of all processes at once.
     let joined = pids
         .iter()
         .map(|p| p.to_string())
@@ -573,9 +573,9 @@ pub(in crate::ai) fn tty_map_for_pids(pids: &[i32]) -> FxHashMap<i32, bool> {
     map
 }
 
-/// 列出所有正在运行的 `a` 进程的 PID（通过 `pgrep -x a`，回退 `ps`）。
+/// Lists the PIDs of all running `a` processes (via `pgrep -x a`, falling back to `ps`).
 pub(in crate::ai) fn list_a_pids() -> Vec<i32> {
-    // pgrep -x a：精确匹配进程名为 "a" 的进程
+    // pgrep -x a: exactly match processes named "a"
     let output = crate::fork_guard::output(std::process::Command::new("pgrep").arg("-x").arg("a"));
     match output {
         Ok(o) => {
@@ -583,7 +583,7 @@ pub(in crate::ai) fn list_a_pids() -> Vec<i32> {
             text.lines().filter_map(|l| l.trim().parse().ok()).collect()
         }
         Err(_) => {
-            // pgrep 不可用时，回退到 ps：输出 pid + comm，过滤 comm=="a"
+            // When pgrep is unavailable, fall back to ps: output pid + comm, filter comm=="a"
             let alt = crate::fork_guard::output(
                 std::process::Command::new("ps")
                     .arg("-eo")
@@ -607,7 +607,7 @@ pub(in crate::ai) fn list_a_pids() -> Vec<i32> {
     }
 }
 
-/// 探测 PID 是否仍然存活（Unix：kill(pid, 0) 不返回 ESRCH 即存活）。
+/// Probes whether a PID is still alive (Unix: alive unless kill(pid, 0) returns ESRCH).
 #[cfg(unix)]
 fn pid_is_alive(pid: i32) -> bool {
     let ret = unsafe { libc::kill(pid, 0) };
@@ -646,7 +646,7 @@ mod tests {
             assert_eq!(pid as u32, std::process::id());
         }
 
-        // Drop 后文件应被删除
+        // The file should be deleted after Drop
         let pid_path = dir.join(format!("{sid}.{}.pid", std::process::id()));
         assert!(!pid_path.exists(), "PID file should be removed after drop");
 
@@ -757,7 +757,7 @@ mod tests {
         assert!(ids.contains(&"session-a"));
         assert!(ids.contains(&"session-b"));
 
-        // 当前进程的 PID 应标记为存活
+        // The current process's PID should be marked alive
         for (_, pid, alive) in &results {
             assert!(*alive, "own PID should be alive");
             assert_eq!(*pid as u32, std::process::id());
@@ -855,18 +855,18 @@ mod tests {
 
     #[test]
     fn scan_all_finds_pids_across_subdirectories() {
-        // 模拟真实布局：base/ 下有 .pid 文件，base/persona.sessions/ 下也有 .pid 文件
+        // Simulate a real layout: .pid files under base/ and under base/persona.sessions/
         let base =
             std::env::temp_dir().join(format!("rust-tools-pid-scanall-{}", uuid::Uuid::new_v4()));
         let sub = base.join("persona-x.sessions");
         fs::create_dir_all(&sub).unwrap();
 
-        // 在 base 写一个 PID 文件
+        // Write a PID file in base
         let _g1 = SessionPidGuard::register(&base, "session-top");
-        // 在子目录写一个 PID 文件
+        // Write a PID file in the subdirectory
         let _g2 = SessionPidGuard::register(&sub, "session-sub");
 
-        // 从子目录视角调用 scan_all_session_pids，应发现两个目录的 PID 文件
+        // Calling scan_all_session_pids from the subdirectory should find PID files in both directories
         let results = scan_all_session_pids(&sub).unwrap();
         let ids: Vec<&str> = results.iter().map(|(id, _, _)| id.as_str()).collect();
         assert!(
@@ -884,7 +884,7 @@ mod tests {
             std::env::temp_dir().join(format!("rust-tools-pid-base-{}", uuid::Uuid::new_v4()));
         let sub = base.join("persona.sessions");
         fs::create_dir_all(&sub).unwrap();
-        // 在 base 放一个 .sqlite 文件，让 dir_has_sqlite_files 返回 true
+        // Put a .sqlite file in base so dir_has_sqlite_files returns true
         fs::write(base.join("dummy.sqlite"), "").unwrap();
 
         let resolved = resolve_sessions_base(&sub);
@@ -898,16 +898,16 @@ mod tests {
 
     #[test]
     fn tty_map_batches_multiple_pids_in_one_call() {
-        // 空输入直接返回空映射，不应启动 ps。
+        // Empty input returns an empty map directly; ps must not be started.
         assert!(tty_map_for_pids(&[]).is_empty());
 
-        // 当前进程自身一定存活：ps 应返回它。是否拥有 tty 取决于运行环境
-        // （cargo test 下通常无控制终端 -> false），故只断言键存在，不断言值。
+        // The current process is definitely alive: ps should return it. Whether it has a tty depends on the environment
+        // (usually no controlling terminal under cargo test -> false), so assert only that the key exists, not its value.
         let own = std::process::id() as i32;
         let map = tty_map_for_pids(&[own]);
         assert!(map.contains_key(&own), "ps 应当返回当前进程自身的 pid");
 
-        // 逗号分隔的多 PID 仍只发一次 ps，全部存活 PID 都应出现。
+        // Multiple comma-separated PIDs still trigger only one ps call; all live PIDs should appear.
         let map = tty_map_for_pids(&[own, own]);
         assert!(map.contains_key(&own));
     }

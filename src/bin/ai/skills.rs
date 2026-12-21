@@ -154,7 +154,7 @@ pub(super) struct SkillManifest {
 }
 
 impl SkillManifest {
-    /// 构建系统提示词
+    /// Builds the system prompt
     pub(super) fn build_system_prompt(&self) -> String {
         let mut prompt = self.system_prompt.clone().unwrap_or_default();
 
@@ -313,8 +313,8 @@ pub(super) fn skills_dir() -> PathBuf {
     PathBuf::from(expanduser(&path).as_ref())
 }
 
-/// 返回需要监听的根目录。用户技能目录始终监听；外部技能只监听实际的技能容器，
-/// 避免递归监听整个 Trae 数据目录产生大量无关事件。
+/// Returns the root directories to watch. The user skill directory is always watched; external skills watch only the actual skill container,
+/// avoiding a recursive watch of the whole Trae data directory that would produce many irrelevant events.
 pub(super) fn skill_watch_roots() -> Vec<PathBuf> {
     let mut roots = BTreeSet::new();
     roots.insert(skills_dir());
@@ -558,8 +558,8 @@ fn external_skill_glob_patterns() -> &'static [&'static str] {
 
 fn external_skill_watch_glob_patterns() -> &'static [&'static str] {
     &[
-        // builtin_skills 仍参与加载，但不监听。Linux notify 会把本进程扫描目录产生的
-        // Access/Open 事件回报给 watcher，递归监听该大目录会导致热加载自激循环。
+        // builtin_skills are still loaded but not watched. On Linux, notify reports
+        // Access/Open events caused by this process scanning the directory back to the watcher; recursively watching that large directory would create a hot-reload feedback loop.
         "~/.trae-cn/skills/*",
         "~/.trae-cn/builtin/**/skills/*",
         "~/.trae-cn/extensions/*/skills/*",
@@ -684,7 +684,7 @@ fn infer_parent_from_filesystem(resource_root: &Path) -> Option<String> {
         return None;
     }
     let parent_root = container.parent()?;
-    // 仅当 parent_root 自身是合法 package 时才视为父，否则不推断（避免把集合根当父）。
+    // Treat parent_root as a parent only if it is itself a valid package; otherwise do not infer (avoid treating a collection root as a parent).
     let manifest = find_skill_manifest_in_package_dir(parent_root)?;
     let content = fs::read_to_string(&manifest).ok()?;
     let parsed = parse_skill_front_matter(&content).ok()?;
@@ -692,9 +692,9 @@ fn infer_parent_from_filesystem(resource_root: &Path) -> Option<String> {
     if name.is_empty() { None } else { Some(name) }
 }
 
-/// 收集 `parent_root` 下所有子 skill 包（仅扫描 `SUBSKILL_CONTAINER_DIRS` 的直接子目录）。
+/// Collects all child skill packages under `parent_root` (scans only direct subdirectories of `SUBSKILL_CONTAINER_DIRS`).
 fn collect_subskills_for_parent(parent_root: &Path) -> Vec<(PathBuf, PathBuf)> {
-    // 二次确认：仅当 parent_root 自身是 package 时才扫描子 skill，避免集合根被误判。
+    // Double-check: scan child skills only when parent_root is itself a package, avoiding misjudging a collection root.
     if find_skill_manifest_in_package_dir(parent_root).is_none() {
         return Vec::new();
     }
@@ -782,7 +782,7 @@ fn collect_skill_packages_recursive(
     rust_tools::sortw::stable_sort_by(&mut children, |a, b| a.cmp(b));
     for child in children {
         if let Some(manifest) = find_skill_manifest_in_package_dir(&child) {
-            // child 本身是一个包：收集并停止深入（包内是资源，不再当 skill 扫）。
+            // child is itself a package: collect it and stop descending (its contents are resources, not further skills).
             out.push((child, manifest));
         } else {
             collect_skill_packages_recursive(&child, depth_budget - 1, out);

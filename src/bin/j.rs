@@ -168,12 +168,12 @@ fn read_stdin_all() -> String {
     buf
 }
 
-/// 从剪贴板解析 JSON，支持处理双重转义的 JSON 字符串
+/// Parses JSON from the clipboard, handling double-escaped JSON strings
 ///
-/// 该函数会尝试解析剪贴板内容。如果解析结果是一个字符串（说明剪贴板内容是
-/// 一个 JSON 字符串，如 `"{\"key\":\"value\"}"`），则会尝试将该字符串再次
-/// 解析为 JSON；同时也会递归扫描对象/数组中的字符串字段，把其中嵌套的
-/// JSON 字符串继续展开。
+/// This function tries to parse the clipboard content. If the result is a string (meaning the clipboard holds
+/// a JSON string such as `"{\"key\":\"value\"}"`), it tries to parse that string again
+/// as JSON; it also recursively scans string fields in objects/arrays and expands
+/// nested JSON strings inside them.
 fn parse_clipboard_json(options: jsonw::ParseOptions) -> jsonw::Json {
     let s = string_content::get_clipboard_content();
     let j = jsonw::Json::from_str(&s, options).unwrap_or_else(|e| {
@@ -316,7 +316,7 @@ where
     let code = 0x10000 + ((high << 10) | low);
     let ch = char::from_u32(code)?;
 
-    // 正式消费 surrogate pair
+    // Consume the surrogate pair
     chars.next();
     chars.next();
     for _ in 0..4 {

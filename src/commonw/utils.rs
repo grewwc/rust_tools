@@ -12,7 +12,7 @@ pub fn get_home_dir() -> Option<String> {
     None
 }
 
-/// 获取配置目录（跨平台）
+/// Returns the configuration directory (cross-platform)
 ///
 /// - macOS/Linux: `$HOME/.config`
 /// - Windows: `%APPDATA%`
@@ -20,12 +20,12 @@ pub fn get_config_dir() -> Option<PathBuf> {
     if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
-        // macOS, Linux, 和其他 Unix 系统
+        // macOS, Linux, and other Unix systems
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))
     }
 }
 
-/// 获取缓存目录（跨平台）
+/// Returns the cache directory (cross-platform)
 ///
 /// - macOS: `$HOME/Library/Caches`
 /// - Linux: `$HOME/.cache`
@@ -36,19 +36,19 @@ pub fn get_cache_dir() -> Option<PathBuf> {
     } else if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
-        // Linux 和其他 Unix 系统
+        // Linux and other Unix systems
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache"))
     }
 }
 
-/// 展开路径**开头**的 `~`，遵循 shell 语义：
-/// - `~` 或 `~/rest` → `$HOME`[`/rest`]
-/// - 中间/结尾出现的 `~` 原样保留，避免误伤合法文件名（如 `backup~`）
-/// - `~user`（其他用户）需要查 passwd，超出范围，原样返回
+/// Expands a leading `~` in a path, following shell semantics:
+/// - `~` or `~/rest` → `$HOME`[`/rest`]
+/// - `~` in the middle/end is preserved to avoid breaking legitimate filenames (e.g. `backup~`)
+/// - `~user` (another user) requires a passwd lookup and is out of scope, returned as-is
 pub fn expanduser(path_str: &str) -> Cow<'_, str> {
     if path_str == "~" || path_str.starts_with("~/") {
         if let Some(home) = get_home_dir() {
-            // 开头的 `~` 一定是第一个字符，replacen 只替换它。
+            // A leading `~` is always the first character; replacen replaces only it.
             return Cow::Owned(path_str.replacen('~', &home, 1));
         }
     }
@@ -100,13 +100,13 @@ mod tests {
 
     #[test]
     fn expanduser_leaves_non_leading_tilde_untouched() {
-        // 绝对路径不变
+        // Absolute paths are unchanged
         assert_eq!(expanduser("/etc/hosts"), "/etc/hosts");
-        // 相对路径不变
+        // Relative paths are unchanged
         assert_eq!(expanduser("src/main.rs"), "src/main.rs");
-        // 只展开开头的 `~`：中间/结尾的 `~` 不受影响（旧实现的全量 replace 会误伤）
+        // Only expand a leading `~`: middle/end `~` is unaffected (the old full replace broke such names)
         assert_eq!(expanduser("a/b~c/backup~"), "a/b~c/backup~");
-        // `~user`（非当前用户）不处理
+        // `~user` (a different user) is left alone
         assert_eq!(expanduser("~other/file"), "~other/file");
     }
 }

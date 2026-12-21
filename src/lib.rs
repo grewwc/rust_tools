@@ -1,48 +1,49 @@
 //! # Rust Tools
 //!
-//! 一个多功能的 Rust 工具库，提供常用的数据结构、算法和实用工具。
+//! A versatile Rust utility library providing common data structures, algorithms, and utilities.
 //!
-//! ## 模块概览
+//! ## Module overview
 //!
-//! - [`algow`] - 算法工具（二分查找等）
-//! - [`clipboardw`] - 剪贴板操作（文本、图片、二进制数据）
-//! - [`cmd`] - 命令执行工具
-//! - [`commonw`] - 通用类型和工具函数
-//! - [`cw`] - 容器和数据结构（各种集合、树、图等）
-//! - [`jsonw`] - JSON 处理工具（解析、格式化、差异比较）
-//! - [`pdfw`] - PDF 文件处理
-//! - [`sortw`] - 排序工具
-//! - [`strw`] - 字符串处理工具
-//! - [`terminalw`] - 终端相关工具（文件查找、路径处理等）
+//! - [`algow`] - algorithm utilities (binary search, etc.)
+//! - [`clipboardw`] - clipboard operations (text, images, binary data)
+//! - [`cmd`] - command execution utilities
+//! - [`commonw`] - common types and utility functions
+//! - [`cw`] - containers and data structures (collections, trees, graphs, etc.)
+//! - [`fork_guard`] - global fork serialization lock (macOS ObjC fork safety)
+//! - [`jsonw`] - JSON utilities (parsing, formatting, diffing)
+//! - [`pdfw`] - PDF file processing
+//! - [`sortw`] - sorting utilities
+//! - [`strw`] - string processing utilities
+//! - [`terminalw`] - terminal-related utilities (file lookup, path handling, etc.)
 //!
-//! ## 快速开始
+//! ## Quick start
 //!
 //! ```rust
 //! use rust_tools::strw::trim_cutset;
 //! use rust_tools::cw::Queue;
 //! use rust_tools::algow::bisect_left;
 //!
-//! // 字符串处理
+//! // string processing
 //! let trimmed = trim_cutset("  hello  ", " ");
 //! assert_eq!(trimmed, "hello");
 //!
-//! // 使用队列
+//! // using a queue
 //! let mut queue: Queue<i32> = Queue::new();
 //! queue.enqueue(1);
 //! queue.enqueue(2);
 //!
-//! // 二分查找
+//! // binary search
 //! let arr = [1, 3, 5, 7, 9];
 //! let pos = bisect_left(&arr, &5);
 //! assert_eq!(pos, 2);
 //! ```
 //!
-//! ## 特性
+//! ## Features
 //!
-//! - 🚀 高性能：使用 `rustc-hash` 提供快速的哈希表实现
-//! - 📦 模块化：按需使用各个模块
-//! - 🔧 实用：提供日常开发中常用的工具函数
-//! - 📚 文档完善：每个模块都有详细的使用示例
+//! - 🚀 High performance: fast hash maps via `rustc-hash`
+//! - 📦 Modular: use each module as needed
+//! - 🔧 Practical: utility functions commonly needed in day-to-day development
+//! - 📚 Well documented: every module has detailed usage examples
 
 pub mod algow;
 pub mod clipboardw;

@@ -30,9 +30,9 @@ pub struct SkipMap<K, V> {
     rng: Mutex<StdRng>,
 }
 
-// 安全地实现 Send + Sync
-// SkipMap 内部使用裸指针，但如果 K 和 V 是 Send + Sync，且所有操作通过 &mut self 进行，
-// 那么可以安全地实现 Send + Sync
+// SAFETY: nodes are owned by the map and only reachable through &mut self methods
+// (exclusive access) or read-only &self methods; the RNG is behind a Mutex. K and V
+// must be Send to move the map between threads and Send + Sync to share it.
 unsafe impl<K: Send, V: Send> Send for SkipMap<K, V> {}
 unsafe impl<K: Send + Sync, V: Send + Sync> Sync for SkipMap<K, V> {}
 
@@ -114,7 +114,7 @@ impl<K, V> SkipMap<K, V> {
     }
 
     pub fn new(max_height: usize, cmp: fn(&K, &K) -> i32) -> Box<Self> {
-        // 使用随机种子创建 StdRng
+        // Create StdRng with a random seed
         let seed: [u8; 32] = rand::random();
         let ret = Box::new(SkipMap {
             head: SkipNode {
@@ -133,10 +133,10 @@ impl<K, V> SkipMap<K, V> {
     pub fn insert(&mut self, k: K, v: V) {
         let level = self.level().min(self.max_height - 1);
         unsafe {
-            // 必须从最高层开始查找（max_height - 1），才能借助跳表的高层指针
-            // 跳跃前进，得到 O(log n) 的查找。若仅从新节点的随机层 `level` 开始
-            // （`level` 有约 50% 概率为 0），查找会退化成在底层链表上的线性扫描，
-            // 使每次 insert 变成 O(n)、整体建表 O(n²)，表现为单线程长时间 100% CPU。
+            // The search must start at the highest level (max_height - 1) to benefit from the skip list's upper-level pointers
+            // and skip forward for O(log n) lookup. Starting only from the new node's random level
+            // (which is 0 with ~50% probability) degrades the search to a linear scan of the bottom list,
+            // making each insert O(n) and building the whole table O(n²), showing up as long single-threaded 100% CPU.
             let (updates, found) = self.find(&k, self.max_height - 1);
             let found = found as *mut SkipNode<K, V>;
             if !found.is_null() {
@@ -248,7 +248,7 @@ impl<K, V> SkipMap<K, V> {
         self.take(k).is_some()
     }
 
-    /// 移除 key 并返回对应的 value（兼容 HashMap::remove 语义）
+    /// Removes `key` and returns the corresponding value (compatible with HashMap::remove semantics)
     pub fn take(&mut self, k: &K) -> Option<V> {
         let (updates, found) = self.find(k, self.max_height - 1);
         if found.is_null() {
@@ -264,7 +264,7 @@ impl<K, V> SkipMap<K, V> {
                 (&mut *prev).forward[i] = *(&*next).forward.get_unchecked(i);
             }
             let boxed = Box::from_raw(found as *mut SkipNode<K, V>);
-            // MaybeUninit 不会自动 drop 内容，需要手动读出以触发析构
+            // MaybeUninit does not drop its contents automatically; read them out manually to trigger the destructor
             let _k = ptr::read(boxed.k.as_ptr());
             let v = ptr::read(boxed.v.as_ptr());
             self.len -= 1;
@@ -306,7 +306,7 @@ where
     K: Ord,
 {
     fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
-        // 使用 max_height=16 作为默认值，通过解引用 Box 来创建
+        // Use max_height=16 as the default, created by dereferencing the Box
         let mut map = *SkipMap::new(16, |a: &K, b: &K| a.cmp(b) as i32);
         for (k, v) in iter {
             map.insert(k, v);
@@ -506,7 +506,7 @@ where
     inner: Box<SkipMap<T, ()>>,
 }
 
-// SkipSet 的 Send + Sync 实现
+// Send + Sync implementation for SkipSet
 unsafe impl<T: Ord + Send> Send for SkipSet<T> {}
 unsafe impl<T: Ord + Send + Sync> Sync for SkipSet<T> {}
 
@@ -871,14 +871,14 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
     }
 }
 
-// ============== SkipMap: 补充方法 ==============
+// ============== SkipMap: additional methods ==============
 
 impl<K, V> SkipMap<K, V> {
-    /// 插入键值对并返回值的可变引用
+    /// Inserts a key-value pair and returns a mutable reference to the value
     pub fn insert_entry(&mut self, k: K, v: V) -> &mut V {
         let level = self.level().min(self.max_height - 1);
         unsafe {
-            // 同 insert：必须从最高层开始查找，否则退化为 O(n) 线性扫描。
+            // Same as insert: must start from the highest level, otherwise it degrades to an O(n) linear scan.
             let (updates, found) = self.find(&k, self.max_height - 1);
             let found = found as *mut SkipNode<K, V>;
             if !found.is_null() {
@@ -904,7 +904,7 @@ impl<K, V> SkipMap<K, V> {
         }
     }
 
-    /// Entry API，兼容 HashMap 的 entry() 用法
+    /// Entry API, compatible with HashMap's entry() usage
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         let found = self.find(&key, self.max_height - 1).1;
         if found.is_null() {
@@ -917,7 +917,7 @@ impl<K, V> SkipMap<K, V> {
         }
     }
 
-    /// 消耗所有元素，返回迭代器（类似 HashMap::drain）
+    /// Consumes all elements and returns an iterator (similar to HashMap::drain)
     pub fn drain(&mut self) -> IntoSkipMapIter<K, V> {
         let first = self
             .head
@@ -930,22 +930,22 @@ impl<K, V> SkipMap<K, V> {
         IntoSkipMapIter { curr_node: first }
     }
 
-    /// 返回 keys 迭代器
+    /// Returns an iterator over keys
     pub fn keys(&self) -> impl Iterator<Item = &K> {
         self.iter().map(|(k, _)| k)
     }
 
-    /// 返回 values 迭代器
+    /// Returns an iterator over values
     pub fn values(&self) -> impl Iterator<Item = &V> {
         self.iter().map(|(_, v)| v)
     }
 
-    /// 返回 values 的可变迭代器
+    /// Returns a mutable iterator over values
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
         self.iter_mut().map(|(_, v)| v)
     }
 
-    /// 返回消耗所有 value 的迭代器
+    /// Returns an iterator that consumes all values
     pub fn into_values(mut self) -> impl Iterator<Item = V>
     where
         K: Ord,
@@ -953,7 +953,7 @@ impl<K, V> SkipMap<K, V> {
         self.drain().map(|(_, v)| v)
     }
 
-    /// 保留满足条件的元素（需要 K: Clone）
+    /// Retains elements that satisfy the predicate (requires K: Clone)
     pub fn retain(&mut self, mut f: impl FnMut(&K, &mut V) -> bool)
     where
         K: Clone,
@@ -1013,15 +1013,15 @@ impl<K: Ord, V> Extend<(K, V)> for Box<SkipMap<K, V>> {
     }
 }
 
-// ============== SkipSet: 补充方法 ==============
+// ============== SkipSet: additional methods ==============
 
 impl<T: Ord> SkipSet<T> {
-    /// 消耗所有元素，返回迭代器
+    /// Consumes all elements and returns an iterator
     pub fn drain(&mut self) -> impl Iterator<Item = T> {
         self.inner.drain().map(|(k, _)| k)
     }
 
-    /// 保留满足条件的元素（需要 T: Clone）
+    /// Retains elements that satisfy the predicate (requires T: Clone)
     pub fn retain(&mut self, mut f: impl FnMut(&T) -> bool)
     where
         T: Clone,
@@ -1194,7 +1194,7 @@ mod tests {
 
     #[test]
     fn send_sync_compile_check() {
-        // 这个测试确保 SkipMap 和 SkipSet 实现 Send + Sync
+        // This test ensures SkipMap and SkipSet implement Send + Sync
         fn assert_send<T: Send>() {}
         fn assert_sync<T: Sync>() {}
 
@@ -1209,7 +1209,7 @@ mod tests {
         let data: Vec<(i32, &str)> = vec![(3, "c"), (1, "a"), (2, "b")];
         let map: Box<SkipMap<i32, &str>> = data.into_iter().collect();
         let items: Vec<_> = map.iter().collect();
-        // SkipMap 按 key 排序
+        // SkipMap is ordered by key
         assert_eq!(items, vec![(&1, &"a"), (&2, &"b"), (&3, &"c")]);
     }
 
@@ -1226,7 +1226,7 @@ mod tests {
         assert_eq!(cloned.get_ref(&3), Some(&"three"));
         assert_eq!(cloned.len(), 3);
 
-        // 原 map 不受影响
+        // The original map is unaffected
         map.insert(4, "four");
         assert_eq!(map.len(), 4);
         assert_eq!(cloned.len(), 3);

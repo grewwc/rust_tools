@@ -48,7 +48,7 @@ pub(super) fn extract_chunk_events_with_tools(
     let mut events = Vec::new();
     let mut all_tool_calls = Vec::new();
 
-    // 先处理 reasoning_content（即使 content 也非空，两者可共存于同一 chunk）
+    // Handle reasoning_content first (even when content is also non-empty; both can coexist in one chunk)
     if !delta.reasoning_content.is_empty() {
         let (cleaned, tool_calls) = splitter::extract_internal_tool_calls(&delta.reasoning_content);
         let cleaned = normalize_stream_text(cleaned);
@@ -69,14 +69,14 @@ pub(super) fn extract_chunk_events_with_tools(
             }
             all_tool_calls = tool_calls;
         }
-        // content 为空时保持 thinking 开启并返回
+        // Keep thinking open and return while content is empty
         if delta.content.is_empty() {
             return (events, all_tool_calls);
         }
     }
 
-    // 只有真正产生可见正文时才结束 thinking。重复的 reasoning 快照在上游去重后
-    // 会变成空 chunk；若在此处关闭，会让后续 reasoning 反复重新打开折叠块。
+    // End thinking only when visible text is actually produced. Duplicate reasoning snapshots are deduplicated upstream
+    // into empty chunks; closing here would make later reasoning reopen the fold repeatedly.
     if !delta.content.is_empty() {
         let content = normalize_stream_text(delta.content.clone());
         let mut content_events = Vec::new();
@@ -117,7 +117,7 @@ pub(super) fn extract_chunk_events_streaming(
     let mut events = Vec::new();
     let mut all_tool_events = Vec::new();
 
-    // 先处理 reasoning_content（即使 content 也非空，两者可共存于同一 chunk）
+    // Handle reasoning_content first (even when content is also non-empty; both can coexist in one chunk)
     if !delta.reasoning_content.is_empty() {
         let (cleaned, tool_events) = streamer.push(&delta.reasoning_content);
         let cleaned = normalize_stream_text(cleaned);
@@ -138,23 +138,23 @@ pub(super) fn extract_chunk_events_streaming(
             }
             all_tool_events = tool_events;
         }
-        // content 为空时保持 thinking 开启并返回
+        // Keep thinking open and return while content is empty
         if delta.content.is_empty() {
             return (events, all_tool_events);
         }
     }
 
-    // 只有真正产生可见正文时才结束 thinking。空 delta、被去重的 reasoning 快照、
-    // 以及被工具解析器完全消费的 XML 都不应让终端折叠块闪烁地关闭又重新打开。
+    // End thinking only when visible text is actually produced. Empty deltas, deduplicated reasoning snapshots,
+    // and XML fully consumed by the tool parser must not make the terminal fold flicker closed and open again.
     if !delta.content.is_empty() {
         let normalized = inline_markup_normalizer.push(&delta.content);
         if normalized.is_empty() {
-            // 整段被判定为「可能截断的 marker 前缀」而暂存，等待下一个 chunk。
+            // The whole segment was judged a "possibly truncated marker prefix" and buffered, waiting for the next chunk.
             return (events, all_tool_events);
         }
         let (cleaned, mut hermes_events) = hermes_streamer.push(&normalized);
-        // 再把 Hermes 抽离后的可见文本交给 Anthropic（`<invoke name=...>`）解析器，
-        // 兼容 deepseek-v4-flash 等用该格式输出工具调用的模型。
+        // Then hand the visible text after Hermes extraction to the Anthropic (`<invoke name=...>`) parser,
+        // for compatibility with models such as deepseek-v4-flash that emit tool calls in that format.
         let (cleaned, anthropic_events) = anthropic_streamer.push(&cleaned);
         let (cleaned, bare_xml_events) = bare_xml_streamer.push(&cleaned);
         hermes_events.extend(anthropic_events);
@@ -325,9 +325,9 @@ mod tests {
 
     #[test]
     fn streaming_extract_keeps_thinking_open_across_empty_reasoning_snapshot() {
-        // OpenAI Responses 的 summary delta 后可能紧跟一个已在 runtime 去重为空的
-        // snapshot chunk。它不是正文开始，不能结束折叠块；否则下一段 summary
-        // 又会重新打开 thinking，导致终端连续闪出多个折叠框。
+        // An OpenAI Responses summary delta may be followed by a snapshot chunk already deduplicated to empty
+        // in the runtime. It is not the start of visible text and must not close the fold; otherwise the next summary
+        // reopens thinking, making the terminal flash several fold boxes in a row.
         let chunk = |content: &str, reasoning_content: &str| StreamChunk {
             choices: vec![StreamChoice {
                 delta: StreamDelta {
@@ -978,11 +978,11 @@ mod tests {
 
     #[test]
     fn split_dsml_marker_across_chunks_is_recovered_not_leaked() {
-        // 回归：全角 DSML marker（`<｜｜DSML｜｜…>`）被拆到两个 delta chunk 边界时，
-        // 逐 chunk 无状态归一化无法还原，会把原始 marker 泄漏成正文且解析失效。
-        // 有状态的 InlineMarkupNormalizer 应把半截 marker 暂存到下一个 chunk 再归一化。
+        // Regression: when a fullwidth DSML marker (`<｜｜DSML｜｜…>`) is split across two delta chunk boundaries,
+        // stateless per-chunk normalization cannot restore it, leaking the raw marker as text and breaking parsing.
+        // The stateful InlineMarkupNormalizer should buffer the partial marker until the next chunk before normalizing.
         let full = "<｜｜DSML｜｜tool_calls><｜｜DSML｜｜invoke name=\"read_file\"><｜｜DSML｜｜parameter name=\"file_path\" string=\"true\">/tmp/x</｜｜DSML｜｜parameter></｜｜DSML｜｜invoke></｜｜DSML｜｜tool_calls>";
-        // 在多个字符边界切开，覆盖 marker 中间被截断的各种位置。
+        // Split at several character boundaries to cover various truncation points inside the marker.
         for cut_char in [1usize, 3, 5, 8, 20] {
             let Some((cut, _)) = full.char_indices().nth(cut_char) else {
                 continue;
@@ -1048,8 +1048,8 @@ mod tests {
 
     #[test]
     fn spaced_fullwidth_dsml_marker_is_recovered_not_leaked() {
-        // deepseek-v4-flash 有时把 DSML 命名空间分隔符输出成带空格的全角竖线，
-        // 如 `<｜｜DSML ｜ invoke ...>`。归一化应仍把它还原为普通 `<invoke ...>`。
+        // deepseek-v4-flash sometimes emits the DSML namespace separator as a fullwidth vertical bar with spaces,
+        // e.g. `<｜｜DSML ｜ invoke ...>`. Normalization should still restore it to a plain `<invoke ...>`.
         let full = "<｜｜DSML ｜ tool_calls>\n<｜｜DSML ｜ invoke name=\"mcp_browser_get_text\">\n\n</｜｜DSML ｜ invoke>\n</｜｜DSML ｜ tool_calls>";
 
         let mut thinking_open = false;

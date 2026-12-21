@@ -32,7 +32,7 @@ SECRET_LEN = 32        # 密钥字节数
 ENC_PREFIX = "enc:"    # 密文前缀
 
 
-# ── 路径解析（对齐 configw::config_path + secret::secret_path）──────────────
+# ── Path resolution (aligned with configw::config_path + secret::secret_path) ──
 
 def _expanduser(path: str) -> str:
     """与 Rust expanduser 一致：展开开头的 ~。"""
@@ -58,7 +58,7 @@ def secret_path() -> Path:
     return parent / ".configW.secret"
 
 
-# ── 密钥文件（对齐 load_or_create_secret）─────────────────────────────────
+# ── Secret file (aligned with load_or_create_secret) ─────────────────────
 
 def load_or_create_secret(path: Path | None = None) -> bytes:
     """读取现有密钥；不存在则生成 32 字节随机密钥并写入（权限 0600）。
@@ -82,7 +82,7 @@ def load_or_create_secret(path: Path | None = None) -> bytes:
             )
         return key
 
-    # 生成新密钥
+    # Generate a new secret
     key = pysecrets.token_bytes(SECRET_LEN)
     encoded = base64.b64encode(key).decode("ascii")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +92,7 @@ def load_or_create_secret(path: Path | None = None) -> bytes:
     return key
 
 
-# ── 密钥流（对齐 derive_keystream）────────────────────────────────────────
+# ── Keystream (aligned with derive_keystream) ─────────────────────────────
 
 def derive_keystream(secret: bytes, nonce: bytes, length: int) -> bytes:
     """SHA256(secret ‖ nonce ‖ counter_le32) 逐块拼接，截断到 length。
@@ -111,7 +111,7 @@ def derive_keystream(secret: bytes, nonce: bytes, length: int) -> bytes:
     return bytes(stream[:length])
 
 
-# ── 加密 / 解密（对齐 encrypt / decrypt）──────────────────────────────────
+# ── Encrypt / decrypt (aligned with encrypt / decrypt) ───────────────────
 
 def encrypt(plaintext: str, secret: bytes | None = None) -> str:
     """加密明文，返回 enc:<base64> 格式字符串。"""
@@ -169,7 +169,7 @@ def _cmd_gen_secret(args: argparse.Namespace) -> int:
         print(f"secret file already exists at {path}; use --force to overwrite",
               file=sys.stderr)
         return 1
-    # load_or_create_secret 不会覆盖已有文件，这里手动生成
+    # load_or_create_secret never overwrites an existing file, so generate it manually here
     key = pysecrets.token_bytes(SECRET_LEN)
     encoded = base64.b64encode(key).decode("ascii")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -194,7 +194,7 @@ def _cmd_test(args: argparse.Namespace) -> int:
         enc = encrypt(s, secret)
         dec = decrypt(enc, secret)
         good = dec == s and enc != ENC_PREFIX + s and is_encrypted(enc)
-        # 每次加密产生不同密文（nonce 随机）
+        # Each encryption produces different ciphertext (random nonce)
         enc2 = encrypt(s, secret)
         nondeterministic = enc != enc2
         good = good and nondeterministic

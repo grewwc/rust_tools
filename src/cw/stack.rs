@@ -1,54 +1,54 @@
-//! 栈（Stack）实现
+//! Stack implementation
 //!
-//! 基于 `LinkedList` 实现的后进先出（LIFO）栈。
+//! A last-in-first-out (LIFO) stack built on `LinkedList`.
 
-/// 后进先出栈（Last-In-First-Out Stack）
+/// Last-in-first-out stack
 ///
-/// 基于 `LinkedList` 实现，支持在栈顶压入和弹出的操作。
-/// 所有操作的时间复杂度均为 O(1)。
+/// Built on `LinkedList`; supports pushing to and popping from the top.
+/// All operations run in O(1) time.
 ///
-/// # 类型参数
+/// # Type parameters
 ///
-/// * `T` - 栈中存储的元素类型
+/// * `T` - the element type stored in the stack
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::cw::Stack;
 ///
 /// let mut stack: Stack<i32> = Stack::new();
 ///
-/// // 压栈
+/// // Push
 /// stack.push(1);
 /// stack.push(2);
 /// stack.push(3);
 ///
-/// // 查看栈顶元素
+/// // Peek at the top element
 /// assert_eq!(stack.top(), Some(&3));
 ///
-/// // 弹栈
+/// // Pop
 /// assert_eq!(stack.pop(), Some(3));
 /// assert_eq!(stack.pop(), Some(2));
 /// assert_eq!(stack.pop(), Some(1));
 /// assert_eq!(stack.pop(), None);
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 时间复杂度：
+/// - Time complexity:
 ///   - `push`: O(1)
 ///   - `pop`: O(1)
 ///   - `top`: O(1)
 ///   - `len`/`is_empty`: O(1)
-/// - 空间复杂度：O(n)
+/// - Space complexity: O(n)
 pub struct Stack<T> {
     data: std::collections::LinkedList<T>,
 }
 
 impl<T> Stack<T> {
-    /// 创建一个新的空栈
+    /// Creates a new empty stack
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -70,9 +70,9 @@ impl<T> Default for Stack<T> {
 }
 
 impl<T> Stack<T> {
-    /// 将元素压入栈顶
+    /// Pushes an element onto the top
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -86,11 +86,11 @@ impl<T> Stack<T> {
         self.data.push_back(val);
     }
 
-    /// 从栈顶移除并返回元素
+    /// Removes and returns the element at the top
     ///
-    /// 如果栈为空，返回 `None`。
+    /// Returns `None` if the stack is empty.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -104,9 +104,9 @@ impl<T> Stack<T> {
         self.data.pop_back()
     }
 
-    /// 清空栈
+    /// Clears the stack
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -121,9 +121,9 @@ impl<T> Stack<T> {
         self.data.clear();
     }
 
-    /// 返回栈中的元素数量
+    /// Returns the number of elements in the stack
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -137,9 +137,9 @@ impl<T> Stack<T> {
         self.data.len()
     }
 
-    /// 返回栈中的元素数量（别名方法）
+    /// Returns the number of elements in the stack (alias method)
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -152,9 +152,9 @@ impl<T> Stack<T> {
         self.size()
     }
 
-    /// 检查栈是否为空
+    /// Checks whether the stack is empty
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -168,11 +168,11 @@ impl<T> Stack<T> {
         self.data.is_empty()
     }
 
-    /// 返回栈顶元素的引用（不移除）
+    /// Returns a reference to the top element (without removing it)
     ///
-    /// 如果栈为空，返回 `None`。
+    /// Returns `None` if the stack is empty.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -186,11 +186,11 @@ impl<T> Stack<T> {
         self.data.back()
     }
 
-    /// 返回栈的迭代器
+    /// Returns an iterator over the stack
     ///
-    /// 迭代顺序为从栈底到栈顶。
+    /// Iterates from bottom to top.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -207,9 +207,9 @@ impl<T> Stack<T> {
         self.data.iter()
     }
 
-    /// 从迭代器扩展栈
+    /// Extends the stack from an iterator
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -225,11 +225,11 @@ impl<T> Stack<T> {
         self.data.extend(iter);
     }
 
-    /// 将栈转换为 `Vec`
+    /// Converts the stack into a `Vec`
     ///
-    /// 此操作会消耗栈。迭代顺序为从栈底到栈顶。
+    /// This consumes the stack. Iteration order is bottom to top.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;
@@ -248,9 +248,9 @@ impl<T> Stack<T> {
 }
 
 impl<T> From<Vec<T>> for Stack<T> {
-    /// 从 `Vec` 创建栈
+    /// Creates a stack from a `Vec`
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Stack;

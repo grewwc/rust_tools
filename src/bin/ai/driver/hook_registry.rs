@@ -1,11 +1,11 @@
 // =============================================================================
-// Turn hook firing — `App` 上 turn 生命周期钩子的触发点
+// Turn hook firing -- trigger points for turn lifecycle hooks on `App`
 // =============================================================================
-// driver/hooks.rs 现有的是 shell 级钩子（pre_turn / post_turn 脚本）；本模块
-// 负责在 turn 起点/终点触发 `App.hooks` 中进程内注册的钩子。注册表本身是
-// `pipeline::HookRegistry`（StageKind → callbacks），语义化注册（on_turn_start
-// 等）由调用方按 StageKind 映射直接完成——driver 不提供独立门面类型，避免
-// 核心层 `types::App` 反向依赖 driver。
+// driver/hooks.rs currently has shell-level hooks (pre_turn / post_turn scripts); this module
+// is responsible for firing in-process hooks registered in `App.hooks` at turn start/end. The registry itself is
+// `pipeline::HookRegistry` (StageKind -> callbacks); semantic registration (on_turn_start
+// etc.) is done directly by the caller via StageKind mapping -- the driver provides no separate facade type, avoiding
+// a reverse dependency from the core `types::App` to the driver.
 
 use crate::ai::history::Message;
 use crate::ai::pipeline::hook::HookRegistry;
@@ -45,25 +45,25 @@ impl App {
         }
     }
 
-    /// 触发 turn 起点钩子（on_turn_start，映射 Prepare.before）。
-    /// turn_index 为 run_turn 预先分配的真实轮次号，避免钩子读到伪造的 0。
+    /// Fires turn-start hooks (on_turn_start, mapped to Prepare.before).
+    /// turn_index is the real turn number pre-allocated by run_turn, so hooks do not read a fake 0.
     pub(crate) fn fire_turn_start_hooks(&mut self, turn_index: usize) {
         self.fire_hooks("on_turn_start", turn_index, None, |hooks, ctx| {
             hooks.fire_before(ctx, StageKind::Prepare)
         });
     }
 
-    /// 触发 turn 终点钩子（on_turn_end，映射 Finalize.after）。
+    /// Fires turn-end hooks (on_turn_end, mapped to Finalize.after).
     pub(crate) fn fire_turn_end_hooks(&mut self, turn_index: usize) {
         self.fire_hooks("on_turn_end", turn_index, None, |hooks, ctx| {
             hooks.fire_after(ctx, StageKind::Finalize)
         });
     }
 
-    /// 触发请求构建前钩子（on_before_request，映射 BuildRequest.before）。
-    /// 使用 stage-only 触发，避免重复触发 turn 级全局钩子；turn_index 取当前
-    /// TURN_IDENTITY 的真实轮次号（未在 turn 内时回退 0）。messages 是正在构建的
-    /// 真实请求消息：钩子可检查/改写，无论钩子成败都写回调用方。
+    /// Fires before-request-build hooks (on_before_request, mapped to BuildRequest.before).
+    /// Uses stage-only firing to avoid double-firing turn-level global hooks; turn_index takes the current
+    /// TURN_IDENTITY's real turn number (0 outside a turn). messages is the
+    /// real request message being built: hooks may inspect/modify it, and it is written back to the caller regardless of hook success.
     pub(crate) fn fire_before_request_hooks(&mut self, messages: &mut Vec<Message>) {
         let turn_index = crate::ai::driver::runtime_ctx::current_turn_id_or_zero();
         self.fire_hooks(
@@ -77,7 +77,7 @@ impl App {
         );
     }
 
-    /// 触发流解析完成后钩子（on_after_stream，映射 ParseStream.after）。
+    /// Fires after-stream-parse hooks (on_after_stream, mapped to ParseStream.after).
     pub(crate) fn fire_after_stream_hooks(&mut self) {
         let turn_index = crate::ai::driver::runtime_ctx::current_turn_id_or_zero();
         self.fire_hooks("after_stream", turn_index, None, |hooks, ctx| {
@@ -86,7 +86,7 @@ impl App {
         });
     }
 
-    /// 触发工具执行前钩子（on_before_tools，映射 ExecuteTools.before）。
+    /// Fires before-tool-execution hooks (on_before_tools, mapped to ExecuteTools.before).
     pub(crate) fn fire_before_tools_hooks(&mut self) {
         let turn_index = crate::ai::driver::runtime_ctx::current_turn_id_or_zero();
         self.fire_hooks("before_tools", turn_index, None, |hooks, ctx| {
@@ -127,7 +127,7 @@ mod tests {
             *fired.lock().unwrap(),
             vec!["start".to_string(), "end".to_string()]
         );
-        // end 钩子读到的是 Finalize 阶段，而非 PipelineContext::new 的 Prepare 默认值。
+        // The end hook sees the Finalize stage, not the Prepare default from PipelineContext::new.
         assert_eq!(*stages.lock().unwrap(), vec![StageKind::Finalize]);
     }
 
@@ -136,7 +136,7 @@ mod tests {
         let mut app = crate::ai::middleware::test_util::test_app();
         app.hooks
             .register_before(StageKind::Prepare, "fail", |_ctx| Err("boom".into()));
-        // 钩子失败只记录、不中断 turn，也不丢失注册表。
+        // Hook failure is only logged: it neither aborts the turn nor loses the registry.
         app.fire_turn_start_hooks(0);
         app.fire_turn_end_hooks(0);
         assert_eq!(app.hooks.len(), 1);
@@ -164,7 +164,7 @@ mod tests {
                 f.lock().unwrap().push("before_tools".to_string());
                 Ok(())
             });
-        // 全局钩子不应被 stage-only 触发重复调用
+        // Global hooks must not be called twice by stage-only firing
         let f = std::sync::Arc::clone(&fired);
         app.hooks.register_global_before("gb", move |_ctx| {
             f.lock().unwrap().push("gb".to_string());
@@ -180,7 +180,7 @@ mod tests {
         app.fire_after_stream_hooks();
         app.fire_before_tools_hooks();
 
-        // 仅三个 stage 钩子触发，全局钩子未触发
+        // Only the three stage hooks fired; global hooks did not
         assert_eq!(
             *fired.lock().unwrap(),
             vec![
@@ -199,7 +199,7 @@ mod tests {
         app.fire_before_request_hooks(&mut Vec::new());
         app.fire_after_stream_hooks();
         app.fire_before_tools_hooks();
-        // 失败只记录，注册表不丢失
+        // Failure is only logged; the registry is not lost
         assert_eq!(app.hooks.len(), 1);
     }
 
@@ -208,10 +208,10 @@ mod tests {
         let mut app = crate::ai::middleware::test_util::test_app();
         app.hooks
             .register_before(StageKind::BuildRequest, "req", |ctx| {
-                // 钩子看到的是真实请求消息，而非空 Vec
+                // The hook sees the real request message, not an empty Vec
                 assert_eq!(ctx.messages.len(), 1);
                 assert_eq!(ctx.messages[0].role, "user");
-                // 钩子可改写请求消息
+                // Hooks may rewrite the request message
                 ctx.messages.push(Message {
                     role: "assistant".to_string(),
                     content: serde_json::Value::String("hook-injected".to_string()),
@@ -229,7 +229,7 @@ mod tests {
             reasoning_content: None,
         }];
         app.fire_before_request_hooks(&mut messages);
-        // 钩子的改写写回调用方，且消息不丢失
+        // The hook's rewrite is written back to the caller without losing messages
         assert_eq!(messages.len(), 2);
         assert_eq!(
             messages[1].content,
@@ -259,7 +259,7 @@ mod tests {
             reasoning_content: None,
         }];
         app.fire_before_request_hooks(&mut messages);
-        // 失败只记录；消息仍写回，请求上下文不因 mem::take 丢失
+        // Failure is only logged; messages are still written back, and the request context is not lost due to mem::take
         assert_eq!(messages.len(), 2);
         assert_eq!(app.hooks.len(), 1);
     }

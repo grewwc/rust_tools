@@ -5,8 +5,9 @@ use serde_json::Value;
 use crate::ai::types::App;
 
 use super::types::{
-    Message, ROLE_INTERNAL_NOTE, is_internal_note_role, is_runtime_synthetic_user_message,
-    is_side_note_message, is_system_like_role, last_real_user_index, retained_turn_start,
+    Message, ROLE_INTERNAL_NOTE, has_runtime_message_metadata, is_internal_note_role,
+    is_runtime_synthetic_user_message, is_side_note_message, is_system_like_role,
+    last_real_user_index, prepend_request_reminder, request_reminder, retained_turn_start,
     user_input_turn_count,
 };
 
@@ -26,10 +27,9 @@ mod incremental;
 mod incremental_normalize_tests;
 pub(in crate::ai) mod summary_input;
 pub(in crate::ai) use incremental::SOURCE_DIR;
-use incremental::{
-    INCREMENTAL_SUMMARY_PREFIX, plan_incremental_summary_without_app, summary_delta_messages,
-};
 pub(in crate::ai) use incremental::{is_incremental_summary, render_incremental_summary_sources};
+pub(in crate::ai) const INCREMENTAL_SUMMARY_PREFIX: &str = incremental::INCREMENTAL_SUMMARY_PREFIX;
+use incremental::{plan_incremental_summary_without_app, summary_delta_messages};
 mod folded_prune;
 pub(crate) mod llm_prune;
 mod overflow_sink;
@@ -43,12 +43,17 @@ pub(in crate::ai) use prune_authorization::PruneAuthorization;
 use recent_dialogue::RecentDialogue;
 use text_utils::{keep_ends_by_chars, truncate_head_tail_marked};
 #[cfg(test)]
+use tool_groups::first_trim_candidate;
+#[cfg(test)]
 use tool_groups::{FOLDED_TOOL_GROUP_ARCHIVE_DIR, fold_early_tool_groups};
 use tool_groups::{
     MID_TURN_LLM_SUMMARY_KEEP_RECENT_TOOL_GROUPS, ToolGroupFoldPlan, count_tool_group_anchors,
-    first_trim_candidate, is_protected_leading_system_like_message, plan_early_tool_groups,
-    recent_tool_group_message_indices, recent_tool_result_groups,
+    first_trim_candidate_with_budget, is_protected_leading_system_like_message,
+    plan_early_tool_groups, plan_early_tool_groups_with_budget, recent_tool_group_message_indices,
+    recent_tool_result_groups,
 };
+#[cfg(test)]
+use tool_overflow::try_spill_preserved_message_to_stub;
 #[cfg(test)]
 use tool_overflow::{
     FINGERPRINT_KEY_COUNT, PRESERVED_TOOL_OVERFLOW_STUB_PREFIX, build_overflow_content_preview,
@@ -63,8 +68,8 @@ use tool_overflow::{
     is_preserved_tool_overflow_content, merge_old_user_overflow_stubs,
     minimize_overflow_stubs_for_hard_budget, normalize_preserved_message_stubs_for_model,
     prepare_persisted_summary_messages, prepare_tool_messages_structured,
-    spill_oversized_preserved_messages, spill_protected_precision_to_fit,
-    try_spill_preserved_message_to_stub,
+    spill_oversized_preserved_messages_with_budget, spill_protected_precision_to_fit,
+    try_spill_preserved_message_to_stub_with_budget,
 };
 pub(in crate::ai) use tool_overflow::{
     cap_oversized_tool_results_for_context, is_preserved_user_or_image_stub,
@@ -282,6 +287,74 @@ fn messages_total_chars(messages: &[Message]) -> usize {
     messages.iter().map(message_billable_chars).sum::<usize>()
 }
 
+/// Billable chars that a message spends on persisted reasoning replay.
+///
+/// Compaction must keep replay while its message remains in the projection, so
+/// this is fixed protocol overhead rather than reclaimable history content.
+/// Deferred plaintext replay is already excluded from `message_billable_counts`.
+pub(in crate::ai) fn billed_persisted_reasoning_replay_chars(message: &Message) -> usize {
+    let Some(reasoning) = message.reasoning_content.as_deref() else {
+        return 0;
+    };
+    if message.role != "assistant"
+        || !is_persisted_reasoning_replay(reasoning)
+        || is_deferred_plaintext_reasoning(reasoning)
+    {
+        return 0;
+    }
+    BillableCounts::text(reasoning).chars()
+}
+
+pub(in crate::ai) fn messages_billed_persisted_reasoning_replay_chars(
+    messages: &[Message],
+) -> usize {
+    messages
+        .iter()
+        .map(billed_persisted_reasoning_replay_chars)
+        .sum()
+}
+
+/// Billable chars that remain in the history budget after removing the
+/// untrimmable persisted reasoning replay overhead.
+pub(in crate::ai) fn message_history_budget_chars(message: &Message) -> usize {
+    message_billable_chars(message).saturating_sub(billed_persisted_reasoning_replay_chars(message))
+}
+
+pub(in crate::ai) fn messages_history_budget_chars(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(message_history_budget_chars)
+        .sum::<usize>()
+}
+
+/// Which char account a size decision uses.
+///
+/// `Payload` counts every billable field, including persisted reasoning replay,
+/// for request-window accounting. `History` counts only editable history chars;
+/// compaction must keep replay intact while its message remains, so replay is a
+/// fixed protocol overhead rather than a folding budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::ai) enum CharBudget {
+    Payload,
+    History,
+}
+
+impl CharBudget {
+    pub(in crate::ai) fn message_chars(self, message: &Message) -> usize {
+        match self {
+            Self::Payload => message_billable_chars(message),
+            Self::History => message_history_budget_chars(message),
+        }
+    }
+
+    pub(in crate::ai) fn messages_chars(self, messages: &[Message]) -> usize {
+        match self {
+            Self::Payload => messages_total_chars(messages),
+            Self::History => messages_history_budget_chars(messages),
+        }
+    }
+}
+
 fn protected_tool_result_message(
     message: &Message,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
@@ -338,10 +411,15 @@ pub(in crate::ai) fn message_billable_chars(m: &Message) -> usize {
 /// Script mix of exactly the fields `message_billable_chars` bills; the prompt
 /// token estimate projects the same counts via [`BillableCounts::tokens`].
 pub(in crate::ai) fn message_billable_counts(m: &Message) -> BillableCounts {
-    let mut content = value_billable_counts(&m.content);
+    // Request normalization replays a real user's reminder into content before
+    // clearing every runtime-only origin sidecar. Bill that projected content,
+    // not the persisted metadata envelope.
+    let replayed_content =
+        request_reminder(m).map(|reminder| prepend_request_reminder(m.content.clone(), reminder));
+    let content_value = replayed_content.as_ref().unwrap_or(&m.content);
+    let mut content = value_billable_counts(content_value);
     if is_system_like_role(&m.role)
-        && let Some(sources) = m
-            .content
+        && let Some(sources) = content_value
             .as_str()
             .and_then(render_incremental_summary_sources)
     {
@@ -355,6 +433,7 @@ pub(in crate::ai) fn message_billable_counts(m: &Message) -> BillableCounts {
     let reasoning = m
         .reasoning_content
         .as_deref()
+        .filter(|_| !has_runtime_message_metadata(m))
         .filter(|reasoning| m.role != "assistant" || !is_deferred_plaintext_reasoning(reasoning))
         .map(BillableCounts::text)
         .unwrap_or_default();
@@ -601,6 +680,57 @@ mod tool_calls_billable_tests {
         assert_eq!(BillableCounts::text("中文🙂").tokens(), 3);
         assert_eq!(BillableCounts::IMAGE.tokens(), 512);
         assert_eq!(BillableCounts::IMAGE.chars(), 1_024);
+    }
+}
+
+#[cfg(test)]
+mod message_billable_tests {
+    use super::{BillableCounts, message_billable_counts};
+    use crate::ai::history::types::{FOLDED_TOOL_ORIGIN, Message, ROLE_INTERNAL_NOTE};
+    use crate::ai::history::{
+        attach_request_reminder, clear_runtime_message_metadata, runtime_derived_assistant_message,
+        runtime_synthetic_user_message,
+    };
+    use serde_json::Value;
+
+    fn assert_matches_cleared_metadata(message: Message) {
+        let mut projected = message.clone();
+        clear_runtime_message_metadata(&mut projected);
+        assert_eq!(
+            message_billable_counts(&message),
+            message_billable_counts(&projected),
+            "persisted runtime metadata must have the same cost as its request projection"
+        );
+        assert!(projected.reasoning_content.is_none());
+        assert!(message.reasoning_content.is_some());
+    }
+
+    #[test]
+    fn runtime_metadata_is_excluded_but_replayed_reminders_are_billed() {
+        let mut folded = Message::text(ROLE_INTERNAL_NOTE, "compressed evidence");
+        folded.reasoning_content = Some(format!("{FOLDED_TOOL_ORIGIN}{}", "x".repeat(4_096)));
+        assert_matches_cleared_metadata(folded);
+        assert_matches_cleared_metadata(runtime_derived_assistant_message(Value::String(
+            "derived context".into(),
+        )));
+        assert_matches_cleared_metadata(runtime_synthetic_user_message(Value::String(
+            "synthetic input".into(),
+        )));
+
+        let mut user = Message::text("user", "question");
+        attach_request_reminder(
+            &mut user,
+            "<system-reminder>current facts</system-reminder>",
+        );
+        assert_matches_cleared_metadata(user);
+
+        let mut model_answer = Message::text("assistant", "answer");
+        model_answer.reasoning_content = Some("model reasoning".into());
+        assert_eq!(
+            message_billable_counts(&model_answer),
+            BillableCounts::text("answer") + BillableCounts::text("model reasoning"),
+            "actual model reasoning remains billable"
+        );
     }
 }
 #[cfg(test)]

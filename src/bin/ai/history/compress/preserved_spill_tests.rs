@@ -132,7 +132,7 @@ fn assert_sequential_parity(
     }
 
     let mut expected = fixture.clone();
-    let mut cursor = PreservedContentSpillCursor::new(&expected);
+    let mut cursor = PreservedContentSpillCursor::new(&expected, CharBudget::Payload);
     let dialogue = RecentDialogue::new(&expected, budget);
     let mut sequence = Vec::new();
     loop {
@@ -304,6 +304,63 @@ fn preserved_spill_matches_sequential_sequence_and_archive_bytes() {
 }
 
 #[test]
+fn history_budget_excludes_replay_from_preserved_spill_tail() {
+    let marker = super::super::encode_encrypted_reasoning_replay_state(
+        "fixture-model",
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_preserved_spill_budget",
+            "encrypted_content": "x".repeat(20_000),
+        })],
+    );
+    let mut messages = Vec::new();
+    for index in 0..4 {
+        let text = if index < 2 {
+            "u".repeat(USER_OVERFLOW_SPILL_MIN_CHARS * 8)
+        } else {
+            format!("recent question {index}")
+        };
+        messages.push(message("user", &text));
+        let mut answer = message("assistant", "answer");
+        answer.reasoning_content = Some(marker.clone());
+        messages.push(answer);
+    }
+    assert!(super::super::messages_total_chars(&messages) > KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS);
+    assert!(
+        super::super::messages_history_budget_chars(&messages)
+            <= KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS
+    );
+    let budget = 128_000;
+    assert_eq!(
+        keep_recent_user_turns_when_trimming_with_budget(&messages, budget, CharBudget::History),
+        3
+    );
+
+    let protected_third_turn = messages[2].clone();
+    let root = std::env::temp_dir().join(format!(
+        "ai-history-budget-preserved-spill-{}",
+        uuid::Uuid::new_v4()
+    ));
+    spill_oversized_preserved_messages_with_budget(
+        &mut messages,
+        &root,
+        budget,
+        CharBudget::History,
+    );
+
+    assert!(is_preserved_user_or_image_stub(
+        messages[0].content.as_str().unwrap()
+    ));
+    assert_eq!(
+        messages[2], protected_third_turn,
+        "replay overhead must not make the third-most-recent user turn spillable"
+    );
+    assert_eq!(messages[3].reasoning_content, Some(marker));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn protected_multimodal_user_keeps_text_while_image_payload_is_archived() {
     let root =
         std::env::temp_dir().join(format!("ai-protected-image-spill-{}", uuid::Uuid::new_v4()));
@@ -450,7 +507,7 @@ fn preserved_spill_cursor_matches_sequential_across_budget_boundaries() {
                     Value::String("N".repeat(1_024)),
                 ));
             }
-            let mut cursor = PreservedContentSpillCursor::new(&messages);
+            let mut cursor = PreservedContentSpillCursor::new(&messages, CharBudget::Payload);
             let dialogue = RecentDialogue::new(&messages, budget);
             loop {
                 assert_cached_totals(&cursor, &messages, budget);

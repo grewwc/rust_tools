@@ -49,6 +49,8 @@ pub(super) struct PrefixReuseEntry {
     pub(super) key: PrefixReuseKey,
     pub(super) messages: Vec<Message>,
     pub(super) chars: usize,
+    /// Editable history chars, excluding persisted reasoning replay overhead.
+    pub(super) budget_chars: usize,
     pub(super) bytes: usize,
     pub(super) user_turns: usize,
     pub(super) boundaries: (usize, usize),
@@ -79,12 +81,15 @@ impl PrefixReuseCache {
             return None;
         }
         let chars = entry.chars.checked_add(messages_total_chars(tail))?;
+        let budget_chars = entry
+            .budget_chars
+            .checked_add(messages_history_budget_chars(tail))?;
         let bytes = entry.bytes.checked_add(projection_bytes(tail)?)?;
         let user_turns = entry.user_turns.checked_add(user_input_turn_count(tail))?;
-        if chars > key.max_chars
+        if budget_chars > key.max_chars
             || bytes > CACHE_MAX_BYTES
             || (key.keep_last > 0 && user_turns > key.keep_last.min(messages.len()))
-            || retention_boundaries(messages, chars) != entry.boundaries
+            || retention_boundaries(messages, budget_chars) != entry.boundaries
         {
             return None;
         }
@@ -107,6 +112,7 @@ impl PrefixReuseCache {
         // extend only the new tail rather than recertifying the whole prefix.
         entry.messages.extend_from_slice(tail);
         entry.chars = chars;
+        entry.budget_chars = budget_chars;
         entry.bytes = bytes;
         entry.user_turns = user_turns;
         Some(chars)
@@ -116,11 +122,12 @@ impl PrefixReuseCache {
 impl PrefixReuseEntry {
     fn certify(key: PrefixReuseKey, outcome: &ContextCompressionOutcome) -> Option<Self> {
         let messages = &outcome.messages;
+        let budget_chars = messages_history_budget_chars(messages);
         if outcome.status != ContextCompressionStatus::Complete
             || key.max_chars == 0
             || messages.is_empty()
             || messages.len() > CACHE_MAX_MESSAGES
-            || outcome.after_chars > key.max_chars
+            || budget_chars > key.max_chars
             // Restrict the proof to text: structured/image content may change
             // serialization-sensitive dedup or preserved-content spill decisions.
             || messages.iter().any(|message| {
@@ -170,14 +177,14 @@ impl PrefixReuseEntry {
                 if !protected.contains(&index) {
                     return None;
                 }
-                tool_chars = tool_chars.checked_add(message_billable_chars(message))?;
+                tool_chars = tool_chars.checked_add(message_history_budget_chars(message))?;
             }
         }
         if tool_chars > key.max_chars / 2 {
             return None;
         }
 
-        let boundaries = retention_boundaries(messages, outcome.after_chars);
+        let boundaries = retention_boundaries(messages, budget_chars);
         if messages[..boundaries.0].iter().any(|message| {
             message.role == "user"
                 && !is_side_note_message(message)
@@ -208,13 +215,13 @@ impl PrefixReuseEntry {
         if probe != *messages {
             return None;
         }
-        age_out_overflow_stub_previews(&mut probe, trimming_turns(outcome.after_chars));
+        age_out_overflow_stub_previews(&mut probe, trimming_turns(budget_chars));
         if probe != *messages {
             return None;
         }
         merge_old_user_overflow_stubs(
             &mut probe,
-            trimming_turns(outcome.after_chars),
+            trimming_turns(budget_chars),
             key.overflow_dir.as_deref(),
         );
         if probe != *messages {
@@ -225,6 +232,7 @@ impl PrefixReuseEntry {
             key,
             messages: probe,
             chars: outcome.after_chars,
+            budget_chars,
             bytes,
             user_turns,
             boundaries,
@@ -261,8 +269,8 @@ fn trimming_turns(chars: usize) -> usize {
 }
 
 pub(super) fn retention_boundaries(messages: &[Message], chars: usize) -> (usize, usize) {
-    // Both certified projections fit the entire budget, so the existing
-    // char-budget escape valve cannot reduce the base protection window.
+    // Certified history-budget projections fit the entire budget, so the
+    // existing budget escape valve cannot reduce the base protection window.
     let keep = trimming_turns(chars);
     (
         retained_turn_start(messages, keep),

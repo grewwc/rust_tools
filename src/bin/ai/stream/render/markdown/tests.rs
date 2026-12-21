@@ -190,8 +190,8 @@
             "suspected header should emit the placeholder; got {first:?}"
         );
 
-        // 流结束仍未等到分隔行——它只是含 `|` 的普通文本。flush 先用确定的 1 行
-        // cursor-up 清掉占位，再按普通行落地；除占位清除外无任何 cursor-up 重写。
+        // End of stream without a separator row -- it is just ordinary text containing `|`. flush first uses a definite 1-line
+        // cursor-up to clear the placeholder, then emits it as an ordinary line; apart from clearing the placeholder there is no cursor-up rewrite.
         let flushed = renderer.flush_pending_for_test().unwrap();
         assert!(
             flushed.starts_with("\x1b[1A\r\x1b[0J"),
@@ -519,7 +519,7 @@
         let mut renderer = MarkdownStreamRenderer::new_with_tty(true);
         let _ = renderer.consume_line("```text", false);
 
-        // 30 个字符确保超过当前内容宽度，会被强制 wrap 至两行。
+        // 30 characters exceed the current content width, forcing a wrap to two lines.
         let out = renderer.consume_line(&"a".repeat(30), false);
         let visible = strip_ansi_for_test(&out);
         let lines = visible.lines().collect::<Vec<_>>();
@@ -528,7 +528,7 @@
             lines.len() >= 2,
             "expected wrap to >=2 lines, got {lines:?}"
         );
-        // 拼回所有行后字符总数仍应等于原输入（仅 wrap，不应丢字符）。
+        // After joining all lines, the character count must still equal the input (wrapping only, no characters lost).
         let joined: String = lines.concat();
         assert_eq!(joined, "a".repeat(30));
     }
@@ -844,8 +844,8 @@
             let screen = grid.screen();
             let joined: String = screen.join("");
 
-            // 表格上方的引导段落必须完整保留（不能被 cursor-up 越界清掉）。
-            // 终端可能按列宽自动折行，所以拼接所有行后再比对去掉换行的原文。
+            // The lead-in paragraph above the table must be preserved intact (cursor-up must not clear past its bounds).
+            // The terminal may wrap by column width, so join all lines and compare against the original with newlines removed.
             let para_joined: String = para.chars().filter(|c| !c.is_whitespace()).collect();
             let screen_joined: String = joined.chars().filter(|c| !c.is_whitespace()).collect();
             assert!(
@@ -854,8 +854,8 @@
                 screen.join("\n")
             );
 
-            // 表格区域不得残留原始 markdown 预览碎片（裸 `|`，区别于盒框 `│`）。
-            // 残留说明 cursor-up 行数与实际渲染行数不一致，预览没被完全覆盖。
+            // The table area must not retain raw markdown preview fragments (bare `|`, as opposed to box-drawing `│`).
+            // Residue means the cursor-up line count does not match the rendered line count and the preview was not fully overwritten.
             for line in &screen {
                 if line.is_empty() || para.contains(line.trim()) {
                     continue;
@@ -884,13 +884,13 @@
             unsafe { std::env::set_var("COLUMNS", cols.to_string()) };
 
             let stream = render_full_stream(md, false);
-            // 缓冲期占位提示必须出现在原始输出流里（表格生成期不空窗）。
+            // The buffering placeholder must appear in the raw output stream (no blank period while the table is generated).
             assert!(
                 stream.contains("生成表格中"),
                 "COLUMNS={cols}: placeholder should appear in the raw stream"
             );
 
-            // 但经终端渲染后的最终屏幕上，占位必须被完全清除、不得残留。
+            // But on the final screen after terminal rendering, the placeholder must be fully cleared with no residue.
             let mut grid = VtGrid::new(cols);
             grid.feed(&stream);
             let screen = grid.screen();
@@ -901,7 +901,7 @@
                     screen.join("\n")
                 );
             }
-            // 成品盒框表与前后文都在。
+            // The finished boxed table and the surrounding text are all present.
             let joined = screen.join("\n");
             assert!(joined.contains('│'), "COLUMNS={cols}: missing box table");
             assert!(
@@ -924,8 +924,8 @@
         assert_eq!(renderer.consume_line("| --- | --- |", false), "");
         assert_eq!(renderer.consume_line("| foo | bar |", false), "");
 
-        // 流结束：先用确定的 1 行 cursor-up 清掉占位，再一次性画出成品盒框表。
-        // 唯一允许的 cursor-up 是 `\x1b[1A`（占位清除），绝无按表高的多行重写。
+        // End of stream: first clear the placeholder with a definite 1-line cursor-up, then draw the finished boxed table once.
+        // The only allowed cursor-up is `\x1b[1A` (placeholder clearing); there is never a multi-line rewrite by table height.
         let flushed = renderer.flush_pending_for_test().unwrap();
         assert!(
             flushed.starts_with("\x1b[1A\r\x1b[0J"),
@@ -1139,12 +1139,12 @@ make_llm_call_publisher | 一致 | 同一条 on_call complete callback
         assert!(joined.contains('┌'), "{joined}");
         assert!(joined.contains('│'), "{joined}");
         assert!(joined.contains("tracing/telemetry 上报"), "{joined}");
-        // 引导段落必须保留。
+        // The lead-in paragraph must be preserved.
         assert!(
             joined.contains("其他全部一致"),
             "leading paragraph clobbered:\n{joined}"
         );
-        // 裸表头/分隔行的原始 markdown（裸 `|`）不得残留在屏幕上。
+        // Raw markdown of the bare header/separator row (bare `|`) must not remain on screen.
         for line in &screen {
             if line.is_empty() || line.contains('│') {
                 continue;
@@ -1173,7 +1173,7 @@ make_llm_call_publisher | 一致 | 同一条 on_call complete callback
         grid.feed(&stream);
         let screen = grid.screen();
         let joined = screen.join("\n");
-        // 续接列块用 ├ 代替 ┌ 顶边框，所以用 └ 底边框来计数列块数
+        // Continuation column blocks use ├ instead of ┌ for the top border, so count column blocks by the └ bottom border
         let table_count = joined.matches('└').count();
         let expected_table_count = table_column_ranges("", 3).len();
 
@@ -1283,7 +1283,7 @@ make_llm_call_publisher | 一致 | 同一条 on_call complete callback
                     .unwrap(),
             );
         }
-        // 表格是最后一段内容，需 flush 才会一次性画出成品盒框表。
+        // The table is the last content, so a flush is needed to draw the finished boxed table at once.
         stream.push_str(&renderer.flush_pending_for_test().unwrap());
 
         let mut grid = VtGrid::new(72);
@@ -1401,7 +1401,7 @@ make_llm_call_publisher | 一致 | 同一条 on_call complete callback
         ]];
 
         let rendered = renderer.render_table_block("", &header, &align, &rows);
-        // 续接列块用 ├ 代替 ┌ 顶边框，用 └ 底边框确认分列
+        // Continuation column blocks use ├ instead of ┌ for the top border; the └ bottom border confirms the column split
         let bottom_count = rendered.matches('└').count();
 
         assert!(

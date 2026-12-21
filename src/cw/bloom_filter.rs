@@ -122,7 +122,7 @@ impl BloomFilter {
     ///
     /// // 10000 expected items, 1% false-positive rate
     /// let bf = BloomFilter::with_rate(10000, 0.01);
-    /// println!("位数：{}, 哈希函数数量：{}", bf.bit_count(), bf.hash_count());
+    /// println!("bits: {}, hash functions: {}", bf.bit_count(), bf.hash_count());
     /// ```
     ///
     /// # Formulas

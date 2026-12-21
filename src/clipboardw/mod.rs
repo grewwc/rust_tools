@@ -1,71 +1,71 @@
-//! # 剪贴板工具 (Clipboard Tools)
+//! # Clipboard utilities
 //!
-//! 本模块提供跨平台的剪贴板操作功能，支持文本、图片和二进制数据的读写。
+//! This module provides cross-platform clipboard operations, supporting reading and writing text, images, and binary data.
 //!
-//! ## 子模块概览
+//! ## Submodule overview
 //!
-//! - [`binary_content`] - 二进制剪贴板内容处理
-//! - [`image_content`] - 图片剪贴板内容处理
-//! - [`paste`] - 统一粘贴：一次读取剪贴板并按内容类型保存
-//! - [`string_content`] - 文本剪贴板内容处理
+//! - [`binary_content`] - binary clipboard content handling
+//! - [`image_content`] - image clipboard content handling
+//! - [`paste`] - unified paste: reads the clipboard once and saves by content type
+//! - [`string_content`] - text clipboard content handling
 //!
-//! ## 功能特性
+//! ## Features
 //!
-//! ### 本地剪贴板
+//! ### Local clipboard
 //!
-//! 使用 `arboard` crate 提供跨平台的本地剪贴板访问：
+//! Uses the `arboard` crate for cross-platform local clipboard access:
 //!
-//! - 文本读写
-//! - 图片读写
-//! - 二进制数据读写
+//! - text read/write
+//! - image read/write
+//! - binary data read/write
 //!
-//! ### 远程会话支持 (OSC52)
+//! ### Remote session support (OSC52)
 //!
-//! 在 SSH 会话中，通过 OSC52 转义序列实现剪贴板操作：
+//! In SSH sessions, clipboard operations use OSC52 escape sequences:
 //!
-//! - 自动检测 SSH 会话
-//! - 支持终端剪贴板查询
-//! - Base64 编码传输
+//! - automatically detects SSH sessions
+//! - supports terminal clipboard queries
+//! - Base64-encoded transfer
 //!
-//! ## 使用示例
+//! ## Usage examples
 //!
-//! ### 文本剪贴板操作
+//! ### Text clipboard operations
 //!
 //! ```rust,no_run
 //! use rust_tools::clipboardw::{get_clipboard_content, set_clipboard_content};
 //!
-//! // 读取剪贴板文本
+//! // read clipboard text
 //! let text = get_clipboard_content();
 //! println!("剪贴板内容：{}", text);
 //!
-//! // 写入剪贴板文本
+//! // write clipboard text
 //! set_clipboard_content("Hello, World!").expect("设置剪贴板失败");
 //! ```
 //!
-//! ### 文件操作
+//! ### File operations
 //!
 //! ```rust,no_run
 //! use rust_tools::clipboardw::{save_to_file, copy_from_file};
 //!
-//! // 保存剪贴板内容到文件
+//! // save clipboard content to a file
 //! save_to_file("output.txt").expect("保存失败");
 //!
-//! // 从文件复制内容到剪贴板
+//! // copy file content to the clipboard
 //! copy_from_file("input.txt").expect("复制失败");
 //! ```
 //!
-//! ## 注意事项
+//! ## Notes
 //!
-//! - 在 SSH 会话中会自动切换到 OSC52 模式
-//! - OSC52 需要终端支持
-//! - 某些终端可能需要配置才能启用 OSC52
+//! - automatically switches to OSC52 mode in SSH sessions
+//! - OSC52 requires terminal support
+//! - some terminals may need configuration to enable OSC52
 
 pub mod binary_content;
 pub mod image_content;
 pub mod paste;
 pub mod string_content;
 
-// 重新导出常用函数
+// Re-export commonly used functions
 pub use paste::paste_to_file;
 pub use string_content::{
     copy_from_file, get_clipboard_content, get_clipboard_raw_bytes_via_osc52, save_to_file,

@@ -176,8 +176,8 @@ impl SuspendedSessionStore {
         Ok(entries)
     }
 
-    /// 列出所有终端下挂起的 session（跨终端全局视图）。
-    /// 用于 `/proc` 等需要展示全局活跃 session 概览的命令。
+    /// Lists suspended sessions across all terminals (a global cross-terminal view).
+    /// Used by commands such as `/proc` that show a global overview of active sessions.
     pub(in crate::ai) fn list_all(&self) -> io::Result<Vec<SuspendedSessionEntry>> {
         let entries = match fs::read_dir(&self.root) {
             Ok(v) => v,

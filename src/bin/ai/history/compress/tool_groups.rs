@@ -19,10 +19,10 @@ use super::tool_overflow::{
     plan_noncompressible_tool_result_for_fold, stub_archive_display_path, tool_result_can_fold,
 };
 use super::{
-    COMPRESSED_TOOL_EVIDENCE_MARKER, PlannedArchiveWrite, RecentDialogue, content_sha256_hex,
-    is_archive_note_message, is_compressed_tool_evidence_note, is_context_checkpoint_marker,
-    is_persisted_reasoning_replay, is_side_note_message, is_summary_message,
-    keep_recent_user_turns_when_trimming, message_billable_chars, normalize_whitespace,
+    COMPRESSED_TOOL_EVIDENCE_MARKER, CharBudget, PlannedArchiveWrite, RecentDialogue,
+    content_sha256_hex, is_archive_note_message, is_compressed_tool_evidence_note,
+    is_context_checkpoint_marker, is_persisted_reasoning_replay, is_side_note_message,
+    is_summary_message, keep_recent_user_turns_when_trimming_with_budget, normalize_whitespace,
     value_to_string,
 };
 
@@ -119,9 +119,18 @@ impl ToolGroupFoldPlan {
 }
 
 pub(super) fn first_trim_candidate(messages: &[Message], budget: usize) -> Option<usize> {
-    let keep_recent_user_turns = keep_recent_user_turns_when_trimming(messages, budget);
+    first_trim_candidate_with_budget(messages, budget, CharBudget::Payload)
+}
+
+pub(super) fn first_trim_candidate_with_budget(
+    messages: &[Message],
+    budget: usize,
+    char_budget: CharBudget,
+) -> Option<usize> {
+    let keep_recent_user_turns =
+        keep_recent_user_turns_when_trimming_with_budget(messages, budget, char_budget);
     let protected_tail_start = retained_turn_start(messages, keep_recent_user_turns);
-    let dialogue = RecentDialogue::new(messages, budget);
+    let dialogue = RecentDialogue::new_with_budget(messages, budget, char_budget);
 
     // Skip head-protected system-like messages: the real system prompt, history
     // summaries, archive pointers, and checkpoints. Do not blanket-protect all
@@ -210,6 +219,7 @@ fn plan_tool_call_group_fold(
     group: &[usize],
     overflow_dir: Option<&Path>,
     session_calls: &SessionSnapshotCalls,
+    char_budget: CharBudget,
 ) -> Option<(Message, Vec<PlannedArchiveWrite>)> {
     if group.is_empty() {
         return None;
@@ -268,7 +278,7 @@ fn plan_tool_call_group_fold(
     }
     let original_chars = group
         .iter()
-        .map(|idx| message_billable_chars(&messages[*idx]))
+        .map(|idx| char_budget.message_chars(&messages[*idx]))
         .sum::<usize>();
 
     let mut archives = Vec::new();
@@ -314,17 +324,22 @@ fn plan_tool_call_group_fold(
     // Checkpoints use only the user-visible assistant body. Hidden
     // reasoning_content may be unverified intermediate inference and must not be
     // promoted to persisted fact during compression; when the body is empty,
-    // rebuild "completed tool activity" from the structured tool calls so the
-    // model does not assume those calls were never executed.
+    // rebuild tool activity from the structured calls. Completed wording requires
+    // a persisted result for every call.
     let assistant_content = match &assistant.content {
         Value::Null => String::new(),
         content => value_to_string(content),
     };
     let assistant_text = normalize_whitespace(assistant_content.trim());
+    let all_calls_answered = tool_calls.iter().all(|call| {
+        group.iter().skip(1).any(|idx| {
+            messages[*idx].tool_call_id.as_deref() == Some(call.id.as_str())
+        })
+    });
     let checkpoint = if !assistant_text.is_empty() {
         assistant_text
     } else {
-        reconstructed_tool_call_checkpoint(tool_calls)
+        reconstructed_tool_call_checkpoint(tool_calls, all_calls_answered)
     };
     lines.push(format!(
         "assistant_checkpoint: {}",
@@ -373,13 +388,17 @@ fn plan_tool_call_group_fold(
             omitted += 1;
             continue;
         }
-        let recall = tool_result_recall_text(
-            tc,
-            &result_text,
-            overflow_dir,
-            archive_file_path.is_some(),
-            &mut archives,
-        )?;
+        let recall = if result.is_none() {
+            "no tool result was persisted (interrupted or unanswered)".to_string()
+        } else {
+            tool_result_recall_text(
+                tc,
+                &result_text,
+                overflow_dir,
+                archive_file_path.is_some(),
+                &mut archives,
+            )?
+        };
         let invocation = tool_call_invocation_recall(tc);
         let target = tool_call_target_recall(tc);
         lines.push(format!(
@@ -425,7 +444,7 @@ fn plan_tool_call_group_fold(
     );
     // Account for all fields, including the note's provenance. Reject plans
     // that merely exchange a small group for larger recovery boilerplate.
-    if message_billable_chars(&note) >= original_chars {
+    if char_budget.message_chars(&note) >= original_chars {
         return None;
     }
     Some((note, archives))
@@ -435,7 +454,10 @@ fn parsed_tool_args(tool_call: &ToolCall) -> Option<Value> {
     serde_json::from_str::<Value>(&tool_call.function.arguments).ok()
 }
 
-fn reconstructed_tool_call_checkpoint(tool_calls: &[ToolCall]) -> String {
+fn reconstructed_tool_call_checkpoint(
+    tool_calls: &[ToolCall],
+    all_calls_answered: bool,
+) -> String {
     let mut calls = Vec::new();
     for tool_call in tool_calls.iter().take(4) {
         let target = tool_call_target_recall(tool_call);
@@ -446,8 +468,13 @@ fn reconstructed_tool_call_checkpoint(tool_calls: &[ToolCall]) -> String {
     if tool_calls.len() > 4 {
         calls.push(format!("... {} more tool calls", tool_calls.len() - 4));
     }
+    let activity = if all_calls_answered {
+        "reconstructed completed tool activity"
+    } else {
+        "reconstructed interrupted tool activity (not all tool calls have persisted results)"
+    };
     format!(
-        "no assistant narration was persisted; reconstructed completed tool activity: {}",
+        "no assistant narration was persisted; {activity}: {}",
         calls.join("; ")
     )
 }
@@ -965,7 +992,7 @@ fn recent_tool_result_groups_from<'a>(
 }
 
 /// Most recent tool groups as `(assistant anchor index, tool result indices)`,
-/// newest last, preserving group boundaries even for partial batches.
+/// newest first, preserving group boundaries even for partial batches.
 fn recent_tool_groups_with_anchors<'a>(
     messages: impl IntoIterator<Item = &'a Message>,
     keep_recent_groups: usize,
@@ -989,17 +1016,18 @@ fn recent_tool_groups_with_anchors<'a>(
         };
         let call_ids: FxHashSet<&str> = calls.iter().map(|call| call.id.as_str()).collect();
         let mut result_indices = Vec::new();
+        // Producers currently keep tool results adjacent to their assistant
+        // anchor. A non-tool message ends this span: later matching results
+        // would lose retention protection (or the whole group if the note comes
+        // first). If internal/side notes may be interleaved here, skip those
+        // notes explicitly without crossing a real protocol boundary.
         for (idx, message) in messages.iter().enumerate().skip(anchor + 1) {
-            if message.role == "assistant" && message.tool_calls.is_some() {
+            if message.role != "tool" {
                 break;
             }
-            if message.role == "tool"
-                && message
-                    .tool_call_id
-                    .as_deref()
-                    .is_some_and(|id| call_ids.contains(id))
-            {
-                result_indices.push(idx);
+            match message.tool_call_id.as_deref() {
+                Some(id) if call_ids.contains(id) => result_indices.push(idx),
+                _ => break,
             }
         }
         if !result_indices.is_empty() {
@@ -1170,6 +1198,22 @@ pub(super) fn plan_early_tool_groups(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &FxHashSet<String>,
 ) -> ToolGroupFoldPlan {
+    plan_early_tool_groups_with_budget(
+        messages,
+        keep_recent_groups,
+        overflow_dir,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    )
+}
+
+pub(super) fn plan_early_tool_groups_with_budget(
+    messages: &[Message],
+    keep_recent_groups: usize,
+    overflow_dir: Option<&Path>,
+    protected_tool_call_ids: &FxHashSet<String>,
+    char_budget: CharBudget,
+) -> ToolGroupFoldPlan {
     // Locate the start of every assistant(tool_calls) message as a tool group anchor.
     let group_anchors: Vec<usize> = messages
         .iter()
@@ -1186,14 +1230,28 @@ pub(super) fn plan_early_tool_groups(
     if group_anchors.len() <= keep_recent_groups {
         return ToolGroupFoldPlan::unchanged(messages);
     }
-    // Keep the most recent keep_recent_groups tool groups verbatim; fold earlier
-    // ones. When keep_recent_groups=0, fold all tool groups (fold_before_anchor
-    // takes the end of the messages) to avoid an out-of-bounds panic on
-    // group_anchors[len - 0].
+    // Count only answered groups toward retention, matching the protection used
+    // by result compression. Unanswered anchors before the boundary may still
+    // fold, but their checkpoints must not describe completed activity.
+    let answered_group_anchors: Vec<usize> =
+        recent_tool_groups_with_anchors(messages, messages.len())
+            .into_iter()
+            .rev()
+            .map(|(anchor, _)| anchor)
+            .collect();
+    if keep_recent_groups > 0 && answered_group_anchors.is_empty() {
+        return ToolGroupFoldPlan::unchanged(messages);
+    }
+    // When keep_recent_groups=0, fold all tool groups (fold_before_anchor takes
+    // the end of the messages). Otherwise stop at the oldest protected answered
+    // group; if fewer answers than the window exist, protect all of them.
     let fold_before_anchor = if keep_recent_groups == 0 {
         messages.len()
     } else {
-        group_anchors[group_anchors.len() - keep_recent_groups]
+        let boundary = answered_group_anchors
+            .len()
+            .saturating_sub(keep_recent_groups);
+        answered_group_anchors[boundary]
     };
 
     // Keep reads of pending patch targets verbatim so retries can reconstruct
@@ -1253,7 +1311,13 @@ pub(super) fn plan_early_tool_groups(
                 continue;
             }
             if let Some((stub, group_archives)) =
-                plan_tool_call_group_fold(messages, &group, overflow_dir, &session_calls)
+                plan_tool_call_group_fold(
+                    messages,
+                    &group,
+                    overflow_dir,
+                    &session_calls,
+                    char_budget,
+                )
             {
                 out.push(stub);
                 archives.extend(group_archives);

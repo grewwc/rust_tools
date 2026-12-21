@@ -37,12 +37,29 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
 ) -> bool {
+    truncate_mutable_messages_to_fit_with_budget(
+        messages,
+        max_chars,
+        overflow_dir,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_budget(
+    messages: &mut Vec<Message>,
+    max_chars: usize,
+    overflow_dir: Option<&Path>,
+    protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
+) -> bool {
     truncate_mutable_messages_to_fit_with_policy(
         messages,
         max_chars,
         overflow_dir,
         protected_tool_call_ids,
         true,
+        budget,
     )
 }
 
@@ -111,6 +128,7 @@ impl MessageFieldCounts {
             reasoning_chars: message
                 .reasoning_content
                 .as_deref()
+                .filter(|_| !has_runtime_message_metadata(message))
                 .map(|reasoning| reasoning.chars().count())
                 .unwrap_or_default(),
             reasoning_bytes: message.reasoning_content.as_deref().map(str::len),
@@ -180,8 +198,9 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
     allow_protected_fallback: bool,
+    budget: CharBudget,
 ) -> bool {
-    if max_chars == 0 || messages_total_chars(messages) <= max_chars {
+    if max_chars == 0 || budget.messages_chars(messages) <= max_chars {
         return true;
     }
 
@@ -189,8 +208,13 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
     // previews first under budget pressure; generic head+tail truncation must
     // never touch the minimal recovery protocol.
     minimize_overflow_stubs_for_hard_budget(messages);
-    minimize_truncated_previews_for_hard_budget(messages, overflow_dir, protected_tool_call_ids);
-    let mut total_chars = messages_total_chars(messages);
+    minimize_truncated_previews_for_hard_budget(
+        messages,
+        overflow_dir,
+        protected_tool_call_ids,
+        budget,
+    );
+    let mut total_chars = budget.messages_chars(messages);
     if total_chars <= max_chars {
         return true;
     }
@@ -203,7 +227,7 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
     // A candidate scan can run once per edited field; recounting the whole
     // history each time makes a large session quadratic in its own bytes.
     let mut counts = MessageFieldCounts::collect(messages);
-    let mut dialogue = RecentDialogue::new(messages, max_chars);
+    let mut dialogue = RecentDialogue::new_with_budget(messages, max_chars, budget);
     let session_calls = SessionSnapshotCalls::new(messages);
     for include_protected in [false, true] {
         if include_protected && !allow_protected_fallback {
@@ -241,7 +265,8 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
                         (index, MutableMessageField::Content, content_chars - 160),
                     );
                 }
-                if let Some(reasoning) = message.reasoning_content.as_deref()
+                if !has_runtime_message_metadata(message)
+                    && let Some(reasoning) = message.reasoning_content.as_deref()
                     && !is_persisted_reasoning_replay(reasoning)
                     && counts_entry.reasoning_chars > 160
                     && !blocked_fields.contains_key(&(index, MutableMessageField::Reasoning))
@@ -277,7 +302,7 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
                 break;
             };
             let reduce_by = excess.min(reducible).max(1);
-            let message_chars_before = message_billable_chars(&messages[message_index]);
+            let message_chars_before = budget.message_chars(&messages[message_index]);
             let session_call = session_calls.get(&messages[message_index]);
             let outcome = truncate_mutable_field_with_policy(
                 &mut messages[message_index],
@@ -332,15 +357,15 @@ pub(in crate::ai) fn truncate_mutable_messages_to_fit_with_policy(
                 minimize_truncated_preview_for_hard_budget(&mut messages[note_index]);
                 counts.insert(note_index, &messages[note_index]);
             }
-            let message_chars_after = message_billable_chars(&messages[shifted_message_index]);
+            let message_chars_after = budget.message_chars(&messages[shifted_message_index]);
             let previous_total = total_chars;
             total_chars -= message_chars_before;
             total_chars += message_chars_after;
             if let Some(note_index) = archive_note_index {
-                total_chars += message_billable_chars(&messages[note_index]);
+                total_chars += budget.message_chars(&messages[note_index]);
             }
             #[cfg(test)]
-            debug_assert_eq!(total_chars, messages_total_chars(messages));
+            debug_assert_eq!(total_chars, budget.messages_chars(messages));
             if total_chars >= previous_total {
                 // The first archive note can outweigh a minimal field cut. That is
                 // note overhead, not field no-progress: only retire the field when
@@ -373,12 +398,29 @@ pub(in crate::ai) fn truncate_unprotected_messages_to_fit(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
 ) -> bool {
+    truncate_unprotected_messages_to_fit_with_budget(
+        messages,
+        max_chars,
+        overflow_dir,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn truncate_unprotected_messages_to_fit_with_budget(
+    messages: &mut Vec<Message>,
+    max_chars: usize,
+    overflow_dir: Option<&Path>,
+    protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
+) -> bool {
     truncate_mutable_messages_to_fit_with_policy(
         messages,
         max_chars,
         overflow_dir,
         protected_tool_call_ids,
         false,
+        budget,
     )
 }
 
@@ -394,7 +436,12 @@ pub(in crate::ai) fn emergency_cap_messages_to_fit(
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
 ) -> bool {
     minimize_overflow_stubs_for_hard_budget(messages);
-    minimize_truncated_previews_for_hard_budget(messages, overflow_dir, protected_tool_call_ids);
+    minimize_truncated_previews_for_hard_budget(
+        messages,
+        overflow_dir,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    );
     let mut truncated_any = false;
     let dialogue = RecentDialogue::new(messages, max_chars);
     let session_calls = SessionSnapshotCalls::new(messages);
@@ -428,11 +475,12 @@ pub(in crate::ai) fn emergency_cap_messages_to_fit(
             )
             .truncated();
         }
-        if let Some(reasoning_chars) = message
-            .reasoning_content
-            .as_deref()
-            .filter(|reasoning| !is_persisted_reasoning_replay(reasoning))
-            .map(|reasoning| reasoning.chars().count())
+        if !has_runtime_message_metadata(message)
+            && let Some(reasoning_chars) = message
+                .reasoning_content
+                .as_deref()
+                .filter(|reasoning| !is_persisted_reasoning_replay(reasoning))
+                .map(|reasoning| reasoning.chars().count())
             && reasoning_chars > per_field_cap
         {
             truncated_any |= truncate_mutable_field(
@@ -493,6 +541,7 @@ pub(super) fn minimize_truncated_previews_for_hard_budget(
     messages: &mut Vec<Message>,
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
 ) {
     // Legacy argument pointers must stop presenting archived successful writes
     // as callable examples. Keep their original archive locator in the note.
@@ -501,6 +550,7 @@ pub(super) fn minimize_truncated_previews_for_hard_budget(
         overflow_dir,
         protected_tool_call_ids,
         SuccessfulWriteFoldMode::ArchivedOnly,
+        budget,
     );
     for message in messages.iter_mut() {
         minimize_truncated_preview_for_hard_budget(message);
@@ -936,6 +986,12 @@ fn truncate_mutable_field_with_policy(
             FieldTruncateOutcome::Truncated
         }
         MutableMessageField::Reasoning => {
+            // Runtime metadata is request scaffolding, not model reasoning.
+            // Truncating it would remove the origin marker used to strip it
+            // before provider serialization.
+            if has_runtime_message_metadata(message) {
+                return FieldTruncateOutcome::NoProgress;
+            }
             let Some(reasoning) = message.reasoning_content.as_deref() else {
                 return FieldTruncateOutcome::NoProgress;
             };
@@ -1084,11 +1140,26 @@ pub(in crate::ai) fn shrink_successful_write_arguments(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
 ) {
+    shrink_successful_write_arguments_with_budget(
+        messages,
+        overflow_dir,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    );
+}
+
+pub(in crate::ai) fn shrink_successful_write_arguments_with_budget(
+    messages: &mut Vec<Message>,
+    overflow_dir: Option<&Path>,
+    protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
+) {
     fold_successful_write_calls(
         messages,
         overflow_dir,
         protected_tool_call_ids,
         SuccessfulWriteFoldMode::All,
+        budget,
     );
 }
 
@@ -1109,6 +1180,7 @@ fn fold_successful_write_calls(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
     mode: SuccessfulWriteFoldMode,
+    budget: CharBudget,
 ) {
     let Some(overflow_dir) = overflow_dir else {
         // Without a durable archive, the original messages are the only truth.
@@ -1126,6 +1198,27 @@ fn fold_successful_write_calls(
             .collect();
     let archive_path = overflow_dir.join(OVERFLOW_HISTORY_FILENAME);
     let archive_path = archive_path.to_string_lossy();
+    let archive_note = Message {
+        role: ROLE_INTERNAL_NOTE.to_string(),
+        content: Value::String(build_overflow_placeholder(&archive_path)),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    };
+    let archive_note_already_present = messages.iter().any(|message| {
+        if !is_archive_note_message(message) {
+            return false;
+        }
+        let content = value_to_string(&message.content);
+        archive_note_file_path(&content) == Some(archive_path.as_ref())
+    });
+    // The first size-checked archive commit also inserts this pointer. Charge it
+    // once so a batch of folds neither omits nor multiplies the shared overhead.
+    let mut archive_note_chars_to_bill = if archive_note_already_present {
+        0
+    } else {
+        budget.message_chars(&archive_note)
+    };
     let mut replacements = FastMap::default();
     let mut removed_results = FastSet::default();
     for (assistant_index, assistant) in messages.iter().enumerate() {
@@ -1251,15 +1344,17 @@ fn fold_successful_write_calls(
         }
         let retained_chars = remaining_assistant
             .as_ref()
-            .map_or(0, message_billable_chars);
-        // Raw small writes must not grow into recovery boilerplate. Legacy
-        // pointers fold even when their safe note is larger: leaving a callable
-        // pointer example would perpetuate the invalid invocation pattern.
-        if candidates
+            .map_or(0, |message| budget.message_chars(message));
+        let requires_size_reduction = candidates
             .iter()
-            .any(|candidate| candidate.original_arguments_archive_path.is_none())
-            && message_billable_chars(&note) + retained_chars
-                >= messages_total_chars(&original_messages)
+            .any(|candidate| candidate.original_arguments_archive_path.is_none());
+        // Raw small writes must not grow into recovery boilerplate, including
+        // the first archive pointer. Legacy pointers fold even when their safe
+        // note is larger: leaving a callable pointer example would perpetuate
+        // the invalid invocation pattern.
+        if requires_size_reduction
+            && budget.message_chars(&note) + retained_chars + archive_note_chars_to_bill
+                >= budget.messages_chars(&original_messages)
         {
             continue;
         }
@@ -1267,6 +1362,9 @@ fn fold_successful_write_calls(
         // projection field. A failed append leaves every original message intact.
         if archive_messages_to_overflow(&original_messages, Some(overflow_dir)).is_none() {
             continue;
+        }
+        if requires_size_reduction {
+            archive_note_chars_to_bill = 0;
         }
         removed_results.extend(candidates.iter().map(|candidate| candidate.result_index));
         replacements.insert(assistant_index, (note, remaining_assistant));

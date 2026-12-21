@@ -28,6 +28,8 @@ use crate::ai::{
 };
 
 use super::super::types::{Message, ROLE_INTERNAL_NOTE, is_system_like_role, retained_turn_start};
+#[cfg(test)]
+use super::keep_recent_user_turns_when_trimming;
 use super::persisted::{
     ARCHIVE_DIRECTORY_PATH_PREFIX, ARCHIVE_FILE_PATH_PREFIX, archive_directory_path_from_line,
     archive_file_path_from_line,
@@ -36,12 +38,12 @@ use super::prune_authorization::referenced_task_ids;
 use super::text_utils::{keep_ends_by_chars, summarize_text, truncate_to_chars};
 use super::tool_groups::{recent_tool_group_message_indices, recent_tool_result_groups};
 use super::{
-    IMAGE_OVERFLOW_SPILL_MIN_CHARS, KEEP_RECENT_TOOL_GROUPS,
+    CharBudget, IMAGE_OVERFLOW_SPILL_MIN_CHARS, KEEP_RECENT_TOOL_GROUPS,
     KEEP_RECENT_USER_TURNS_WHEN_TRIMMING_MAX, KEEP_RECENT_USER_TURNS_WHEN_TRIMMING_MIN,
     KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS, PRESERVED_CONTENT_STUB_PREFIX,
     PRESERVED_IMAGE_OVERFLOW_DIR, PRESERVED_TOOL_OVERFLOW_DIR, PRESERVED_USER_OVERFLOW_DIR,
     PlannedArchiveWrite, RecentDialogue, SESSION_ASSET_ALIAS_DIRS, USER_OVERFLOW_SPILL_MIN_CHARS,
-    automatic_summary_body, content_sha256_hex, keep_recent_user_turns_when_trimming,
+    automatic_summary_body, content_sha256_hex, keep_recent_user_turns_when_trimming_with_budget,
     message_contains_image, normalize_whitespace, redact_images_except_last,
     strip_nested_prior_summary_prefixes, tool_message_indices, value_to_string,
 };
@@ -526,6 +528,7 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
                     preserved_tool_overflow_path_in_arguments(tool_name, args, dir, cwd, &text)
                 })
         });
+        let wrote_new_archive = existing_asset_path.is_none();
         let archived = existing_asset_path.or_else(|| {
             overflow_dir.and_then(|dir| {
                 write_preserved_tool_overflow_file(dir, tool_call_id, tool_name, &text)
@@ -534,34 +537,26 @@ pub(in crate::ai) fn cap_oversized_tool_results_for_context(
         let snapshot = session_calls
             .get(&messages[idx])
             .and_then(|call| call.snapshot(&text));
+        // A failed or ineligible archive write must retain the raw result. A
+        // preview without an archive locator would otherwise discard the only
+        // request-side copy of evidence that canonical history cannot restore
+        // to this projection.
+        let Some(path) = archived else { continue };
         let replacement = if let Some(snapshot) = snapshot {
-            let Some(path) = archived else { continue };
             build_session_snapshot_pointer(&path, &snapshot)
         } else {
-            archived
-            .map(|path| {
-                build_preserved_tool_overflow_stub(&path, tool_name, &text, &recall_lines)
-            })
-            .unwrap_or_else(|| {
-                let mut stub = format!(
-                    "{PRESERVED_TOOL_OVERFLOW_STUB_PREFIX}\n\
-                     Output for tool `{tool_name}` exceeded the absolute request-context cap, but the session asset could not be written. Canonical history still retains the raw result."
-                );
-                for line in &recall_lines {
-                    stub.push('\n');
-                    stub.push_str(line);
-                }
-                for line in task_evidence_recall_lines(tool_name, &text) {
-                    if !recall_lines.contains(&line) {
-                        stub.push('\n');
-                        stub.push_str(&line);
-                    }
-                }
-                stub.push('\n');
-                stub.push_str(&build_overflow_content_preview(&text));
-                stub
-            })
+            build_preserved_tool_overflow_stub(&path, tool_name, &text, &recall_lines)
         };
+        // Spilling must strictly free space. Keep the original when the
+        // generated pointer or preview would be no smaller than its payload.
+        // A reused asset may back another message's stub, so only remove an
+        // archive written speculatively for this rejected replacement.
+        if replacement.chars().count() >= text.chars().count() {
+            if wrote_new_archive {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
         messages[idx].content = Value::String(replacement);
         capped += 1;
     }
@@ -829,7 +824,9 @@ pub(super) fn spill_protected_precision_to_fit(
 
 /// Measure raw string or text-array payload size without allocating a `String`.
 /// Text fields are counted before whitespace normalization; rendered separators
-/// and attachment markers from `value_to_string` are excluded.
+/// and attachment markers from `value_to_string` are excluded. Other values use
+/// the same compact JSON rendering as `value_to_string`, streamed into a counter
+/// so imported object-shaped tool results cannot bypass the cap.
 fn content_char_len(content: &Value) -> usize {
     if let Some(s) = content.as_str() {
         return s.chars().count();
@@ -847,7 +844,30 @@ fn content_char_len(content: &Value) -> usize {
         }
         return total;
     }
-    0
+
+    struct CharCounter(usize);
+    impl std::io::Write for CharCounter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            // serde_json emits valid UTF-8; count leading bytes rather than
+            // allocating a serialized copy or counting UTF-8 bytes as chars.
+            self.0 = self.0.saturating_add(
+                bytes
+                    .iter()
+                    .filter(|byte| **byte & 0b1100_0000 != 0b1000_0000)
+                    .count(),
+            );
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = CharCounter(0);
+    serde_json::to_writer(&mut counter, content)
+        .expect("serializing a JSON value into a character counter cannot fail");
+    counter.0
 }
 
 pub(super) fn build_tool_call_name_index(messages: &[Message]) -> FxHashMap<String, String> {
@@ -2219,10 +2239,15 @@ pub(in crate::ai) fn normalize_preserved_message_stubs_for_model(messages: &mut 
     }
 }
 
-fn first_preserved_content_spill_candidate(messages: &[Message], budget: usize) -> Option<usize> {
-    let keep_recent_user_turns = keep_recent_user_turns_when_trimming(messages, budget);
+fn first_preserved_content_spill_candidate(
+    messages: &[Message],
+    budget: usize,
+    char_budget: CharBudget,
+) -> Option<usize> {
+    let keep_recent_user_turns =
+        keep_recent_user_turns_when_trimming_with_budget(messages, budget, char_budget);
     let protected_tail_start = retained_turn_start(messages, keep_recent_user_turns);
-    let dialogue = RecentDialogue::new(messages, budget);
+    let dialogue = RecentDialogue::new_with_budget(messages, budget, char_budget);
     messages[..protected_tail_start]
         .iter()
         .enumerate()
@@ -2281,15 +2306,15 @@ struct PreservedContentSpillCursor {
 }
 
 impl PreservedContentSpillCursor {
-    fn new(messages: &[Message]) -> Self {
+    fn new(messages: &[Message], char_budget: CharBudget) -> Self {
         let mut windows =
             [PreservedTailWindow::default(); KEEP_RECENT_USER_TURNS_WHEN_TRIMMING_MAX];
         let mut total_chars = 0;
         let mut user_turns = 0;
         // One reverse walk collects both the full total and each possible tail
-        // total, counting the same fields as messages_total_chars exactly once.
+        // total, counting the same fields as the selected char budget exactly once.
         for (idx, message) in messages.iter().enumerate().rev() {
-            total_chars += super::message_billable_chars(message);
+            total_chars += char_budget.message_chars(message);
             if message.role == "user" && !super::is_runtime_synthetic_user_message(message) {
                 user_turns += 1;
                 if let Some(window) = windows.get_mut(user_turns - 1) {
@@ -2499,10 +2524,25 @@ pub(super) fn try_spill_preserved_message_to_stub(
     overflow_dir: &Path,
     budget: usize,
 ) -> bool {
-    let Some(idx) = first_preserved_content_spill_candidate(messages, budget) else {
+    try_spill_preserved_message_to_stub_with_budget(
+        messages,
+        overflow_dir,
+        budget,
+        CharBudget::Payload,
+    )
+}
+
+pub(super) fn try_spill_preserved_message_to_stub_with_budget(
+    messages: &mut [Message],
+    overflow_dir: &Path,
+    budget: usize,
+    char_budget: CharBudget,
+) -> bool {
+    let Some(idx) = first_preserved_content_spill_candidate(messages, budget, char_budget) else {
         return false;
     };
-    let preserve_user_text = RecentDialogue::new(messages, budget).contains(idx);
+    let preserve_user_text =
+        RecentDialogue::new_with_budget(messages, budget, char_budget).contains(idx);
     spill_preserved_message_to_stub_at(messages, overflow_dir, idx, preserve_user_text)
 }
 
@@ -2559,20 +2599,30 @@ pub(super) fn spill_oversized_preserved_messages(
     overflow_dir: &Path,
     budget: usize,
 ) {
-    let dialogue = RecentDialogue::new(messages, budget);
+    spill_oversized_preserved_messages_with_budget(
+        messages,
+        overflow_dir,
+        budget,
+        CharBudget::Payload,
+    )
+}
+
+pub(super) fn spill_oversized_preserved_messages_with_budget(
+    messages: &mut [Message],
+    overflow_dir: &Path,
+    budget: usize,
+    char_budget: CharBudget,
+) {
+    let dialogue = RecentDialogue::new_with_budget(messages, budget, char_budget);
     age_out_preserved_image_payloads(messages, &dialogue, overflow_dir);
-    let mut cursor = PreservedContentSpillCursor::new(messages);
+    let mut cursor = PreservedContentSpillCursor::new(messages, char_budget);
     while let Some(idx) = cursor.next_candidate(messages, budget, &dialogue) {
-        let before_chars = super::message_billable_chars(&messages[idx]);
+        let before_chars = char_budget.message_chars(&messages[idx]);
         if !spill_preserved_message_to_stub_at(messages, overflow_dir, idx, dialogue.contains(idx))
         {
             break;
         }
-        cursor.record_replacement(
-            idx,
-            before_chars,
-            super::message_billable_chars(&messages[idx]),
-        );
+        cursor.record_replacement(idx, before_chars, char_budget.message_chars(&messages[idx]));
         // Every examined prefix message is now either an unchanged ineligible
         // message or a recognized stub. Restarting at zero cannot select it.
     }

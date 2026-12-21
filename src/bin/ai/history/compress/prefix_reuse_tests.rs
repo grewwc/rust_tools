@@ -507,3 +507,47 @@ fn prefix_reuse_projection_matches_full_pipeline_key_and_admission_fallbacks() {
     let actual = cached_compress(input, MAX_CHARS, KEEP_LAST, SUMMARY_CHARS, None, &cache);
     assert_same_projection(&actual, &full);
 }
+
+#[test]
+fn prefix_reuse_admits_projection_whose_editable_chars_fit_budget() {
+    let marker = encode_encrypted_reasoning_replay_state(
+        "fixture-model",
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_prefix_reuse_budget",
+            "encrypted_content": "x".repeat(4_000),
+        })],
+    );
+    let mut call = assistant_call("replay-read");
+    call.reasoning_content = Some(marker);
+    let mut result = tool_result("replay-read");
+    result.content = Value::String("editable tool evidence".into());
+    let messages = vec![
+        message("user", "Read the file."),
+        call,
+        result,
+    ];
+    let budget = 1_000;
+    assert!(messages_history_budget_chars(&messages) < budget);
+    assert!(messages_total_chars(&messages) > budget);
+
+    let cache = Mutex::new(PrefixReuseCache::default());
+    let outcome = cached_compress(
+        messages.clone(),
+        budget,
+        KEEP_LAST,
+        SUMMARY_CHARS,
+        None,
+        &cache,
+    );
+    assert_eq!(outcome.status, ContextCompressionStatus::Complete);
+    assert!(outcome.budget_met(), "{outcome:?}");
+    assert!(outcome.after_chars > budget);
+
+    let key = PrefixReuseKey::new(budget, KEEP_LAST, SUMMARY_CHARS, None, None);
+    assert_eq!(
+        cache.lock().unwrap().try_reuse(&messages, &key),
+        Some(messages_total_chars(&messages))
+    );
+}

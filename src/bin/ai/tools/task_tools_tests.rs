@@ -4074,9 +4074,9 @@ fn outstanding_task_anchor_lists_ids_and_required_follow_up() {
 
 #[test]
 fn subagent_progress_update_never_wakes_parked_parent() {
-    // 回归 agent-team fan-out 卡死：进度事件曾用 wake_process 把已 park 的父代理拨回
-    // Ready，逼它每 15s 跑一整轮模型只为再 park 一次（前台忙等自旋）。修复后进度
-    // 事件只刷新状态行，绝不改变父代理调度态。
+    // Regression for the agent-team fan-out hang: progress events used wake_process to nudge an already parked parent agent back
+    // to Ready, forcing it to run a whole model round every 15s just to park again (foreground busy-wait spin). After the fix, progress
+    // events only refresh the status line and never change the parent agent's scheduling state.
     let _env_guard = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -4133,7 +4133,7 @@ fn subagent_progress_update_never_wakes_parked_parent() {
         },
     );
 
-    // 首次进度事件（未节流，一定 notify）：修复后只应刷新状态行，不得动 owner。
+    // First progress event (not throttled, always notifies): after the fix it should only refresh the status line, never touch owner.
     record_subagent_progress_update(
         &task_id,
         &progress_snapshot(1, 5, "calling model"),
@@ -4172,9 +4172,9 @@ fn subagent_progress_update_never_wakes_parked_parent() {
 
 #[test]
 fn wake_expired_task_waits_reaps_orphaned_state_when_owner_gone() {
-    // 回归「expired 未回收」缺口：owner 已终止但 wait state 仍在，此前 wake_process
-    // 落空、状态以 expired=true 永久滞留（内存泄漏 + 再无清理路径）。修复后 waker
-    // 检测到 owner 已不存在/终止即删除该孤儿状态，自愈。
+    // Regression for the "expired but not reclaimed" gap: owner terminated while the wait state remained; wake_process previously
+    // missed and the state lingered forever with expired=true (memory leak + no cleanup path). After the fix, the waker
+    // detects that owner is gone/terminated and deletes the orphan state, self-healing.
     let _env_guard = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
@@ -4185,8 +4185,8 @@ fn wake_expired_task_waits_reaps_orphaned_state_when_owner_gone() {
     let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
     let (supervisor_pid, owner_pid, child_pid, channel, futex) = {
         let mut os = app.os.lock().unwrap();
-        // supervisor 作为 foreground root，owner 挂在它下面——这样 supervisor 可以
-        // 合法终止 owner（kill_process 只允许终止自己的后代），模拟父代理异常退出。
+        // supervisor is the foreground root with owner under it -- so supervisor can
+        // legitimately terminate owner (kill_process only allows terminating your own descendants), simulating an abnormal exit of the parent agent.
         let supervisor_pid =
             os.begin_foreground("supervisor".to_string(), "goal".to_string(), 10, 8, None);
         let owner_pid = os
@@ -4213,7 +4213,7 @@ fn wake_expired_task_waits_reaps_orphaned_state_when_owner_gone() {
             .unwrap();
         let channel = os.channel_create(Some(child_pid), 1, "pending-result".to_string());
         let futex = os.futex_create(0, "pending-complete".to_string());
-        // execute_task_wait 按 current pid 记账 owner；切到 owner 建立 wait state。
+        // execute_task_wait records owner by current pid; switch to owner to establish the wait state.
         os.set_current_pid(Some(owner_pid));
         (supervisor_pid, owner_pid, child_pid, channel.raw(), futex)
     };
@@ -4242,7 +4242,7 @@ fn wake_expired_task_waits_reaps_orphaned_state_when_owner_gone() {
         },
     );
 
-    // 建立一条 parked wait state，然后强制过期。
+    // Establish a parked wait state, then force it to expire.
     let parked = crate::ai::driver::runtime_ctx::TURN_IDENTITY
         .sync_scope((app.session_id.clone(), 0usize), || {
             execute_task_wait(&serde_json::json!({
@@ -4257,8 +4257,8 @@ fn wake_expired_task_waits_reaps_orphaned_state_when_owner_gone() {
         "parked task_wait must record a wait state"
     );
 
-    // owner 终止：模拟父代理在 park 后异常退出，留下孤儿 wait state。
-    // kill_process 只允许终止自己的后代，故从 supervisor（owner 的父）发起终止。
+    // owner terminates: simulate the parent agent exiting abnormally after parking, leaving an orphan wait state.
+    // kill_process only allows terminating your own descendants, so terminate from supervisor (owner's parent).
     {
         let mut os = app.os.lock().unwrap();
         os.set_current_pid(Some(supervisor_pid));

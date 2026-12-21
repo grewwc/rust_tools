@@ -73,8 +73,8 @@ pub(super) fn resolve_background_subagent_context(
     initialize_history: bool,
 ) -> Result<(PathBuf, Arc<Vec<SkillManifest>>), String> {
     let is_task_subagent = task_id.is_some();
-    // 是否首次派发由 Process.history_file 决定，不能由 mailbox 推断：SIGCONT 唤醒
-    // 不会写 mailbox，但仍必须复用 child 库，避免覆盖此前的执行历史。
+    // Whether this is the first dispatch is decided by Process.history_file, not inferred from the mailbox: a SIGCONT wake
+    // does not write to the mailbox, but the child library must still be reused to avoid overwriting earlier execution history.
     crate::ai::history::prepare_subagent_history(
         original_history_file,
         &history_path,

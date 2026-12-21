@@ -54,6 +54,8 @@ pub(in crate::ai) use checkpoint::{
     is_reserved_checkpoint_name,
 };
 #[allow(unused_imports)]
+pub(in crate::ai) use compress::messages_history_budget_chars_pub;
+#[allow(unused_imports)]
 pub(in crate::ai) use compress::value_to_string;
 #[allow(unused_imports)]
 pub(in crate::ai) use compress::{
@@ -634,10 +636,12 @@ pub(in crate::ai) fn build_context_history_with_snapshot_basis(
     cwd: Option<&Path>,
 ) -> Result<(ContextCompressionOutcome, Option<ContextSnapshotBasis>), Box<dyn std::error::Error>> {
     let projection_fingerprint = context_projection_fingerprint(
+        history_count,
         history_max_chars,
         history_keep_last,
         history_summary_max_chars,
         overflow_dir.as_deref(),
+        cwd,
     );
     let cache_key = context_history_cache_key(
         history_file,
@@ -787,10 +791,12 @@ pub(in crate::ai) fn persist_context_snapshot_from_basis(
 /// canonical messages so lossy context produced by an old budget or old
 /// compression algorithm is not reused.
 fn context_projection_fingerprint(
+    history_count: usize,
     history_max_chars: usize,
     history_keep_last: usize,
     history_summary_max_chars: usize,
     overflow_dir: Option<&Path>,
+    cwd: Option<&Path>,
 ) -> String {
     // Snapshots persist the materialized projection, so any strategy change that
     // alters generated projections requires a version bump: mismatched fingerprints
@@ -889,13 +895,16 @@ fn context_projection_fingerprint(
     // v51: restore legacy official DeepSeek tool reasoning after SQLite upgrades.
     // v52: discard inferred DeepSeek routes and rebuild eligible tool reasoning.
     // v53: keep recorded routes independent of registry policy and defer tool reasoning billing.
-    const PROJECTION_VERSION: u8 = 53;
-    projection_cache_key(
+    // v54: history-budget compression and preservation exclude persisted reasoning replay.
+    const PROJECTION_VERSION: u8 = 54;
+    projection_policy_cache_key(
         PROJECTION_VERSION,
+        history_count,
         history_max_chars,
         history_keep_last,
         history_summary_max_chars,
         overflow_dir,
+        cwd,
     )
 }
 
@@ -903,6 +912,43 @@ fn context_projection_fingerprint(
 /// the key: any strategy change that alters generated projections (see the `vN`
 /// notes in `context_projection_fingerprint`) must bump `PROJECTION_VERSION` so
 /// older snapshots fail the fingerprint lookup instead of being reused.
+fn projection_policy_cache_key(
+    version: u8,
+    history_count: usize,
+    history_max_chars: usize,
+    history_keep_last: usize,
+    history_summary_max_chars: usize,
+    overflow_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> String {
+    let keep_last = if history_count == 0 {
+        history_keep_last
+    } else {
+        history_count
+    };
+    let overflow_dir = projection_policy_path_key(overflow_dir);
+    let cwd = projection_policy_path_key(cwd);
+    format!(
+        "v{version}|count={history_count}|max={history_max_chars}|keep={keep_last}|summary={history_summary_max_chars}|assets={overflow_dir}|cwd={cwd}"
+    )
+}
+
+/// Encode optional paths without lossy UTF-8 conversion or delimiter ambiguity.
+fn projection_policy_path_key(path: Option<&Path>) -> String {
+    let Some(path) = path else {
+        return "none".to_string();
+    };
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut encoded = format!("some:{}:", bytes.len());
+    use std::fmt::Write as _;
+    for byte in bytes {
+        write!(encoded, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    encoded
+}
+
+/// Historical key format used by version-pin and old-snapshot rebuild tests.
+#[cfg(test)]
 fn projection_cache_key(
     version: u8,
     history_max_chars: usize,
@@ -1052,7 +1098,7 @@ pub(crate) async fn compact_session_history_manually_with_app(
     app: &App,
     cwd: Option<&Path>,
 ) -> Result<ManualCompactionOutcome, Box<dyn std::error::Error>> {
-    compact_session_history_manually_with(app, |messages| async move {
+    compact_session_history_manually_with(app, cwd, |messages| async move {
         // Manual compaction summarizes older dialogue, without forcing the hard
         // budget backstop to shrink protected content just to meet a made-up cap.
         let target = messages_total_chars_pub(&messages);
@@ -1072,6 +1118,7 @@ pub(crate) async fn compact_session_history_manually_with_app(
 
 async fn compact_session_history_manually_with<F, Fut>(
     app: &App,
+    cwd: Option<&Path>,
     compressor: F,
 ) -> Result<ManualCompactionOutcome, Box<dyn std::error::Error>>
 where
@@ -1091,10 +1138,12 @@ where
     let overflow_dir =
         SessionStore::new(app.config.history_file.as_path()).session_assets_dir(&app.session_id);
     let fingerprint = context_projection_fingerprint(
+        0,
         app.config.history_max_chars,
         app.config.history_keep_last,
         app.config.history_summary_max_chars,
         Some(&overflow_dir),
+        cwd,
     );
     let context = read_context_history_sqlite_with_retry(history_file, &fingerprint).await?;
     let before_chars = messages_total_chars_pub(&context.messages);
@@ -1166,10 +1215,12 @@ async fn compact_session_history_with_app_inner(
     let store = SessionStore::new(app.config.history_file.as_path());
     let overflow_dir = store.session_assets_dir(&app.session_id);
     let projection_fingerprint = context_projection_fingerprint(
+        0,
         app.config.history_max_chars,
         app.config.history_keep_last,
         app.config.history_summary_max_chars,
         Some(&overflow_dir),
+        cwd,
     );
     let compression_policy = compress::PrefixCertificatePolicy::new(
         app.config.history_max_chars,
@@ -1219,8 +1270,8 @@ async fn compact_session_history_with_app_inner(
     }
 
     let original_chars = messages_total_chars_pub(&messages);
-    let exceeds_context_budget =
-        app.config.history_max_chars > 0 && original_chars > app.config.history_max_chars;
+    let exceeds_context_budget = app.config.history_max_chars > 0
+        && messages_history_budget_chars_pub(&messages) > app.config.history_max_chars;
     let exceeds_tool_evidence_budget =
         compress::compressed_tool_evidence_exceeds_inline_budget(&messages);
     if !exceeds_context_budget && !exceeds_tool_evidence_budget {
@@ -1372,7 +1423,7 @@ mod tests {
             rebuilt.messages, original,
             "the new fingerprint must rebuild a v30 projection that dropped the marker"
         );
-        let fingerprint = context_projection_fingerprint(100_000, 8, 2_000, None);
+        let fingerprint = context_projection_fingerprint(0, 100_000, 8, 2_000, None, None);
         let current = sqlite::read_context_history_sqlite(&history_file, &fingerprint).unwrap();
         assert!(
             sqlite::write_context_snapshot_sqlite(
@@ -1684,8 +1735,16 @@ mod tests {
         let v46_key = projection_cache_key(46, params.0, params.1, params.2, params.3);
         let v47_key = projection_cache_key(47, params.0, params.1, params.2, params.3);
         // Pin the live version so projection strategy changes invalidate older snapshots.
-        let live = context_projection_fingerprint(params.0, params.1, params.2, params.3);
+        let live = context_projection_fingerprint(0, params.0, params.1, params.2, params.3, None);
         assert_eq!(
+            live,
+            projection_policy_cache_key(54, 0, params.0, params.1, params.2, params.3, None)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(53, params.0, params.1, params.2, params.3)
+        );
+        assert_ne!(
             live,
             projection_cache_key(52, params.0, params.1, params.2, params.3)
         );
@@ -1758,6 +1817,87 @@ mod tests {
     }
 
     #[test]
+    fn projection_fingerprint_binds_history_count_effective_keep_last_and_cwd() {
+        let assets = Path::new("/sessions/example/archives");
+        let cwd = Path::new("/work/one");
+        let base = context_projection_fingerprint(0, 8_000, 3, 4_000, Some(assets), Some(cwd));
+        let explicit_count =
+            context_projection_fingerprint(3, 8_000, 2, 4_000, Some(assets), Some(cwd));
+        assert_ne!(
+            base, explicit_count,
+            "the raw count matters even when both policies have effective keep_last = 3"
+        );
+        assert_ne!(
+            base,
+            context_projection_fingerprint(0, 8_000, 4, 4_000, Some(assets), Some(cwd)),
+            "effective keep_last must be part of snapshot freshness"
+        );
+        assert_ne!(
+            base,
+            context_projection_fingerprint(
+                0,
+                8_000,
+                3,
+                4_000,
+                Some(assets),
+                Some(Path::new("/work/two")),
+            ),
+            "cwd-dependent projection steps must not reuse another directory's snapshot"
+        );
+        assert_eq!(
+            explicit_count,
+            context_projection_fingerprint(3, 8_000, 99, 4_000, Some(assets), Some(cwd)),
+            "an explicit count overrides the configured keep_last value"
+        );
+    }
+
+    #[test]
+    fn projection_policy_cache_key_separates_path_delimiters_and_empty_options() {
+        let key = |assets: Option<&Path>, cwd: Option<&Path>| {
+            projection_policy_cache_key(54, 0, 8_000, 3, 4_000, assets, cwd)
+        };
+        assert_ne!(
+            key(Some(Path::new("/a")), Some(Path::new("/b|cwd=/c"))),
+            key(Some(Path::new("/a|cwd=/b")), Some(Path::new("/c"))),
+            "path delimiters must not change the meaning of the surrounding fields"
+        );
+        assert_ne!(
+            key(None, Some(Path::new("/work"))),
+            key(Some(Path::new("")), Some(Path::new("/work"))),
+            "an absent assets path must differ from an empty assets path"
+        );
+        assert_ne!(
+            key(Some(Path::new("/assets")), None),
+            key(Some(Path::new("/assets")), Some(Path::new(""))),
+            "an absent cwd must differ from an empty cwd"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn projection_policy_cache_key_preserves_non_utf8_path_bytes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let first = PathBuf::from(OsStr::from_bytes(b"/tmp/projection-\xff"));
+        let second = PathBuf::from(OsStr::from_bytes(b"/tmp/projection-\xfe"));
+        assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+        let key = |assets: Option<&Path>, cwd: Option<&Path>| {
+            projection_policy_cache_key(54, 0, 8_000, 3, 4_000, assets, cwd)
+        };
+        assert_ne!(
+            key(Some(&first), None),
+            key(Some(&second), None),
+            "distinct assets bytes must not collapse through lossy UTF-8 conversion"
+        );
+        assert_ne!(
+            key(None, Some(&first)),
+            key(None, Some(&second)),
+            "distinct cwd bytes must not collapse through lossy UTF-8 conversion"
+        );
+    }
+
+    #[test]
     fn persisted_v45_projection_rebuilds_deepseek_answer_reasoning() {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
@@ -1796,7 +1936,8 @@ mod tests {
         assert!(stale.snapshot_is_current);
         assert_eq!(stale.messages, messages);
 
-        let fingerprint = context_projection_fingerprint(max_chars, keep_last, summary_chars, None);
+        let fingerprint =
+            context_projection_fingerprint(0, max_chars, keep_last, summary_chars, None, None);
         let preflight_fits = || {
             sqlite::context_projection_within_compaction_limits_sqlite(
                 &history_file,
@@ -1923,7 +2064,8 @@ mod tests {
                 .starts_with(compress::PERSISTED_ANSWER_REASONING_REPLAY_PREFIX)
         );
 
-        let fingerprint = context_projection_fingerprint(max_chars, keep_last, summary_chars, None);
+        let fingerprint =
+            context_projection_fingerprint(0, max_chars, keep_last, summary_chars, None, None);
         let preflight_fits = || {
             sqlite::context_projection_within_compaction_limits_sqlite(
                 &history_file,
@@ -2074,8 +2216,14 @@ mod tests {
                 persist_context_snapshot_from_basis(&db, &rebuilt.messages, &basis.unwrap())
                     .unwrap()
             );
-            let fingerprint =
-                context_projection_fingerprint(max_chars, keep_last, summary_chars, Some(&assets));
+            let fingerprint = context_projection_fingerprint(
+                0,
+                max_chars,
+                keep_last,
+                summary_chars,
+                Some(&assets),
+                None,
+            );
             let stored = sqlite::read_context_history_sqlite(&db, &fingerprint).unwrap();
             assert!(stored.snapshot_is_current);
             assert_eq!(stored.messages, rebuilt.messages);
@@ -2173,7 +2321,8 @@ mod tests {
             assert!(old.snapshot_is_current);
             assert_eq!(old.messages, old_projection);
 
-            let fingerprint = context_projection_fingerprint(0, 8, 2_000, Some(&overflow_dir));
+            let fingerprint =
+                context_projection_fingerprint(0, 0, 8, 2_000, Some(&overflow_dir), None);
             assert_ne!(fingerprint, old_fingerprint);
             let rejected =
                 sqlite::read_context_history_sqlite(&history_file, &fingerprint).unwrap();
@@ -2464,10 +2613,12 @@ mod tests {
         let (mut app, messages, overflow_dir) = boundary_compaction_fixture("context-preflight");
         app.config.history_max_chars = 0;
         let fingerprint = context_projection_fingerprint(
+            0,
             app.config.history_max_chars,
             app.config.history_keep_last,
             app.config.history_summary_max_chars,
             Some(&overflow_dir),
+            None,
         );
         let initial =
             read_context_history_sqlite_with_retry(&app.session_history_file, &fingerprint)
@@ -2595,10 +2746,12 @@ mod tests {
         let (mut app, messages, overflow_dir) = boundary_compaction_fixture("replay-preflight");
         app.config.history_max_chars = 0;
         let fingerprint = context_projection_fingerprint(
+            0,
             app.config.history_max_chars,
             app.config.history_keep_last,
             app.config.history_summary_max_chars,
             Some(&overflow_dir),
+            None,
         );
         let initial =
             read_context_history_sqlite_with_retry(&app.session_history_file, &fingerprint)
@@ -2705,7 +2858,8 @@ mod tests {
         let _guard = crate::ai::test_support::ENV_LOCK.lock().unwrap();
         let (mut app, messages, overflow_dir) = boundary_compaction_fixture("manual-compact");
         app.config.history_max_chars = usize::MAX;
-        let fingerprint = context_projection_fingerprint(usize::MAX, 1, 4_000, Some(&overflow_dir));
+        let fingerprint =
+            context_projection_fingerprint(0, usize::MAX, 1, 4_000, Some(&overflow_dir), None);
         let before =
             read_context_history_sqlite_with_retry(&app.session_history_file, &fingerprint)
                 .await
@@ -2759,7 +2913,7 @@ mod tests {
         );
         let mut appended = messages.last().unwrap().clone();
         appended.content = serde_json::json!("appended during manual compaction");
-        let result = compact_session_history_manually_with(&app, |input| async {
+        let result = compact_session_history_manually_with(&app, None, |input| async {
             // Manual compaction must read the persisted snapshot, not canonical
             // messages or the already-transformed request cache.
             assert_eq!(input, snapshot);
@@ -2816,7 +2970,7 @@ mod tests {
         let (app, messages, overflow_dir) = boundary_compaction_fixture("manual-archive-fail");
         std::fs::create_dir_all(overflow_dir.parent().unwrap()).unwrap();
         std::fs::write(&overflow_dir, "not a directory").unwrap();
-        let result = compact_session_history_manually_with(&app, |input| async {
+        let result = compact_session_history_manually_with(&app, None, |input| async {
             let outcome = compress::compress_messages_for_context_with_outcome(
                 input,
                 1,
@@ -2840,7 +2994,7 @@ mod tests {
             build_message_arr(usize::MAX, &app.session_history_file).unwrap(),
             messages
         );
-        let fingerprint = context_projection_fingerprint(1, 1, 4_000, Some(&overflow_dir));
+        let fingerprint = context_projection_fingerprint(0, 1, 1, 4_000, Some(&overflow_dir), None);
         let context =
             read_context_history_sqlite_with_retry(&app.session_history_file, &fingerprint)
                 .await
@@ -2856,7 +3010,7 @@ mod tests {
     #[tokio::test]
     async fn compact_session_history_persists_projection_with_unmet_budget() {
         let (app, messages, overflow_dir) = boundary_compaction_fixture("context-boundary-unmet");
-        let fingerprint = context_projection_fingerprint(1, 1, 4_000, Some(&overflow_dir));
+        let fingerprint = context_projection_fingerprint(0, 1, 1, 4_000, Some(&overflow_dir), None);
         let before =
             read_context_history_sqlite_with_retry(&app.session_history_file, &fingerprint)
                 .await
@@ -2982,7 +3136,8 @@ mod tests {
         );
 
         compact_session_history_with_app(&app, None).await.unwrap();
-        let fingerprint = context_projection_fingerprint(12_000, keep_last, 0, Some(&assets));
+        let fingerprint =
+            context_projection_fingerprint(0, 12_000, keep_last, 0, Some(&assets), None);
         let stored =
             sqlite::read_context_history_sqlite(&app.session_history_file, &fingerprint).unwrap();
         assert!(stored.snapshot_is_current);
@@ -3039,7 +3194,7 @@ mod tests {
         // archive write fail (`create_dir_all` under a file).
         std::fs::create_dir_all(overflow_dir.parent().unwrap()).unwrap();
         std::fs::write(&overflow_dir, "not a directory").unwrap();
-        let fingerprint = context_projection_fingerprint(1, 1, 4_000, Some(&overflow_dir));
+        let fingerprint = context_projection_fingerprint(0, 1, 1, 4_000, Some(&overflow_dir), None);
 
         compact_session_history_with_app(&app, None).await.unwrap();
 
@@ -3247,6 +3402,192 @@ mod tests {
             "preserved snapshot must keep the WAL-committed second message, got {contents:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn persist_preflight_snapshot(
+        history_file: &Path,
+        overflow_dir: &Path,
+        messages: &[Message],
+    ) -> String {
+        append_history_messages(history_file, messages).unwrap();
+        let fingerprint = context_projection_fingerprint(0, 0, 0, 0, Some(overflow_dir), None);
+        let initial = sqlite::read_context_history_sqlite(history_file, &fingerprint).unwrap();
+        assert!(
+            sqlite::write_context_snapshot_sqlite(
+                history_file,
+                messages,
+                initial.source_message_id,
+                initial.canonical_generation,
+                &fingerprint,
+            )
+            .unwrap()
+        );
+        fingerprint
+    }
+
+    fn sqlite_preflight_fits(history_file: &Path, fingerprint: &str, max_chars: usize) -> bool {
+        sqlite::context_projection_within_compaction_limits_sqlite(
+            history_file,
+            fingerprint,
+            max_chars,
+            MAX_HISTORY_TURNS,
+            compress::compressed_tool_evidence_inline_chars_limit(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sqlite_preflight_excludes_runtime_metadata_and_bills_replayed_reminder() {
+        let dir =
+            std::env::temp_dir().join(format!("sqlite-metadata-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_file = dir.join("history.sqlite");
+        let overflow_dir = dir.join("assets");
+        let mut folded = Message::text(ROLE_INTERNAL_NOTE, "folded evidence");
+        folded.reasoning_content = Some(format!(
+            "{}{}",
+            types::FOLDED_TOOL_ORIGIN,
+            "provenance".repeat(1_000)
+        ));
+        let mut user = Message::text("user", "question");
+        attach_request_reminder(&mut user, "replayed reminder");
+        let messages = vec![folded, user];
+        let fingerprint = persist_preflight_snapshot(&history_file, &overflow_dir, &messages);
+        let exact = messages_history_budget_chars_pub(&messages);
+
+        assert!(
+            sqlite_preflight_fits(&history_file, &fingerprint, exact),
+            "runtime provenance must not inflate the SQL history budget"
+        );
+        assert!(
+            !sqlite_preflight_fits(&history_file, &fingerprint, exact - 1),
+            "the replayed reminder and visible content must remain billed"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sqlite_preflight_counts_incremental_summary_source_chars() {
+        let dir =
+            std::env::temp_dir().join(format!("sqlite-summary-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history_file = dir.join("history.sqlite");
+        let overflow_dir = dir.join("assets");
+        let entries = (0..4)
+            .map(|index| serde_json::json!({"text": format!("claim {index}"), "coverage": "unlocated"}))
+            .collect::<Vec<_>>();
+        let body = format!(
+            "{}{}",
+            compress::INCREMENTAL_SUMMARY_PREFIX,
+            serde_json::json!({"entries": entries})
+        );
+        let summary = Message::text(ROLE_INTERNAL_NOTE, body);
+        let messages = vec![summary];
+        let fingerprint = persist_preflight_snapshot(&history_file, &overflow_dir, &messages);
+        let exact = messages_history_budget_chars_pub(&messages);
+        let legacy_sql_chars = serde_json::to_string(&messages[0].content)
+            .unwrap()
+            .chars()
+            .count();
+        let sources =
+            compress::render_incremental_summary_sources(messages[0].content.as_str().unwrap())
+                .unwrap();
+        assert_eq!(
+            exact,
+            messages[0].content.as_str().unwrap().chars().count() + sources.chars().count()
+        );
+        assert!(
+            exact > legacy_sql_chars,
+            "fixture must separate the legacy SQL bound from the exact request-visible charge"
+        );
+
+        assert!(
+            !sqlite_preflight_fits(&history_file, &fingerprint, legacy_sql_chars),
+            "SQL must not skip compaction by omitting rendered summary sources"
+        );
+        assert!(sqlite_preflight_fits(&history_file, &fingerprint, exact));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_preflight_budget_excludes_persisted_reasoning_replay() {
+        let dir =
+            std::env::temp_dir().join(format!("sqlite-replay-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = crate::ai::tests::test_app_with_cancel_stream(Default::default());
+        app.config.history_file = dir.join("history.jsonl");
+        app.session_id = "sqlite-replay-budget".to_string();
+        let store = SessionStore::new(&app.config.history_file);
+        app.session_history_file = store.session_history_file(&app.session_id);
+
+        let marker = compress::encode_encrypted_reasoning_replay_state(
+            "fixture-model",
+            None,
+            &[serde_json::json!({
+                "type": "reasoning",
+                "id": "rs_sql_budget",
+                "encrypted_content": "x".repeat(8_000),
+            })],
+        );
+        let messages = vec![
+            Message {
+                role: "user".into(),
+                content: serde_json::json!("question"),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "assistant".into(),
+                content: serde_json::json!("answer"),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: Some(marker),
+            },
+        ];
+        append_history_messages(&app.session_history_file, &messages).unwrap();
+        let overflow_dir = store.session_assets_dir(&app.session_id);
+        let fingerprint = context_projection_fingerprint(0, 0, 0, 0, Some(&overflow_dir), None);
+        let initial =
+            read_context_history_sqlite_with_retry(&app.session_history_file, &fingerprint)
+                .await
+                .unwrap();
+        assert!(
+            sqlite::write_context_snapshot_sqlite_with_busy_timeout(
+                &app.session_history_file,
+                &messages,
+                initial.source_message_id,
+                initial.canonical_generation,
+                &fingerprint,
+                Duration::from_secs(1),
+            )
+            .unwrap()
+        );
+        assert!(messages_total_chars_pub(&messages) > 5_000);
+        assert!(messages_history_budget_chars_pub(&messages) < 1_000);
+        assert!(
+            sqlite::context_projection_within_compaction_limits_sqlite(
+                &app.session_history_file,
+                &fingerprint,
+                1_000,
+                MAX_HISTORY_TURNS,
+                compress::compressed_tool_evidence_inline_chars_limit(),
+            )
+            .unwrap(),
+            "encrypted replay must not count against the history size budget"
+        );
+        assert!(
+            !sqlite::context_projection_within_compaction_limits_sqlite(
+                &app.session_history_file,
+                &fingerprint,
+                1,
+                MAX_HISTORY_TURNS,
+                compress::compressed_tool_evidence_inline_chars_limit(),
+            )
+            .unwrap(),
+            "editable history still has a positive budget cost"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

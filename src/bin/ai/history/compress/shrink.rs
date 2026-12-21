@@ -15,9 +15,25 @@ pub(in crate::ai) fn fold_noncompressible_tool_groups_to_fit(
     overflow_dir: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
 ) -> bool {
+    fold_noncompressible_tool_groups_to_fit_with_budget(
+        messages,
+        max_chars,
+        overflow_dir,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn fold_noncompressible_tool_groups_to_fit_with_budget(
+    messages: &mut Vec<Message>,
+    max_chars: usize,
+    overflow_dir: Option<&Path>,
+    protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
+) -> bool {
     // The total is a pure function of the (not yet mutated) messages; compute
     // it once and reuse it for the entry guard and every comparison below.
-    let base_total = messages_total_chars(messages);
+    let base_total = budget.messages_chars(messages);
     if base_total <= max_chars {
         return false;
     }
@@ -50,23 +66,28 @@ pub(in crate::ai) fn fold_noncompressible_tool_groups_to_fit(
         }
         // Compare the final evidence window, including its recovery pointer,
         // before reducing the number of recent verbatim tool groups.
-        let plan =
-            plan_early_tool_groups(messages, keep_recent, overflow_dir, protected_tool_call_ids)
-                .with_capped_evidence(overflow_dir);
+        let plan = plan_early_tool_groups_with_budget(
+            messages,
+            keep_recent,
+            overflow_dir,
+            protected_tool_call_ids,
+            budget,
+        )
+        .with_capped_evidence(overflow_dir);
         if plan.folded_groups() == 0 {
             continue;
         }
         // A plan must net a strict decrease; drop it otherwise and keep tightening
         // keep_recent to guard against livelock where the group count changes but
         // the char count does not.
-        let plan_total = messages_total_chars(plan.messages());
+        let plan_total = budget.messages_chars(plan.messages());
         if plan_total >= base_total {
             continue;
         }
         deepest_reducing_keep = Some(keep_recent);
         let plan_fits = plan_total <= max_chars;
         let floor_safe = plan_fits
-            && protected_tail_message_chars(plan.messages(), keep_recent)
+            && protected_tail_message_chars_with_budget(plan.messages(), keep_recent, budget)
                 >= MIN_PROTECTED_TAIL_CHARS;
         if plan_fits {
             if fitting_keep.is_none() {
@@ -92,12 +113,18 @@ pub(in crate::ai) fn fold_noncompressible_tool_groups_to_fit(
         let plan = match last_reducing_plan.take() {
             Some((window, plan)) if window == keep_recent => plan,
             _ => {
-                plan_early_tool_groups(messages, keep_recent, overflow_dir, protected_tool_call_ids)
-                    .with_capped_evidence(overflow_dir)
+                plan_early_tool_groups_with_budget(
+                    messages,
+                    keep_recent,
+                    overflow_dir,
+                    protected_tool_call_ids,
+                    budget,
+                )
+                .with_capped_evidence(overflow_dir)
             }
         };
         if plan.folded_groups() > 0
-            && messages_total_chars(plan.messages()) < base_total
+            && budget.messages_chars(plan.messages()) < base_total
             && plan.commit()
         {
             let (folded, _) = plan.into_result();
@@ -116,9 +143,17 @@ pub(in crate::ai) fn protected_tail_message_chars(
     messages: &[Message],
     keep_recent: usize,
 ) -> usize {
+    protected_tail_message_chars_with_budget(messages, keep_recent, CharBudget::Payload)
+}
+
+pub(in crate::ai) fn protected_tail_message_chars_with_budget(
+    messages: &[Message],
+    keep_recent: usize,
+    budget: CharBudget,
+) -> usize {
     recent_tool_group_message_indices(messages, keep_recent)
         .into_iter()
-        .map(|idx| message_billable_chars(&messages[idx]))
+        .map(|idx| budget.message_chars(&messages[idx]))
         .sum()
 }
 
@@ -130,6 +165,15 @@ pub(in crate::ai) fn trim_removable_messages_batch(
     max_chars: usize,
     overflow_dir: Option<&Path>,
 ) -> bool {
+    trim_removable_messages_batch_with_budget(messages, max_chars, overflow_dir, CharBudget::Payload)
+}
+
+pub(in crate::ai) fn trim_removable_messages_batch_with_budget(
+    messages: &mut Vec<Message>,
+    max_chars: usize,
+    overflow_dir: Option<&Path>,
+    budget: CharBudget,
+) -> bool {
     // Single-pass scan + rebuild, replacing the old "first_trim_candidate +
     // Vec::remove per round": the old loop re-scanned everything every round
     // (keep_recent_user_turns_when_trimming / retained_turn_start / the leading
@@ -137,13 +181,14 @@ pub(in crate::ai) fn trim_removable_messages_batch(
     // visibly stalling histories with thousands of tool-heavy entries. The
     // protected tail window and total char count are computed once up front;
     // afterwards only an O(n) scan + O(n) rebuild run.
-    let keep_recent_user_turns = keep_recent_user_turns_for_batch(messages, max_chars);
+    let keep_recent_user_turns =
+        keep_recent_user_turns_for_batch_with_budget(messages, max_chars, budget);
     let protected_tail_start = retained_turn_start(messages, keep_recent_user_turns);
-    let mut total = messages_total_chars(messages);
+    let mut total = budget.messages_chars(messages);
     if total <= max_chars {
         return false;
     }
-    let dialogue = RecentDialogue::new(messages, max_chars);
+    let dialogue = RecentDialogue::new_with_budget(messages, max_chars, budget);
 
     let candidate = messages.clone();
     let mut removed = Vec::new();
@@ -186,7 +231,7 @@ pub(in crate::ai) fn trim_removable_messages_batch(
                     .unwrap_or(false))
             && message.role != "user";
         if removable && total > max_chars {
-            total = total.saturating_sub(message_billable_chars(&message));
+            total = total.saturating_sub(budget.message_chars(&message));
             removed.push(message);
         } else {
             kept.push(message);
@@ -224,11 +269,29 @@ pub(in crate::ai) fn trim_removable_messages_batch(
 }
 
 pub(in crate::ai) fn shrink_messages_to_fit(
+    messages: Vec<Message>,
+    max_chars: usize,
+    overflow_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+) -> Vec<Message> {
+    shrink_messages_to_fit_with_budget(
+        messages,
+        max_chars,
+        overflow_dir,
+        cwd,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn shrink_messages_to_fit_with_budget(
     mut messages: Vec<Message>,
     max_chars: usize,
     overflow_dir: Option<&Path>,
     cwd: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
 ) -> Vec<Message> {
     if max_chars == 0 {
         return messages;
@@ -263,7 +326,7 @@ pub(in crate::ai) fn shrink_messages_to_fit(
     // outright `remove`d by generic trimming (which would violate the OffloadOnly
     // semantics assigned to RecentUser and silently lose the original text).
     if let Some(dir) = overflow_dir {
-        spill_oversized_preserved_messages(&mut messages, dir, max_chars);
+        spill_oversized_preserved_messages_with_budget(&mut messages, dir, max_chars, budget);
     }
 
     // Age-fold overflow stub preview bodies outside the protected tail window into
@@ -274,7 +337,8 @@ pub(in crate::ai) fn shrink_messages_to_fit(
     // count is bounded by the max_chars char budget: when a tool-heavy session's tail
     // window grows too large it shrinks automatically, exposing older stubs to age
     // folding.
-    let keep_recent_turns = keep_recent_user_turns_when_trimming(&messages, max_chars);
+    let keep_recent_turns =
+        keep_recent_user_turns_when_trimming_with_budget(&messages, max_chars, budget);
     age_out_overflow_stub_previews(&mut messages, keep_recent_turns);
     // user/image spill stubs have no tool anchor to age-fold: their preview is
     // already a single-line pointer, and first_trim_candidate / truncate /
@@ -289,30 +353,36 @@ pub(in crate::ai) fn shrink_messages_to_fit(
     // before budget pressure. Recovery pointers live in evidence notes rather
     // than callable argument examples. Recent groups, current-turn protected
     // calls, and failed results remain intact.
-    shrink_successful_write_arguments(&mut messages, overflow_dir, protected_tool_call_ids);
+    shrink_successful_write_arguments_with_budget(
+        &mut messages,
+        overflow_dir,
+        protected_tool_call_ids,
+        budget,
+    );
 
     // The shrinker is also called directly by the mid-turn path. Enforce the
     // evidence window here so both pre-existing notes and notes produced below
     // obey the same archive-before-removal invariant.
     messages = trim_compressed_tool_evidence_to_inline_budget(messages, overflow_dir);
 
-    if messages_total_chars(&messages) <= max_chars {
+    if budget.messages_chars(&messages) <= max_chars {
         return messages;
     }
 
-    while messages_total_chars(&messages) > max_chars {
+    while budget.messages_chars(&messages) > max_chars {
         // Fold older tool groups in one selected batch before removing individual
         // messages. Precision and compressible tools use the same group planner.
-        if fold_noncompressible_tool_groups_to_fit(
+        if fold_noncompressible_tool_groups_to_fit_with_budget(
             &mut messages,
             max_chars,
             overflow_dir,
             protected_tool_call_ids,
+            budget,
         ) {
             messages = trim_compressed_tool_evidence_to_inline_budget(messages, overflow_dir);
             continue;
         }
-        if let Some(idx) = first_trim_candidate(&messages, max_chars) {
+        if let Some(idx) = first_trim_candidate_with_budget(&messages, max_chars, budget) {
             // Old user messages (including multimodal ones with images) are never
             // silently deleted: that is the OffloadOnly semantics assigned to
             // RecentUser. First try moving the original text to the archive file
@@ -320,7 +390,12 @@ pub(in crate::ai) fn shrink_messages_to_fit(
             // if the move succeeds, continue the trimming loop.
             if messages[idx].role == "user" {
                 if let Some(dir) = overflow_dir
-                    && try_spill_preserved_message_to_stub(&mut messages, dir, max_chars)
+                    && try_spill_preserved_message_to_stub_with_budget(
+                        &mut messages,
+                        dir,
+                        max_chars,
+                        budget,
+                    )
                 {
                     continue;
                 }
@@ -337,7 +412,8 @@ pub(in crate::ai) fn shrink_messages_to_fit(
             // narration, compressed_tool_round, etc.) in one place, avoiding
             // per-entry append + sync_data. If batch archiving fails, the original
             // messages stay unchanged.
-            if trim_removable_messages_batch(&mut messages, max_chars, overflow_dir) {
+            if trim_removable_messages_batch_with_budget(&mut messages, max_chars, overflow_dir, budget)
+            {
                 continue;
             }
             break;
@@ -357,17 +433,18 @@ pub(in crate::ai) fn shrink_messages_to_fit(
     // first, then truncate.
     insert_overflow_archive_note_if_exists(&mut messages, overflow_dir);
 
-    if messages_total_chars(&messages) > max_chars {
+    if budget.messages_chars(&messages) > max_chars {
         // `protected_tool_call_ids` is the inline precision tail. Lossless results
         // outside it were eligible for spilling/folding above, but must not be
         // lossy-truncated here: union them in for the truncation pass alone.
         let mut truncate_protected = protected_tool_call_ids.clone();
         truncate_protected.extend(current_turn_lossless_tool_call_ids(&messages));
-        truncate_unprotected_messages_to_fit(
+        truncate_unprotected_messages_to_fit_with_budget(
             &mut messages,
             max_chars,
             overflow_dir,
             &truncate_protected,
+            budget,
         );
     }
 
@@ -425,14 +502,34 @@ pub(in crate::ai) fn drop_trim_candidates_batch(
     dropped: &mut Vec<Message>,
     dropped_internal_notes: &mut Vec<Message>,
 ) -> usize {
+    drop_trim_candidates_batch_with_budget(
+        messages,
+        max_chars,
+        total,
+        messages_before_first_drop,
+        dropped,
+        dropped_internal_notes,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn drop_trim_candidates_batch_with_budget(
+    messages: &mut Vec<Message>,
+    max_chars: usize,
+    total: &mut usize,
+    messages_before_first_drop: &mut Option<Vec<Message>>,
+    dropped: &mut Vec<Message>,
+    dropped_internal_notes: &mut Vec<Message>,
+    budget: CharBudget,
+) -> usize {
     let len = messages.len();
     if len == 0 || *total <= max_chars {
         return 0;
     }
-    let dialogue = RecentDialogue::new(messages, max_chars);
+    let dialogue = RecentDialogue::new_with_budget(messages, max_chars, budget);
     // Per-message billable chars cached once: the sequential loop re-charged
     // every message via a full `messages_total_chars` rescan each round.
-    let chars: Vec<usize> = messages.iter().map(message_billable_chars).collect();
+    let chars: Vec<usize> = messages.iter().map(|m| budget.message_chars(m)).collect();
     // `keep_recent_user_turns_when_trimming` recomputed per round is equivalent
     // to this two-entry table: the char-cap loop reads only the protected tail
     // sums (invariant under our deletions), and the 48K base depends only on
@@ -630,18 +727,44 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary(
 /// Propagate archive failures from budget-only shrinking so callers do not
 /// cache a rolled-back projection as a completed compaction.
 pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
-    mut messages: Vec<Message>,
+    messages: Vec<Message>,
     max_chars: usize,
     summary_max_chars: usize,
     overflow_dir: Option<&Path>,
     cwd: Option<&Path>,
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
 ) -> ContextCompressionOutcome {
+    shrink_messages_to_fit_with_summary_outcome_with_budget(
+        messages,
+        max_chars,
+        summary_max_chars,
+        overflow_dir,
+        cwd,
+        protected_tool_call_ids,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome_with_budget(
+    mut messages: Vec<Message>,
+    max_chars: usize,
+    summary_max_chars: usize,
+    overflow_dir: Option<&Path>,
+    cwd: Option<&Path>,
+    protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
+    budget: CharBudget,
+) -> ContextCompressionOutcome {
     let before_chars = profile_compression_stage!("initial_total", messages_total_chars(&messages));
     let finish = |messages, status| {
         profile_compression_stage!(
             "finish_recount",
-            ContextCompressionOutcome::new(messages, before_chars, max_chars, status)
+            ContextCompressionOutcome::new_with_budget(
+                messages,
+                before_chars,
+                max_chars,
+                status,
+                budget,
+            )
         )
     };
     let archive_failure = if overflow_dir.is_some() {
@@ -698,7 +821,7 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
     if let Some(dir) = overflow_dir {
         profile_compression_stage!(
             "spill_oversized_preserved",
-            spill_oversized_preserved_messages(&mut messages, dir, max_chars)
+            spill_oversized_preserved_messages_with_budget(&mut messages, dir, max_chars, budget)
         );
     }
 
@@ -709,7 +832,7 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
     // max_chars char budget (see keep_recent_user_turns_when_trimming).
     let keep_recent_turns = profile_compression_stage!(
         "tail_window",
-        keep_recent_user_turns_when_trimming(&messages, max_chars)
+        keep_recent_user_turns_when_trimming_with_budget(&messages, max_chars, budget)
     );
     profile_compression_stage!(
         "age_overflow_previews",
@@ -727,7 +850,12 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
     // write_file/apply_patch pairs, preserving recent, protected, and failed calls.
     profile_compression_stage!(
         "shrink_write_arguments",
-        shrink_successful_write_arguments(&mut messages, overflow_dir, protected_tool_call_ids)
+        shrink_successful_write_arguments_with_budget(
+            &mut messages,
+            overflow_dir,
+            protected_tool_call_ids,
+            budget,
+        )
     );
 
     let (trimmed_messages, mut evidence_window_failure) = profile_compression_stage!(
@@ -736,7 +864,7 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
     );
     messages = trimmed_messages;
 
-    let mut total = profile_compression_stage!("recount_initial", messages_total_chars(&messages));
+    let mut total = profile_compression_stage!("recount_initial", budget.messages_chars(&messages));
     if total <= max_chars {
         return finish(
             messages,
@@ -760,11 +888,12 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
         // collecting removable individual messages.
         if profile_compression_stage!(
             "fold_tool_groups",
-            fold_noncompressible_tool_groups_to_fit(
+            fold_noncompressible_tool_groups_to_fit_with_budget(
                 &mut messages,
                 max_chars,
                 overflow_dir,
                 protected_tool_call_ids,
+                budget,
             )
         ) {
             let (trimmed_messages, failure) = profile_compression_stage!(
@@ -773,20 +902,21 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
             );
             messages = trimmed_messages;
             evidence_window_failure = evidence_window_failure.or(failure);
-            total = profile_compression_stage!("recount_folded", messages_total_chars(&messages));
+            total = profile_compression_stage!("recount_folded", budget.messages_chars(&messages));
             continue;
         }
         // Batch the consecutive drop rounds while keeping the dialogue
         // reservation fixed. Recompute only the structural tail boundary.
         if profile_compression_stage!(
             "drop_trim_batch",
-            drop_trim_candidates_batch(
+            drop_trim_candidates_batch_with_budget(
                 &mut messages,
                 max_chars,
                 &mut total,
                 &mut messages_before_first_drop,
                 &mut dropped,
                 &mut dropped_internal_notes,
+                budget,
             )
         ) > 0
         {
@@ -795,10 +925,15 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
         if let Some(dir) = overflow_dir
             && profile_compression_stage!(
                 "try_spill_preserved",
-                try_spill_preserved_message_to_stub(&mut messages, dir, max_chars)
+                try_spill_preserved_message_to_stub_with_budget(
+                    &mut messages,
+                    dir,
+                    max_chars,
+                    budget,
+                )
             )
         {
-            total = profile_compression_stage!("recount_spilled", messages_total_chars(&messages));
+            total = profile_compression_stage!("recount_spilled", budget.messages_chars(&messages));
             continue;
         }
         break;
@@ -831,12 +966,12 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
                     // The archive pointer is sufficient at a tight budget. Only add
                     // derived prose when its exact input has also been committed by
                     // the same source-binding path used for persisted summaries.
-                    let budget = max_chars
-                        .saturating_sub(messages_total_chars(&messages))
+                    let summary_budget = max_chars
+                        .saturating_sub(budget.messages_chars(&messages))
                         .min(summary_max_chars);
                     if let Some(plan) = profile_compression_stage!(
                         "plan_dropped_summary",
-                        plan_incremental_summary_without_app(&dropped, budget, Some(dir))
+                        plan_incremental_summary_without_app(&dropped, summary_budget, Some(dir))
                     ) && plan.commit()
                     {
                         // Older increments and policy/checkpoint notes precede
@@ -875,16 +1010,17 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
 
     insert_internal_note_archive_note_if_needed(&mut messages, internal_archive_dir.as_deref());
 
-    if profile_compression_stage!("recount_before_truncate", messages_total_chars(&messages))
+    if profile_compression_stage!("recount_before_truncate", budget.messages_chars(&messages))
         > max_chars
     {
         profile_compression_stage!(
             "truncate_mutable",
-            truncate_mutable_messages_to_fit(
+            truncate_mutable_messages_to_fit_with_budget(
                 &mut messages,
                 max_chars,
                 overflow_dir,
                 protected_tool_call_ids,
+                budget,
             )
         );
     }
@@ -895,7 +1031,7 @@ pub(in crate::ai) fn shrink_messages_to_fit_with_summary_outcome(
     );
 
     let status = if dropped.is_empty()
-        && profile_compression_stage!("recount_status", messages_total_chars(&messages)) > max_chars
+        && profile_compression_stage!("recount_status", budget.messages_chars(&messages)) > max_chars
     {
         ContextCompressionStatus::NoEligibleDialogue
     } else {

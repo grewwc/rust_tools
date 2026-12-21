@@ -1410,6 +1410,29 @@ fn message_has_materialized_image(message: &Message) -> bool {
         .any(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
 }
 
+fn commit_fallback_summary_candidate(
+    messages: &mut Vec<Message>,
+    candidate: Vec<Message>,
+    budget: &mut request::CurrentRequestBudget,
+    candidate_budget: request::CurrentRequestBudget,
+) -> bool {
+    if candidate_budget.prompt_tokens >= budget.prompt_tokens {
+        return false;
+    }
+    *messages = candidate;
+    *budget = candidate_budget;
+    true
+}
+
+/// Speculative summary savings and insertion only apply to a committed candidate.
+fn fallback_summary_report_flags(
+    effective: bool,
+    inserted: bool,
+    committed: bool,
+) -> (bool, bool) {
+    (effective && committed, inserted && committed)
+}
+
 async fn apply_request_budget(
     app: &App,
     model: &str,
@@ -1618,12 +1641,23 @@ async fn apply_request_budget(
         let model_called = summary.model_called;
         let mut candidate = summary.messages;
         active_plan.restore(&mut candidate);
-        // The history pipeline has already committed archive guards before
-        // returning a replacement. Its effectiveness flag is not an identity test.
-        *messages = candidate;
+        // Archive notes and stubs can outweigh the removed text. Commit only a
+        // strict normalized-token improvement over the live pre-summary request.
+        let candidate_budget =
+            request::preview_request_budget(app, model, &candidate, true, tools_enabled).await;
+        let committed =
+            commit_fallback_summary_candidate(messages, candidate, &mut budget, candidate_budget);
         let after_chars = crate::ai::history::messages_total_chars_pub(messages);
-        budget = request::preview_request_budget(app, model, messages, true, tools_enabled).await;
-        attempt.finish(&app.session_id, iteration, model, budget, messages, true);
+        attempt.finish(
+            &app.session_id,
+            iteration,
+            model,
+            budget,
+            messages,
+            committed,
+        );
+        let (report_effective, report_inserted) =
+            fallback_summary_report_flags(effective, inserted, committed);
         compression_report.record_llm_summary_attempt(
             format!(
                 "pre-request LLM ({} tokens)",
@@ -1631,8 +1665,8 @@ async fn apply_request_budget(
             ),
             chars,
             after_chars,
-            effective,
-            inserted,
+            report_effective,
+            report_inserted,
         );
         llm_summary_budget.finish_attempt(summary_attempt, after_chars, model_called);
     }
@@ -2128,11 +2162,10 @@ pub(super) async fn execute_turn_iteration(
     // Sub-agents get one absolute deadline per model request, covering the header
     // wait, transport retries, and the stream. Foreground turns get None and keep
     // their existing unbounded-per-attempt behavior.
-    let request_deadline =
-        crate::ai::driver::runtime_ctx::subagent_model_request_deadline(
-            force_final_response,
-            app.current_agent.as_str(),
-        );
+    let request_deadline = crate::ai::driver::runtime_ctx::subagent_model_request_deadline(
+        force_final_response,
+        app.current_agent.as_str(),
+    );
 
     let shutdown = app.shutdown.clone();
     let cancel_stream = app.cancel_stream.clone();
@@ -3947,6 +3980,64 @@ mod tests {
         let mut attachment = format!("File: source.pdf\n{}", "ATTACHMENT_SOURCE\n".repeat(600));
         attachment.truncate(10_800);
         check_reply_attachment_summary_production(&attachment).await;
+    }
+
+    #[tokio::test]
+    async fn fallback_summary_rejects_archive_note_normalized_growth() {
+        let app = crate::ai::middleware::test_util::test_app();
+        let original = vec![
+            summary_message("system", "stable instructions"),
+            summary_message("user", "current task"),
+        ];
+        let baseline =
+            request::preview_request_budget(&app, &app.current_model, &original, true, false).await;
+        let mut candidate = original.clone();
+        candidate.insert(
+            1,
+            summary_message(
+                crate::ai::history::ROLE_INTERNAL_NOTE,
+                format!(
+                    "[archive-pointer-v2]\narchive_file_path: /tmp/overflow-history.md\n{}",
+                    "archive recovery metadata\n".repeat(128)
+                ),
+            ),
+        );
+        let candidate_budget =
+            request::preview_request_budget(&app, &app.current_model, &candidate, true, false)
+                .await;
+        assert!(candidate_budget.prompt_tokens > baseline.prompt_tokens);
+
+        let mut live = original.clone();
+        let mut budget = baseline;
+        let committed = super::commit_fallback_summary_candidate(
+            &mut live,
+            candidate,
+            &mut budget,
+            candidate_budget,
+        );
+        assert!(!committed);
+        assert_eq!(live, original);
+        assert_eq!(budget, baseline);
+
+        let (report_effective, report_inserted) =
+            super::fallback_summary_report_flags(true, true, committed);
+        assert!(!report_effective);
+        assert!(!report_inserted);
+        let mut report = super::CompressionReport::default();
+        report.record_llm_summary_attempt(
+            "pre-request LLM (test)",
+            100,
+            100,
+            report_effective,
+            report_inserted,
+        );
+        assert_eq!(
+            report.render().as_deref(),
+            Some(
+                "pre-request LLM (test) skipped (no reducible context or summary call failed); \
+                 agent may hit context limit"
+            )
+        );
     }
 
     #[tokio::test]

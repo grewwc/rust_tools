@@ -53,7 +53,7 @@ fn load_config_accepts_default_model_specific_api_key_config_key() {
 }
 
 #[test]
-fn history_max_chars_is_fixed_and_window_independent_unless_configured() {
+fn history_max_chars_scales_with_registered_window_unless_configured() {
     let model_with_window = |predicate: fn(usize) -> bool| {
         crate::ai::model_names::all()
             .into_iter()
@@ -66,13 +66,26 @@ fn history_max_chars_is_fixed_and_window_independent_unless_configured() {
         .expect("registry must contain a >=1M-token model");
 
     let unset = configw::ConfigW::parse("");
-    // A larger advertised context window must not increase resident history.
+    // Small windows keep the fixed floor; large windows scale within the cap.
     assert_eq!(
         super::history_max_chars_for_model(&unset, &small),
         super::DEFAULT_HISTORY_MAX_CHARS
     );
+    let expected_large = models::context_window_tokens(&large)
+        .saturating_mul(super::HISTORY_WINDOW_CHARS_NUMERATOR)
+        .saturating_div(super::HISTORY_WINDOW_CHARS_DENOMINATOR)
+        .clamp(
+            super::DEFAULT_HISTORY_MAX_CHARS,
+            super::MAX_MODEL_SCALED_HISTORY_MAX_CHARS,
+        );
+    assert!(expected_large > super::DEFAULT_HISTORY_MAX_CHARS);
     assert_eq!(
         super::history_max_chars_for_model(&unset, &large),
+        expected_large
+    );
+    // Unregistered model names fall back to the fixed floor.
+    assert_eq!(
+        super::history_max_chars_for_model(&unset, "synthetic-unregistered-model"),
         super::DEFAULT_HISTORY_MAX_CHARS
     );
 

@@ -1,19 +1,19 @@
-//! JSON 处理工具的类型定义
+//! Type definitions for the JSON utilities
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// JSON 值包装器
+/// JSON value wrapper
 ///
-/// 提供对 `serde_json::Value` 的封装，便于进行 JSON 操作。
+/// Wraps `serde_json::Value` to make JSON operations convenient.
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::jsonw::Json;
 ///
 /// let json = Json::default();
-/// // 可以进一步扩展功能
+/// // functionality can be extended further
 /// ```
 #[derive(Debug, Clone)]
 pub struct Json {
@@ -21,7 +21,7 @@ pub struct Json {
 }
 
 impl Default for Json {
-    /// 创建默认的空 JSON 对象
+    /// Creates a default empty JSON object
     fn default() -> Self {
         Self {
             value: Value::Object(serde_json::Map::new()),
@@ -29,21 +29,21 @@ impl Default for Json {
     }
 }
 
-/// JSON 解析选项
+/// JSON parsing options
 ///
-/// 控制 JSON 解析时的行为。
+/// Controls the behavior when parsing JSON.
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::jsonw::ParseOptions;
 ///
-/// // 使用默认选项
+/// // use the default options
 /// let options = ParseOptions::default();
 /// assert!(options.allow_comment);
 /// assert!(options.remove_special_chars);
 ///
-/// // 自定义选项
+/// // custom options
 /// let options = ParseOptions {
 ///     allow_comment: false,
 ///     remove_special_chars: false,
@@ -51,20 +51,20 @@ impl Default for Json {
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct ParseOptions {
-    /// 是否允许注释
+    /// Whether comments are allowed
     ///
-    /// 如果为 `true`，解析器会尝试处理 JSON 中的注释（非标准 JSON 特性）
+    /// If `true`, the parser tries to handle comments in JSON (a non-standard JSON feature)
     pub allow_comment: bool,
-    /// 是否移除特殊字符
+    /// Whether to remove special characters
     ///
-    /// 如果为 `true`，解析器会尝试清理输入中的特殊字符
+    /// If `true`, the parser tries to sanitize special characters in the input
     pub remove_special_chars: bool,
 }
 
 impl Default for ParseOptions {
-    /// 创建默认解析选项
+    /// Creates default parsing options
     ///
-    /// 默认配置：
+    /// Defaults:
     /// - `allow_comment`: true
     /// - `remove_special_chars`: true
     fn default() -> Self {
@@ -75,11 +75,11 @@ impl Default for ParseOptions {
     }
 }
 
-/// JSON 差异条目
+/// JSON diff entry
 ///
-/// 表示两个 JSON 值之间的一个差异。
+/// Represents one difference between two JSON values.
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::jsonw::DiffEntry;
@@ -95,10 +95,10 @@ impl Default for ParseOptions {
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DiffEntry {
-    /// 差异所在的路径/键名
+    /// Path/key where the difference occurred
     pub key: String,
-    /// 旧值
+    /// Old value
     pub old: Value,
-    /// 新值
+    /// New value
     pub new: Value,
 }

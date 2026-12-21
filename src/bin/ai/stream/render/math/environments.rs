@@ -1,29 +1,29 @@
 use super::scripts::apply_super_subscripts;
-/// LaTeX 环境渲染：`\begin{aligned}...\end{aligned}`、`\boxed{}`、`\text{}`。
+/// LaTeX environment rendering: `\begin{aligned}...\end{aligned}`, `\boxed{}`, `\text{}`.
 ///
-/// 多行环境在块级（block-level）数学中使用，由 `render_math_block()` 调度。
-/// 单行内联场景（`\boxed{...}\text{...}`）由 `replace_inline_environment_commands()` 处理。
+/// Multi-line environments are used in block-level math and dispatched by `render_math_block()`.
+/// Single-line inline cases (`\boxed{...}\text{...}`) are handled by `replace_inline_environment_commands()`.
 use super::structural::read_group_braced;
 use super::symbols::replace_symbolic_tex_once;
 
-/// 处理单行内的环境级命令（`\boxed`、`\text`），返回处理后的字符串。
+/// Processes environment-level commands within a single line (`\boxed`, `\text`) and returns the processed string.
 ///
 /// Adjacent `\boxed{3.37}\text{年}` commands render as `⌈3.37⌉年`.
-/// 这些命令只能出现在 TeX 转 Unicode 的最后阶段——在结构变换和符号替换之后、
-/// 清除花括号之前——否则花括号参数会被提前剥离导致命令失去参数。
+/// These commands may only appear in the final stage of TeX-to-Unicode conversion -- after structural transforms and symbol replacement,
+/// and before brace removal -- otherwise the brace argument is stripped early and the command loses its argument.
 pub(super) fn replace_inline_environment_commands(s: &str) -> String {
     let mut result = s.to_string();
 
-    // 多轮：\boxed 和 \text 可能嵌套或交替出现
+    // Multiple passes: \boxed and \text may nest or alternate
     let mut changed = true;
     while changed {
         changed = false;
-        // \text{...}：提取花括号内容作为纯文本
+        // \text{...}: extract the brace content as plain text
         if let Some(replacement) = replace_text_command(&result) {
             result = replacement;
             changed = true;
         }
-        // \boxed{...}：用 Unicode 方括号包裹
+        // \boxed{...}: wrap in Unicode square brackets
         if let Some(replacement) = replace_boxed_inline(&result) {
             result = replacement;
             changed = true;
@@ -33,7 +33,7 @@ pub(super) fn replace_inline_environment_commands(s: &str) -> String {
     result
 }
 
-/// 将 `\text{...}` 替换为其花括号内的纯文本内容。
+/// Replaces `\text{...}` with its plain-text brace content.
 fn replace_text_command(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let needle = b"\\text";
@@ -45,13 +45,13 @@ fn replace_text_command(s: &str) -> Option<String> {
             continue;
         }
 
-        // 确认 \text 后紧跟 {（而不是 \textbf 等）
+        // Confirm \text is immediately followed by { (and not \textbf etc.)
         let after = i + needle.len();
         if after < bytes.len() && bytes[after] == b'{' {
             if let Some((_content, end)) = read_group_braced(s, after) {
                 let mut out = String::with_capacity(s.len());
                 out.push_str(&s[..i]);
-                // 对 text 内容做基本的 TeX→Unicode 转换（符号替换 + 脚本）
+                // Do a basic TeX->Unicode conversion of the text content (symbol replacement + scripts)
                 out.push_str(&render_text_content(&s[i + needle.len() + 1..end - 1]));
                 out.push_str(&s[end..]);
                 return Some(out);
@@ -64,18 +64,18 @@ fn replace_text_command(s: &str) -> Option<String> {
     None
 }
 
-/// 对 `\text{...}` 内部做轻量级 TeX→Unicode 转换。
+/// Does a lightweight TeX->Unicode conversion inside `\text{...}`.
 ///
-/// `\text` 内容不应做 \frac/\sqrt 等结构变换，但需要处理下标/希腊字母等。
+/// `\text` content should not undergo structural transforms like \frac/\sqrt, but subscripts/Greek letters etc. must be handled.
 fn render_text_content(s: &str) -> String {
     let mut t = replace_symbolic_tex_once(s);
     t = apply_super_subscripts(&t);
     t
 }
 
-/// 内联模式下的 `\boxed{...}` → Unicode 方括号包裹。
+/// `\boxed{...}` in inline mode -> wrapped in Unicode square brackets.
 ///
-/// 例如 `\boxed{3.37}` → `⌈3.37⌉`，用于行内公式。
+/// For example `\boxed{3.37}` -> `⌈3.37⌉`, used for inline formulas.
 fn replace_boxed_inline(s: &str) -> Option<String> {
     let bytes = s.as_bytes();
     let needle = b"\\boxed";
@@ -115,7 +115,7 @@ fn render_math_single_line(s: &str) -> String {
     t
 }
 
-/// 检测 `\begin{<env>}` 开头，返回环境名（如 "aligned"）。
+/// Detects a leading `\begin{<env>}` and returns the environment name (e.g. "aligned").
 pub(super) fn detect_begin_env(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("\\begin{")?;
@@ -123,7 +123,7 @@ pub(super) fn detect_begin_env(line: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// 检测 `\end{<env>}` 开头，返回环境名。
+/// Detects a leading `\end{<env>}` and returns the environment name.
 pub(super) fn detect_end_env(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let rest = trimmed.strip_prefix("\\end{")?;
@@ -137,7 +137,7 @@ pub(super) fn render_aligned_block(lines: &[String]) -> String {
     let mut rows: Vec<Vec<String>> = Vec::new();
 
     for line in lines {
-        // `\\` 是逻辑换行：既支持每个物理行末尾写法，也支持一行内多个公式行。
+        // `\\` is a logical line break: supported both at the end of each physical line and for multiple formula rows on one line.
         for text in line.split("\\\\") {
             let text = text.trim();
             if text.is_empty() {
@@ -155,10 +155,10 @@ pub(super) fn render_aligned_block(lines: &[String]) -> String {
         return String::new();
     }
 
-    // 找到最大列数
+    // Find the maximum column count
     let max_cols = rows.iter().map(|r| r.len()).max().unwrap_or(1);
 
-    // 如果只有一列，不需要对齐
+    // With only one column, no alignment is needed
     if max_cols == 1 {
         return rows
             .iter()
@@ -167,14 +167,14 @@ pub(super) fn render_aligned_block(lines: &[String]) -> String {
             .join("\n");
     }
 
-    // 对齐渲染：按列宽对齐
-    // 对于 2 列情况：左列右对齐（右对齐到分隔符），右列左对齐
+    // Aligned rendering: align by column width
+    // For 2 columns: right-align the left column (to the separator), left-align the right column
     render_aligned_columns(&rows, max_cols)
 }
 
-/// 按列渲染对齐的 Unicode 文本。
+/// Renders aligned Unicode text by column.
 fn render_aligned_columns(rows: &[Vec<String>], max_cols: usize) -> String {
-    // 计算每列最大宽度
+    // Compute the maximum width of each column
     let mut col_widths = vec![0usize; max_cols];
     for row in rows {
         for (j, cell) in row.iter().enumerate() {
@@ -184,22 +184,22 @@ fn render_aligned_columns(rows: &[Vec<String>], max_cols: usize) -> String {
         }
     }
 
-    // 渲染每行
+    // Render each row
     let mut out = Vec::new();
     for row in rows {
         let mut line = String::new();
         for (j, cell) in row.iter().enumerate() {
             if j > 0 {
-                line.push_str("  "); // 列间间距
+                line.push_str("  "); // inter-column spacing
             }
             let w = display_width(cell);
             if j < max_cols - 1 {
-                // 左列右对齐
+                // Right-align the left column
                 let pad = col_widths[j].saturating_sub(w);
                 line.push_str(&" ".repeat(pad));
                 line.push_str(cell);
             } else {
-                // 最后一列左对齐
+                // Left-align the last column
                 line.push_str(cell);
                 let _ = w; // suppress unused
             }
@@ -210,7 +210,7 @@ fn render_aligned_columns(rows: &[Vec<String>], max_cols: usize) -> String {
     out.join("\n")
 }
 
-/// 计算字符串的终端显示宽度（复用 inline.rs 的 CJK-aware 实现）。
+/// Computes the terminal display width of a string (reusing the CJK-aware implementation in inline.rs).
 fn display_width(s: &str) -> usize {
     super::super::inline::terminal_display_width(s)
 }

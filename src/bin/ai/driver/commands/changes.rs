@@ -1,14 +1,14 @@
-//! `/changes` 与 `/diff`：查看本会话文件变更并支持外部工具打开 diff。
+//! `/changes` and `/diff`: view this session's file changes and open the diff in an external tool.
 //!
-//! 交互：
-//! - `/changes` / `/diff`            → 摘要视图（mutation log 优先，git 回退）
-//! - `/changes --stat` / `/diff --stat` → `git diff --stat`（仅 git 仓库）
-//! - `/changes --json`               → JSON 列表（便于脚本）
-//! - `/changes --patch [path]`       → 生成 `session_assets/changes.patch` 并打印路径，可指定输出路径
-//! - `/changes --open [editor]`      → 生成 patch 后用外部编辑器打开；editor 可为 code/vscode/cursor/idea/git/open/auto
-//!   git 支持：若不在 git 仓库，`--stat`/`--open=git` 会提示不可用；其余模式自动回退到 mutation 视图。
-//! - `/changes --help` / `-h`        → 用法说明
-//! 前缀同时支持 `/` 与 `:`。
+//! Interaction:
+//! - `/changes` / `/diff`            -> summary view (mutation log first, git fallback)
+//! - `/changes --stat` / `/diff --stat` -> `git diff --stat` (git repositories only)
+//! - `/changes --json`               -> JSON list (script-friendly)
+//! - `/changes --patch [path]`       -> generate `session_assets/changes.patch` and print the path; an output path may be given
+//! - `/changes --open [editor]`      -> generate the patch and open it in an external editor; editor may be code/vscode/cursor/idea/git/open/auto
+//!   git support: outside a git repository, `--stat`/`--open=git` report that they are unavailable; other modes fall back to the mutation view.
+//! - `/changes --help` / `-h`        -> usage
+//! Both `/` and `:` prefixes are supported.
 
 use std::path::PathBuf;
 
@@ -40,7 +40,7 @@ pub(crate) fn parse_changes_command(input: &str) -> Option<ChangesCommand> {
     } else {
         return None;
     };
-    // head 后必须为空白或结束，避免 `/changesxxx`
+    // After head there must be whitespace or end, to avoid `/changesxxx`
     if rest.chars().next().is_some_and(|c| !c.is_whitespace()) {
         return None;
     }
@@ -69,7 +69,7 @@ pub(crate) fn parse_changes_command(input: &str) -> Option<ChangesCommand> {
                 let v = if let Some(eq) = editor_raw.strip_prefix('=') {
                     eq
                 } else if editor_raw.starts_with('-') {
-                    // `--open --stat` 这类不应把 --stat 当编辑器名
+                    // `--open --stat` must not treat --stat as an editor name
                     ""
                 } else {
                     editor_raw
@@ -93,10 +93,10 @@ pub(crate) fn parse_changes_command(input: &str) -> Option<ChangesCommand> {
                 }
             };
             if let Some(tok) = tokens.peek() {
-                // 多余参数忽略
+                // Ignore extra arguments
                 let _ = tok;
             }
-            // 校验：如果用户显式给了编辑器名但未识别，视为用法错误
+            // Validate: an explicit but unrecognized editor name is a usage error
             if !editor_raw.is_empty() && editor.is_none() {
                 // Preserve the explicit value for editor validation.
                 let raw = if let Some(eq) = args.find("--open=") {
@@ -113,7 +113,7 @@ pub(crate) fn parse_changes_command(input: &str) -> Option<ChangesCommand> {
                     && changes::EditorKind::from_str(raw).is_none()
                     && !raw.starts_with('-')
                 {
-                    // 仍按 Help 返回，上层会打印支持列表
+                    // Still return Help; the caller prints the supported list
                     return Some(ChangesCommand::Help);
                 }
             }
@@ -208,7 +208,7 @@ fn changes_json() -> String {
         }
         return serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".to_string());
     }
-    // 回退：git status
+    // Fallback: git status
     let cwd = match crate::ai::driver::runtime_ctx::effective_cwd() {
         Ok(p) => p,
         Err(e) => {

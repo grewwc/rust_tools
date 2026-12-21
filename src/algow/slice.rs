@@ -1,62 +1,62 @@
-//! 切片算法工具
+//! Slice algorithm utilities
 //!
-//! 提供在有序切片上进行二分查找的算法。
+//! Provides binary-search algorithms for sorted slices.
 
-/// 二分查找左边界（第一个大于等于目标值的位置）
+/// Binary search for the left boundary (first position >= target)
 ///
-/// 在有序切片中查找第一个大于等于 `target` 的元素位置。
-/// 如果所有元素都小于 `target`，返回切片长度。
+/// Finds the position of the first element >= `target` in a sorted slice.
+/// If all elements are less than `target`, returns the slice length.
 ///
-/// # 类型参数
+/// # Type parameters
 ///
-/// * `T` - 元素类型，必须实现 `PartialOrd`
+/// * `T` - element type, must implement `PartialOrd`
 ///
-/// # 参数
+/// # Arguments
 ///
-/// * `arr` - 有序切片（升序）
-/// * `target` - 要查找的目标值
+/// * `arr` - sorted slice (ascending)
+/// * `target` - the target value to find
 ///
-/// # 返回值
+/// # Returns
 ///
-/// 返回第一个大于等于 `target` 的元素索引，如果不存在则返回切片长度。
+/// Returns the index of the first element >= `target`, or the slice length if none exists.
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::algow::bisect_left;
 ///
 /// let arr = [1, 3, 5, 7, 9];
 ///
-/// // 找到等于目标值的位置
+/// // position equal to the target
 /// assert_eq!(bisect_left(&arr, &5), 2);
 ///
-/// // 找到大于目标值的第一个位置
+/// // first position greater than the target
 /// assert_eq!(bisect_left(&arr, &6), 3);
 ///
-/// // 目标值小于所有元素
+/// // target is less than all elements
 /// assert_eq!(bisect_left(&arr, &0), 0);
 ///
-/// // 目标值大于所有元素
+/// // target is greater than all elements
 /// assert_eq!(bisect_left(&arr, &10), 5);
 ///
-/// // 处理重复元素，返回第一个出现的位置
+/// // with duplicates, returns the first occurrence
 /// let arr_with_dups = [1, 3, 3, 3, 5];
 /// assert_eq!(bisect_left(&arr_with_dups, &3), 1);
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 时间复杂度：O(log n)
-/// - 空间复杂度：O(1)
+/// - Time complexity: O(log n)
+/// - Space complexity: O(1)
 ///
-/// # 注意事项
+/// # Notes
 ///
-/// - 输入切片必须是升序排列的，否则结果未定义
-/// - 对于空切片，始终返回 0
+/// - The input slice must be sorted ascending; otherwise the result is undefined
+/// - For an empty slice, always returns 0
 ///
-/// # 参见
+/// # See also
 ///
-/// - [`bisect_right`] - 查找右边界（第一个大于目标值的位置）
+/// - [`bisect_right`] - find the right boundary (first position > target)
 pub fn bisect_left<T: PartialOrd>(arr: &[T], target: &T) -> usize {
     if arr.is_empty() {
         return 0;
@@ -73,61 +73,61 @@ pub fn bisect_left<T: PartialOrd>(arr: &[T], target: &T) -> usize {
     lo
 }
 
-/// 二分查找右边界（第一个大于目标值的位置）
+/// Binary search for the right boundary (first position > target)
 ///
-/// 在有序切片中查找第一个大于 `target` 的元素位置。
-/// 如果所有元素都小于等于 `target`，返回切片长度。
+/// Finds the position of the first element > `target` in a sorted slice.
+/// If all elements are <= `target`, returns the slice length.
 ///
-/// # 类型参数
+/// # Type parameters
 ///
-/// * `T` - 元素类型，必须实现 `PartialOrd`
+/// * `T` - element type, must implement `PartialOrd`
 ///
-/// # 参数
+/// # Arguments
 ///
-/// * `arr` - 有序切片（升序）
-/// * `target` - 要查找的目标值
+/// * `arr` - sorted slice (ascending)
+/// * `target` - the target value to find
 ///
-/// # 返回值
+/// # Returns
 ///
-/// 返回第一个大于 `target` 的元素索引，如果不存在则返回切片长度。
+/// Returns the index of the first element > `target`, or the slice length if none exists.
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::algow::bisect_right;
 ///
 /// let arr = [1, 3, 5, 7, 9];
 ///
-/// // 找到大于目标值的第一个位置
+/// // first position greater than the target
 /// assert_eq!(bisect_right(&arr, &5), 3);
 ///
-/// // 目标值等于某个元素，返回其后一个位置
+/// // target equals an element: returns the position after it
 /// assert_eq!(bisect_right(&arr, &1), 1);
 ///
-/// // 目标值小于所有元素
+/// // target is less than all elements
 /// assert_eq!(bisect_right(&arr, &0), 0);
 ///
-/// // 目标值大于所有元素
+/// // target is greater than all elements
 /// assert_eq!(bisect_right(&arr, &10), 5);
 ///
-/// // 处理重复元素，返回最后一个出现位置的后一个位置
+/// // with duplicates, returns the position after the last occurrence
 /// let arr_with_dups = [1, 3, 3, 3, 5];
 /// assert_eq!(bisect_right(&arr_with_dups, &3), 4);
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 时间复杂度：O(log n)
-/// - 空间复杂度：O(1)
+/// - Time complexity: O(log n)
+/// - Space complexity: O(1)
 ///
-/// # 注意事项
+/// # Notes
 ///
-/// - 输入切片必须是升序排列的，否则结果未定义
-/// - 对于空切片，始终返回 0
+/// - The input slice must be sorted ascending; otherwise the result is undefined
+/// - For an empty slice, always returns 0
 ///
-/// # 参见
+/// # See also
 ///
-/// - [`bisect_left`] - 查找左边界（第一个大于等于目标值的位置）
+/// - [`bisect_left`] - find the left boundary (first position >= target)
 pub fn bisect_right<T: PartialOrd>(arr: &[T], target: &T) -> usize {
     if arr.is_empty() {
         return 0;

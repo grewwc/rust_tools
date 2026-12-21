@@ -1,57 +1,57 @@
-//! 队列（Queue）实现
+//! Queue implementation
 //!
-//! 基于 `LinkedList` 实现的先进先出（FIFO）队列。
+//! A first-in-first-out (FIFO) queue built on `LinkedList`.
 
 use std::collections::LinkedList;
 
-/// 先进先出队列（First-In-First-Out Queue）
+/// First-in-first-out queue
 ///
-/// 基于 `LinkedList` 实现，支持在队尾入队、队头出队的操作。
-/// 所有操作的时间复杂度均为 O(1)。
+/// Built on `LinkedList`; supports enqueueing at the tail and dequeueing from the head.
+/// All operations run in O(1) time.
 ///
-/// # 类型参数
+/// # Type parameters
 ///
-/// * `T` - 队列中存储的元素类型
+/// * `T` - the element type stored in the queue
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::cw::Queue;
 ///
 /// let mut queue: Queue<i32> = Queue::new();
 ///
-/// // 入队
+/// // Enqueue
 /// queue.enqueue(1);
 /// queue.enqueue(2);
 /// queue.enqueue(3);
 ///
-/// // 查看队首和队尾元素
+/// // Peek at the front and back elements
 /// assert_eq!(queue.front(), Some(&1));
 /// assert_eq!(queue.back(), Some(&3));
 ///
-/// // 出队
+/// // Dequeue
 /// assert_eq!(queue.dequeue(), Some(1));
 /// assert_eq!(queue.dequeue(), Some(2));
 /// assert_eq!(queue.dequeue(), Some(3));
 /// assert_eq!(queue.dequeue(), None);
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 时间复杂度：
+/// - Time complexity:
 ///   - `enqueue`: O(1)
 ///   - `dequeue`: O(1)
 ///   - `front`/`back`: O(1)
 ///   - `len`/`is_empty`: O(1)
-/// - 空间复杂度：O(n)
+/// - Space complexity: O(n)
 pub struct Queue<T> {
     data: LinkedList<T>,
 }
 
 impl<T> Queue<T> {
-    /// 创建一个新的空队列
+    /// Creates a new empty queue
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -73,9 +73,9 @@ impl<T> Default for Queue<T> {
 }
 
 impl<T> Queue<T> {
-    /// 将元素添加到队尾（入队）
+    /// Adds an element to the tail (enqueue)
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -89,11 +89,11 @@ impl<T> Queue<T> {
         self.data.push_back(val);
     }
 
-    /// 从队头移除并返回元素（出队）
+    /// Removes and returns the element at the head (dequeue)
     ///
-    /// 如果队列为空，返回 `None`。
+    /// Returns `None` if the queue is empty.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -107,9 +107,9 @@ impl<T> Queue<T> {
         self.data.pop_front()
     }
 
-    /// 清空队列
+    /// Clears the queue
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -124,9 +124,9 @@ impl<T> Queue<T> {
         self.data.clear();
     }
 
-    /// 返回队列中的元素数量
+    /// Returns the number of elements in the queue
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -140,9 +140,9 @@ impl<T> Queue<T> {
         self.data.len()
     }
 
-    /// 返回队列中的元素数量（别名方法）
+    /// Returns the number of elements in the queue (alias method)
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -155,9 +155,9 @@ impl<T> Queue<T> {
         self.size()
     }
 
-    /// 检查队列是否为空
+    /// Checks whether the queue is empty
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -171,11 +171,11 @@ impl<T> Queue<T> {
         self.data.is_empty()
     }
 
-    /// 返回队首元素的引用（不移除）
+    /// Returns a reference to the front element (without removing it)
     ///
-    /// 如果队列为空，返回 `None`。
+    /// Returns `None` if the queue is empty.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -189,11 +189,11 @@ impl<T> Queue<T> {
         self.data.front()
     }
 
-    /// 返回队尾元素的引用（不移除）
+    /// Returns a reference to the back element (without removing it)
     ///
-    /// 如果队列为空，返回 `None`。
+    /// Returns `None` if the queue is empty.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -207,11 +207,11 @@ impl<T> Queue<T> {
         self.data.back()
     }
 
-    /// 返回队列的迭代器
+    /// Returns an iterator over the queue
     ///
-    /// 迭代顺序为从队首到队尾。
+    /// Iterates from front to back.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -228,9 +228,9 @@ impl<T> Queue<T> {
         self.data.iter()
     }
 
-    /// 从迭代器扩展队列
+    /// Extends the queue from an iterator
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -246,11 +246,11 @@ impl<T> Queue<T> {
         self.data.extend(iter);
     }
 
-    /// 将队列转换为 `Vec`
+    /// Converts the queue into a `Vec`
     ///
-    /// 此操作会消耗队列。
+    /// This consumes the queue.
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;
@@ -269,9 +269,9 @@ impl<T> Queue<T> {
 }
 
 impl<T> From<Vec<T>> for Queue<T> {
-    /// 从 `Vec` 创建队列
+    /// Creates a queue from a `Vec`
     ///
-    /// # 示例
+    /// # Examples
     ///
     /// ```rust
     /// use rust_tools::cw::Queue;

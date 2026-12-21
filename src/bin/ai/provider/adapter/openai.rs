@@ -1,8 +1,8 @@
-//! OpenAI 协议适配器。
+//! OpenAI protocol adapter.
 //!
-//! 默认实现即「OpenAI 兼容族」通用行为（顶层 `reasoning_effort`、不发送扩展
-//! 字段）。思考开关的 wire 编码由 `thinking` 方言模块统一按 endpoint/model 处理，
-//! 本适配器不参与思考字段。
+//! The default implementation is the generic behavior of the "OpenAI-compatible family" (top-level `reasoning_effort`, no extended
+//! fields). Wire encoding of the thinking switch is handled uniformly by the `thinking` dialect module per endpoint/model;
+//! this adapter does not take part in thinking fields.
 
 use crate::ai::config_schema::AiConfig;
 

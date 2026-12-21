@@ -231,7 +231,7 @@ test("hidden running/waiting bubbles remain visible with More closed and expire"
   h.advance(7500);
   run(h, "expireSessionActivities()");
   assert.equal(button.hidden, false);
-  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · activity unavailable");
+  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · incomplete activity");
 });
 
 test("activity polling includes hidden rows and the selected group stays hidden", async () => {
@@ -522,20 +522,78 @@ for (const status of [401, 403, 500, 503, "parse", "shape", "timeout"]) test("hi
   assert.match(managerRows(h)[0].textContent, /activity unavailable/);
 });
 
-test("full group snapshot expires at 7.5 seconds and 404 fallback is explicitly incomplete", async () => {
-  let legacy = false;
-  const h = await setup({ groupActivityGet: () => legacy ? response({ error: "missing" }, 404) : response(groupSnapshot()) });
+test("initial hidden activity refresh stays pending without an unavailable chip", async () => {
+  const pending = deferred();
+  const h = harness({ groups: groups(), items: items(), groupActivityGet: () => pending.promise });
+  await h.context.loadSessionGroups();
+  const initialText = h.elements.sessiongrouphidden.textContent;
+  const initialHidden = h.elements.sessiongrouphiddenactivity.hidden;
+  const initialActivity = plain(h.context.hiddenSessionGroupActivity("hidden/group"));
+  pending.resolve(response(groupSnapshot()));
+  await run(h, "sessionGroupActivityFlight?.promise");
+  assert.equal(initialText, "Hidden groups (2)");
+  assert.equal(initialHidden, true);
+  assert.equal(initialActivity.pending, true);
+  assert.equal(initialActivity.unavailable, false);
+  assert.equal(initialActivity.incomplete, false);
+  assert.equal(h.context.sessionGroupActivityText(initialActivity), "Activity refresh pending");
   assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2)");
+  assert.equal(h.elements.sessiongrouphiddenactivity.hidden, true);
+});
+
+test("healthy idle polling backoff never expires hidden activity between polls", async () => {
+  const h = await setup({ cachedItems: [], groupActivityGet: () => response(groupSnapshot()) });
+  h.document.visibilityState = "visible";
+  h.context.wireSessionActivityPoll();
+  await settle();
+  const assertHealthy = (checkpoint) => {
+    assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2)", checkpoint);
+    assert.equal(h.elements.sessiongrouphiddenactivity.hidden, true, checkpoint);
+  };
+  assertHealthy("initial refresh");
+  for (const delay of [2500, 5000]) {
+    h.advance(delay);
+    await settle();
+    assertHealthy("healthy poll after " + delay + "ms");
+  }
   h.advance(7499);
   h.context.expireSessionActivities();
-  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2)");
+  assertHealthy("before the old expiry boundary");
   h.advance(1);
   h.context.expireSessionActivities();
-  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · activity unavailable");
+  assertHealthy("old expiry boundary while the next poll is still scheduled");
+  h.advance(2500);
+  await settle();
+  assertHealthy("backed-off poll completes");
+  h.advance(10000);
+  await settle();
+  assertHealthy("maximum idle interval completes");
+});
+
+test("expired group snapshots wait for refresh and 404 fallback stays incomplete", async () => {
+  let legacy = false;
+  const h = await setup({ groupActivityGet: () => legacy ? response({ error: "missing" }, 404) : response(groupSnapshot([
+    { id: "off-page", group_id: "hidden/group", activity: "running" },
+  ])) });
+  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · 1 RUNNING");
+  h.advance(14999);
+  h.context.expireSessionActivities();
+  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · 1 RUNNING");
+  h.advance(1);
+  h.context.expireSessionActivities();
+  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2)");
+  assert.equal(h.elements.sessiongrouphiddenactivity.hidden, true);
+  const expired = h.context.hiddenSessionGroupActivity("hidden/group");
+  assert.equal(expired.pending, true);
+  assert.equal(expired.unavailable, false);
+  assert.equal(expired.incomplete, false);
   legacy = true;
   h.context.mergeSessionActivities([{ id: "hidden-session", activity: "running" }]);
   await h.context.pollSessionGroupActivity(true);
   assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · 1 RUNNING · incomplete activity");
+  h.advance(15000);
+  h.context.expireSessionActivities();
+  assert.equal(h.elements.sessiongrouphidden.textContent, "Hidden groups (2) · incomplete activity");
 });
 
 function publishLocalActiveTask(c) {
@@ -544,36 +602,40 @@ function publishLocalActiveTask(c) {
     summary: { taskStates: [["local-worker", true]], busy: true, resetTasks: true } });
   assert.equal(c.executionState().activitySample.source, "task", "the observation comes from live task activity");
 }
-function assertUnavailableGroupWithLocalActivity(h, id, checkpoint) {
+function assertGroupWithLocalActivity(h, id, checkpoint, expectedStatus) {
   assertRunningAgreement(h, true, checkpoint);
   const activity = h.c.hiddenSessionGroupActivity(id);
+  const unavailable = expectedStatus === "unavailable";
   assert.equal(activity.running, 1, checkpoint + ": loaded local contribution");
   assert.equal(activity.active.some(item => item.id === h.c.sessionId), true);
-  assert.equal(activity.unavailable, true, checkpoint + ": missing snapshot evidence stays disclosed");
+  assert.equal(activity.unavailable, unavailable, checkpoint + ": explicit failure state");
   assert.equal(activity.incomplete, false);
+  assert.equal(activity.pending, expectedStatus === "pending", checkpoint + ": refresh state");
   const header = vm.runInContext("sessionGroupHeaders.get(" + JSON.stringify(id) + ")", h.c);
   assert.equal(header.running.textContent, "1");
   assert.equal(header.running.hidden, false);
   assert.equal(header.status.hidden, false);
-  assert.equal(header.status.title, "activity unavailable");
+  assert.equal(header.status.title, unavailable ? "activity unavailable" : "");
   assert.equal(h.elements.sessiongrouphiddenactivity.hidden, false);
-  assert.match(h.elements.sessiongrouphidden.textContent, /1 RUNNING · activity unavailable/);
+  const hiddenCount = h.c.orderedSessionGroups().filter(group => group.hidden).length;
+  assert.equal(h.elements.sessiongrouphidden.textContent,
+    "Hidden groups (" + hiddenCount + ") · 1 RUNNING" + (unavailable ? " · activity unavailable" : ""));
 }
 
-test("expired hidden snapshot retains fresh local active task counts and unavailable status", async () => {
+test("expired hidden snapshot retains fresh local active task counts while refresh is pending", async () => {
   const h = hiddenGroupAgreementHarness({ running: 0, waiting: 0, unknown: 0, active: [] }), c = h.c;
   const started = c.Date.now();
-  c.Date = { now: () => started + 7500 };
+  c.Date = { now: () => started + 15000 };
   c.expireSessionActivities();
-  assert.equal(c.hiddenSessionGroupActivity("hidden").unavailable, true, "the complete snapshot reached its TTL");
+  assert.equal(c.hiddenSessionGroupActivity("hidden").pending, true, "the complete snapshot reached its group TTL");
   publishLocalActiveTask(c);
-  assertUnavailableGroupWithLocalActivity(h, "hidden", "fresh task after snapshot expiry");
+  assertGroupWithLocalActivity(h, "hidden", "fresh task after snapshot expiry", "pending");
   c.renderSessionList(c.lastItems);
-  assertUnavailableGroupWithLocalActivity(h, "hidden", "repaint after snapshot expiry");
+  assertGroupWithLocalActivity(h, "hidden", "repaint after snapshot expiry", "pending");
   await h.dispose();
 });
 
-test("snapshot missing newly loaded hidden group retains local active counts and unavailable status", async () => {
+test("snapshot missing newly loaded hidden group retains local active counts while refresh is pending", async () => {
   const h = hiddenGroupAgreementHarness({ running: 0, waiting: 0, unknown: 0, active: [] }), c = h.c;
   const pending = deferred();
   c.lastItems = c.lastItems.map(item => ({ ...item, group_id: item.id === c.sessionId ? "new-hidden" : null }));
@@ -595,9 +657,9 @@ test("snapshot missing newly loaded hidden group retains local active counts and
     assert.equal(vm.runInContext('sessionGroupActivitySnapshots.get(store.base).status', c), "complete");
     assert.equal(vm.runInContext('sessionGroupActivitySnapshots.get(store.base).groups.has("new-hidden")', c), false);
     publishLocalActiveTask(c);
-    assertUnavailableGroupWithLocalActivity(h, "new-hidden", "new group while snapshot refresh is pending");
+    assertGroupWithLocalActivity(h, "new-hidden", "new group while snapshot refresh is pending", "pending");
     c.renderSessionList(c.lastItems);
-    assertUnavailableGroupWithLocalActivity(h, "new-hidden", "new group repaint while refresh is pending");
+    assertGroupWithLocalActivity(h, "new-hidden", "new group repaint while refresh is pending", "pending");
   } finally {
     pending.resolve({ json: async () => ({ groups: refreshedGroups.map(group => ({
       group_id: group.id, running: 0, waiting: 0, unknown: 0, active: [],
@@ -605,6 +667,15 @@ test("snapshot missing newly loaded hidden group retains local active counts and
     await vm.runInContext("sessionGroupActivityFlight?.promise", c);
     await h.dispose();
   }
+});
+
+test("server-reported unknown hidden activity retains local active task counts and unavailable status", async () => {
+  const h = hiddenGroupAgreementHarness({ running: 0, waiting: 0, unknown: 1, active: [] }), c = h.c;
+  publishLocalActiveTask(c);
+  assertGroupWithLocalActivity(h, "hidden", "server-reported unknown activity", "unavailable");
+  c.renderSessionList(c.lastItems);
+  assertGroupWithLocalActivity(h, "hidden", "unknown activity repaint", "unavailable");
+  await h.dispose();
 });
 
 test("group polling runs beside loaded activity every 2.5 seconds and probes on tab return and network recovery", async () => {

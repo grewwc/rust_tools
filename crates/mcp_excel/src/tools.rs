@@ -1,14 +1,14 @@
-//! 工具 schema 声明 + `tools/call` 分发与各工具逻辑。
+//! Tool schema declarations + `tools/call` dispatch and per-tool logic.
 //!
-//! 全部工具都通过 `content[0].text` 回传文本（宿主只读这一处）。
-//! 每个 osascript 操作都包在 `with_timeout` 里，超时返回不含 transport 触发词的干净错误。
+//! All tools return text via `content[0].text` (the host reads only this).
+//! Data operations are wrapped in `with_timeout`; on timeout it returns a clean error without transport trigger words.
 //!
-//! # 工具集（结构化动词，不向模型开放原生 AppleScript）
+//! # Tool set (structured verbs; native AppleScript is not exposed to the model)
 //! - open_workbook / list_sheets / read_cell / read_range / write_cell /
-//!   write_range / close_workbook —— 读写真实 Excel 软件，已实测可靠。
-//! - export_csv —— **数据落盘主力**：AppleScript 读出数据、Rust 侧写文件，
-//!   绕过 Excel 沙盒版 `save` 的 -50 限制。
-//! - save_workbook —— 实验性，尝试 Excel 原生存盘，失败给出诚实的沙盒说明。
+//!   write_range / close_workbook -- read and write the real Excel application, verified reliable.
+//! - export_csv -- **the main persistence path**: AppleScript reads the data, Rust writes the file,
+//!   bypassing the -50 limit of the sandboxed Excel `save`.
+//! - save_workbook -- experimental; tries Excel's native save and gives an honest sandbox explanation on failure.
 
 use std::path::PathBuf;
 
@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::osa;
 use mcp_stdio::{JsonRpcErr, cap_text, text_content, with_timeout};
 
-/// 每操作超时（毫秒）。默认 90s，短于宿主 request_timeout_ms（建议 120s）。
+/// Per-operation timeout (ms). Default 90s, shorter than the host request_timeout_ms (recommended 120s).
 fn op_timeout_ms() -> u64 {
     std::env::var("MCP_EXCEL_OP_TIMEOUT_MS")
         .ok()
@@ -25,7 +25,7 @@ fn op_timeout_ms() -> u64 {
         .unwrap_or(90_000)
 }
 
-/// initialize 结果。
+/// initialize result.
 pub fn initialize_result() -> Value {
     json!({
         "protocolVersion": "2024-11-05",
@@ -34,7 +34,7 @@ pub fn initialize_result() -> Value {
     })
 }
 
-/// tools/list 结果：驱动真实 Excel 软件的结构化动词工具。
+/// tools/list result: structured-verb tools driving the real Excel application.
 pub fn tools_list_result() -> Value {
     json!({
         "tools": [
@@ -159,7 +159,7 @@ pub fn tools_list_result() -> Value {
     })
 }
 
-/// tools/call 分发。
+/// tools/call dispatch.
 pub async fn handle_tools_call(params: Option<Value>) -> Result<Value, JsonRpcErr> {
     let params = params.unwrap_or_else(|| json!({}));
     let name = params
@@ -190,7 +190,7 @@ pub async fn handle_tools_call(params: Option<Value>) -> Result<Value, JsonRpcEr
     }
 }
 
-// ---- 参数助手 ----
+// ---- argument helpers ----
 
 fn require_str(args: &Value, key: &str) -> Result<String, JsonRpcErr> {
     args.get(key)
@@ -207,7 +207,7 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// 确保 Excel 可用；不可用时返回诚实的 JSON-RPC 错误。
+/// Ensures Excel is available; returns an honest JSON-RPC error when it is not.
 async fn ensure_excel() -> Result<(), JsonRpcErr> {
     osa::excel_version()
         .await
@@ -215,7 +215,7 @@ async fn ensure_excel() -> Result<(), JsonRpcErr> {
         .map_err(|e| JsonRpcErr::new(-32000, &format!("Microsoft Excel unavailable: {e}"), None))
 }
 
-// ---- 各工具实现 ----
+// ---- tool implementations ----
 
 async fn tool_open_workbook(args: &Value) -> Result<Value, JsonRpcErr> {
     let path = require_str(args, "path")?;
@@ -239,7 +239,7 @@ async fn tool_read_cell(args: &Value) -> Result<Value, JsonRpcErr> {
     let cell = require_str(args, "cell")?;
     let sheet = opt_str(args, "sheet");
     ensure_excel().await?;
-    // 幂等确保已打开。
+    // Idempotently ensure it is open.
     let _ = osa::open_workbook(&path).await;
     let value = with_timeout(
         op_timeout_ms(),
@@ -291,7 +291,7 @@ async fn tool_write_range(args: &Value) -> Result<Value, JsonRpcErr> {
         .and_then(|v| v.as_array())
         .ok_or_else(|| JsonRpcErr::new(-32602, "missing 'rows' (2D array)", None))?;
 
-    // 解析起始单元格的列字母与行号，逐格写入。
+    // Parse the starting cell's column letters and row number, then write cell by cell.
     let (start_col, start_row) = parse_a1(&start)
         .ok_or_else(|| JsonRpcErr::new(-32602, &format!("invalid start_cell '{start}'"), None))?;
 
@@ -327,7 +327,7 @@ async fn tool_export_csv(args: &Value) -> Result<Value, JsonRpcErr> {
     ensure_excel().await?;
     let _ = osa::open_workbook(&path).await;
 
-    // 走已验证可靠的 read_range(used range) → TSV，再 Rust 侧转 CSV 落盘（绕过 save -50）。
+    // Use the verified read_range(used range) -> TSV, then convert to CSV and persist from Rust (bypassing save -50).
     let tsv = with_timeout(
         op_timeout_ms(),
         osa::read_range(&path, sheet.as_deref(), None),
@@ -354,7 +354,7 @@ async fn tool_save_workbook(args: &Value) -> Result<Value, JsonRpcErr> {
     match with_timeout(op_timeout_ms(), osa::save_as(&path, &dest)).await {
         Ok(_) => Ok(text_content(format!("Saved workbook as {dest}"))),
         Err(e) => {
-            // 沙盒 -50 是已知系统限制：给出诚实、可操作的说明，引导用 export_csv。
+            // Sandbox -50 is a known system limitation: give an honest, actionable explanation pointing to export_csv.
             Ok(text_content(format!(
                 "Native save failed ({}). Microsoft Excel is sandboxed and its AppleScript 'save as' commonly returns error -50 in a non-interactive context. Use export_csv to persist data reliably instead.",
                 e.message
@@ -370,9 +370,9 @@ async fn tool_close_workbook(args: &Value) -> Result<Value, JsonRpcErr> {
     Ok(text_content(format!("close: {msg}")))
 }
 
-// ---- A1 地址与值转换助手 ----
+// ---- A1 address and value conversion helpers ----
 
-/// 解析 A1 地址为 (0-based 列号, 1-based 行号)。仅接受形如 `AB12`。
+/// Parses an A1 address into (0-based column, 1-based row). Accepts only forms like `AB12`.
 fn parse_a1(addr: &str) -> Option<(usize, usize)> {
     let addr = addr.trim();
     let split = addr.find(|c: char| c.is_ascii_digit())?;
@@ -391,7 +391,7 @@ fn parse_a1(addr: &str) -> Option<(usize, usize)> {
     Some((col - 1, row))
 }
 
-/// 0-based 列号 → 列字母（0→A, 25→Z, 26→AA）。
+/// 0-based column number -> column letters (0->A, 25->Z, 26->AA).
 fn col_to_letters(mut col: usize) -> String {
     let mut s = String::new();
     loop {
@@ -405,7 +405,7 @@ fn col_to_letters(mut col: usize) -> String {
     s
 }
 
-/// 把 JSON cell 值转成 (字面量文本, 是否数值)。字符串按文本，数字按数值。
+/// Converts a JSON cell value into (literal text, is_number). Strings as text, numbers as numbers.
 fn cell_value_literal(v: &Value) -> (String, bool) {
     match v {
         Value::Number(n) => (n.to_string(), true),
@@ -416,12 +416,12 @@ fn cell_value_literal(v: &Value) -> (String, bool) {
     }
 }
 
-/// TSV → CSV：按 tab 切列、按行处理，需要时给字段加引号并转义内部引号。
+/// TSV -> CSV: split columns by tab, process row by row, quote fields when needed and escape inner quotes.
 fn tsv_to_csv(tsv: &str) -> String {
     let mut out = String::new();
     for line in tsv.lines() {
-        // read_range 每行末尾会多一个分隔符（拼接风格），先剥掉再切列，
-        // 避免尾部多出一个空字段（表现为行尾多一个逗号）。
+        // read_range leaves an extra separator at the end of each row (concatenation style); strip it before splitting,
+        // avoiding a trailing empty field (which shows up as an extra comma at the end of the row).
         let line = line.trim_end_matches('\t');
         let fields: Vec<&str> = line.split('\t').collect();
         let row: Vec<String> = fields.iter().map(|f| csv_escape(f)).collect();
@@ -431,7 +431,7 @@ fn tsv_to_csv(tsv: &str) -> String {
     out
 }
 
-/// CSV 字段转义：含逗号/引号/换行时用双引号包裹并把 `"` 转成 `""`。
+/// CSV field escaping: wrap in double quotes when the field contains commas/quotes/newlines, and turn `"` into `""`.
 fn csv_escape(field: &str) -> String {
     if field.contains(',') || field.contains('"') || field.contains('\n') {
         format!("\"{}\"", field.replace('"', "\"\""))

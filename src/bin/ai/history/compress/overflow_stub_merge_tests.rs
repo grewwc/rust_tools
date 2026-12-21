@@ -31,7 +31,7 @@ fn note(text: &str) -> Message {
     msg(ROLE_INTERNAL_NOTE, text)
 }
 
-/// 构造一条旧版 role=user 的合并指针（模拟修复前落盘的快照）。
+/// Builds a legacy role=user merged pointer (simulating a snapshot persisted before the fix).
 fn old_merged_stub(count: usize, dir: &str) -> Message {
     msg(
         "user",
@@ -117,8 +117,8 @@ fn merged_stub_survives_request_normalization_with_all_directories() {
     ];
     merge_old_user_overflow_stubs(&mut messages, 1, None);
 
-    // 模拟修复前已经落入上下文快照的首版格式：它把目录误标成「归档文件」。
-    // 新版本必须兼容恢复，不能只修复新生成的指针。
+    // Simulate the first-version format already in a context snapshot before the fix: it mislabeled the directory as "archive file".
+    // The new version must recover compatibly, not just fix newly generated pointers.
     let merged_idx = messages
         .iter()
         .position(|message| {
@@ -129,7 +129,7 @@ fn merged_stub_survives_request_normalization_with_all_directories() {
         .replace("archive_directory_path: ", "归档文件: ");
     messages[merged_idx].content = Value::String(legacy);
 
-    // 模拟合并后的上下文进入下一次真实请求入口。
+    // Simulate the merged context entering the next real request entry.
     let normalized = compress_messages_for_context(messages, 100_000, 0, 0, None, None);
     let merged = normalized
         .iter()
@@ -161,8 +161,8 @@ fn merged_stub_survives_request_normalization_with_all_directories() {
     assert!(is_preserved_user_or_image_stub(&merged));
 }
 
-/// 已有合并指针必须吸收后续老化的单文件 stub，始终收敛为一个指针，
-/// 否则长会话会变成「每 4 条新增一个合并指针」的线性膨胀。
+/// An existing merged pointer must absorb subsequently aged single-file stubs and always converge to one pointer,
+/// otherwise long sessions grow linearly ("one merged pointer per 4 new items").
 #[test]
 fn repeated_merge_absorbs_new_stubs_into_one_pointer() {
     let dir = "/sessions/test-session/assets";
@@ -184,7 +184,7 @@ fn repeated_merge_absorbs_new_stubs_into_one_pointer() {
     }
     merge_old_user_overflow_stubs(&mut messages, 1, None);
 
-    // 一个聚合指针 + 两个结构边界 stub + 最新 user，消息数仍是 O(1)。
+    // One aggregate pointer + two structural boundary stubs + the latest user message: the message count stays O(1).
     assert_eq!(messages.len(), 4, "{messages:?}");
     let merged = value_to_string(&messages[0].content);
     assert!(
@@ -217,7 +217,7 @@ fn merge_old_user_overflow_stubs_keeps_below_threshold() {
     ];
     merge_old_user_overflow_stubs(&mut messages, 1, None);
     assert_eq!(messages.len(), 4);
-    // 3 条 stub 原样保留（不足阈值不合并），最近轮次不受影响。
+    // 3 stubs are kept as-is (below the threshold, no merge), and the latest turns are unaffected.
     assert!(
         messages[..3]
             .iter()
@@ -243,7 +243,7 @@ fn batch_skips_user_candidates_instead_of_breaking() {
     ];
     let removed = trim_removable_messages_batch(&mut messages, 40, None);
     assert!(removed);
-    // 两个可裁的 assistant 长文本被移除；user 全部保留（含旧轮次 q2）。
+    // Two prunable long assistant texts are removed; all user messages are kept (including q2 from an older turn).
     assert_eq!(messages.len(), 4, "{messages:?}");
     assert!(
         messages.iter().all(|m| {
@@ -261,8 +261,8 @@ fn batch_skips_user_candidates_instead_of_breaking() {
     );
 }
 
-/// internal_note 被裁剪时必须有可搜索的逐字归档，同时不能重复 append 到
-/// overflow-history.md 造成长期膨胀。
+/// A pruned internal_note must have a searchable verbatim archive, without appending to
+/// overflow-history.md repeatedly and causing long-term growth.
 #[test]
 fn batch_archives_internal_notes_deduplicated() {
     let dir = std::env::temp_dir().join(format!(
@@ -334,14 +334,14 @@ fn batch_uses_low_budget_three_turn_tail_before_crossing_48k() {
 
     assert!(messages_total_chars(&messages) > KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS);
     assert!(trim_removable_messages_batch(&mut messages, 40_000, None));
-    // 第三近用户轮次不得在跨过 48K 前被裁掉
+    // The third-most-recent user turn must not be pruned before crossing 48K
     assert!(
         messages
             .iter()
             .any(|m| value_to_string(&m.content).contains("third-recent-user")),
         "第三近用户轮次不得在跨过 48K 前被裁掉: {messages:?}"
     );
-    // 第三近 assistant 正文必须完整保留（旧逻辑只保 2 轮时会删掉它）
+    // The third-most-recent assistant body must be preserved intact (the old logic kept only 2 turns and deleted it)
     assert!(
         messages
             .iter()
@@ -364,8 +364,8 @@ fn batch_uses_low_budget_three_turn_tail_before_crossing_48k() {
 
 #[test]
 fn merge_old_user_overflow_stubs_migrates_role_of_single_old_merged_stub() {
-    // 旧版快照可能只有一条 role=user 的合并指针、无新增单条 stub。
-    // 即使不触发重新折叠，角色也必须迁移为 internal_note。
+    // A legacy snapshot may have only one role=user merged pointer and no new single stub.
+    // Even if no re-fold is triggered, the role must migrate to internal_note.
     let mut messages = vec![
         old_merged_stub(4, "/tmp/assets/overflow"),
         msg("assistant", "old-resp"),
@@ -419,8 +419,8 @@ fn normalize_preserved_message_stubs_migrates_legacy_single_pointer() {
     );
 }
 
-/// 回归：生产路径第二轮压缩（summary_max_chars == 0）不得丢弃
-/// prepare_turn 已生成的早期对话摘要 note / 归档 note。
+/// Regression: the second compression round in the production path (summary_max_chars == 0) must not discard
+/// the early-conversation summary note / archive note already produced by prepare_turn.
 #[test]
 fn second_pass_zero_summary_budget_keeps_early_summary_and_archive_notes() {
     let messages = vec![
@@ -432,9 +432,9 @@ fn second_pass_zero_summary_budget_keeps_early_summary_and_archive_notes() {
         msg("assistant", "a2"),
         msg("user", "最近的用户轮次"),
     ];
-    // keep_last=1：仅最近一个真实 user 轮次留在尾窗，摘要/归档 note 落入 older 段。
-    // summary_max_chars=0：不重建摘要，旧摘要 note 必须像 checkpoint 一样保留，
-    // 否则 orchestrator 的第二轮压缩会静默丢掉 prepare_turn 生成的摘要。
+    // keep_last=1: only the latest real user turn stays in the tail window; summary/archive notes fall into the older segment.
+    // summary_max_chars=0: no summary is rebuilt, so the old summary note must be preserved like a checkpoint,
+    // otherwise the orchestrator's second compression round silently drops the summary produced by prepare_turn.
     let out = compress_messages_for_context(messages, 1_000_000, 1, 0, None, None);
     let texts: Vec<String> = out.iter().map(|m| value_to_string(&m.content)).collect();
     assert!(

@@ -34,9 +34,9 @@ pub(crate) struct RequestBody<'a> {
     pub(crate) reasoning_effort: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) reasoning: Option<Value>,
-    /// 流式请求显式索取 usage 统计：`{ "include_usage": true }`。
-    /// 部分 provider（已知 DashScope compatible-mode）流式下默认不返回 `usage`，
-    /// 必须显式声明，否则 token 用量无法统计、`/usage` 会漏计。非流式时为 None。
+    /// Streaming requests explicitly ask for usage stats: `{ "include_usage": true }`.
+    /// Some providers (DashScope compatible-mode is known) do not return `usage` by default when streaming,
+    /// so it must be declared explicitly; otherwise token usage cannot be counted and `/usage` undercounts. None when not streaming.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stream_options: Option<Value>,
     /// Output cap derived from the registry's `max_output_tokens`, clamped to
@@ -57,10 +57,10 @@ pub(crate) struct RequestBody<'a> {
     /// dialects that can surface them (Anthropic `tool_result.is_error`).
     #[serde(skip)]
     pub(crate) tool_errors: Option<&'a FxHashMap<String, bool>>,
-    /// 模型能力位（来自模型注册表 models/ 的 `reasoning_encrypted_replay`）：开启后
-    /// Responses 请求带 `include: ["reasoning.encrypted_content"]` 索取加密推理项。
-    /// 在 builder 阶段用原始 model key 解析，避免 protocol 层用（可能加密的）
-    /// request model name 反查失败。`#[serde(skip)]`：非 chat-completions 字段。
+    /// Model capability bit (from `reasoning_encrypted_replay` in the models/ registry): when enabled,
+    /// Responses requests carry `include: ["reasoning.encrypted_content"]` to request encrypted reasoning items.
+    /// Resolved in the builder stage with the original model key, so the protocol layer does not look it up with a (possibly encrypted)
+    /// request model name and fail. `#[serde(skip)]`: not a chat-completions field.
     #[serde(skip)]
     pub(crate) reasoning_encrypted_replay: bool,
     /// Character-based prompt-token estimate for this request, computed once in
@@ -322,8 +322,8 @@ impl StreamChunk {
 pub(crate) struct StreamChoice {
     #[serde(default)]
     pub(crate) delta: StreamDelta,
-    /// 少数 OpenAI-compatible 网关会把快照块放在 `message` 而不是 `delta`。
-    /// 统一折叠进 delta，后续流处理层不需要认识这种 wire 差异。
+    /// A few OpenAI-compatible gateways put snapshot chunks in `message` instead of `delta`.
+    /// Fold them uniformly into delta so later stream layers do not need to know about this wire difference.
     #[serde(default)]
     pub(crate) message: StreamDelta,
     #[serde(

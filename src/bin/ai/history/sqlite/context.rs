@@ -9,15 +9,15 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::super::compress;
 use super::super::compress::{
-    COMPRESSED_TOOL_EVIDENCE_MARKER, PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
-    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX, PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
+    COMPRESSED_TOOL_EVIDENCE_MARKER, INCREMENTAL_SUMMARY_PREFIX,
+    PERSISTED_ANSWER_REASONING_REPLAY_PREFIX, PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
+    PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX, PERSISTED_REASONING_REPLAY_PREFIX,
 };
 use super::super::tool_guidance::ToolGuidanceFilter;
 use super::super::types::{Message, ROLE_INTERNAL_NOTE, RUNTIME_DERIVED_ASSISTANT_ORIGIN};
 use super::connection::{
     open_history_db, open_history_db_with_busy_timeout, sqlite_error, with_cached_read_conn,
 };
-use aios_kernel::flock::with_session_state_lock_until;
 use super::migrations::init_history_schema;
 use super::revision::{
     bump_history_revision, clear_context_snapshot_compression_state, history_generation,
@@ -27,6 +27,7 @@ use super::store::{
     read_messages_with_sql,
 };
 use super::{ContextHistory, SnapshotReadMeta, SnapshotStamp};
+use aios_kernel::flock::with_session_state_lock_until;
 
 fn read_projected_canonical_messages_after_id(
     conn: &Connection,
@@ -171,7 +172,9 @@ pub(in crate::ai) fn read_context_history_sqlite(
 /// users. Images use a nominal in-memory charge that raw JSON cannot safely
 /// upper-bound, so any potential image marker forces the exact path. Guidance
 /// filtering and persisted-message sanitization can only remove or shrink
-/// the billable values. Raw tool state may overstate the projection when a
+/// the billable values. Rows with runtime metadata or rendered summary sources
+/// use the exact Rust billing helper because their request-visible fields differ
+/// from the stored JSON. Raw tool state may overstate the projection when a
 /// tool batch has no matching result or its reasoning is deferred. Rebill the
 /// canonical tail when its tool state can change the preflight decision.
 pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
@@ -207,8 +210,9 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
             })
             .map(|(source_message_id, _, _)| source_message_id);
         let after_id = snapshot_source.unwrap_or(0);
-        // Canonical assistant answers retain only encrypted replay and runtime
-        // provenance for history billing. Plaintext is dropped or deferred.
+        // Canonical assistant answers retain encrypted replay and runtime
+        // provenance for request replay; the outer query excludes all persisted
+        // reasoning replay from the history size budget.
         let canonical_tail_sql = "
             SELECT role, content, tool_calls,
                    CASE WHEN role = 'assistant'
@@ -252,12 +256,20 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                      FILTER (WHERE is_canonical AND role = 'assistant'
                              AND tool_calls IS NOT NULL AND tool_calls <> '[]'), 0)
              FROM (
-                 SELECT *, length(content) + COALESCE(length(tool_calls), 0)
-                         + billed_reasoning_chars AS stored_message_chars
+                 SELECT *, CASE
+                         WHEN instr(reasoning_content, 'runtime-origin:') = 1
+                              OR ((role = 'system' OR role = ?1)
+                                  AND instr(content, ?9) > 0)
+                         THEN 0
+                         ELSE length(content) + COALESCE(length(tool_calls), 0)
+                              + billed_reasoning_chars
+                     END AS stored_message_chars
                  FROM (
                      SELECT *, CASE WHEN role = 'assistant'
                                          AND (substr(reasoning_content, 1, length(?4)) = ?4
-                                              OR substr(reasoning_content, 1, length(?7)) = ?7)
+                                              OR substr(reasoning_content, 1, length(?6)) = ?6
+                                              OR substr(reasoning_content, 1, length(?7)) = ?7
+                                              OR substr(reasoning_content, 1, length(?8)) = ?8)
                                     THEN 0 ELSE COALESCE(length(reasoning_content), 0) END
                                AS billed_reasoning_chars
                      FROM ({projection_sql})
@@ -266,10 +278,10 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
         );
         let (
             user_rows,
-            stored_chars,
+            mut stored_chars,
             compressed_tool_evidence_chars,
             potential_image_rows,
-            canonical_chars,
+            mut canonical_chars,
             canonical_tool_state_chars,
         ) = tx
             .query_row(
@@ -282,6 +294,8 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                     RUNTIME_DERIVED_ASSISTANT_ORIGIN,
                     PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
                     PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
+                    PERSISTED_REASONING_REPLAY_PREFIX,
+                    INCREMENTAL_SUMMARY_PREFIX,
                 ],
                 |row| {
                     Ok((
@@ -295,6 +309,64 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                 },
             )
             .map_err(|error| io::Error::other(error.to_string()))?;
+
+        // The main query leaves these rows at zero so the existing Rust billing
+        // rules can account for cleared metadata, replayed reminders, and summary
+        // source locators without duplicating those rules in SQL.
+        let special_sql = format!(
+            "SELECT role, content, tool_calls, reasoning_content, is_canonical
+             FROM ({projection_sql})
+             WHERE instr(reasoning_content, 'runtime-origin:') = 1
+                OR ((role = 'system' OR role = ?1) AND instr(content, ?9) > 0)"
+        );
+        let mut special_stmt = tx
+            .prepare(&special_sql)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let special_rows = special_stmt
+            .query_map(
+                params![
+                    ROLE_INTERNAL_NOTE,
+                    COMPRESSED_TOOL_EVIDENCE_MARKER,
+                    after_id,
+                    PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
+                    RUNTIME_DERIVED_ASSISTANT_ORIGIN,
+                    PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
+                    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
+                    PERSISTED_REASONING_REPLAY_PREFIX,
+                    INCREMENTAL_SUMMARY_PREFIX,
+                ],
+                |row| {
+                    let role: String = row.get(0)?;
+                    let content: String = row.get(1)?;
+                    let tool_calls: Option<String> = row.get(2)?;
+                    Ok((
+                        Message {
+                            role,
+                            content: decode_message_content(&content),
+                            tool_calls: decode_tool_calls(tool_calls.as_deref()),
+                            tool_call_id: None,
+                            reasoning_content: row.get(3)?,
+                        },
+                        row.get::<_, i64>(4)? != 0,
+                    ))
+                },
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        drop(special_stmt);
+        for (message, is_canonical) in special_rows {
+            let chars = i64::try_from(compress::message_history_budget_chars(&message))
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            stored_chars = stored_chars
+                .checked_add(chars)
+                .ok_or_else(|| io::Error::other("context char accounting overflow"))?;
+            if is_canonical {
+                canonical_chars = canonical_chars
+                    .checked_add(chars)
+                    .ok_or_else(|| io::Error::other("canonical char accounting overflow"))?;
+            }
+        }
 
         let within =
             |value: i64, limit: usize| usize::try_from(value).is_ok_and(|value| value <= limit);
@@ -321,7 +393,7 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
             let snapshot_chars = stored_chars - canonical_chars;
             usize::try_from(snapshot_chars)
                 .ok()
-                .and_then(|chars| chars.checked_add(compress::messages_total_chars_pub(&tail)))
+                .and_then(|chars| chars.checked_add(compress::messages_history_budget_chars(&tail)))
                 .is_some_and(|chars| chars <= history_max_chars)
         } else {
             false

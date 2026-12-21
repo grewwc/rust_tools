@@ -35,7 +35,7 @@ use aux::{SESSION_TITLE_BODY_TIMEOUT_SECS, SESSION_TITLE_REQUEST_TIMEOUT_SECS};
 pub(in crate::ai) use critical_review::{
     CriticalReviewError, CriticalReviewResponse, execute_critical_premises_review,
 };
-pub(crate) use current_budget::CurrentRequestBudget;
+pub(crate) use current_budget::{ContextLimits, CurrentRequestBudget};
 #[allow(unused_imports)]
 pub(crate) use error::{
     AUTO_SUBAGENT_REQUEST_MAX_ATTEMPTS, AUTO_SUBAGENT_RESPONSE_HEADER_TIMEOUT_SECS,

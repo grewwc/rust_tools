@@ -34,9 +34,9 @@ struct ExplicitEnableState {
     auto_task_lifecycle_names: Vec<String>,
 }
 
-/// active/catalog/pending 都是 turn 级状态，避免并发 Agent 覆盖或偷取消费。
-/// 前台显式启用的工具按 session 保留以维持跨 turn 语义；子 Agent 则绑定其
-/// 独立 turn，并在 turn 结束时清理。
+/// active/catalog/pending are all turn-level state, avoiding overwrites or stolen consumption between concurrent agents.
+/// Tools explicitly enabled in the foreground are kept per session to preserve cross-turn semantics; subagents bind to their
+/// own independent turn and are cleaned up when it ends.
 #[derive(Default)]
 struct EnableState {
     turns: FastMap<TurnIdentity, TurnEnableState>,
@@ -54,8 +54,8 @@ fn clear_turn_state(s: &mut EnableState, turn: &TurnIdentity, owner: &EnableOwne
     }
 }
 
-/// 把 enable_tools 的 turn 级状态绑定到 driver turn future 的生命周期。
-/// 即使 turn 提前报错、被 abort 或发生 unwind，Drop 也会清理对应条目。
+/// Binds enable_tools' turn-level state to the lifetime of the driver turn future.
+/// Even if the turn errors early, is aborted, or unwinds, Drop cleans up the corresponding entries.
 #[must_use = "guard 必须持有到 turn future 结束"]
 pub(crate) struct EnableTurnStateGuard {
     turn: TurnIdentity,
@@ -1384,9 +1384,9 @@ mod tests {
                 "{hidden} must not be listed for a default agent"
             );
         }
-        // 组快捷键一行也不能宣传 executor 组（enable 它只会得到 Unknown）。
+        // The group-shortcut line must not advertise the executor group either (enabling it only yields Unknown).
         assert!(!output.contains("executor("), "{output}");
-        // 非原语工具不受影响：task 家族仍在目录中。
+        // Non-primitive tools are unaffected: the task family is still in the catalog.
         assert!(output.contains("  - task_spawn:"), "{output}");
 
         let enabled =

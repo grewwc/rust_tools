@@ -9316,6 +9316,9 @@ function setAnswerDuration(root, ms) {
     actions.insertBefore(label, actions.querySelector("[data-copy-answer]"));
   }
   label.textContent = "(耗时 " + formatElapsed(ms) + ")";
+  // Remember the figure on the node: a sealed answer can be re-rendered from
+  // history (innerHTML rebuild), which drops the footer hint.
+  root._turnElapsedMs = ms;
 }
 // Construction owns only the detached node; callers own mounting and effects.
 function createPlainMessageNode(role, text, cls, markdown = false) {
@@ -14571,7 +14574,7 @@ let sessionGroupActivityScopeBase = null;
 let sessionGroupActivitySeq = 0;
 function hiddenSessionGroupActivity(id) {
   const snapshot = sessionGroupActivitySnapshots.get(store.base);
-  const fresh = !!snapshot && Date.now() - snapshot.at < SESSION_ACTIVITY_MAX_AGE_MS;
+  const fresh = !!snapshot && Date.now() - snapshot.at < SESSION_GROUP_ACTIVITY_MAX_AGE_MS;
   const group = fresh && snapshot.status === "complete" ? snapshot.groups.get(id) : null;
   if (group) {
     let { running, waiting } = group;
@@ -14594,9 +14597,10 @@ function hiddenSessionGroupActivity(id) {
       active.set(item.id, { id: item.id, activity: "running", waiting: activity.waiting,
         waiting_prompt: activity.sample?.waitingPrompt || "" });
     }
-    return { ...group, running, waiting, active: [...active.values()], unavailable: group.unknown > 0, incomplete: false };
+    return { ...group, running, waiting, active: [...active.values()], unavailable: group.unknown > 0, incomplete: false, pending: false };
   }
-  // Missing snapshot coverage still exposes loaded activity while disclosing the gap.
+  // Loaded activity remains useful while the next snapshot is pending. Only an
+  // explicit failure or server-reported unknown activity is unavailable.
   let running = 0, waiting = 0;
   const active = [], seen = new Set();
   for (const item of sessionGroupRenderedItems(lastItems)) {
@@ -14608,13 +14612,17 @@ function hiddenSessionGroupActivity(id) {
     else continue;
     active.push({ id: item.id, activity: "running", waiting: activity.waiting, waiting_prompt: activity.sample?.waitingPrompt || "" });
   }
-  const incomplete = fresh && snapshot.status !== "complete" && snapshot.status !== "unavailable";
-  return { running, waiting, unknown: 0, active, unavailable: !incomplete, incomplete };
+  const unavailable = snapshot?.status === "unavailable"
+    || (snapshot?.status === "complete" && snapshot.groups.get(id)?.unknown > 0);
+  const incomplete = !unavailable && snapshot?.status === "incomplete";
+  const pending = !unavailable && !incomplete;
+  return { running, waiting, unknown: 0, active, unavailable, incomplete, pending };
 }
 function sessionGroupActivityText(activity) {
   return (activity.running ? activity.running + " RUNNING · " : "")
     + (activity.waiting ? activity.waiting + " WAITING · " : "")
-    + (activity.unavailable ? "activity unavailable" : activity.incomplete ? "incomplete activity (loaded sessions)" : "Activity up to date");
+    + (activity.unavailable ? "activity unavailable" : activity.incomplete ? "incomplete activity (loaded sessions)"
+      : activity.pending ? "Activity refresh pending" : "Activity up to date");
 }
 async function pollSessionGroupActivity(force = false) {
   const base = store.base;
@@ -14670,6 +14678,8 @@ async function pollSessionGroupActivity(force = false) {
 const SESSION_ACTIVITY_POLL_MS = 2500;
 const SESSION_ACTIVITY_IDLE_MAX_MS = 10000; // idle sidebars refresh less often; running ones stay fast
 const SESSION_ACTIVITY_MAX_AGE_MS = SESSION_RUNNING_TTL_MS;
+// Group snapshots must survive the slowest healthy poll and its request deadline.
+const SESSION_GROUP_ACTIVITY_MAX_AGE_MS = SESSION_ACTIVITY_IDLE_MAX_MS + 5000;
 // `var`, not `const`: the execution model binds before this block is
 // evaluated, and its first update reads this TTL through remoteTurnIsFresh.
 var REMOTE_RUNNING_TTL_MS = SESSION_ACTIVITY_MAX_AGE_MS;
@@ -18124,6 +18134,7 @@ function recoveredProgressView(sid = sessionId) {
     decorateAndLoad(node);
     addAnswerCopy(node, text);
     if (node._messageTimeSource) setMessageTimestamp(node, node._messageTimeSource);
+    if (typeof node._turnElapsedMs === "number") setAnswerDuration(node, node._turnElapsedMs);
   };
   const reconcileAnswerHistory = (allowText = false, scope = null) => {
     const unowned = answerBubbles.filter((candidate) => !candidate._replayHistoryOwned);

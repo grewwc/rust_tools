@@ -235,7 +235,8 @@ pub(in crate::ai::driver::turn_runtime) use crate::ai::history::compress::{
 };
 /// Pre-request character target for the last-resort summary pass.
 /// [`llm_summary_budget::LlmSummaryBudget`] admits model calls from measured
-/// input pressure; this character heuristic alone cannot trigger a summary.
+/// input pressure; this character target is the same measured input-allowance
+/// limit translated at the shared ratio and cannot independently trigger a summary.
 pub(in crate::ai::driver::turn_runtime) fn pre_request_llm_summary_threshold(
     model: &str,
     history_max_chars: usize,
@@ -246,27 +247,31 @@ pub(in crate::ai::driver::turn_runtime) fn pre_request_llm_summary_threshold(
         .min(llm_summary_char_threshold(model))
 }
 
-/// Window-derived character estimate, bounded below by the hard floor.
-///
-/// The characters-per-token conversion is a sizing heuristic; normalized
-/// request tokens and the shared summary budget govern summary admission.
+/// Shared chars-per-token conversion for translating the measured
+/// [`ContextLimits`](crate::ai::request::ContextLimits) token limits into the
+/// character thresholds used by compaction targets and tests.
+const THRESHOLD_CHARS_PER_TOKEN: usize = 2;
+
+fn token_limit_chars(tokens: usize) -> usize {
+    tokens.saturating_mul(THRESHOLD_CHARS_PER_TOKEN)
+}
+
+/// Character equivalent of the measured input allowance, bounded below by the
+/// hard floor. Normalized request tokens and the shared summary budget govern
+/// summary admission.
 pub(in crate::ai::driver::turn_runtime) fn llm_summary_char_threshold(model: &str) -> usize {
-    const CHARS_PER_TOKEN: usize = 2;
-    crate::ai::models::context_window_tokens(model)
-        .saturating_mul(CHARS_PER_TOKEN)
+    let limits = crate::ai::request::ContextLimits::for_model(model, None);
+    token_limit_chars(limits.input_allowance_tokens)
         .max(MID_TURN_COMPRESS_HARD_FLOOR)
 }
 
-/// Reserve part of the model window when deriving the early-compaction
-/// character target, leaving headroom for request overhead and output.
-/// This conversion does not measure the normalized request's token usage.
+/// Character equivalent of the measured soft target, bounded below by the soft
+/// floor. This shares [`ContextLimits`](crate::ai::request::ContextLimits) with
+/// measured request budgets, so their headroom for output and overhead is the
+/// same; it does not measure the normalized request's token usage itself.
 pub(in crate::ai::driver::turn_runtime) fn token_window_char_ceiling(model: &str) -> usize {
-    const CHARS_PER_TOKEN: usize = 2;
-    let window = crate::ai::models::context_window_tokens(model);
-    window
-        .saturating_mul(CHARS_PER_TOKEN)
-        .saturating_mul(3)
-        .saturating_div(5)
+    let limits = crate::ai::request::ContextLimits::for_model(model, None);
+    token_limit_chars(limits.soft_target_tokens)
         .max(MID_TURN_COMPRESS_SOFT_FLOOR)
 }
 pub(in crate::ai) use debug::report_agent_hang_debug;
@@ -284,6 +289,32 @@ mod tests {
         history::{Message, SessionStore, build_message_arr},
         types::{App, AppConfig},
     };
+
+    #[test]
+    fn char_thresholds_track_measured_context_limits() {
+        let model = crate::ai::model_names::all()
+            .into_iter()
+            .find(|entry| crate::ai::models::context_window_tokens(&entry.key) >= 1_000_000)
+            .expect("registry must contain a >=1M-token model")
+            .key
+            .clone();
+        let limits = crate::ai::request::ContextLimits::for_model(&model, None);
+
+        assert_eq!(
+            token_window_char_ceiling(&model),
+            limits
+                .soft_target_tokens
+                .saturating_mul(THRESHOLD_CHARS_PER_TOKEN)
+                .max(MID_TURN_COMPRESS_SOFT_FLOOR)
+        );
+        assert_eq!(
+            llm_summary_char_threshold(&model),
+            limits
+                .input_allowance_tokens
+                .saturating_mul(THRESHOLD_CHARS_PER_TOKEN)
+                .max(MID_TURN_COMPRESS_HARD_FLOOR)
+        );
+    }
 
     #[test]
     fn compression_report_merges_adjacent_stages_into_one_line() {

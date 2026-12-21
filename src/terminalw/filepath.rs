@@ -93,14 +93,14 @@ pub fn glob_suffix_regex(pattern: &str, case_insensitive: bool) -> Result<Regex,
     Regex::new(&format!("^(?s:.+/)?{src}$")).map_err(|e| format!("invalid glob pattern: {e}"))
 }
 
-/// 递归遍历 `dir`，将每个文件的完整路径与 `re` 匹配。
+/// Recursively walks `dir`, matching each entry's full path against `re`.
 fn walk_and_match(dir: &Path, re: &Regex, out: &mut Vec<String>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{dir:?}: {e}"))?;
     for entry in entries {
         let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path();
         let s = path.to_string_lossy().to_string();
-        // 同时匹配文件和目录（glob `*` 经常用来匹配目录名）
+        // Match both files and directories (glob `*` often matches directory names)
         if re.is_match(&s) {
             out.push(s);
         }
@@ -115,7 +115,7 @@ pub fn glob_paths(pattern: &str, root_path: &str) -> Result<Vec<String>, String>
     let p = Path::new(root_path).join(pattern);
     let pat = p.to_string_lossy().to_string();
     let re = glob_regex(&pat, false)?;
-    // 找到通配符之前的目录前缀作为遍历起点
+    // Use the directory prefix before the wildcard as the traversal root
     let root = match pat
         .char_indices()
         .find(|(_, c)| matches!(c, '*' | '?' | '['))

@@ -48,8 +48,8 @@ pub(super) fn extract_round_tool_signatures_inner(
     for tc in tool_calls.iter() {
         let name = tc.function.name.as_str();
         let args_raw = tc.function.arguments.as_str();
-        // 归一化 args：解析为 Value 后再 to_string，去掉空白噪音。
-        // coarse 模式下先剥离易变翻页参数，让同一目标资源的不同分页折叠为同一签名。
+        // Normalize args: parse as Value then to_string, removing whitespace noise.
+        // In coarse mode, strip volatile paging arguments first so different pages of the same target resource fold into one signature.
         let args_norm = serde_json::from_str::<Value>(args_raw)
             .map(|mut v| {
                 if name == "execute_command" {
@@ -74,7 +74,7 @@ pub(super) fn extract_round_tool_signatures_inner(
     Some(sigs)
 }
 
-/// 从 args Value（若为 object）中移除翻页/窗口类易变键。
+/// Removes paging/window volatile keys from an args Value (if it is an object).
 pub(super) fn strip_volatile_args(value: &mut serde_json::Value) {
     if let Some(map) = value.as_object_mut() {
         for key in VOLATILE_ARG_KEYS {
@@ -145,7 +145,7 @@ pub(super) fn normalize_coarse_task_wait_args(value: &mut serde_json::Value) {
 
 pub(super) fn normalize_coarse_task_status_args(value: &mut serde_json::Value) {
     if let Some(map) = value.as_object_mut() {
-        // task_status 忽略参数；不同空壳参数不应逃过 coarse 循环检测。
+        // task_status ignores its arguments; different shell arguments must not escape coarse loop detection.
         map.clear();
     }
 }
@@ -640,14 +640,14 @@ pub(super) fn normalize_generic_shell_segment(program: &str, tokens: &[String]) 
     }
 }
 
-/// 判断 shell 参数 token 是否是「翻页/窗口」类数字字面量：纯数字、+N/−N 字节
-/// 偏移、sed/awk 行号区间（1,40p / 40,80 / 5p / 1,$p）。这类字面量只描述读哪个
-/// 窗口，不是目标资源本身。coarse 签名里保留它们会让「同一文件换窗口翻页」的
-/// 每轮签名互不相同，使 coarse / target-repeat 两道检测都抓不到翻页循环——这与
-/// read_file 的 offset/limit 被 strip_volatile_args 剥离同理。剥掉后，
-/// `tail -c +2401 f | head -c 2400` 与 `tail -c +2402 f | head -c 1400`
-/// 折叠为同一签名 `tail:f`，翻页循环即可被粗粒度检测命中。其余非数字字面量
-/// （version2、s/foo/bar/g 等）不受影响。
+/// Checks whether a shell argument token is a "paging/window" numeric literal: pure numbers, +N/-N byte
+/// offsets, sed/awk line ranges (1,40p / 40,80 / 5p / 1,$p). Such literals only describe which
+/// window is read, not the target resource itself. Keeping them in the coarse signature makes every
+/// round of "same file, different window" have a distinct signature, so neither coarse nor target-repeat detects the paging loop -- the same
+/// rationale as read_file's offset/limit being stripped by strip_volatile_args. After stripping,
+/// `tail -c +2401 f | head -c 2400` and `tail -c +2402 f | head -c 1400`
+/// fold into the same signature `tail:f`, so the paging loop is caught by coarse detection. Other non-numeric literals
+/// (version2, s/foo/bar/g, etc.) are unaffected.
 pub(super) fn is_numeric_window_literal(token: &str) -> bool {
     if token.is_empty() {
         return true;
@@ -656,8 +656,8 @@ pub(super) fn is_numeric_window_literal(token: &str) -> bool {
     if !body.is_empty() && body.chars().all(|ch| ch.is_ascii_digit()) {
         return true;
     }
-    // sed/awk 行号区间或命令尾字母：仅当 token 由「数字 + 可选逗号/$ + 少数命令
-    // 尾字母」构成时才算窗口字面量，其余（如 version2）保留。
+    // sed/awk line range or command suffix letter: a token counts as a window literal only if it consists of "digits + optional comma/$ + a few command
+    // suffix letters"; everything else (e.g. version2) is kept.
     let mut saw_digit = false;
     for (idx, ch) in token.chars().enumerate() {
         match ch {
@@ -764,7 +764,7 @@ pub(super) fn detect_tool_loop(history: &[Vec<String>], window: usize) -> bool {
             continue;
         }
         if window % period == 0 {
-            // 窗口恰好被周期整除：要求窗口内是完整周期的重复。
+            // The window is exactly divisible by the period: require it to be a repetition of complete periods.
             if tail.chunks_exact(period).all(|chunk| chunk == cycle) {
                 return true;
             }

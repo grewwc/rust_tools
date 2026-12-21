@@ -518,15 +518,12 @@ fn apply_history_context_budget(
         return report;
     }
 
-    let mut after_lossless_chars = scan.total_chars;
     if scan.has_lossless_candidate {
         let lossless = apply_lossless_prepass(messages);
         report.lossless_removed_messages = lossless.removed_messages;
         report.lossless_saved_chars = lossless.saved_chars;
         if lossless.removed_messages > 0 {
             report.changed = true;
-            after_lossless_chars = scan.total_chars.saturating_sub(lossless.saved_chars);
-            report.after_chars = after_lossless_chars;
         }
     }
 
@@ -545,13 +542,13 @@ fn apply_history_context_budget(
     report.memory_projection_selected_messages = memory_projection.selected_messages;
     report.memory_projection_saved_chars = memory_projection.saved_chars;
     report.memory_projection_index_chars = memory_projection.index_chars;
-    let after_prepass_chars = if memory_projection.changed {
+    // The lossy baseline is the actual projection after every deterministic
+    // prepass, not the pre-spill scan or an estimated savings subtraction.
+    let after_prepass_chars = crate::ai::history::messages_total_chars_pub(messages);
+    report.after_chars = after_prepass_chars;
+    if memory_projection.changed {
         report.changed = true;
-        report.after_chars = memory_projection.after_chars;
-        memory_projection.after_chars
-    } else {
-        after_lossless_chars
-    };
+    }
 
     if !allow_lossy || after_prepass_chars <= target_chars {
         if report.changed {
@@ -2526,6 +2523,15 @@ mod tests {
         assert!(
             report.changed,
             "spill must keep changed=true through the lossy path"
+        );
+        let post_spill_chars = report
+            .before_chars
+            .saturating_sub(report.tool_spill_saved_chars);
+        let after_chars = crate::ai::history::messages_total_chars_pub(&messages);
+        assert_eq!(report.after_chars, after_chars);
+        assert!(
+            after_chars <= post_spill_chars,
+            "lossy compression must not grow the live post-spill projection: {post_spill_chars} -> {after_chars}"
         );
         let text = message_text(&messages[2].content);
         assert!(

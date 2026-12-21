@@ -31,7 +31,7 @@ fn collect_api_keys_from_config(
         }
     }
 
-    // `opencode.api_key` 未配置时，通用 `api_key` 只是兜底；专属轮换 key 应优先。
+    // When `opencode.api_key` is not configured, the generic `api_key` is only a fallback; the dedicated rotating key should take precedence.
     if cfg.get_opt(AiConfig::MODEL_API_KEY).as_deref() == Some(primary_key)
         && !provider_keys.is_empty()
     {

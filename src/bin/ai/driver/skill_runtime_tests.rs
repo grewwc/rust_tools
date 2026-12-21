@@ -1078,6 +1078,12 @@ fn system_prompt_bridges_compressed_context_recovery_via_search_overflow() {
     assert!(prompt.contains("Do not reread entire archives when retained evidence suffices"));
     assert!(prompt.contains("Historical recovery is read-only"));
     assert!(prompt.contains("never rerun `original_command`"));
+    // Folded or archived projection history is a runtime size measure, not a
+    // model-window exhaustion signal; the model must not stop work because of it.
+    assert!(prompt.contains(
+        "`folded for context budget`, `compressed_tool_round`, and `[context-overflow-truncated]` mark a runtime history-size projection"
+    ));
+    assert!(prompt.contains("they do not mean the model's context window is exhausted"));
     assert!(prompt.contains("A recorded claim or correction is not automatically true"));
     assert!(prompt.contains("search the relevant session archive with `search_overflow`"));
     assert!(prompt.contains(

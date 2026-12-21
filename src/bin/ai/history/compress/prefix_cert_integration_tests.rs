@@ -50,10 +50,12 @@ impl RequestConfig {
 
     fn fingerprint(&self) -> String {
         context_projection_fingerprint(
+            self.count,
             self.max_chars,
             self.keep_last,
             self.summary_chars,
             self.overflow_dir.as_deref(),
+            self.cwd.as_deref(),
         )
     }
 
@@ -361,12 +363,11 @@ fn prefix_cert_request_policy_change_runs_full_pipeline() {
     changes[3].overflow_dir = Some(fixture.dir.join("assets"));
     changes[4].count = 3;
     changes[5].cwd = Some(fixture.dir.clone());
-    for (index, changed) in changes.iter().enumerate() {
+    for changed in &changes {
         let context = fixture.read(changed);
-        assert_eq!(
-            context.snapshot_meta.is_some(),
-            index >= 4,
-            "count/cwd changes must be rejected by B2 even when the snapshot fingerprint matches"
+        assert!(
+            context.snapshot_meta.is_none(),
+            "every projection policy input must invalidate the persisted snapshot"
         );
         let _ = assert_full_fallback(&fixture, changed);
     }

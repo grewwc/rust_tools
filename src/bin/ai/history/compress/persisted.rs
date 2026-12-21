@@ -119,7 +119,20 @@ pub(in crate::ai) fn keep_recent_user_turns_when_trimming(
     messages: &[Message],
     budget: usize,
 ) -> usize {
-    let mut keep = if messages_total_chars(messages) <= KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS {
+    keep_recent_user_turns_when_trimming_with_budget(
+        messages,
+        budget,
+        CharBudget::Payload,
+    )
+}
+
+pub(in crate::ai) fn keep_recent_user_turns_when_trimming_with_budget(
+    messages: &[Message],
+    budget: usize,
+    char_budget: CharBudget,
+) -> usize {
+    let mut keep = if char_budget.messages_chars(messages) <= KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS
+    {
         KEEP_RECENT_USER_TURNS_WHEN_TRIMMING_MAX
     } else {
         KEEP_RECENT_USER_TURNS_WHEN_TRIMMING_MIN
@@ -129,7 +142,7 @@ pub(in crate::ai) fn keep_recent_user_turns_when_trimming(
     }
     while keep > 1 {
         let tail_start = retained_turn_start(messages, keep);
-        if messages_total_chars(&messages[tail_start..]) <= budget {
+        if char_budget.messages_chars(&messages[tail_start..]) <= budget {
             break;
         }
         keep -= 1;
@@ -145,7 +158,15 @@ pub(in crate::ai) fn keep_recent_user_turns_for_batch(
     messages: &[Message],
     budget: usize,
 ) -> usize {
-    let total_chars = messages_total_chars(messages);
+    keep_recent_user_turns_for_batch_with_budget(messages, budget, CharBudget::Payload)
+}
+
+pub(in crate::ai) fn keep_recent_user_turns_for_batch_with_budget(
+    messages: &[Message],
+    budget: usize,
+    char_budget: CharBudget,
+) -> usize {
+    let total_chars = char_budget.messages_chars(messages);
     let mut keep = if budget > 0 && budget <= KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS {
         3
     } else if total_chars <= KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS {
@@ -156,7 +177,7 @@ pub(in crate::ai) fn keep_recent_user_turns_for_batch(
     if budget > 0 {
         while keep > 1 {
             let tail_start = retained_turn_start(messages, keep);
-            if messages_total_chars(&messages[tail_start..]) <= budget {
+            if char_budget.messages_chars(&messages[tail_start..]) <= budget {
                 break;
             }
             keep -= 1;
@@ -196,7 +217,7 @@ pub(in crate::ai) fn compressed_tool_evidence_inline_chars_limit() -> usize {
 ///
 /// Sized to hold roughly the last two default-size records (the mid-turn and
 /// shrink paths cap one record at `history_summary_max_chars`, default 4_000) while
-/// staying near 4% of the default 200_000-char history budget. A record rendered at
+/// staying near 4% of the minimum 200_000-char history budget. A record rendered at
 /// the 8_000-char persisted cap can occupy the whole window on its own; that is
 /// deliberate, because the newest record is always kept and the cap only bounds how
 /// much memory stays resident between request builds. This number shapes generated
@@ -299,6 +320,7 @@ pub(in crate::ai) struct ContextCompressionOutcome {
     pub before_chars: usize,
     pub after_chars: usize,
     pub max_chars: usize,
+    pub budget_mode: CharBudget,
 }
 
 impl ContextCompressionOutcome {
@@ -308,6 +330,16 @@ impl ContextCompressionOutcome {
         max_chars: usize,
         status: ContextCompressionStatus,
     ) -> Self {
+        Self::new_with_budget(messages, before_chars, max_chars, status, CharBudget::History)
+    }
+
+    pub(in crate::ai) fn new_with_budget(
+        messages: Vec<Message>,
+        before_chars: usize,
+        max_chars: usize,
+        status: ContextCompressionStatus,
+        budget_mode: CharBudget,
+    ) -> Self {
         let after_chars = messages_total_chars(&messages);
         Self {
             messages,
@@ -315,11 +347,13 @@ impl ContextCompressionOutcome {
             before_chars,
             after_chars,
             max_chars,
+            budget_mode,
         }
     }
 
     pub(in crate::ai) fn budget_met(&self) -> bool {
-        self.max_chars == 0 || self.after_chars <= self.max_chars
+        self.max_chars == 0
+            || self.budget_mode.messages_chars(&self.messages) <= self.max_chars
     }
 
     pub(in crate::ai) fn diagnostic(&self) -> Option<String> {
@@ -434,6 +468,7 @@ fn compress_messages_with_prefix_cache(
             before_chars: chars,
             after_chars: chars,
             max_chars,
+            budget_mode: CharBudget::History,
         };
     }
 
@@ -517,13 +552,14 @@ fn compress_messages_for_context_full(
 
     let keep_last = keep_last.min(messages.len());
     if keep_last == 0 {
-        let outcome = shrink_messages_to_fit_with_summary_outcome(
+        let outcome = shrink_messages_to_fit_with_summary_outcome_with_budget(
             messages,
             max_chars,
             summary_max_chars,
             overflow_dir.as_deref(),
             cwd,
             &rustc_hash::FxHashSet::default(),
+            CharBudget::History,
         );
         return finish(outcome.messages, outcome.status);
     }
@@ -531,13 +567,14 @@ fn compress_messages_for_context_full(
     let split_at = retained_turn_start(&messages, keep_last);
     let older = &messages[..split_at];
     if older.is_empty() {
-        let outcome = shrink_messages_to_fit_with_summary_outcome(
+        let outcome = shrink_messages_to_fit_with_summary_outcome_with_budget(
             messages,
             max_chars,
             summary_max_chars,
             overflow_dir.as_deref(),
             cwd,
             &rustc_hash::FxHashSet::default(),
+            CharBudget::History,
         );
         return finish(outcome.messages, outcome.status);
     }
@@ -581,13 +618,14 @@ fn compress_messages_for_context_full(
         insert_archive_note_if_missing(&mut out, build_overflow_placeholder(&path));
     }
     out.extend(messages.into_iter().skip(split_at));
-    let outcome = shrink_messages_to_fit_with_summary_outcome(
+    let outcome = shrink_messages_to_fit_with_summary_outcome_with_budget(
         out,
         max_chars,
         summary_max_chars,
         overflow_dir.as_deref(),
         cwd,
         &rustc_hash::FxHashSet::default(),
+        CharBudget::History,
     );
     finish(outcome.messages, outcome.status)
 }

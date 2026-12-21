@@ -195,11 +195,11 @@ pub(in crate::ai) struct MarkdownStreamRenderer {
     code_block_ctx_indent: String,
     code_block_ctx_num_str: String,
     code_block_ctx_width: usize,
-    // 已缓存但尚未落地的纯空行数。正文/收尾常带尾随空行，逐行直出会在屏幕上
-    // 堆叠成多余空白（尤其在正文结束到工具状态行之间）。缓存后：有真实内容跟进
-    // 就照数补回（段间空行不受影响），若直到 flush 仍无内容则作为尾随空行丢弃。
+    // Number of pure blank lines cached but not yet emitted. Body text/trailers often end with blank lines; emitting them line by line would
+    // stack up as extra whitespace on screen (especially between the end of the body and the tool status line). With caching: if real content follows,
+    // they are restored one-for-one (paragraph gaps are unaffected); if none follows before flush, they are dropped as trailing blank lines.
     deferred_blank_lines: usize,
-    // HTML 表格缓冲状态
+    // HTML table buffering state
     in_html_table: bool,
     html_table_buf: String,
     html_table_preview_height: usize,
@@ -490,9 +490,9 @@ impl MarkdownStreamRenderer {
         let line = self.take_line_buf();
         self.math_line_candidate_buffered = false;
 
-        // 纯空行且不在代码块/数学块/表格上下文：先缓存，不立即落地。等真实内容跟进
-        // 时照数补回（段间空行不受影响）；若直到 flush 仍无内容，则作为尾随空行丢弃，
-        // 避免正文结束到工具状态行之间堆叠出多余空白。
+        // Pure blank line outside code/math/table context: cache it instead of emitting immediately. If real content follows,
+        // restore it one-for-one (paragraph gaps are unaffected); if none follows before flush, drop it as a trailing blank line
+        // to avoid extra whitespace between the end of the body and the tool status line.
         if !self.line_preview_emitted
             && line.trim().is_empty()
             && !self.in_code_block
@@ -523,7 +523,7 @@ impl MarkdownStreamRenderer {
         Ok(())
     }
 
-    /// 把缓存的纯空行照数补回（有真实内容跟进时调用），保证段落间的空行不受影响。
+    /// Restores the cached pure blank lines one-for-one (called when real content follows), keeping paragraph gaps intact.
     fn flush_deferred_blank_lines(&mut self, out: &mut dyn Write) -> io::Result<()> {
         if self.deferred_blank_lines == 0 {
             return Ok(());
@@ -754,7 +754,7 @@ impl MarkdownStreamRenderer {
             }
         }
 
-        // 先消费最后一段无换行文本，再收尾未闭合数学块；否则末行会漏出为原始 TeX。
+        // Consume the final newline-less text first, then close an unclosed math block; otherwise the last line leaks as raw TeX.
         if self.math_block_delimiter.take().is_some() {
             let indent = std::mem::take(&mut self.math_block_indent);
             let rendered = indent_math_block(
@@ -803,24 +803,24 @@ impl MarkdownStreamRenderer {
     }
 
     fn should_buffer_table_line(&self) -> bool {
-        // 已在表格上下文（表头待确认 / 表格中）：后续所有行都静默缓冲。
+        // Already in table context (header pending confirmation / in table): all subsequent lines are buffered silently.
         if matches!(
             self.table_state,
             TableState::PendingHeader { .. } | TableState::InTable { .. }
         ) {
             return true;
         }
-        // 尚未进入表格，但当前这行看起来像表格行（含 `|`）：乐观缓冲，不逐字 echo。
-        // 若整行落定后并非表格，consume_line 会按普通行渲染它（从未 echo，无残留）。
-        // `!line_preview_emitted` 保证：一旦本行已经开始实时 echo（如首 token 不含
-        // `|` 的裸表头），就不再中途切换到缓冲，避免半 echo 半缓冲的错位。
+        // Not yet in a table, but the current line looks like a table row (contains `|`): buffer optimistically instead of echoing character by character.
+        // If the line turns out not to be a table, consume_line renders it as an ordinary line (never echoed, no residue).
+        // `!line_preview_emitted` guarantees that once this line has started live echoing (e.g. the first token does not contain
+        // `|` for a bare header), it never switches to buffering midway, avoiding a half-echoed half-buffered mismatch.
         !self.in_code_block
             && !self.line_preview_emitted
             && line_looks_like_table_preview(&self.line_buf)
     }
 
     pub(in crate::ai) fn consume_line(&mut self, line: &str, preview_emitted: bool) -> String {
-        // 数学块中的 `|` 是公式内容，不得先进入 Markdown 表格状态机。
+        // A `|` inside a math block is formula content and must not enter the Markdown table state machine first.
         if self.math_block_delimiter.is_some() {
             let rendered = self.render_line_no_table(line);
             if preview_emitted && !line.is_empty() {
@@ -830,7 +830,7 @@ impl MarkdownStreamRenderer {
             return rendered;
         }
 
-        // HTML 表格缓冲：正在收集 <table>...</table> 内容
+        // HTML table buffering: collecting <table>...</table> content
         if self.in_html_table {
             return self.consume_html_table_line(line, preview_emitted);
         }
@@ -838,17 +838,17 @@ impl MarkdownStreamRenderer {
         let state = std::mem::replace(&mut self.table_state, TableState::None);
         match state {
             TableState::None => {
-                // 检测 HTML <table> 开标签（非代码块、非 markdown 表格上下文）
+                // Detect an HTML <table> opening tag (not a code block, not Markdown table context)
                 if !self.in_code_block && contains_open_table_tag(line) {
                     return self.start_html_table(line, preview_emitted);
                 }
                 if !self.in_code_block && is_table_row_candidate(line) && !is_table_separator(line)
                 {
-                    // 表头行落定：记录状态并显示单行占位提示（表格生成期不再空窗）。
+                    // Header row settled: record state and show a one-line placeholder (no blank period while the table is generated).
                     let (indent, rest) = split_indent(line);
-                    // 裸表头（无前导 `|`）或带缩进的表头，其行首在识别为表头之前已被逐字
-                    // echo（首 token 不含 `|`，should_buffer_table_line 拒绝中途切缓冲）。
-                    // 若不回收这些已 echo 的物理行，原始 markdown 会泄漏在成品表格上方。
+                    // For a bare header (no leading `|`) or an indented header, the line start was echoed character by character before it was recognized as a header
+                    // (the first token did not contain `|`, and should_buffer_table_line refuses to switch to buffering midway).
+                    // Without reclaiming these echoed physical lines, raw markdown would leak above the finished table.
                     let mut out = String::new();
                     if preview_emitted && !line.is_empty() {
                         let preview_height = self.line_preview_height.max(1);
@@ -873,7 +873,7 @@ impl MarkdownStreamRenderer {
                 header_line,
             } => {
                 if is_table_separator(line) {
-                    // 分隔行确认这是真表格：进入 InTable，继续静默缓冲，占位保留。
+                    // The separator row confirms a real table: enter InTable, keep buffering silently, keep the placeholder.
                     let header_cells = parse_table_row(&header_line);
                     let align = parse_table_align(line, header_cells.len());
                     self.table_state = TableState::InTable {
@@ -885,8 +885,8 @@ impl MarkdownStreamRenderer {
                     return String::new();
                 }
 
-                // 表头行后并非分隔行——说明先前那行只是含 `|` 的普通文本。先清掉占位
-                // 提示，再把它当普通行渲染，最后处理当前行。
+                // No separator after the header row -- the previous line was just ordinary text containing `|`. Clear the placeholder
+                // first, render it as an ordinary line, then process the current line.
                 let mut out = self.clear_table_placeholder();
                 out.push_str(&self.render_buffered_plain(&indent, &header_line));
                 self.table_state = TableState::None;
@@ -900,7 +900,7 @@ impl MarkdownStreamRenderer {
                 mut rows,
             } => {
                 if is_table_row(line) {
-                    // 表格数据行：累积到缓冲，暂不输出（等表格结束一次性画出）。
+                    // Table data row: accumulate in the buffer, emit nothing yet (draw once when the table ends).
                     rows.push(parse_table_row(line));
                     self.table_state = TableState::InTable {
                         indent,
@@ -911,7 +911,7 @@ impl MarkdownStreamRenderer {
                     return String::new();
                 }
 
-                // 遇到非表格行：先清占位，一次性画出成品盒框表，再处理当前行。
+                // Non-table line: clear the placeholder, draw the finished boxed table once, then process the current line.
                 let mut out = self.clear_table_placeholder();
                 out.push_str(&self.render_table_block(&indent, &header, &align, &rows));
                 out.push_str(&self.consume_line(line, false));
@@ -920,9 +920,9 @@ impl MarkdownStreamRenderer {
         }
     }
 
-    // ── HTML 表格缓冲 ──────────────────────────────────────────
+    // ── HTML table buffering ──────────────────────────────────
 
-    /// 检测到 `<table>` 开标签，开始缓冲 HTML 内容。
+    /// An HTML `<table>` opening tag was detected; start buffering HTML content.
     fn start_html_table(&mut self, line: &str, preview_emitted: bool) -> String {
         self.in_html_table = true;
         self.html_table_buf = line.to_string();
@@ -930,12 +930,12 @@ impl MarkdownStreamRenderer {
         let (indent, rest) = split_indent(line);
         self.html_table_indent = indent.to_string();
 
-        // 单行表格（<table>...</table> 在同一行）
+        // Single-line table (<table>...</table> on one line)
         if contains_close_table_tag(line) {
             return self.finalize_html_table(preview_emitted);
         }
 
-        // 开始缓冲——记录预览高度
+        // Start buffering -- record the preview height
         let raw = format!("{indent}{}", rest.trim_end());
         self.html_table_preview_height =
             self.streamed_or_measured_preview_height(&raw, preview_emitted);
@@ -946,17 +946,17 @@ impl MarkdownStreamRenderer {
         format!("{}\n", raw)
     }
 
-    /// 缓冲 HTML 表格的后续行。
+    /// Buffers subsequent lines of an HTML table.
     fn consume_html_table_line(&mut self, line: &str, preview_emitted: bool) -> String {
         self.html_table_buf.push('\n');
         self.html_table_buf.push_str(line);
 
-        // 检测 </table> 闭标签——解析并渲染最终表格
+        // Detect the </table> closing tag -- parse and render the final table
         if contains_close_table_tag(line) {
             return self.finalize_html_table(preview_emitted);
         }
 
-        // 继续缓冲——累加预览高度
+        // Keep buffering -- add to the preview height
         let raw = line.trim_end();
         self.html_table_preview_height +=
             self.streamed_or_measured_preview_height(raw, preview_emitted);
@@ -1099,7 +1099,7 @@ impl MarkdownStreamRenderer {
 
         let widths = compute_table_widths(indent, &header, &rows);
         let mut out = String::new();
-        // 续接块：用 mid 代替 top border，视觉上表示"承接上一块"
+        // Continuation block: use mid instead of top border to visually indicate "continuing the previous block"
         out.push_str(&render_table_mid(indent, &widths));
         out.push_str(&render_table_header(indent, &header, &align, &widths));
         out.push_str(&render_table_mid(indent, &widths));
@@ -1148,8 +1148,8 @@ impl MarkdownStreamRenderer {
         final_table
     }
 
-    /// 渲染一整行静默缓冲的普通文本（此前被当作潜在表头，最终未成表）。
-    /// 因全程未 echo，无需 cursor-up，直接走通用渲染即可。
+    /// Renders a whole silently buffered ordinary line (previously treated as a potential header, ultimately not a table).
+    /// Since nothing was echoed, no cursor-up is needed; use the generic renderer.
     fn render_buffered_plain(&mut self, indent: &str, rest: &str) -> String {
         self.render_line_no_table(&format!("{indent}{rest}"))
     }

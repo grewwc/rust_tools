@@ -1,40 +1,40 @@
-/// 知识库工具 — 为用户提供知识管理功能
+/// Knowledge-base tools -- knowledge management for the user
 ///
-/// ## 与 Memory 系统的区别
-/// - **Knowledge (知识库)**:
-///   用户主动保存的项目知识、决策记录、偏好设置等
-///   - 工具: `knowledge_save`, `knowledge_forget`, `knowledge_search`, `knowledge_list`
-///   - 用途: 用户显式管理的事实性知识，以及明确要求长期记住的原则/偏好/约束
-///   - 类别: `user_memory`, `project_info`, `architecture`, `decision_log`,
+/// ## Difference from the Memory system
+/// - **Knowledge (knowledge base)**:
+///   project knowledge, decision records, preferences, etc. saved deliberately by the user
+///   - tools: `knowledge_save`, `knowledge_forget`, `knowledge_search`, `knowledge_list`
+///   - purpose: factual knowledge explicitly managed by the user, plus principles/preferences/constraints explicitly requested to be remembered long-term
+///   - categories: `user_memory`, `project_info`, `architecture`, `decision_log`,
 ///     `common_sense`, `coding_guideline`, `preference`, `user_preference`, `safety_rules`
 ///
-/// - **Memory (记忆)**: Agent 内部自动学习的行为规则、安全策略、自我反思
-///   - 已废弃对外工具，功能并入 `knowledge_save`/`knowledge_search`
-///   - 用途: Agent 自动积累的行为指导，如安全规则、编码规范、自我反思笔记
-///   - 类别: `safety_rules`, `coding_guideline`, `self_note`, `common_sense` 等
+/// - **Memory**: behavior rules, safety policies, and self-reflections learned automatically inside the Agent
+///   - public tools are deprecated; functionality merged into `knowledge_save`/`knowledge_search`
+///   - purpose: behavior guidance accumulated automatically by the Agent, such as safety rules, coding guidelines, self-reflection notes
+///   - categories: `safety_rules`, `coding_guideline`, `self_note`, `common_sense`, etc.
 ///
-/// 两者共享底层存储 (`MemoryStore`)，但用途和访问方式不同。
-/// 知识库面向用户，记忆面向 Agent 自身。
+/// Both share the underlying store (`MemoryStore`), but differ in purpose and access.
+/// The knowledge base is user-facing; memory is for the Agent itself.
 ///
-/// 包含工具：
-/// - `knowledge_save` — 保存用户知识
-/// - `knowledge_forget` — 删除指定知识
-/// - `knowledge_search` — 按关键词搜索知识
-/// - `knowledge_list` — 列出最近的知识条目（默认 20 条，最多 100）
-/// - `knowledge_consolidate` — AI 驱动的记忆整理（读全部 → 分析 → 执行整理）
+/// Included tools:
+/// - `knowledge_save` -- save user knowledge
+/// - `knowledge_forget` -- delete specified knowledge
+/// - `knowledge_search` -- search knowledge by keyword
+/// - `knowledge_list` -- list recent knowledge entries (default 20, max 100)
+/// - `knowledge_consolidate` -- AI-driven memory consolidation (read all -> analyze -> apply)
 ///
-/// ## 记忆整理流程（`knowledge_consolidate`）
+/// ## Consolidation flow (`knowledge_consolidate`)
 ///
-/// `knowledge_consolidate` 是一个**双阶段工具**，由 Agent 协调完成：
+/// `knowledge_consolidate` is a **two-phase tool** coordinated by the Agent:
 ///
-/// **第一阶段 — 读取全部**
+/// **Phase 1 -- read everything**
 /// ```
 /// knowledge_consolidate(action: "read_all")
 /// ```
-/// 工具返回所有知识条目（id, category, tags, source, priority, content, timestamp），
-/// Agent 据此分析哪些条目有用、哪些过时、哪些可以合并。
+/// The tool returns all knowledge entries (id, category, tags, source, priority, content, timestamp),
+/// and the Agent analyzes which entries are useful, which are outdated, and which can be merged.
 ///
-/// **第二阶段 — 执行整理**
+/// **Phase 2 -- apply consolidation**
 /// ```
 /// knowledge_consolidate(
 ///   action: "execute",
@@ -42,12 +42,12 @@
 ///   save_entries: [{
 ///     content: "合并后的内容",
 ///     category: "user_memory",
-///     source_ids: ["id1", "id2"],  // 合并来源条目，保证无损
+///     source_ids: ["id1", "id2"],  // source entries being merged, guaranteeing losslessness
 ///     ...
 ///   }]
 /// )
 /// ```
-/// 工具把删除和新增合成为一次原子重写，避免“先删后增”中途失败导致丢数。
+/// The tool combines deletions and additions into one atomic rewrite, avoiding data loss if "delete then add" fails midway.
 ///
 /// ## Source preservation
 /// `read_all` exposes at most 500 characters per entry. Use
@@ -56,10 +56,10 @@
 /// whitespace trimmed, then includes its ID in the deletion set.
 /// Entries named only in `delete_ids` are removed without source preservation.
 ///
-/// ## 整理原则（Agent 自行判断）
-/// - **保留**：仍有参考价值的决策、偏好、项目信息、安全规则
-/// - **删除**：过时的记录、重复的内容、不再相关的临时信息、低优先级的琐碎笔记
-/// - **合并**：多条相关的内容可以合并为一条概括性的条目
+/// ## Consolidation principles (judged by the Agent)
+/// - **Keep**: decisions, preferences, project information, and safety rules that still have reference value
+/// - **Delete**: outdated records, duplicate content, no-longer-relevant temporary information, low-priority trivial notes
+/// - **Merge**: several related entries can be combined into one summarizing entry
 ///
 use serde_json::Value;
 
@@ -212,9 +212,9 @@ fn execute_knowledge_search(args: &Value) -> Result<String, String> {
     let limit = args["limit"].as_u64().map(|v| v as usize).unwrap_or(10);
 
     let store = MemoryStore::from_env_or_config();
-    // category 是硬过滤，不再拼进 query 里做“软提示”。默认搜索也不返回
-    // tool_cache：这类条目通常包含某个项目的工具输出/绝对路径，跨项目召回会污染上下文。
-    // 用户显式传 category=tool_cache 时仍可查询。
+    // category is a hard filter, no longer folded into the query as a "soft hint". The default search also excludes
+    // tool_cache: such entries usually contain one project's tool output/absolute paths, and cross-project recall would pollute the context.
+    // They can still be queried when the user explicitly passes category=tool_cache.
     let fetch_limit = limit.saturating_mul(10).min(100).max(limit);
     let results = store.search(query, fetch_limit)?;
     let entries: Vec<_> = results
@@ -325,8 +325,8 @@ fn execute_knowledge_list(args: &Value) -> Result<String, String> {
         }
         match serde_json::from_str::<AgentMemoryEntry>(line) {
             Ok(entry) => entries.push(entry),
-            // 坏行不能静默吞掉——否则模型会把"部分列表"当成"完整列表"。累计计数后
-            // 在结果里明确提示，避免其基于不完整数据做决策。
+            // Bad lines must not be swallowed silently -- otherwise the model mistakes a "partial list" for a "complete list". After tallying,
+            // state it explicitly in the result so the model does not decide on incomplete data.
             Err(_) => skipped_lines += 1,
         }
     }

@@ -1,23 +1,23 @@
-//! HTML 表格解析模块。
+//! HTML table parsing module.
 //!
-//! 将 LLM 输出的 `<table>` HTML 片段解析为 header + rows 网格结构，
-//! 复用 `table.rs` 中已有的渲染函数（`render_table_top/header/mid/row/bottom`）
-//! 在终端中绘制对齐的表格。支持 `rowspan` / `colspan` 合并单元格。
+//! Parses `<table>` HTML fragments emitted by the LLM into a header + rows grid structure,
+//! reusing the existing rendering functions in `table.rs` (`render_table_top/header/mid/row/bottom`)
+//! to draw aligned tables in the terminal. Supports `rowspan` / `colspan` merged cells.
 
 use super::table::{
     TableAlign, compute_table_widths, render_table_bottom, render_table_header, render_table_mid,
     render_table_row, render_table_top,
 };
 
-/// 解析后的 HTML 表格。
+/// A parsed HTML table.
 pub(super) struct HtmlTable {
     /// First row when it contains `<th>` and no nonempty data cells; otherwise empty.
     pub header: Vec<String>,
-    /// 数据行（已展开 rowspan/colspan）。
+    /// Data rows (rowspan/colspan already expanded).
     pub rows: Vec<Vec<String>>,
 }
 
-/// 单个单元格的解析结果。
+/// Parse result for a single cell.
 struct ParsedCell {
     text: String,
     rowspan: usize,
@@ -28,7 +28,7 @@ struct ParsedCell {
 /// Case-insensitive scan for an HTML `<table` opening tag outside inline code.
 ///
 /// A bare `contains("<table")` match also catches prose such as `` `contains("<table")` `` or
-/// `` 用 `<table>` 包裹 ``. When that happens, `MarkdownStreamRenderer::consume_line` buffers
+/// `` wrapped in `<table>` ``. When that happens, `MarkdownStreamRenderer::consume_line` buffers
 /// every following line into `html_table_buf` and only stops at an `</table>` that never arrives,
 /// so the whole tail — headings and markdown tables included — is dumped back to the terminal as
 /// raw source once the stream or the block ends. A match therefore only counts when it can be a
@@ -119,7 +119,7 @@ fn inside_code_span(bytes: &[u8], at: usize) -> bool {
     false
 }
 
-/// 解析 HTML 表格文本，返回 `HtmlTable`。解析失败返回 `None`。
+/// Parses HTML table text and returns `HtmlTable`. Returns `None` on parse failure.
 pub(super) fn parse_html_table(html: &str) -> Option<HtmlTable> {
     let table_content = extract_table_content(html)?;
     let rows = extract_rows(&table_content);
@@ -127,7 +127,7 @@ pub(super) fn parse_html_table(html: &str) -> Option<HtmlTable> {
         return None;
     }
 
-    // 展开 rowspan / colspan 为稠密网格。
+    // Expand rowspan / colspan into a dense grid.
     let grid = expand_grid(&rows);
     if grid.is_empty() || grid[0].is_empty() {
         return None;
@@ -165,7 +165,7 @@ pub(super) fn parse_html_table(html: &str) -> Option<HtmlTable> {
     })
 }
 
-/// 渲染 HTML 表格为终端文本（复用 table.rs 的渲染函数）。
+/// Renders an HTML table as terminal text (reusing table.rs rendering functions).
 pub(super) fn render_html_table(indent: &str, table: &HtmlTable) -> String {
     let cols = table
         .header
@@ -191,13 +191,13 @@ pub(super) fn render_html_table(indent: &str, table: &HtmlTable) -> String {
     out
 }
 
-// ─── 内部解析函数 ───────────────────────────────────────────────
+// ─── Internal parsing functions ───────────────────────────────
 
-/// 提取 `<table...>` 与 `</table>` 之间的内容（不含 table 标签本身）。
+/// Extracts the content between `<table...>` and `</table>` (excluding the table tags themselves).
 fn extract_table_content(html: &str) -> Option<String> {
     let lower = html.to_lowercase();
     let start = lower.find("<table")?;
-    // 跳过开标签（到第一个 `>`）
+    // Skip the opening tag (up to the first `>`)
     let tag_end = lower[start..].find('>')? + start + 1;
     let rest = &html[tag_end..];
 
@@ -205,7 +205,7 @@ fn extract_table_content(html: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// 从 table 内容中提取所有 `<tr>` 行，每行解析出单元格列表。
+/// Extracts all `<tr>` rows from the table content, parsing each row into a list of cells.
 fn extract_rows(table_content: &str) -> Vec<Vec<ParsedCell>> {
     let lower = table_content.to_lowercase();
     let mut rows = Vec::new();
@@ -213,7 +213,7 @@ fn extract_rows(table_content: &str) -> Vec<Vec<ParsedCell>> {
 
     while let Some(tr_start) = lower[search_pos..].find("<tr") {
         let abs_start = search_pos + tr_start;
-        // 跳过 <tr ...> 开标签
+        // Skip the <tr ...> opening tag
         let tag_end = match lower[abs_start..].find('>') {
             Some(pos) => abs_start + pos + 1,
             None => break,
@@ -230,20 +230,20 @@ fn extract_rows(table_content: &str) -> Vec<Vec<ParsedCell>> {
             rows.push(cells);
         }
 
-        search_pos = close_pos + 5; // 跳过 "</tr>"
+        search_pos = close_pos + 5; // skip "</tr>"
     }
 
     rows
 }
 
-/// 从一行 `<tr>` 内容中提取所有 `<td>` / `<th>` 单元格。
+/// Extracts all `<td>` / `<th>` cells from one `<tr>` row.
 fn extract_cells(row_html: &str) -> Vec<ParsedCell> {
     let lower = row_html.to_lowercase();
     let mut cells = Vec::new();
     let mut search_pos = 0;
 
     while search_pos < row_html.len() {
-        // 查找下一个 <td 或 <th
+        // Find the next <td or <th
         let (tag_start, is_header) = {
             let td_pos = lower[search_pos..].find("<td");
             let th_pos = lower[search_pos..].find("<th");
@@ -261,13 +261,13 @@ fn extract_cells(row_html: &str) -> Vec<ParsedCell> {
             }
         };
 
-        // 跳过开标签
+        // Skip the opening tag
         let tag_end = match lower[tag_start..].find('>') {
             Some(pos) => tag_start + pos + 1,
             None => break,
         };
 
-        // 查找对应的闭标签 </td> 或 </th>（大小写不敏感）
+        // Find the matching closing tag </td> or </th> (case-insensitive)
         let close_tag = if is_header { "</th>" } else { "</td>" };
         let close_pos = match lower[tag_end..].find(close_tag) {
             Some(pos) => tag_end + pos,
@@ -294,7 +294,7 @@ fn extract_cells(row_html: &str) -> Vec<ParsedCell> {
     cells
 }
 
-/// 从 HTML 标签中提取整数属性值（如 `rowspan="2"` → 2）。
+/// Extracts an integer attribute value from an HTML tag (e.g. `rowspan="2"` -> 2).
 fn parse_attr_int(tag: &str, attr: &str) -> Option<usize> {
     let lower = tag.to_lowercase();
     let attr_pattern = format!("{attr}=");
@@ -308,7 +308,7 @@ fn parse_attr_int(tag: &str, attr: &str) -> Option<usize> {
         let end = after[1..].find('\'')?;
         &after[1..1 + end]
     } else {
-        // 无引号属性：取到下一个空白或 >
+        // Unquoted attribute: take until the next whitespace or >
         let end = after
             .find(|c: char| c.is_whitespace() || c == '>')
             .unwrap_or(after.len());
@@ -328,17 +328,17 @@ fn strip_html_tags(html: &str) -> String {
 
     while i < html.len() {
         if bytes[i] == b'<' {
-            // 检查是否是 <br> 标签
+            // Check whether it is a <br> tag
             let rest_lower = &lower[i..];
             if rest_lower.starts_with("<br") {
-                // 找到 > 结束
+                // Find the closing >
                 if let Some(gt) = rest_lower.find('>') {
                     result.push('\n');
                     i += gt + 1;
                     continue;
                 }
             }
-            // 跳过其他标签
+            // Skip other tags
             if let Some(gt) = rest_lower.find('>') {
                 i += gt + 1;
                 continue;
@@ -348,7 +348,7 @@ fn strip_html_tags(html: &str) -> String {
             }
         }
 
-        // HTML 实体解码
+        // HTML entity decoding
         if bytes[i] == b'&' {
             if let Some(semi) = html[i..].find(';') {
                 let entity = &html[i..i + semi + 1];
@@ -360,17 +360,17 @@ fn strip_html_tags(html: &str) -> String {
             }
         }
 
-        // 普通字符
+        // Ordinary character
         let ch_len = utf8_char_len(bytes[i]);
         result.push_str(&html[i..i + ch_len]);
         i += ch_len;
     }
 
-    // 合并连续空白，去除首尾空白
+    // Collapse consecutive whitespace and trim
     result.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 解码常见 HTML 实体。
+/// Decodes common HTML entities.
 fn decode_entity(entity: &str) -> Option<String> {
     let lower = entity.to_lowercase();
     match lower.as_str() {
@@ -386,7 +386,7 @@ fn decode_entity(entity: &str) -> Option<String> {
         "&mdash;" => Some("—".to_string()),
         "&ndash;" => Some("–".to_string()),
         _ => {
-            // &#数字; 格式
+            // &#number; format
             if lower.starts_with("&#") && lower.ends_with(';') {
                 let num_str = &lower[2..lower.len() - 1];
                 if let Ok(hex) = u32::from_str_radix(num_str, 16) {
@@ -401,12 +401,12 @@ fn decode_entity(entity: &str) -> Option<String> {
     }
 }
 
-/// 返回 UTF-8 首字节对应的字符长度。
+/// Returns the character length for a UTF-8 leading byte.
 fn utf8_char_len(first_byte: u8) -> usize {
     if first_byte < 0x80 {
         1
     } else if first_byte < 0xC0 {
-        1 // 无效字节，按 1 处理
+        1 // invalid byte, treat as width 1
     } else if first_byte < 0xE0 {
         2
     } else if first_byte < 0xF0 {
@@ -416,27 +416,27 @@ fn utf8_char_len(first_byte: u8) -> usize {
     }
 }
 
-/// 将带 rowspan/colspan 的稀疏行展开为稠密网格。
+/// Expands sparse rows with rowspan/colspan into a dense grid.
 ///
-/// 算法：维护 `grid[row][col]`，对每个单元格先跳过已被上方 rowspan 预填的列，
-/// 再放置内容并预填 rowspan 覆盖的下方行。
+/// Algorithm: maintain `grid[row][col]`; for each cell, first skip columns already pre-filled by rowspan from above,
+/// then place the content and pre-fill the rows below covered by rowspan.
 fn expand_grid(rows: &[Vec<ParsedCell>]) -> Vec<Vec<Option<String>>> {
     let mut grid: Vec<Vec<Option<String>>> = Vec::new();
 
     for (row_idx, row_cells) in rows.iter().enumerate() {
-        // 确保网格有此行
+        // Ensure the grid has this row
         while grid.len() <= row_idx {
             grid.push(Vec::new());
         }
 
         let mut col = 0usize;
         for cell in row_cells {
-            // 跳过已被 rowspan 预填的列
+            // Skip columns already pre-filled by rowspan
             while grid[row_idx].get(col).map_or(false, |c| c.is_some()) {
                 col += 1;
             }
 
-            // 放置单元格（含 colspan）
+            // Place the cell (including colspan)
             for c in 0..cell.colspan {
                 let actual_col = col + c;
                 while grid[row_idx].len() <= actual_col {
@@ -444,7 +444,7 @@ fn expand_grid(rows: &[Vec<ParsedCell>]) -> Vec<Vec<Option<String>>> {
                 }
                 grid[row_idx][actual_col] = Some(cell.text.clone());
 
-                // 预填 rowspan 覆盖的下方行
+                // Pre-fill the rows below covered by rowspan
                 if cell.rowspan > 1 {
                     for r in 1..cell.rowspan {
                         while grid.len() <= row_idx + r {
@@ -461,7 +461,7 @@ fn expand_grid(rows: &[Vec<ParsedCell>]) -> Vec<Vec<Option<String>>> {
         }
     }
 
-    // 填充网格中可能残留的 None 为空字符串占位（渲染时会被 pad_cell 填充）
+    // Fill any leftover None cells with empty-string placeholders (pad_cell fills them when rendering)
     for row in &mut grid {
         let max_len = row.len();
         for cell in row.iter_mut() {
@@ -596,7 +596,7 @@ mod tests {
         assert!(rendered.contains("前端工程师"));
         assert!(rendered.contains("王五"));
         assert!(rendered.contains("后端工程师"));
-        // header 1 行，rowspan 展开后数据 2 行，再加 top/mid/bottom 共 6 行。
+        // 1 header row, 2 data rows after rowspan expansion, plus top/mid/bottom = 6 rows total.
         let line_count = rendered.lines().count();
         assert_eq!(line_count, 6);
     }

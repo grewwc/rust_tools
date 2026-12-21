@@ -132,12 +132,12 @@ pub(super) fn is_dedup_only_tool_result(text: &str) -> bool {
     text.starts_with("[deduped:") || text.starts_with("[overlap dedup:")
 }
 
-/// 从 `write_file` / `apply_patch` 的沙箱越界拒绝消息中解析被拒的目标路径。
+/// Parses the rejected target path from a sandbox out-of-bounds rejection message from `write_file` / `apply_patch`.
 ///
-/// 消息形如 `... Write blocked: path '/abs/path' is outside the allowed write
-/// directory ...`。与 `blocked_outside_workspace_path`（execute_command 的命令级
-/// 拒绝）平行：把「反复写同一个被拒路径」归一成稳定目标，让 target-repeat loop
-/// guard 能在少数几轮内抓到，而不是任由模型对同一路径反复重试。
+/// The message looks like `... Write blocked: path '/abs/path' is outside the allowed write
+/// directory ...`. Parallel to `blocked_outside_workspace_path` (the command-level
+/// rejection for execute_command): normalize "repeatedly writing the same rejected path" into a stable target so the target-repeat loop
+/// guard catches it within a few rounds instead of letting the model retry the same path indefinitely.
 pub(super) fn write_blocked_outside_root_path(text: &str) -> Option<String> {
     let marker = "Write blocked: path '";
     let rest = text.split_once(marker)?.1;
@@ -167,10 +167,10 @@ pub(super) fn blocked_outside_workspace_path(text: &str) -> Option<String> {
     (!original.is_empty()).then(|| normalize_path_like_token(original))
 }
 
-/// 提取最近一轮触碰的「目标资源」集合：文件路径 / 检索 pattern / 命令 coarse
-/// target。普通失败请求（尤其是拼错路径）不能被算作信息增益，否则模型可不断生成
-/// 新的无效参数来逃避收敛；但沙箱外路径拒绝会归一成稳定目标，专门用于识别
-/// 反复读取同一个禁止路径的循环。
+/// Extracts the set of "target resources" touched in the latest round: file paths / search patterns / command coarse
+/// targets. Ordinary failed requests (especially typos in paths) must not count as information gain, otherwise the model could keep generating
+/// new invalid arguments to evade convergence; but out-of-sandbox path rejections normalize into a stable target, specifically for detecting
+/// loops that repeatedly read the same forbidden path.
 pub(super) fn extract_round_targets(messages: &[crate::ai::history::Message]) -> Vec<String> {
     extract_round_targets_inner(messages, true, TargetGranularity::Exact)
 }
@@ -294,7 +294,7 @@ pub(super) fn extract_round_targets_inner(
     targets
 }
 
-/// 稳定的 64-bit 内容指纹（用于判定 reasoning / 结果是否实质变化）。
+/// Stable 64-bit content fingerprint (used to decide whether reasoning / results changed substantively).
 pub(super) fn content_fingerprint(s: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = rustc_hash::FxHasher::default();
@@ -302,8 +302,8 @@ pub(super) fn content_fingerprint(s: &str) -> u64 {
     hasher.finish()
 }
 
-/// 提取最近一轮 assistant 的 reasoning 指纹（若有）。软提示后 reasoning 指纹
-/// 变化视为「给出了新理由」，触发 grace 宽限。
+/// Extracts the reasoning fingerprint of the latest assistant round (if any). After a soft hint, a changed reasoning fingerprint
+/// counts as "a new reason was given" and triggers a grace period.
 pub(super) fn extract_round_reasoning_fingerprint(
     messages: &[crate::ai::history::Message],
 ) -> Option<u64> {
@@ -315,10 +315,10 @@ pub(super) fn extract_round_reasoning_fingerprint(
     Some(content_fingerprint(reasoning))
 }
 
-/// 提取本轮成功只读工具返回的内容指纹。Progress Budget 不能只看「是否换了目标」：
-/// 同一文件的新分页、同一页面的新区域也可能带来真实新证据。结果内容发生变化时记为
-/// 信息增益；出现新证据时会重启 exact/coarse 连续重复窗口，只有结果也不再变化时才
-/// 升级。
+/// Extracts content fingerprints from successful read-only tool results this round. Progress Budget cannot look only at "did the target change":
+/// a new page of the same file or a new region of the same page may bring real new evidence. Changed result content counts as
+/// information gain; new evidence restarts the exact/coarse repeat windows, and only when results also stop changing is
+/// it escalated.
 pub(super) fn extract_round_evidence_fingerprints(
     messages: &[crate::ai::history::Message],
 ) -> Vec<u64> {
@@ -394,9 +394,9 @@ pub(super) fn extract_round_evidence_fingerprints(
     fingerprints
 }
 
-/// 归一化验证类命令输出中的易变部分：丢弃编译进度/运行行（Compiling/Checking/
-/// Finished/Running/Blocking 等），并抹平 `finished in 0.01s` 时长后缀，使
-/// 「相同源码、相同验证结果」产出相同指纹。保留 test result 等稳定信息行。
+/// Normalizes volatile parts of verification command output: drop compile progress/run lines (Compiling/Checking/
+/// Finished/Running/Blocking, etc.) and flatten the `finished in 0.01s` duration suffix so that
+/// "same source, same verification result" yields the same fingerprint. Stable information lines such as test results are kept.
 pub(super) fn normalize_verify_output(text: &str) -> String {
     text.lines()
         .filter(|line| {

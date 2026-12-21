@@ -7,67 +7,67 @@ use std::borrow::Cow;
 
 use crate::commonw::types::FastSet;
 
-/// 从字符串中移除所有属于指定字符集的字符
+/// Removes all characters belonging to the given cutset from a string
 ///
-/// 与标准的 `trim` 方法不同，此函数会移除字符串中**所有**匹配的字符，
-/// 而不仅仅是开头和结尾的字符。
+/// Unlike the standard `trim` method, this removes **all** matching characters from the string,
+/// not just those at the beginning and end.
 ///
-/// # 参数
+/// # Arguments
 ///
-/// * `text` - 要处理的原始字符串
-/// * `cutset` - 包含要移除字符的字符集
+/// * `text` - the original string to process
+/// * `cutset` - the set of characters to remove
 ///
-/// # 返回值
+/// # Returns
 ///
-/// 返回 `Cow::Borrowed` 或 `Cow::Owned`：
-/// - 如果 `cutset` 为空，返回 `Cow::Borrowed(text)`（零拷贝）
-/// - 否则返回 `Cow::Owned` 包含处理后的新字符串
+/// Returns `Cow::Borrowed` or `Cow::Owned`:
+/// - if `cutset` is empty, returns `Cow::Borrowed(text)` (zero-copy)
+/// - otherwise returns `Cow::Owned` with the processed string
 ///
-/// # 示例
+/// # Examples
 ///
 /// ```rust
 /// use rust_tools::strw::trim_cutset;
 ///
-/// // 移除所有 'x' 字符
+/// // remove all 'x' characters
 /// let result = trim_cutset("xxxhello worldxxx", "x");
 /// assert_eq!(result, "hello world");
 ///
-/// // 移除多个字符
+/// // remove several characters
 /// let result = trim_cutset("abc123cab", "ac");
 /// assert_eq!(result, "b123b");
 ///
-/// // 支持 Unicode
+/// // supports Unicode
 /// let result = trim_cutset("你好 rust 世界好", "好世");
 /// assert_eq!(result, "你 rust 界");
 ///
-/// // 空字符集返回原字符串的借用
+/// // an empty cutset returns a borrow of the original string
 /// let result = trim_cutset("hello", "");
 /// assert_eq!(result, "hello");
 /// ```
 ///
-/// # 性能特征
+/// # Performance characteristics
 ///
-/// - 时间复杂度：O(n)，n 为字符串长度
-/// - 空间复杂度：O(n)，需要创建新字符串
+/// - Time complexity: O(n), where n is the string length
+/// - Space complexity: O(n), a new string is created
 ///
-/// # 注意事项
+/// # Notes
 ///
-/// - 此函数会移除字符串中**所有**匹配的字符，不仅仅是两端
-/// - 如果需要只修剪两端，请使用标准库的 `trim_matches`
-/// - 使用 `FastSet` 进行字符查找，提供 O(1) 平均查找时间
+/// - Removes **all** matching characters, not just at both ends
+/// - To trim only both ends, use the standard library's `trim_matches`
+/// - Uses `FastSet` for character lookup, giving O(1) average lookup time
 ///
-/// # 参见
+/// # See also
 ///
-/// - [`str::trim_matches`] - 标准库的修剪方法，只处理两端
+/// - [`str::trim_matches`] - the standard library trim method, which only handles both ends
 pub fn trim_cutset<'a>(text: &'a str, cutset: &'a str) -> Cow<'a, str> {
     if cutset.is_empty() {
         return Cow::Borrowed(text);
     }
 
-    // 使用 FastSet 存储要移除的字符集，提供 O(1) 查找
+    // Store the cutset in a FastSet for O(1) lookup
     let char_set = FastSet::from_iter(cutset.chars());
 
-    // 过滤掉所有在字符集中的字符
+    // Filter out all characters in the cutset
     let x: Vec<char> = text.chars().filter(|ch| !char_set.contains(ch)).collect();
 
     Cow::Owned(x.into_iter().collect())

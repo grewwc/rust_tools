@@ -19,7 +19,7 @@ const FOREGROUND_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sleep between lease polls while waiting for the background listener.
 const FOREGROUND_ACQUIRE_POLL: Duration = Duration::from_millis(20);
 
-/// stdin / termios 的进程内独占租约。前台确认先发布抢占请求，再等待后台监听器交还租约。
+/// In-process exclusive lease on stdin / termios. A foreground confirmation first publishes a preemption request, then waits for the background listener to hand the lease back.
 #[doc(hidden)]
 pub struct StdinOwnerGuard {
     /// `None` only on the degraded path: the handshake timed out and the
@@ -30,8 +30,8 @@ pub struct StdinOwnerGuard {
 
 impl Drop for StdinOwnerGuard {
     fn drop(&mut self) {
-        // 必须先释放 stdin，再撤销抢占请求；否则后台监听器可能先恢复 cbreak，
-        // 与尚未完全退出的前台 prompt 再次并发修改 termios。
+        // stdin must be released before withdrawing the preemption request; otherwise the background listener may restore cbreak first
+        // and race with the not-yet-exited foreground prompt over termios.
         self.owner.take();
         if self.foreground {
             FOREGROUND_STDIN_REQUESTS.fetch_sub(1, Ordering::SeqCst);
@@ -100,7 +100,7 @@ pub fn acquire_foreground_stdin_with_timeout(timeout: Duration) -> StdinOwnerGua
     }
 }
 
-/// 流式 side-note 监听器的后台租约。若已有前台交互请求则不再接管 stdin。
+/// Background lease for the streaming side-note listener. If a foreground interaction request is already pending, it does not take over stdin.
 #[doc(hidden)]
 pub fn acquire_background_stdin() -> Option<StdinOwnerGuard> {
     if foreground_stdin_requested() {
@@ -137,9 +137,9 @@ pub fn prompt_yes_or_no(prompt: &str) -> bool {
     }
 }
 
-/// 高危操作确认：提示文字以红色显示，用户输入后颜色立即还原。
+/// High-risk operation confirmation: the prompt text is shown in red and the color is reset immediately after the prompt is printed.
 pub fn prompt_yes_or_no_danger(prompt: &str) -> Option<bool> {
-    // \x1b[31m 红色，\x1b[0m 还原；prompt 内打印完颜色即归位，不影响后续输出。
+    // \x1b[31m red, \x1b[0m reset; the color is reset right after printing inside the prompt and does not affect later output.
     prompt_yes_or_no_interruptible(&format!("\x1b[31m{prompt}\x1b[0m"))
 }
 
@@ -148,8 +148,8 @@ pub fn prompt_yes_or_no_interruptible(prompt: &str) -> Option<bool> {
         return Some(prompt_yes_or_no(prompt));
     }
 
-    // SideNoteInputGuard 与工具确认可能同时存在于一个 turn。必须先抢占 stdin 并等待
-    // side-note 恢复 termios，之后才能打印提示、启用 raw mode 或读取确认键。
+    // SideNoteInputGuard and tool confirmation may coexist in one turn. stdin must be preempted first, waiting for
+    // side-note to restore termios, before printing the prompt, enabling raw mode, or reading the confirmation key.
     let _stdin_owner = acquire_foreground_stdin();
 
     use crossterm::{
@@ -178,7 +178,7 @@ pub fn prompt_yes_or_no_interruptible(prompt: &str) -> Option<bool> {
         let evt = match event::read() {
             Ok(e) => e,
             Err(_) => {
-                // raw mode 下 \n 不回车，必须 \r\n 才能正确换行
+                // In raw mode \n does not return the carriage, so \r\n is required for a proper newline
                 let _ = write!(std::io::stdout(), "\r\n");
                 let _ = std::io::stdout().flush();
                 return None;

@@ -1,16 +1,16 @@
-//! 轻量级密钥加密/解密模块
+//! Lightweight secret encryption/decryption module
 //!
-//! 用于保护模型注册表中的 api_key 等敏感信息。
+//! Used to protect sensitive information such as the api_key in the model registry.
 //!
-//! # 设计
-//! - 密钥文件：`~/.configW/.secret`（32 字节随机数，base64 编码，chmod 0600）
-//! - 加密格式：`enc:<base64(nonce_8bytes + ciphertext)>`
-//! - 算法：XOR stream cipher，密钥流由 SHA-256(secret + nonce) 生成
+//! # Design
+//! - Secret file: `~/.configW.secret` (32 random bytes, base64-encoded, chmod 0600)
+//! - Encrypted format: `enc:<base64(nonce_8bytes + ciphertext)>`
+//! - Algorithm: XOR stream cipher; the keystream is SHA-256(secret + nonce + counter_le32) blocks
 //!
-//! # 安全模型
-//! - 依赖文件权限（0600）保护密钥
-//! - 每次加密使用随机 nonce，相同明文产生不同密文
-//! - 适合"静态数据保护"场景，非对抗性密码学方案
+//! # Security model
+//! - Relies on file permissions (0600) to protect the secret
+//! - A random nonce per encryption means the same plaintext yields different ciphertext
+//! - Suitable for "data-at-rest protection", not an adversarial cryptographic scheme
 
 use std::fs;
 use std::io;
@@ -23,20 +23,20 @@ use sha2::{Digest, Sha256};
 
 use super::configw::config_path;
 
-/// 密钥文件路径：`~/.configW.secret`
+/// Secret file path: `~/.configW.secret`
 ///
-/// 与配置文件 `~/.configW` 同级存放，文件名以 `.` 开头隐藏。
+/// Stored alongside the configuration file `~/.configW`, hidden by a leading `.` in the filename.
 fn secret_path() -> PathBuf {
     let config = config_path();
     let parent = config.parent().unwrap_or(config.as_ref());
     parent.join(".configW.secret")
 }
 
-/// 读取或生成密钥（32 字节）
+/// Reads or generates the secret (32 bytes)
 fn load_or_create_secret() -> io::Result<Vec<u8>> {
     let path = secret_path();
 
-    // 尝试读取现有密钥
+    // Try to read the existing secret
     if path.exists() {
         let content = fs::read_to_string(&path)?;
         let trimmed = content.trim();
@@ -45,7 +45,7 @@ fn load_or_create_secret() -> io::Result<Vec<u8>> {
                 return Ok(key);
             }
         }
-        // 文件存在但格式不对，报错
+        // The file exists but has the wrong format: report an error
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -55,17 +55,17 @@ fn load_or_create_secret() -> io::Result<Vec<u8>> {
         ));
     }
 
-    // 生成新密钥
+    // Generate a new secret
     let mut key = vec![0u8; 32];
     rand::rng().fill_bytes(&mut key);
     let encoded = B64.encode(&key);
 
-    // 确保父目录存在（通常 ~/.configW 同级就是 home 目录）
+    // Ensure the parent directory exists (usually the home directory, sibling of ~/.configW)
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
-    // 写入文件并设置权限 0600
+    // Write the file and set permissions to 0600
     fs::write(&path, &encoded)?;
     let mut perms = fs::metadata(&path)?.permissions();
     perms.set_mode(0o600);
@@ -75,7 +75,7 @@ fn load_or_create_secret() -> io::Result<Vec<u8>> {
     Ok(key)
 }
 
-/// 生成 SHA-256(secret + nonce) 作为密钥流
+/// Derives the keystream as SHA-256(secret + nonce + counter_le32) blocks
 fn derive_keystream(secret: &[u8], nonce: &[u8], len: usize) -> Vec<u8> {
     let mut stream = Vec::with_capacity(len);
     let mut counter = 0u32;
@@ -94,15 +94,15 @@ fn derive_keystream(secret: &[u8], nonce: &[u8], len: usize) -> Vec<u8> {
     stream
 }
 
-/// 加密明文，返回 `enc:<base64>` 格式字符串
+/// Encrypts plaintext and returns an `enc:<base64>` string
 pub fn encrypt(plaintext: &str) -> io::Result<String> {
     let secret = load_or_create_secret()?;
 
-    // 生成 8 字节随机 nonce
+    // Generate an 8-byte random nonce
     let mut nonce = [0u8; 8];
     rand::rng().fill_bytes(&mut nonce);
 
-    // 生成密钥流并 XOR
+    // Generate the keystream and XOR
     let keystream = derive_keystream(&secret, &nonce, plaintext.len());
     let ciphertext: Vec<u8> = plaintext
         .bytes()
@@ -110,7 +110,7 @@ pub fn encrypt(plaintext: &str) -> io::Result<String> {
         .map(|(p, k)| p ^ k)
         .collect();
 
-    // 拼接 nonce + ciphertext
+    // Concatenate nonce + ciphertext
     let mut payload = Vec::with_capacity(nonce.len() + ciphertext.len());
     payload.extend_from_slice(&nonce);
     payload.extend_from_slice(&ciphertext);
@@ -118,7 +118,7 @@ pub fn encrypt(plaintext: &str) -> io::Result<String> {
     Ok(format!("enc:{}", B64.encode(&payload)))
 }
 
-/// 解密 `enc:<base64>` 格式字符串，返回明文
+/// Decrypts an `enc:<base64>` string and returns the plaintext
 pub fn decrypt(encoded: &str) -> io::Result<String> {
     let payload_b64 = encoded
         .strip_prefix("enc:")
@@ -141,7 +141,7 @@ pub fn decrypt(encoded: &str) -> io::Result<String> {
     let (nonce, ciphertext) = payload.split_at(8);
     let secret = load_or_create_secret()?;
 
-    // 生成密钥流并 XOR
+    // Generate the keystream and XOR
     let keystream = derive_keystream(&secret, nonce, ciphertext.len());
     let plaintext: Vec<u8> = ciphertext
         .iter()
@@ -153,7 +153,7 @@ pub fn decrypt(encoded: &str) -> io::Result<String> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("invalid UTF-8: {e}")))
 }
 
-/// 判断字符串是否为加密格式
+/// Checks whether a string is in encrypted format
 pub fn is_encrypted(s: &str) -> bool {
     s.starts_with("enc:")
 }
@@ -172,7 +172,7 @@ mod tests {
     #[test]
     fn test_roundtrip() {
         let dir = make_temp_config_dir();
-        // SAFETY: 测试中单独设置环境变量，不影响其他测试
+        // SAFETY: the environment variable is set only in this test and does not affect other tests
         unsafe { env::set_var("CONFIGW_PATH", dir.to_str().unwrap()) };
 
         let plaintext = "my-secret-api-key-12345";
@@ -184,7 +184,7 @@ mod tests {
         let decrypted = decrypt(&encrypted).unwrap();
         assert_eq!(decrypted, plaintext);
 
-        // 每次加密产生不同密文（因为 nonce 随机）
+        // Each encryption produces different ciphertext (random nonce)
         let encrypted2 = encrypt(plaintext).unwrap();
         assert_ne!(encrypted, encrypted2);
 

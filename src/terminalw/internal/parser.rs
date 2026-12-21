@@ -114,7 +114,7 @@ impl Parser {
     }
 
     pub fn alias(&mut self, target: &str, original: &str) {
-        // 避免重复添加
+        // Avoid adding duplicates
         if let Some(existing) = self.alias_map.get(original) {
             if existing.contains(&target.to_string()) {
                 return;
@@ -618,15 +618,15 @@ impl Parser {
         parser_impl::parse_argv(self, argv, bool_optionals);
     }
 
-    /// 返回所有已注册的 flag 信息，用于生成 shell 补全脚本。
-    /// 返回 `Vec<(name, type_name, usage, aliases)>`，按 name 排序。
-    /// type_name 为 "bool" | "string" | "int" | "float"。
+    /// Returns information about all registered flags, for generating shell completion scripts.
+    /// Returns `Vec<(name, type_name, usage, aliases)>` sorted by name.
+    /// type_name is "bool" | "string" | "int" | "float".
     pub fn collect_completion_info(&self) -> Vec<(String, String, String, Vec<String>)> {
         use std::collections::HashSet;
         let mut result = Vec::new();
         let mut seen = HashSet::new();
         for (name, def) in &self.flags {
-            // 跳过短别名（如 `-t`），只保留 canonical name
+            // Skip short aliases (e.g. `-t`) and keep only the canonical name
             if self.short_aliases.contains(name) {
                 continue;
             }
@@ -644,7 +644,7 @@ impl Parser {
             result.push((name.clone(), ty.to_string(), def.usage.clone(), aliases));
             seen.insert(name.clone());
         }
-        // 按 canonical name 排序，保证脚本稳定
+        // Sort by canonical name so the script is stable
         result.sort_by(|a, b| a.0.cmp(&b.0));
         result
     }

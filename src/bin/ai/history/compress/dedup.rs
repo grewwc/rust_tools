@@ -146,8 +146,9 @@ pub(super) fn keep_only_recent_reasoning_content(messages: &mut [Message]) {
 
 /// Replace repeated tool results with back-reference stubs while retaining
 /// tool_call_id for protocol pairing. Precision tools and `tree` deduplicate by
-/// content hash; other tools use normalized call arguments. Recent groups are
-/// protected from numbered-line overlap removal, but can still receive dedup stubs.
+/// content identity; other tools additionally require normalized call arguments.
+/// Recent groups are protected from numbered-line overlap removal, but can still
+/// receive dedup stubs.
 pub(super) fn dedup_repeated_tool_results(
     messages: &mut [Message],
     protected_tool_call_ids: &rustc_hash::FxHashSet<String>,
@@ -202,9 +203,10 @@ pub(super) fn dedup_repeated_tool_results(
         )
     );
 
-    // (name, args) -> the "newest full-text-kept" tool call under that signature,
-    // used as the fold back-reference.
-    let mut seen: FxHashMap<(String, String), DedupToolOccurrence> = FxHashMap::default();
+    // (name, args, content hash) -> the newest full-text-kept tool call under
+    // that signature and result version, used as the fold back-reference.
+    // Every hash match is confirmed against the canonical content before folding.
+    let mut seen: FxHashMap<(String, String, u64), DedupToolOccurrence> = FxHashMap::default();
     // Index by tool name and result-content hash, independent of arguments, so
     // identical bodies from different calls reuse the newest occurrence.
     // Different content versions keep separate entries.
@@ -267,11 +269,10 @@ pub(super) fn dedup_repeated_tool_results(
         if value_to_string(&messages[idx].content).starts_with(DEDUP_STUB_MARKER_PREFIX) {
             continue;
         }
-        let signature_key = (occurrence.tool_name.clone(), occurrence.args_norm.clone());
-        let signature_canonical = seen.get(&signature_key).cloned();
-        if signature_canonical.is_none() {
-            seen.insert(signature_key, occurrence.clone());
-        }
+        let text = value_to_string(&messages[idx].content);
+        let mut hasher = FxHasher::default();
+        text.hash(&mut hasher);
+        let content_hash = hasher.finish();
         // **No longer exempt duplicates inside the recent protection window**.
         // Historically `if protected_indices.contains(&idx) continue;` here let the
         // most recent N tool groups skip dedup entirely, so the agent kept
@@ -279,9 +280,9 @@ pub(super) fn dedup_repeated_tool_results(
         // window" and was never folded -> 15KB x 29 byte-identical results piled up
         // at the tail. Now dedup runs uniformly over all tool messages: the first
         // seen in reverse order (i.e. the newest) is registered as the canonical
-        // full text, and all earlier copies are folded into back-reference stubs.
-        // The model still sees the newest full text, while an old failure can no
-        // longer override a later successful retry's valid result.
+        // full text, and earlier identical copies are folded into back-reference
+        // stubs. The model still sees the newest full text for each result version,
+        // while an old failure can no longer override a later successful retry.
         // Orphan protection (the `!protected_indices.contains` above) is handled
         // separately and is unaffected here.
         // Content-level dedup also applies to current-turn precision-protected
@@ -298,11 +299,10 @@ pub(super) fn dedup_repeated_tool_results(
             // results get no lossy trimming). But **byte-identical** duplicates are
             // pure redundancy; folding them loses nothing and directly removes the
             // amnesia loop of "old full texts pile up + near-end offload triggers
-            // re-reads". Distinguish the two by content hash: first sighting of a
-            // hash -> keep full text and register it; hash reappears -> fold into a
-            // stub back-referencing the newest full text (tool_call_id kept to
-            // preserve the protocol).
-            let text = value_to_string(&messages[idx].content);
+            // re-reads". Distinguish the two by content hash plus a final content
+            // comparison: first sighting of a version -> keep full text and register
+            // it; the same version reappears -> fold into a stub back-referencing
+            // the newest full text (tool_call_id kept to preserve the protocol).
             // If the content is already an overflow/truncation archive stub, it is
             // not a "complete result": the canonical (reverse-order-first) copy is
             // byte-identical to this one, so the canonical is also a truncation
@@ -317,14 +317,14 @@ pub(super) fn dedup_repeated_tool_results(
             if is_content_overflow_archived_stub(&messages[idx].content) {
                 continue;
             }
-            let mut hasher = FxHasher::default();
-            text.hash(&mut hasher);
-            let content_key = (occurrence.tool_name.clone(), hasher.finish());
+            let content_key = (occurrence.tool_name.clone(), content_hash);
             match seen_content.get(&content_key).cloned() {
                 None => {
                     seen_content.insert(content_key, occurrence);
                 }
-                Some(canonical) => {
+                Some(canonical)
+                    if messages[canonical.message_idx].content == messages[idx].content =>
+                {
                     let stub = render_dedup_tool_stub(
                         DedupToolStubKind::ByteIdentical,
                         &occurrence,
@@ -333,8 +333,22 @@ pub(super) fn dedup_repeated_tool_results(
                     );
                     messages[idx].content = Value::String(stub);
                 }
+                Some(_) => {
+                    // Equal hashes do not prove equal content. Keep this distinct
+                    // body and use it as the canonical for later identical copies.
+                    seen_content.insert(content_key, occurrence);
+                }
             }
             continue;
+        }
+        let signature_key = (
+            occurrence.tool_name.clone(),
+            occurrence.args_norm.clone(),
+            content_hash,
+        );
+        let signature_canonical = seen.get(&signature_key).cloned();
+        if signature_canonical.is_none() {
+            seen.insert(signature_key.clone(), occurrence.clone());
         }
         // Signature-level dedup still skips current-turn precision-protected
         // calls: args variants carry information themselves (different
@@ -344,17 +358,22 @@ pub(super) fn dedup_repeated_tool_results(
         if protected_tool_call_ids.contains(&occurrence.tool_call_id) {
             continue;
         }
-        // Reverse-order first sighting is the newest call; fold older
-        // same-signature results into stubs.
+        // Reverse-order first sighting is the newest call for this result version;
+        // fold older same-signature results only after confirming content equality.
         if let Some(canonical) = signature_canonical {
-            let text = value_to_string(&messages[idx].content);
-            let stub = render_dedup_tool_stub(
-                DedupToolStubKind::IdenticalCall,
-                &occurrence,
-                &canonical,
-                &text,
-            );
-            messages[idx].content = Value::String(stub);
+            if messages[canonical.message_idx].content == messages[idx].content {
+                let stub = render_dedup_tool_stub(
+                    DedupToolStubKind::IdenticalCall,
+                    &occurrence,
+                    &canonical,
+                    &text,
+                );
+                messages[idx].content = Value::String(stub);
+            } else {
+                // A hash collision must not merge distinct outputs. Retain this
+                // body and let older identical copies back-reference it instead.
+                seen.insert(signature_key, occurrence);
+            }
         }
     }
 }

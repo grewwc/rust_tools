@@ -12,12 +12,13 @@ use super::prefix_reuse::{
     is_plain_tail_message, projection_bytes, retention_boundaries,
 };
 use super::{
-    ContextCompressionOutcome, ContextCompressionStatus, Message, Path, PathBuf,
-    messages_total_chars, retained_turn_start, user_input_turn_count,
+    CharBudget, ContextCompressionOutcome, ContextCompressionStatus, Message, Path, PathBuf,
+    messages_history_budget_chars, messages_total_chars, retained_turn_start,
+    user_input_turn_count,
 };
 
 /// Increment when cache admission, extension, or retention-window rules change.
-pub(in crate::ai) const PROOF_VERSION: u32 = 1;
+pub(in crate::ai) const PROOF_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,7 +139,7 @@ pub(in crate::ai) fn prefix_certificate_from_cache(
     if chars != messages_total_chars(messages)
         || bytes != policy.prefix_bytes(messages)?
         || real_user_turns != user_input_turn_count(messages)
-        || boundaries != retention_boundaries(messages, chars)
+        || boundaries != retention_boundaries(messages, messages_history_budget_chars(messages))
     {
         // Noncanonical path spelling can compare equal as a `PrefixReuseKey` but have a
         // different memory estimate. Do not manufacture a replacement estimate.
@@ -192,7 +193,8 @@ impl PrefixCertificate {
             || self.bytes != policy.prefix_bytes(prefix)?
             || self.bytes > CACHE_MAX_BYTES
             || self.real_user_turns != user_input_turn_count(prefix)
-            || (self.trim_start, self.merge_start) != retention_boundaries(prefix, self.chars)
+            || (self.trim_start, self.merge_start)
+                != retention_boundaries(prefix, messages_history_budget_chars(prefix))
             || self.older_recent_split != policy.older_recent_split(prefix)
             || self.prefix_sha256 != prefix_sha256(prefix)?
             || !tail.iter().all(is_plain_tail_message)
@@ -216,6 +218,7 @@ impl PrefixCertificate {
                 key: policy.reuse_key()?,
                 messages: prefix.to_vec(),
                 chars: self.chars,
+                budget_chars: messages_history_budget_chars(prefix),
                 bytes: self.bytes,
                 user_turns: self.real_user_turns,
                 boundaries: (self.trim_start, self.merge_start),
@@ -253,6 +256,7 @@ pub(in crate::ai) fn try_reuse_certificate_json(
         before_chars: chars,
         after_chars: chars,
         max_chars: policy.max_chars,
+        budget_mode: CharBudget::History,
     })
 }
 

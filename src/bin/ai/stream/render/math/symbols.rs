@@ -1,4 +1,4 @@
-/// 字符级 TeX 符号 → Unicode 映射表及相关辅助函数。
+/// Character-level TeX symbol -> Unicode mapping tables and related helpers.
 use super::structural::read_group_braced;
 
 pub(super) const LITERAL_LBRACE_PLACEHOLDER: &str = "\u{E000}";
@@ -23,7 +23,7 @@ macro_rules! lookup_match {
     };
 }
 
-/// 判断字符 `s[index..]` 是否为控制词边界（非 ASCII 字母）。
+/// Checks whether `s[index..]` is at a control-word boundary (non-ASCII letter).
 pub(super) fn is_control_word_boundary(s: &str, index: usize) -> bool {
     match s.get(index..) {
         Some(rest) => match rest.chars().next() {
@@ -34,7 +34,7 @@ pub(super) fn is_control_word_boundary(s: &str, index: usize) -> bool {
     }
 }
 
-/// 查找命名 TeX 命令的 Unicode 替换。
+/// Looks up the Unicode replacement for a named TeX command.
 pub(super) fn lookup_named_tex_command(cmd: &str) -> Option<&'static str> {
     let first = cmd.as_bytes().first().copied()?;
     let len = cmd.len();
@@ -101,7 +101,7 @@ pub(super) fn lookup_named_tex_command(cmd: &str) -> Option<&'static str> {
     )
 }
 
-/// 查找转义字符序列（`\,` `\{` 等）的 Unicode 替换。
+/// Looks up the Unicode replacement for an escaped character sequence (`\,` `\{`, etc.).
 pub(super) fn lookup_escaped_tex_char(ch: char) -> Option<&'static str> {
     lookup_match!(ch;
         '_' => "_",
@@ -112,7 +112,7 @@ pub(super) fn lookup_escaped_tex_char(ch: char) -> Option<&'static str> {
     )
 }
 
-/// 查找 `\mathbb{X}` 中 X 对应的双线字母。
+/// Looks up the double-struck letter for X in `\mathbb{X}`.
 pub(super) fn lookup_mathbb_symbol(value: &str) -> Option<&'static str> {
     lookup_match!(value;
         "R" => "ℝ",
@@ -123,8 +123,8 @@ pub(super) fn lookup_mathbb_symbol(value: &str) -> Option<&'static str> {
     )
 }
 
-/// 将 TeX 符号命令（`\alpha`、`\to`、`\mathbb{R}` 等）替换为 Unicode。
-/// 仅做**单轮**替换，不做递归（结构性替换由 `structural.rs` 负责）。
+/// Replaces TeX symbol commands (`\alpha`, `\to`, `\mathbb{R}`, etc.) with Unicode.
+/// Performs a **single pass** only, no recursion (structural replacement is handled by `structural.rs`).
 pub(super) fn replace_symbolic_tex_once(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = String::with_capacity(s.len());

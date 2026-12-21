@@ -209,9 +209,9 @@ pub(in crate::ai::prompt::multiline) fn handle_multiline_event(
                     Ok(EventLoopAction::Continue)
                 }
                 (KeyCode::Backspace, modifiers) if modifiers.is_empty() => {
-                    // 显式处理 Backspace：按字符（而非字节）删除前一个字符，
-                    // 确保 CJK 等多字节 Unicode 字符能正确删除。
-                    // tui-textarea-2 v0.10.2 在某些终端/IME 组合下对中文退格可能失效。
+                    // Handle Backspace explicitly: delete the previous character by character (not byte by byte),
+                    // ensuring multi-byte Unicode characters such as CJK are deleted correctly.
+                    // tui-textarea-2 v0.10.2 may fail to backspace Chinese under some terminal/IME combinations.
                     backspace_delete_char(textarea);
                     Ok(EventLoopAction::Continue)
                 }
@@ -402,9 +402,9 @@ fn delete_current_line(textarea: &mut TextArea<'_>) {
     textarea.set_lines(lines, (new_row, new_col));
 }
 
-/// 显式处理 Backspace：按字符（而非字节）删除光标前一个字符。
-/// 使用 chars() 操作确保 CJK 等多字节 Unicode 字符正确删除，
-/// 绕过 tui-textarea-2 v0.10.2 在某些终端/IME 组合下对中文退格失效的问题。
+/// Handles Backspace explicitly: deletes the character before the cursor by character (not byte).
+/// Uses chars() so multi-byte Unicode characters such as CJK are deleted correctly,
+/// bypassing the failure of tui-textarea-2 v0.10.2 to backspace Chinese under some terminal/IME combinations.
 fn backspace_delete_char(textarea: &mut TextArea<'_>) {
     let (row, col) = textarea.cursor();
     let mut lines = textarea.lines().to_vec();
@@ -430,7 +430,7 @@ fn backspace_delete_char(textarea: &mut TextArea<'_>) {
     }
 }
 
-/// 显式处理 Delete 键：按字符删除光标后一个字符。
+/// Handles the Delete key explicitly: deletes the character after the cursor by character.
 fn delete_char_forward(textarea: &mut TextArea<'_>) {
     let (row, col) = textarea.cursor();
     let mut lines = textarea.lines().to_vec();
@@ -740,7 +740,7 @@ mod tests {
     #[test]
     fn backspace_deletes_cjk_char_correctly() {
         let mut textarea = TextArea::from(vec!["你好世界".to_string()]);
-        textarea.set_lines(vec!["你好世界".to_string()], (0, 2)); // 光标在 "好" 和 "世" 之间
+        textarea.set_lines(vec!["你好世界".to_string()], (0, 2)); // cursor between the 2nd and 3rd characters
 
         backspace_delete_char(&mut textarea);
 
@@ -751,7 +751,7 @@ mod tests {
     #[test]
     fn backspace_at_line_start_merges_with_previous_line() {
         let mut textarea = TextArea::from(vec!["第一行".to_string(), "第二行".to_string()]);
-        textarea.set_lines(vec!["第一行".to_string(), "第二行".to_string()], (1, 0)); // 光标在第二行行首
+        textarea.set_lines(vec!["第一行".to_string(), "第二行".to_string()], (1, 0)); // cursor at the start of the second line
 
         backspace_delete_char(&mut textarea);
 
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn delete_forward_removes_cjk_char_after_cursor() {
         let mut textarea = TextArea::from(vec!["你好世界".to_string()]);
-        textarea.set_lines(vec!["你好世界".to_string()], (0, 1)); // 光标在 "你" 和 "好" 之间
+        textarea.set_lines(vec!["你好世界".to_string()], (0, 1)); // cursor between the 1st and 2nd characters
 
         delete_char_forward(&mut textarea);
 
@@ -773,7 +773,7 @@ mod tests {
     #[test]
     fn backspace_event_deletes_mixed_text() {
         let mut textarea = TextArea::from(vec!["hello你好world".to_string()]);
-        textarea.set_lines(vec!["hello你好world".to_string()], (0, 7)); // 光标在 "好" 和 "w" 之间
+        textarea.set_lines(vec!["hello你好world".to_string()], (0, 7)); // cursor between the 7th and 8th characters
 
         backspace_delete_char(&mut textarea);
 

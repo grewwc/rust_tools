@@ -1088,6 +1088,67 @@ fn no_op_when_group_count_within_keep_window() {
     assert_eq!(folded.len(), messages.len());
 }
 
+#[test]
+fn interrupted_newest_anchor_does_not_consume_recent_group_slot() {
+    let mut messages = single_turn_with_groups(KEEP_RECENT_TOOL_GROUPS + 1, 8_000);
+    messages.push(assistant_call("interrupted-newest", "text_grep"));
+    let protected_start = messages.len() - 1 - (2 * KEEP_RECENT_TOOL_GROUPS);
+
+    let (folded, folded_groups) = fold_early_tool_groups(
+        &messages,
+        KEEP_RECENT_TOOL_GROUPS,
+        None,
+        &FxHashSet::default(),
+    );
+
+    assert_eq!(
+        folded_groups, 1,
+        "only the oldest answered group is outside the recent window"
+    );
+    assert!(
+        folded.ends_with(&messages[protected_start..]),
+        "the newest answered groups and the interrupted anchor must remain verbatim"
+    );
+}
+
+#[test]
+fn interrupted_group_checkpoint_does_not_claim_completed_activity() {
+    let overflow_dir = std::env::temp_dir().join(format!(
+        "ai-interrupted-group-fold-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let messages = vec![assistant_call_with_reasoning(
+        "interrupted-only",
+        "text_grep",
+        &encode_reasoning_replay_state("synthetic-replay", &"r".repeat(8_000)),
+    )];
+
+    let (folded, folded_groups) = fold_early_tool_groups(
+        &messages,
+        0,
+        Some(overflow_dir.as_path()),
+        &FxHashSet::default(),
+    );
+
+    assert_eq!(folded_groups, 1);
+    let stub = folded
+        .iter()
+        .find(|message| is_compressed_tool_evidence_note(message))
+        .map(|message| value_to_string(&message.content))
+        .expect("interrupted group should become an evidence note");
+    assert!(
+        stub.contains("assistant_checkpoint: no assistant narration was persisted; reconstructed interrupted tool activity (not all tool calls have persisted results): text_grep"),
+        "{stub}"
+    );
+    assert!(
+        stub.contains("- text_grep => no tool result was persisted (interrupted or unanswered)"),
+        "{stub}"
+    );
+    assert!(!stub.contains("reconstructed completed tool activity"), "{stub}");
+
+    let _ = std::fs::remove_dir_all(overflow_dir);
+}
+
 /// Group atomicity invariant: folding must handle complete tool groups, even with the most
 /// aggressive `keep_recent_groups=0`, rather than split a parallel batch by flat tool-message
 /// counts and expose only half its results, prompting unnecessary reruns of the other half.
@@ -1478,6 +1539,94 @@ fn encrypted_replay_reasoning_survives_recent_reasoning_window() {
             .is_some_and(|r| r.starts_with(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX))),
         "encrypted replay 状态不能被通用三轮窗口裁掉"
     );
+}
+
+#[test]
+fn runtime_metadata_reasoning_is_never_truncated_or_billed() {
+    let runtime = crate::ai::history::request_error_message(
+        "request failed",
+        &format!("internal diagnostic: {}", "sensitive detail ".repeat(400)),
+    );
+    let runtime_reasoning = runtime
+        .reasoning_content
+        .clone()
+        .expect("request error metadata");
+    let runtime_billable_chars = message_billable_chars(&runtime);
+    let normal = assistant_plain_with_reasoning(&"ordinary reasoning ".repeat(100));
+    let original = vec![runtime, normal];
+    let budget = messages_total_chars(&original) - 200;
+
+    let mut projected = original[0].clone();
+    crate::ai::history::clear_runtime_message_metadata(&mut projected);
+    assert_eq!(projected.reasoning_content, None);
+    assert_eq!(
+        message_billable_chars(&original[0]),
+        message_billable_chars(&projected)
+    );
+
+    let mut direct = original[0].clone();
+    assert!(!truncate_mutable_field(
+        &mut direct,
+        MutableMessageField::Reasoning,
+        runtime_reasoning.chars().count(),
+        None,
+        FieldArchivePolicy::BestEffort,
+    ));
+    assert_eq!(
+        direct.reasoning_content.as_deref(),
+        Some(runtime_reasoning.as_str())
+    );
+
+    let mut hard = original.clone();
+    assert!(truncate_mutable_messages_to_fit(
+        &mut hard,
+        budget,
+        None,
+        &FxHashSet::default(),
+    ));
+    assert_eq!(
+        hard[0].reasoning_content.as_deref(),
+        Some(runtime_reasoning.as_str())
+    );
+    assert_eq!(message_billable_chars(&hard[0]), runtime_billable_chars);
+    assert!(messages_total_chars(&hard) <= budget);
+    assert!(
+        hard[1]
+            .reasoning_content
+            .as_deref()
+            .is_some_and(is_context_overflow_truncated_stub),
+        "ordinary reasoning must remain truncatable"
+    );
+    let mut projected = hard[0].clone();
+    crate::ai::history::clear_runtime_message_metadata(&mut projected);
+    assert_eq!(projected.reasoning_content, None);
+
+    let mut emergency = original;
+    assert!(emergency_cap_messages_to_fit(
+        &mut emergency,
+        usize::MAX,
+        160,
+        None,
+        &FxHashSet::default(),
+    ));
+    assert_eq!(
+        emergency[0].reasoning_content.as_deref(),
+        Some(runtime_reasoning.as_str())
+    );
+    assert_eq!(
+        message_billable_chars(&emergency[0]),
+        runtime_billable_chars
+    );
+    assert!(
+        emergency[1]
+            .reasoning_content
+            .as_deref()
+            .is_some_and(is_context_overflow_truncated_stub),
+        "the emergency cap must still truncate ordinary reasoning"
+    );
+    let mut projected = emergency[0].clone();
+    crate::ai::history::clear_runtime_message_metadata(&mut projected);
+    assert_eq!(projected.reasoning_content, None);
 }
 
 #[test]
@@ -3336,4 +3485,262 @@ fn context_compaction_state_is_model_visible_and_idempotent() {
     assert!(content.contains("passed the runtime budget guard"));
     assert!(content.contains("does not mean the model context is full"));
     assert!(content.contains("original_file_path"));
+}
+
+#[test]
+fn persisted_replay_overhead_is_exempt_from_history_budget() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let model = crate::ai::model_names::all()
+        .into_iter()
+        .find(|entry| entry.reasoning_encrypted_replay)
+        .expect("registry must contain an encrypted replay model")
+        .key
+        .clone();
+    let marker = encode_encrypted_reasoning_replay_state(
+        &model,
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_budget_overhead",
+            "encrypted_content": "x".repeat(40_000),
+        })],
+    );
+    let mut messages = vec![msg("user", "keep working")];
+    for index in 0..2 {
+        let mut call = assistant_call(&format!("call_replay_{index}"), "read_file");
+        call.reasoning_content = Some(marker.clone());
+        messages.push(call);
+        messages.push(tool_result(
+            &format!("call_replay_{index}"),
+            &format!("current tool evidence {index}"),
+        ));
+    }
+
+    let replay_chars = messages
+        .iter()
+        .map(billed_persisted_reasoning_replay_chars)
+        .sum::<usize>();
+    assert!(replay_chars > 40_000);
+    let budget_chars = messages_history_budget_chars(&messages);
+    assert!(budget_chars < 2_000);
+    assert_eq!(budget_chars, messages_total_chars(&messages) - replay_chars);
+
+    // The editable history fits a 2k budget only when replay overhead is
+    // excluded; without the exemption the replay would drive folding/truncation.
+    let root = std::env::temp_dir().join(format!("ai-replay-budget-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let outcome = compress_messages_for_context_with_outcome(
+        messages,
+        2_000,
+        0,
+        0,
+        Some(root.clone()),
+        None,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        outcome.budget_met(),
+        "replay overhead must not consume the editable history budget: {outcome:?}"
+    );
+    assert_eq!(outcome.messages.len(), 5);
+    assert_eq!(
+        outcome
+            .messages
+            .iter()
+            .map(billed_persisted_reasoning_replay_chars)
+            .sum::<usize>(),
+        replay_chars
+    );
+    for index in 0..2 {
+        let id = format!("call_replay_{index}");
+        let content = outcome
+            .messages
+            .iter()
+            .find(|message| {
+                message.role == "tool" && message.tool_call_id.as_deref() == Some(id.as_str())
+            })
+            .map(|message| value_to_string(&message.content))
+            .unwrap_or_default();
+        assert_eq!(content, format!("current tool evidence {index}"));
+    }
+}
+
+#[test]
+fn history_budget_excludes_older_replay_with_keep_last() {
+    let marker = encode_encrypted_reasoning_replay_state(
+        "fixture-model",
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_keep_last_overhead",
+            "encrypted_content": "x".repeat(4_000),
+        })],
+    );
+    let mut older_reply = assistant_plain_with_reasoning(&marker);
+    older_reply.content = Value::String("older answer".into());
+    let mut newer_reply = assistant_plain_with_reasoning(&marker);
+    newer_reply.content = Value::String("newer answer".into());
+    let messages = vec![
+        msg("user", "older question"),
+        older_reply,
+        msg("user", "newer question"),
+        newer_reply,
+    ];
+    assert!(messages_total_chars(&messages) > 5_000);
+    assert!(messages_history_budget_chars(&messages) < 200);
+
+    let root = std::env::temp_dir().join(format!("ai-replay-keep-last-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let outcome = compress_messages_for_context_with_outcome(
+        messages,
+        1_000,
+        1,
+        0,
+        Some(root.clone()),
+        None,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(outcome.status, ContextCompressionStatus::Complete);
+    assert!(outcome.budget_met(), "{outcome:?}");
+    assert!(messages_history_budget_chars(&outcome.messages) <= 1_000);
+    let kept_replies: Vec<_> = outcome
+        .messages
+        .iter()
+        .filter(|message| message.role == "assistant")
+        .collect();
+    assert_eq!(kept_replies.len(), 1);
+    assert_eq!(
+        kept_replies[0].reasoning_content.as_deref(),
+        Some(marker.as_str())
+    );
+}
+
+#[test]
+fn history_budget_folds_replay_groups_and_stays_met() {
+    let marker = encode_encrypted_reasoning_replay_state(
+        "fixture-model",
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_fold_overhead",
+            "encrypted_content": "x".repeat(4_000),
+        })],
+    );
+    let mut messages = vec![msg("user", "audit")];
+    for index in 0..8 {
+        let id = format!("call_replay_group_{index}");
+        let mut call = assistant_call(&id, "read_file");
+        call.tool_calls.as_mut().unwrap()[0].function.arguments =
+            serde_json::json!({"file_path": "x".repeat(2_000)}).to_string();
+        call.reasoning_content = Some(marker.clone());
+        messages.push(call);
+        messages.push(tool_result(&id, "ok"));
+    }
+    let initial_budget = messages_history_budget_chars(&messages);
+    let max_chars = initial_budget - 3_000;
+    let root = std::env::temp_dir().join(format!("ai-replay-fold-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let outcome = compress_messages_for_context_with_outcome(
+        messages,
+        max_chars,
+        0,
+        0,
+        Some(root.clone()),
+        None,
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(
+        outcome.status,
+        ContextCompressionStatus::Complete,
+        "initial={initial_budget} max={max_chars} after={} len={} diag={:?}",
+        messages_history_budget_chars(&outcome.messages),
+        outcome.messages.len(),
+        outcome.diagnostic(),
+    );
+    assert!(outcome.budget_met(), "{outcome:?}");
+    assert!(messages_history_budget_chars(&outcome.messages) <= max_chars);
+    let remaining_replay = outcome
+        .messages
+        .iter()
+        .filter(|message| {
+            message.role == "assistant"
+                && message.reasoning_content.as_deref() == Some(marker.as_str())
+        })
+        .count();
+    assert!(
+        remaining_replay < 8,
+        "shrinking must be able to fold replay-carrying groups without crediting stale replay"
+    );
+}
+
+#[test]
+fn history_budget_keeps_recent_turn_window_under_replay_overhead() {
+    let marker = encode_encrypted_reasoning_replay_state(
+        "fixture-model",
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_turn_window_replay",
+            "encrypted_content": "x".repeat(20_000),
+        })],
+    );
+    let mut messages = Vec::new();
+    for index in 0..3 {
+        messages.push(msg("user", &format!("question {index}")));
+        let mut answer = msg("assistant", "answer");
+        answer.reasoning_content = Some(marker.clone());
+        messages.push(answer);
+    }
+    assert!(messages_total_chars(&messages) > KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS);
+    assert!(messages_history_budget_chars(&messages) <= KEEP_THREE_RECENT_USER_TURNS_MAX_CHARS);
+    let budget = 10_000;
+    assert_eq!(keep_recent_user_turns_when_trimming(&messages, budget), 1);
+    assert_eq!(
+        keep_recent_user_turns_when_trimming_with_budget(
+            &messages,
+            budget,
+            CharBudget::History
+        ),
+        3
+    );
+}
+
+#[test]
+fn outcome_budget_met_tracks_the_accounting_mode_used_by_the_shrinker() {
+    let marker = encode_encrypted_reasoning_replay_state(
+        "fixture-model",
+        None,
+        &[serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_outcome_mode",
+            "encrypted_content": "x".repeat(4_000),
+        })],
+    );
+    let mut answer = msg("assistant", "answer");
+    answer.reasoning_content = Some(marker);
+    let messages = vec![msg("user", "question"), answer];
+    let protected = rustc_hash::FxHashSet::default();
+    let payload = shrink_messages_to_fit_with_summary_outcome(
+        messages.clone(),
+        100,
+        0,
+        None,
+        None,
+        &protected,
+    );
+    assert!(!payload.budget_met(), "{payload:?}");
+    let history = shrink_messages_to_fit_with_summary_outcome_with_budget(
+        messages,
+        100,
+        0,
+        None,
+        None,
+        &protected,
+        CharBudget::History,
+    );
+    assert!(history.budget_met(), "{history:?}");
 }

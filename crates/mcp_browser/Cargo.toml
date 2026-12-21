@@ -13,8 +13,10 @@ chromiumoxide = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "time", "sync"] }
 serde_json = "1"
 futures-util = "0.3"
-# 仅用于 kill(pid, 0) 探测残留 profile 对应的进程是否已死（启动时 GC）。
-# 已由 chromiumoxide 传递引入，加此显式依赖零新增编译成本。
+# Low-level Unix calls used by the browser driver: openat flags (O_NOFOLLOW/O_DIRECTORY),
+# atomic renames (renamex_np / renameat2), signals and process groups, gethostname,
+# and kill(pid, 0) liveness probes for leftover-profile GC.
+# Already pulled in transitively by chromiumoxide, so this explicit dependency adds no compile cost.
 libc = "0.2"
-# 共享 MCP-over-stdio 协议骨架（JsonRpcErr / cap_text / with_timeout / run / McpServer）。
+# Shared MCP-over-stdio protocol skeleton (JsonRpcErr / cap_text / with_timeout / run / McpServer).
 mcp_stdio = { path = "../mcp_stdio" }

@@ -450,11 +450,11 @@ mod tests {
             .apply_update(1, StepStatus::Done, Some("verified".to_string()))
             .unwrap();
 
-        // 全字段一致的计划重发：保留既有状态与 note。
+        // Resent plan with identical fields: keep the existing status and note.
         let again = PlanState::build("T", steps, Some(&updated)).unwrap();
         assert_eq!(again.steps[0].status, StepStatus::Done);
         assert_eq!(again.steps[0].note.as_deref(), Some("verified"));
-        // 动作变更的步骤视为新步骤，回退 pending。
+        // A step whose action changed is treated as a new step and reset to pending.
         let changed = serde_json::json!([
             { "step": 2, "action": "Rewrite file", "tool": "apply_patch" }
         ]);
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn test_build_resets_when_execution_fields_change() {
-        // 重规划仅改执行属性/理由时不再继承旧终态：任何字段变化都视为新步骤。
+        // When replanning changes only execution attributes/reason, the old terminal state is no longer inherited: any field change is treated as a new step.
         let raw = serde_json::json!([{
             "step": 1, "action": "Read file", "tool": "read_file",
             "reason": "entry point", "delegate": true, "parallelizable": true
@@ -474,16 +474,16 @@ mod tests {
         first.apply_update(1, StepStatus::Done, None).unwrap();
 
         let variants = [
-            // 仅 delegate 变化。
+            // Only delegate changed.
             serde_json::json!([{ "step": 1, "action": "Read file", "tool": "read_file",
                 "reason": "entry point", "delegate": false, "parallelizable": true }]),
-            // 仅 parallelizable 变化。
+            // Only parallelizable changed.
             serde_json::json!([{ "step": 1, "action": "Read file", "tool": "read_file",
                 "reason": "entry point", "delegate": true, "parallelizable": false }]),
-            // 仅 reason 变化。
+            // Only reason changed.
             serde_json::json!([{ "step": 1, "action": "Read file", "tool": "read_file",
                 "reason": "different motive", "delegate": true, "parallelizable": true }]),
-            // 仅 step 序号变化。
+            // Only the step number changed.
             serde_json::json!([{ "step": 2, "action": "Read file", "tool": "read_file",
                 "reason": "entry point", "delegate": true, "parallelizable": true }]),
         ];
@@ -502,23 +502,23 @@ mod tests {
         let raw = serde_json::json!([{ "step": 1, "action": "A", "tool": "read_file" }]);
         let mut state = PlanState::build("T", raw.as_array().unwrap(), None).unwrap();
 
-        // 正常推进 pending → done：不提示。
+        // Normal advance pending -> done: no prompt.
         let t = state.apply_update(1, StepStatus::Done, None).unwrap();
         assert_eq!(t.from, StepStatus::Pending);
         assert_eq!(t.to, StepStatus::Done);
         assert!(t.warning.is_none());
 
-        // 覆盖终态 done → running（返工）：提示。
+        // Overwriting a terminal state done -> running (rework): prompt.
         let t = state.apply_update(1, StepStatus::Running, None).unwrap();
         assert!(t.warning.as_deref().unwrap().contains("step 1"));
 
-        // running → failed 是正常流；failed → done 直接跳变：提示。
+        // running -> failed is the normal flow; failed -> done is a direct jump: prompt.
         let t = state.apply_update(1, StepStatus::Failed, None).unwrap();
         assert!(t.warning.is_none());
         let t = state.apply_update(1, StepStatus::Done, None).unwrap();
         assert!(t.warning.as_deref().unwrap().contains("failed"));
 
-        // 同状态重复提交不提示。
+        // Re-submitting the same status: no prompt.
         let t = state.apply_update(1, StepStatus::Done, None).unwrap();
         assert!(t.warning.is_none());
     }

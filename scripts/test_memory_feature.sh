@@ -1,5 +1,5 @@
 #!/bin/bash
-# 记忆与知识库检索功能快速测试脚本
+# Quick test script for memory and knowledge-base retrieval
 
 set -e
 
@@ -8,14 +8,14 @@ echo "记忆与知识库检索功能测试"
 echo "=========================================="
 echo
 
-# 测试 1: 编译检查
+# Test 1: compile check
 echo "✓ 测试 1: 编译检查"
 cd /Users/bytedance/rust_tools
 cargo check --bin a --quiet
 echo "  编译通过 ✓"
 echo
 
-# 测试 2: 保存记忆
+# Test 2: save memory
 echo "✓ 测试 2: 保存记忆"
 echo "  保存测试记忆 1..."
 cargo run --bin a -- /memory save "测试：Rust 项目使用 cargo fmt 格式化代码" \
@@ -36,12 +36,12 @@ cargo run --bin a -- /memory save "测试：项目 API 端点配置" \
     --source test_script 2>&1 | grep -E "(Memory saved|Error)" || true
 echo
 
-# 测试 3: 查看最近记忆
+# Test 3: view recent memory
 echo "✓ 测试 3: 查看最近记忆"
 cargo run --bin a -- /memory recent 3 2>&1 | head -20 || true
 echo
 
-# 测试 4: 搜索记忆
+# Test 4: search memory
 echo "✓ 测试 4: 搜索记忆"
 echo "  搜索 'Rust'..."
 cargo run --bin a -- /memory search Rust --limit 5 2>&1 | head -20 || true
@@ -51,7 +51,7 @@ echo "  搜索 'cargo'..."
 cargo run --bin a -- /memory search cargo --limit 5 2>&1 | head -20 || true
 echo
 
-# 测试 5: 查看帮助
+# Test 5: view help
 echo "✓ 测试 5: 查看帮助"
 cargo run --bin a -- /memory 2>&1 | head -15 || true
 echo

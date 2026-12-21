@@ -33,7 +33,7 @@ fn archive_note() -> Message {
     note("长期记忆归档: 见 overflow-history.md（原文已归档）")
 }
 
-/// 正常的一对摘要 + 归档 note 不应改写（返回值须与入参逐条相等，避免无谓落盘）。
+/// A normal summary + archive note pair must not be rewritten (the return value must equal the input item by item, avoiding pointless persistence).
 #[test]
 fn coalesce_leaves_small_histories_untouched() {
     let input = vec![
@@ -47,8 +47,8 @@ fn coalesce_leaves_small_histories_untouched() {
     assert_eq!(out, input, "正常 note 对不应触发折叠");
 }
 
-/// 即使没有摘要，两条完全相同的归档指针也必须收敛，覆盖历史文件开头出现两条
-/// 相同 `internal_note` 的最小复现。
+/// Even without a summary, two identical archive pointers must converge; covers the minimal reproduction
+/// where two identical `internal_note`s appear at the start of a history file.
 #[test]
 fn coalesce_dedups_two_identical_archive_notes() {
     let input = vec![archive_note(), archive_note(), msg("user", "继续")];
@@ -62,7 +62,7 @@ fn coalesce_dedups_two_identical_archive_notes() {
     assert!(out.iter().any(|m| m.role == "user"));
 }
 
-/// 不同归档路径可能来自会话导入/迁移，不能为了清理上下文而误删。
+/// Different archive paths may come from session import/migration and must not be deleted just to clean up context.
 #[test]
 fn coalesce_preserves_distinct_archive_notes() {
     let first = archive_note();
@@ -73,7 +73,7 @@ fn coalesce_preserves_distinct_archive_notes() {
     assert_eq!(out, input, "不同归档指针必须全部保留");
 }
 
-/// 写入端自身必须幂等，不能依赖下一轮请求入口再清理刚生成的重复 note。
+/// The writer itself must be idempotent and must not rely on the next request entry to clean up the duplicate note it just produced.
 #[test]
 fn archive_note_insertion_is_idempotent() {
     let archive_text = value_to_string(&archive_note().content);
@@ -91,8 +91,8 @@ fn archive_note_insertion_is_idempotent() {
     );
 }
 
-/// 堆积多对「摘要 + 归档」note 应被折叠为单条合并摘要 + 单条归档指针，
-/// 且所有不同的摘要正文都要保留（无损）。
+/// Multiple stacked "summary + archive" note pairs should fold into one merged summary + one archive pointer,
+/// keeping every distinct summary body (lossless).
 #[test]
 fn coalesce_merges_accumulated_notes_losslessly() {
     let input = vec![
@@ -113,13 +113,13 @@ fn coalesce_merges_accumulated_notes_losslessly() {
     let archives: Vec<&Message> = out.iter().filter(|m| is_archive_note_message(m)).collect();
     assert_eq!(archives.len(), 1, "多条归档指针应去重为一条");
 
-    // 三个不同目标全部保留（无损）。
+    // All three distinct targets are kept (lossless).
     let merged = value_to_string(&summaries[0].content);
     assert!(merged.contains("目标 A"), "merged={merged}");
     assert!(merged.contains("目标 B"), "merged={merged}");
     assert!(merged.contains("目标 C"), "merged={merged}");
 
-    // 非摘要/归档消息原样保留、顺序不变。
+    // Non-summary/archive messages are kept as-is, in the same order.
     assert_eq!(out.first().map(|m| m.role.as_str()), Some("system"));
     assert!(
         out.iter()
@@ -131,7 +131,7 @@ fn coalesce_merges_accumulated_notes_losslessly() {
     );
 }
 
-/// 重复正文只保留一份，去重保序。
+/// Duplicate bodies are kept once, deduplicated while preserving order.
 #[test]
 fn coalesce_dedups_identical_summary_bodies() {
     let input = vec![
@@ -146,12 +146,12 @@ fn coalesce_dedups_identical_summary_bodies() {
     let summaries: Vec<&Message> = out.iter().filter(|m| is_summary_message(m)).collect();
     assert_eq!(summaries.len(), 1);
     let merged = value_to_string(&summaries[0].content);
-    // "同一目标" 只应出现一次（去重）。
+    // "Same target" should appear only once (deduplicated).
     assert_eq!(merged.matches("同一目标").count(), 1, "merged={merged}");
 }
 
-/// 合并后的摘要 note 必须能被 `is_summary_message` 识别——否则折叠一次后
-/// 下一轮又会被当成"新内容"重复处理，等于没修好防重复 guard。
+/// The merged summary note must still be recognized by `is_summary_message` -- otherwise, after one fold,
+/// the next round treats it as "new content" again, meaning the duplicate guard was not really fixed.
 #[test]
 fn coalesced_summary_is_recognized_by_guard() {
     let input = vec![
@@ -167,7 +167,7 @@ fn coalesced_summary_is_recognized_by_guard() {
         .iter()
         .find(|m| is_summary_message(m))
         .expect("应有合并摘要");
-    // 幂等性：对已折叠结果再折叠一次，note 数不再变化。
+    // Idempotence: folding the already-folded result again leaves the note count unchanged.
     let again = coalesce_accumulated_summary_notes(out.clone());
     assert_eq!(
         again

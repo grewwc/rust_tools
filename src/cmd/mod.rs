@@ -1,17 +1,17 @@
-//! # 命令执行工具 (Command Tools)
+//! # Command execution utilities
 //!
-//! 本模块提供系统命令执行功能，支持超时控制、工作目录设置等特性。
+//! This module provides system command execution with timeout control, working-directory settings, and more.
 //!
-//! ## 功能概览
+//! ## Overview
 //!
-//! - [`run_cmd`] - 执行命令并返回输出
-//! - [`run_cmd_output`] - 执行命令并返回完整的 `Output` 对象
-//! - [`run_cmd_output_with_timeout`] - 带超时控制的命令执行
-//! - [`RunCmdOptions`] - 命令执行选项
+//! - [`run_cmd`] - runs a command and returns its output
+//! - [`run_cmd_output`] - runs a command and returns the full `Output` object
+//! - [`run_cmd_output_with_timeout`] - command execution with timeout control
+//! - [`RunCmdOptions`] - command execution options
 //!
-//! ## 使用示例
+//! ## Usage examples
 //!
-//! ### 基本命令执行
+//! ### Basic command execution
 //!
 //! ```rust,no_run
 //! use rust_tools::cmd::run_cmd;
@@ -20,7 +20,7 @@
 //! println!("输出：{}", output);
 //! ```
 //!
-//! ### 带工作目录执行
+//! ### Execution with a working directory
 //!
 //! ```rust,no_run
 //! use rust_tools::cmd::{run_cmd_output, RunCmdOptions};
@@ -33,7 +33,7 @@
 //! println!("当前目录：{}", String::from_utf8_lossy(&output.stdout));
 //! ```
 //!
-//! ### 带超时控制
+//! ### Execution with timeout control
 //!
 //! ```rust,no_run
 //! use rust_tools::cmd::run_cmd_output_with_timeout;
@@ -54,20 +54,20 @@
 //! }
 //! ```
 //!
-//! ## 特性
+//! ## Features
 //!
-//! - **自动 Shell 检测**：根据命令内容自动决定是否使用 Shell
-//! - **超时控制**：支持设置命令执行超时时间
-//! - **工作目录**：可指定命令执行的工作目录
-//! - **用户路径扩展**：自动展开 `~` 为用户主目录
+//! - **Automatic shell detection**: decides whether to use a shell based on the command content
+//! - **Timeout control**: supports setting a timeout for command execution
+//! - **Working directory**: can specify the working directory for command execution
+//! - **User path expansion**: automatically expands `~` to the user's home directory
 //!
-//! ## 安全注意事项
+//! ## Security notes
 //!
-//! - 避免直接执行包含用户输入的命令
-//! - 对于复杂命令，考虑使用参数化方式
-//! - 注意命令注入风险
+//! - Avoid executing commands that contain raw user input
+//! - For complex commands, consider parameterized execution
+//! - Be aware of command injection risks
 
 pub mod run;
 
-// 重新导出常用类型和函数
+// Re-export commonly used types and functions
 pub use run::{RunCmdOptions, run_cmd, run_cmd_output, run_cmd_output_with_timeout};

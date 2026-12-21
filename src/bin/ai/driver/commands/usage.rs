@@ -84,7 +84,7 @@ fn parse_window(arg: &str) -> Option<Option<u64>> {
         "week" | "7d" => Some(Some(7 * 86_400)),
         "30d" | "month" => Some(Some(30 * 86_400)),
         _ => {
-            // 支持 "<N>d" / "<N>h" 形式。
+            // Supports the "<N>d" / "<N>h" forms.
             if let Some(num) = a.strip_suffix('d').and_then(|s| s.parse::<u64>().ok()) {
                 Some(Some(num.saturating_mul(86_400)))
             } else if let Some(num) = a.strip_suffix('h').and_then(|s| s.parse::<u64>().ok()) {
@@ -116,7 +116,7 @@ fn window_label(window: Option<u64>) -> String {
     }
 }
 
-/// 只打印某时间窗口的总量一行（精简概览用）。
+/// Prints only one total line for a time window (for the compact overview).
 fn print_totals_only(window: Option<u64>) {
     let label = window_label(window);
     match store::query_totals(window) {
@@ -137,7 +137,7 @@ fn print_totals_only(window: Option<u64>) {
     }
 }
 
-/// 按模型展示用量，调用次数（calls）逆序排列。
+/// Shows usage by model, sorted by call count (calls) descending.
 fn print_models_breakdown(window: Option<u64>) {
     let label = window_label(window);
     match store::query_by_model(window) {
@@ -171,9 +171,9 @@ fn print_window(window: Option<u64>) {
     let label = window_label(window);
     match store::query_totals(window) {
         Some(t) => {
-            // 表头行的标签列宽度与下方模型行的列宽度对齐：
-            // 表头 = 2 空格 + 22 宽标签 = 24；模型行 = 6 空格 + 18 宽模型名 = 24。
-            // 这样 calls/in/out/think/total 各列在表头与模型行之间垂直对齐。
+            // Align the label column width of the header row with the model rows below:
+            // header = 2 spaces + 22-wide label = 24; model row = 6 spaces + 18-wide model name = 24.
+            // This keeps the calls/in/out/think/total columns vertically aligned between header and model rows.
             println!(
                 "  {:<22} calls={:>6}  in={:>7}  out={:>7}  think={:>7}  total={:>7}",
                 format!("[{}]", label),
@@ -296,8 +296,8 @@ pub fn try_handle_usage_command(input: &str) -> Result<bool, Box<dyn std::error:
     }
 
     if arg.is_empty() {
-        // 默认：精简概览——全部历史 + 最近 3d + 最近 24h 总量 + 最近有数 3 天趋势。
-        // 按模型拆分请用 /usage models [Nd]。
+        // Default: compact overview -- all history + last 3d + last 24h totals + trend for the last 3 days with data.
+        // For a per-model breakdown use /usage models [Nd].
         println!();
         print_totals_only(None);
         print_totals_only(Some(3 * 86_400));
@@ -305,7 +305,7 @@ pub fn try_handle_usage_command(input: &str) -> Result<bool, Box<dyn std::error:
         println!();
         print_recent_days(3);
     } else if let Some(sub) = arg.strip_prefix("models") {
-        // /usage models [Nd|today|7d|30d|all] —— 按模型拆分，calls 逆序，默认 7d。
+        // /usage models [Nd|today|7d|30d|all] -- per-model breakdown, calls descending, default 7d.
         let sub = sub.trim();
         let window = if sub.is_empty() {
             Some(Some(7 * 86_400))

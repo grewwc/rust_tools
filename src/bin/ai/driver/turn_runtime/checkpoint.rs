@@ -154,8 +154,8 @@ pub(super) fn tool_round_checkpoint_phase(
             continue;
         };
         if mutation || verification {
-            // checkpoint 只关心最后一个相关动作的状态；早期失败若已被后续
-            // mutation + verification 修复，不应继续强制进入 Recovering。
+            // checkpoint cares only about the state of the last relevant action; an early failure fixed by a later
+            // mutation + verification should not keep forcing Recovering.
             relevant_failure = !succeeded;
         }
     }
@@ -205,7 +205,7 @@ pub(super) fn shell_segment_is_read_only(segment: &str) -> bool {
         let (subcommand, fix_flag, check_flag) = parse_cargo_tokens(tokens);
         return match subcommand {
             Some("check" | "test" | "build" | "bench" | "doc" | "metadata" | "tree") => true,
-            // `clippy --fix` 会改写源码 → 非只读；`fmt` 仅 `--check` 时只读。
+            // `clippy --fix` rewrites sources -> not read-only; `fmt` is read-only only with `--check`.
             Some("clippy") => !fix_flag,
             Some("fmt") => check_flag,
             _ => false,
@@ -214,8 +214,8 @@ pub(super) fn shell_segment_is_read_only(segment: &str) -> bool {
     READ_ONLY_COMMAND_PROGRAMS.contains(&program)
 }
 
-/// 解析 `cargo` 子命令与 `--fix`/`--check` 标志，跳过 `--config`/`--manifest-path`
-/// 等取值选项。返回 `(子命令, 是否 --fix, 是否 --check)`。
+/// Parses the `cargo` subcommand and `--fix`/`--check` flags, skipping value options like `--config`/`--manifest-path`
+/// Returns `(subcommand, has --fix, has --check)`.
 fn parse_cargo_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> (Option<&'a str>, bool, bool) {
     let mut subcommand = None;
     let mut skip_next = false;
@@ -240,15 +240,15 @@ fn parse_cargo_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> (Option<&'a 
     (subcommand, fix_flag, check_flag)
 }
 
-/// cargo 验证类子命令：输出含易变编译进度/时长行，evidence 指纹需归一化。
-/// 集合含 `clippy`/`fmt` 属过包含（`clippy --fix`/裸 `fmt` 不满足只读判定，
-/// 输出根本不会进入 evidence 归一化分支）——过包含因只读门控而无害。
+/// Cargo verification subcommands: output contains volatile compile progress/duration lines, so evidence fingerprints need normalization.
+/// Including `clippy`/`fmt` is over-inclusive (`clippy --fix`/bare `fmt` do not satisfy the read-only check,
+/// so their output never reaches the evidence normalization branch) -- harmless because of the read-only gate.
 const CARGO_VERIFY_SUBCOMMANDS: &[&str] = &[
     "check", "test", "build", "bench", "doc", "metadata", "tree", "clippy", "fmt",
 ];
 
-/// 命令（可带 `cd`/`export` 前导段）是否为 cargo 验证类子命令。供 evidence 指纹
-/// 归一化复用与 shell_segment_is_read_only 同一套子命令解析。
+/// Whether the command (possibly with leading `cd`/`export` segments) is a cargo verification subcommand. Used for evidence fingerprint
+/// normalization, reusing the same subcommand parsing as shell_segment_is_read_only.
 pub(crate) fn command_is_cargo_verify(command: &str) -> bool {
     for segment in split_shell_segments_for_coarse(command) {
         if shell_segment_is_nav_or_env(&segment) {
@@ -259,8 +259,8 @@ pub(crate) fn command_is_cargo_verify(command: &str) -> bool {
             continue;
         };
         if program.rsplit('/').next().unwrap_or(program) != "cargo" {
-            // 非 cargo 段跳过：`echo hi && cargo check` 这类多段命令只要含任一
-            // cargo 验证段即视为构建校验，必须排除出同轮重放。
+            // Skip non-cargo segments: for a multi-segment command like `echo hi && cargo check`, any segment containing
+            // a cargo verification segment counts as a build check and must be excluded from same-round replay.
             continue;
         }
         let (subcommand, _, _) = parse_cargo_tokens(tokens);

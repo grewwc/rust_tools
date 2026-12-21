@@ -1004,6 +1004,161 @@ fn tool_result(id: &str, content: &str) -> Message {
 }
 
 #[test]
+fn cap_archive_failure_keeps_original_tool_result() {
+    let overflow_dir =
+        std::env::temp_dir().join(format!("ai-cap-archive-failure-{}", uuid::Uuid::new_v4()));
+    // A regular file at the sink root makes the archive directory unavailable.
+    std::fs::write(&overflow_dir, "not a directory").unwrap();
+    let raw = "x".repeat(TOOL_RESULT_FOLD_MIN_CHARS + 1);
+    let mut messages = vec![
+        assistant_call("blocked", "read_file"),
+        tool_result("blocked", &raw),
+    ];
+    let original = messages.clone();
+
+    assert_eq!(
+        cap_oversized_tool_results_for_context(
+            &mut messages,
+            TOOL_RESULT_FOLD_MIN_CHARS,
+            0,
+            Some(&overflow_dir),
+            None,
+        ),
+        0
+    );
+    assert_eq!(messages, original);
+    let _ = std::fs::remove_file(overflow_dir);
+}
+
+#[test]
+fn cap_rejects_stub_that_would_grow_the_result() {
+    let overflow_dir =
+        std::env::temp_dir().join(format!("ai-cap-stub-growth-{}", uuid::Uuid::new_v4()));
+    let tasks = (0..16)
+        .map(|index| {
+            serde_json::json!({
+                "task_id": format!("task_{index:02}"),
+                "status": "completed",
+                "payload": "x",
+            })
+        })
+        .collect::<Vec<_>>();
+    let raw = serde_json::json!({"tasks": tasks, "filler": "f".repeat(3_500)}).to_string();
+    assert!(raw.chars().count() > TOOL_RESULT_FOLD_MIN_CHARS);
+    let oversized_stub = build_preserved_tool_overflow_stub(
+        std::path::Path::new("/tmp/cap-stub-growing.txt"),
+        "task_evidence_read",
+        &raw,
+        &[],
+    );
+    assert!(
+        oversized_stub.chars().count() > raw.chars().count(),
+        "fixture must exercise the anti-bloat guard: stub={}, raw={}",
+        oversized_stub.chars().count(),
+        raw.chars().count()
+    );
+    let mut messages = vec![
+        assistant_call_args(
+            "growing",
+            "task_evidence_read",
+            r#"{"task_id":"task_00","source":"delivered"}"#,
+        ),
+        tool_result("growing", &raw),
+    ];
+    let original = messages.clone();
+
+    assert_eq!(
+        cap_oversized_tool_results_for_context(
+            &mut messages,
+            TOOL_RESULT_FOLD_MIN_CHARS,
+            0,
+            Some(&overflow_dir),
+            None,
+        ),
+        0
+    );
+    assert_eq!(messages, original);
+    let archive_dir = overflow_dir.join(PRESERVED_TOOL_OVERFLOW_DIR);
+    assert_eq!(
+        std::fs::read_dir(&archive_dir)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0,
+        "a rejected speculative archive must not leak on disk"
+    );
+
+    // A read-back reuses an existing asset. Anti-bloat rejection must retain
+    // that asset because another message's stub may still reference it.
+    let raw = (0..22)
+        .map(|index| format!("fn key_line_{index:02}() {{ {} }}", "x".repeat(170)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(raw.chars().count() > TOOL_RESULT_FOLD_MIN_CHARS);
+    let reused_path = archive_dir.join("existing-read-back.txt");
+    std::fs::write(&reused_path, &raw).unwrap();
+    let read_args = serde_json::json!({"file_path": reused_path.to_string_lossy()}).to_string();
+    let recall_lines = build_tool_overflow_recall_lines("read_file", &read_args);
+    let oversized_stub =
+        build_preserved_tool_overflow_stub(&reused_path, "read_file", &raw, &recall_lines);
+    assert!(
+        oversized_stub.chars().count() >= raw.chars().count(),
+        "fixture must exercise anti-bloat rejection for a reused asset"
+    );
+    let mut messages = vec![
+        assistant_call_args("re-read", "read_file", &read_args),
+        tool_result("re-read", &raw),
+    ];
+    let original = messages.clone();
+    assert_eq!(
+        cap_oversized_tool_results_for_context(
+            &mut messages,
+            TOOL_RESULT_FOLD_MIN_CHARS,
+            0,
+            Some(&overflow_dir),
+            None,
+        ),
+        0
+    );
+    assert_eq!(messages, original);
+    assert_eq!(std::fs::read_to_string(&reused_path).unwrap(), raw);
+    assert_eq!(std::fs::read_dir(&archive_dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(overflow_dir);
+}
+
+#[test]
+fn cap_measures_object_tool_content_before_spilling() {
+    let overflow_dir =
+        std::env::temp_dir().join(format!("ai-cap-object-content-{}", uuid::Uuid::new_v4()));
+    let content = serde_json::json!({"payload": "é".repeat(TOOL_RESULT_FOLD_MIN_CHARS + 1)});
+    let raw = content.to_string();
+    let mut result = tool_result("object", "");
+    result.content = content;
+    let mut messages = vec![assistant_call("object", "read_file"), result];
+
+    assert_eq!(
+        cap_oversized_tool_results_for_context(
+            &mut messages,
+            TOOL_RESULT_FOLD_MIN_CHARS,
+            0,
+            Some(&overflow_dir),
+            None,
+        ),
+        1
+    );
+    let stub = value_to_string(&messages[1].content);
+    assert!(is_preserved_tool_overflow_stub(&stub), "{stub}");
+    let path = stub
+        .lines()
+        .find_map(|line| line.strip_prefix("- file_path: "))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(resolve_stub_archive_path(path, &overflow_dir)).unwrap(),
+        raw
+    );
+    let _ = std::fs::remove_dir_all(overflow_dir);
+}
+
+#[test]
 fn preserved_tool_overflow_stub_is_not_spilled_again() {
     let overflow_dir =
         std::env::temp_dir().join(format!("ai-tool-overflow-stub-{}", uuid::Uuid::new_v4()));

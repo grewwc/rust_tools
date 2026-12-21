@@ -489,7 +489,6 @@ fn context_overflow_body_markers(lower_text: &str) -> bool {
         || lower_text.contains("reduce the length")
         || lower_text.contains("input is too long")
         || lower_text.contains("prompt is too long")
-        || lower_text.contains("string too long")
 }
 
 /// Whether a 400 response is a deterministic rejection: resending the
@@ -664,6 +663,14 @@ mod tests {
                 "expected overflow classification for body: {body}"
             );
         }
+    }
+
+    #[test]
+    fn context_overflow_ignores_field_specific_string_length_validation() {
+        let body = r#"{"error":{"type":"invalid_request_error","param":"messages[0].name","message":"string too long"}}"#;
+        let err = RequestError::status(StatusCode::BAD_REQUEST, body.to_string());
+        assert!(!is_context_overflow_error(&err));
+        assert!(is_deterministic_status_error(StatusCode::BAD_REQUEST, body));
     }
 
     #[test]

@@ -129,9 +129,9 @@ mod tests {
 
     #[test]
     fn classify_response_with_null_id() {
-        // 部分 MCP 服务器（如 mcp_ocr）会对 notifications/initialized 通知
-        // 发送冗余确认响应 {"jsonrpc":"2.0","id":null,"result":{}}。
-        // 该响应应被分类为 Response 且 id 为 None，以便 send_request_to_conn 跳过。
+        // Some MCP servers (e.g. mcp_ocr) send a redundant acknowledgement
+        // response {"jsonrpc":"2.0","id":null,"result":{}} to the notifications/initialized notification.
+        // That response must be classified as Response with id None so send_request_to_conn skips it.
         let inbound =
             classify_inbound_jsonrpc(r#"{"jsonrpc":"2.0","id":null,"result":{}}"#).unwrap();
         match inbound {
