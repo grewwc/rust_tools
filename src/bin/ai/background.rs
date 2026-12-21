@@ -298,6 +298,9 @@ pub(crate) fn publish_live_output(text: &str) {
         return;
     }
     if serve_live_streaming() {
+        if SERVE_LIVE_DELTA.load(Ordering::Relaxed) {
+            publish_serve_frame(ServeLiveKind::Delta, text);
+        }
         return;
     }
     publish_live_output_bytes(text.as_bytes());
@@ -433,6 +436,9 @@ fn publish_live_output_bytes_impl(bytes: &[u8], wait_for_reader: bool) -> bool {
 /// [`publish_serve_frame`] and [`publish_serve_json_frame`] write framed events
 /// for the daemon to forward to the client.
 pub(crate) const SERVE_LIVE_FIFO_ENV: &str = "A_SERVE_LIVE_FIFO";
+/// Opt-in marker accompanying [`SERVE_LIVE_FIFO_ENV`]: publish provisional
+/// assistant text as append-only `Delta` frames instead of withholding it.
+pub(crate) const SERVE_LIVE_DELTA_ENV: &str = "A_SERVE_LIVE_DELTA";
 
 /// Marker for any one-shot child spawned by `serve` (both the SSE and the
 /// plain turn endpoints). Unlike [`SERVE_LIVE_FIFO_ENV`], it is set even when
@@ -526,6 +532,11 @@ pub(crate) fn serve_confirm_channel() -> bool {
 /// quiet: the same text already streamed through the pipe chunk by chunk, and
 /// printing it again would show the answer twice.
 static SERVE_LIVE_STREAMING: AtomicBool = AtomicBool::new(false);
+/// Opt-in for publishing provisional assistant text as `Delta` frames while
+/// serve live streaming is active. The regular serve path keeps provisional
+/// prose private until the committed `Replace` frame; single-turn consumers
+/// such as commit-message generation opt in to render tokens immediately.
+static SERVE_LIVE_DELTA: AtomicBool = AtomicBool::new(false);
 /// Set once this serve child has told its client that the user-visible turn is
 /// complete. Later side-note/talk arrivals must then wait for the next turn
 /// instead of being consumed by a child whose SSE stream already ended.
@@ -595,11 +606,13 @@ pub(crate) fn open_serve_live_fifo_from_env() {
     let Ok(path) = std::env::var(SERVE_LIVE_FIFO_ENV) else {
         return;
     };
+    let live_delta = std::env::var_os(SERVE_LIVE_DELTA_ENV).is_some();
     // Internal handoff only: scrub it so exec'd grandchildren (MCP servers,
     // nested tool processes) never mistake it for their own channel.
     // SAFETY: runs once at process entry before any other thread spawns, so
     // no concurrent env access can exist yet.
     unsafe { std::env::remove_var(SERVE_LIVE_FIFO_ENV) };
+    unsafe { std::env::remove_var(SERVE_LIVE_DELTA_ENV) };
     if path.is_empty() {
         return;
     }
@@ -609,6 +622,7 @@ pub(crate) fn open_serve_live_fifo_from_env() {
         path: PathBuf::from(path),
     });
     SERVE_LIVE_STREAMING.store(true, Ordering::Relaxed);
+    SERVE_LIVE_DELTA.store(live_delta, Ordering::Relaxed);
 }
 
 /// Non-unix processes have no FIFO: scrub the handoff and keep CLI behavior.
@@ -617,6 +631,7 @@ pub(crate) fn open_serve_live_fifo_from_env() {
     // SAFETY: runs once at process entry before any other thread spawns, so
     // no concurrent env access can exist yet.
     unsafe { std::env::remove_var(SERVE_LIVE_FIFO_ENV) };
+    unsafe { std::env::remove_var(SERVE_LIVE_DELTA_ENV) };
 }
 
 /// Event kinds carried by the serve-owned live FIFO. The decoder lives in

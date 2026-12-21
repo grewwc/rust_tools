@@ -849,7 +849,7 @@ fn reap_and_drain_turn_child<T>(
 /// and bounded polls make the reap signal observable without EOF; a deadline
 /// also bounds draining a descendant that continuously writes.
 #[cfg(all(feature = "serve", unix))]
-fn drain_turn_pipe(
+pub(super) fn drain_turn_pipe(
     mut reader: impl std::io::Read + std::os::fd::AsRawFd,
     child_done: &std::sync::atomic::AtomicBool,
     grace: std::time::Duration,
@@ -999,9 +999,9 @@ impl TurnPipeWorkers {
 /// Per-turn live-chunk FIFO: created by the SSE endpoint before spawning the
 /// child, removed on drop (after the pump joins) whatever the outcome.
 #[cfg(feature = "serve")]
-struct LiveFifo {
-    path: PathBuf,
-    reader: Option<std::fs::File>,
+pub(super) struct LiveFifo {
+    pub(super) path: PathBuf,
+    pub(super) reader: Option<std::fs::File>,
 }
 
 #[cfg(feature = "serve")]
@@ -1020,7 +1020,7 @@ static LIVE_FIFO_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// Callers must have validated `session_id` (its charset is filename-safe).
 #[cfg(unix)]
 #[cfg(feature = "serve")]
-fn setup_live_fifo(session_id: &str) -> Option<LiveFifo> {
+pub(super) fn setup_live_fifo(session_id: &str) -> Option<LiveFifo> {
     use std::os::unix::ffi::OsStrExt;
     let n = LIVE_FIFO_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
@@ -1053,7 +1053,7 @@ fn setup_live_fifo(session_id: &str) -> Option<LiveFifo> {
 
 #[cfg(not(unix))]
 #[cfg(feature = "serve")]
-fn setup_live_fifo(_session_id: &str) -> Option<LiveFifo> {
+pub(super) fn setup_live_fifo(_session_id: &str) -> Option<LiveFifo> {
     None
 }
 
@@ -1061,7 +1061,7 @@ fn setup_live_fifo(_session_id: &str) -> Option<LiveFifo> {
 /// `background.rs`.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg(feature = "serve")]
-enum ServeLiveEvent {
+pub(super) enum ServeLiveEvent {
     Delta(String),
     ThinkingStart,
     Thinking(String, Option<background::ServeTokenRate>),
@@ -1107,7 +1107,7 @@ enum ServeLiveEvent {
 /// so emitting fragments would leave only the last one visible.
 #[derive(Default)]
 #[cfg(feature = "serve")]
-struct ServeFrameDecoder {
+pub(super) struct ServeFrameDecoder {
     buf: Vec<u8>,
     thinking_rate: Option<background::ServeTokenRate>,
     thinking: Option<ReceivedThinking>,
@@ -1286,7 +1286,7 @@ impl ServeFrameDecoder {
         self.pending_replace = Some(body);
     }
 
-    fn push(&mut self, bytes: &[u8]) -> Vec<ServeLiveEvent> {
+    pub(super) fn push(&mut self, bytes: &[u8]) -> Vec<ServeLiveEvent> {
         self.buf.extend_from_slice(bytes);
         let mut out = Vec::new();
         loop {

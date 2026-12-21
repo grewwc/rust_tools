@@ -4654,6 +4654,50 @@ function currentChangesCommitPanel(view, panel, scope) {
 function changesCommitErrorCode(error) {
   return error.code || (error.status ? "HTTP " + error.status : "request_failed");
 }
+async function readChangesCommitEvents(response, onEvent) {
+  const reader = response?.body && typeof response.body.getReader === "function" ? response.body.getReader() : null;
+  if (!reader) {
+    onEvent("done", await response.json());
+    return;
+  }
+  const decoder = typeof TextDecoder === "function" ? new TextDecoder() : null;
+  let sawEvent = false, raw = "";
+  const emit = (block) => {
+    let kind = "";
+    const data = [];
+    for (const line of block.split("\n")) {
+      if (line.startsWith("event:")) kind = line.slice(6).trim();
+      else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+      else if (line.startsWith(":") || !line.trim()) continue;
+      else data.push(line);
+    }
+    if (!kind) return;
+    sawEvent = true;
+    let payload = {};
+    if (data.length) {
+      try { payload = JSON.parse(data.join("\n")); } catch (_) { payload = {}; }
+    }
+    onEvent(kind, payload);
+  };
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const text = typeof value === "string" ? value
+      : decoder ? decoder.decode(value, { stream: true })
+      : String.fromCharCode(...value);
+    raw += text;
+    buffer += text;
+    let boundary;
+    while ((boundary = buffer.indexOf("\n\n")) >= 0) {
+      emit(buffer.slice(0, boundary));
+      buffer = buffer.slice(boundary + 2);
+    }
+  }
+  if (!sawEvent) {
+    try { onEvent("done", JSON.parse(raw)); } catch (_) {}
+  }
+}
 async function generateChangesCommitMessage(view) {
   const panel = view?.commitPanel;
   if (!currentChangesView(view) || !changesCommitPanelAvailable(view) || !panel?.open ||
@@ -4666,22 +4710,54 @@ async function generateChangesCommitMessage(view) {
   syncChangesCommitPanel(view);
   const current = () => currentChangesCommitPanel(view, panel, scope) &&
     changesCommitPanelAvailable(view) && panel.generation === controller;
+  const textarea = $("changes-commit-message");
+  const initialDraft = textarea.value;
+  const canStream = !initialDraft.trim();
+  let streamed = "", written = "", completed = null;
+  const restoreStream = () => {
+    if (canStream && textarea.value === written) textarea.value = initialDraft;
+  };
   try {
     const path = changesSessionPath(view) + "/commit-message?scope=" + encodeURIComponent(scope);
-    const data = await (await api(path, { signal: controller.signal, cache: "no-store" })).json();
+    const response = await api(path, { signal: controller.signal, cache: "no-store" });
+    await readChangesCommitEvents(response, (kind, payload) => {
+      if (!current()) return;
+      if (kind === "delta" && typeof payload?.delta === "string") {
+        streamed += payload.delta;
+      } else if (kind === "answer_pending") {
+        streamed = "";
+      } else if (kind === "replace" && typeof payload?.text === "string") {
+        streamed = payload.text;
+      } else if (kind === "done") {
+        completed = payload;
+        return;
+      } else if (kind === "error") {
+        throw Object.assign(new Error(payload?.message || payload?.error || "commit generation failed"), {
+          code: payload?.code || "generation_failed",
+        });
+      } else return;
+      if (canStream && (textarea.value === written || textarea.value === initialDraft)) {
+        textarea.value = streamed;
+        written = streamed;
+      }
+    });
     if (!current()) return;
-    if (typeof data?.message !== "string" || !data.message.trim() || typeof data.model !== "string" || !data.model.trim()) {
+    if (typeof completed?.message !== "string" || !completed.message.trim() ||
+        typeof completed.model !== "string" || !completed.model.trim()) {
+      restoreStream();
       panel.error = true;
       panel.notice = "Could not generate a commit message. (invalid_response)";
       return;
     }
-    const textarea = $("changes-commit-message");
-    if (!textarea.value.trim() || window.confirm("Replace the current commit message with the AI-generated one?")) {
-      textarea.value = data.message;
-      panel.model = data.model;
+    const streamUntouched = canStream && (textarea.value === written || !textarea.value.trim());
+    if (streamUntouched || !textarea.value.trim() ||
+        window.confirm("Replace the current commit message with the AI-generated one?")) {
+      textarea.value = completed.message;
+      panel.model = completed.model;
     }
   } catch (error) {
     if (current()) {
+      restoreStream();
       if (handleMissingChangesSession(view, error)) return;
       panel.error = true;
       panel.notice = "Could not generate a commit message. (" + changesCommitErrorCode(error) + ")";
@@ -7710,6 +7786,7 @@ function renderComposerAttachments() {
 // offsets so beforeinput can update the textarea in place.
 const PROMPT_PREVIEW_MARKER = /\[\[image:([^\]\r\n]+)\]\]/g;
 const PROMPT_PREVIEW_TOKEN = /\uE012ASERVEIMG(\d+)\uE013/g;
+const PROMPT_EDITOR_LINK_TAIL = /^\]\((?:https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/;
 const PROMPT_EDITOR_SKIP_TEXT = ".code-block-toolbar,.code-preview-toolbar,.prompt-thumb,script,style";
 const promptPreviewUrls = new WeakMap();
 function promptPreviewImageUrl(image) {
@@ -7879,9 +7956,19 @@ function promptEditorAlign(source, rendered) {
   const toSource = new Int32Array(m + 1).fill(-1);
   toRendered[0] = 0;
   toSource[0] = 0;
-  const look = 64;
   let i = 0, j = 0;
   while (i < n && j < m) {
+    // The destination of a Markdown link is hidden by the renderer. Consume
+    // the whole suffix atomically: its length is unbounded, and prose after
+    // the link may contain brackets or URL characters that look like anchors.
+    // Code spans and fenced code still show the suffix, so leave those bytes
+    // aligned when the rendered text contains the same literal tail.
+    const linkTail = source[i] === "]" ? PROMPT_EDITOR_LINK_TAIL.exec(source.slice(i)) : null;
+    if (linkTail && !rendered.startsWith(linkTail[0], j)) {
+      i += linkTail[0].length;
+      toRendered[i] = j;
+      continue;
+    }
     if (source.charCodeAt(i) === rendered.charCodeAt(j)) {
       toRendered[i] = j;
       toSource[j] = i;
@@ -7891,13 +7978,11 @@ function promptEditorAlign(source, rendered) {
       toSource[j] = i;
       continue;
     }
-    let sourceSkip = -1, renderedSkip = -1;
-    for (let k = 1; k <= look && i + k < n; k++) {
-      if (source.charCodeAt(i + k) === rendered.charCodeAt(j)) { sourceSkip = i + k; break; }
-    }
-    for (let k = 1; k <= look && j + k < m; k++) {
-      if (rendered.charCodeAt(j + k) === source.charCodeAt(i)) { renderedSkip = j + k; break; }
-    }
+    // Hidden Markdown runs are not bounded to 64 characters. Search the
+    // remaining strings so a long link or image marker cannot desynchronize
+    // every source offset after it.
+    const sourceSkip = source.indexOf(rendered[j], i + 1);
+    const renderedSkip = rendered.indexOf(source[i], j + 1);
     if (sourceSkip >= 0 && (renderedSkip < 0 || sourceSkip - i <= renderedSkip - j)) i = sourceSkip;
     else if (renderedSkip >= 0) j = renderedSkip;
     else { i++; j++; }

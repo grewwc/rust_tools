@@ -74,6 +74,37 @@ test("source and rendered text align across markdown syntax and edited runs", ()
   assert.equal(image.toRendered[19], 4);
 });
 
+test("long Markdown links keep line-end typing at the rendered caret", () => {
+  const h = editorHarness();
+  const url = "https://code.byted.org/xiahaitao/Conciliator/merge_requests/131";
+  const first = "我用这个 [需求文档](" + url + ")，同时生成了5个coding 任务。但是，我发现，大多数都是重复的。";
+  const renderedFirst = "我用这个 需求文档，同时生成了5个coding 任务。但是，我发现，大多数都是重复的。";
+  const source = first + "\n" + url;
+  const rendered = renderedFirst + "\n" + url;
+  const map = h.context.promptEditorAlign(source, rendered);
+  const renderedCaret = rendered.indexOf("\n");
+  const sourceCaret = source.indexOf("\n");
+  assert.equal(map.toSource[renderedCaret], sourceCaret,
+    "the rendered line-end caret must map after the link destination and first-line prose");
+
+  h.prompt.value = source;
+  h.prompt.setSelectionRange(map.toSource[renderedCaret], map.toSource[renderedCaret]);
+  h.context.promptEditorApplyEdit("insertText", "X");
+  assert.equal(h.prompt.value, first + "X\n" + url,
+    "beforeinput inserts at the source offset represented by the visible caret");
+
+  const bracketSource = "[需求文档](" + url + ")] 尾部";
+  const bracketMap = h.context.promptEditorAlign(bracketSource, "需求文档] 尾部");
+  assert.equal(bracketMap.toSource["需求文档".length], bracketSource.indexOf(")") + 1,
+    "a literal bracket after a link cannot be mistaken for the link's closing bracket");
+
+  const codeSource = "`[需求文档](" + url + ")`";
+  const codeRendered = "[需求文档](" + url + ")";
+  const codeMap = h.context.promptEditorAlign(codeSource, codeRendered);
+  assert.equal(codeMap.toSource[codeRendered.indexOf("]")], codeSource.indexOf("]"),
+    "literal link syntax inside code remains visible and editable");
+});
+
 test("beforeinput edit kinds update the textarea source and caret", () => {
   const h = editorHarness();
   const apply = (value, start, end, type, data) => {
