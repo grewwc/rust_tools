@@ -18,8 +18,10 @@ Opt-in prompt-behaviour harness for the `a` agent; rules live in the script
 header (`scripts/prompt_eval.py`). Bait set:
 `scripts/prompt_eval_cases.jsonl`; recorded runs: `scripts/prompt_eval_runs/`.
 
-- The bundled corpus has 48 cases (43 single-turn and 5 two-turn) and takes
-  53 agent turns per round.
+- The bundled corpus has 53 cases (45 single-turn, 7 two-turn, and 1
+  three-turn) and takes 62 agent turns per round. Each case also carries a
+  `difficulty` tier (`easy` / `medium` / `hard` / `very_hard` /
+  `extremely_hard`) for stratifying the corpus.
 - `--selftest` / `--score` / `--dry-run` / `--compare` are offline (no model
   calls). `--record` uses one agent turn per prompt, and `--repeat N` runs
   every case N times. `--dry-run` prints the total agent turns for the selection.

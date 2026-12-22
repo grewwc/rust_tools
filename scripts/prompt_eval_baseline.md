@@ -23,7 +23,7 @@ all other fields must match.
 | `reasoning_effort` | Explicit value; `medium` for the standard baseline. |
 | `agent` | Explicit name, or the literal `default` when the agent is omitted. Never empty. |
 | `config_sha256` | Hash of the effective config file. It injects session-default skills and can change routing. |
-| `case_set_sha256`, `case_count`, `turn_count` | Hash of the canonical selected cases. The full set has 48 cases and 53 agent turns (43 single-turn cases and 5 two-turn cases). |
+| `case_set_sha256`, `case_count`, `turn_count` | Hash of the canonical selected cases. The full set has 53 cases and 62 agent turns (45 single-turn, 7 two-turn, and 1 three-turn case). |
 | `harness_sha256`, `scores_schema_version` | Hash of `scripts/prompt_eval.py` and the scores schema version. Scorer changes can flip verdicts, so freeze both. |
 | `timeout_seconds` | 900. |
 | `repeat` | 3. |
