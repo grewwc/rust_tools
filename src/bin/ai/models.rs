@@ -122,7 +122,12 @@ pub(super) fn reasoning_effort_conflicts_with_tools(model: &str) -> bool {
 /// Return the output cap declared in the model registry. An unset cap leaves
 /// the response limit to the provider.
 pub(super) fn max_output_tokens(model: &str) -> Option<u32> {
-    model_def(model).and_then(|m| m.max_output_tokens)
+    model_def(model).and_then(ModelDef::output_cap)
+}
+
+pub(super) fn explicit_max_completion_tokens(model: &str) -> bool {
+    model_def(model)
+        .is_some_and(|m| m.use_max_completion_tokens || m.max_completion_tokens.is_some())
 }
 
 /// Return the model registry's positive TPM preflight limit; an unset or zero

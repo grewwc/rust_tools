@@ -430,6 +430,101 @@ fn stream_response_discards_valid_tools_on_any_explicit_truncation_signal() {
 }
 
 #[test]
+fn chat_stream_only_dispatches_confirmed_tools_and_rejects_filtered_output() {
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai::driver::signal::clear_request_interrupt();
+    let call = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_A","function":{"name":"read_fixture","arguments":"{}"}}]}}]}"#;
+    let inline =
+        r#"{"choices":[{"delta":{"content":"{\"name\":\"read_fixture\",\"arguments\":{}}"}}]}"#;
+    let filtered = r#"{"choices":[{"finish_reason":"content_filter"}]}"#;
+    let stop = r#"{"choices":[{"finish_reason":"stop"}]}"#;
+    let run_with_log = |events: &[&str], verbose| {
+        let mut app = test_app();
+        let mut state = StreamProcessingState::new();
+        state.wire_log.arm_with_verbosity("chat-fixture", verbose);
+        let markers = StreamMarkers::new();
+        let mut history = String::new();
+        for payload in events {
+            process_stream_payload(
+                &mut app,
+                &mut history,
+                &markers,
+                &mut state,
+                provider::openai_adapter(),
+                None,
+                payload,
+            )
+            .unwrap();
+        }
+        finalize_stream_response(&mut app, &mut history, &markers, state)
+    };
+    let run = |events: &[&str]| run_with_log(events, false);
+    for payload in [call, inline] {
+        let incomplete = run(&[payload]).unwrap();
+        assert_eq!(incomplete.outcome, StreamOutcome::Truncated);
+        assert!(incomplete.tool_calls.is_empty());
+        let done = run(&[payload, "[DONE]"]).unwrap();
+        assert_eq!(done.outcome, StreamOutcome::ToolCall);
+        assert_eq!(done.tool_calls.len(), 1);
+        let err = run(&[payload, filtered, stop, "[DONE]"]).unwrap_err();
+        assert!(err.to_string().contains("content_filter"));
+    }
+    let refusal = r#"{"choices":[{"delta":{"refusal":"declined"}}]}"#;
+    let result = run(&[refusal, stop]).unwrap();
+    assert_eq!(result.outcome, StreamOutcome::Completed);
+    assert_eq!(result.assistant_text, "declined");
+    assert!(run(&[refusal, filtered, "[DONE]"]).is_err());
+
+    // Each finalized attempt leaves one classification regardless of verbose capture.
+    let root = std::env::temp_dir().join(format!("chat-filter-{}", uuid::Uuid::new_v4()));
+    let mut app = test_app();
+    app.config.history_file = root.join("history.sqlite");
+    app.session_id = "filter-fixture".into();
+    let assets = crate::ai::history::SessionStore::new(&app.config.history_file)
+        .session_assets_dir(&app.session_id);
+    let ctx = runtime_ctx::DriverContext::new(
+        app,
+        Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new())),
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+    );
+    runtime_ctx::DRIVER_CTX.sync_scope(ctx, || {
+        assert!(
+            run(&[refusal, stop, filtered, "[DONE]"])
+                .unwrap_err()
+                .to_string()
+                .contains("content_filter")
+        );
+        for verbose in [false, true] {
+            let result = run_with_log(&[refusal, stop], verbose).unwrap();
+            assert_eq!(result.outcome, StreamOutcome::Completed);
+            assert_eq!(assets.join("stream_wire.log").exists(), verbose);
+        }
+    });
+    let lines = std::fs::read_to_string(assets.join("stream_outcomes.jsonl")).unwrap();
+    let records: Vec<serde_json::Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(records.len(), 3);
+    assert_eq!(
+        records[0]["client"],
+        serde_json::json!({"outcome":"provider_error", "finish_reason":"content_filter", "tool_calls":0})
+    );
+    let completed =
+        serde_json::json!({"outcome":"completed", "finish_reason":"stop", "tool_calls":0});
+    assert_eq!(records[1]["client"], completed);
+    for key in ["outcome", "finish_reason", "tool_calls"] {
+        assert_eq!(records[2]["client"][key], completed[key]);
+    }
+    assert_eq!(records[2]["client"]["assistant_chars"], "declined".len());
+    assert!(!lines.contains("declined"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn stream_end_flush_restores_unclosed_bare_xml_candidate() {
     let mut app = test_app();
     let markers = StreamMarkers::new();

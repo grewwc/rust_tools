@@ -330,6 +330,7 @@ mod tests {
             r#"{"key":"X","name":"x","provider":"openai","is_vl":false,"search_enabled":false,"tools_default_enabled":true,"max_completion_tokens":8192}"#,
         )
         .unwrap();
-        assert_eq!(def4.max_output_tokens, Some(8192));
+        assert_eq!(def4.output_cap(), Some(8192));
+        assert_eq!(def4.max_completion_tokens, Some(8192));
     }
 }

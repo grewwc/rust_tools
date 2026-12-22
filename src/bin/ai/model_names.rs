@@ -172,12 +172,12 @@ pub struct ModelDef {
     /// `"1M"` / `"128k"` spellings are accepted). Rough scale: ~2 characters per
     /// token on Chinese-heavy text, so 1M tokens hold about 2MB of text.
     /// Used for the driver's dynamic compression budget estimation and for
-    /// clamping `max_output_tokens` to what still fits (see
+    /// clamping the declared output cap to what still fits (see
     /// `clamp_with_estimated_prompt`): when unset, a conservative per-tier
     /// fallback applies (flagship 256k / strong 200k / standard 128k / basic
     /// 100k), which over-compresses history and squeezes the output cap on
-    /// large-context tasks. Always declare this together with
-    /// `max_output_tokens`, with a window strictly larger than the cap.
+    /// large-context tasks. When declaring either output cap, also declare a
+    /// context window strictly larger than the cap.
     #[serde(
         default,
         alias = "context_window",
@@ -186,21 +186,30 @@ pub struct ModelDef {
     )]
     pub context_window_tokens: Option<usize>,
     /// Maximum tokens for a single response (visible text + hidden reasoning
-    /// combined), sent as the request's `max_tokens`. Copy the provider's
+    /// combined), sent using the protocol's output-cap field. Copy the provider's
     /// "output" number here (e.g. `131072`; `"128k"` accepted).
     /// Many OpenAI-compatible providers apply a conservative completion cap when the client does not specify one,
     /// truncating large `write_file` payloads / long documents mid-generation. Declaring a value close to the
-    /// model's real limit mitigates truncation; when unset (None), `max_tokens` is not sent, preserving historical behavior.
+    /// model's real limit mitigates truncation; an omitted budget leaves ordinary requests uncapped by the client.
     /// Must stay strictly below `context_window_tokens`: declare both together,
     /// otherwise the prompt clamp squeezes the cap to the 1024 floor on long
     /// tasks and every response truncates.
     #[serde(
         default,
         alias = "max_tokens",
-        alias = "max_completion_tokens",
         deserialize_with = "deserialize_optional_u32_string_or_number"
     )]
     pub max_output_tokens: Option<u32>,
+    /// Same budget, explicitly requesting the modern Chat Completions wire key on gateways.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_u32_string_or_number"
+    )]
+    pub max_completion_tokens: Option<u32>,
+    /// Select the modern Chat cap key even for request-local limits, without
+    /// requiring a registry budget. Does not by itself send a cap.
+    #[serde(default)]
+    pub use_max_completion_tokens: bool,
     /// Optional: request-layer prompt-token-per-minute preflight budget. Only when the model registry
     /// explicitly sets this field does the request layer wait before sending; when unset (or 0) the TPM preflight is
     /// skipped entirely, so a wrong default never penalizes different providers / keys.
@@ -586,6 +595,12 @@ fn load_models_from_file(path: &Path) -> Option<Vec<ModelDef>> {
     }
 }
 
+impl ModelDef {
+    pub(super) fn output_cap(&self) -> Option<u32> {
+        self.max_output_tokens.or(self.max_completion_tokens)
+    }
+}
+
 /// Reject unusable declared values before publishing a registry snapshot.
 /// Empty keys, zero limits, and output caps at or above an explicitly declared
 /// context window are errors; suspicious values only produce warnings.
@@ -608,30 +623,38 @@ fn validate_model_def(model: &ModelDef, path: &Path) -> Result<(), String> {
             ));
         } else if window < 8_192 {
             eprintln!(
-                "[model_names] {}: model '{}' declares a suspiciously small window {window}; prompt clamping may squeeze max_tokens to the floor",
+                "[model_names] {}: model '{}' declares a suspiciously small window {window}; prompt clamping may squeeze the output cap to the floor",
                 path.display(),
                 model.key
             );
         }
     }
-    match model.max_output_tokens {
-        Some(0) => {
+    let cap = match (model.max_output_tokens, model.max_completion_tokens) {
+        (Some(_), Some(_)) => {
             return Err(format!(
-                "model '{}' declares max_output_tokens 0; omit the field to send no cap or declare the provider's output number",
+                "model '{}' declares both max_output_tokens (alias max_tokens) and max_completion_tokens; choose one output cap",
                 model.key
             ));
         }
-        Some(out) => {
-            if let Some(window) = model.context_window_tokens.filter(|w| *w > 0)
-                && (out as usize) >= window
-            {
-                return Err(format!(
-                    "model '{}' declares max_output_tokens {out} >= context window {window}; the cap is unreachable and long generations truncate early. Declare a window strictly larger than the cap",
-                    model.key
-                ));
-            }
+        (Some(out), None) => Some(("max_output_tokens (alias max_tokens)", out)),
+        (None, Some(out)) => Some(("max_completion_tokens", out)),
+        (None, None) => None,
+    };
+    if let Some((field, out)) = cap {
+        if out == 0 {
+            return Err(format!(
+                "model '{}' declares {field} 0; omit the field to send no cap or declare the provider's output number",
+                model.key
+            ));
         }
-        None => {}
+        if let Some(window) = model.context_window_tokens
+            && out as usize >= window
+        {
+            return Err(format!(
+                "model '{}' declares {field} {out} >= context window {window}; declare a window strictly larger than the cap",
+                model.key
+            ));
+        }
     }
     if model.stream_silence_timeout_secs == Some(0) {
         return Err(format!(
@@ -936,6 +959,29 @@ mod tests {
                 None => unsafe { std::env::remove_var("HOME") },
             }
         }
+    }
+
+    #[test]
+    fn chat_cap_validation_names_the_declared_field() {
+        for key in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+            for cap in [0, 8192] {
+                let def = serde_json::from_value(serde_json::json!({
+                    "key":"cap-fixture", "name":"cap-fixture", "context_window_tokens":8192,
+                    (key):cap,
+                }))
+                .unwrap();
+                let err = validate_model_def(&def, Path::new("fixture")).unwrap_err();
+                assert!(err.contains(key) && err.contains(&cap.to_string()), "{err}");
+            }
+        }
+        let both = serde_json::from_value(serde_json::json!({
+            "key":"cap-fixture", "name":"cap-fixture", "max_tokens":100, "max_completion_tokens":200,
+        })).unwrap();
+        let err = validate_model_def(&both, Path::new("fixture")).unwrap_err();
+        assert!(
+            err.contains("max_tokens") && err.contains("max_completion_tokens"),
+            "{err}"
+        );
     }
 
     /// A `name` that is absent from the key index must resolve through the

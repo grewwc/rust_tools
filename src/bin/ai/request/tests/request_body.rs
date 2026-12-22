@@ -31,6 +31,7 @@ fn synthetic_inputs(
         effort_wire,
         dialect: RequestProtocolDialect::ChatCompletions,
         max_output: None,
+        explicit_max_completion_tokens: false,
         encrypted_replay: false,
         context_window: 256_000,
     }
@@ -195,6 +196,63 @@ fn prompt_feedback_clamp_preserves_current_count_without_truncating_overflow() {
             .any(|entry| models::max_output_tokens(&entry.key).is_some()),
         "registry must contain an output cap"
     );
+}
+
+#[test]
+fn chat_cap_uses_the_registry_key_and_preserves_retry_budget() {
+    let model = "cap-fixture-key";
+    let endpoint = "https://relay.example/v1/chat/completions";
+    let def = serde_json::from_value(
+        json!({"key":model, "name":"upstream-name", "endpoint":endpoint,
+        "context_window_tokens":"32k", "max_completion_tokens":"8k"}),
+    )
+    .unwrap();
+    crate::ai::model_names::with_test_user_models(vec![def], || {
+        let messages = user_hi();
+        let mut request = build_request_body(
+            model, &messages, true, false, None, None, None, None, None, None, None,
+        );
+        assert_eq!(request.max_tokens, Some(8192));
+        for (cap, cache) in [(Some(8192), false), (Some(2048), true), (None, false)] {
+            request.max_tokens = cap;
+            request.explicit_cache_breakpoints = cache;
+            let bytes =
+                super::super::protocol::build_http_body_for_request(model, endpoint, &mut request);
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("max_tokens").is_none());
+            assert_eq!(
+                body.get("max_completion_tokens").and_then(Value::as_u64),
+                cap.map(u64::from)
+            );
+            assert_eq!(body["model"], "upstream-name");
+            assert_eq!(request.max_tokens, cap);
+        }
+    });
+}
+
+#[test]
+fn chat_cap_key_preference_does_not_set_a_default_budget() {
+    let model = "key-only-cap-fixture";
+    let endpoint = "https://relay.example/v1/chat/completions";
+    let def = serde_json::from_value(json!({"key":model, "name":"upstream-name", "endpoint":endpoint, "use_max_completion_tokens":true})).unwrap();
+    crate::ai::model_names::with_test_user_models(vec![def], || {
+        let messages = user_hi();
+        let mut request = build_request_body(
+            model, &messages, false, false, None, None, None, None, None, None, None,
+        );
+        assert_eq!(request.max_tokens, None);
+        for cap in [None, Some(128)] {
+            request.max_tokens = cap;
+            let bytes =
+                super::super::protocol::build_http_body_for_request(model, endpoint, &mut request);
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(body.get("max_tokens").is_none());
+            assert_eq!(
+                body.get("max_completion_tokens"),
+                cap.map(|n| json!(n)).as_ref()
+            );
+        }
+    });
 }
 
 #[test]

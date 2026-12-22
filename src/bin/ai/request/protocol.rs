@@ -34,24 +34,26 @@ impl RequestProtocolDialect {
     /// Messages require an intermediate `Value` before serialization.
     pub(super) fn build_http_body(self, request: &RequestBody<'_>) -> Vec<u8> {
         match self {
-            Self::ChatCompletions if request.explicit_cache_breakpoints => {
-                // Breakpoints patch the wire copy only; the cost of the `Value`
-                // round trip is paid solely by opted-in models.
-                let mut body =
-                    serde_json::to_value(request).expect("chat-completions body should serialize");
-                if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
-                    apply_prompt_cache_breakpoints(messages);
-                }
-                serde_json::to_vec(&body).expect("chat-completions body should serialize")
-            }
             Self::ChatCompletions => {
-                serde_json::to_vec(request).expect("chat-completions body should serialize")
+                serialize_chat_body(request, request.explicit_cache_breakpoints)
             }
             Self::Responses => serde_json::to_vec(&build_responses_request_body(request))
                 .expect("responses body should serialize"),
             Self::Messages => serde_json::to_vec(&build_messages_request_body(request))
                 .expect("messages body should serialize"),
         }
+    }
+}
+
+fn serialize_chat_body(body: impl serde::Serialize, explicit_cache_breakpoints: bool) -> Vec<u8> {
+    if explicit_cache_breakpoints {
+        let mut body = serde_json::to_value(body).expect("chat-completions body should serialize");
+        if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+            apply_prompt_cache_breakpoints(messages);
+        }
+        serde_json::to_vec(&body).expect("chat-completions body should serialize")
+    } else {
+        serde_json::to_vec(&body).expect("chat-completions body should serialize")
     }
 }
 
@@ -321,6 +323,7 @@ pub(crate) fn build_http_body_for_request(
     build_http_body_for_request_from_parts(
         models::model_adapter(model),
         models::request_protocol_dialect(model, endpoint),
+        models::explicit_max_completion_tokens(model),
         endpoint,
         request,
     )
@@ -331,10 +334,32 @@ pub(crate) fn build_http_body_for_request(
 pub(crate) fn build_http_body_for_request_from_parts(
     adapter: ApiProvider,
     dialect: RequestProtocolDialect,
+    explicit_max_completion_tokens: bool,
     endpoint: &str,
     request: &mut RequestBody<'_>,
 ) -> Vec<u8> {
-    crate::ai::provider::adapter_for(adapter, endpoint).adapt_request(request);
+    let adapter = crate::ai::provider::adapter_for(adapter, endpoint);
+    adapter.adapt_request(request);
+    if dialect == RequestProtocolDialect::ChatCompletions
+        && (explicit_max_completion_tokens || adapter.uses_modern_chat_cap(endpoint))
+        && let Some(cap) = request.max_tokens.take()
+    {
+        #[derive(serde::Serialize)]
+        struct ModernChat<'a, 'b> {
+            #[serde(flatten)]
+            request: &'a RequestBody<'b>,
+            max_completion_tokens: u32,
+        }
+        let bytes = serialize_chat_body(
+            ModernChat {
+                request,
+                max_completion_tokens: cap,
+            },
+            request.explicit_cache_breakpoints,
+        );
+        request.max_tokens = Some(cap);
+        return bytes;
+    }
     dialect.build_http_body(request)
 }
 
@@ -434,12 +459,20 @@ pub(crate) fn build_http_body_for_json_messages_from_parts(
         explicit_cache_breakpoints: false,
         tool_errors: None,
     };
-    build_http_body_for_request_from_parts(inputs.adapter, inputs.dialect, endpoint, &mut request)
+    build_http_body_for_request_from_parts(
+        inputs.adapter,
+        inputs.dialect,
+        inputs.explicit_max_completion_tokens,
+        endpoint,
+        &mut request,
+    )
 }
 
 pub(crate) fn extract_response_text(v: &Value) -> Option<String> {
-    if let Some(content) = extract_chat_choices_text(v) {
-        return Some(content);
+    if chat_choices(v).is_some() {
+        let choice = completed_chat_text_choice(v).ok()?;
+        let (visible, _) = super::types::chat_content_channels(choice.get("message")?);
+        return (!visible.is_empty()).then_some(visible);
     }
     responses_visible_text(v)
 }
@@ -459,38 +492,43 @@ pub(in crate::ai) fn responses_visible_text(v: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn extract_chat_choices_text(v: &Value) -> Option<String> {
-    let choices = v
-        .get("choices")
-        .or_else(|| v.get("output").and_then(|o| o.get("choices")))?;
-    let msg = choices.get(0)?.get("message")?;
-    let content = msg.get("content")?;
-    extract_content_text(content)
+fn chat_choices(v: &Value) -> Option<&Value> {
+    v.get("choices").or_else(|| v.pointer("/output/choices"))
 }
 
-fn extract_content_text(content: &Value) -> Option<String> {
-    match content {
-        Value::String(s) => Some(s.to_string()),
-        Value::Array(parts) => {
-            let mut out = String::new();
-            for part in parts {
-                append_content_part_text(&mut out, part);
-            }
-            Some(out)
-        }
-        _ => None,
+pub(super) fn completed_chat_text_choice(v: &Value) -> Result<&Value, String> {
+    let choice = chat_choices(v)
+        .and_then(|c| c.get(0))
+        .ok_or("Chat Completions reply missing first choice")?;
+    // Text-only gateways may omit the reason or serialize the absent value as null.
+    let reason = &choice["finish_reason"];
+    if !reason.is_null() {
+        crate::ai::request_protocol::require_chat_text_stop(reason.as_str().unwrap_or("invalid"))?;
     }
-}
-
-fn append_content_part_text(out: &mut String, part: &Value) {
-    if let Some(text) = part
-        .get("text")
-        .or_else(|| part.get("output_text"))
-        .or_else(|| part.get("refusal"))
-        .and_then(Value::as_str)
+    // A complete non-stream message is the legacy text-only gateway shape.
+    // Never infer success from a delta, an explicit failure or a tool turn.
+    let message = &choice["message"];
+    if choice.get("delta").is_some()
+        || !message.is_object()
+        || message.get("role").is_some_and(|role| role != "assistant")
+        || message
+            .get("function_call")
+            .is_some_and(|call| !call.is_null())
+        || message.get("tool_calls").is_some_and(|calls| {
+            !calls.is_null() && calls.as_array().is_none_or(|items| !items.is_empty())
+        })
+        || [v, &v["output"], choice, message].iter().any(|part| {
+            part["object"] == "chat.completion.chunk"
+                || !part["error"].is_null()
+                || super::responses_stream::response_declares_incomplete(part)
+        })
     {
-        out.push_str(text);
+        return Err("Chat Completions reply is not a completed text message".into());
     }
+    if reason.is_null() && super::types::chat_content_channels(message).0.is_empty() {
+        return Err("Chat Completions reply missing finish_reason and visible text".into());
+    }
+    Ok(choice)
 }
 
 fn responses_content_type_for_role(role: &str) -> &'static str {

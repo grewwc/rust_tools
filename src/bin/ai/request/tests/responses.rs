@@ -331,6 +331,7 @@ fn json_messages_aux_body_uses_responses_protocol_for_responses_dialect() {
         effort_wire: None,
         dialect: RequestProtocolDialect::Responses,
         max_output: None,
+        explicit_max_completion_tokens: false,
         encrypted_replay: false,
         context_window: 256_000,
     };
@@ -365,6 +366,7 @@ fn json_messages_aux_body_uses_responses_protocol_for_responses_dialect() {
 fn extract_response_text_reads_chat_and_responses_outputs() {
     let chat = json!({
         "choices": [{
+            "finish_reason": "stop",
             "message": {
                 "content": [{"type": "text", "text": "chat text"}]
             }
@@ -400,20 +402,20 @@ fn extract_response_text_reads_chat_and_responses_outputs() {
 #[test]
 fn aux_stream_payload_reads_responses_text_and_usage_events() {
     let mut content = String::new();
-    let mut usage = None;
+    let mut status = Default::default();
 
     apply_aux_stream_payload(
         r#"{"delta":"hello"}"#,
         Some("response.output_text.delta"),
         &mut content,
-        &mut usage,
+        &mut status,
     )
     .unwrap();
     apply_aux_stream_payload(
         r#"{"delta":" world"}"#,
         Some("response.output_text.delta"),
         &mut content,
-        &mut usage,
+        &mut status,
     )
     .unwrap();
     let terminal = r#"{"response":{"model":"gpt-5.5","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}"#;
@@ -422,13 +424,15 @@ fn aux_stream_payload_reads_responses_text_and_usage_events() {
             terminal,
             Some("response.completed"),
             &mut content,
-            &mut usage
+            &mut status
         ),
         Ok(true)
     );
 
     assert_eq!(content, "hello world");
-    let (model, usage) = usage.expect("response.completed should capture usage");
+    let (model, usage) = status
+        .usage
+        .expect("response.completed should capture usage");
     assert_eq!(model, "gpt-5.5");
     assert_eq!(usage.prompt_tokens, 11);
     assert_eq!(usage.completion_tokens, 7);
@@ -649,6 +653,7 @@ fn responses_request_body_includes_encrypted_reasoning_flag_for_capable_model() 
         effort_wire: None,
         dialect: RequestProtocolDialect::Responses,
         max_output: None,
+        explicit_max_completion_tokens: false,
         encrypted_replay: true,
         context_window: 256_000,
     };
@@ -976,11 +981,12 @@ fn responses_adapter_aux_visible_text_and_terminal_state() {
     );
     assert_eq!(extract_response_text(&reply).as_deref(), Some("answer!"));
     let mut text = String::new();
-    let mut usage = None;
+    let mut status = Default::default();
     let private = json!({"type":"response.content_part.done","part":{"type":"reasoning_text","text":"private"}});
-    apply_aux_stream_payload(&private.to_string(), None, &mut text, &mut usage).unwrap();
+    apply_aux_stream_payload(&private.to_string(), None, &mut text, &mut status).unwrap();
     assert!(text.is_empty());
-    let mut feed = |v: Value| apply_aux_stream_payload(&v.to_string(), None, &mut text, &mut usage);
+    let mut feed =
+        |v: Value| apply_aux_stream_payload(&v.to_string(), None, &mut text, &mut status);
     assert_eq!(
         feed(json!({"type":"response.output_text.delta","delta":"ans"})),
         Ok(false)
@@ -1000,9 +1006,9 @@ fn responses_adapter_aux_visible_text_and_terminal_state() {
 fn responses_aux_replay_does_not_duplicate_deltas_before_done() {
     for (name, sentinel) in [(None, "[DONE]"), (Some("done"), ""), (Some("done"), "{}")] {
         let mut text = String::new();
-        let mut usage = None;
+        let mut status = Default::default();
         let mut feed =
-            |name, payload| apply_aux_stream_payload(payload, name, &mut text, &mut usage);
+            |name, payload| apply_aux_stream_payload(payload, name, &mut text, &mut status);
         assert_eq!(
             feed(
                 Some("response.content_part.added"),
@@ -1041,7 +1047,7 @@ fn responses_aux_untyped_parts_accept_only_direct_text() {
             &payload.to_string(),
             Some("response.content_part.done"),
             &mut text,
-            &mut None,
+            &mut Default::default(),
         );
         assert_eq!(result, Ok(false));
         assert_eq!(text, expected);
@@ -1065,17 +1071,17 @@ fn responses_aux_failure_wins_over_done_and_retains_usage() {
         ("response.failed", "response.completed"),
     ] {
         let payload = json!({"type":kind, "response":response});
-        let mut usage = None;
+        let mut status = Default::default();
         assert!(
             apply_aux_stream_payload(
                 &payload.to_string(),
                 Some(header),
                 &mut String::new(),
-                &mut usage
+                &mut status
             )
             .is_err()
         );
-        let (model, usage) = usage.unwrap();
+        let (model, usage) = status.usage.unwrap();
         assert_eq!(model, "billed");
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (7, 3));
     }
@@ -1084,7 +1090,7 @@ fn responses_aux_failure_wins_over_done_and_retains_usage() {
             "[DONE]",
             Some("response.failed"),
             &mut String::new(),
-            &mut None
+            &mut Default::default()
         )
         .is_err()
     );
@@ -1152,6 +1158,7 @@ fn responses_adapter_replay_preserves_interleaved_items_after_restore() {
             effort_levels: &[],
             dialect: RequestProtocolDialect::Responses,
             max_output: None,
+            explicit_max_completion_tokens: false,
             encrypted_replay: true,
             context_window: 65536,
         };

@@ -28,6 +28,19 @@ impl RequestProtocolDialect {
     }
 }
 
+/// Allow trailing usage after `finish_reason` without waiting for an open socket to close.
+pub(in crate::ai) const FINISH_REASON_GRACE_MS: u64 = 750;
+
+pub(in crate::ai) fn require_chat_text_stop(reason: &str) -> Result<(), String> {
+    if reason.trim().eq_ignore_ascii_case("stop") {
+        Ok(())
+    } else {
+        Err(format!(
+            "Chat Completions text response ended with finish_reason={reason}"
+        ))
+    }
+}
+
 pub(in crate::ai) mod replay;
 use serde_json::Value;
 

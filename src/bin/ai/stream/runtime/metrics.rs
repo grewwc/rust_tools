@@ -4,10 +4,7 @@ use crate::ai::stream::side_note_input::print_output_line;
 pub(super) const MAX_DECODE_ERRORS: usize = 3;
 /// Delay in milliseconds between retry attempts on transient errors
 pub(super) const DECODE_ERROR_RETRY_DELAY_MS: u64 = 100;
-/// Grace window after an OpenAI-compatible `finish_reason` chunk. Some backends
-/// do not emit `[DONE]` or close the HTTP body, while others can still send a
-/// final snapshot immediately after the finish chunk.
-pub(super) const FINISH_REASON_GRACE_MS: u64 = 750;
+pub(super) use crate::ai::request_protocol::FINISH_REASON_GRACE_MS;
 
 /// Silence allowance on a connection with no provider-declared work in progress.
 ///

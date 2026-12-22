@@ -341,6 +341,7 @@ fn build_review_body(
     let bytes = build_http_body_for_request_from_parts(
         inputs.adapter,
         inputs.dialect,
+        inputs.explicit_max_completion_tokens,
         &inputs.endpoint,
         &mut request,
     );
@@ -365,10 +366,12 @@ fn build_review_body(
         .max(1);
     match inputs.dialect {
         RequestProtocolDialect::ChatCompletions => {
-            object.insert("max_tokens".into(), json!(limit));
-            if object.contains_key("max_completion_tokens") {
-                object.insert("max_completion_tokens".into(), json!(limit));
-            }
+            let key = if object.contains_key("max_completion_tokens") {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            object.insert(key.into(), json!(limit));
         }
         RequestProtocolDialect::Responses => {
             object.remove("max_tokens");
@@ -775,6 +778,7 @@ mod tests {
             effort_wire: None,
             dialect,
             max_output,
+            explicit_max_completion_tokens: false,
             encrypted_replay: false,
             context_window: 32768,
         }
@@ -979,6 +983,50 @@ mod tests {
                     assert!(!wire.contains("runtime-origin:"));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn chat_review_uses_one_cap_for_official_and_opted_in_gateways() {
+        for (endpoint, explicit, modern) in [
+            ("https://api.openai.com/v1/chat/completions", false, true),
+            (
+                "https://fixture.openai.azure.com/openai/v1/chat/completions",
+                false,
+                true,
+            ),
+            (
+                "https://fixture.services.ai.azure.com/openai/v1/chat/completions/",
+                false,
+                true,
+            ),
+            (
+                "https://fixture.openai.azure.com/openai/deployments/old/chat/completions?api-version=2023-05-15",
+                false,
+                false,
+            ),
+            (
+                "https://fixture.openai.azure.com.example/openai/v1/chat/completions",
+                false,
+                false,
+            ),
+            ("https://relay.test/v1/chat/completions", true, true),
+            ("https://relay.test/v1/chat/completions", false, false),
+        ] {
+            let mut inputs = inputs(
+                ApiProvider::OpenAi,
+                RequestProtocolDialect::ChatCompletions,
+                Some(512),
+            );
+            inputs.endpoint = endpoint.into();
+            inputs.explicit_max_completion_tokens = explicit;
+            let body: Value =
+                serde_json::from_slice(&build_review_body(&inputs, "fixture").unwrap()).unwrap();
+            assert_eq!(
+                body.get("max_completion_tokens"),
+                modern.then_some(&json!(512))
+            );
+            assert_eq!(body.get("max_tokens"), (!modern).then_some(&json!(512)));
         }
     }
 

@@ -1,8 +1,10 @@
 //! Generic compatible adapter with DashScope defaults.
 //!
-//! [`CompatibleAdapter`] passes through `enable_search` and nests effort under
-//! `reasoning`. [`compatible_wire_shapes`] selects these defaults for DashScope
-//! endpoints and top-level `reasoning_effort` for other compatible endpoints.
+//! [`CompatibleAdapter`] supplies the default endpoint and key candidates.
+//! [`compatible_wire_shapes`] owns the endpoint-dependent wire shapes:
+//! DashScope receives `enable_search` and a nested `reasoning: { effort }`,
+//! while other compatible endpoints omit search and send top-level
+//! `reasoning_effort`.
 //!
 //! Endpoint-specific shapes keep DashScope extension fields out of requests to
 //! other gateways. Thinking-switch fields belong to [`super::thinking`].
@@ -18,20 +20,6 @@ pub(super) struct CompatibleAdapter;
 impl ProviderAdapter for CompatibleAdapter {
     fn label(&self) -> &'static str {
         "compatible"
-    }
-
-    fn enable_search_field(&self, requested: Option<bool>) -> Option<bool> {
-        // By default (DashScope) pass enable_search through. For non-DashScope endpoints the caller
-        // overrides it to None directly, see compatible_wire_shapes.
-        requested
-    }
-
-    fn reasoning_top_level<'a>(&self, _effort: Option<&'a str>) -> Option<&'a str> {
-        None
-    }
-
-    fn reasoning_nested(&self, effort: Option<&str>) -> Option<Value> {
-        effort.map(|effort| json!({ "effort": effort }))
     }
 
     fn default_endpoint(&self) -> &'static str {

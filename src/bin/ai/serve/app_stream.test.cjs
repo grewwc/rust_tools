@@ -1134,6 +1134,56 @@ for (const phone of [false, true]) {
     assert.equal(c.pendingUserInputs.has("s"), false);
   });
 
+  test(`rewind retires a finished turn's box outside the loaded history (phone=${phone})`, async () => {
+    const messages = [
+      { role: "user", content: "keep this" },
+      { role: "assistant", content: "kept answer" },
+    ];
+    const h = sessionIsolationHarness(messages, phone), c = h.c;
+    await c.loadHistory();
+    // The turn completed in this page: its turn card stays mounted with no
+    // canonical row and no live entry until history covers it.
+    const inputRow = c.document.createElement("div");
+    inputRow.className = "user-msg-row";
+    const bubble = c.document.createElement("div");
+    bubble.className = "msg user";
+    bubble.textContent = "rewind here";
+    inputRow.appendChild(bubble);
+    h.root.appendChild(inputRow);
+    const box = c.document.createElement("div");
+    box.className = "turn";
+    c.addMsg("assistant", "finished last model output", "asst md", box);
+    h.root.appendChild(box);
+    const input = { row: inputRow, prompt: "rewind here", minIndex: 2, settled: true };
+    c.pendingUserInputs.set("s", [input]);
+    let finishRewind;
+    c.askRewind = async () => true;
+    c.loadSessions = async () => {};
+    c.removeDisplayedNode = (node) => node.remove();
+    c.revokePreviews = () => {};
+    c.api = (url) => {
+      if (url.endsWith("/rewind")) return new Promise((resolve) => {
+        finishRewind = () => resolve({ json: async () => ({ removed: 2 }) });
+      });
+      assert.match(url, /\/history\?limit=/);
+      // The truncated server history matches the last loaded snapshot, so
+      // loadHistory takes its unchanged path.
+      return Promise.resolve({ headers: { get: () => String(messages.length) }, json: async () => messages });
+    };
+    const start = script.indexOf("function retireRewoundView(");
+    vm.runInContext(script.slice(start, script.indexOf("// The reply to a turn", start)), c);
+    const rewinding = c.rewindTo(2, "rewind here");
+    await h.settle();
+    assert.ok(finishRewind, "the rewind request is pending");
+    assert.equal(box.hidden, true, "the finished answer is concealed with the pending tail");
+    assert.equal(box.style.getPropertyValue("display"), "none");
+    finishRewind();
+    await rewinding;
+    assert.equal(box.parentNode, null, "the finished answer is retired with the truncated turn");
+    assert.equal(inputRow.parentNode, null, "the pending input is removed");
+    assertTranscriptVisibility(h.root, ["kept answer"], ["rewind here", "finished last model output"]);
+  });
+
   test(`rewind conceals the target tail before the response arrives (phone=${phone})`, async () => {
     const messages = [
       { role: "user", content: "keep this" },

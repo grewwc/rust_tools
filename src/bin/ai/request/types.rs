@@ -39,9 +39,8 @@ pub(crate) struct RequestBody<'a> {
     /// so it must be declared explicitly; otherwise token usage cannot be counted and `/usage` undercounts. None when not streaming.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stream_options: Option<Value>,
-    /// Output cap derived from the registry's `max_output_tokens`, clamped to
-    /// the remaining context window by the builder and adjustable for retries.
-    /// Omitted when the registry declares no output cap.
+    /// Effective output cap, clamped to the remaining window and adjustable for
+    /// retries or bounded auxiliary requests. The dialect chooses its wire key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) max_tokens: Option<u32>,
     /// Responses reasoning items keyed by stable replay owner, spliced before
@@ -441,17 +440,15 @@ pub(super) fn extract_displayable_text(value: &Value) -> String {
 }
 
 fn stream_delta_from_value(value: &Value) -> StreamDelta {
+    let (content, reasoning_from_content) = chat_content_channels(value);
     let Some(map) = value.as_object() else {
         return StreamDelta {
-            content: extract_displayable_text(value),
+            content,
+            reasoning_content: reasoning_from_content,
             ..Default::default()
         };
     };
 
-    let (content, reasoning_from_content) = map
-        .get("content")
-        .map(extract_structured_stream_content_channels)
-        .unwrap_or_default();
     let reasoning_content = [
         "reasoning_content",
         "reasoning",
@@ -483,6 +480,20 @@ fn stream_delta_from_value(value: &Value) -> StreamDelta {
     }
 }
 
+pub(super) fn chat_content_channels(message: &Value) -> (String, String) {
+    if !message.is_object() {
+        return extract_structured_stream_content_channels(message);
+    }
+    let (mut content, reasoning) = message
+        .get("content")
+        .map(extract_structured_stream_content_channels)
+        .unwrap_or_default();
+    if let Some(refusal) = message.get("refusal").and_then(Value::as_str) {
+        content.push_str(refusal);
+    }
+    (content, reasoning)
+}
+
 fn extract_structured_stream_content_channels(value: &Value) -> (String, String) {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => (String::new(), String::new()),
@@ -511,7 +522,7 @@ fn extract_structured_stream_content_channels(value: &Value) -> (String, String)
             ) {
                 return (String::new(), extract_reasoning_details_text(value));
             }
-            for key in ["text", "content", "delta", "refusal"] {
+            for key in ["text", "output_text", "content", "delta", "refusal"] {
                 if let Some(inner) = map.get(key) {
                     let (content, _) = extract_structured_stream_content_channels(inner);
                     if !content.is_empty() {

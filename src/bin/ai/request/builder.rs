@@ -683,6 +683,7 @@ pub(super) struct RequestModelInputs {
     pub effort_levels: &'static [crate::ai::provider::ReasoningEffort],
     pub dialect: RequestProtocolDialect,
     pub max_output: Option<u32>,
+    pub explicit_max_completion_tokens: bool,
     pub encrypted_replay: bool,
     pub context_window: usize,
 }
@@ -704,6 +705,7 @@ impl RequestModelInputs {
             effort_levels: models::supported_reasoning_efforts(model),
             dialect: models::request_protocol_dialect(model, endpoint),
             max_output: models::max_output_tokens(model),
+            explicit_max_completion_tokens: models::explicit_max_completion_tokens(model),
             encrypted_replay: models::reasoning_encrypted_replay_enabled(model),
             context_window: models::context_window_tokens(model),
             endpoint: endpoint.to_string(),
@@ -851,7 +853,7 @@ pub(super) fn build_request_body_from_parts_with_replay_owners<'a>(
     // Explicitly request streaming usage: some adapters (DashScope compatible-mode) omit
     // usage by default and require stream_options.include_usage for token accounting.
     let stream_options = stream.then(|| json!({ "include_usage": true }));
-    // Send max_tokens only when the model declares max_output_tokens. The initial
+    // Set a default output cap only when the model declares a budget. The initial
     // clamp retains a minimum output floor; it does not prove the prompt fits.
     // Compute the raw estimate once. Transport may calibrate it against a
     // compatible request snapshot, but keeps this uncalibrated baseline for

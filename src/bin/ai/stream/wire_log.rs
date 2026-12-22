@@ -154,14 +154,18 @@ impl StreamWireLog {
     /// Arm the verbose recorder for a new response stream. A disabled switch
     /// skips target resolution and wire-event capture.
     pub(super) fn arm(&mut self, model: &str) {
-        self.enabled = stream_wire_log_enabled();
-        if !self.enabled {
-            return;
-        }
+        self.arm_with_verbosity(model, stream_wire_log_enabled());
+    }
+
+    pub(super) fn arm_with_verbosity(&mut self, model: &str, enabled: bool) {
+        self.enabled = enabled;
         self.model = model.to_string();
         self.session = runtime_ctx::current_session_id_or_empty();
         self.turn = runtime_ctx::current_turn_id_or_zero();
         self.depth = runtime_ctx::current_subagent_depth();
+        if !self.enabled {
+            return;
+        }
         self.started = Instant::now();
         self.first_event_ms = None;
         self.last_event_ms = None;
@@ -253,6 +257,11 @@ impl StreamWireLog {
     /// collected content sizes).
     pub(super) fn note_outcome(&mut self, note: WireOutcomeNote<'_>) {
         if !self.enabled {
+            self.client = Some(json!({
+                "outcome": outcome_label(note.outcome),
+                "finish_reason": note.finish_reason,
+                "tool_calls": note.tool_calls,
+            }));
             return;
         }
         let usage = note.usage.map(|(prompt, cached, completion, reasoning)| {
@@ -286,9 +295,8 @@ impl StreamWireLog {
     /// Always-on outcome record: one minimal JSONL line per finalized response in
     /// `<session assets>/stream_outcomes.jsonl`, independent of the verbose wire
     /// log. Request-side records (`request::outcome_log`) share this file.
-    /// Uses metadata captured by `arm` and `note_outcome`; disabling verbose
-    /// capture can leave those fields empty. Best-effort and silent without a
-    /// session dir.
+    /// `arm` supplies request identity even without verbose capture; client
+    /// details depend on the finalization path. Silent without a session dir.
     pub(super) fn append_outcome_record(&self) {
         let Some(dir) = current_session_assets_dir() else {
             return;
@@ -317,6 +325,17 @@ impl StreamWireLog {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
             let _ = file.write_all(line.as_bytes());
         }
+    }
+
+    /// A provider policy failure is neither a transport cut nor a retryable
+    /// truncation. Record metadata only, even if verbose capture is disabled.
+    pub(super) fn record_content_filter(&mut self) {
+        self.client = Some(json!({
+            "outcome": "provider_error",
+            "finish_reason": "content_filter",
+            "tool_calls": 0,
+        }));
+        self.append_outcome_record();
     }
 
     /// Record that the stream was cut by a read error. Raw wire data alone

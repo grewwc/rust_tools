@@ -51,7 +51,10 @@ use super::reasoning::{
 };
 use super::thinking::resolve_thinking;
 use super::token_budget;
-use super::types::{RequestBody, StreamChunk, StreamUsage};
+use super::types::{RequestBody, StreamUsage};
+use crate::ai::request_protocol::{
+    FINISH_REASON_GRACE_MS, RequestProtocolDialect, require_chat_text_stop,
+};
 
 pub(in crate::ai) fn model_http_client_builder() -> ClientBuilder {
     Client::builder().connect_timeout(Duration::from_secs(10))
@@ -3879,10 +3882,12 @@ pub async fn do_request_json(
                             ));
                         }
                     }
-                    if models::request_protocol_dialect(model, &endpoint)
-                        == crate::ai::request_protocol::RequestProtocolDialect::Responses
-                    {
-                        validate_aux_responses_reply(&json)?;
+                    match models::request_protocol_dialect(model, &endpoint) {
+                        RequestProtocolDialect::ChatCompletions => {
+                            super::protocol::completed_chat_text_choice(&json)?;
+                        }
+                        RequestProtocolDialect::Responses => validate_aux_responses_reply(&json)?,
+                        RequestProtocolDialect::Messages => {}
                     }
                     return Ok(json);
                 }
@@ -3970,12 +3975,39 @@ pub(super) fn validate_aux_responses_reply(response: &Value) -> Result<(), Strin
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct AuxStreamStatus {
+    pub(super) usage: Option<(String, StreamUsage)>,
+    chat_finish: Option<Result<(), String>>,
+}
+
+impl AuxStreamStatus {
+    fn require_completion(
+        &self,
+        dialect: RequestProtocolDialect,
+        terminal: bool,
+    ) -> Result<(), String> {
+        if dialect == RequestProtocolDialect::ChatCompletions
+            && let Some(result) = &self.chat_finish
+        {
+            return result.clone();
+        }
+        if terminal || dialect == RequestProtocolDialect::Messages {
+            Ok(())
+        } else {
+            Err(format!(
+                "{dialect:?} stream ended without a completion marker"
+            ))
+        }
+    }
+}
+
 /// A completed response or an explicit SSE done marker ends the stream; EOF alone does not.
 pub(super) fn apply_aux_stream_payload(
     payload: &str,
     event_type: Option<&str>,
     content: &mut String,
-    pending_usage: &mut Option<(String, StreamUsage)>,
+    state: &mut AuxStreamStatus,
 ) -> Result<bool, String> {
     use super::{ParsedStreamPayload, ResponseTerminalStatus, responses_stream};
     let event = if let Ok(value) = serde_json::from_str::<Value>(payload) {
@@ -3986,10 +4018,12 @@ pub(super) fn apply_aux_stream_payload(
             .get("usage")
             .and_then(|v| serde_json::from_value::<StreamUsage>(v.clone()).ok())
         {
-            *pending_usage = Some((
-                response["model"].as_str().unwrap_or_default().to_owned(),
-                usage.normalized(),
-            ));
+            let model = response["model"].as_str().unwrap_or_default();
+            let (echoed, previous) = state.usage.get_or_insert_with(Default::default);
+            if !model.is_empty() {
+                model.clone_into(echoed);
+            }
+            previous.merge_snapshot(usage);
         }
         if let Some(err) = value
             .get("error")
@@ -3997,13 +4031,35 @@ pub(super) fn apply_aux_stream_payload(
         {
             return Err(err);
         }
-        responses_stream::event_name(event_type, &value)
-            .and_then(|name| responses_stream::parse_event(name, &value))
-            .or_else(|| {
-                serde_json::from_value::<StreamChunk>(value)
-                    .ok()
-                    .map(ParsedStreamPayload::Chunk)
-            })
+        if let Some(reason) = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !matches!(state.chat_finish, Some(Err(_)))
+        {
+            state.chat_finish = Some(require_chat_text_stop(reason));
+        }
+        let event = responses_stream::event_name(event_type, &value)
+            .and_then(|name| responses_stream::parse_event(name, &value));
+        if event.is_none()
+            && let Some(choice) = value.pointer("/choices/0")
+        {
+            let (delta, _) = super::types::chat_content_channels(&choice["delta"]);
+            if !delta.is_empty() {
+                content.push_str(&delta);
+            } else if let Some(message) = choice.get("message") {
+                // Gateways use `message` for both cumulative snapshots and fragments.
+                // Extend a known prefix, ignore stale prefixes, otherwise keep both.
+                let (text, _) = super::types::chat_content_channels(message);
+                if let Some(suffix) = text.strip_prefix(content.as_str()) {
+                    content.push_str(suffix);
+                } else if !content.starts_with(&text) {
+                    content.push_str(&text);
+                }
+            }
+        }
+        event
     } else {
         responses_stream::non_json_control(event_type, payload)
     };
@@ -4038,6 +4094,26 @@ pub(super) fn apply_aux_stream_payload(
         _ => {}
     }
     Ok(false)
+}
+
+fn apply_aux_stream_tail(
+    buffer: &[u8],
+    mut data: String,
+    mut event_type: Option<String>,
+    content: &mut String,
+    state: &mut AuxStreamStatus,
+) -> Result<bool, String> {
+    let line = String::from_utf8_lossy(buffer);
+    let line = line.trim_end_matches(['\r', '\n']);
+    if let Some(name) = line.strip_prefix("event:") {
+        event_type = Some(name.trim_start().to_string());
+    } else if let Some(payload) = line.strip_prefix("data:") {
+        if !data.is_empty() {
+            data.push('\n');
+        }
+        data.push_str(payload.strip_prefix(' ').unwrap_or(payload));
+    }
+    apply_aux_stream_payload(&data, event_type.as_deref(), content, state)
 }
 
 /// Send an auxiliary streaming request and return accumulated text without live
@@ -4165,11 +4241,11 @@ pub async fn do_request_text_streaming(
         let mut sse_event_data = String::new();
         let mut sse_event_type: Option<String> = None;
         let mut idle_timed_out = false;
-        // Usage carried by the final chunk (OpenAI-compatible streaming: usually returned in a trailing chunk with empty choices).
-        let mut pending_usage: Option<(String, StreamUsage)> = None;
+        let mut state = AuxStreamStatus::default();
+        let mut finish_deadline = None;
+        let mut clean_eof = false;
         let t0 = std::time::Instant::now();
-        let responses = models::request_protocol_dialect(model, &endpoint)
-            == crate::ai::request_protocol::RequestProtocolDialect::Responses;
+        let dialect = models::request_protocol_dialect(model, &endpoint);
         let mut terminal = Ok(false);
         'stream: loop {
             enum AuxChunkWait<T> {
@@ -4177,18 +4253,30 @@ pub async fn do_request_text_streaming(
                 TimedOut,
                 Cancelled,
             }
+            let now = tokio::time::Instant::now();
+            let deadline = if dialect == RequestProtocolDialect::ChatCompletions
+                && state.chat_finish.is_some()
+            {
+                *finish_deadline
+                    .get_or_insert_with(|| now + Duration::from_millis(FINISH_REASON_GRACE_MS))
+            } else {
+                now + Duration::from_secs(STREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+            };
             let chunk = match tokio::select! {
                 result = response.chunk() => AuxChunkWait::Ready(result),
                 _ = wait_for_app_request_interrupt(app) => AuxChunkWait::Cancelled,
-                _ = tokio::time::sleep(Duration::from_secs(STREAM_RESPONSE_HEADER_TIMEOUT_SECS)) => {
+                _ = tokio::time::sleep_until(deadline) => {
                     AuxChunkWait::TimedOut
                 }
             } {
                 AuxChunkWait::Ready(Ok(Some(bytes))) => bytes,
-                AuxChunkWait::Ready(Ok(None)) => break, // stream ended normally
-                AuxChunkWait::Ready(Err(_)) => break, // read error: keep what was aggregated so far
+                AuxChunkWait::Ready(Ok(None)) => {
+                    clean_eof = true;
+                    break;
+                }
+                AuxChunkWait::Ready(Err(_)) => break,
                 AuxChunkWait::TimedOut => {
-                    idle_timed_out = true;
+                    idle_timed_out = finish_deadline.is_none();
                     break;
                 }
                 AuxChunkWait::Cancelled => {
@@ -4208,7 +4296,7 @@ pub async fn do_request_text_streaming(
                         &sse_event_data,
                         sse_event_type.as_deref(),
                         &mut content,
-                        &mut pending_usage,
+                        &mut state,
                     );
                     sse_event_data.clear();
                     sse_event_type = None;
@@ -4234,30 +4322,25 @@ pub async fn do_request_text_streaming(
                 sse_event_data.push_str(payload);
             }
         }
-        if matches!(terminal, Ok(false)) && !buffer.is_empty() {
-            let line = String::from_utf8_lossy(&buffer);
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if let Some(event_type) = trimmed.strip_prefix("event:") {
-                sse_event_type = Some(event_type.trim_start().to_string());
-            } else if let Some(payload) = trimmed.strip_prefix("data:") {
-                let payload = payload.strip_prefix(' ').unwrap_or(payload);
-                if !sse_event_data.is_empty() {
-                    sse_event_data.push('\n');
-                }
-                sse_event_data.push_str(payload);
-            }
-        }
-        if matches!(terminal, Ok(false)) {
-            terminal = apply_aux_stream_payload(
-                &sse_event_data,
-                sse_event_type.as_deref(),
+        // After a confirmed Chat finish, the socket may stall or reset before
+        // sending the trailing usage event's blank line. A tail on its own
+        // must never authorize completion of an interrupted response.
+        let flush_tail = matches!(terminal, Ok(false))
+            && (clean_eof
+                || (dialect == RequestProtocolDialect::ChatCompletions
+                    && state.chat_finish.is_some()));
+        if flush_tail {
+            terminal = apply_aux_stream_tail(
+                &buffer,
+                sse_event_data,
+                sse_event_type,
                 &mut content,
-                &mut pending_usage,
+                &mut state,
             );
         }
 
         // AIOS: charge this streaming auxiliary request's usage to the kernel `/dev/llm`, same as the main path.
-        if let Some((echoed_model, usage)) = pending_usage {
+        if let Some((echoed_model, usage)) = state.usage.take() {
             let model_for_pricing = if echoed_model.is_empty() {
                 model
             } else {
@@ -4276,7 +4359,12 @@ pub async fn do_request_text_streaming(
         }
 
         let completed = terminal?;
-        if !completed && idle_timed_out && content.is_empty() && attempt < REQUEST_MAX_ATTEMPTS {
+        if !completed
+            && state.chat_finish.is_none()
+            && idle_timed_out
+            && content.is_empty()
+            && attempt < REQUEST_MAX_ATTEMPTS
+        {
             super::emit_request_diagnostic(format_args!(
                 "[Warning] {}do_request_text_streaming chunk 空闲超时 ({}s) 且无内容, retrying (attempt {}/{})",
                 retry_scope_tag(),
@@ -4287,10 +4375,249 @@ pub async fn do_request_text_streaming(
             attempt += 1;
             continue;
         }
-        if responses && !completed {
-            return Err("Responses stream ended without a completion marker".into());
-        }
+        state.require_completion(dialect, completed)?;
         return Ok(content);
+    }
+}
+
+#[cfg(test)]
+mod chat_completion_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chat_aux_requires_confirmation_and_charges_trailing_usage() {
+        let dialect = RequestProtocolDialect::ChatCompletions;
+        for reason in [
+            None,
+            Some("stop"),
+            Some("length"),
+            Some("content_filter"),
+            Some("tool_calls"),
+        ] {
+            let mut state = AuxStreamStatus::default();
+            let mut content = String::new();
+            apply_aux_stream_payload(
+                r#"{"choices":[{"delta":{"refusal":"decl"}}]}"#,
+                None,
+                &mut content,
+                &mut state,
+            )
+            .unwrap();
+            if matches!(reason, Some("length" | "content_filter")) {
+                apply_aux_stream_payload(
+                    r#"{"choices":[{"finish_reason":"stop"}]}"#,
+                    None,
+                    &mut content,
+                    &mut state,
+                )
+                .unwrap();
+            }
+            let payload = json!({"model":"billed", "choices":[{"message":{"content":null, "refusal":"declined"}, "finish_reason":reason}], "usage":{"prompt_tokens":80,"completion_tokens":10,"total_tokens":90}});
+            assert!(
+                !apply_aux_stream_payload(&payload.to_string(), None, &mut content, &mut state)
+                    .unwrap()
+            );
+            assert_eq!(content, "declined");
+            assert_eq!(
+                state.require_completion(dialect, false).is_ok(),
+                reason == Some("stop")
+            );
+            if reason.is_some() {
+                apply_aux_stream_payload(
+                    r#"{"choices":[{"finish_reason":"stop"}]}"#,
+                    None,
+                    &mut content,
+                    &mut state,
+                )
+                .unwrap();
+            }
+            apply_aux_stream_payload(
+                r#"{"choices":[],"usage":{"total_tokens":100}}"#,
+                None,
+                &mut content,
+                &mut state,
+            )
+            .unwrap();
+            let terminal =
+                apply_aux_stream_payload("[DONE]", None, &mut content, &mut state).unwrap();
+            assert!(terminal);
+            assert_eq!(
+                state.require_completion(dialect, terminal).is_ok(),
+                reason.is_none() || reason == Some("stop")
+            );
+            let (model, usage) = state.usage.unwrap();
+            assert_eq!(model, "billed");
+            assert_eq!(
+                (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens
+                ),
+                (80, 20, 100)
+            );
+        }
+    }
+
+    #[test]
+    fn chat_aux_recovers_complete_usage_from_unterminated_tail() {
+        let usage =
+            r#"{"model":"billed","choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2}}"#;
+        for (buffer, data) in [
+            (format!("data: {usage}"), String::new()),
+            (String::new(), usage.into()),
+        ] {
+            let mut state = AuxStreamStatus::default();
+            let mut content = String::new();
+            apply_aux_stream_tail(buffer.as_bytes(), data, None, &mut content, &mut state).unwrap();
+            let (model, usage) = state.usage.unwrap();
+            assert_eq!(model, "billed");
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (9, 2));
+            assert!(content.is_empty());
+        }
+    }
+
+    #[test]
+    fn chat_aux_message_fragments_do_not_replace_accumulated_text() {
+        let mut state = AuxStreamStatus::default();
+        let mut content = String::new();
+        for (key, text, expected) in [
+            ("delta", "Hi", "Hi"),
+            ("message", "Hi🙂", "Hi🙂"),
+            ("message", "Hi", "Hi🙂"),
+            ("message", " there", "Hi🙂 there"),
+            ("message", "Hi🙂 there", "Hi🙂 there"),
+            ("delta", "!", "Hi🙂 there!"),
+            ("delta", "!", "Hi🙂 there!!"),
+        ] {
+            let payload = json!({"choices":[{(key):{"content":text}}]});
+            apply_aux_stream_payload(&payload.to_string(), None, &mut content, &mut state).unwrap();
+            assert_eq!(content, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_aux_http_distinguishes_eof_from_a_finish_on_an_open_socket() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let model = "aux-loopback-chat-fixture";
+        let mut app = crate::ai::middleware::test_util::test_app();
+        app.client = Client::builder().no_proxy().build().unwrap();
+        let length = r#"data: {"choices":[{"finish_reason":"length"}]}"#;
+        let filter = "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n";
+        for (finish, hold_open, short_body, tail, expected) in [
+            ("", false, false, "", Err("completion marker")),
+            ("stop", true, false, "", Ok("answer")),
+            ("content_filter", true, false, "", Err("content_filter")),
+            ("stop", true, false, length, Err("length")),
+            ("stop", false, true, filter, Err("content_filter")),
+            ("", false, true, "data: [DONE]", Err("completion marker")),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            app.config.endpoint = format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            );
+            assert_eq!(endpoint_for_request_model(&app, model), app.config.endpoint);
+            let (close, closed) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read(&mut [0; 4096]).await.unwrap();
+                let frame = json!({"choices":[{"delta":{"content":"answer"},"finish_reason":finish}],"usage":{"prompt_tokens":4,"completion_tokens":2}});
+                let body = format!("data: {frame}\n\n{tail}");
+                // A short Content-Length body makes reqwest report a read error, not EOF.
+                let length = if short_body {
+                    format!("Content-Length: {}\r\n", body.len() + 1)
+                } else {
+                    String::new()
+                };
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{length}Connection: close\r\n\r\n{body}").as_bytes()).await.unwrap();
+                if hold_open {
+                    let _ = closed.await;
+                }
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(4),
+                do_request_text_streaming(&app, model, &[json!({"role":"user","content":"hi"})]),
+            )
+            .await
+            .expect("finish must not wait for the socket to close");
+            let _ = close.send(());
+            server.await.unwrap();
+            match expected {
+                Ok(text) => assert_eq!(result.unwrap(), text),
+                Err(reason) => {
+                    let error = result.unwrap_err().to_string();
+                    assert!(error.contains(reason), "expected {reason}, got {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chat_aux_json_accepts_complete_messages_and_only_returns_visible_parts() {
+        let message = json!({"content":[{"type":"reasoning_text","text":"private"}, {"type":"text","text":"answer"}, {"type":"output_text","output_text":"!"}], "refusal":"declined"});
+        for (reason, accepts_text) in [
+            (None, true),
+            (Some(Value::Null), true),
+            (Some(json!("stop")), true),
+            (Some(json!("length")), false),
+            (Some(json!("content_filter")), false),
+            (Some(json!("tool_calls")), false),
+        ] {
+            let mut choice = json!({"message":message});
+            if let Some(reason) = reason {
+                choice["finish_reason"] = reason;
+            }
+            for response in [
+                json!({"choices":[choice]}),
+                json!({"output":{"choices":[choice]}}),
+            ] {
+                assert_eq!(
+                    super::super::protocol::completed_chat_text_choice(&response).is_ok(),
+                    accepts_text
+                );
+                assert_eq!(
+                    super::super::extract_response_text(&response).as_deref(),
+                    accepts_text.then_some("answer!declined")
+                );
+            }
+        }
+        let visible = json!({"role":"assistant","content":"answer"});
+        for reply in [
+            json!({"choices":[]}),
+            json!({"choices":[{"message":visible,"finish_reason":7}]}),
+            json!({"choices":[{"message":visible,"finish_reason":""}]}),
+            json!({"choices":[{"message":{"content":null},"finish_reason":null}]}),
+            json!({"object":"chat.completion.chunk","choices":[{"message":visible,"finish_reason":null}]}),
+            json!({"choices":[{"delta":visible}]}),
+            json!({"object":"chat.completion.chunk","choices":[{"message":visible}]}),
+            json!({"choices":[{"message":{"role":"user","content":"answer"}}]}),
+            json!({"choices":[{"message":{"content":[{"type":"reasoning_text","text":"private"}]}}]}),
+            json!({"choices":[{"message":{"content":"answer","tool_calls":[{}]}}]}),
+            json!({"choices":[{"message":{"content":"answer","function_call":{}}}]}),
+            json!({"status":"incomplete","choices":[{"message":visible}]}),
+            json!({"incomplete_details":{"reason":"length"},"choices":[{"message":visible}]}),
+            json!({"error":{"message":"failed"},"choices":[{"message":visible}]}),
+        ] {
+            for response in [reply.clone(), json!({"output":reply})] {
+                assert!(
+                    super::super::protocol::completed_chat_text_choice(&response).is_err(),
+                    "{response}"
+                );
+                assert!(
+                    super::super::extract_response_text(&response).is_none(),
+                    "{response}"
+                );
+            }
+        }
+        let refusal = json!({"choices":[{"finish_reason":null,"message":{"content":null,"refusal":"declined"}}]});
+        assert_eq!(
+            super::super::extract_response_text(&refusal).as_deref(),
+            Some("declined")
+        );
     }
 }
 

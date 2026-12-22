@@ -23,6 +23,7 @@ fn synthetic_inputs(
         effort_wire,
         dialect: RequestProtocolDialect::ChatCompletions,
         max_output: None,
+        explicit_max_completion_tokens: false,
         encrypted_replay: false,
         context_window: 256_000,
     }

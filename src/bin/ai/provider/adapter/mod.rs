@@ -60,8 +60,9 @@ pub(crate) trait ProviderAdapter: Send + Sync {
     fn label(&self) -> &'static str;
 
     /// Value of the `enable_search` field on the main request body.
-    /// Alibaba / Compatible pass the caller's switch through; the OpenAI-
-    /// compatible family does not send the field (`None`).
+    /// Alibaba passes the caller's switch through; the Compatible endpoint
+    /// shape is resolved by `compatible_wire_shapes`; the OpenAI-compatible
+    /// family does not send the field (`None`).
     fn enable_search_field(&self, _requested: Option<bool>) -> Option<bool> {
         None
     }
@@ -80,6 +81,18 @@ pub(crate) trait ProviderAdapter: Send + Sync {
     /// This provider's default endpoint (used when the model does not declare
     /// one explicitly in the model registry).
     fn default_endpoint(&self) -> &'static str;
+
+    /// OpenAI and the Azure OpenAI v1 API accept the modern cap. Older
+    /// versioned Azure deployments and custom gateways stay opt-in.
+    fn uses_modern_chat_cap(&self, endpoint: &str) -> bool {
+        reqwest::Url::parse(endpoint).is_ok_and(|url| {
+            let host = url.host_str().unwrap_or_default();
+            host == "api.openai.com"
+                || ((host.ends_with(".openai.azure.com")
+                    || host.ends_with(".services.ai.azure.com"))
+                    && url.path().trim_end_matches('/') == "/openai/v1/chat/completions")
+        })
+    }
 
     /// Config-key candidate chain for reading the API key (in priority order).
     fn api_key_candidates(&self) -> &'static [&'static str];

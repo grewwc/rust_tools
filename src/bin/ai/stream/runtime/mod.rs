@@ -761,6 +761,11 @@ fn finalize_stream_response(
     mut state: StreamProcessingState,
 ) -> Result<StreamResult, Box<dyn std::error::Error>> {
     let thinking_finalizer = crate::ai::background::defer_serve_thinking_close();
+    let content_filtered = state
+        .content
+        .finish_reason_value
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"));
     let render_terminal = runtime_ctx::terminal_output_enabled();
     let deferred_dedupe_candidate = state
         .render
@@ -867,6 +872,21 @@ fn finalize_stream_response(
         //     app.current_model
         // ));
     }
+    let finish_reason = state.content.finish_reason_value.as_deref();
+    if content_filtered {
+        state.wire_log.record_content_filter();
+        return Err("provider stream error: finish_reason=content_filter".into());
+    }
+    // Local quality guards also set finish_reason. Only a provider success marker
+    // can authorize execution, even when the arguments already look complete.
+    let tools_confirmed = finish_reason.map_or(
+        state.content.response_completed || state.content.done_seen,
+        |r| {
+            ["stop", "tool_calls", "function_call"]
+                .iter()
+                .any(|s| r.eq_ignore_ascii_case(s))
+        },
+    );
     let (mut tool_calls, dropped_malformed) =
         collect_valid_tool_calls(&mut state.content.tool_calls_map);
     state.content.dropped_malformed_tool_call = dropped_malformed;
@@ -876,6 +896,7 @@ fn finalize_stream_response(
         .as_deref()
         .is_some_and(|reason| reason.eq_ignore_ascii_case("length"));
     let response_truncated = dropped_malformed
+        || (!tool_calls.is_empty() && !tools_confirmed)
         || truncated_by_length
         || state.content.response_incomplete
         || (state.content.responses_calls_seen
@@ -896,6 +917,7 @@ fn finalize_stream_response(
     if !stream_error
         && !state.content.tool_args_cap_exceeded
         && !response_truncated
+        && tools_confirmed
         && tool_calls.is_empty()
     {
         if let Some(recovered) = recover_inline_tool_calls(&state.content.assistant_text) {
@@ -2022,26 +2044,37 @@ fn process_stream_payload(
         }
     }
 
-    let saw_finish_reason = chunk.choices.iter().any(|choice| {
-        choice
-            .finish_reason
-            .as_deref()
-            .is_some_and(|reason| !reason.trim().is_empty())
-    });
-    if saw_finish_reason {
+    // Only the choice whose deltas we consume can confirm this response.
+    let finish_reason = chunk
+        .choices
+        .first()
+        .and_then(|c| c.finish_reason.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let saw_finish_reason = finish_reason.is_some();
+    if let Some(reason) = finish_reason {
         state.content.finish_reason_seen = true;
-    }
-
-    // Record the most recent non-empty finish_reason value. `length` means the server cut output at the limit,
-    // the key signal for escalating this turn to retryable Truncated.
-    if let Some(reason) = chunk.choices.iter().find_map(|choice| {
-        choice
-            .finish_reason
+        let previous = state
+            .content
+            .finish_reason_value
             .as_deref()
-            .map(str::trim)
-            .filter(|reason| !reason.is_empty())
-    }) {
-        state.content.finish_reason_value = Some(reason.to_string());
+            .unwrap_or_default();
+        if !previous.eq_ignore_ascii_case("content_filter")
+            && (!previous.eq_ignore_ascii_case("length")
+                || reason.eq_ignore_ascii_case("content_filter"))
+        {
+            state.content.finish_reason_value = Some(reason.to_owned());
+        }
+    }
+    // Drain usage but never let a later snapshot or a local quality guard turn
+    // a provider policy stop back into a successful completion.
+    if state
+        .content
+        .finish_reason_value
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("content_filter"))
+    {
+        return Ok(StreamPayloadOutcome::continue_without_progress());
     }
 
     if chunk.choices.is_empty() {

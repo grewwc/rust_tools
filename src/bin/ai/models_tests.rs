@@ -449,7 +449,7 @@ fn output_caps_above_the_tier_default_window_declare_an_explicit_window() {
     const SAFETY_MARGIN_TOKENS: usize = 2_048;
 
     for def in super::model_names::all() {
-        let Some(out) = def.max_output_tokens else {
+        let Some(out) = def.output_cap() else {
             continue;
         };
         let out = out as usize;
@@ -480,7 +480,7 @@ fn half_window_entries_declare_window_consistent_with_output_cap() {
     let matches: Vec<String> = super::model_names::all()
         .iter()
         .filter(|m| {
-            m.context_window_tokens == Some(256_000) && m.max_output_tokens == Some(128_000)
+            m.context_window_tokens == Some(256_000) && m.output_cap() == Some(128_000)
         })
         .map(|m| m.key.clone())
         .collect();
@@ -500,7 +500,7 @@ fn all_models_declare_output_cap_below_context_window() {
     // including the tier fallback when no window is declared. Check every
     // registry entry so new models preserve this pairing.
     for def in super::model_names::all() {
-        let Some(out) = def.max_output_tokens else {
+        let Some(out) = def.output_cap() else {
             continue;
         };
         let window = context_window_tokens(&def.key);
@@ -553,7 +553,7 @@ fn platform_changes_model_handle_but_legacy_adapter_handle_still_resolves() {
     }
     assert_eq!(
         max_output_tokens(&def.key),
-        def.max_output_tokens,
+        def.output_cap(),
         "{}",
         def.key
     );
@@ -1019,7 +1019,7 @@ fn token_counts_accept_magnitude_suffixes() {
     )
     .expect("magnitude suffixes parse");
     assert_eq!(def.context_window_tokens, Some(1_048_576));
-    assert_eq!(def.max_output_tokens, Some(131_072));
+    assert_eq!(def.output_cap(), Some(131_072));
     let grouped: ModelDef = serde_json::from_str(
         r#"{"key":"X","name":"x","context_window_tokens":"1_048_576"}"#,
     )

@@ -745,6 +745,7 @@ fn fullwidth_dsml_done_snapshot_does_not_duplicate_delta_tool_call() {
 fn inline_tool_call_fallback_does_not_persist_protocol_as_hidden_meta() {
     let markers = StreamMarkers::new();
     let mut state = StreamProcessingState::new();
+    state.content.done_seen = true;
     state.content.assistant_text = REPORTED_FULLWIDTH_DSML_TOOL_CALL.to_string();
     let mut app = test_app();
     let mut current_history = String::new();

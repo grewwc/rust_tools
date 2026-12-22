@@ -894,12 +894,13 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // and the finished-turn footer carries its quiet elapsed-time hint. The desktop
 // prompt rail replaced the sidebar prompt index, so its shared rule is gone.
 // The live composer editor adds shared and phone styles, and sent user bubbles
-// retain their skill chips in the shared surface.
+// retain their skill chips in the shared surface. Static SVG chrome, tokenized
+// menu elevation, and the more open shared prose rhythm are pinned as well.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "caf9e957b686f2dba528b2b9d6144c7fcc463a435d3e8cb6f882bc94838463dd",
+    "9355ea7cacc4a13da03eb8b1cb2f8df413d9a1f35ec9163455bc598d95188301",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -909,7 +910,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "caf9e957b686f2dba528b2b9d6144c7fcc463a435d3e8cb6f882bc94838463dd",
+    "9355ea7cacc4a13da03eb8b1cb2f8df413d9a1f35ec9163455bc598d95188301",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1215,7 +1216,7 @@ test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "8a9c3bceb804e4d1044e5301596c74487e3cd88bec6ef97b523da3cb491a4b6a",
+    "2079b98488253de5e1e053412e5c5fb0f4e8a8e129ac718c7187f4c20698a9a7",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

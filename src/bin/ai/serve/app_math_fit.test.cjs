@@ -254,8 +254,9 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // otherwise non-selectable bar, and the finished-turn footer's quiet
   // elapsed-time hint, plus the desktop prompt rail and its hover card (the
   // sidebar prompt index it replaces is gone), the live composer editor, and
-  // skill chips on sent user bubbles.
-  assert.equal(Buffer.byteLength(css), 122352);
+  // skill chips on sent user bubbles. Static SVG chrome, tokenized menu
+  // elevation, and the more open shared prose rhythm are also pinned here.
+  assert.equal(Buffer.byteLength(css), 123037);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "390a1e1f8ac14d37294ade720e916bcce4a633a767d95f907c283e718edf8a4f");
+    "407d5b69ec0a290de84b6d05a149e218d1a38cb6ea02fa07e786149f55836624");
 });
