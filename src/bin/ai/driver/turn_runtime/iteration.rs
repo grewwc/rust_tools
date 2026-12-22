@@ -1454,9 +1454,33 @@ async fn apply_request_budget(
         "projection_maintenance"
     };
     let attempt = CompactionAttempt::start(trigger, before, messages);
-    // Only the persistable-context path below reads this snapshot; skip cloning
-    // the full history when there is no projection to locate.
-    let request_before_mechanical = persistable_context.is_some().then(|| messages.clone());
+    // Only the persistable-context path below reads pre-mechanical messages.
+    // It splices a summary into the unfiltered history, so keep the fixed
+    // prefix and current-turn suffix around the located projection rather
+    // than cloning the whole conversation every round; the projection already
+    // owns its pre-mechanical copy.
+    let snapshot_needed = persistable_context.is_some()
+        && llm_summary_budget.may_attempt()
+        && (before.exceeds_input_allowance()
+            || (!before.exceeds_soft_target()
+                && super::context_memory::has_archive_recall_sources(messages)));
+    let request_before_mechanical = if snapshot_needed {
+        persistable_context.as_ref().and_then(|projection| {
+            locate_persistable_context(messages, projection).map(|range| {
+                (
+                    messages[..range.start].to_vec(),
+                    messages[range.end..].to_vec(),
+                )
+            })
+        })
+    } else {
+        None
+    };
+    let persistable_locatable = request_before_mechanical.is_some()
+        || (!snapshot_needed
+            && persistable_context.as_ref().is_some_and(|projection| {
+                locate_persistable_context(messages, projection).is_some()
+            }));
     // Re-measure only after a real projection change. When normalized tokens
     // remain above the target, the shared helper uses that feedback for a
     // bounded follow-up pass instead of retrying the same raw-char target on
@@ -1489,10 +1513,18 @@ async fn apply_request_budget(
     // `post_chars` already describes the current projection unless the LLM
     // summary replaced it below; reuse it instead of scanning a third time.
     let mut chars = post_chars;
-    if let Some(projection) = persistable_context.as_ref()
-        // Always `Some` here: the snapshot is taken iff the projection exists.
-        && let Some(request_before_mechanical) = request_before_mechanical.as_ref()
-        && let Some(range) = locate_persistable_context(request_before_mechanical, projection)
+    if !snapshot_needed && persistable_locatable {
+        llm_summary_budget.record_rejected_decision(LlmSummaryGate {
+            session_id: &app.session_id,
+            model,
+            trigger: "persistable_context",
+            round: iteration,
+            request_budget: budget,
+            chars_before: chars,
+        });
+    }
+    if persistable_context.is_some()
+        && let Some((prefix, suffix)) = request_before_mechanical.as_ref()
         && let Some(summary_attempt) = llm_summary_budget.begin_attempt(LlmSummaryGate {
             session_id: &app.session_id,
             model,
@@ -1504,9 +1536,8 @@ async fn apply_request_budget(
     {
         let projection = persistable_context.take().unwrap();
         let attempt = CompactionAttempt::start("llm_input_allowance", budget, messages);
-        let full_chars = crate::ai::history::messages_total_chars_pub(request_before_mechanical);
-        let history_chars = crate::ai::history::messages_total_chars_pub(&projection.messages);
-        let outside_chars = full_chars.saturating_sub(history_chars);
+        let outside_chars = crate::ai::history::messages_total_chars_pub(prefix)
+            .saturating_add(crate::ai::history::messages_total_chars_pub(suffix));
         let history_target = budget
             .compression_target_chars(chars)
             .saturating_sub(outside_chars);
@@ -1563,13 +1594,11 @@ async fn apply_request_budget(
                 ),
             }
 
-            let mut candidate = Vec::with_capacity(
-                request_before_mechanical.len() - projection.messages.len()
-                    + candidate_history.len(),
-            );
-            candidate.extend_from_slice(&request_before_mechanical[..range.start]);
+            let mut candidate =
+                Vec::with_capacity(prefix.len() + candidate_history.len() + suffix.len());
+            candidate.extend_from_slice(prefix);
             candidate.extend(candidate_history);
-            candidate.extend_from_slice(&request_before_mechanical[range.end..]);
+            candidate.extend_from_slice(suffix);
             let candidate_before =
                 request::preview_request_budget(app, model, &candidate, true, tools_enabled).await;
             let (candidate_budget, rerun_report) =

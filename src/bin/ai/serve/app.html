@@ -2720,6 +2720,15 @@ function observeSessionPage(items, connection, generation) {
   for (const item of items) {
     if (!connection.rowGenerations.has(item)) connection.rowGenerations.set(item, generation);
     const { id } = item;
+    const itemGeneration = connection.rowGenerations.get(item) || 0;
+    // A global page and loaded group pages hold separate row objects. Merge a
+    // newer authoritative observation into every cached copy without changing
+    // either page's membership or order.
+    for (const row of sessionMetadataRows(id, connection)) {
+      if (row === item || Object.isFrozen(row) || itemGeneration <= (connection.rowGenerations.get(row) || 0)) continue;
+      Object.assign(row, item);
+      connection.rowGenerations.set(row, itemGeneration);
+    }
     if (observeSessionPresence(id, connection, generation) && id === sessionId) lifecycleChanged = true;
     if (id === sessionId) {
       latest = newestSessionMetadata(latest, item, connection);
@@ -13984,6 +13993,7 @@ function sessionArchiveFilter() {
   return sessArchivedOnly ? "only" : "exclude";
 }
 function sessionMatchesArchive(s, archived = sessionArchiveFilter()) {
+  if (archived === "include") return true;
   return archived === "only" ? !!s.archived : !s.archived;
 }
 function setSessionArchiveFilter(archivedOnly) {
@@ -15625,8 +15635,9 @@ function sessionPageHasMore(sessionsPageOffset, sessionsTotal, page, pageSize) {
 }
 async function fetchSessionPage(offset, limit, includeSelected = false, query = sessFilter.trim(), markedOnly = sessionMarkedFilter(), archived = sessionArchiveFilter(), timeoutMs = 0) {
   let path = "/sessions?newest=true&limit=" + limit + "&offset=" + offset;
+  const includedId = typeof includeSelected === "string" ? includeSelected : sessionId;
   if (query) path += "&query=" + encodeURIComponent(query);
-  else if (!markedOnly && includeSelected && sessionId && (!sessionListItem(sessionId) || sessionMatchesArchive(sessionListItem(sessionId), archived))) path += "&include=" + encodeURIComponent(sessionId);
+  else if (!markedOnly && includeSelected && includedId && (!sessionListItem(includedId) || sessionMatchesArchive(sessionListItem(includedId), archived))) path += "&include=" + encodeURIComponent(includedId);
   if (markedOnly) path += "&marked=true";
   path += "&archived=" + archived;
   const read = async (signal) => {
@@ -15719,7 +15730,7 @@ async function loadSessions({ preserveSelection = false, timeoutMs = 0, deferHyd
     // cannot hide every session; the error stays as a tail row instead.
     sessionsSearching = false;
     renderSessionList(lastItems, "sessions refresh failed: " + e.message);
-    return;
+    return false;
   }
   if (!current()) return;
   const selectedListed = observeSessionPage(items, connection, generation);
@@ -19704,11 +19715,60 @@ function createSseFramer() {
 // `/sessions` remains authoritative, including when a user rename wins a race.
 let sessionMetadataAbort = null, sessionMetadataRetry = null, sessionMetadataEpoch = 0;
 let sessionMetadataRefreshScheduled = false, sessionMetadataRefreshRunning = false;
-let sessionMetadataRefreshAgain = false;
+let sessionMetadataRefreshAgain = false, sessionMetadataRefreshRetry = null;
+let sessionMetadataRefreshAttempts = 0;
+const SESSION_METADATA_REFRESH_RETRY_MS = 250;
+const SESSION_METADATA_REFRESH_MAX_RETRIES = 3;
+const sessionMetadataRefreshIds = new Set();
 function sessionMetadataEventRelevant(id) {
   return typeof id === "string" && !!id && (id === sessionId || !!sessionListItem(id));
 }
-function requestSessionMetadataRefresh() {
+async function refreshSessionMetadataRows(ids) {
+  const connection = currentSessionConnection();
+  const loaded = await loadSessions({ preserveSelection: true, timeoutMs: NETWORK_READ_TIMEOUT_MS });
+  if (loaded !== true || connection !== currentSessionConnection()) return false;
+  const listed = new Set(currentMainSessionItems().map((item) => item.id));
+  const missing = [...ids].filter((id) => !listed.has(id));
+  if (!missing.length) return true;
+  const generation = ++connection.generation;
+  // Filters own list membership, not metadata authority. Read omitted rows in
+  // a separate unfiltered request so the current title and group copies can
+  // recover without inserting non-matching rows into the visible result.
+  const pages = await Promise.all(missing.map((id) =>
+    fetchSessionPage(0, 1, id, "", false, "include", NETWORK_READ_TIMEOUT_MS)));
+  if (connection !== currentSessionConnection()) return false;
+  const items = pages.flatMap((page, index) => page.items.filter((item) => item.id === missing[index]));
+  if (items.length) {
+    observeSessionPage(items, connection, generation);
+    renderSessionList(lastItems);
+    renderSessionBar();
+  }
+  return true;
+}
+function scheduleSessionMetadataRefreshRetry() {
+  if (!sessionMetadataRefreshAgain || sessionMetadataRefreshRetry !== null) return;
+  if (sessionMetadataRefreshAttempts >= SESSION_METADATA_REFRESH_MAX_RETRIES) {
+    sessionMetadataRefreshAgain = false;
+    sessionMetadataRefreshAttempts = 0;
+    sessionMetadataRefreshIds.clear();
+    return;
+  }
+  if (!canRetryNetworkReads()) return;
+  const delay = SESSION_METADATA_REFRESH_RETRY_MS * (2 ** sessionMetadataRefreshAttempts++);
+  sessionMetadataRefreshRetry = setTimeout(() => {
+    sessionMetadataRefreshRetry = null;
+    if (canRetryNetworkReads()) requestSessionMetadataRefresh("", true);
+  }, delay);
+}
+function requestSessionMetadataRefresh(id = "", retry = false) {
+  if (id) sessionMetadataRefreshIds.add(id);
+  if (!retry) {
+    sessionMetadataRefreshAttempts = 0;
+    if (sessionMetadataRefreshRetry !== null) {
+      clearTimeout(sessionMetadataRefreshRetry);
+      sessionMetadataRefreshRetry = null;
+    }
+  }
   sessionMetadataRefreshAgain = true;
   if (sessionMetadataRefreshScheduled || sessionMetadataRefreshRunning) return;
   sessionMetadataRefreshScheduled = true;
@@ -19718,12 +19778,22 @@ function requestSessionMetadataRefresh() {
     try {
       while (sessionMetadataRefreshAgain) {
         sessionMetadataRefreshAgain = false;
-        await loadSessions({ preserveSelection: true });
+        const ids = new Set(sessionMetadataRefreshIds);
+        sessionMetadataRefreshIds.clear();
+        if (sessionId) ids.add(sessionId);
+        try {
+          if (await refreshSessionMetadataRows(ids)) continue;
+        } catch (_) {
+          // The bounded retry below owns recovery; keep the last good rows.
+        }
+        for (const id of ids) sessionMetadataRefreshIds.add(id);
+        sessionMetadataRefreshAgain = true;
+        break;
       }
-    } catch (_) {
-      // A later event or reconnect retries; ordinary list errors keep the last good rows.
     } finally {
       sessionMetadataRefreshRunning = false;
+      if (sessionMetadataRefreshAgain) scheduleSessionMetadataRefreshRetry();
+      else sessionMetadataRefreshAttempts = 0;
     }
   });
 }
@@ -19731,7 +19801,7 @@ function handleSessionMetadataEvent(kind, payload) {
   if (kind !== "session_title") return;
   let id;
   try { id = JSON.parse(payload).session_id; } catch (_) { return; }
-  if (sessionMetadataEventRelevant(id)) requestSessionMetadataRefresh();
+  if (sessionMetadataEventRelevant(id)) requestSessionMetadataRefresh(id);
 }
 function stopSessionMetadataStream() {
   ++sessionMetadataEpoch;
@@ -19750,8 +19820,9 @@ async function runSessionMetadataStream(epoch, connection, refresh) {
   try {
     const response = await api("/session-metadata/events", { signal: controller.signal, cache: "no-store" });
     if (epoch !== sessionMetadataEpoch || connection !== currentSessionConnection()) return;
-    // A reconnect has no replay cursor, so compensate for anything missed while down.
-    if (refresh) requestSessionMetadataRefresh();
+    // There is no replay cursor. Compensate after every established stream,
+    // including boot: the initial /sessions snapshot may predate subscription.
+    requestSessionMetadataRefresh();
     const reader = response.body?.getReader?.();
     if (!reader) return;
     const framer = createSseFramer();

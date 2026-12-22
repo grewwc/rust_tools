@@ -327,3 +327,21 @@ test("group view preloads about five sessions per group and pages each group ind
     ["conciliator", "0"], ["work", "0"], ["work", "5"], ["work", "10"],
   ]);
 });
+
+test("metadata refresh updates an already loaded group page without reloading it", async () => {
+  const h = await setup();
+  await h.context.loadSessionGroupPage("work");
+  assert.match(h.row("work-session").textContent, /Work note/);
+  await h.context.api("/sessions/work-session/title", {
+    method: "POST", body: JSON.stringify({ title: "Generated group title" }),
+  });
+
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: "work-session" }));
+  await settle();
+  await settle();
+
+  assert.match(h.row("work-session").textContent, /Generated group title/);
+  assert.equal(h.elements.sesstitle.textContent, "★ Generated group title");
+  assert.equal(requests(h).filter((request) => request.searchParams.has("group")).length, 1,
+    "the authoritative global response merges into the cached group row");
+});

@@ -1516,7 +1516,111 @@ test("session title metadata refreshes authoritative rows without a turn done", 
   assert.equal(h.elements.sesstitle.textContent, "Generated immediately");
 });
 
-test("session metadata stream survives a session switch without lifecycle events", async () => {
+for (const filter of ["query", "marked"]) test("metadata refresh updates the selected title without changing " + filter + " results", async () => {
+  const h = harness();
+  await h.context.api("/sessions/open-session/title", { method: "POST", body: JSON.stringify({ title: "Generated behind filter" }) });
+  if (filter === "query") vm.runInContext("sessFilter = 'Target session'", h.context);
+  else vm.runInContext("sessMarkedOnly = true", h.context);
+
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: "open-session" }));
+  await settle();
+  await settle();
+  await settle();
+
+  assert.equal(h.elements.sesstitle.textContent, "Generated behind filter");
+  assert.equal(h.row("open-session"), undefined, "the authoritative metadata read must not bypass the visible filter");
+  if (filter === "query") assert.ok(h.row("target-session"));
+  const reads = h.requests.filter((request) => request.path === "/sessions");
+  assert.equal(reads.length, 2);
+  assert.equal(reads[0].searchParams.get(filter === "query" ? "query" : "marked"), filter === "query" ? "Target session" : "true");
+  assert.equal(reads[1].searchParams.get("include"), "open-session");
+  assert.equal(reads[1].searchParams.get("archived"), "include");
+  assert.equal(reads[1].searchParams.has("query"), false);
+  assert.equal(reads[1].searchParams.has("marked"), false);
+});
+
+test("metadata refresh includes an archived selected row cached outside the active list", async () => {
+  const archived = { id: "archived-session", summary: "Archived selected", archived: true, marked: false, size_bytes: 1024 };
+  const active = { id: "active-session", summary: "Active session", archived: false, marked: false, size_bytes: 1024 };
+  const h = harness({ sid: archived.id, items: [active, archived], cachedItems: [archived] });
+  assert.equal(h.elements.sesstitle.textContent, "Archived selected");
+
+  await h.context.api("/sessions/" + archived.id + "/title", {
+    method: "POST", body: JSON.stringify({ title: "Archived updated" }),
+  });
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: archived.id }));
+  for (let index = 0; index < 4; ++index) await settle();
+
+  const included = h.requests.find((request) =>
+    request.path === "/sessions" && request.searchParams.get("archived") === "include");
+  assert.ok(included, "metadata refresh must query with include archive scope");
+  assert.equal(included.searchParams.get("include"), archived.id);
+  assert.equal(included.searchParams.get("limit"), "1");
+  assert.equal(h.elements.sesstitle.textContent, "Archived updated");
+});
+
+test("metadata refresh bounds stalled reads and retries with backoff", async () => {
+  const rows = sessions();
+  let reads = 0;
+  const h = harness({ sessionsGet: () => ++reads === 1 ? new Promise(() => {}) : response(rows, 200, {
+    "x-sessions-total": String(rows.length), "x-sessions-page-size": String(rows.length),
+  }) });
+  h.document.visibilityState = "visible";
+  const signals = [], originalFetch = h.context.fetch;
+  h.context.fetch = (url, options = {}) => {
+    if (new URL(url).pathname === "/sessions") signals.push(options.signal);
+    return originalFetch(url, options);
+  };
+  rows[0].summary = "Recovered after retry";
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: "open-session" }));
+  await settle();
+  assert.equal(reads, 1);
+  assert.equal(vm.runInContext("sessionMetadataRefreshRunning", h.context), true);
+
+  h.advance(4999);
+  await settle();
+  assert.equal(reads, 1);
+  h.advance(1);
+  await settle();
+  await settle();
+  assert.equal(signals[0].aborted, true, "the read deadline aborts the stalled transport");
+  assert.equal(vm.runInContext("sessionMetadataRefreshRunning", h.context), false);
+  assert.equal(vm.runInContext("sessionMetadataRefreshRetry !== null", h.context), true);
+
+  h.advance(249);
+  await settle();
+  assert.equal(reads, 1);
+  h.advance(1);
+  await settle();
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(h.elements.sesstitle.textContent, "Recovered after retry");
+  assert.equal(vm.runInContext("sessionMetadataRefreshRetry === null", h.context), true);
+});
+
+test("metadata refresh retries are finite and release their scheduler", async () => {
+  let reads = 0;
+  const h = harness({ sessionsGet: () => { ++reads; return response({ error: "offline" }, 503); } });
+  h.document.visibilityState = "visible";
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: "open-session" }));
+  await settle();
+  await settle();
+  assert.equal(reads, 1);
+  for (const delay of [250, 500, 1000]) {
+    h.advance(delay);
+    await settle();
+    await settle();
+  }
+  assert.equal(reads, 4, "one initial read plus three bounded retries");
+  assert.equal(vm.runInContext("sessionMetadataRefreshRunning", h.context), false);
+  assert.equal(vm.runInContext("sessionMetadataRefreshAgain", h.context), false);
+  assert.equal(vm.runInContext("sessionMetadataRefreshRetry === null", h.context), true);
+  h.advance(10000);
+  await settle();
+  assert.equal(reads, 4);
+});
+
+test("session metadata stream compensates its first connection and survives a session switch", async () => {
   const rows = sessions();
   const sessionsGet = () => response(rows, 200, {
     "x-sessions-total": String(rows.length),
@@ -1537,11 +1641,16 @@ test("session metadata stream survives a session switch without lifecycle events
     return originalFetch(url, options);
   };
   const ticket = vm.runInContext("({ epoch: sessionMetadataEpoch, connection: currentSessionConnection() })", h.context);
+  rows[0].summary = "Recovered on initial subscription";
   const stream = h.context.runSessionMetadataStream(ticket.epoch, ticket.connection, false);
   try {
     await settle();
+    await settle();
     assert.equal(reads.length, 1);
     assert.equal(streamRequest.options.headers.Authorization, "Bearer test-token");
+    assert.equal(h.requests.filter((request) => request.path === "/sessions").length, 1,
+      "the first established stream closes the snapshot/subscription gap");
+    assert.equal(h.elements.sesstitle.textContent, "Recovered on initial subscription");
 
     // The real switch changes only the selected session, not the base/token connection.
     h.context.switchSession("target-session");
@@ -1558,7 +1667,7 @@ test("session metadata stream survives a session switch without lifecycle events
     await settle();
     assert.equal(h.context.sessionId, "target-session");
     assert.equal(h.elements.sesstitle.textContent, "Generated after switch");
-    assert.equal(h.requests.filter((request) => request.path === "/sessions").length, 1);
+    assert.equal(h.requests.filter((request) => request.path === "/sessions").length, 2);
     assert.equal(reads.length, 2, "the same reader continues after delivering the event");
   } finally {
     h.context.stopSessionMetadataStream();

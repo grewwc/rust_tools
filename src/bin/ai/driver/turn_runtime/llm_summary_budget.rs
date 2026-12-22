@@ -92,6 +92,22 @@ pub(super) struct LlmSummaryAttempt<'a> {
 }
 
 impl LlmSummaryBudget {
+    fn attempt_allowance_exhausted(&self) -> bool {
+        self.model_calls >= self.policy.max_model_calls
+            || self.attempts >= self.policy.max_attempts
+            || self
+                .last_attempt
+                .is_some_and(|last| last.outcome != AttemptOutcome::StructuralNoOp)
+    }
+
+    /// Whether the turn allowance can still admit an attempt in some round.
+    /// Allowance, round, and growth gates depend on the post-compression
+    /// request, so this is a necessary condition: false guarantees
+    /// [`Self::decide`] rejects every later request in this turn.
+    pub(super) fn may_attempt(&self) -> bool {
+        !self.attempt_allowance_exhausted()
+    }
+
     pub(super) fn decide(
         &self,
         exceeds_input_allowance: bool,
@@ -100,12 +116,7 @@ impl LlmSummaryBudget {
     ) -> LlmSummaryDecision {
         let reason = if !exceeds_input_allowance {
             LlmSummaryReason::BelowAllowance
-        } else if self.model_calls >= self.policy.max_model_calls
-            || self.attempts >= self.policy.max_attempts
-            || self
-                .last_attempt
-                .is_some_and(|last| last.outcome != AttemptOutcome::StructuralNoOp)
-        {
+        } else if self.attempt_allowance_exhausted() {
             LlmSummaryReason::AttemptLimit
         } else if let Some(last) = self.last_attempt {
             if round.saturating_sub(last.round) < self.policy.min_round_gap {
@@ -148,6 +159,20 @@ impl LlmSummaryBudget {
             gate,
             index: decision.attempt_index,
         })
+    }
+
+    /// Record a gate decision that cannot open an attempt, without reserving
+    /// one or cloning the pre-compression request. Callers that skip snapshotting
+    /// because the gate is already closed use this to preserve the decision log.
+    pub(super) fn record_rejected_decision(&self, gate: LlmSummaryGate<'_>) {
+        let decision = self.decide(
+            gate.request_budget.exceeds_input_allowance(),
+            gate.chars_before,
+            gate.round,
+        );
+        if decision.reason != LlmSummaryReason::Allowed {
+            self.record_decision(&gate, decision, gate.chars_before, None);
+        }
     }
 
     /// A completed structural no-op frees the model allowance, but not its gate
@@ -351,5 +376,24 @@ mod tests {
             budget.decide(true, 400_000, 2).reason,
             LlmSummaryReason::AttemptLimit
         );
+    }
+
+    #[test]
+    fn may_attempt_guards_exhaustion_before_deciding() {
+        let mut budget = LlmSummaryBudget::default();
+        assert!(budget.may_attempt());
+        assert_eq!(
+            budget.decide(false, 300_000, 1).reason,
+            LlmSummaryReason::BelowAllowance
+        );
+
+        let first = budget.begin_attempt(gate(300_000, 1)).unwrap();
+        assert!(!budget.may_attempt());
+        budget.finish_attempt(first, 300_000, false);
+        assert!(budget.may_attempt());
+
+        let second = budget.begin_attempt(gate(320_000, 2)).unwrap();
+        budget.finish_attempt(second, 320_000, false);
+        assert!(!budget.may_attempt());
     }
 }
