@@ -4,9 +4,9 @@ use std::{
     convert::Infallible,
     fmt, fs,
     io::{self, Read},
-    os::unix::fs::DirBuilderExt,
+    os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
     path::PathBuf,
-    process::{Child, Command, ExitStatus, Stdio},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,7 +14,6 @@ use std::{
     time::Duration,
 };
 
-use futures_util::stream;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -26,6 +25,7 @@ use axum::{
     },
     routing::{get, post},
 };
+use futures_util::stream;
 use hyper::service::Service;
 use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, de::DeserializeOwned};
@@ -38,7 +38,10 @@ use uuid::Uuid;
 
 use crate::ai::{
     background,
-    driver::turn_runtime::{SERVE_TITLE_SEED_ENV, SERVE_TITLE_SESSION_ENV},
+    driver::{
+        input::IMAGE_PLACEHOLDER_PREFIX,
+        turn_runtime::{SERVE_TITLE_SEED_ENV, SERVE_TITLE_SESSION_ENV},
+    },
     exe_path::runtime_exe,
     history::{Message, SessionStore, is_runtime_synthetic_user_message},
     model_names,
@@ -60,6 +63,7 @@ const PROMPT: &str =
     "Generate a Conventional Commit message for the staged Git changes in this repository.";
 const MAX_INLINE_DIFF_BYTES: usize = 64 * 1024;
 const INLINE_DIFF_TIMEOUT: Duration = Duration::from_secs(2);
+const CHILD_STDERR_TAIL_BYTES: usize = 4096;
 const INLINE_PROMPT_PREFIX: &str = "Write a Conventional Commit message for the staged Git changes below.\n\n\
 - The staged changes in the diff are the source of truth; do not describe unstaged or untracked work.\n\
 - Return only the message: a concise subject in `type(scope): summary` style (the scope is optional), followed by an optional body separated by a blank line. No code fences, no preamble.\n\
@@ -272,7 +276,7 @@ async fn commit_message_reply(
     .and_then(Result::ok)
     .flatten();
     let (agent, prompt) = match inline_diff {
-        Some(diff) => (AGENT_INLINE, format!("{INLINE_PROMPT_PREFIX}{diff}")),
+        Some(diff) => (AGENT_INLINE, inline_prompt(&diff)),
         None => (AGENT_TOOL, PROMPT.to_owned()),
     };
     Ok(Sse::new(commit_message_stream(agent, &prompt, model, directory))
@@ -503,6 +507,20 @@ async fn generate_commit_message_stream(
     let mut live_fifo = run.fifo.take();
     let done = Arc::new(AtomicBool::new(false));
     let done_guard = SignalDone(Arc::clone(&done));
+    let stderr_reader = run.stderr.take().map(|reader| {
+        let reader_done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let mut tail = Vec::new();
+            let result =
+                super::drain_turn_pipe(reader, &reader_done, FIFO_DRAIN_GRACE, false, |bytes| {
+                    append_stderr_tail(&mut tail, bytes)
+                });
+            if let Err(error) = result {
+                eprintln!("[serve] Could not read commit-message child stderr: {error}");
+            }
+            String::from_utf8_lossy(&tail).into_owned()
+        })
+    });
     let reader_done = Arc::clone(&done);
     let reader_tx = tx.clone();
     let reader = live_fifo
@@ -540,7 +558,19 @@ async fn generate_commit_message_stream(
 
     let status = run.wait(deadline).await;
     done.store(true, Ordering::SeqCst);
+    let stderr_tail = join_stderr_reader(stderr_reader).await;
     if !matches!(&status, Ok(status) if status.success()) {
+        match &status {
+            Ok(status) => eprintln!(
+                "[serve] Commit-message child failed: code={:?} signal={:?} stderr_tail={:?}",
+                status.code(),
+                status.signal(),
+                stderr_tail
+            ),
+            Err(error) => eprintln!(
+                "[serve] Commit-message child wait failed: {error} stderr_tail={stderr_tail:?}"
+            ),
+        }
         drop(done_guard);
         let _ = tokio::task::spawn_blocking(move || drop(run)).await;
         join_reader(reader).await;
@@ -584,6 +614,22 @@ async fn join_reader(reader: Option<std::thread::JoinHandle<()>>) {
         })
         .await;
     }
+}
+
+fn append_stderr_tail(tail: &mut Vec<u8>, bytes: &[u8]) {
+    tail.extend_from_slice(bytes);
+    if tail.len() > CHILD_STDERR_TAIL_BYTES {
+        tail.drain(..tail.len() - CHILD_STDERR_TAIL_BYTES);
+    }
+}
+
+async fn join_stderr_reader(reader: Option<std::thread::JoinHandle<String>>) -> String {
+    if let Some(handle) = reader {
+        return tokio::task::spawn_blocking(move || handle.join().unwrap_or_default())
+            .await
+            .unwrap_or_default();
+    }
+    String::new()
 }
 
 struct SignalDone(Arc<AtomicBool>);
@@ -664,6 +710,26 @@ fn read_inline_diff(directory: &std::path::Path) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Keep the staged diff model-readable without exposing the child's input
+/// directives. Image placeholders are recognized anywhere, while `@` file,
+/// skill, and reply directives only start at these parser boundaries.
+fn inline_prompt(diff: &str) -> String {
+    let diff = diff.replace(IMAGE_PLACEHOLDER_PREFIX, "[\\[image:");
+    let mut escaped = String::with_capacity(diff.len());
+    let mut previous = None;
+    for ch in diff.chars() {
+        let at_boundary = previous.map_or(true, |previous: char| {
+            previous.is_whitespace() || matches!(previous, '(' | '[' | '{' | '"' | '\'')
+        });
+        if ch == '@' && at_boundary {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+        previous = Some(ch);
+    }
+    format!("{INLINE_PROMPT_PREFIX}{escaped}")
+}
+
 struct TemporarySession {
     directory: PathBuf,
     id: String,
@@ -709,6 +775,7 @@ impl Drop for TemporarySession {
 
 struct RunningChild {
     child: Option<Child>,
+    stderr: Option<ChildStderr>,
     session: TemporarySession,
     fifo: Option<super::LiveFifo>,
 }
@@ -797,7 +864,7 @@ fn start_child(
     .env_remove(SERVE_TITLE_SESSION_ENV)
     .stdin(Stdio::null())
     .stdout(Stdio::null())
-    .stderr(Stdio::null());
+    .stderr(Stdio::piped());
     if let Some(fifo) = live_fifo.as_ref() {
         cmd.env(background::SERVE_LIVE_FIFO_ENV, &fifo.path)
             .env(background::SERVE_LIVE_DELTA_ENV, "1");
@@ -805,12 +872,13 @@ fn start_child(
         cmd.env_remove(background::SERVE_LIVE_FIFO_ENV)
             .env_remove(background::SERVE_LIVE_DELTA_ENV);
     }
-    let child = {
+    let mut child = {
         let _fork_guard = crate::fork_guard::lock();
         check_active()?;
         cmd.spawn().map_err(|_| CommitMessageError::SpawnFailed)?
     };
     let run = RunningChild {
+        stderr: child.stderr.take(),
         child: Some(child),
         session,
         fifo: live_fifo,
@@ -922,10 +990,36 @@ mod tests {
 
     #[test]
     fn inline_prompt_embeds_the_staged_diff() {
-        let prompt = format!("{INLINE_PROMPT_PREFIX}diff --git a/a b/a");
+        let prompt = inline_prompt("diff --git a/a b/a");
         assert!(prompt.contains("Conventional Commit"));
         assert!(prompt.contains("Return only the message"));
         assert!(prompt.ends_with("diff --git a/a b/a"));
+    }
+
+    #[test]
+    fn inline_prompt_neutralizes_diff_input_directives() {
+        let diff = "diff --git a/a b/a\n@@ -1 +1 @@\n+[[image:shot.png]] @README.md @skill:review @reply:last\n+email@example.com";
+        assert_eq!(
+            crate::ai::driver::input::inline_image_filenames(diff),
+            vec!["shot.png".to_owned()]
+        );
+        let prompt = inline_prompt(diff);
+        assert!(crate::ai::driver::input::inline_image_filenames(&prompt).is_empty());
+        assert!(!prompt.contains("[[image:shot.png]]"));
+        assert!(prompt.contains(r"[\[image:shot.png]]"));
+        assert!(prompt.contains(r"\@README.md \@skill:review \@reply:last"));
+        // Hunk markers stay readable, and email addresses are not directives.
+        assert!(prompt.contains(r"\@@ -1 +1 \@@"));
+        assert!(prompt.contains("email@example.com"));
+    }
+
+    #[test]
+    fn commit_message_stderr_tail_is_bounded() {
+        let mut tail = Vec::new();
+        append_stderr_tail(&mut tail, b"abc");
+        append_stderr_tail(&mut tail, &b"x".repeat(CHILD_STDERR_TAIL_BYTES));
+        assert_eq!(tail.len(), CHILD_STDERR_TAIL_BYTES);
+        assert!(tail.iter().all(|byte| *byte == b'x'));
     }
 
     #[test]
@@ -993,6 +1087,7 @@ mod tests {
             let pid = child.id() as libc::pid_t;
             let mut run = RunningChild {
                 child: Some(child),
+                stderr: None,
                 session,
                 fifo: None,
             };

@@ -7788,6 +7788,7 @@ const PROMPT_PREVIEW_MARKER = /\[\[image:([^\]\r\n]+)\]\]/g;
 const PROMPT_PREVIEW_TOKEN = /\uE012ASERVEIMG(\d+)\uE013/g;
 const PROMPT_EDITOR_LINK_TAIL = /^\]\((?:https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/;
 const PROMPT_EDITOR_SKIP_TEXT = ".code-block-toolbar,.code-preview-toolbar,.prompt-thumb,script,style";
+const PROMPT_EDITOR_WIDGETS = ".prompt-thumb,img,video,canvas,svg,iframe,object,embed,input";
 const promptPreviewUrls = new WeakMap();
 function promptPreviewImageUrl(image) {
   let url = promptPreviewUrls.get(image);
@@ -7889,6 +7890,10 @@ function promptEditorCollectText(root) {
       return;
     }
     if (node.nodeType === 1) {
+      if (typeof node.matches === "function" && node.matches(PROMPT_EDITOR_WIDGETS)) {
+        pieces.push({ kind: "widget", node });
+        return;
+      }
       if (typeof node.matches === "function" && node.matches(PROMPT_EDITOR_SKIP_TEXT)) return;
       if (String(node.tagName || "").toUpperCase() === "BR") {
         const parent = node.parentNode;
@@ -7913,12 +7918,12 @@ function promptEditorCollectText(root) {
   for (const child of children) {
     const before = pieces.length;
     walk(child);
-    if (pieces.length > before) {
+    if (pieces.slice(before).some((piece) => piece.kind !== "widget")) {
       if (emitted) pieces.splice(before, 0, { kind: "boundary" });
       emitted = true;
     }
   }
-  const entries = [];
+  const entries = [], widgets = [];
   let text = "";
   for (const piece of pieces) {
     const start = text.length;
@@ -7931,6 +7936,8 @@ function promptEditorCollectText(root) {
         endPoint: piece.parent ? { node: piece.parent, offset: piece.index + 1 } : null,
         start, end: start + 1 });
       text += "\n";
+    } else if (piece.kind === "widget") {
+      widgets.push({ node: piece.node, start });
     } else {
       entries.push({ kind: "boundary", start, end: start + 1 });
       text += "\n";
@@ -7945,7 +7952,7 @@ function promptEditorCollectText(root) {
     entry.startPoint = prev ? promptEditorEntryEndPoint(prev) : (next ? promptEditorEntryStartPoint(next) : null);
     entry.endPoint = next ? promptEditorEntryStartPoint(next) : entry.startPoint;
   }
-  return { text, nodes: entries };
+  return { text, nodes: entries, widgets };
 }
 // Align the raw markdown source with the text the rendered view shows: syntax
 // and injected chrome (bullets, toolbars) are skipped so a caret can hop between
@@ -8219,6 +8226,25 @@ function promptEditorLineEnd(value, index) {
   const line = value.indexOf("\n", index);
   return line < 0 ? value.length : line;
 }
+// A visible line-start caret can map past hidden Markdown syntax. Ordinary
+// text belongs after that syntax, but a line break must keep the syntax with
+// the text it decorates. Empty rendered lines do not have a visible line start.
+function promptEditorLineBreakStart(box, value, start, end) {
+  if (start !== end) return start;
+  const lineStart = promptEditorLineStart(value, start);
+  if (lineStart === start) return start;
+  const map = box && box._aserveEditorMap;
+  if (!map || !map.toRendered || typeof map.text !== "string"
+    || start >= map.toRendered.length || lineStart >= map.toRendered.length) return start;
+  const renderedStart = map.toRendered[start];
+  if (renderedStart !== map.toRendered[lineStart]) return start;
+  // Zero-width in the text map does not mean invisible: an embedded widget at
+  // this offset is still visibly before the caret.
+  if ((map.widgets || []).some((widget) => widget.start === renderedStart)) return start;
+  const lineEnd = map.text.indexOf("\n", renderedStart);
+  const renderedLine = map.text.slice(renderedStart, lineEnd < 0 ? map.text.length : lineEnd);
+  return /\S/.test(renderedLine.replace(/\u200B/g, "")) ? lineStart : start;
+}
 // Once a fence opener line is committed by trailing whitespace (` ```python `),
 // typing the first body character must land on the next line instead of
 // extending the info string. Pressing Enter already adds that line break.
@@ -8388,8 +8414,10 @@ function promptEditorApplyEdit(kind, data) {
     }
     case "insertLineBreak":
     case "insertParagraph": {
-      next = value.slice(0, start) + "\n" + value.slice(end);
-      nextStart = nextEnd = start + 1;
+      const breakStart = promptEditorLineBreakStart($("promptedit"), value, start, end);
+      const breakEnd = breakStart === start ? end : breakStart;
+      next = value.slice(0, breakStart) + "\n" + value.slice(breakEnd);
+      nextStart = nextEnd = breakStart + 1;
       eventData = "\n";
       break;
     }
@@ -8487,7 +8515,8 @@ function renderPromptPreview() {
     box._aservePreviewKey = key;
     if (!text) {
       box.textContent = "";
-      box._aserveEditorMap = { root: box, nodes: [], toRendered: new Int32Array(1), toSource: new Int32Array(1) };
+      box._aserveEditorMap = { root: box, nodes: [], widgets: [], text: "",
+        toRendered: new Int32Array(1), toSource: new Int32Array(1) };
     } else {
       // The markdown renderer trims leading and trailing newlines. A zero-width
       // space keeps blank lines visible so Enter moves the caret to a new line.
@@ -8506,7 +8535,8 @@ function renderPromptPreview() {
         && typeof document.createDocumentFragment === "function") replacePromptPreviewTokens(box, shown);
       const collected = promptEditorCollectText(box);
       const aligned = promptEditorAlign(text, collected.text);
-      box._aserveEditorMap = { root: box, nodes: collected.nodes, toRendered: aligned.toRendered, toSource: aligned.toSource };
+      box._aserveEditorMap = { root: box, nodes: collected.nodes, widgets: collected.widgets, text: collected.text,
+        toRendered: aligned.toRendered, toSource: aligned.toSource };
     }
     box._aserveKeepScrollTop = phraseScrollTop;
   }

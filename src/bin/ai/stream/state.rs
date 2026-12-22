@@ -104,6 +104,10 @@ impl StreamProcessingState {
 pub(super) struct StreamFramingState {
     pub(super) decode_error_count: usize,
     pub(super) pending: Vec<u8>,
+    /// Byte offset into `pending` already checked for a newline. Scanning resumes
+    /// here after each chunk so a long line split across many chunks is examined
+    /// once instead of from the start on every read.
+    pub(super) pending_scan_offset: usize,
     pub(super) sse_event_type: Option<String>,
     pub(super) sse_event_data: String,
 }
@@ -113,6 +117,7 @@ impl StreamFramingState {
         Self {
             decode_error_count: 0,
             pending: Vec::with_capacity(4096),
+            pending_scan_offset: 0,
             sse_event_type: None,
             sse_event_data: String::with_capacity(4096),
         }

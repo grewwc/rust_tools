@@ -74,6 +74,103 @@ test("source and rendered text align across markdown syntax and edited runs", ()
   assert.equal(image.toRendered[19], 4);
 });
 
+test("Enter at a rendered line start keeps hidden Markdown prefixes intact", () => {
+  const h = editorHarness();
+  const applyAtRenderedOffset = (source, rendered, offset, type, data) => {
+    const map = h.context.promptEditorAlign(source, rendered);
+    h.prompt.value = source;
+    h.box._aserveEditorMap = { text: rendered, ...map };
+    const caret = map.toSource[offset];
+    h.prompt.setSelectionRange(caret, caret);
+    h.context.promptEditorApplyEdit(type, data);
+  };
+
+  applyAtRenderedOffset("## abc", "abc", 0, "insertLineBreak", null);
+  assert.equal(h.prompt.value, "\n## abc", "Enter before a heading inserts a blank line above it");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [1, 1]);
+
+  applyAtRenderedOffset("intro\n## abc", "intro\nabc", 6, "insertParagraph", null);
+  assert.equal(h.prompt.value, "intro\n\n## abc", "a later heading keeps its line prefix too");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [7, 7]);
+
+  applyAtRenderedOffset("**bold**", "bold", 0, "insertLineBreak", null);
+  assert.equal(h.prompt.value, "\n**bold**", "inline hidden prefixes stay with their text");
+
+  applyAtRenderedOffset("[label](https://example.com)", "label", 0, "insertLineBreak", null);
+  assert.equal(h.prompt.value, "\n[label](https://example.com)", "a line-start link stays intact");
+
+  applyAtRenderedOffset("## abc", "abc", 0, "insertText", "x");
+  assert.equal(h.prompt.value, "## xabc", "ordinary text still goes after the hidden heading prefix");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [4, 4]);
+
+  applyAtRenderedOffset("## abc", "abc", 1, "insertLineBreak", null);
+  assert.equal(h.prompt.value, "## a\nbc", "Enter inside heading text still splits the text");
+  applyAtRenderedOffset("## abc", "abc", 3, "insertLineBreak", null);
+  assert.equal(h.prompt.value, "## abc\n", "Enter at the heading end still appends a line");
+  applyAtRenderedOffset("abc", "abc", 0, "insertLineBreak", null);
+  assert.equal(h.prompt.value, "\nabc", "a plain paragraph keeps the same block-start behavior");
+});
+
+test("Enter after an image-only draft appends a line instead of moving before the image", () => {
+  const image = { filename: "shot.png", data_base64: "YWJj" };
+  const source = "[[image:shot.png]]";
+  const h = editorHarness({ value: source, images: [image] });
+  h.context.renderPromptPreview();
+  const map = h.box._aserveEditorMap;
+  assert.equal(map.nodes.length, 0, "the thumbnail contributes no editable text");
+  const caret = map.toSource[0];
+  assert.equal(caret, source.length, "the only rendered caret maps to the source end");
+  h.prompt.setSelectionRange(caret, caret);
+  h.context.promptEditorApplyEdit("insertLineBreak", null);
+  assert.equal(h.prompt.value, source + "\n");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [source.length + 1, source.length + 1]);
+});
+
+test("Enter after a leading thumbnail stays after the image marker", () => {
+  const h = editorHarness();
+  const source = "[[image:shot.png]] text";
+  const thumb = {
+    nodeType: 1, tagName: "SPAN", className: "prompt-thumb", childNodes: [],
+    matches(selector) {
+      return selector.split(",").map((part) => part.trim()).includes(".prompt-thumb");
+    },
+  };
+  const text = { nodeType: 3, nodeValue: " text", childNodes: [] };
+  const paragraph = { nodeType: 1, tagName: "DIV", className: "p", childNodes: [thumb, text], matches() { return false; } };
+  const root = { nodeType: 1, tagName: "DIV", className: "md", childNodes: [paragraph], matches() { return false; } };
+  thumb.parentNode = text.parentNode = paragraph;
+  paragraph.parentNode = root;
+  const collected = h.context.promptEditorCollectText(root);
+  assert.equal(collected.text, " text");
+  const aligned = h.context.promptEditorAlign(source, collected.text);
+  h.prompt.value = source;
+  h.box._aserveEditorMap = { root, nodes: collected.nodes, widgets: collected.widgets,
+    text: collected.text, ...aligned };
+  const caret = aligned.toSource[0];
+  assert.equal(caret, "[[image:shot.png]]".length);
+  h.prompt.setSelectionRange(caret, caret);
+  h.context.promptEditorApplyEdit("insertLineBreak", null);
+  assert.equal(h.prompt.value, "[[image:shot.png]]\n text");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [caret + 1, caret + 1]);
+});
+
+test("Enter stays at the source end for lines without visible rendered text", () => {
+  const h = editorHarness();
+  const applyAtEnd = (source, rendered) => {
+    const map = h.context.promptEditorAlign(source, rendered);
+    h.prompt.value = source;
+    h.box._aserveEditorMap = { text: rendered, ...map };
+    h.prompt.setSelectionRange(source.length, source.length);
+    h.context.promptEditorApplyEdit("insertParagraph", null);
+    assert.equal(h.prompt.value, source + "\n");
+    assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [source.length + 1, source.length + 1]);
+  };
+
+  applyAtEnd("---", "");
+  applyAtEnd("intro\n---", "intro");
+  applyAtEnd("intro\n   ", "intro");
+});
+
 test("long Markdown links keep line-end typing at the rendered caret", () => {
   const h = editorHarness();
   const url = "https://code.byted.org/xiahaitao/Conciliator/merge_requests/131";
