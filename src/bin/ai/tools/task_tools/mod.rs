@@ -81,4 +81,3 @@ pub(crate) use wait::*;
 #[path = "../task_tools_tests.rs"]
 mod tests;
 
-pub(crate) use dispatch::read_delivered_verification_report;

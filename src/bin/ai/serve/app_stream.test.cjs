@@ -4948,6 +4948,7 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
     loadSkills() { effects.push("skills"); }, loadCommands() { effects.push("commands"); },
     resetTemporarySessionGroups() { effects.push("refresh"); },
     registerAppServiceWorker() {}, wire() {}, invalidateDesktopCompletion() {}, restoreTeamPick() {},
+    stopSessionMetadataStream() {}, restartSessionMetadataStream() {},
     applyChangesInfo() {}, updateAnswerReference() {}, hydrateSessionSkills() {}, note() {},
     fillSelect(sel, entries) { sel.options = [{ value: "" }, ...entries.map(([value]) => ({ value }))]; },
     syncModelTrigger() {}, syncPickTrigger() {}, syncOvrSummary() {},

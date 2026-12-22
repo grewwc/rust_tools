@@ -19675,6 +19675,87 @@ function createSseFramer() {
   };
 }
 
+// BEGIN session metadata events
+// Title invalidations outlive a turn stream. The event carries only an id;
+// `/sessions` remains authoritative, including when a user rename wins a race.
+let sessionMetadataAbort = null, sessionMetadataRetry = null, sessionMetadataEpoch = 0;
+let sessionMetadataRefreshScheduled = false, sessionMetadataRefreshRunning = false;
+let sessionMetadataRefreshAgain = false;
+function sessionMetadataEventRelevant(id) {
+  return typeof id === "string" && !!id && (id === sessionId || !!sessionListItem(id));
+}
+function requestSessionMetadataRefresh() {
+  sessionMetadataRefreshAgain = true;
+  if (sessionMetadataRefreshScheduled || sessionMetadataRefreshRunning) return;
+  sessionMetadataRefreshScheduled = true;
+  Promise.resolve().then(async () => {
+    sessionMetadataRefreshScheduled = false;
+    sessionMetadataRefreshRunning = true;
+    try {
+      while (sessionMetadataRefreshAgain) {
+        sessionMetadataRefreshAgain = false;
+        await loadSessions({ preserveSelection: true });
+      }
+    } catch (_) {
+      // A later event or reconnect retries; ordinary list errors keep the last good rows.
+    } finally {
+      sessionMetadataRefreshRunning = false;
+    }
+  });
+}
+function handleSessionMetadataEvent(kind, payload) {
+  if (kind !== "session_title") return;
+  let id;
+  try { id = JSON.parse(payload).session_id; } catch (_) { return; }
+  if (sessionMetadataEventRelevant(id)) requestSessionMetadataRefresh();
+}
+function stopSessionMetadataStream() {
+  ++sessionMetadataEpoch;
+  if (sessionMetadataAbort) { sessionMetadataAbort.abort(); sessionMetadataAbort = null; }
+  if (sessionMetadataRetry !== null) { clearTimeout(sessionMetadataRetry); sessionMetadataRetry = null; }
+}
+function restartSessionMetadataStream(refresh = false) {
+  stopSessionMetadataStream();
+  if (!booted || !canRetryNetworkReads()) return;
+  void runSessionMetadataStream(sessionMetadataEpoch, currentSessionConnection(), refresh);
+}
+async function runSessionMetadataStream(epoch, connection, refresh) {
+  const controller = new AbortController();
+  sessionMetadataAbort = controller;
+  let terminal = false;
+  try {
+    const response = await api("/session-metadata/events", { signal: controller.signal, cache: "no-store" });
+    if (epoch !== sessionMetadataEpoch || connection !== currentSessionConnection()) return;
+    // A reconnect has no replay cursor, so compensate for anything missed while down.
+    if (refresh) requestSessionMetadataRefresh();
+    const reader = response.body?.getReader?.();
+    if (!reader) return;
+    const framer = createSseFramer();
+    while (epoch === sessionMetadataEpoch && connection === currentSessionConnection()) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      framer.push(value);
+      for (let block; (block = framer.next()) !== null;) {
+        const { kind, payload } = parseBlock(block);
+        handleSessionMetadataEvent(kind, payload);
+      }
+    }
+  } catch (error) {
+    // Older daemons and bad credentials need a configuration/lifecycle change, not a tight retry.
+    terminal = error?.status === 401 || error?.status === 404;
+  } finally {
+    if (epoch !== sessionMetadataEpoch) return;
+    sessionMetadataAbort = null;
+    if (!terminal && booted && canRetryNetworkReads() && connection === currentSessionConnection()) {
+      sessionMetadataRetry = setTimeout(() => {
+        sessionMetadataRetry = null;
+        restartSessionMetadataStream(true);
+      }, 2000);
+    }
+  }
+}
+// END session metadata events
+
 // `/cd` changes the session's working directory on the server, not the turn
 // child's: a child that ran it exits and takes the change with it, so the next
 // turn is back in the old directory. Mobile answers the command locally
@@ -20969,6 +21050,7 @@ function wire() {
   // BEGIN history resume events
   const networkChanged = () => {
     pollConfirm.invalidate();
+    restartSessionMetadataStream(true);
     if (!canRetryNetworkReads()) {
       clearInfoRetry();
       clearPickConfigRetry();
@@ -20983,7 +21065,13 @@ function wire() {
   };
   document.addEventListener("visibilitychange", networkChanged);
   // A visible bfcache restore can fire without a visibility change.
-  window.addEventListener("pageshow", () => { if (canRetryNetworkReads()) void resumeSync(); });
+  window.addEventListener("pageshow", () => {
+    if (canRetryNetworkReads()) {
+      restartSessionMetadataStream(true);
+      void resumeSync();
+    }
+  });
+  window.addEventListener("pagehide", stopSessionMetadataStream);
   window.addEventListener("online", networkChanged);
   window.addEventListener("offline", () => {
     networkChanged();
@@ -21566,6 +21654,7 @@ function startRenderDiagnostics() {
   setInterval(paint, 5000);
 }
 async function boot() {
+  stopSessionMetadataStream();
   registerAppServiceWorker();
   wire();
   invalidateDesktopCompletion();
@@ -21584,6 +21673,7 @@ async function boot() {
   }
   if (!current()) return;
   booted = true;
+  restartSessionMetadataStream();
   // /info is the retry probe when initial health is unknown. The session's
   // own reads can still succeed without waiting for metadata to arrive.
   await resumeSync();

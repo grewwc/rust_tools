@@ -790,7 +790,7 @@ fn traecli_model_attribution_agrees_across_spawn_status_and_delivery() {
                 let reason = format!("model_reason=backend model '{backend_model}'");
                 assert_eq!(delivered.matches(&reason).count(), 2);
                 assert!(!delivered.contains("model_reason=explicit model override"));
-                let evidence = crate::ai::history::read_task_spawn_audit(
+                let evidence = crate::ai::history::read_unintegrated_task_evidence(
                     &app.config.history_file,
                     &app.session_id,
                 )

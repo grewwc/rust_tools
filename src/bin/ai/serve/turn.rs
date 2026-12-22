@@ -33,6 +33,7 @@ pub(crate) fn spawn_session_title_task(
     session_id: String,
     model: Option<String>,
     title_seed: SessionTitleSeed,
+    events: Arc<SessionEventBus>,
 ) {
     if title_seed == SessionTitleSeed::Disabled {
         return;
@@ -44,14 +45,49 @@ pub(crate) fn spawn_session_title_task(
         .map(|model| super::models::determine_model(&model))
         .unwrap_or_else(default_turn_model);
     tokio::task::spawn(async move {
-        crate::ai::driver::turn_runtime::generate_session_title_outside_turn(
+        let written = crate::ai::driver::turn_runtime::generate_session_title_outside_turn(
             history_file.as_path(),
             &session_id,
             &model,
             &title_seed,
         )
         .await;
+        publish_session_title_result(&events, &session_id, written);
     });
+}
+
+pub(super) fn publish_session_title_result(
+    events: &SessionEventBus,
+    session_id: &str,
+    written: bool,
+) {
+    if written {
+        events.publish_session_title(session_id);
+    }
+}
+
+/// Follow session metadata invalidations independently of any turn stream.
+/// Lagging or disconnected clients recover by re-reading `/sessions` on reconnect.
+#[cfg(feature = "serve")]
+pub(crate) async fn stream_session_metadata(
+    State(state): State<ServeState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(e) = check_auth(&state, &headers) {
+        return e.into_response();
+    }
+    let events = state.events.subscribe_session_metadata();
+    let stream = stream::unfold(events, |mut events| async move {
+        let session_id = events.recv().await.ok()?;
+        let data = serde_json::json!({"session_id": session_id}).to_string();
+        Some((
+            Ok::<_, std::convert::Infallible>(ServeSse::new("session_title", data).into_event()),
+            events,
+        ))
+    });
+    Sse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::default())
+        .into_response()
 }
 
 /// Ask the in-flight turn child for `session_id` to stop early by delivering

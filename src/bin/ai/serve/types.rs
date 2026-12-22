@@ -11,7 +11,7 @@ use std::path::PathBuf;
 #[cfg(feature = "serve")]
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "serve")]
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 pub(crate) const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
@@ -161,11 +161,21 @@ pub(crate) struct EventRecord {
     pub(crate) data: String,
 }
 
-/// Bounded per-session event log shared by the turn pump and reconnecting pages.
+/// Bounded per-session event logs plus metadata invalidations that outlive one turn.
 #[cfg(feature = "serve")]
-#[derive(Default)]
 pub(crate) struct SessionEventBus {
     logs: std::sync::Mutex<HashMap<String, Arc<SessionEventLog>>>,
+    metadata: broadcast::Sender<String>,
+}
+
+#[cfg(feature = "serve")]
+impl Default for SessionEventBus {
+    fn default() -> Self {
+        Self {
+            logs: Default::default(),
+            metadata: broadcast::channel(64).0,
+        }
+    }
 }
 
 #[cfg(feature = "serve")]
@@ -282,6 +292,16 @@ impl Serialize for ReplayPayload<'_> {
 
 #[cfg(feature = "serve")]
 impl SessionEventBus {
+    /// Invalidate a session title after its durable metadata commit. Receivers
+    /// re-read `/sessions`; the event deliberately carries no title text.
+    pub(crate) fn publish_session_title(&self, session: &str) {
+        let _ = self.metadata.send(session.to_string());
+    }
+
+    pub(crate) fn subscribe_session_metadata(&self) -> broadcast::Receiver<String> {
+        self.metadata.subscribe()
+    }
+
     /// Start a fresh log for a turn, replacing any previous finished log.
     pub(crate) fn begin(&self, session: &str) -> Arc<SessionEventLog> {
         let log = Arc::new(SessionEventLog::default());

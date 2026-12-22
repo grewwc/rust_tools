@@ -1566,6 +1566,7 @@ mod optimization_gate_tests {
 }
 
 /// Read-only verification access for on-demand runtime navigation hints.
+#[cfg(test)]
 pub(crate) fn read_delivered_verification_report(
     history_file: &std::path::Path,
     session_id: &str,

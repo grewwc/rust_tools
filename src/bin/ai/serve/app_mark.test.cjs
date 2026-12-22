@@ -228,6 +228,7 @@ function harness({ phone = false, sid = "open-session", items = sessions(), cach
   vm.runInContext(between("function renderSessionBar()", "// History is append-only"), context);
   if (!realNavigation) vm.runInContext(between("function executionBase()", "function executionState("), context);
   vm.runInContext(between("let switchPollTimer = null;", "// Rebuild a compact progress card"), context);
+  vm.runInContext(between("// BEGIN session metadata events", "// END session metadata events"), context);
   if (realNavigation) {
     Object.assign(context, {
       AbortController,
@@ -1477,4 +1478,92 @@ test("phone More keeps archive and group tools while the desktop-only star filte
   assert.equal(h.elements.sessiongrouptitle.textContent, "New group");
   assert.equal(h.elements.sessiongroupbody.querySelector("input").getAttribute("aria-label"), "Group name");
   assert.equal(h.document.activeElement, h.elements.sessiongroupbody.querySelector("input"));
+});
+
+test("session title metadata refreshes authoritative rows without a turn done", async () => {
+  const rows = sessions();
+  const sessionsGet = () => response(rows, 200, {
+    "x-sessions-total": String(rows.length),
+    "x-sessions-page-size": String(rows.length),
+  });
+  const h = harness({ items: rows, sessionsGet });
+  const listRequests = () => h.requests.filter((request) => request.path === "/sessions");
+  assert.equal(h.elements.sesstitle.textContent, "Open session");
+
+  rows[0].summary = "Generated immediately";
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({
+    session_id: "open-session", summary: "untrusted event title",
+  }));
+  await settle();
+  await settle();
+  assert.equal(listRequests().length, 1);
+  assert.equal(h.elements.sesstitle.textContent, "Generated immediately");
+  assert.match(h.row("open-session").textContent, /Generated immediately/);
+  assert.doesNotMatch(h.row("open-session").textContent, /untrusted event title/);
+
+  h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: "unknown-session" }));
+  await settle();
+  assert.equal(listRequests().length, 1, "an unloaded, unselected session is irrelevant");
+
+  rows[1].summary = "Other session generated";
+  for (let index = 0; index < 3; ++index) {
+    h.context.handleSessionMetadataEvent("session_title", JSON.stringify({ session_id: "target-session" }));
+  }
+  await settle();
+  await settle();
+  assert.equal(listRequests().length, 2, "one refresh coalesces a burst of title events");
+  assert.match(h.row("target-session").textContent, /Other session generated/);
+  assert.equal(h.elements.sesstitle.textContent, "Generated immediately");
+});
+
+test("session metadata stream survives a session switch without lifecycle events", async () => {
+  const rows = sessions();
+  const sessionsGet = () => response(rows, 200, {
+    "x-sessions-total": String(rows.length),
+    "x-sessions-page-size": String(rows.length),
+  });
+  const h = harness({ items: rows, sessionsGet, realNavigation: true });
+  h.context.TextDecoder = TextDecoder;
+  vm.runInContext(between("function parseBlock(raw)", "// BEGIN session metadata events"), h.context);
+
+  const originalFetch = h.context.fetch, reads = [];
+  let streamRequest;
+  const reader = { read: () => { const next = deferred(); reads.push(next); return next.promise; } };
+  h.context.fetch = (url, options = {}) => {
+    if (new URL(url).pathname === "/session-metadata/events") {
+      streamRequest = { url, options };
+      return Promise.resolve({ ok: true, status: 200, body: { getReader: () => reader } });
+    }
+    return originalFetch(url, options);
+  };
+  const ticket = vm.runInContext("({ epoch: sessionMetadataEpoch, connection: currentSessionConnection() })", h.context);
+  const stream = h.context.runSessionMetadataStream(ticket.epoch, ticket.connection, false);
+  try {
+    await settle();
+    assert.equal(reads.length, 1);
+    assert.equal(streamRequest.options.headers.Authorization, "Bearer test-token");
+
+    // The real switch changes only the selected session, not the base/token connection.
+    h.context.switchSession("target-session");
+    const afterSwitch = vm.runInContext("currentSessionConnection()", h.context);
+    assert.equal(afterSwitch, ticket.connection);
+    assert.equal(reads.length, 1, "switching neither closes nor restarts the global stream");
+
+    rows[1].summary = "Generated after switch";
+    reads[0].resolve({
+      done: false,
+      value: new TextEncoder().encode('event: session_title\ndata: {"session_id":"target-session"}\n\n'),
+    });
+    await settle();
+    await settle();
+    assert.equal(h.context.sessionId, "target-session");
+    assert.equal(h.elements.sesstitle.textContent, "Generated after switch");
+    assert.equal(h.requests.filter((request) => request.path === "/sessions").length, 1);
+    assert.equal(reads.length, 2, "the same reader continues after delivering the event");
+  } finally {
+    h.context.stopSessionMetadataStream();
+    if (reads.length) reads.at(-1).resolve({ done: true });
+    await stream;
+  }
+  assert.equal(streamRequest.options.signal.aborted, true);
 });

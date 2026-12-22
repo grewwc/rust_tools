@@ -1701,7 +1701,7 @@ test("separate thinking phases create separate folds", () => {
 });
 
 test("delta blocks defer layout work to the coalesced paint", () => {
-  const start = script.indexOf('const { kind, payload } = parseBlock');
+  const start = script.indexOf('const { kind, payload } = parseBlock(rawBlock);');
   const end = script.indexOf("if (finished) break;", start);
   const blockDispatch = script.slice(start, end);
   const liveView = script.slice(script.indexOf("  // BEGIN live event view"), script.indexOf("  // END live event view"));
@@ -1720,7 +1720,7 @@ test("delta blocks defer layout work to the coalesced paint", () => {
 });
 
 test("progress cannot split an active thinking phase", () => {
-  const start = script.indexOf('const { kind, payload } = parseBlock');
+  const start = script.indexOf('const { kind, payload } = parseBlock(rawBlock);');
   const end = script.indexOf("if (finished) break;", start);
   const blockDispatch = script.slice(start, end);
   const liveView = script.slice(script.indexOf("  // BEGIN live event view"), script.indexOf("  // END live event view"));

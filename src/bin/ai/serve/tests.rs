@@ -168,6 +168,64 @@ fn lifecycle_test_state() -> super::ServeState {
     }
 }
 
+#[tokio::test]
+async fn session_title_notification_requires_a_successful_write() {
+    let events = SessionEventBus::default();
+    let mut receiver = events.subscribe_session_metadata();
+    super::turn::publish_session_title_result(&events, "not-written", false);
+    assert!(receiver.try_recv().is_err());
+
+    super::turn::publish_session_title_result(&events, "written", true);
+    assert_eq!(receiver.recv().await.unwrap(), "written");
+    assert!(receiver.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn session_title_metadata_stream_is_independent_of_turn_events() {
+    let mut state = lifecycle_test_state();
+    state.token = "metadata-test".into();
+    let root = state.history_file.parent().unwrap().to_path_buf();
+    let app = Router::new()
+        .route("/session-metadata/events", get(stream_session_metadata))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listen");
+    let base = format!("http://{}", listener.local_addr().expect("address"));
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let client = reqwest::Client::new();
+    let denied = client
+        .get(format!("{base}/session-metadata/events"))
+        .send()
+        .await
+        .expect("unauthenticated request");
+    assert_eq!(denied.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let mut response = client
+        .get(format!("{base}/session-metadata/events"))
+        .bearer_auth("metadata-test")
+        .send()
+        .await
+        .expect("metadata stream");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    // No turn log or done event exists: this is the post-done title timing.
+    state.events.publish_session_title("title-after-done");
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), response.chunk())
+        .await
+        .expect("metadata event deadline")
+        .expect("metadata chunk")
+        .expect("metadata bytes");
+    let text = String::from_utf8_lossy(&chunk);
+    assert!(text.contains("event: session_title"), "{text}");
+    assert!(
+        text.contains(r#"{"session_id":"title-after-done"}"#),
+        "{text}"
+    );
+
+    server.abort();
+    let _ = std::fs::remove_dir_all(root);
+}
+
 async fn session_groups_response_json(response: Response) -> serde_json::Value {
     let bytes = axum::body::to_bytes(response.into_body(), 65536)
         .await

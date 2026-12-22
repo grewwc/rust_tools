@@ -51,6 +51,34 @@ pub(in crate::ai) struct TaskEvidenceRecord {
     pub(in crate::ai) integration_summary: Option<String>,
 }
 
+/// Spawn-audit metadata without the terminal result payload.
+///
+/// The audit ledger includes the full delivered output per task, which is
+/// unbounded and only needed when the result itself is projected or recovered.
+/// Audit readers that only inspect task metadata must not load it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::ai) struct TaskEvidenceAuditRecord {
+    pub(in crate::ai) task_id: String,
+    pub(in crate::ai) description: String,
+    pub(in crate::ai) agent_name: String,
+    pub(in crate::ai) model: String,
+    pub(in crate::ai) status: String,
+    pub(in crate::ai) summary: String,
+    pub(in crate::ai) delivered_at_unix_ms: i64,
+    pub(in crate::ai) integrated_at_unix_ms: Option<i64>,
+    pub(in crate::ai) disposition: Option<String>,
+    pub(in crate::ai) integration_summary: Option<String>,
+}
+
+/// Pending-delivery counts for the verification reminder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::ai) struct PendingTaskVerificationCounts {
+    /// Delivered but not yet integrated task results.
+    pub(in crate::ai) pending: usize,
+    /// Pending results that are non-completed or carry verification gaps.
+    pub(in crate::ai) task_gaps: usize,
+}
+
 pub(in crate::ai) struct DeliveredTaskEvidence<'a> {
     pub(in crate::ai) task_id: &'a str,
     pub(in crate::ai) description: &'a str,
@@ -527,24 +555,18 @@ pub(in crate::ai) fn record_uncollected_task_terminal_status(
     })
 }
 
-fn read_records_from_connection(
+fn read_unintegrated_records_from_connection(
     connection: &Connection,
-    only_unintegrated: bool,
 ) -> io::Result<Vec<TaskEvidenceRecord>> {
-    let where_clause = if only_unintegrated {
-        // Undelivered spawn placeholders are audit records, not pending evidence.
-        " WHERE integrated_at_unix_ms IS NULL AND delivered_at_unix_ms > 0"
-    } else {
-        ""
-    };
-    let sql = format!(
-        "SELECT task_id, description, agent_name, model, status, payload, summary,
-                delivered_at_unix_ms, integrated_at_unix_ms, disposition, integration_summary
-         FROM task_evidence{where_clause}
-         ORDER BY delivered_at_unix_ms ASC, task_id ASC"
-    );
+    // Undelivered spawn placeholders are audit records, not pending evidence.
     let mut statement = connection
-        .prepare(&sql)
+        .prepare(
+            "SELECT task_id, description, agent_name, model, status, payload, summary,
+                    delivered_at_unix_ms, integrated_at_unix_ms, disposition, integration_summary
+             FROM task_evidence
+             WHERE integrated_at_unix_ms IS NULL AND delivered_at_unix_ms > 0
+             ORDER BY delivered_at_unix_ms ASC, task_id ASC",
+        )
         .map_err(|error| sqlite_error("prepare task evidence query", error))?;
     let rows = statement
         .query_map([], |row| {
@@ -567,20 +589,35 @@ fn read_records_from_connection(
         .map_err(|error| sqlite_error("decode task evidence", error))
 }
 
-fn read_records(
-    history_file: &Path,
-    session_id: &str,
-    only_unintegrated: bool,
-) -> io::Result<Vec<TaskEvidenceRecord>> {
-    // Preserve initialization/quarantine serialization for ledger readers. The delivered
-    // lookup below does not quarantine or validate a partially initialized schema.
-    with_store_lock(history_file, session_id, || {
-        let Some(connection) = open_read_store(history_file, session_id)? else {
-            return Ok(Vec::new());
-        };
-        validate_store_schema(&connection)?;
-        read_records_from_connection(&connection, only_unintegrated)
-    })
+fn read_audit_records_from_connection(
+    connection: &Connection,
+) -> io::Result<Vec<TaskEvidenceAuditRecord>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT task_id, description, agent_name, model, status, summary,
+                    delivered_at_unix_ms, integrated_at_unix_ms, disposition, integration_summary
+             FROM task_evidence
+             ORDER BY delivered_at_unix_ms ASC, task_id ASC",
+        )
+        .map_err(|error| sqlite_error("prepare task evidence audit query", error))?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok(TaskEvidenceAuditRecord {
+                task_id: row.get(0)?,
+                description: row.get(1)?,
+                agent_name: row.get(2)?,
+                model: row.get(3)?,
+                status: row.get(4)?,
+                summary: row.get(5)?,
+                delivered_at_unix_ms: row.get(6)?,
+                integrated_at_unix_ms: row.get(7)?,
+                disposition: row.get(8)?,
+                integration_summary: row.get(9)?,
+            })
+        })
+        .map_err(|error| sqlite_error("query task evidence audit", error))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| sqlite_error("decode task evidence audit", error))
 }
 
 /// Opens only an existing database, without schema writes, checkpoint refresh, or creation.
@@ -605,16 +642,32 @@ pub(in crate::ai) fn read_unintegrated_task_evidence(
     history_file: &Path,
     session_id: &str,
 ) -> io::Result<Vec<TaskEvidenceRecord>> {
-    read_records(history_file, session_id, true)
+    // Preserve initialization/quarantine serialization for ledger readers.
+    with_store_lock(history_file, session_id, || {
+        let Some(connection) = open_read_store(history_file, session_id)? else {
+            return Ok(Vec::new());
+        };
+        validate_store_schema(&connection)?;
+        read_unintegrated_records_from_connection(&connection)
+    })
 }
 
 /// Reads the current session's complete subagent invocation ledger, including delivered
 /// and undelivered records, so `task_audit` can reliably show whether subagents were invoked.
+///
+/// Only audit metadata is projected: the unbounded terminal payload is not loaded.
 pub(in crate::ai) fn read_task_spawn_audit(
     history_file: &Path,
     session_id: &str,
-) -> io::Result<Vec<TaskEvidenceRecord>> {
-    read_records(history_file, session_id, false)
+) -> io::Result<Vec<TaskEvidenceAuditRecord>> {
+    // Preserve initialization/quarantine serialization for ledger readers.
+    with_store_lock(history_file, session_id, || {
+        let Some(connection) = open_read_store(history_file, session_id)? else {
+            return Ok(Vec::new());
+        };
+        validate_store_schema(&connection)?;
+        read_audit_records_from_connection(&connection)
+    })
 }
 
 /// Task ids the durable ledger records as integrated for this session.
@@ -628,11 +681,122 @@ pub(in crate::ai) fn read_integrated_task_ids(
     history_file: &Path,
     session_id: &str,
 ) -> io::Result<rustc_hash::FxHashSet<String>> {
-    Ok(read_records(history_file, session_id, false)?
-        .into_iter()
-        .filter(|record| record.integrated_at_unix_ms.is_some())
-        .map(|record| record.task_id)
-        .collect())
+    // Only the id is needed; avoid projecting every ledger record's unbounded
+    // task payload on each request-projection prune authorization check.
+    with_store_lock(history_file, session_id, || {
+        let Some(connection) = open_read_store(history_file, session_id)? else {
+            return Ok(rustc_hash::FxHashSet::default());
+        };
+        validate_store_schema(&connection)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT task_id FROM task_evidence
+                 WHERE integrated_at_unix_ms IS NOT NULL",
+            )
+            .map_err(|error| sqlite_error("prepare integrated task id query", error))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|error| sqlite_error("query integrated task ids", error))?;
+        rows.collect::<Result<rustc_hash::FxHashSet<_>, _>>()
+            .map_err(|error| sqlite_error("decode integrated task id", error))
+    })
+}
+
+/// Counts pending subagent results and the subset with task verification gaps
+/// for the verification reminder.
+///
+/// Counts delivered-but-unintegrated rows from scalar columns and parses
+/// `report_json` only for completed pending rows, over one read-only snapshot.
+/// Projecting the whole ledger per pending task would instead load every
+/// unbounded terminal payload and open a separate SQLite connection per
+/// completed pending task on every model request.
+pub(in crate::ai) fn read_pending_task_verification_counts(
+    history_file: &Path,
+    session_id: &str,
+) -> io::Result<PendingTaskVerificationCounts> {
+    with_store_lock(history_file, session_id, || {
+        let Some(connection) = open_read_store(history_file, session_id)? else {
+            return Ok(PendingTaskVerificationCounts::default());
+        };
+        validate_store_schema(&connection)?;
+        let (pending, non_completed): (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*),
+                        COALESCE(SUM(CASE WHEN status <> 'completed' THEN 1 ELSE 0 END), 0)
+                 FROM task_evidence
+                 WHERE integrated_at_unix_ms IS NULL AND delivered_at_unix_ms > 0",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|error| sqlite_error("count pending task evidence", error))?;
+        let pending = usize::try_from(pending).unwrap_or(usize::MAX);
+        let non_completed = usize::try_from(non_completed).unwrap_or(usize::MAX);
+        // A report lookup failure degrades to "no verification gap" for that
+        // task; it must not discard the pending count or other tasks' gaps.
+        let completed_gaps = completed_pending_verification_gaps(&connection).unwrap_or(0);
+        Ok(PendingTaskVerificationCounts {
+            pending,
+            task_gaps: non_completed.saturating_add(completed_gaps),
+        })
+    })
+}
+
+fn completed_pending_verification_gaps(connection: &Connection) -> io::Result<usize> {
+    if !has_report_column(connection)? {
+        return Ok(0);
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT task_id, status, report_json FROM task_evidence
+             WHERE integrated_at_unix_ms IS NULL AND delivered_at_unix_ms > 0
+               AND status = 'completed' AND report_json IS NOT NULL",
+        )
+        .map_err(|error| sqlite_error("prepare pending verification query", error))?;
+    let mut rows = statement
+        .query([])
+        .map_err(|error| sqlite_error("query pending task verification", error))?;
+    let mut gaps = 0usize;
+    loop {
+        let row = match rows.next() {
+            Ok(Some(row)) => row,
+            Ok(None) | Err(_) => break,
+        };
+        // Undecodable rows are skipped like the per-task reads, without
+        // dropping later tasks' gaps; only a failed statement step stops.
+        let (Ok(task_id), Ok(status), Ok(report_json)) = (
+            row.get::<_, String>(0),
+            row.get::<_, String>(1),
+            row.get::<_, String>(2),
+        ) else {
+            continue;
+        };
+        if delivered_task_report_has_verification_gaps(&report_json, &task_id, &status) {
+            gaps += 1;
+        }
+    }
+    Ok(gaps)
+}
+
+/// Mirrors the delivered report reader's schema, task-id, and status checks
+/// before asking whether the optional verification metadata declares gaps.
+fn delivered_task_report_has_verification_gaps(
+    report_json: &str,
+    task_id: &str,
+    status: &str,
+) -> bool {
+    let Ok(mut report) = serde_json::from_str::<TaskReport>(report_json) else {
+        return false;
+    };
+    if !report.supported() || report.tasks.len() != 1 {
+        return false;
+    }
+    let task = report.tasks.pop().expect("one report task checked above");
+    if task.task_id.as_deref() != Some(task_id) || status != task.status {
+        return false;
+    }
+    task.verification
+        .as_ref()
+        .is_some_and(|verification| !verification.assessment().gaps.is_empty())
 }
 
 /// Records that the parent has integrated a delivered subagent result.
@@ -1138,7 +1302,7 @@ fn refresh_task_evidence_checkpoint(
     history_file: &Path,
     session_id: &str,
 ) -> io::Result<()> {
-    let records = read_records_from_connection(connection, false)?;
+    let records = read_audit_records_from_connection(connection)?;
     let (_, path) = task_evidence_paths(history_file, session_id);
     let mut markdown = String::from(
         "# Task Evidence Checkpoint\n\n\
@@ -2188,6 +2352,238 @@ mod tests {
                 .unwrap()
                 .contains("task-pending")
         );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    fn verification_task_report(
+        task_id: &str,
+        status: &str,
+        verification: Option<serde_json::Value>,
+    ) -> TaskReportTask {
+        TaskReportTask {
+            task_id: Some(task_id.to_string()),
+            description: "check".to_string(),
+            agent: "build".to_string(),
+            model: "test-model".to_string(),
+            status: status.to_string(),
+            verification: verification.map(|value| {
+                serde_json::from_value::<crate::ai::tools::task_tools::TaskVerificationMetadata>(
+                    value,
+                )
+                .expect("valid verification fixture")
+            }),
+            ..TaskReportTask::default()
+        }
+    }
+
+    #[test]
+    fn pending_task_verification_counts_follow_reminder_rules() {
+        let root = std::env::temp_dir().join(format!(
+            "task-verification-counts-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let history_file = root.join("history.sqlite");
+        let session_id = "task-verification-counts";
+
+        assert_eq!(
+            read_pending_task_verification_counts(&history_file, session_id).unwrap(),
+            PendingTaskVerificationCounts::default()
+        );
+
+        let clean_verification = serde_json::json!({
+            "schema": "ai.task-verification",
+            "version": 1,
+            "task_kind": "implementation",
+            "checks": [{
+                "id": "check",
+                "subject": "parser",
+                "phase": "after",
+                "outcome": "pass",
+                "evidence_locations": ["tests/parser.log"]
+            }]
+        });
+        let gapped_verification = serde_json::json!({
+            "schema": "ai.task-verification",
+            "version": 1,
+            "task_kind": "implementation",
+            "checks": []
+        });
+        let record = |task_id: &str,
+                      status: &str,
+                      payload: &str,
+                      evidence: Option<serde_json::Value>| {
+            record_delivered_task_evidence_with_report(
+                &history_file,
+                session_id,
+                DeliveredTaskEvidence {
+                    task_id,
+                    description: "check",
+                    agent_name: "build",
+                    model: "test-model",
+                    status,
+                    payload,
+                },
+                evidence
+                    .as_ref()
+                    .map(|value| verification_task_report(task_id, status, Some(value.clone())))
+                    .as_ref(),
+            )
+            .unwrap();
+        };
+
+        record_task_spawn_audit(&history_file, session_id, "spawn-only", "spawn", "build", "m")
+            .unwrap();
+        record(
+            "clean",
+            "completed",
+            "[Subagent final answer]\nclean",
+            Some(clean_verification),
+        );
+        record(
+            "gapped",
+            "completed",
+            "[Subagent final answer]\ngapped",
+            Some(gapped_verification.clone()),
+        );
+        record("failed", "failed", "[Subagent final answer]\nfailed", None);
+        record(
+            "integrated",
+            "completed",
+            "[Subagent final answer]\nintegrated",
+            Some(gapped_verification),
+        );
+        assert!(
+            integrate_task_evidence(
+                &history_file,
+                session_id,
+                "integrated",
+                "accepted",
+                "used"
+            )
+            .unwrap()
+        );
+
+        let counts = read_pending_task_verification_counts(&history_file, session_id).unwrap();
+        assert_eq!(counts.pending, 3);
+        assert_eq!(counts.task_gaps, 2);
+
+        let audit = read_task_spawn_audit(&history_file, session_id).unwrap();
+        assert_eq!(audit.len(), 5);
+        let integrated_ids = read_integrated_task_ids(&history_file, session_id).unwrap();
+        assert_eq!(integrated_ids.len(), 1);
+        assert!(integrated_ids.contains("integrated"));
+        let unintegrated = read_unintegrated_task_evidence(&history_file, session_id).unwrap();
+        assert_eq!(unintegrated.len(), 3);
+        assert!(unintegrated.iter().all(|record| record.payload.contains("final answer")));
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_task_verification_counts_tolerate_legacy_schema() {
+        let root = std::env::temp_dir().join(format!(
+            "task-verification-legacy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let history_file = root.join("history.sqlite");
+        let session_id = "task-verification-legacy";
+        let (database, _) = task_evidence_paths(&history_file, session_id);
+        fs::create_dir_all(database.parent().unwrap()).unwrap();
+        {
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute_batch(
+                    "CREATE TABLE task_evidence (
+                        task_id TEXT PRIMARY KEY, description TEXT NOT NULL,
+                        agent_name TEXT NOT NULL, model TEXT NOT NULL, status TEXT NOT NULL,
+                        payload TEXT NOT NULL, summary TEXT NOT NULL,
+                        delivered_at_unix_ms INTEGER NOT NULL, integrated_at_unix_ms INTEGER,
+                        disposition TEXT, integration_summary TEXT);",
+                )
+                .unwrap();
+            connection
+                .execute_batch(
+                    "INSERT INTO task_evidence VALUES
+                        ('legacy-completed', 'check', 'build', 'm', 'completed', 'payload',
+                         'summary', 1, NULL, NULL, NULL),
+                        ('legacy-failed', 'check', 'build', 'm', 'failed', 'payload',
+                         'summary', 1, NULL, NULL, NULL),
+                        ('legacy-spawn', 'spawn', 'build', 'm', 'spawned', '', '',
+                         0, NULL, NULL, NULL);",
+                )
+                .unwrap();
+        }
+
+        let counts = read_pending_task_verification_counts(&history_file, session_id).unwrap();
+        assert_eq!(counts.pending, 2);
+        assert_eq!(counts.task_gaps, 1);
+        assert_eq!(
+            read_task_spawn_audit(&history_file, session_id)
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            read_integrated_task_ids(&history_file, session_id)
+                .unwrap()
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pending_task_verification_counts_skip_undecodable_rows_without_dropping_later_gaps() {
+        let root = std::env::temp_dir().join(format!(
+            "task-verification-malformed-row-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let history_file = root.join("history.sqlite");
+        let session_id = "task-verification-malformed-row";
+        let gapped_verification = serde_json::json!({
+            "schema": "ai.task-verification",
+            "version": 1,
+            "task_kind": "implementation",
+            "checks": []
+        });
+        let record = |task_id: &str| {
+            record_delivered_task_evidence_with_report(
+                &history_file,
+                session_id,
+                DeliveredTaskEvidence {
+                    task_id,
+                    description: "check",
+                    agent_name: "build",
+                    model: "test-model",
+                    status: "completed",
+                    payload: "[Subagent final answer]\nresult",
+                },
+                Some(&verification_task_report(
+                    task_id,
+                    "completed",
+                    Some(gapped_verification.clone()),
+                )),
+            )
+            .unwrap();
+        };
+        record("bad-row");
+        record("gapped-after");
+        // A non-TEXT storage class in report_json fails String decoding for that
+        // row only; the following row's verification gap must still be counted.
+        let (database, _) = task_evidence_paths(&history_file, session_id);
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute(
+                "UPDATE task_evidence SET report_json = ?1 WHERE task_id = 'bad-row'",
+                params![&[0u8][..]],
+            )
+            .unwrap();
+        drop(connection);
+
+        let counts = read_pending_task_verification_counts(&history_file, session_id).unwrap();
+        assert_eq!(counts.pending, 2);
+        assert_eq!(counts.task_gaps, 1);
 
         let _ = fs::remove_dir_all(root);
     }

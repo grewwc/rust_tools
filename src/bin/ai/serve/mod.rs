@@ -258,6 +258,7 @@ async fn post_turn(
         id.clone(),
         title_model.clone(),
         title_seed.clone(),
+        Arc::clone(&state.events),
     );
     let session_id = id.clone();
     let child_title_seed = title_seed.clone();
@@ -305,6 +306,7 @@ async fn post_turn(
         id.clone(),
         title_model,
         title_seed,
+        Arc::clone(&state.events),
     );
     (
         StatusCode::OK,
@@ -536,6 +538,7 @@ async fn post_turn_sse(
             title_session_id.clone(),
             title_model.clone(),
             title_seed.clone(),
+            Arc::clone(&bus),
         );
         let tx = TurnEventSink::new(bus.begin(&bus_session), client_tx);
         let turn_metadata =
@@ -569,7 +572,13 @@ async fn post_turn_sse(
         // for its whole run, in case the parallel attempt failed. No-ops when
         // a title already settled.
         drop(guard);
-        spawn_session_title_task(history_file, title_session_id, title_model, title_seed);
+        spawn_session_title_task(
+            history_file,
+            title_session_id,
+            title_model,
+            title_seed,
+            Arc::clone(&bus),
+        );
     });
     let stream = stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -2395,6 +2404,7 @@ pub(in crate::ai) async fn run_serve(
         .route("/subagent-models", get(subagent_models))
         .route("/sessions", get(list_sessions).post(create_session))
         .route("/session-group-activity", get(list_session_group_activity))
+        .route("/session-metadata/events", get(stream_session_metadata))
         .route(
             "/session-groups",
             get(list_session_groups).post(create_session_group),

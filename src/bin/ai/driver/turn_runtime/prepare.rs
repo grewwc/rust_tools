@@ -899,36 +899,17 @@ fn verification_reminder_text(
 pub(super) fn refresh_verification_reminder(app: &App, messages: &mut Vec<Message>) -> bool {
     use crate::ai::tools::storage::mutation_log;
     let summary = mutation_log::verification_reminder_summary();
-    let pending =
-        crate::ai::history::read_task_spawn_audit(&app.config.history_file, &app.session_id)
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|record| {
-                record.delivered_at_unix_ms > 0 && record.integrated_at_unix_ms.is_none()
-            })
-            .collect::<Vec<_>>();
-    let task_gaps = pending
-        .iter()
-        .filter(|record| {
-            record.status != "completed"
-                || crate::ai::tools::task_tools::read_delivered_verification_report(
-                    &app.config.history_file,
-                    &app.session_id,
-                    &record.task_id,
-                )
-                .ok()
-                .flatten()
-                .and_then(|task| task.verification)
-                // Missing optional metadata is not a verification gap.
-                .is_some_and(|verification| !verification.assessment().gaps.is_empty())
-        })
-        .count();
+    let counts = crate::ai::history::read_pending_task_verification_counts(
+        &app.config.history_file,
+        &app.session_id,
+    )
+    .unwrap_or_default();
     let text = verification_reminder_text(
         summary.revision,
         summary.stale_checks,
         summary.gaps,
-        pending.len(),
-        task_gaps,
+        counts.pending,
+        counts.task_gaps,
         crate::ai::driver::runtime_ctx::is_resume_turn(),
     );
     let previous = messages
