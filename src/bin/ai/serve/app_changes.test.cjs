@@ -70,7 +70,17 @@ function dom() {
           ...child.querySelectorAll(selector),
         ]);
       },
-      focus() { if (!this.closest("[hidden]")) document.activeElement = this; },
+      focus() {
+        if (this.closest("[hidden]") || document.activeElement === this) return;
+        document.activeElement?.blur?.();
+        document.activeElement = this;
+        this.dispatch("focus");
+      },
+      blur() {
+        if (document.activeElement !== this) return;
+        document.activeElement = document.body;
+        this.dispatch("blur");
+      },
       select() { assert.equal(this.tagName, "textarea"); this.focus(); },
       setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
       setPointerCapture(id) { captures.set(id, this); },
@@ -5370,13 +5380,46 @@ async function openCommitPanel(h) {
   assert.equal(toggle.hidden, false);
   h.click("changes-commit-toggle");
   assert.equal(toggle.getAttribute("aria-expanded"), "true");
-  assert.equal(h.document.activeElement, message);
+  if (h.evaluate("isPhoneLayout()")) {
+    assert.notEqual(h.document.activeElement, message);
+    tapCommitMessage(message);
+  } else assert.equal(h.document.activeElement, message);
   return message;
+}
+function tapCommitMessage(message) {
+  message.dispatch("pointerdown", { pointerId: 1, pointerType: "touch", detail: 1 });
+  message.focus();
+  message.dispatch("pointerup", { pointerId: 1, pointerType: "touch", detail: 1 });
+  message.dispatch("click", { detail: 1 });
 }
 function setCommitDraft(message, text) {
   message.value = text;
   message.dispatch("input");
 }
+
+test("Changes commit: phone taps keep the keyboard closed until the message is tapped", async () => {
+  const h = await opened({ phone: true, list: scopedManifest(mainScope, [stagedFile()]) }, commitWriteEnabled);
+  await settle();
+  const toggle = h.$("changes-commit-toggle"), message = h.$("changes-commit-message");
+  toggle.focus();
+  toggle.dispatch("click", { detail: 1 });
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  assert.equal(h.$("changes-commit-panel").hidden, false);
+  assert.equal(h.document.activeElement, toggle, "opening by touch does not summon the soft keyboard");
+  assert.equal(message.readOnly, true, "the phone editor is locked until an explicit tap");
+  message.focus();
+  assert.notEqual(h.document.activeElement, message, "programmatic focus cannot unlock the phone editor");
+  tapCommitMessage(message);
+  assert.equal(h.document.activeElement, message);
+  assert.equal(message.readOnly, false);
+  setCommitDraft(message, "Written after an explicit tap");
+  assert.equal(message.value, "Written after an explicit tap");
+  assert.equal(h.$("changes-commit-submit").disabled, false);
+  h.click("changes-commit-toggle");
+  assert.equal(toggle.getAttribute("aria-expanded"), "false");
+  toggle.dispatch("click", { detail: 0 });
+  assert.equal(h.document.activeElement, toggle, "phone keyboard activation also leaves the editor unfocused");
+});
 
 test("Changes moving: the commit editor and selectable body text do not move the dialog", async () => {
   const h = await opened({ list: scopedManifest(mainScope, [stagedFile()]) }, commitWriteEnabled);
@@ -5638,6 +5681,58 @@ test("Changes commit: errors prefer message, then legacy error, and never displa
     assert.equal(message.value, "Keep draft after error");
     assert.equal(h.calls.filter(({ method }) => method === "POST").length, 1);
   }
+});
+
+test("Changes commit AI: phone generation keeps focus out of the message editor", async () => {
+  const pending = deferred(), list = scopedManifest(mainScope, [stagedFile()]);
+  const h = await opened({ phone: true, list, respond: ({ path }) =>
+    path === commitMessagePath(mainScope) ? pending.promise : undefined }, commitWriteEnabled);
+  await settle();
+  const toggle = h.$("changes-commit-toggle"), generate = h.$("changes-commit-generate"), message = h.$("changes-commit-message");
+  toggle.focus();
+  toggle.dispatch("click", { detail: 1 });
+  generate.focus();
+  generate.dispatch("click", { detail: 1 });
+  assert.equal(h.document.activeElement, generate, "starting generation does not summon the soft keyboard");
+  assert.equal(generate.disabled, true);
+  assert.equal(message.readOnly, true);
+  pending.resolve(reply({ message: "Generated without keyboard", model: "m1" }));
+  await settle();
+  assert.equal(message.value, "Generated without keyboard");
+  assert.notEqual(h.document.activeElement, message, "generation completion does not focus the editor");
+  assert.equal(message.readOnly, true, "completion leaves the phone editor locked");
+  message.focus();
+  assert.notEqual(h.document.activeElement, message, "native or programmatic focus restoration is rejected");
+  tapCommitMessage(message);
+  assert.equal(h.document.activeElement, message);
+  assert.equal(message.readOnly, false);
+  setCommitDraft(message, "Edited after an explicit tap");
+  assert.equal(message.value, "Edited after an explicit tap");
+  assert.equal(h.$("changes-commit-submit").disabled, false);
+  generate.focus();
+  assert.equal(message.readOnly, true, "leaving the editor locks it again");
+});
+
+test("Changes commit AI: phone generation errors keep the editor locked", async () => {
+  const pending = deferred(), list = scopedManifest(mainScope, [stagedFile()]);
+  const h = await opened({ phone: true, list, respond: ({ path }) =>
+    path === commitMessagePath(mainScope) ? pending.promise : undefined }, commitWriteEnabled);
+  await settle();
+  const toggle = h.$("changes-commit-toggle"), generate = h.$("changes-commit-generate"), message = h.$("changes-commit-message");
+  toggle.focus();
+  toggle.dispatch("click", { detail: 1 });
+  generate.focus();
+  generate.dispatch("click", { detail: 1 });
+  assert.equal(message.readOnly, true);
+  pending.resolve(reply({ code: "model_unavailable", error: "no model" }, 503));
+  await settle();
+  assert.match(h.$("changes-commit-status").textContent, /model_unavailable/);
+  assert.equal(message.readOnly, true);
+  message.focus();
+  assert.notEqual(h.document.activeElement, message, "an error cannot restore focus to the phone editor");
+  tapCommitMessage(message);
+  assert.equal(h.document.activeElement, message);
+  assert.equal(message.readOnly, false);
 });
 
 test("Changes commit AI: generated text and model are literal and replacing a draft requires confirmation", async () => {

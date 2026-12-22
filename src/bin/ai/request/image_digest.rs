@@ -196,22 +196,30 @@ pub(crate) fn swap_images_with_digest(
     true
 }
 
-/// Appends the request-only image handling protocol instruction after the
-/// current user message when that message carries an image. The instruction is
+/// Appends the request-only image handling protocol instruction when the
+/// current turn's real user message carries an image. The instruction is
 /// runtime protocol text, not user input, so it travels as its own
 /// runtime-synthetic user message: request normalization keeps it outside the
 /// current-user-input envelope, and [`remove_digest_instruction_message`] drops
 /// it once the image has been swapped for its digest.
-pub(crate) fn push_digest_instruction_message(messages: &mut Vec<Message>) -> bool {
-    let Some(user_message) = messages.last() else {
-        return false;
-    };
-    if !content_has_image(&user_message.content) {
+///
+/// `current_turn_messages` is the canonical list of only this turn's messages:
+/// turns with no new real user message (scheduler resume, generated followup)
+/// have no digest target even when loaded history ends with an older image, so
+/// they receive no instruction. The instruction stays at the tail rather than
+/// being inserted next to the target message: the loaded history slice recorded
+/// by `PersistableContextProjection` must remain contiguous so mid-turn
+/// compaction can still locate and replace it.
+pub(crate) fn push_digest_instruction_message(
+    messages: &mut Vec<Message>,
+    current_turn_messages: &[Message],
+) -> bool {
+    if current_user_image_message_index(messages, current_turn_messages).is_none() {
         return false;
     }
-    messages.push(crate::ai::history::runtime_synthetic_user_message(Value::String(
-        digest_instruction(),
-    )));
+    messages.push(crate::ai::history::runtime_synthetic_user_message(
+        Value::String(digest_instruction()),
+    ));
     true
 }
 
@@ -248,21 +256,33 @@ pub(crate) fn image_message_fingerprint(content: &Value) -> String {
     format!("{:016x}", hasher.finish())
 }
 
-/// Index of the current turn's user message when it carries images — the only message
-/// the digest protocol describes (its instruction and fallback cover just the user's
-/// own attachments). Runtime-synthetic user messages are skipped: a `read_file` image
-/// followup carries a different image, so treating it as the target would pin the
-/// attachment's digest onto that image. An older turn's image is never chosen either;
-/// `None` when the current user message has no image.
-pub(crate) fn current_user_image_message_index(messages: &[Message]) -> Option<usize> {
+fn last_real_user_image_message_index(messages: &[Message]) -> Option<usize> {
     crate::ai::history::last_real_user_index(messages)
         .filter(|&index| content_has_image(&messages[index].content))
 }
 
+/// Index of the current turn's real user message in `messages` when it carries
+/// images — the only message the digest protocol describes (its instruction and
+/// fallback cover just the user's own attachments). `current_turn_messages`
+/// must contain only this turn's canonical messages: when the turn has no new
+/// real user message (scheduler resume, generated audit followup), the last real
+/// user message in `messages` belongs to loaded history and must not become the
+/// target. Runtime-synthetic user messages are skipped: a `read_file` image
+/// followup carries a different image, so treating it as the target would pin
+/// the attachment's digest onto that image. `None` when the current turn has no
+/// image-bearing real user message.
+pub(crate) fn current_user_image_message_index(
+    messages: &[Message],
+    current_turn_messages: &[Message],
+) -> Option<usize> {
+    last_real_user_image_message_index(current_turn_messages)?;
+    last_real_user_image_message_index(messages)
+}
+
 /// Cross-turn image digest: the fingerprint of the current turn's image-bearing user
-/// message (see [`current_user_image_message_index`]), the key its digest is persisted under.
+/// message (from current-turn messages only), the key its digest is persisted under.
 pub(crate) fn last_image_user_message_fingerprint(messages: &[Message]) -> Option<String> {
-    current_user_image_message_index(messages)
+    last_real_user_image_message_index(messages)
         .map(|index| image_message_fingerprint(&messages[index].content))
 }
 
@@ -649,7 +669,11 @@ mod tests {
             json!({ "type": "text", "text": "看图" }),
             image,
         ]))];
-        assert!(push_digest_instruction_message(&mut messages));
+        let current_turn = messages.clone();
+        assert!(push_digest_instruction_message(
+            &mut messages,
+            &current_turn
+        ));
         // The user message itself is untouched; the instruction is synthetic.
         assert_eq!(messages[0].content.as_array().map(Vec::len), Some(2));
         assert!(crate::ai::history::is_runtime_synthetic_user_message(&messages[1]));
@@ -657,7 +681,11 @@ mod tests {
 
         // A text-only turn gets no instruction.
         let mut text_only = vec![user(Value::String("看图".to_string()))];
-        assert!(!push_digest_instruction_message(&mut text_only));
+        let current_turn = text_only.clone();
+        assert!(!push_digest_instruction_message(
+            &mut text_only,
+            &current_turn
+        ));
         assert_eq!(text_only.len(), 1);
 
         // The swap drops the image; the instruction message goes with it.
@@ -758,7 +786,7 @@ mod tests {
             test_msg("assistant", Value::String("reading".into())),
             crate::ai::history::runtime_synthetic_user_message(screenshot),
         ];
-        assert_eq!(current_user_image_message_index(&msgs), Some(0));
+        assert_eq!(current_user_image_message_index(&msgs, &msgs), Some(0));
         assert_eq!(
             last_image_user_message_fingerprint(&msgs).as_deref(),
             Some(image_message_fingerprint(&attachment).as_str())
@@ -775,8 +803,66 @@ mod tests {
                 "describe",
             )),
         ];
-        assert_eq!(current_user_image_message_index(&msgs), None);
+        assert_eq!(current_user_image_message_index(&msgs, &msgs), None);
         assert_eq!(last_image_user_message_fingerprint(&msgs), None);
+    }
+
+    #[test]
+    fn digest_instruction_targets_current_user_message_not_trailing_runtime_messages() {
+        let attachment = image_content("data:image/png;base64,AAAA", "q");
+        let followup = crate::ai::history::runtime_synthetic_user_message(Value::String(
+            "forced followup".to_string(),
+        ));
+        let notice = Message::scheduler_notice(Value::String("wake notice".to_string()));
+        let mut msgs = vec![
+            test_msg("user", attachment),
+            followup.clone(),
+            notice.clone(),
+        ];
+        let current_turn = msgs.clone();
+        assert!(push_digest_instruction_message(&mut msgs, &current_turn));
+        assert_eq!(msgs.len(), 4);
+        assert!(crate::ai::history::is_runtime_synthetic_user_message(
+            &msgs[3]
+        ));
+        assert_eq!(msgs[3].content, Value::String(digest_instruction()));
+        assert_eq!(msgs[1], followup);
+        assert_eq!(msgs[2], notice);
+
+        // The trailing synthetic image followup carries a different image;
+        // a text-only current real user message must not receive the protocol.
+        let mut msgs = vec![
+            test_msg("user", Value::String("explain the screenshot".to_string())),
+            crate::ai::history::runtime_synthetic_user_message(image_content(
+                "data:image/png;base64,BBBB",
+                "describe",
+            )),
+        ];
+        let current_turn = msgs.clone();
+        assert!(!push_digest_instruction_message(&mut msgs, &current_turn));
+        assert_eq!(msgs.len(), 2);
+
+        // A turn with no new real user message (scheduler resume / generated
+        // followup) must not target an older history image.
+        let mut history = vec![
+            test_msg(
+                "user",
+                image_content("data:image/png;base64,DDDD", "old prompt"),
+            ),
+            test_msg("assistant", Value::String("old answer".to_string())),
+        ];
+        let current_turn = vec![Message::scheduler_notice(Value::String(
+            "wake notice".to_string(),
+        ))];
+        assert_eq!(
+            current_user_image_message_index(&history, &current_turn),
+            None
+        );
+        assert!(!push_digest_instruction_message(
+            &mut history,
+            &current_turn
+        ));
+        assert_eq!(history.len(), 2);
     }
 
     #[test]

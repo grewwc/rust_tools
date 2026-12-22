@@ -3060,7 +3060,9 @@ async fn run_turn_body_round(
             // using them on either of those would mismatch. What we swap out here is this
             // turn's original attachment — replayed every round in the request projection
             // and exactly the digest target.
-            if let Some(idx) = crate::ai::request::current_user_image_message_index(&messages) {
+            if let Some(idx) =
+                crate::ai::request::current_user_image_message_index(&messages, &turn_messages)
+            {
                 let image_paths = app.attached_image_files.clone();
                 let digest = match pending_digest_source
                     .as_deref()

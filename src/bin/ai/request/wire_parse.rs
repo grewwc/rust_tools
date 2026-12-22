@@ -41,9 +41,8 @@ pub(in crate::ai) enum ParsedStreamPayload {
     /// `content_part.added` (output_text type) carries the complete text that currently
     /// exists in that part, overlapping with the incremental `output_text.delta`. This is
     /// a multi-path protocol re-delivery rather than new model content. It is still parsed
-    /// in delta form (think_demux splitting, etc. still apply), but the stream layer
-    /// additionally deduplicates content against the unseen suffix to avoid rendering the
-    /// body twice across event paths.
+    /// in delta form, but the stream layer additionally deduplicates content against
+    /// the unseen suffix to avoid rendering the body twice across event paths.
     ReplayedChunk(StreamChunk),
     SnapshotChunk(StreamChunk),
     /// A `reasoning` output item of the Responses protocol, opened or finished. `item` carries the

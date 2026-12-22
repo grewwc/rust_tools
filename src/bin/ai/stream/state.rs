@@ -17,7 +17,6 @@ use super::{
         AnthropicXmlToolCallStreamer, BareXmlToolCallStreamer, HermesXmlToolCallStreamer,
         InternalToolCallStreamer, StreamSplitter,
     },
-    think_demux::ContentThinkDemuxer,
     wire_log::StreamWireLog,
 };
 
@@ -540,11 +539,10 @@ pub(super) struct StreamContentState {
     /// nor index) onto that same tool call.
     pub(super) last_indexless_tool_call_key: Option<usize>,
     pub(super) assistant_text: String,
-    /// Raw text already consumed on the content channel (prior to think demux).
-    /// Responses-compatible gateways re-send parts already streamed via
-    /// `output_text.delta` through `content_part.added` in full; dedupe by raw
-    /// content here so a complete `thinking...` response body is not appended
-    /// again as new text once demux is closed.
+    /// Raw text already consumed on the content channel. Responses-compatible
+    /// gateways re-send parts already streamed via `output_text.delta` through
+    /// `content_part.added` in full; dedupe by raw content so only unseen suffixes
+    /// are appended to the visible body.
     pub(super) content_replay_text: String,
     pub(super) hidden_meta: String,
     /// Raw `reasoning_content` returned by the model (without the display-only
@@ -584,10 +582,6 @@ pub(super) struct StreamContentState {
     pub(super) bare_xml_tool_call_streamer: BareXmlToolCallStreamer,
     /// Stateful namespace marker normalizer: reassembles a truncated `<｜｜DSML｜｜…>` across chunks.
     pub(super) inline_markup_normalizer: InlineMarkupNormalizer,
-    /// Splits reasoning chains inlined in the content channel (pre-filled `<think>` template) back out into reasoning using a dangling `</think>`.
-    /// Pass-through by default (zero impact on models that are not armed); armed only in `stream_response` for models declaring
-    /// `reasoning_in_content`.
-    pub(super) content_think_demuxer: ContentThinkDemuxer,
 }
 
 /// Project the raw server snapshot to the visible form the client assembled:
@@ -670,7 +664,6 @@ impl StreamContentState {
             anthropic_tool_call_streamer: AnthropicXmlToolCallStreamer::new(),
             bare_xml_tool_call_streamer: BareXmlToolCallStreamer::new(),
             inline_markup_normalizer: InlineMarkupNormalizer::new(),
-            content_think_demuxer: ContentThinkDemuxer::new(),
         }
     }
 

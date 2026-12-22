@@ -112,7 +112,6 @@ impl Drop for SavedColumns {
 mod cancelled_stream;
 mod closing_marker;
 mod degenerate;
-mod demuxer;
 mod fold_display;
 mod golden_wire;
 mod inline_recovery;
@@ -120,6 +119,7 @@ mod interrupt;
 mod metrics;
 mod payload_processing;
 mod snapshot_done;
+mod stream_payload;
 mod stream_response;
 mod terminal_dedupe;
 mod thinking_fold;

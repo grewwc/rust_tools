@@ -7,7 +7,6 @@ mod runtime;
 pub(crate) mod side_note_input;
 mod splitter;
 mod state;
-mod think_demux;
 mod wire_log;
 
 const CONTEXT_CHECKPOINT_OPEN: &str = "<context_checkpoint>";

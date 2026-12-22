@@ -225,15 +225,6 @@ pub struct ModelDef {
     /// unrelated models neither accumulate nor leak hidden reasoning text.
     #[serde(default)]
     pub reasoning_content_replay: bool,
-    /// Optional: whether the model's reasoning chain is inlined in the `content` channel instead of a separate
-    /// `reasoning_content` field. A few reasoner gateways (observed on volcano ark `/coding`
-    /// endpoints with deepseek-v4 / glm models) use a "pre-filled `<think>`" chat template: the reasoning text
-    /// is written directly into `content` and the whole block ends with a lone dangling `</think>`, never producing
-    /// `reasoning_content`. When enabled, the streaming layer uses `</think>` in the content channel to split the leaked
-    /// reasoning chain back into reasoning, keeping the chain of thought out of the visible body (otherwise the "final
-    /// answer is printed twice"). Off by default: undeclared model behavior is completely unchanged.
-    #[serde(default)]
-    pub reasoning_in_content: bool,
     /// Subagent model preference (higher wins). Primary selection first favors
     /// candidates that satisfy the target quality tier.
     /// Defaults to 0; users can override it in ~/.config/rust_tools/models/ (or the legacy single-file

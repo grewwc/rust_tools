@@ -248,15 +248,6 @@ pub(super) fn supports_answer_reasoning_replay(model: &str) -> bool {
     reasoning_replay_policy(model, &endpoint).answer_replay_with_thinking_and_tools
 }
 
-/// Whether this model inlines its reasoning chain in the `content` channel
-/// (prefilled `<think>` template), requiring the streaming layer to split leaked
-/// reasoning back out via a dangling `</think>`. Off by default.
-pub(super) fn reasoning_in_content_enabled(model: &str) -> bool {
-    model_def(model)
-        .map(|m| m.reasoning_in_content)
-        .unwrap_or(false)
-}
-
 /// Per-model silence allowance for the response stream, declared as `stream_silence_timeout_secs`
 /// in the model registry. `None` keeps the runtime's calibrated default; a declared value widens the
 /// window for silence with no provider-declared work in progress, which some gateways hide long

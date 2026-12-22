@@ -27,20 +27,6 @@ fn cancelled_stream_result_finalizes_active_thinking_fold() {
 }
 
 #[test]
-fn cancelled_stream_result_flushes_unclassified_content_reasoner_tail() {
-    let mut state = StreamProcessingState::new();
-    state.content.content_think_demuxer.arm();
-    let (reasoning, content) = state.content.content_think_demuxer.push("unfinished reply");
-    assert!(reasoning.is_empty());
-    assert!(content.is_empty());
-
-    let result = cancelled_stream_result(&mut state);
-
-    assert_eq!(result.assistant_text, "unfinished reply");
-    assert!(result.reasoning_text.is_empty());
-}
-
-#[test]
 fn cancelled_stream_result_finalizes_active_subagent_fold() {
     let mut state = StreamProcessingState::new();
     {

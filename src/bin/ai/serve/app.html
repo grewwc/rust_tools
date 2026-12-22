@@ -4606,16 +4606,21 @@ function syncChangesCommitPanel(view) {
   toggle.hidden = !available;
   toggle.setAttribute("aria-expanded", String(open));
   panel.hidden = !open;
-  if (!open) return;
-  const committing = changesCommitRequest?.panel === state;
+  if (!open) {
+    if (state) state.phoneEditing = false;
+    return;
+  }
+  const committing = changesCommitRequest?.panel === state, phone = isPhoneLayout();
   const busy = !!(changesCommitRequest || changesStageBusy || state.generation), ready = !!view.list && !busy;
   const summary = $("changes-staged-summary"), text = stagedChangesSummary(view);
   if (summary.textContent !== text) summary.textContent = text;
   const conflicted = view.conflictCount > 0;
   $("changes-commit-conflict-note").hidden = !conflicted;
-  textarea.readOnly = committing;
+  textarea.readOnly = committing || (phone && !state.phoneEditing);
   const submitDisabled = !ready || conflicted || !textarea.value.trim();
-  if ((!ready && document.activeElement === generate) || (submitDisabled && document.activeElement === submit)) textarea.focus();
+  // Moving focus from a disabled action must not summon the phone keyboard.
+  if (!phone &&
+      ((!ready && document.activeElement === generate) || (submitDisabled && document.activeElement === submit))) textarea.focus();
   generate.disabled = !ready;
   submit.disabled = submitDisabled;
   submit.textContent = state.armed ? "确认提交？" : "提交";
@@ -4637,7 +4642,7 @@ function resetChangesCommitPanel(view) {
   changesText("changes-commit-result", "");
   syncChangesCommitPanel(view);
 }
-function toggleChangesCommitPanel(view) {
+function toggleChangesCommitPanel(view, focusMessage = true) {
   if (!currentChangesView(view) || !changesCommitPanelAvailable(view)) return;
   const panel = view.commitPanel ??= { open: false };
   panel.open = !panel.open;
@@ -4645,7 +4650,7 @@ function toggleChangesCommitPanel(view) {
   syncChangesCommitPanel(view);
   if (panel.open) {
     changesText("changes-commit-result", "");
-    $("changes-commit-message").focus();
+    if (focusMessage && !isPhoneLayout()) $("changes-commit-message").focus();
   } else $("changes-commit-toggle").focus({ preventScroll: true });
 }
 function currentChangesCommitPanel(view, panel, scope) {
@@ -5827,7 +5832,10 @@ function wireChanges() {
     if (view?.dir && !$("changes-up").hidden) return selectChangesDirectory(view, view.dir.split("/").slice(0, -1).join("/"));
   };
   $("changes-close").onclick = $("changes-scrim").onclick = () => closeChanges();
-  $("changes-commit-toggle").onclick = () => toggleChangesCommitPanel(changesView);
+  $("changes-commit-toggle").onclick = (event) => {
+    // Keep the phone keyboard closed until the user taps the commit message.
+    toggleChangesCommitPanel(changesView, event.detail === 0 || !isPhoneLayout());
+  };
   $("changes-commit-generate").onclick = () => generateChangesCommitMessage(changesView);
   $("changes-commit-submit").onclick = () => submitChangesCommit(changesView);
   for (const [side, { section }] of changesStageGroups) {
@@ -5845,6 +5853,22 @@ function wireChanges() {
     $("changes-" + section + "-toggle").onclick = () => toggleChangesGroup(side);
   }
   const textarea = $("changes-commit-message");
+  textarea.onpointerdown = () => {
+    const view = changesView, state = view?.commitPanel;
+    if (!state || !isPhoneLayout() || changesCommitRequest?.panel === state) return;
+    // Unlock before the browser's default focus so only an explicit tap opens the IME.
+    state.phoneEditing = true;
+    textarea.readOnly = false;
+  };
+  textarea.onfocus = () => {
+    // A disabled action or native WebView focus restoration must not open the phone IME.
+    if (isPhoneLayout() && textarea.readOnly) textarea.blur();
+  };
+  textarea.onblur = () => {
+    const state = changesView?.commitPanel;
+    if (state) state.phoneEditing = false;
+    if (isPhoneLayout()) textarea.readOnly = true;
+  };
   textarea.oninput = () => {
     const view = changesView, state = view?.commitPanel;
     if (!state) return;

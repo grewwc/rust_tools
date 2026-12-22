@@ -11,7 +11,7 @@ use crate::ai::{
     driver::{print::sanitize_for_terminal, runtime_ctx},
     models,
     provider::{self, ProviderAdapter},
-    request::{StreamChunk, merge_reasoning_fragments},
+    request::StreamChunk,
     theme::{self, RESET},
     types::{App, StreamOutcome, StreamResult, take_stream_cancelled},
 };
@@ -279,12 +279,6 @@ pub(super) async fn stream_response(
             candidate: candidate.to_string(),
             buffered_terminal_output: String::new(),
         });
-    // Reasoners with a prefilled `thinking` template inline their chain in the content channel and only close with a dangling
-    // `response`, never producing reasoning_content. Arm the splitter for such models to pull leaked
-    // reasoning back into reasoning, so the chain is not dumped into visible body together with the final answer.
-    if models::reasoning_in_content_enabled(&app.current_model) {
-        state.content.content_think_demuxer.arm();
-    }
     configure_thinking_fold(&mut state);
     configure_subagent_preview_fold(app, &mut state, &mut markers);
     // A completed answer is provisional until the driver's completion/citation
@@ -606,14 +600,6 @@ fn flush_inline_markup_normalizer_on_cancel(state: &mut StreamProcessingState) {
 fn cancelled_stream_result(state: &mut StreamProcessingState) -> StreamResult {
     state.wire_log.note_cancelled();
     flush_inline_markup_normalizer_on_cancel(state);
-    // A content-channel reasoner can keep all received text inside the demuxer until
-    // it observes its response delimiter. Ctrl+C must not discard that received
-    // prefix merely because the delimiter never arrived.
-    let (residual_reasoning, residual_content) = state.content.content_think_demuxer.flush();
-    state.content.reasoning_text.push_str(&residual_reasoning);
-    state.content.assistant_text.push_str(&residual_content);
-    state.content.count_reasoning_delta(&residual_reasoning);
-
     if runtime_ctx::terminal_output_enabled() {
         let _ = clear_waiting_hint(state);
         if state.render.thinking_fold.active {
@@ -825,18 +811,6 @@ fn finalize_stream_response(
         String::new(),
         true,
     )?;
-
-    // Flush whatever the inline `response` splitter still holds. Still capturing means `response` never arrived:
-    // under withhold the whole buffer safely falls back as **content** (better to degrade to "thinking leaked into body"
-    // than to lose the visible answer). Always empty for models that never arm the splitter.
-    let (residual_reasoning, residual_content) = state.content.content_think_demuxer.flush();
-    if !residual_reasoning.is_empty() {
-        state.content.reasoning_text.push_str(&residual_reasoning);
-        state.content.count_reasoning_delta(&residual_reasoning);
-    }
-    if !residual_content.is_empty() {
-        commit_visible_content(app, current_history, markers, &mut state, residual_content)?;
-    }
 
     if render_terminal {
         // Residue must still go through the dedup/fold/style pipeline; it cannot be written straight to the terminal.
@@ -2059,9 +2033,8 @@ fn process_stream_payload(
     state.content.empty_choice_chunks = 0;
 
     // content_part.added / output_text.done may re-send already-present body overlapping the output_text.delta
-    // increments: compute unseen suffixes from the **raw content-channel text before demux**. Deduping only by
-    // assistant_text fails once demux is closed: a re-sent `reasoning`answer` prefix no longer matches the visible
-    // `answer` body, and reasoning would leak into the body again.
+    // increments: compute unseen suffixes from the raw content-channel text. Tracking the raw replay text keeps
+    // snapshot dedup independent of visible-content processing.
     let mut content_channel_progress = false;
     if let Some(choice) = chunk.choices.first_mut()
         && !choice.delta.content.is_empty()
@@ -2076,33 +2049,6 @@ fn process_stream_payload(
                 .content_replay_text
                 .push_str(&choice.delta.content);
             content_channel_progress = true;
-        }
-    }
-
-    // Prefilled `thinking` template splitting: such reasoners write the chain into the content channel and only close with a dangling
-    // `response`. While capturing, withhold — content is buffered in the splitter and not emitted to any channel
-    // incrementally until `response` arrives, when the whole prefix is attributed at once to delta.reasoning_content (reusing
-    // the existing thinking fold & accumulation paths) and the body stays in content. If `response` never arrives,
-    // flush falls back the whole segment as content safely. Models that never arm it pass through with zero impact. Snapshots (.done)
-    // were deduped above on the raw content channel, so only unseen suffixes enter the stateful splitter and nothing is
-    // double-counted. content_channel_progress refreshes the idle timer, so a long withheld chain is not misjudged as
-    // first-packet/idle timeout.
-    if let Some(choice) = chunk.choices.first_mut()
-        && !choice.delta.content.is_empty()
-        // Passthrough (initial state and after CLOSE_TAG) hands content through
-        // unchanged: skip the demuxer push to avoid its full-chunk to_string copy.
-        && !state.content.content_think_demuxer.is_passthrough()
-    {
-        state.content.mark_reasoning_started();
-        let (reasoning, content) = state
-            .content
-            .content_think_demuxer
-            .push(&choice.delta.content);
-        choice.delta.content = content;
-        if !reasoning.is_empty() {
-            // Consistent with existing semantics: reasoning_content can concatenate with prior reasoning fragments.
-            choice.delta.reasoning_content =
-                merge_reasoning_fragments(&choice.delta.reasoning_content, &reasoning);
         }
     }
 

@@ -4,8 +4,7 @@ use super::{
     default_model, default_reasoning_effort, determine_model, determine_vl_model, enable_thinking,
     endpoint_for_model, endpoint_supports_anonymous_auth, initial_model, max_output_tokens,
     merge_agent_tier_with_difficulty, model_adapter, model_platform_label, model_quality_tier,
-    parse_disabled_model_tokens, reasoning_in_content_enabled, request_model_name,
-    request_protocol_dialect,
+    parse_disabled_model_tokens, request_model_name, request_protocol_dialect,
 };
 use crate::ai::agents::{AgentManifest, AgentMode, AgentModelTier};
 use crate::ai::cli::ParsedCli;
@@ -576,28 +575,6 @@ fn legacy_hy4_flash_free_aliases_resolve_to_their_entry() {
             determine_model(identifier),
             super::model_names::model_handle(def),
             "the legacy identifier {identifier} must resolve exactly instead of fuzzy-matching another model"
-        );
-    }
-}
-
-#[test]
-fn volcano_models_keep_dedicated_reasoning_channel() {
-    // Volcengine GLM/DeepSeek streams return reasoning_content separately; if the content
-    // demux is also armed, the body is held back until the stream ends and would be misrouted into thinking on a response event.
-    // Discovered by the platform property instead of pinning concrete keys.
-    let volcano: Vec<String> = super::model_names::all()
-        .iter()
-        .filter(|m| super::model_names::platform_slug(m) == "volcano")
-        .map(|m| m.key.clone())
-        .collect();
-    assert!(
-        !volcano.is_empty(),
-        "model registry must contain at least one volcano-platform model"
-    );
-    for key in &volcano {
-        assert!(
-            !reasoning_in_content_enabled(key),
-            "{key}: volcano models must not arm the content demux"
         );
     }
 }

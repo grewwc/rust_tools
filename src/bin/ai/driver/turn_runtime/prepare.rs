@@ -828,7 +828,7 @@ pub(super) async fn prepare_turn(
         messages.push(notice.clone());
         turn_messages.push(notice);
     }
-    request::push_digest_instruction_message(&mut messages);
+    request::push_digest_instruction_message(&mut messages, &turn_messages);
     if scheduler_resume
         && crate::ai::driver::runtime_ctx::SCHEDULER_WAKE
             .try_with(|wake| wake.interrupted.get())
@@ -1817,7 +1817,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(image_count(&project(&original.messages)), 1);
-        append_history_messages(&app.session_history_file, &original.turn_messages).unwrap();
+        // The loaded image-bearing turn can be followed by later history
+        // (assistant/tool rounds) before the wake notice. The digest protocol
+        // must still attach to that real user message without splitting the
+        // persisted history projection range.
+        let mut history_after_image = original.turn_messages.clone();
+        history_after_image.push(Message {
+            role: "assistant".to_string(),
+            content: Value::String("Earlier tool loop round.".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        });
+        append_history_messages(&app.session_history_file, &history_after_image).unwrap();
         original.skill_turn.restore_agent_context(&mut app);
 
         let marker = "Resumed image fixture notice";
@@ -1836,6 +1848,15 @@ mod tests {
         )
         .await
         .unwrap();
+        let projection = resumed
+            .persistable_context
+            .as_ref()
+            .expect("loaded sqlite history keeps a persistable projection");
+        assert_eq!(
+            resumed.messages[projection.message_range.clone()],
+            projection.messages[..],
+            "the digest instruction must not split the recorded history range"
+        );
         let original_user = &resumed.messages[last_real_user_index(&resumed.messages).unwrap()];
         assert_eq!(image_count(std::slice::from_ref(original_user)), 1);
         let live = project(&resumed.messages);
@@ -1844,6 +1865,16 @@ mod tests {
             1,
             "the wake notice must not repeat the original image"
         );
+        // A scheduler-resume turn adds no new real user message, so the loaded
+        // history image is not this turn's digest target and must not receive
+        // the image handling protocol instruction.
+        assert!(!live.iter().any(|message| {
+            message.role == "user"
+                && message
+                    .content
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("[image handling protocol]"))
+        }));
         append_history_messages(&app.session_history_file, &resumed.turn_messages).unwrap();
         resumed.skill_turn.restore_agent_context(&mut app);
         app.attached_image_files.clear();
@@ -2070,8 +2101,10 @@ mod tests {
                 serde_json::json!([{ "type": "text", "text": user_text }, image]),
             ),
         ];
+        let current_turn = messages.clone();
         assert!(crate::ai::request::push_digest_instruction_message(
-            &mut messages
+            &mut messages,
+            &current_turn
         ));
 
         let normalized = crate::ai::request::normalize_messages_for_request_for_test(&messages);

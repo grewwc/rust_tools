@@ -1916,7 +1916,11 @@ mod current_user_input_envelope_tests {
                 serde_json::json!([{"type": "text", "text": "分析这张图"}, image]),
             ),
         ];
-        assert!(crate::ai::request::push_digest_instruction_message(&mut messages));
+        let current_turn = messages.clone();
+        assert!(crate::ai::request::push_digest_instruction_message(
+            &mut messages,
+            &current_turn
+        ));
         let instruction_text = messages[2].content.clone();
 
         let normalized = normalize_messages_for_request(&messages);
