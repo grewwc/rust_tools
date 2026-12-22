@@ -1,4 +1,4 @@
-// Model-visible loop, progress, and checkpoint notes and transient stop reasons.
+// Model-visible loop and progress notes, checkpoint records, and stop diagnostics.
 
 use super::*;
 
@@ -60,28 +60,29 @@ pub(super) fn inject_hard_loop_stop_note(messages: &mut Vec<crate::ai::history::
 
 pub(super) const TOOL_STOP_REASON_PREFIX: &str = "[runtime-tool-stop]";
 
-/// Record the first root cause for entering no-tool wrap-up mode only in the current request context.
+const TOOL_STOP_RECORD_PREFIX: &str = "[runtime-tool-stop recorded ";
+
+/// Record the first stop for this turn. Only the request gets the live control state.
 pub(in crate::ai::driver::turn_runtime) fn record_force_final_reason(
     messages: &mut Vec<crate::ai::history::Message>,
-    reason: &str,
+    turn_messages: &mut Vec<crate::ai::history::Message>,
+    reason: &'static str,
     iteration: usize,
     target: Option<&str>,
 ) {
     use crate::ai::history::{Message, ROLE_INTERNAL_NOTE};
-    use serde_json::Value;
 
-    if messages.iter().any(|message| {
+    // The request can be compacted or include a previous turn's record.
+    if turn_messages.iter().any(|message| {
         message.role == ROLE_INTERNAL_NOTE
             && message
                 .content
                 .as_str()
-                .is_some_and(|content| content.starts_with(TOOL_STOP_REASON_PREFIX))
+                .is_some_and(|content| content.starts_with(TOOL_STOP_RECORD_PREFIX))
     }) {
         return;
     }
 
-    // Log the stop reason outside the model-visible projection so diagnostics
-    // survive without replaying transient no-tool control state.
     crate::ai::driver::decision_log::log_runtime_stop(
         crate::ai::driver::decision_log::get_decision_log_store(),
         &crate::ai::driver::runtime_ctx::current_session_id_or_empty(),
@@ -92,18 +93,14 @@ pub(in crate::ai::driver::turn_runtime) fn record_force_final_reason(
     );
 
     let target_suffix = target.map(|t| format!(", target={t}")).unwrap_or_default();
-    let event = Message {
-        role: ROLE_INTERNAL_NOTE.to_string(),
-        content: Value::String(format!(
-            "{TOOL_STOP_REASON_PREFIX} reason={reason}, iteration={iteration}, action=no_tool_handoff{target_suffix}"
-        )),
-        tool_calls: None,
-        tool_call_id: None,
-        reasoning_content: None,
-    };
-    // Keep stop reasons out of canonical turn_messages so later turns do not
-    // replay stale no-tool instructions.
-    messages.push(event);
+    messages.push(Message::text(ROLE_INTERNAL_NOTE, format!(
+        "{TOOL_STOP_REASON_PREFIX} reason={reason}, iteration={iteration}, action=no_tool_handoff{target_suffix}"
+    )));
+    // Neither the control action nor a free-form tool target belongs in a historical runtime note.
+    turn_messages.push(Message::text(
+        ROLE_INTERNAL_NOTE,
+        format!("{TOOL_STOP_RECORD_PREFIX}reason={reason} iteration={iteration}]"),
+    ));
 }
 
 /// Approximate low-yield repetition hit: the same tool keeps hitting the same target resource

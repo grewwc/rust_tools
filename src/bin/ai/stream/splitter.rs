@@ -239,6 +239,7 @@ fn take_literal_marker_prefix(pending: &mut String, markers: &[&str]) -> String 
 pub(super) struct HermesXmlToolCallStreamer {
     pending: String,
     phase: HermesXmlPhase,
+    scan_from: usize,
 }
 
 impl HermesXmlToolCallStreamer {
@@ -319,10 +320,13 @@ impl HermesXmlToolCallStreamer {
                     break;
                 }
                 HermesXmlPhase::InBody { name } => {
-                    if let Some(pos) = self.pending.find(FN_CLOSE_MARKER) {
+                    if let Some(pos) =
+                        find_marker_from(&self.pending, self.scan_from, FN_CLOSE_MARKER)
+                    {
                         let body = self.pending[..pos].to_string();
                         let after = pos + FN_CLOSE_MARKER.len();
                         self.pending.drain(..after);
+                        self.scan_from = 0;
                         let name = name.clone();
                         if !name.is_empty() {
                             let args = super::inline_recovery::parse_hermes_function_body(&body)
@@ -335,6 +339,9 @@ impl HermesXmlToolCallStreamer {
                         continue;
                     }
                     // Body still unclosed: keep buffering everything (no echo) and wait for `</function>`.
+                    // Resume from the earliest position a marker could still start instead of
+                    // rescanning the whole body on every chunk (quadratic in body length).
+                    self.scan_from = resume_scan_offset(&self.pending, FN_CLOSE_MARKER.len());
                     break;
                 }
             }
@@ -657,6 +664,7 @@ enum BareXmlPhase {
 pub(super) struct BareXmlToolCallStreamer {
     pending: String,
     phase: BareXmlPhase,
+    scan_from: usize,
 }
 
 impl BareXmlToolCallStreamer {
@@ -733,10 +741,11 @@ impl BareXmlToolCallStreamer {
                 }
                 BareXmlPhase::InBody { name, .. } => {
                     let close_tag = format!("</{name}>");
-                    if let Some(pos) = self.pending.find(&close_tag) {
+                    if let Some(pos) = find_marker_from(&self.pending, self.scan_from, &close_tag) {
                         let body = self.pending[..pos].to_string();
                         let after = pos + close_tag.len();
                         self.pending.drain(..after);
+                        self.scan_from = 0;
                         let name = name.clone();
                         if let Some(args) =
                             super::inline_recovery::parse_bare_xml_tool_body(&name, &body)
@@ -750,6 +759,7 @@ impl BareXmlToolCallStreamer {
                         self.phase = BareXmlPhase::Idle;
                         continue;
                     }
+                    self.scan_from = resume_scan_offset(&self.pending, close_tag.len());
                     break;
                 }
             }
@@ -762,6 +772,7 @@ impl BareXmlToolCallStreamer {
     /// Incomplete candidates must never execute as tool calls.
     pub(super) fn flush(&mut self) -> String {
         let pending = std::mem::take(&mut self.pending);
+        self.scan_from = 0;
         match std::mem::take(&mut self.phase) {
             BareXmlPhase::Idle => pending,
             BareXmlPhase::InBody {
@@ -1270,6 +1281,61 @@ fn parse_tool_call_args(s: &str) -> Option<(String, usize)> {
     Some((s[json_start..i].to_string(), i))
 }
 
+/// Largest char boundary in `s` that is `<= at`, clamped to `s.len()`.
+fn floor_char_boundary(s: &str, at: usize) -> usize {
+    let mut at = at.min(s.len());
+    while at > 0 && !s.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Resume offset for a marker search that just failed over the whole buffer.
+///
+/// An occurrence starting earlier than this would have been fully inside the
+/// bytes already scanned, so it cannot exist; re-examining them would make
+/// repeated searches over a growing body quadratic in its length.
+fn resume_scan_offset(pending: &str, marker_len: usize) -> usize {
+    floor_char_boundary(
+        pending,
+        pending.len().saturating_sub(marker_len.saturating_sub(1)),
+    )
+}
+
+/// Find `marker` in `pending` starting at `from`, returning its absolute byte index.
+///
+/// `from` is a resume offset (or zero) and thus normally a char boundary; it is
+/// floored defensively so a stale offset can never split a UTF-8 char.
+fn find_marker_from(pending: &str, from: usize, marker: &str) -> Option<usize> {
+    let from = floor_char_boundary(pending, from);
+    #[cfg(test)]
+    record_scanned_bytes(pending.len() - from);
+    pending[from..]
+        .find(marker)
+        .map(|relative| from + relative)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Bytes examined by [`find_marker_from`], for linearity regression tests.
+    static SCANNED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_scanned_bytes(bytes: usize) {
+    SCANNED_BYTES.with(|scanned| scanned.set(scanned.get() + bytes));
+}
+
+#[cfg(test)]
+fn scanned_bytes() -> usize {
+    SCANNED_BYTES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_scanned_bytes() {
+    SCANNED_BYTES.with(|scanned| scanned.set(0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1277,6 +1343,90 @@ mod tests {
         InternalToolCallStreamer, StreamSplitSegment, StreamSplitter, WrappedSplitSegment,
         extract_internal_tool_calls, split_wrapped_markers,
     };
+
+    /// Streams a tool-call body through the buffering phase and asserts the
+    /// close-marker search examines each byte a bounded number of times.
+    /// Restarting the search at byte zero for every chunk would be quadratic.
+    #[test]
+    fn hermes_in_body_scan_stays_linear() {
+        let mut streamer = HermesXmlToolCallStreamer::new();
+        streamer.push("<function=write_file>");
+        let body = "x".repeat(8 * 1024);
+        super::reset_scanned_bytes();
+        for chunk in body.as_bytes().chunks(16) {
+            let (cleaned, events) = streamer.push(std::str::from_utf8(chunk).unwrap());
+            assert_eq!(cleaned, "");
+            assert!(events.is_empty());
+        }
+        let scanned = super::scanned_bytes();
+        assert!(scanned >= body.len(), "scan counter did not record work");
+        assert!(
+            scanned <= 4 * body.len(),
+            "scanned {scanned} bytes while streaming a {} byte body",
+            body.len()
+        );
+        let (_, events) = streamer.push("</function>");
+        assert!(matches!(
+            events.first(),
+            Some(InternalToolCallStreamEvent::Begin(name)) if name.as_str() == "write_file"
+        ));
+    }
+
+    #[test]
+    fn bare_xml_in_body_scan_stays_linear() {
+        let mut streamer = BareXmlToolCallStreamer::new();
+        streamer.push("<execute_command>");
+        let body = "y".repeat(8 * 1024);
+        super::reset_scanned_bytes();
+        for chunk in body.as_bytes().chunks(16) {
+            let (_, events) = streamer.push(std::str::from_utf8(chunk).unwrap());
+            assert!(events.is_empty());
+        }
+        let scanned = super::scanned_bytes();
+        assert!(scanned >= body.len(), "scan counter did not record work");
+        assert!(
+            scanned <= 4 * body.len(),
+            "scanned {scanned} bytes while streaming a {} byte body",
+            body.len()
+        );
+        let (_, events) = streamer.push("</execute_command>");
+        assert!(matches!(
+            events.first(),
+            Some(InternalToolCallStreamEvent::Begin(name)) if name.as_str() == "execute_command"
+        ));
+    }
+
+    /// The resume offset can land inside a multi-byte char; the scan must
+    /// floor to a char boundary instead of panicking on a string slice.
+    #[test]
+    fn hermes_in_body_resume_stays_on_char_boundaries() {
+        let mut streamer = HermesXmlToolCallStreamer::new();
+        streamer.push("<function=read_file>");
+        for _ in 0..10 {
+            streamer.push("路");
+        }
+        let (_, events) = streamer.push("</function>");
+        assert!(matches!(
+            events.first(),
+            Some(InternalToolCallStreamEvent::Begin(name)) if name.as_str() == "read_file"
+        ));
+    }
+
+    /// The resume offset is nonzero while the close marker itself arrives split
+    /// across chunks; the remaining marker bytes must still be found.
+    #[test]
+    fn hermes_in_body_finds_close_marker_split_across_chunks() {
+        let mut streamer = HermesXmlToolCallStreamer::new();
+        streamer.push("<function=read_file>");
+        streamer.push(&"x".repeat(64));
+        let (_, events) = streamer.push("</fun");
+        assert!(events.is_empty());
+        let (_, events) = streamer.push("ction>");
+        assert!(matches!(
+            events.first(),
+            Some(InternalToolCallStreamEvent::Begin(name)) if name.as_str() == "read_file"
+        ));
+    }
 
     #[test]
     fn hermes_streamer_suppresses_markup_and_emits_events_single_chunk() {

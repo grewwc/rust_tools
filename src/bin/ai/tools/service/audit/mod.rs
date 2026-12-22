@@ -134,12 +134,16 @@ mod tests {
         assert_eq!(
             segments
                 .iter()
-                .map(|segment| (segment.command.as_str(), segment.join))
+                .map(|segment| (
+                    segment.command.as_str(),
+                    segment.join,
+                    segment.has_redirection
+                ))
                 .collect::<Vec<_>>(),
             vec![
-                ("cargo test --bin a 2>&1", ShellJoin::Start),
-                ("tail -6", ShellJoin::Other),
-                ("echo done", ShellJoin::And),
+                ("cargo test --bin a 2>&1", ShellJoin::Start, true),
+                ("tail -6", ShellJoin::Pipe, false),
+                ("echo done", ShellJoin::And, false),
             ]
         );
 
@@ -149,13 +153,20 @@ mod tests {
 
     #[test]
     fn split_preserves_success_chain_semantics() {
-        let segments = split_unquoted_command_segments("a && b; c");
+        let segments = split_unquoted_command_segments("a && b; c || d |\n e & # background\n f");
         assert_eq!(
             segments
                 .iter()
                 .map(|segment| segment.join)
                 .collect::<Vec<_>>(),
-            vec![ShellJoin::Start, ShellJoin::And, ShellJoin::Other]
+            vec![
+                ShellJoin::Start,
+                ShellJoin::And,
+                ShellJoin::Sequence,
+                ShellJoin::Or,
+                ShellJoin::Pipe,
+                ShellJoin::Background
+            ]
         );
     }
 
@@ -332,8 +343,10 @@ mod tests {
         // `)` terminates a case pattern, not a subshell; plain case statements
         // must not be reported as unmatched-subshell closes.
         assert!(
-            validate_no_injection_surface("case \"$t\" in *\" \"*) echo skip;; *) echo keep;; esac")
-                .is_ok()
+            validate_no_injection_surface(
+                "case \"$t\" in *\" \"*) echo skip;; *) echo keep;; esac"
+            )
+            .is_ok()
         );
         // Optional leading `(`, alternation, and `;&` fallthrough forms.
         assert!(
@@ -355,7 +368,9 @@ mod tests {
         // parens, quoted substitutions, and subshells after `esac` stay balanced.
         assert!(validate_no_injection_surface("case $x in a) echo $((1 + 2));; esac").is_ok());
         assert!(validate_no_injection_surface("case $x in a\\)b) echo x;; esac").is_ok());
-        assert!(validate_no_injection_surface("case \"$x\" in \"$(echo a)\") echo x;; esac").is_ok());
+        assert!(
+            validate_no_injection_surface("case \"$x\" in \"$(echo a)\") echo x;; esac").is_ok()
+        );
         assert!(validate_no_injection_surface("case $x in a) ;; esac && (echo ok)").is_ok());
     }
 

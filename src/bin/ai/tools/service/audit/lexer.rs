@@ -6,13 +6,17 @@
 pub(crate) enum ShellJoin {
     Start,
     And,
-    Other,
+    Or,
+    Sequence,
+    Pipe,
+    Background,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ShellSegment {
     pub(crate) command: String,
     pub(crate) join: ShellJoin,
+    pub(crate) has_redirection: bool,
 }
 
 fn ampersand_is_redirection_operator(bytes: &[u8], index: usize) -> bool {
@@ -35,13 +39,21 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
     let mut escaped = false;
     let mut in_comment = false;
     let mut pending_heredocs: Vec<HereDocSpec> = Vec::new();
+    let mut has_redirection = false;
 
-    let push_current = |segments: &mut Vec<ShellSegment>, current: &mut String, join: ShellJoin| {
-        let command = std::mem::take(current).trim().to_string();
-        if !command.is_empty() {
-            segments.push(ShellSegment { command, join });
-        }
-    };
+    let push_current =
+        |segments: &mut Vec<ShellSegment>, current: &mut String, join, has_redirection| {
+            let command = std::mem::take(current).trim().to_string();
+            if command.is_empty() {
+                return false;
+            }
+            segments.push(ShellSegment {
+                command,
+                join,
+                has_redirection,
+            });
+            true
+        };
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -90,6 +102,7 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
             // Fall through: the newline ends both the comment and the line.
             in_comment = false;
         }
+        has_redirection |= matches!(b, b'<' | b'>');
         match b {
             b'\'' => {
                 in_single = true;
@@ -116,30 +129,29 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
                     i += 1;
                 }
             }
-            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
-                push_current(&mut segments, &mut current, current_join);
-                current_join = ShellJoin::And;
-                i += 2;
-            }
-            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
-                push_current(&mut segments, &mut current, current_join);
-                current_join = ShellJoin::Other;
-                i += 2;
-            }
             b'&' if ampersand_is_redirection_operator(bytes, i) => {
+                has_redirection = true;
                 current.push('&');
                 i += 1;
             }
-            b';' | b'|' | b'&' => {
-                push_current(&mut segments, &mut current, current_join);
-                current_join = ShellJoin::Other;
-                i += 1;
-            }
-            b'\n' => {
-                push_current(&mut segments, &mut current, current_join);
-                current_join = ShellJoin::Other;
-                i += 1;
-                if !pending_heredocs.is_empty() {
+            b';' | b'|' | b'&' | b'\n' => {
+                let (join, len) = match (b, bytes.get(i + 1)) {
+                    (b'&', Some(b'&')) => (ShellJoin::And, 2),
+                    (b'|', Some(b'|')) => (ShellJoin::Or, 2),
+                    (b'|', _) => (ShellJoin::Pipe, 1),
+                    (b'&', _) => (ShellJoin::Background, 1),
+                    _ => (ShellJoin::Sequence, 1),
+                };
+                // Blank lines and comments between stages must not hide a pipe or background job.
+                if push_current(&mut segments, &mut current, current_join, has_redirection)
+                    || current_join == ShellJoin::Start
+                    || join == ShellJoin::Background
+                {
+                    current_join = join;
+                }
+                has_redirection = false;
+                i += len;
+                if b == b'\n' && !pending_heredocs.is_empty() {
                     i = skip_heredoc_bodies(command, i, &pending_heredocs);
                     pending_heredocs.clear();
                 }
@@ -161,12 +173,14 @@ pub(crate) fn split_unquoted_command_segments(command: &str) -> Vec<ShellSegment
             }
         }
     }
-    let trailing_non_success_join = current.trim().is_empty() && current_join == ShellJoin::Other;
-    push_current(&mut segments, &mut current, current_join);
-    if trailing_non_success_join && !segments.is_empty() {
+    if !push_current(&mut segments, &mut current, current_join, has_redirection)
+        && !segments.is_empty()
+        && !matches!(current_join, ShellJoin::Start | ShellJoin::And)
+    {
         segments.push(ShellSegment {
             command: String::new(),
-            join: ShellJoin::Other,
+            join: current_join,
+            has_redirection: false,
         });
     }
     segments

@@ -234,19 +234,75 @@ fn subagent_request_budget_wrap_up_note_requires_partial_conclusions() {
 }
 
 #[test]
-fn force_final_reason_is_request_only_and_deduplicated() {
-    let mut messages = Vec::new();
+fn force_final_reason_persists_first_cause_without_replaying_control() {
+    use crate::ai::history::{Message, ROLE_INTERNAL_NOTE, build_context_history};
+    use crate::ai::ports::DefaultHistoryStore;
 
-    record_force_final_reason(&mut messages, "iteration_limit", 24, None);
-    record_force_final_reason(&mut messages, "tool_loop_exact", 25, None);
+    let mut messages = Vec::new();
+    let mut turn = vec![Message::text("user", "Inspect the session groups.")];
+    record_force_final_reason(&mut messages, &mut turn, "iteration_limit", 24, Some("a/b"));
+    record_force_final_reason(&mut messages, &mut turn, "tool_loop_exact", 25, None);
 
     assert_eq!(messages.len(), 1);
-    let note = messages[0]
-        .content
-        .as_str()
-        .expect("stop reason should be textual");
+    let note = messages[0].content.as_str().unwrap();
+    assert!(note.starts_with(TOOL_STOP_REASON_PREFIX));
     assert!(note.contains("reason=iteration_limit"));
     assert!(note.contains("iteration=24"));
+    assert!(note.contains("action=no_tool_handoff, target=a/b"));
+    // Losing the live note during compression must not let another guard replace the first cause.
+    messages.clear();
+    record_force_final_reason(&mut messages, &mut turn, "tool_loop_exact", 25, None);
+    assert_eq!(turn.len(), 2);
+    assert_eq!(
+        turn[1],
+        Message::text(
+            ROLE_INTERNAL_NOTE,
+            "[runtime-tool-stop recorded reason=iteration_limit iteration=24]"
+        )
+    );
+    turn.push(Message::text("assistant", "The investigation stopped."));
+
+    let path = std::env::temp_dir().join(format!("a-stop-record-{}.sqlite", uuid::Uuid::new_v4()));
+    assert!(
+        super::super::persistence::persist_pending_turn_messages_with_store(
+            &path,
+            "test",
+            false,
+            false,
+            &turn,
+            &mut 0,
+            &DefaultHistoryStore,
+        )
+    );
+    let mut next_request = build_context_history(16, &path, 0, 16, 0, None, None).unwrap();
+    assert_eq!(next_request, turn);
+    std::fs::remove_file(path).unwrap();
+
+    let mut next_turn = vec![Message::text("user", "Continue.")];
+    next_request.extend(next_turn.clone());
+    record_force_final_reason(
+        &mut next_request,
+        &mut next_turn,
+        "read_only_breadth",
+        29,
+        None,
+    );
+    assert_eq!(
+        next_turn[1],
+        Message::text(
+            ROLE_INTERNAL_NOTE,
+            "[runtime-tool-stop recorded reason=read_only_breadth iteration=29]"
+        )
+    );
+    assert!(
+        next_request
+            .last()
+            .unwrap()
+            .content
+            .as_str()
+            .unwrap()
+            .starts_with(TOOL_STOP_REASON_PREFIX)
+    );
 }
 
 #[test]
@@ -462,6 +518,109 @@ fn execute_command_is_read_only_skips_nav_segments_and_requires_all_substantive_
     assert!(!execute_command_is_read_only("cargo run --bin a"));
 }
 
+fn command_evidence_fingerprints(command: &str, result: &str) -> Vec<u64> {
+    extract_round_evidence_fingerprints(&checkpoint_tool_round(
+        "probe",
+        "execute_command",
+        serde_json::json!({"cmd": command}),
+        result,
+    ))
+}
+
+#[test]
+fn command_evidence_fingerprints_successful_payload_not_program_or_session() {
+    for command in ["customctl report", "cat groups.json", "brew install jq"] {
+        let fingerprints = |text| command_evidence_fingerprints(command, text);
+        let expected = [content_fingerprint("execute_command\0count=7")];
+        assert_eq!(fingerprints("count=7"), expected, "{command}");
+        assert_ne!(fingerprints("count=8"), expected, "{command}");
+        for same in [
+            "[session a]\n[command session exited: exit code 0]\nstdout:\ncount=7\n\n[session closed; start a new command to continue]\n",
+            "[reference: session-history - historical data]\nNote: guidance\n[session b]\n[command session exited: exit code 0]\nstderr:\ncount=7\n\n[session exited; more buffered output pending; poll again]\n",
+        ] {
+            assert_eq!(fingerprints(same), expected, "{command}: {same}");
+        }
+        for no_evidence in [
+            "",
+            " \n\t",
+            "Note: command guidance only",
+            "[session a]",
+            "[reference: session-history - historical data]\n",
+            "Exit code: 1\nerror",
+            "Error: execute_command failed: Exit code: 7\n[session a]\n[command session exited: exit code 7]\nstdout:\npartial",
+            "[session a]\n[command session running]\nstdout:\npartial",
+            "[reference: session-history - historical data]\n[session b]\n[command session running]\nstdout:\npartial",
+            "[reference: session-history - historical data]\nExit code: 1\nerror",
+            "[session a]\n[command session exited: exit code 0]\n\n[session closed; start a new command to continue]\n",
+            "[session b]\n[command session exited: exit code 0]\nstdout:\n   \n",
+            "[session c]\n[command session exited: exit code 0]\nstdout:\n\nstderr:\n\n\n[session closed; start a new command to continue]",
+            "(command succeeded with exit code 0 and produced no output)",
+        ] {
+            assert!(
+                fingerprints(no_evidence).is_empty(),
+                "{command}: {no_evidence}"
+            );
+        }
+    }
+}
+
+#[test]
+fn command_output_does_not_grant_read_only_or_replay_status() {
+    let jq = "cat groups.json | jq -rc --arg id abc '.groups[] | select(.id == $id)'";
+    assert!(execute_command_is_read_only(jq));
+    assert!(!execute_command_is_replayable_read(jq));
+    assert_eq!(
+        command_evidence_fingerprints(jq, "count=7"),
+        [content_fingerprint("execute_command\0count=7")]
+    );
+    for command in [
+        "gh pr view",
+        "kubectl get pods",
+        "sqlite3 db .schema",
+        "plutil -p info.plist",
+        "defaults read",
+        "customctl report",
+        "brew list",
+        "brew install jq",
+        "python probe.py",
+        "cd /tmp && python3 'my probes/probe_sessions.py' db.sqlite",
+        "ruby probe.rb | jq 'select(.count > 0)'",
+        "brew list | sort -o out",
+        "python3 update.py",
+        "python3 unknown.py",
+        "python3 -c 'print(42)'",
+        "python3 -m pip install x",
+        "python3 probe.py --write",
+        "python3 probe.py > report",
+        "env python3 -c 'print(42)'",
+        "jq --in-place '.key' db.json",
+        "jq '.key' --unknown",
+        "jq -f query.jq db.json",
+        "jq -n 'now'",
+        "jq '.key' db.json >out",
+        "jq '.key' db.json | sort -o out",
+        "jq '.key' \"$(touch side-effect)\"",
+        "jq '.key' db.json\npython3 update.py",
+        "jq '.key' db.json && unknown_command",
+        "sed -n 'w report' db.json",
+    ] {
+        assert!(!execute_command_is_read_only(command), "{command}");
+        assert!(!execute_command_is_replayable_read(command), "{command}");
+        let round = checkpoint_tool_round(
+            "probe",
+            "execute_command",
+            serde_json::json!({"command": command}),
+            "some output",
+        );
+        assert!(round_has_mutation(&round), "{command}");
+        assert_eq!(
+            extract_round_evidence_fingerprints(&round),
+            [content_fingerprint("execute_command\0some output")],
+            "{command}"
+        );
+    }
+}
+
 #[test]
 fn low_information_probe_only_matches_pure_echo_commands() {
     use super::checkpoint::command_is_low_information_probe;
@@ -471,6 +630,10 @@ fn low_information_probe_only_matches_pure_echo_commands() {
     assert!(command_is_low_information_probe("echo x"));
     assert!(command_is_low_information_probe("cd /tmp && echo done"));
     assert!(command_is_low_information_probe("echo a && echo b"));
+    assert!(command_is_low_information_probe("'echo' done 2>&1"));
+    assert!(!command_is_low_information_probe(
+        "echo status\ncustomctl report"
+    ));
     // Contains any real read-only segment → not a pure probe; still accounted
     // for normally (legitimate exploration is not penalized).
     assert!(!command_is_low_information_probe("cat version.txt"));
@@ -561,6 +724,31 @@ fn cargo_verify_evidence_normalizes_volatile_output() {
     assert!(command_is_cargo_verify("cd /tmp && cargo check --bin a"));
     assert!(!command_is_cargo_verify("git status"));
     assert!(!command_is_cargo_verify("cargo run --bin a"));
+    assert!(!command_is_cargo_verify("cargo clippy --fix"));
+    assert!(!command_is_cargo_verify("cargo fmt"));
+
+    let command = "cargo test --bin a focused_test";
+    let result = "test result: ok. 2 passed; 0 failed";
+    assert_eq!(
+        command_evidence_fingerprints(
+            command,
+            &format!(
+                "[session test]\n[command session exited: exit code 0]\nstdout:\n    Compiling example\n{result}; finished in 0.01s\n\n[session closed; start a new command to continue]"
+            )
+        ),
+        command_evidence_fingerprints(command, &format!("{result}; finished in 0.09s")),
+    );
+    assert_eq!(
+        command_evidence_fingerprints(command, result),
+        [content_fingerprint(&format!("execute_command\0{result}"))]
+    );
+    assert!(
+        command_evidence_fingerprints(
+            command,
+            "[session check]\n[command session exited: exit code 0]\nstderr:\n    Finished in 0.05s"
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -2566,6 +2754,63 @@ fn progress_budget_readonly_breadth_ceiling_waits_for_stalled_evidence() {
     assert!(!supervisor.progress.read_only_breadth_hard_injected);
 }
 
+#[test]
+fn progress_budget_readonly_breadth_tracks_command_payloads_not_session_ids() {
+    let mut supervisor = TurnSupervisor::default();
+    supervisor.iteration = PROGRESS_FREE_EXPLORE_ROUNDS;
+    supervisor
+        .progress
+        .seen_targets
+        .extend((0..READ_ONLY_BREADTH_HARD_STOP_TARGETS).map(|n| format!("read_file:path:f{n}")));
+    supervisor.progress.evidence_stalled_rounds = READ_ONLY_BREADTH_HARD_STALL_ROUNDS - 1;
+    let observe = |supervisor: &mut TurnSupervisor, command: &str, output: &str| {
+        let id = supervisor.next_iteration().to_string();
+        let round = checkpoint_tool_round(
+            &id,
+            "execute_command",
+            serde_json::json!({"command": command}),
+            &format!(
+                "[session cmd-{id}]\n[command session exited: exit code 0]\nstdout:\n{output}"
+            ),
+        );
+        supervisor.record_tool_signatures(&round, PROGRESS_FREE_EXPLORE_ROUNDS)
+    };
+    for (command, first, changed) in [
+        ("gh pr view", "state: open", "state: merged"),
+        ("kubectl get pods", "pod-1 Pending", "pod-1 Running"),
+        (
+            "sqlite3 db .schema",
+            "CREATE TABLE a(i)",
+            "CREATE TABLE a(i,j)",
+        ),
+        ("customctl report", "workers=2", "workers=3"),
+        ("brew list", "jq", "jq\nyq"),
+        ("python probe.py", "rows=7", "rows=8"),
+        ("jq -r '.groups[].id' groups.json", "group-1", "group-2"),
+    ] {
+        for (output, stalled) in [(first, 0), (first, 1), (changed, 0)] {
+            let signal = observe(&mut supervisor, command, output);
+            assert!(
+                !matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+                "{command}: {output}"
+            );
+            assert_eq!(
+                supervisor.progress.evidence_stalled_rounds, stalled,
+                "{command}: {output}"
+            );
+            assert!(!supervisor.progress.observed_project_mutation_this_turn);
+        }
+    }
+    for n in 1..=READ_ONLY_BREADTH_HARD_STALL_ROUNDS {
+        let signal = observe(&mut supervisor, &format!("customctl group {n}"), "group-2");
+        assert_eq!(supervisor.progress.evidence_stalled_rounds, n);
+        assert_eq!(
+            matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard),
+            n == READ_ONLY_BREADTH_HARD_STALL_ROUNDS
+        );
+    }
+}
+
 /// After the breadth ceiling is reached, the hard stop fires only after
 /// consecutive rounds yield no new evidence; a productive round resets the
 /// stall window.
@@ -2674,8 +2919,7 @@ fn progress_budget_plan_coordination_does_not_bypass_breadth_stall_gate() {
                 &format!("plan-stalled-{cycle}-{step}"),
                 "unique content for probe 1",
             );
-            let signal =
-                supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
+            let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
             assert!(!matches!(signal, ToolLoopSignal::ReadOnlyBreadthHard));
         }
         supervisor.next_iteration();
@@ -2826,11 +3070,7 @@ fn progress_budget_same_file_search_patterns_do_not_inflate_readonly_breadth() {
         } else {
             format!("grep -n 'path/{i}/field' src/bin/ai/serve/app.html | head -50")
         };
-        pb_execute_command_round(
-            &mut messages,
-            &command,
-            &format!("grep-{i}"),
-        );
+        pb_execute_command_round(&mut messages, &command, &format!("grep-{i}"));
         let signal = supervisor.record_tool_signatures(&messages, PROGRESS_FREE_EXPLORE_ROUNDS);
         assert!(
             !matches!(

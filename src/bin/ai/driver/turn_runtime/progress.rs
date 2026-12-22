@@ -315,10 +315,46 @@ pub(super) fn extract_round_reasoning_fingerprint(
     Some(content_fingerprint(reasoning))
 }
 
-/// Extracts content fingerprints from successful read-only tool results this round. Progress Budget cannot look only at "did the target change":
-/// a new page of the same file or a new region of the same page may bring real new evidence. Changed result content counts as
-/// information gain; new evidence restarts the exact/coarse repeat windows, and only when results also stop changing is
-/// it escalated.
+/// Only successful command output is evidence, not its session id, status, or projection label.
+fn command_evidence_payload(text: &str) -> Option<&str> {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let text = if first.starts_with("[reference: session-history - ") && first.ends_with(']') {
+        rest
+    } else {
+        text
+    };
+    let text = command_result_payload(text);
+    if classify_tool_result_progress(text) != ToolResultProgressStatus::Success {
+        return None;
+    }
+    let text = if let Some((_, ToolResultProgressStatus::Success)) = command_session_result(text) {
+        let (_, body) = text.split_once("[command session exited: exit code 0]")?;
+        let body = body.trim();
+        let body = body
+            .strip_suffix("\n[session closed; start a new command to continue]")
+            .or_else(|| {
+                body.strip_suffix("\n[session exited; more buffered output pending; poll again]")
+            })
+            .unwrap_or(body)
+            .trim_end();
+        // A whitespace-only stdout buffer renders an empty section before stderr.
+        let body = body
+            .strip_prefix("stdout:\n\n")
+            .filter(|rest| rest.lines().next() == Some("stderr:"))
+            .unwrap_or(body);
+        body.strip_prefix("stdout:\n")
+            .or_else(|| body.strip_prefix("stderr:\n"))?
+    } else {
+        text
+    };
+    let text = text.trim();
+    (!text.is_empty() && text != "(command succeeded with exit code 0 and produced no output)")
+        .then_some(text)
+}
+
+/// Fingerprint observed content, not the command or target that produced it. New evidence
+/// resets the evidence stall without making a command safe to replay or exempting it from
+/// mutation accounting.
 pub(super) fn extract_round_evidence_fingerprints(
     messages: &[crate::ai::history::Message],
 ) -> Vec<u64> {
@@ -349,45 +385,37 @@ pub(super) fn extract_round_evidence_fingerprints(
             continue;
         };
         let text = message.content.as_str().unwrap_or_default().trim();
-        if text.is_empty()
-            || classify_tool_result_progress(text) != ToolResultProgressStatus::Success
-        {
-            continue;
-        }
-
-        // Mutation and scheduling tools use separate progress accounting. Command
-        // output counts here only when the read-only heuristic accepts the command.
-        let mut read_only_command: Option<String> = None;
-        if MUTATION_TOOL_NAMES.contains(&tool_name) {
-            if tool_name != "execute_command" {
+        let normalized;
+        let payload = if tool_name == "execute_command" {
+            let Some(payload) = command_evidence_payload(text) else {
                 continue;
-            }
+            };
             let Ok(args) = serde_json::from_str::<Value>(arguments) else {
                 continue;
             };
             let Some(command) = crate::ai::tools::service::execute_command_arg(&args) else {
                 continue;
             };
-            if !execute_command_is_read_only(command) {
-                continue;
-            }
-            // Changing an echo literal adds no task evidence; exclude commands made
-            // entirely of echo segments before hashing their output.
             if command_is_low_information_probe(command) {
                 continue;
             }
-            read_only_command = Some(command.to_string());
-        }
-
-        // Ignore Cargo progress and timing noise so repeated checks with the same
-        // retained result text cannot refresh the evidence budget.
-        let fingerprint_text = match read_only_command.as_deref() {
-            Some(command) if command_is_cargo_verify(command) => normalize_verify_output(text),
-            _ => text.to_string(),
+            if command_is_cargo_verify(command) {
+                normalized = normalize_verify_output(payload);
+                normalized.trim()
+            } else {
+                payload
+            }
+        } else {
+            if MUTATION_TOOL_NAMES.contains(&tool_name)
+                || classify_tool_result_progress(text) != ToolResultProgressStatus::Success
+            {
+                continue;
+            }
+            text
         };
-        fingerprints.push(content_fingerprint(&format!(
-            "{tool_name}\0{fingerprint_text}"
-        )));
+        if !payload.is_empty() {
+            fingerprints.push(content_fingerprint(&format!("{tool_name}\0{payload}")));
+        }
     }
     fingerprints.sort_unstable();
     fingerprints.dedup();

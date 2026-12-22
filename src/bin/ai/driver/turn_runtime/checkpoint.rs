@@ -1,6 +1,7 @@
 // Tool-round checkpoint phases and shell-command progress classification.
 
 use super::*;
+use crate::ai::tools::service::audit::{split_unquoted_command_segments, tokenize_shell_words};
 
 pub(super) fn initial_tool_round_checkpoint(max_iterations: usize) -> usize {
     (max_iterations / 2).max(1).min(TOOL_ROUND_CHECKPOINT)
@@ -202,21 +203,17 @@ pub(super) fn shell_segment_is_read_only(segment: &str) -> bool {
     // Cargo verification is classified as read-only for progress accounting even
     // though it can write build artifacts; repeated checks are not new source mutations.
     if program == "cargo" {
-        let (subcommand, fix_flag, check_flag) = parse_cargo_tokens(tokens);
-        return match subcommand {
-            Some("check" | "test" | "build" | "bench" | "doc" | "metadata" | "tree") => true,
-            // `clippy --fix` rewrites sources -> not read-only; `fmt` is read-only only with `--check`.
-            Some("clippy") => !fix_flag,
-            Some("fmt") => check_flag,
-            _ => false,
-        };
+        return cargo_args_are_verification(tokens);
+    }
+    // `env` with a command operand launches that program rather than just displaying variables.
+    if program == "env" {
+        return tokens.all(|arg| matches!(arg, "-0" | "--null"));
     }
     READ_ONLY_COMMAND_PROGRAMS.contains(&program)
 }
 
-/// Parses the `cargo` subcommand and `--fix`/`--check` flags, skipping value options like `--config`/`--manifest-path`
-/// Returns `(subcommand, has --fix, has --check)`.
-fn parse_cargo_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> (Option<&'a str>, bool, bool) {
+/// Cargo verification can write build artifacts, but not source fixes (`clippy --fix`, bare `fmt`).
+fn cargo_args_are_verification<'a>(tokens: impl Iterator<Item = &'a str>) -> bool {
     let mut subcommand = None;
     let mut skip_next = false;
     let mut fix_flag = false;
@@ -237,38 +234,23 @@ fn parse_cargo_tokens<'a>(tokens: impl Iterator<Item = &'a str>) -> (Option<&'a 
             _ => {}
         }
     }
-    (subcommand, fix_flag, check_flag)
+    match subcommand {
+        Some("check" | "test" | "build" | "bench" | "doc" | "metadata" | "tree") => true,
+        Some("clippy") => !fix_flag,
+        Some("fmt") => check_flag,
+        _ => false,
+    }
 }
 
-/// Cargo verification subcommands: output contains volatile compile progress/duration lines, so evidence fingerprints need normalization.
-/// Including `clippy`/`fmt` is over-inclusive (`clippy --fix`/bare `fmt` do not satisfy the read-only check,
-/// so their output never reaches the evidence normalization branch) -- harmless because of the read-only gate.
-const CARGO_VERIFY_SUBCOMMANDS: &[&str] = &[
-    "check", "test", "build", "bench", "doc", "metadata", "tree", "clippy", "fmt",
-];
-
-/// Whether the command (possibly with leading `cd`/`export` segments) is a cargo verification subcommand. Used for evidence fingerprint
-/// normalization, reusing the same subcommand parsing as shell_segment_is_read_only.
+/// A verification segment needs fresh execution and stable output fingerprints.
 pub(crate) fn command_is_cargo_verify(command: &str) -> bool {
-    for segment in split_shell_segments_for_coarse(command) {
-        if shell_segment_is_nav_or_env(&segment) {
-            continue;
-        }
-        let mut tokens = segment.split_whitespace();
-        let Some(program) = tokens.next() else {
-            continue;
-        };
-        if program.rsplit('/').next().unwrap_or(program) != "cargo" {
-            // Skip non-cargo segments: for a multi-segment command like `echo hi && cargo check`, any segment containing
-            // a cargo verification segment counts as a build check and must be excluded from same-round replay.
-            continue;
-        }
-        let (subcommand, _, _) = parse_cargo_tokens(tokens);
-        if subcommand.is_some_and(|sub| CARGO_VERIFY_SUBCOMMANDS.contains(&sub)) {
-            return true;
-        }
-    }
-    false
+    split_unquoted_command_segments(command)
+        .iter()
+        .any(|segment| {
+            let mut tokens = segment.command.split_whitespace();
+            tokens.next().and_then(|word| word.rsplit('/').next()) == Some("cargo")
+                && cargo_args_are_verification(tokens)
+        })
 }
 
 /// Identify commands whose substantive segments all use an `echo` program.
@@ -277,21 +259,18 @@ pub(crate) fn command_is_cargo_verify(command: &str) -> bool {
 /// no-progress budget. Any non-echo segment uses normal evidence accounting.
 /// This only checks program names; it does not inspect echo arguments or expansions.
 pub(crate) fn command_is_low_information_probe(command: &str) -> bool {
-    let mut saw_substantive = false;
-    for segment in split_shell_segments_for_coarse(command) {
-        if shell_segment_is_nav_or_env(&segment) {
+    let mut saw_echo = false;
+    for segment in split_unquoted_command_segments(command) {
+        if segment.command.is_empty() || shell_segment_is_nav_or_env(&segment.command) {
             continue;
         }
-        saw_substantive = true;
-        let mut tokens = segment.split_whitespace();
-        let Some(program) = tokens.next() else {
-            return false;
-        };
-        if program.rsplit('/').next().unwrap_or(program) != "echo" {
+        let words = tokenize_shell_words(&segment.command);
+        if words.first().and_then(|word| word.rsplit('/').next()) != Some("echo") {
             return false;
         }
+        saw_echo = true;
     }
-    saw_substantive
+    saw_echo
 }
 
 /// Ignore `cd` and `export` segments when classifying substantive command work.
@@ -307,25 +286,117 @@ pub(super) fn shell_segment_is_nav_or_env(segment: &str) -> bool {
     )
 }
 
-pub(crate) fn execute_command_is_read_only(command: &str) -> bool {
-    // Every substantive segment must pass the read-only heuristic. Unknown work
-    // is treated as a possible mutation so it cannot cause premature convergence.
-    let mut saw_substantive = false;
-    for segment in split_shell_segments_for_coarse(command) {
-        if shell_segment_is_nav_or_env(&segment) {
-            continue;
-        }
-        saw_substantive = true;
-        if !shell_segment_is_read_only(&segment) {
-            return false;
+fn literal_query_operand(word: &str) -> bool {
+    !word.is_empty()
+        && !word.starts_with('-')
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~' | b':' | b' ')
+        })
+}
+
+fn jq_query_args(args: &[String]) -> bool {
+    let mut words = args.iter().map(String::as_str);
+    while let Some(word) = words.next() {
+        match word {
+            "--arg" | "--argjson" => {
+                if words.next().is_none() || words.next().is_none() {
+                    return false;
+                }
+            }
+            "--raw-output" | "--compact-output" | "--exit-status" | "--sort-keys" | "--slurp" => {}
+            _ if word.starts_with('-') => {
+                let flags = &word[1..];
+                if flags.is_empty() || !flags.bytes().all(|flag| b"rcesSM".contains(&flag)) {
+                    return false;
+                }
+            }
+            // Only inline data queries. No external filter/module, null-input generator,
+            // unknown option (even after the filter), or computed input filename.
+            filter => {
+                return (filter.starts_with(['.', '[', '{'])
+                    || matches!(filter, "keys" | "keys_unsorted" | "length" | "to_entries")
+                    || filter.starts_with("select(")
+                    || filter.starts_with("map("))
+                    && words.all(literal_query_operand);
+            }
         }
     }
-    saw_substantive
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadCommandKind {
+    Allowlisted,
+    JqQuery,
+}
+
+fn classify_read_command(command: &str) -> Option<ReadCommandKind> {
+    use crate::ai::tools::service::audit::{ShellJoin, command_prefix_is_read_only};
+
+    let segments = split_unquoted_command_segments(command.trim());
+    let mut substantive = segments
+        .iter()
+        .map(|s| s.command.as_str())
+        .filter(|s| !s.is_empty() && !shell_segment_is_nav_or_env(s))
+        .peekable();
+    substantive.peek()?;
+    if substantive.all(shell_segment_is_read_only) {
+        return Some(ReadCommandKind::Allowlisted);
+    }
+
+    if command.contains('`')
+        || ["$(", "${", "<(", ">(", "<<"]
+            .iter()
+            .any(|op| command.contains(op))
+    {
+        return None;
+    }
+    let mut has_jq = false;
+    for (i, segment) in segments.iter().enumerate() {
+        if segment.join == ShellJoin::Background || segment.has_redirection {
+            return None;
+        }
+        let source = segment.command.as_str();
+        if source.is_empty() && segment.join == ShellJoin::Sequence {
+            continue;
+        }
+        let words = tokenize_shell_words(source);
+        let (program, args) = words.split_first()?;
+        if !literal_query_operand(program) {
+            return None;
+        }
+        match program.rsplit('/').next()? {
+            "cd" if program == "cd"
+                && args.len() == 1
+                && literal_query_operand(&args[0])
+                && segment.join != ShellJoin::Pipe
+                && !segments
+                    .get(i + 1)
+                    .is_some_and(|next| next.join == ShellJoin::Pipe) => {}
+            "jq" if jq_query_args(args) && command_prefix_is_read_only(source, source.len()) => {
+                has_jq = true;
+            }
+            _ if shell_segment_is_read_only(source)
+                && command_prefix_is_read_only(source, source.len()) => {}
+            _ => return None,
+        }
+    }
+    has_jq.then_some(ReadCommandKind::JqQuery)
+}
+
+pub(crate) fn execute_command_is_read_only(command: &str) -> bool {
+    classify_read_command(command).is_some()
+}
+
+pub(crate) fn execute_command_is_replayable_read(command: &str) -> bool {
+    // Keep live queries and build checks out of same-turn replay.
+    classify_read_command(command) == Some(ReadCommandKind::Allowlisted)
+        && !command_is_cargo_verify(command)
 }
 
 /// Programs treated as read-only by the progress heuristic.
-/// Argument-level side effects are not checked; `sed` and `awk` are excluded
-/// because common invocations can rewrite files.
+/// `sed` and `awk` stay excluded: even `sed -n` only disables default printing;
+/// its program can still write (`w`) or execute commands (`e`).
 pub(super) const READ_ONLY_COMMAND_PROGRAMS: &[&str] = &[
     "ls", "cat", "grep", "rg", "find", "fd", "head", "tail", "wc", "pwd", "echo", "stat", "tree",
     "file", "which", "type", "du", "df", "ps", "date", "env", "printenv", "sort", "uniq", "cut",

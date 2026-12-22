@@ -826,16 +826,9 @@ pub(in crate::ai::driver::turn_runtime) fn read_only_tool_signature(
 
     let mut args: serde_json::Value = serde_json::from_str(&tool_call.function.arguments)
         .unwrap_or_else(|_| serde_json::Value::String(tool_call.function.arguments.clone()));
-    // execute_command is only replayable within the same turn when the command can be
-    // proven read-only — results of mutating commands (cargo test, git commit, etc.) must
-    // not be treated as reusable evidence, or state changes would be masked.
-    // The read-only check includes cargo-verify subcommands (needed for evidence-fingerprint
-    // normalization); but for same-turn replay, build-verification output contains volatile
-    // progress/duration lines and the latest state must be observed, so exclude them here.
     if tool_call.function.name == "execute_command" {
         let command = crate::ai::tools::service::execute_command_arg(&args)?;
-        if !crate::ai::driver::turn_runtime::checkpoint::execute_command_is_read_only(command)
-            || crate::ai::driver::turn_runtime::checkpoint::command_is_cargo_verify(command)
+        if !crate::ai::driver::turn_runtime::checkpoint::execute_command_is_replayable_read(command)
         {
             return None;
         }

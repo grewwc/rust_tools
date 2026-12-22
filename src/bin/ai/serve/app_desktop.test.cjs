@@ -1779,8 +1779,16 @@ for (const width of [701, 1280]) test("execution merge regression: repeated hist
 function sessionScrollHarness(width, withTasks, globalPointerEvents = false) {
   const h = sessionFoldHarness(width), root = h.elements.msgs;
   const frames = new Map(), growth = new Map(), historyGates = new Map();
-  const resizeObservers = [], mutationObservers = [], positionSaves = [];
+  const resizeObservers = [], mutationObservers = [], positionSaves = [], lifecycleListeners = new Map();
   let nextFrame = 1, top = 0, scrollQueued = false;
+  const listenLifecycle = (type, listener) => {
+    const listeners = lifecycleListeners.get(type) || [];
+    listeners.push(listener);
+    lifecycleListeners.set(type, listeners);
+  };
+  h.document.hidden = false;
+  h.document.addEventListener = listenLifecycle;
+  h.context.window.addEventListener = listenLifecycle;
   // Both real transcript scroll listeners run; addEventListener does not replace
   // the direction listener when wire() installs position persistence.
   const addListener = root.addEventListener;
@@ -1832,6 +1840,7 @@ function sessionScrollHarness(width, withTasks, globalPointerEvents = false) {
   root.getBoundingClientRect = () => ({ left: 0, right: width });
   const pointerListeners = new Map();
   if (globalPointerEvents) h.context.window.addEventListener = (type, listener) => {
+    listenLifecycle(type, listener);
     const listeners = pointerListeners.get(type) || [];
     listeners.push(listener);
     pointerListeners.set(type, listeners);
@@ -1863,6 +1872,7 @@ function sessionScrollHarness(width, withTasks, globalPointerEvents = false) {
   vm.runInContext(between("async function loadOlderHistory()", "// Historical user inputs"), h.context);
   vm.runInContext(between('$("msgs").addEventListener("scroll", () => {\n    scheduleJumpButtonUpdate();',
     'window.addEventListener("pagehide"'), h.context);
+  h.context.wireTranscriptFollowResume();
   const histories = new Map(["open-session", "target-session"].map((id, sessionIndex) => {
     const messages = [];
     for (let i = 0; i < 8 + sessionIndex * 3; i++) {
@@ -1931,6 +1941,8 @@ function sessionScrollHarness(width, withTasks, globalPointerEvents = false) {
   return {
     ...h, root, histories, flushFrame, flushScroll,
     pendingFrames: () => frames.size,
+    pendingFrameCallback: () => [...frames.values()][0],
+    fireLifecycle(type) { for (const listener of lifecycleListeners.get(type) || []) listener(); },
     userScrollUp(value) {
       h.dispatch(root, "wheel", { deltaY: -1 });
       root.scrollTop = value;
@@ -2086,6 +2098,73 @@ for (const width of [390, 700, 701, 1280]) {
     assert.equal(h.pendingFrames(), 0, "no follow frame remains after the landing");
   });
 }
+
+for (const width of [390, 1280]) {
+  test("foreground resume repairs a dropped subagent follow frame at " + width + "px", async () => {
+    const h = sessionScrollHarness(width, true);
+    await h.openHistory();
+    // A running subagent clock can change its card after the previous follow
+    // frame was queued, then the WebView can drop that frame while hidden.
+    h.growLayout(180);
+    h.context.followOutput(true);
+    const late = h.pendingFrameCallback();
+    assert.equal(typeof late, "function");
+    assert.ok(h.root.scrollTop < h.root.scrollHeight - h.root.clientHeight);
+    h.document.hidden = true;
+    h.document.visibilityState = "hidden";
+    h.fireLifecycle("visibilitychange");
+    h.growLayout(90);
+    h.document.hidden = false;
+    h.document.visibilityState = "visible";
+    h.fireLifecycle("visibilitychange");
+    h.fireLifecycle("pageshow");
+    h.fireLifecycle("focus");
+    assert.equal(h.pendingFrames(), 1, "repeated wakes share one replacement frame");
+    h.flushFrame();
+    const bottom = h.root.scrollHeight - h.root.clientHeight;
+    assert.equal(h.root.scrollTop, bottom, "the resumed layout lands at the live edge");
+    late();
+    assert.equal(h.root.scrollTop, bottom, "a cancelled callback cannot undo the replacement");
+    assert.equal(h.pendingFrames(), 0);
+  });
+  test("foreground resume preserves an upward reader at " + width + "px", async () => {
+    const h = sessionScrollHarness(width, true);
+    await h.openHistory();
+    h.context.followOutput(true);
+    const late = h.pendingFrameCallback();
+    h.userScrollUp(120);
+    const readingTop = h.root.scrollTop;
+    h.document.hidden = true;
+    h.document.visibilityState = "hidden";
+    h.fireLifecycle("visibilitychange");
+    h.document.hidden = false;
+    h.document.visibilityState = "visible";
+    h.fireLifecycle("visibilitychange");
+    h.fireLifecycle("pageshow");
+    h.fireLifecycle("focus");
+    h.flushFrame();
+    late();
+    assert.equal(h.root.scrollTop, readingTop, "resume never pulls an intentional reader to the bottom");
+    assert.equal(h.context.shouldFollowOutput(), false);
+    assert.equal(h.pendingFrames(), 0);
+  });
+}
+
+test("foreground resume cannot revive an outgoing session follow", async () => {
+  const h = sessionScrollHarness(1280, true);
+  await h.openHistory();
+  h.context.followOutput(true);
+  const late = h.pendingFrameCallback();
+  const switching = h.selectHistory("target-session");
+  h.fireLifecycle("pageshow");
+  await switching;
+  h.settleLayout();
+  const bottom = h.root.scrollHeight - h.root.clientHeight;
+  late();
+  h.flushFrame();
+  assert.equal(h.context.sessionId, "target-session");
+  assert.equal(h.root.scrollTop, bottom, "only the selected session owns the resumed follow");
+});
 
 async function openOtherTranscriptAtBottom(h, width) {
   await h.selectHistory("target-session");

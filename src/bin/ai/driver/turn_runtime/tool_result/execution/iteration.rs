@@ -298,7 +298,13 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
                 FinalRecoveryAction::Allow => {}
                 FinalRecoveryAction::RetryWithoutTools => {
                     final_gate_state.consume_retry();
-                    record_force_final_reason(messages, "injected_context_echo", iteration, None);
+                    record_force_final_reason(
+                        messages,
+                        turn_messages,
+                        "injected_context_echo",
+                        iteration,
+                        None,
+                    );
                     *force_final_response = true;
                     return Ok(TurnLoopStep::Continue);
                 }
@@ -763,7 +769,13 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
                     *final_assistant_text = text;
                     return Ok(TurnLoopStep::Break);
                 }
-                record_force_final_reason(messages, "iteration_limit", iteration, None);
+                record_force_final_reason(
+                    messages,
+                    turn_messages,
+                    "iteration_limit",
+                    iteration,
+                    None,
+                );
                 *force_final_response = true;
             } else {
                 // AIOS: kernel is the authoritative source for tool-call quota.
@@ -799,6 +811,7 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
                                 }
                                 record_force_final_reason(
                                     messages,
+                                    turn_messages,
                                     "kernel_turn_rlimit",
                                     iteration,
                                     None,
@@ -808,6 +821,7 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
                             RlimitDim::ToolCalls => {
                                 record_force_final_reason(
                                     messages,
+                                    turn_messages,
                                     "kernel_tool_call_rlimit",
                                     iteration,
                                     None,
@@ -826,6 +840,7 @@ pub(in crate::ai::driver::turn_runtime) fn handle_iteration_execution_for_model(
                     ) {
                         record_force_final_reason(
                             messages,
+                            turn_messages,
                             "kernel_tool_call_rlimit",
                             iteration,
                             None,

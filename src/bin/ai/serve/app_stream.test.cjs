@@ -231,7 +231,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
       const id = ++intervalId; intervals.set(id, { fn, delay }); return id;
     },
     clearInterval(id) { intervals.delete(id); },
-    shouldFollowOutput: () => false, followOutput() {}, closeProgressPhase() {},
+    shouldFollowOutput: () => false, followOutput() {}, reconcileTranscriptFollow() {}, closeProgressPhase() {},
     mutateTranscript(mutation) { mutation(); },
     renderMarkdown: (text) => text, decorateMath() {}, decorateAndLoad() {}, addAnswerCopy() {}, setAnswerDuration() {},
     showConfirm() {}, hideConfirm() {}, confirmShown: null, stopStaleFollow() {},
@@ -262,7 +262,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
     const activity = context.createLiveActivity(box, null);
     const mutate = (addedNodes = []) => observers.forEach((fn) => fn([{ addedNodes }]));
     return {
-      box, intervals,
+      context, box, intervals,
       progress: (text) => activity.subagents(text), finish: (reason) => activity.finish(reason),
       newActivity: () => context.createLiveActivity(box, null),
       step(ms = 1000) { clock.now += ms; for (const { fn } of [...intervals.values()]) fn(); },
@@ -4113,6 +4113,22 @@ test("subagent elapsed ticker pauses while hidden or detached and resumes one in
   assert.ok(structuredIdentityRows(h)[0].includes("running 51s")); h.attach();
   assert.ok(structuredIdentityRows(h)[0].includes("running 55s")); assert.equal(h.intervals.size, 1);
   h.remove(h.box.children[0]); assert.equal(h.intervals.size, 0); assert.deepEqual(h.bodies(), []);
+});
+
+test("subagent resume repaints elapsed state before reconciling transcript follow", () => {
+  const h = streamHarness({ activityOnly: true });
+  const observed = [];
+  h.context.reconcileTranscriptFollow = () => observed.push(structuredIdentityRows(h)[0]);
+  h.progress(structuredSubagents([structuredTask("worker", 42000)]));
+  h.step();
+  h.visible(false);
+  h.step(5000);
+  assert.deepEqual(observed, [], "hidden resumes do not request a scroll");
+  h.visible(true);
+  assert.equal(observed.length, 1);
+  assert.match(observed[0], /running 48s/, "follow sees the repainted clock, not the hidden snapshot");
+  h.fire("pageshow");
+  assert.equal(observed.length, 2, "pageshow also reconciles after the clock repaint");
 });
 
 test("subagent elapsed ticker ignores wall-clock changes and catches up on visibility", () => {

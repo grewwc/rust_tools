@@ -524,9 +524,8 @@ enum ToolLoopSignal {
     /// Many distinct targets have been covered; remind the model to first summarize current evidence
     /// and the single critical gap.
     ReadOnlyBreadth,
-    /// Last brake for pure read-only divergence: zero mutation in this turn, yet far more distinct
-    /// read-only targets than the breadth threshold have been touched without converging. Decoupled
-    /// from content novelty; switch to no-tool handoff and force an answer.
+    /// A broad investigation without a project mutation has stopped producing new evidence.
+    /// Switch to no-tool handoff and force an answer.
     ReadOnlyBreadthHard,
 }
 
@@ -632,8 +631,7 @@ struct ProgressLedger {
     /// Accumulated distinct read-only resources touched ("new target = information gain" judgment).
     /// Query/search-pattern variants on the same file collapse to one resource.
     seen_targets: FxHashSet<String>,
-    /// Accumulated successful read-only tool results seen. New content counts as new evidence even
-    /// when it comes from the same target.
+    /// Distinct successful reads and command payloads, independent of target or mutation intent.
     seen_evidence_fingerprints: FxHashSet<u64>,
     /// Consecutive no-progress rounds. Cleared whenever any round is judged as progress.
     consecutive_no_progress: usize,
@@ -1149,8 +1147,7 @@ impl TurnSupervisor {
     /// - Touching a new target resource this round (`extract_round_resource_targets` first
     ///   occurrence; query/search-pattern variants on one file are not new resources) → counts as
     ///   progress;
-    /// - A successful read-only tool returning content not seen before → new evidence, counts as
-    ///   progress;
+    /// - A successful read or command returning previously unseen evidence → counts as progress;
     /// - Or calling a mutation-class tool this round (`round_has_mutation`) → substantive action,
     ///   counts as progress.
     ///
@@ -1241,7 +1238,7 @@ impl TurnSupervisor {
                 self.progress.reset_escalation();
             }
             // Only **structural** progress (new target / mutation action) with a previously injected
-            // loop prompt clears the exact/coarse/target retry windows. New read-only result content
+            // loop prompt clears the exact/coarse/target retry windows. New result content
             // already counts toward made_progress above (the Progress Budget does not escalate on
             // efficient paging), but signature / target history is **never** cleared: otherwise
             // repeatedly paging the same file would never fill the coarse window because every page
@@ -3142,6 +3139,7 @@ async fn run_turn_body_round(
             pre_timeout_wrap_up_requested = true;
             record_force_final_reason(
                 &mut messages,
+                &mut turn_messages,
                 "subagent_pre_timeout_wrap_up",
                 iteration,
                 None,
@@ -3240,6 +3238,7 @@ async fn run_turn_body_round(
             pre_timeout_wrap_up_requested = true;
             record_force_final_reason(
                 &mut messages,
+                &mut turn_messages,
                 "subagent_pre_timeout_wrap_up",
                 iteration,
                 None,
@@ -3281,6 +3280,7 @@ async fn run_turn_body_round(
                     pre_timeout_wrap_up_requested = true;
                     record_force_final_reason(
                         &mut messages,
+                        &mut turn_messages,
                         "subagent_model_request_deadline",
                         iteration,
                         None,
@@ -3966,6 +3966,7 @@ async fn run_turn_body_round(
                     // so switching directories repeatedly cannot indefinitely expand the iteration budget.
                     record_force_final_reason(
                         &mut messages,
+                        &mut turn_messages,
                         "scoped_preflight_budget_exhausted",
                         iteration,
                         None,
@@ -4105,7 +4106,13 @@ async fn run_turn_body_round(
                     &question,
                     "target-rescan-hard-stop",
                 );
-                record_force_final_reason(&mut messages, "target_rescan", iteration, Some(&target));
+                record_force_final_reason(
+                    &mut messages,
+                    &mut turn_messages,
+                    "target_rescan",
+                    iteration,
+                    Some(&target),
+                );
                 force_final_response = true;
             }
             ToolLoopSignal::CoarseHard => {
@@ -4119,7 +4126,13 @@ async fn run_turn_body_round(
                     &question,
                     "low-yield-hard-stop",
                 );
-                record_force_final_reason(&mut messages, "low_yield_repetition", iteration, None);
+                record_force_final_reason(
+                    &mut messages,
+                    &mut turn_messages,
+                    "low_yield_repetition",
+                    iteration,
+                    None,
+                );
                 force_final_response = true;
             }
             ToolLoopSignal::RedundantRead(target, reads) => {
@@ -4146,6 +4159,7 @@ async fn run_turn_body_round(
                 );
                 record_force_final_reason(
                     &mut messages,
+                    &mut turn_messages,
                     "redundant_read",
                     iteration,
                     Some(&target),
@@ -4173,7 +4187,13 @@ async fn run_turn_body_round(
                     &question,
                     "tool-loop-hard-stop",
                 );
-                record_force_final_reason(&mut messages, "tool_loop", iteration, None);
+                record_force_final_reason(
+                    &mut messages,
+                    &mut turn_messages,
+                    "tool_loop",
+                    iteration,
+                    None,
+                );
                 force_final_response = true;
             }
             ToolLoopSignal::LowProgressSoft => {
@@ -4224,7 +4244,13 @@ async fn run_turn_body_round(
                     &question,
                     "low-progress-hard-stop",
                 );
-                record_force_final_reason(&mut messages, "progress_no_progress", iteration, None);
+                record_force_final_reason(
+                    &mut messages,
+                    &mut turn_messages,
+                    "progress_no_progress",
+                    iteration,
+                    None,
+                );
                 force_final_response = true;
             }
             ToolLoopSignal::ReadOnlyBreadthHard => {
@@ -4238,7 +4264,13 @@ async fn run_turn_body_round(
                     &question,
                     "read-only-breadth-hard-stop",
                 );
-                record_force_final_reason(&mut messages, "read_only_breadth", iteration, None);
+                record_force_final_reason(
+                    &mut messages,
+                    &mut turn_messages,
+                    "read_only_breadth",
+                    iteration,
+                    None,
+                );
                 force_final_response = true;
             }
         }

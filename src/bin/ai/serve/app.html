@@ -9276,11 +9276,14 @@ function scheduleJumpButtonUpdate() {
 let outputFollowFrame = null;
 let outputFollowRoot = null;
 let outputFollowRequest = null;
-function resetTranscriptScroll() {
+function cancelTranscriptFollowFrame() {
   if (outputFollowFrame !== null) cancelAnimationFrame(outputFollowFrame);
   outputFollowFrame = null;
   outputFollowRoot = null;
   outputFollowRequest = null;
+}
+function resetTranscriptScroll() {
+  cancelTranscriptFollowFrame();
   $("msgs")._resetScrollTracking?.();
 }
 function followOutput(wasFollowing, root = $("msgs")) {
@@ -9307,6 +9310,23 @@ function followOutput(wasFollowing, root = $("msgs")) {
     target._resetScrollTracking?.(false);
     updateJumpButton();
   });
+}
+// A background WebView can drop a queued animation callback without running it.
+// Reconcile only an already-allowed follow: reader suspension and explicit jumps
+// retain their existing semantics, and late callbacks fail the request identity
+// check in followOutput after this invalidation.
+function reconcileTranscriptFollow() {
+  const root = $("msgs");
+  if (!root || document.hidden || document.visibilityState === "hidden") return;
+  const follow = shouldFollowOutput(root);
+  cancelTranscriptFollowFrame();
+  if (!follow || jumpingToBottom) { updateJumpButton(); return; }
+  followOutput(true, root);
+}
+function wireTranscriptFollowResume() {
+  document.addEventListener("visibilitychange", reconcileTranscriptFollow);
+  window.addEventListener("pageshow", reconcileTranscriptFollow);
+  window.addEventListener("focus", reconcileTranscriptFollow);
 }
 function scrollToLatest(smooth = true) {
   const root = $("msgs");
@@ -11513,6 +11533,7 @@ function wireSubagentTicker() {
     if (document.hidden || subagentPageHidden) return;
     const now = performance.now();
     for (const clock of tickingSubagents) clock.paint(now);
+    reconcileTranscriptFollow();
   };
   document.addEventListener("visibilitychange", resume);
   window.addEventListener("pagehide", () => { subagentPageHidden = true; syncSubagentTicker(); });
@@ -21382,6 +21403,7 @@ function wire() {
   }, { passive: true });
   window.addEventListener("pagehide", () => rememberTranscriptPosition());
   $("jumpbottom").onclick = () => scrollToLatest(true);
+  wireTranscriptFollowResume();
   $("questionbtn").onclick = (event) => { event.stopPropagation(); openQuestionPanel(); };
   $("questionclose").onclick = closeQuestionPanel;
   wireChanges();
