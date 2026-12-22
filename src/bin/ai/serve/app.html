@@ -9860,10 +9860,10 @@ function planCountsMatch(rows, counts) {
 }
 function planStepInputOf(args) {
   if (!Array.isArray(args.steps) || !args.steps.length || args.steps.length > 20) return null;
-  if (args.steps.some((step) => !step || !Number.isSafeInteger(step.step) || step.step < 0 || typeof step.action !== "string"
+  if (args.steps.some((step) => !step || (step.step !== undefined && (!Number.isSafeInteger(step.step) || step.step < 0)) || typeof step.action !== "string"
     || (step.tool !== undefined && typeof step.tool !== "string") || (step.reason !== undefined && typeof step.reason !== "string")
     || (step.acceptance !== undefined && typeof step.acceptance !== "string"))) return null;
-  return args.steps.map((step) => ({ ...step, tool: step.tool ?? "unspecified", reason: step.reason || "" }));
+  return args.steps.map((step, index) => ({ ...step, step: step.step ?? index + 1, tool: step.tool ?? "unspecified", reason: step.reason || "" }));
 }
 // Exact argument prose establishes boundaries even when actions and reasons
 // contain newlines, parentheses or strings that look like result fields.
@@ -10044,15 +10044,17 @@ function projectPlanTool(call, output, options = {}) {
       const footer = [...body.matchAll(/(?:^|\n)---\n(\d+) step\(s\) planned\./g)].at(-1);
       if (!footer) return fallback("Plan details are available in Raw.");
       const total = Number(footer[1]);
-      const trailing = body.slice(footer.index);
-      const trailingLines = trailing.trim().split("\n");
+      const trailingLines = body.slice(footer.index).trim().split("\n");
+      const persistenceNote = "Plan state persists in the session assets (plan-state.json) and survives context compression; "
+        + "use `plan_read` to inspect the stored plan without changing it. `plan` only creates or replaces a plan — keep statuses current with `plan_update`.";
+      if (trailingLines.at(-1) === persistenceNote) trailingLines.pop();
       const metadataLines = trailingLines.filter((line) => line.startsWith(metadataPrefix));
       if (metadataLines.length > 1) return fallback("Plan metadata could not be read reliably.");
       if (trailingLines.slice(2).some((line) => line.trim() && !line.startsWith("Warning:") && !line.startsWith(metadataPrefix))) {
         return fallback("Plan footer could not be read reliably.");
       }
       if (metadataLines.length) readMetadata(metadataLines[0]);
-      result.warnings.push(...trailing.split("\n").filter((line) => line.startsWith("Warning:")));
+      result.warnings.push(...trailingLines.filter((line) => line.startsWith("Warning:")));
       body = body.slice(0, footer.index);
       if (body.startsWith("Progress:")) {
         const end = body.indexOf("\n");

@@ -277,46 +277,52 @@ fn save_working_context_checkpoint(
     Ok(path)
 }
 
-/// Marker message for a successful `plan` call. The working checkpoint file is written (or
-/// overwritten) and the model receives a stable path plus summary to recover the plan from.
-///
-/// `plan_update` does not append a marker (that would add one internal note per status flip);
-/// it refreshes that same file through `refresh_working_checkpoint_after_plan_update`.
-fn working_checkpoint_message_for_plan(
+/// Project a successful plan write from durable state, never from draft arguments.
+/// A status update refreshes the same file without adding a history marker.
+fn sync_plan_working_checkpoint(
     app: &App,
     tool_call: &ToolCall,
     result_content: &str,
 ) -> Option<Message> {
-    if tool_call.function.name != "plan" || result_content.trim().is_empty() {
-        return None;
+    let create_marker = match tool_call.function.name.as_str() {
+        "plan" => true,
+        "plan_update" => false,
+        _ => return None,
+    };
+    let state = load_plan_state(app).ok()??;
+    let mut title = state.summary.trim();
+    if title.is_empty() {
+        title = if create_marker {
+            let first_line = result_content
+                .lines()
+                .map(str::trim)
+                .find(|s| !s.is_empty())?;
+            first_line
+                .strip_prefix("Plan:")
+                .unwrap_or(first_line)
+                .trim()
+        } else {
+            state.steps.first()?.action.trim()
+        };
     }
-    if !tool_result_success_for_observer("plan", result_content) {
-        return None;
-    }
-
-    let args = serde_json::from_str::<Value>(&tool_call.function.arguments).ok();
-    // The persisted plan state is the single source for the step list and its statuses; the
-    // `plan` arguments are only a fallback for when persisting the plan failed.
-    let state = load_plan_state(app).ok().flatten();
-    let summary = truncate_checkpoint_summary(&plan_checkpoint_summary(
-        args.as_ref(),
-        state.as_ref(),
-        result_content,
-    ));
-    let body = build_plan_working_checkpoint_body(tool_call, args.as_ref(), state.as_ref());
+    let summary = truncate_checkpoint_summary(&format!("working_checkpoint: {title}"));
+    let body = build_plan_working_checkpoint_body(tool_call, &state);
     let marker = match save_working_context_checkpoint(app, &summary, &body) {
         Ok(path) => {
             publish_saved_plan_checkpoint(&summary, &body);
+            if !create_marker {
+                return None;
+            }
             format!("[context_checkpoint path={}] {}", path.display(), summary)
         }
         Err(error) => {
             if crate::ai::driver::runtime_ctx::terminal_output_enabled() {
                 eprintln!("failed to save working context checkpoint: {error}");
             }
-            format!(
-                "[context_checkpoint save_failed] working checkpoint: {}",
-                summary
-            )
+            if !create_marker {
+                return None;
+            }
+            format!("[context_checkpoint save_failed] working checkpoint: {summary}")
         }
     };
     Some(Message {
@@ -328,41 +334,6 @@ fn working_checkpoint_message_for_plan(
     })
 }
 
-/// Refresh the working checkpoint after a `plan_update` changed a step status.
-///
-/// The plan-time marker already points at this file, so a status change rewrites it in place
-/// instead of appending another internal note. Without persisted plan state this is a no-op.
-/// A failed rewrite leaves the previous checkpoint in place; the plan state remains authoritative.
-fn refresh_working_checkpoint_after_plan_update(app: &App, tool_call: &ToolCall) {
-    if tool_call.function.name != "plan_update" {
-        return;
-    }
-    let Ok(Some(state)) = load_plan_state(app) else {
-        return;
-    };
-    let args = serde_json::from_str::<Value>(&tool_call.function.arguments).ok();
-    // Keep the plan-time title semantics: a plan without a summary falls back to its first
-    // step instead of the content-free "plan updated" default.
-    let fallback_title = state
-        .steps
-        .first()
-        .map(|step| step.action.as_str())
-        .unwrap_or_default();
-    let summary = truncate_checkpoint_summary(&plan_checkpoint_summary(
-        args.as_ref(),
-        Some(&state),
-        fallback_title,
-    ));
-    let body = build_plan_working_checkpoint_body(tool_call, args.as_ref(), Some(&state));
-    match save_working_context_checkpoint(app, &summary, &body) {
-        Ok(_) => publish_saved_plan_checkpoint(&summary, &body),
-        Err(error) if crate::ai::driver::runtime_ctx::terminal_output_enabled() => {
-            eprintln!("failed to refresh working context checkpoint: {error}");
-        }
-        Err(_) => {}
-    }
-}
-
 fn publish_saved_plan_checkpoint(summary: &str, body: &str) {
     // Publish the saved step progress rather than using the excerpt budget for file metadata.
     let excerpt = body
@@ -371,50 +342,7 @@ fn publish_saved_plan_checkpoint(summary: &str, body: &str) {
     crate::ai::driver::runtime_ctx::publish_subagent_checkpoint_summary(summary, excerpt);
 }
 
-fn plan_checkpoint_summary(
-    args: Option<&Value>,
-    state: Option<&PlanState>,
-    result_content: &str,
-) -> String {
-    if let Some(summary) = args
-        .and_then(|args| args.get("summary"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-    {
-        return format!("working_checkpoint: {summary}");
-    }
-
-    if let Some(summary) = state
-        .map(|state| state.summary.trim())
-        .filter(|summary| !summary.is_empty())
-    {
-        return format!("working_checkpoint: {summary}");
-    }
-
-    let first_line = result_content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or("plan updated");
-    let summary = first_line
-        .strip_prefix("Plan:")
-        .unwrap_or(first_line)
-        .trim();
-    format!("working_checkpoint: {summary}")
-}
-
-/// Body of the working checkpoint.
-///
-/// `state` is the persisted plan state when it could be loaded; without it (persisting the
-/// plan failed) the step list falls back to the `plan` arguments and carries no statuses. The
-/// plan appears exactly once: the recovery snapshot already contains the step list, so there
-/// is no second "raw plan output" copy.
-fn build_plan_working_checkpoint_body(
-    tool_call: &ToolCall,
-    args: Option<&Value>,
-    state: Option<&PlanState>,
-) -> String {
+fn build_plan_working_checkpoint_body(tool_call: &ToolCall, state: &PlanState) -> String {
     let mut body = String::new();
     body.push_str("kind: runtime_owned_working_checkpoint\n");
     body.push_str(&format!("source_tool: {}\n", tool_call.function.name));
@@ -424,14 +352,9 @@ fn build_plan_working_checkpoint_body(
         chrono::Local::now().to_rfc3339()
     ));
     body.push_str("\n## Facts\n");
-    match state {
-        Some(_) => body.push_str(
-            "- The step list below is the live `plan` state, refreshed on every `plan_update`; the authoritative copy is the session's plan state.\n",
-        ),
-        None => body.push_str(
-            "- The plan state could not be loaded from this session; the step list below comes from the `plan` tool arguments and carries no statuses.\n",
-        ),
-    }
+    body.push_str(
+        "- The step list below is the live `plan` state, refreshed on every successful `plan_update`; the authoritative copy is the session's plan state.\n",
+    );
     body.push_str(
         "- This file is overwritten by runtime when a newer working checkpoint is produced.\n",
     );
@@ -448,75 +371,9 @@ fn build_plan_working_checkpoint_body(
         "- Durable subagent delivery/integration state is maintained in the sibling `task-evidence.md` checkpoint and injected automatically into parent turns.\n",
     );
     body.push_str("\n## Next Steps\n");
-    match state {
-        Some(state) => body.push_str(&state.render_recovery_snapshot()),
-        None => match render_plan_steps(args) {
-            Some(steps) => body.push_str(&steps),
-            None => body.push_str(
-                "- Step list unavailable: no persisted plan state and unreadable `plan` arguments.\n",
-            ),
-        },
-    }
+    body.push_str(&state.render_recovery_snapshot());
     body.push('\n');
     body
-}
-
-fn render_plan_steps(args: Option<&Value>) -> Option<String> {
-    let steps = args?
-        .get("steps")
-        .and_then(Value::as_array)
-        .filter(|steps| !steps.is_empty())?;
-    let mut rendered = String::new();
-    for (idx, step) in steps.iter().enumerate() {
-        let number = step
-            .get("step")
-            .and_then(Value::as_u64)
-            .unwrap_or((idx + 1) as u64);
-        let action = step
-            .get("action")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|action| !action.is_empty())
-            .unwrap_or("(missing action)");
-        let tool = step
-            .get("tool")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|tool| !tool.is_empty())
-            .unwrap_or("unspecified");
-        let delegate = step
-            .get("delegate")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let parallelizable = step
-            .get("parallelizable")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut tags = Vec::new();
-        if parallelizable {
-            tags.push("parallelizable");
-        }
-        if delegate {
-            tags.push("delegate");
-        }
-        let tags = if tags.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", tags.join(", "))
-        };
-        rendered.push_str(&format!(
-            "- [planned] Step {number} via `{tool}`{tags}: {action}\n"
-        ));
-        if let Some(reason) = step
-            .get("reason")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|reason| !reason.is_empty())
-        {
-            rendered.push_str(&format!("  Reason: {reason}\n"));
-        }
-    }
-    Some(rendered)
 }
 
 /// Strips legacy prune directives from hidden metadata and standalone visible
@@ -1131,11 +988,12 @@ pub(super) fn append_tool_result_messages_for_model(
         };
         messages.push(projected_tool_message);
         turn_messages.push(raw_tool_message);
-        if let Some(message) = working_checkpoint_message_for_plan(app, tool_call, &result.content)
+        // Rejected, suppressed and failed calls did not persist a new plan revision.
+        if outcome.is_some()
+            && !is_error
+            && let Some(message) = sync_plan_working_checkpoint(app, tool_call, &result.content)
         {
             working_checkpoint_messages.push(message);
-        } else {
-            refresh_working_checkpoint_after_plan_update(app, tool_call);
         }
     }
     for message in working_checkpoint_messages {
@@ -1517,9 +1375,8 @@ mod tests {
     };
     use super::{
         WORKING_CHECKPOINT_FILE_NAME, extract_context_checkpoints, record_hidden_self_note,
-        refresh_working_checkpoint_after_plan_update, save_context_checkpoint_in_dir,
-        smart_truncate_to_sentence, truncate_checkpoint_summary,
-        working_checkpoint_message_for_plan,
+        save_context_checkpoint_in_dir, smart_truncate_to_sentence, sync_plan_working_checkpoint,
+        truncate_checkpoint_summary,
     };
     use std::sync::{Arc, atomic::AtomicBool};
 
@@ -1944,6 +1801,17 @@ mod tests {
         assert!(is_repo_inspection_tool("tree"));
     }
 
+    fn checkpoint_for_persisted_plan(app: &App, call: &ToolCall) -> Message {
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        let state = crate::ai::tools::plan_state::record_plan(
+            app,
+            args["summary"].as_str().unwrap(),
+            args["steps"].as_array().unwrap(),
+        )
+        .unwrap();
+        sync_plan_working_checkpoint(app, call, &state.render()).expect("persisted plan marker")
+    }
+
     #[test]
     fn plan_result_updates_runtime_working_checkpoint_file() {
         let session_root = std::env::temp_dir().join(format!(
@@ -1967,12 +1835,7 @@ mod tests {
                 ]
             }),
         );
-        let first_message = working_checkpoint_message_for_plan(
-            &app,
-            &first_call,
-            "Plan: Inspect checkpoint flow\n\nStep 1. [read_file] Read driver checkpoint persistence",
-        )
-        .expect("plan result should create working checkpoint marker");
+        let first_message = checkpoint_for_persisted_plan(&app, &first_call);
         let first_marker = first_message.content.as_str().unwrap_or_default();
         let first_path = checkpoint_path_from_marker(first_marker);
 
@@ -2006,7 +1869,7 @@ mod tests {
         let first_body = std::fs::read_to_string(&first_path).unwrap();
         assert!(first_body.contains("kind: runtime_owned_working_checkpoint"));
         assert!(first_body.contains("## Next Steps"));
-        assert!(first_body.contains("Step 1 via `read_file`"));
+        assert!(first_body.contains("Step 1. [read_file]"));
         assert!(first_body.contains("## Files Modified"));
 
         let second_call = tool_call(
@@ -2023,19 +1886,14 @@ mod tests {
                 ]
             }),
         );
-        let second_message = working_checkpoint_message_for_plan(
-            &app,
-            &second_call,
-            "Plan: Patch checkpoint flow\n\nStep 1. [apply_patch] Apply minimal runtime-owned checkpoint patch",
-        )
-        .expect("new plan result should refresh working checkpoint marker");
+        let second_message = checkpoint_for_persisted_plan(&app, &second_call);
         let second_marker = second_message.content.as_str().unwrap_or_default();
         let second_path = checkpoint_path_from_marker(second_marker);
 
         assert_eq!(first_path, second_path);
         let second_body = std::fs::read_to_string(&second_path).unwrap();
         assert!(second_body.contains("Patch checkpoint flow"));
-        assert!(second_body.contains("Step 1 via `apply_patch`"));
+        assert!(second_body.contains("Step 1. [apply_patch]"));
         assert!(!second_body.contains("Inspect checkpoint flow"));
 
         let _ = std::fs::remove_dir_all(session_root);
@@ -2073,12 +1931,7 @@ mod tests {
                 "steps": [{"step": 1, "action": "Parent step", "tool": "read_file"}]
             }),
         );
-        let parent_marker = working_checkpoint_message_for_plan(
-            &parent_app,
-            &parent_call,
-            "Plan: Parent task\n\nStep 1. [read_file] Parent step",
-        )
-        .expect("parent plan should create working checkpoint marker");
+        let parent_marker = checkpoint_for_persisted_plan(&parent_app, &parent_call);
         let parent_path = checkpoint_path_from_marker(parent_marker.content.as_str().unwrap());
 
         let sub_call = tool_call(
@@ -2089,12 +1942,7 @@ mod tests {
                 "steps": [{"step": 1, "action": "Sub step", "tool": "read_file"}]
             }),
         );
-        let sub_marker = working_checkpoint_message_for_plan(
-            &sub_app,
-            &sub_call,
-            "Plan: Sub task\n\nStep 1. [read_file] Sub step",
-        )
-        .expect("subagent plan should create its own working checkpoint marker");
+        let sub_marker = checkpoint_for_persisted_plan(&sub_app, &sub_call);
         let sub_path = checkpoint_path_from_marker(sub_marker.content.as_str().unwrap());
 
         // The subagent must not reuse the parent's fixed working-checkpoint file.
@@ -2154,12 +2002,8 @@ mod tests {
         let progress = crate::ai::driver::runtime_ctx::new_subagent_progress_slot();
         let message =
             crate::ai::driver::runtime_ctx::SUBAGENT_PHASE.sync_scope(progress.clone(), || {
-                working_checkpoint_message_for_plan(
-                    &app,
-                    &plan_call,
-                    "Plan: Inspect checkpoint flow",
-                )
-                .expect("plan result should create a working checkpoint marker")
+                sync_plan_working_checkpoint(&app, &plan_call, "Plan: Inspect checkpoint flow")
+                    .expect("plan result should create a working checkpoint marker")
             });
         let initial_progress =
             crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&progress).unwrap();
@@ -2205,16 +2049,8 @@ mod tests {
             serde_json::json!({ "step": 1, "status": "done" }),
         );
         // A status flip refreshes the same file instead of appending another note.
-        assert!(
-            working_checkpoint_message_for_plan(
-                &app,
-                &update_call,
-                "Step 1. [read_file] Read driver checkpoint persistence (done)"
-            )
-            .is_none()
-        );
         crate::ai::driver::runtime_ctx::SUBAGENT_PHASE.sync_scope(progress.clone(), || {
-            refresh_working_checkpoint_after_plan_update(&app, &update_call);
+            assert!(sync_plan_working_checkpoint(&app, &update_call, "Step 1 updated").is_none());
         });
         let updated_progress =
             crate::ai::driver::runtime_ctx::subagent_progress_state_snapshot(&progress).unwrap();
@@ -2241,63 +2077,160 @@ mod tests {
         );
     }
 
-    #[test]
-    fn append_tool_result_messages_records_plan_working_checkpoint_marker() {
-        let session_root = std::env::temp_dir().join(format!(
-            "ai-plan-working-checkpoint-round-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let history_file = session_root.join("history.sqlite");
-        let mut app = test_app(history_file);
-        let call = tool_call(
-            "call_plan",
-            "plan",
-            serde_json::json!({
-                "summary": "Persist active plan",
-                "steps": [
-                    {
-                        "step": 1,
-                        "action": "Write checkpoint marker",
-                        "tool": "plan"
-                    }
-                ]
-            }),
+    fn run_plan_tool_round(app: &mut App, call: &ToolCall) -> (Vec<Message>, Vec<Message>) {
+        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
+        use crate::ai::mcp::McpClient;
+        let shared_mcp = Arc::new(std::sync::Mutex::new(McpClient::new()));
+        let ctx = DriverContext::new(
+            app.clone(),
+            shared_mcp.clone(),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
         );
-        let exec_result = exec_result_from_calls_and_contents(
-            std::slice::from_ref(&call),
-            &["Plan: Persist active plan\n\nStep 1. [plan] Write checkpoint marker".to_string()],
-        );
+        let result = DRIVER_CTX
+            .sync_scope(ctx, || {
+                crate::ai::driver::tools::execute_tool_calls(
+                    &app.session_id,
+                    &McpClient::new(),
+                    &shared_mcp,
+                    std::slice::from_ref(call),
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
         let mut messages = Vec::new();
         let mut turn_messages = Vec::new();
+        append_tool_result_messages(app, "", "", &[], &result, &mut messages, &mut turn_messages);
+        (messages, turn_messages)
+    }
 
-        append_tool_result_messages(
-            &mut app,
-            "",
-            "",
-            &[],
-            &exec_result,
-            &mut messages,
-            &mut turn_messages,
+    #[test]
+    fn plan_checkpoints_follow_only_successful_persisted_writes() {
+        use crate::ai::driver::runtime_ctx::{
+            SUBAGENT_PHASE, new_subagent_progress_slot, subagent_progress_state_snapshot,
+        };
+        use crate::ai::tools::plan_state::plan_state_path;
+        use serde_json::json;
+
+        let session_root =
+            std::env::temp_dir().join(format!("plan-round-{}", uuid::Uuid::new_v4()));
+        let mut app = test_app(session_root.join("history.sqlite"));
+        let call = tool_call(
+            "create",
+            "plan",
+            json!({"summary": "Persist active plan", "steps": [{"step": 7, "action": "Inspect"}]}),
         );
+        let progress = new_subagent_progress_slot();
+        SUBAGENT_PHASE.sync_scope(progress.clone(), || {
+            let revision = || {
+                subagent_progress_state_snapshot(&progress)
+                    .unwrap()
+                    .checkpoint_revision
+            };
+            let (messages, turn_messages) = run_plan_tool_round(&mut app, &call);
+            let marker = messages
+                .iter()
+                .find_map(|message| {
+                    message
+                        .content
+                        .as_str()
+                        .filter(|s| s.starts_with("[context_checkpoint path="))
+                })
+                .expect("successful plan marker");
+            assert!(
+                turn_messages
+                    .iter()
+                    .any(|msg| msg.content.as_str() == Some(marker))
+            );
+            let path = checkpoint_path_from_marker(marker);
+            assert!(path.is_file());
+            assert_eq!(revision(), 1);
 
-        let marker = messages
-            .iter()
-            .find_map(|message| {
-                (message.role == crate::ai::history::ROLE_INTERNAL_NOTE)
-                    .then(|| message.content.as_str())
-                    .flatten()
-                    .filter(|content| content.starts_with("[context_checkpoint path="))
-            })
-            .expect("plan result should append working checkpoint marker to live messages");
-        assert!(turn_messages.iter().any(|message| {
-            message
-                .content
+            let update = tool_call(
+                "update",
+                "plan_update",
+                json!({"step": 7, "status": "done"}),
+            );
+            let (messages, _) = run_plan_tool_round(&mut app, &update);
+            assert!(
+                !messages
+                    .iter()
+                    .any(|msg| msg.role == crate::ai::history::ROLE_INTERNAL_NOTE)
+            );
+            assert_eq!(revision(), 2);
+            let checkpoint = std::fs::read_to_string(&path).unwrap();
+            assert!(checkpoint.contains("Progress: 1/1 steps done."));
+            let state = std::fs::read(plan_state_path(&app)).unwrap();
+
+            let missing = tool_call(
+                "missing",
+                "plan_update",
+                json!({"step": 99, "status": "done"}),
+            );
+            let (messages, turn_messages) = run_plan_tool_round(&mut app, &missing);
+            assert_eq!(app.turn_tool_errors.get(&missing.id), Some(&true));
+            assert!(turn_messages.iter().any(|msg| {
+                msg.content
+                    .as_str()
+                    .is_some_and(|s| s.contains("Step 99 not found"))
+            }));
+            assert!(
+                !messages
+                    .iter()
+                    .any(|msg| msg.role == crate::ai::history::ROLE_INTERNAL_NOTE)
+            );
+            assert_eq!(std::fs::read(plan_state_path(&app)).unwrap(), state);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), checkpoint);
+            assert_eq!(
+                revision(),
+                2,
+                "a rejected update must not republish the checkpoint"
+            );
+        });
+        let _ = std::fs::remove_dir_all(session_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plan_save_failure_returns_error_without_checkpoint_or_publication() {
+        use crate::ai::driver::runtime_ctx::{
+            SUBAGENT_PHASE, new_subagent_progress_slot, subagent_progress_state_snapshot,
+        };
+        let session_root =
+            std::env::temp_dir().join(format!("plan-save-error-{}", uuid::Uuid::new_v4()));
+        let mut app = test_app(session_root.join("history.sqlite"));
+        let path = crate::ai::tools::plan_state::plan_state_path(&app);
+        // A dangling assets symlink lets the initial load see no plan, but even
+        // a privileged test process cannot create the directory for the save.
+        std::os::unix::fs::symlink(session_root.join("missing"), path.parent().unwrap()).unwrap();
+        let call = tool_call(
+            "unsaved",
+            "plan",
+            serde_json::json!({"steps": [{"action": "Draft"}]}),
+        );
+        let progress = new_subagent_progress_slot();
+        let (messages, turn_messages) =
+            SUBAGENT_PHASE.sync_scope(progress.clone(), || run_plan_tool_round(&mut app, &call));
+        assert_eq!(app.turn_tool_errors.get(&call.id), Some(&true));
+        assert!(turn_messages.iter().any(|msg| {
+            msg.content
                 .as_str()
-                .is_some_and(|content| content == marker)
+                .is_some_and(|s| s.contains("Plan not saved: cannot create plan-state dir"))
         }));
-        let path = checkpoint_path_from_marker(marker);
-        assert!(path.is_file(), "working checkpoint asset should exist");
-
+        assert!(
+            !messages
+                .iter()
+                .any(|msg| msg.role == crate::ai::history::ROLE_INTERNAL_NOTE)
+        );
+        assert!(!path.exists());
+        assert!(!path.parent().unwrap().join("context-checkpoints").exists());
+        assert_eq!(
+            subagent_progress_state_snapshot(&progress)
+                .unwrap()
+                .checkpoint_revision,
+            0
+        );
         let _ = std::fs::remove_dir_all(session_root);
     }
 

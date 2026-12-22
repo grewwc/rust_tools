@@ -54,8 +54,9 @@ routing, commands, observation, and terminal output.
     only part of a set describes that part. Simple common-knowledge answers
     stay plain, with no added citations, qualifiers, or steps.
     - **Completion.** After a provable `apply_patch`/`write_file` mutation, tool
-      records alone decide: command intent and temp-only effects do not count;
-      provable zero post-mutation activity reopens once, then warns.
+      records alone decide: command intent and temp-only effects do not count as
+      mutations. Plan bookkeeping is not post-mutation activity; without observed
+      follow-up work the gate reopens once, then warns.
       Command-level changes are intent classification and never trigger the gate;
       non-mutation action promises have no gate of their own.
     - **Citation.** Reopen once for locally provably bad `path:line` citations;

@@ -306,6 +306,53 @@ fn recoverable_pause_gate_reopens_the_turn_until_the_paused_call_is_retried() {
 }
 
 #[test]
+fn completion_gate_ignores_plan_bookkeeping_after_a_patch() {
+    use serde_json::json;
+
+    let mut record = vec![
+        assistant_tool_call_message(test_tool_call(
+            "patch",
+            "apply_patch",
+            json!({"patch": "*** Begin Patch\n*** Update File: lib.rs\n@@\n-fn old() {}\n+fn updated() {}\n*** End Patch"}),
+        )),
+        tool_result_message("patch", "Successfully patched 1 file."),
+    ];
+    for (name, args) in [
+        (
+            "plan_update",
+            json!({"step": 1, "status": "done", "verification": {"status": "verified"}}),
+        ),
+        ("plan_read", json!({})),
+        ("plan", json!({"steps": [{"action": "Verify"}]})),
+    ] {
+        record.push(assistant_tool_call_message(test_tool_call(
+            name, name, args,
+        )));
+        record.push(tool_result_message(
+            name,
+            "Plan: Demo\nProgress: 1/1 steps done.",
+        ));
+        let mut messages = record.clone();
+        assert_eq!(
+            completion_evidence_gate_action(&mut messages, &record, "Done.", false, 2, 16),
+            CompletionEvidenceGateAction::Reopen,
+            "{name}"
+        );
+    }
+    record.push(assistant_tool_call_message(test_tool_call(
+        "read",
+        "read_file",
+        json!({"file_path": "lib.rs"}),
+    )));
+    record.push(tool_result_message("read", "1\tfn updated() {}"));
+    let mut messages = record.clone();
+    assert_eq!(
+        completion_evidence_gate_action(&mut messages, &record, "Done.", false, 2, 16),
+        CompletionEvidenceGateAction::Allow
+    );
+}
+
+#[test]
 fn completion_evidence_gate_allows_unrecognized_post_mutation_activity_silently() {
     // The model verified after the mutation only with commands the classifier cannot
     // recognize (python3 scripts): there is real post-mutation activity but no

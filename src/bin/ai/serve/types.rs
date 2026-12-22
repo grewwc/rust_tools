@@ -159,6 +159,9 @@ pub(crate) struct EventRecord {
     pub(crate) seq: u64,
     pub(crate) event: String,
     pub(crate) data: String,
+    /// Publication time, used to age live task counters when the record is
+    /// replayed to a client that attached later.
+    pub(crate) created_at: std::time::Instant,
 }
 
 /// Bounded per-session event logs plus metadata invalidations that outlive one turn.
@@ -383,17 +386,19 @@ impl SessionEventLog {
         let data = data.to_string();
         let size = data.len();
         let preview = task_report_replay_preview(&event, &data);
+        let created_at = std::time::Instant::now();
         if let Ok(mut events) = self.events.lock() {
             // Assign the sequence under the lock: the deque is then ordered by
             // sequence, which is what `since` relies on to find a cursor.
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
-            let record = EventRecord { seq, event, data };
+            let record = EventRecord { seq, event, data, created_at };
             if let Some(data) = preview {
                 if let Ok(mut reports) = self.task_reports.lock() {
                     reports.push_back(EventRecord {
                         seq,
                         event: record.event.clone(),
                         data,
+                        created_at,
                     });
                     while reports.len() > MAX_EVENT_RECORDS {
                         reports.pop_front();
@@ -465,11 +470,65 @@ impl SessionEventLog {
 
 #[cfg(feature = "serve")]
 impl EventRecord {
-    pub(crate) fn into_event(self) -> Event {
+    pub(crate) fn into_event(mut self) -> Event {
+        // Whole seconds only: a record served while still live stays
+        // byte-identical, and the client keeps aging the remainder from its
+        // own receipt time.
+        let age = std::time::Duration::from_secs(self.created_at.elapsed().as_secs());
+        age_replayed_task_report(&mut self.data, age);
         Event::default()
             .id(self.seq.to_string())
             .event(self.event)
             .data(self.data)
+    }
+}
+
+/// Age the live counters of a replayed task report by the record's own age.
+///
+/// A task report is sampled when its event is published, so a running task's
+/// elapsed time and its "last activity" age are exact only at that moment.
+/// The activity age is near zero in the sample because publication follows the
+/// activity itself. A client attaching later (a reloaded page replays from
+/// sequence 0) would restart both counters from those sampled values; adding
+/// the record's age resumes them instead. Only running tasks age: a finished
+/// task's elapsed time is final.
+#[cfg(feature = "serve")]
+fn age_replayed_task_report(data: &mut String, age: std::time::Duration) {
+    let age_ms = age.as_millis().min(u64::MAX as u128) as u64;
+    // Producers serialize the key literally; skip parsing payloads without it.
+    if age_ms == 0 || !data.contains("task_report") {
+        return;
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(data) else {
+        return;
+    };
+    let Some(tasks) = value
+        .get_mut("task_report")
+        .and_then(|report| report.get_mut("tasks"))
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return;
+    };
+    let mut changed = false;
+    for task in tasks {
+        if task.get("active").and_then(serde_json::Value::as_bool) != Some(true) {
+            continue;
+        }
+        if let Some(elapsed) = task.get("elapsed_ms").and_then(serde_json::Value::as_u64) {
+            task["elapsed_ms"] = elapsed.saturating_add(age_ms).into();
+            changed = true;
+        }
+        if let Some(progress) = task.get_mut("progress").and_then(serde_json::Value::as_object_mut)
+            && let Some(stale) = progress
+                .get("stale_for_ms")
+                .and_then(serde_json::Value::as_u64)
+        {
+            progress.insert("stale_for_ms".into(), stale.saturating_add(age_ms).into());
+            changed = true;
+        }
+    }
+    if changed {
+        *data = value.to_string();
     }
 }
 
@@ -1454,6 +1513,65 @@ mod tests {
         let output = value["output"].as_str().unwrap();
         assert_eq!(output.len(), 1998);
         assert_eq!(output.chars().count(), 666);
+    }
+
+    #[test]
+    fn replay_ages_running_task_counters_by_the_record_age() {
+        let data = serde_json::json!({
+            "text": "subagents",
+            "task_report": {
+                "schema": "ai.task-report",
+                "version": 1,
+                "operation": "task_wait",
+                "snapshot": false,
+                "tasks": [
+                    {
+                        "task_id": "run",
+                        "description": "d",
+                        "agent": "build",
+                        "model": "model",
+                        "status": "running",
+                        "active": true,
+                        "elapsed_ms": 1_000,
+                        "progress": {
+                            "phase": "working",
+                            "elapsed_ms": 1_000,
+                            "stale_for_ms": 0,
+                            "checkpoint_due": false,
+                            "sequence": 3,
+                            "checkpoint_revision": 0,
+                            "timeline": [],
+                        },
+                    },
+                    {
+                        "task_id": "done",
+                        "description": "d",
+                        "agent": "build",
+                        "model": "model",
+                        "status": "completed",
+                        "active": false,
+                        "elapsed_ms": 900,
+                    },
+                ],
+            },
+        })
+        .to_string();
+        let mut aged = data.clone();
+        age_replayed_task_report(&mut aged, std::time::Duration::from_secs(65));
+        let value: serde_json::Value = serde_json::from_str(&aged).unwrap();
+        assert_eq!(value["task_report"]["tasks"][0]["elapsed_ms"], 66_000);
+        assert_eq!(
+            value["task_report"]["tasks"][0]["progress"]["stale_for_ms"],
+            65_000
+        );
+        // A finished task's elapsed time is final; untouched fields keep their values.
+        assert_eq!(value["task_report"]["tasks"][1]["elapsed_ms"], 900);
+        assert_eq!(value["task_report"]["tasks"][0]["progress"]["sequence"], 3);
+        assert_eq!(value["text"], "subagents");
+        // No age (a record served while still live) leaves the payload byte-identical.
+        let mut fresh = data.clone();
+        age_replayed_task_report(&mut fresh, std::time::Duration::ZERO);
+        assert_eq!(fresh, data);
     }
 
     /// Sequence numbers and data a client receives for a cursor.

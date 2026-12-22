@@ -17,28 +17,17 @@ fn execute_plan(args: &Value) -> Result<String, String> {
         return Err("Plan must contain at least one step.".to_string());
     }
 
-    // Render through the shared state model rather than duplicating formatting here.
-    // Then register the plan as session state for later updates. Registration
-    // failures do not suppress the plan output, but must remain visible as a warning.
-    let rendered = crate::ai::tools::plan_state::PlanState::build(summary, steps, None)?.render();
-    if let Some(ctx) = crate::ai::driver::runtime_ctx::try_current() {
-        match crate::ai::tools::plan_state::record_plan(&ctx.app_proto, summary, steps) {
-            // Render persisted state so replanning preserves completed-step suffixes and progress.
-            // Inspection uses a read-only tool, not a status update or a session-file read.
-            Ok(state) => Ok(format!(
-                "{}\nPlan state persists in the session assets (plan-state.json) and survives \
-                 context compression; use `plan_read` to inspect the stored plan without \
-                 changing it. `plan` only creates or replaces a plan — keep statuses current with \
-                 `plan_update`.\n",
-                state.render()
-            )),
-            Err(e) => Ok(format!(
-                "{rendered}\nWarning: could not register this plan as session state (plan_update will fail until this is fixed): {e}\n"
-            )),
-        }
-    } else {
-        Ok(rendered)
-    }
+    let ctx = crate::ai::driver::runtime_ctx::try_current()
+        .ok_or("Plan not saved: `plan` requires an active driver session.")?;
+    let state = crate::ai::tools::plan_state::record_plan(&ctx.app_proto, summary, steps)
+        .map_err(|error| format!("Plan not saved: {error}"))?;
+    Ok(format!(
+        "{}\nPlan state persists in the session assets (plan-state.json) and survives \
+         context compression; use `plan_read` to inspect the stored plan without \
+         changing it. `plan` only creates or replaces a plan — keep statuses current with \
+         `plan_update`.\n",
+        state.render()
+    ))
 }
 
 inventory::submit!(ToolRegistration {
@@ -79,6 +68,46 @@ inventory::submit!(ToolHistoryPolicyRegistration {
 mod tests {
     use super::*;
 
+    use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
+    use crate::ai::mcp::McpClient;
+    use crate::ai::types::App;
+    use std::sync::{Arc, Mutex};
+
+    fn with_plan_session<T>(f: impl FnOnce(&App) -> T) -> T {
+        struct TempDirGuard(std::path::PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root =
+            TempDirGuard(std::env::temp_dir().join(format!("plan-tools-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir(&root.0).unwrap();
+        let mut app = crate::ai::middleware::test_util::test_app();
+        app.session_history_file = root.0.join("session.sqlite");
+        let ctx = DriverContext::new(
+            app.clone(),
+            Arc::new(Mutex::new(McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+        DRIVER_CTX.sync_scope(ctx, || f(&app))
+    }
+
+    fn saved_plan(args: &Value) -> String {
+        with_plan_session(|_| execute_plan(args).unwrap())
+    }
+
+    #[test]
+    fn persisted_plan_card_fixture_matches_execute_plan_output() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../serve/fixtures/persisted_plan.json")).unwrap();
+        assert_eq!(
+            saved_plan(&fixture["args"]),
+            fixture["output"].as_str().unwrap()
+        );
+    }
+
     #[test]
     fn plan_delegation_schema_requires_net_benefit() {
         let schema: Value = serde_json::from_str(include_str!("../tool_descriptions/plan.json"))
@@ -110,14 +139,14 @@ mod tests {
         let policy = description
             .split_once('\n')
             .map_or(description, |(_, policy)| policy);
-        let result = execute_plan(&serde_json::json!({
+        let result = saved_plan(&serde_json::json!({
             "summary": "Serial shared discovery with uncertain handoff benefit",
             "steps": [
                 {"step": 1, "action": "Read file A", "tool": "read_file", "delegate": false},
                 {"step": 2, "action": "Read file B using A", "tool": "read_file", "delegate": false},
                 {"step": 3, "action": "Check the result", "tool": "execute_command", "delegate": false}
             ]
-        })).unwrap();
+        }));
         assert!(
             result.contains(policy),
             "zero-delegate output must use the schema policy: {result}"
@@ -125,7 +154,13 @@ mod tests {
         assert!(result.contains("benefit outweighs handoff overhead"));
         assert!(result.contains("net benefit is marginal or uncertain"));
         assert!(result.contains("only if active skill delegation requirements are met"));
-        let footer = result.split_once("step(s) planned.").unwrap().1;
+        let footer = result
+            .split_once("step(s) planned.")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
         assert!(
             footer.chars().count() < 450,
             "compact zero-delegate footer: {footer}"
@@ -154,7 +189,7 @@ mod tests {
             ],
             "summary": "Fix bug in main.rs"
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         assert!(result.contains("Fix bug in main.rs"));
         assert!(result.contains("Step 1."));
         assert!(result.contains("Step 2."));
@@ -166,7 +201,8 @@ mod tests {
     fn plan_schema_accepts_steps_without_explicit_step_numbers() {
         let schema: Value = serde_json::from_str(include_str!("../tool_descriptions/plan.json"))
             .expect("valid built-in plan schema");
-        let validator = jsonschema::validator_for(&schema).expect("compile plan schema");
+        let validator =
+            jsonschema::validator_for(&schema["parameters"]).expect("compile plan parameters");
         assert!(validator.is_valid(&serde_json::json!({
             "summary": "Omit redundant step numbers",
             "steps": [
@@ -174,14 +210,13 @@ mod tests {
                 {"action": "Patch file A", "tool": "apply_patch"}
             ]
         })));
-        let result = execute_plan(&serde_json::json!({
+        let result = saved_plan(&serde_json::json!({
             "summary": "Omit redundant step numbers",
             "steps": [
                 {"action": "Read file A", "tool": "read_file"},
                 {"action": "Patch file A", "tool": "apply_patch"}
             ]
-        }))
-        .unwrap();
+        }));
         assert!(result.contains("Step 1."), "{result}");
         assert!(result.contains("Step 2."), "{result}");
     }
@@ -196,6 +231,12 @@ mod tests {
         assert!(
             !step_props.contains_key("step"),
             "step numbers derive from array order and must not be published as a model-facing property"
+        );
+        assert!(
+            step_props["parallelizable"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("no dependency on earlier steps")
         );
         let action_desc = step_props["action"]["description"]
             .as_str()
@@ -218,10 +259,19 @@ mod tests {
             "summary": "Legacy explicit numbering",
             "steps": [{"step": 3, "action": "Keep explicit numbering", "tool": "read_file"}]
         });
-        let validator = jsonschema::validator_for(&schema).expect("compile plan schema");
+        let validator =
+            jsonschema::validator_for(&schema["parameters"]).expect("compile plan parameters");
         assert!(validator.is_valid(&legacy_args));
-        let result = execute_plan(&legacy_args).unwrap();
+        assert!(!validator.is_valid(&serde_json::json!({"steps": [{"step": 3}]})));
+        let result = saved_plan(&legacy_args);
         assert!(result.contains("Step 3."), "{result}");
+    }
+
+    #[test]
+    fn plan_requires_a_session_to_report_success() {
+        let error =
+            execute_plan(&serde_json::json!({"steps": [{"action": "Inspect"}]})).unwrap_err();
+        assert!(error.starts_with("Plan not saved:"), "{error}");
     }
 
     #[test]
@@ -264,7 +314,7 @@ mod tests {
                 }
             ]
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         // Explicit parallelizable delegated steps should use concurrent task_spawn branches.
         assert!(result.contains("||"));
         assert!(result.contains("[delegate]"));
@@ -290,7 +340,7 @@ mod tests {
                 }
             ]
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         assert!(!result.contains("||"));
         assert!(result.contains("[delegate]"));
         assert!(result.contains("1 step(s) marked for delegation."));
@@ -324,7 +374,7 @@ mod tests {
                 }
             ]
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         assert!(result.contains("Proceed to execute"));
         assert!(result.contains("reconsider"));
         assert!(!result.contains("task_spawn"));
@@ -342,7 +392,7 @@ mod tests {
                 { "step": 2, "action": "Fix module B", "tool": "apply_patch", "delegate": true, "parallelizable": true }
             ]
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         assert!(result.contains("2 step(s) marked for delegation."));
         assert!(result.contains("concurrently via task_spawn"));
         assert!(result.contains("single task_wait"));
@@ -360,7 +410,7 @@ mod tests {
                 { "step": 2, "action": "Fix module B", "tool": "apply_patch", "delegate": true }
             ]
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         assert!(result.contains("2 step(s) marked for delegation."));
         assert!(
             result.contains("spawn a dependent step only after its input exists"),
@@ -381,7 +431,7 @@ mod tests {
                 { "step": 2, "action": "Fix module B", "tool": "apply_patch", "delegate": true }
             ]
         });
-        let result = execute_plan(&args).unwrap();
+        let result = saved_plan(&args);
         assert!(result.contains("Spawn the single parallel delegated step via task_spawn"));
         assert!(
             result.contains("Batch independent delegated steps in one task_spawn"),
@@ -393,40 +443,7 @@ mod tests {
 
     #[test]
     fn test_replan_echo_keeps_completed_steps_status() {
-        use crate::ai::driver::runtime_ctx::{DRIVER_CTX, DriverContext};
-        use crate::ai::mcp::{McpClient, SharedMcpClient};
         use crate::ai::tools::plan_state::StepStatus;
-        use std::sync::{Arc, Mutex};
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        // The drop guard cleans the temporary directory even when an assertion panics.
-        struct TempDirGuard(std::path::PathBuf);
-        impl Drop for TempDirGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-
-        // Regression: after plan_update marks a step done, invoking `plan` again must
-        // preserve the persisted status suffix and progress line. Rendering only the
-        // raw arguments made completed steps appear pending after replanning.
-        let base = std::env::temp_dir().join(format!(
-            "plan-tools-replan-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let _guard = TempDirGuard(base.clone());
-        let mut app = crate::ai::middleware::test_util::test_app();
-        // The plan state path is derived from `session_history_file`, not
-        // `config.history_file`. Keep it under the temporary directory to prevent
-        // state leaking through the shared `default.assets/` fallback between runs.
-        app.session_history_file = base.join("session.sqlite");
-        app.session_id = "plan-tools-replan-test".to_string();
 
         let args = serde_json::json!({
             "summary": "Sequential read then patch",
@@ -436,14 +453,7 @@ mod tests {
             ]
         });
 
-        let ctx = DriverContext::new(
-            app.clone(),
-            Arc::new(Mutex::new(McpClient::new())) as SharedMcpClient,
-            Arc::new(Vec::new()),
-            Arc::new(Vec::new()),
-        );
-
-        let result = DRIVER_CTX.sync_scope(ctx, || {
+        let result = with_plan_session(|app| {
             // A new plan starts with every step pending and no status suffix.
             let first = execute_plan(&args).unwrap();
             assert!(!first.contains("(done)"));
@@ -468,8 +478,7 @@ mod tests {
             );
 
             // Persist step 1 through the same load-mutate-save path as plan_update.
-            crate::ai::tools::plan_state::update_plan_step(&app, 1, StepStatus::Done, None)
-                .unwrap();
+            crate::ai::tools::plan_state::update_plan_step(app, 1, StepStatus::Done, None).unwrap();
 
             // Replanning with the same arguments must preserve the completed suffix
             // and progress line while leaving the pending step suffix-free.

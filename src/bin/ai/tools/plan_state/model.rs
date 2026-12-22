@@ -2,6 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use rust_tools::commonw::{FastMap, FastSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -115,6 +116,15 @@ pub(crate) struct PlanStepState {
 }
 
 impl PlanStepState {
+    fn same_spec(&self, other: &Self) -> bool {
+        self.action == other.action
+            && self.reason == other.reason
+            && self.tool == other.tool
+            && self.acceptance == other.acceptance
+            && self.delegate == other.delegate
+            && self.parallelizable == other.parallelizable
+    }
+
     pub(crate) fn explicit_gap(&self) -> Option<&str> {
         self.verification
             .as_ref()?
@@ -153,29 +163,15 @@ impl PlanState {
         raw_steps: &[Value],
         previous: Option<&PlanState>,
     ) -> Result<Self, String> {
-        let steps = parse_step_specs(raw_steps)?;
-        let steps = match previous {
-            Some(prev) => steps
-                .into_iter()
-                .map(|mut spec| {
-                    if let Some(carried) = prev.steps.iter().find(|s| {
-                        s.step == spec.step
-                            && s.action == spec.action
-                            && s.tool == spec.tool
-                            && s.reason == spec.reason
-                            && s.acceptance == spec.acceptance
-                            && s.delegate == spec.delegate
-                            && s.parallelizable == spec.parallelizable
-                    }) {
-                        spec.status = carried.status;
-                        spec.note = carried.note.clone();
-                        spec.verification = carried.verification.clone();
-                    }
-                    spec
-                })
-                .collect(),
-            None => steps,
-        };
+        let mut steps = parse_step_specs(raw_steps)?;
+        if let Some(previous) = previous {
+            for (index, old) in replan_matches(&steps, raw_steps, &previous.steps) {
+                let step = &mut steps[index];
+                step.status = old.status;
+                step.note = old.note.clone();
+                step.verification = old.verification.clone();
+            }
+        }
         Ok(Self {
             schema_version: 1,
             summary: summary.to_string(),
@@ -269,9 +265,54 @@ impl PlanState {
     }
 }
 
+fn replan_matches<'a>(
+    steps: &[PlanStepState],
+    raw_steps: &[Value],
+    previous: &'a [PlanStepState],
+) -> Vec<(usize, &'a PlanStepState)> {
+    // An explicit address is reserved even if the caller replaced its specification.
+    let pinned: FastSet<_> = raw_steps
+        .iter()
+        .filter_map(|raw| raw["step"].as_u64())
+        .collect();
+    let by_number: FastMap<_, _> = previous.iter().map(|step| (step.step, step)).collect();
+    steps
+        .iter()
+        .enumerate()
+        .filter_map(|(index, spec)| {
+            let at_number = |number| {
+                by_number
+                    .get(&number)
+                    .copied()
+                    .filter(|old| spec.same_spec(old))
+            };
+            if pinned.contains(&spec.step) {
+                return at_number(spec.step).map(|old| (index, old));
+            }
+            let implicit_match =
+                |s: &&PlanStepState| !pinned.contains(&s.step) && spec.same_spec(s);
+            let mut old_group = previous.iter().filter(implicit_match);
+            let first = old_group.next()?;
+            let size = 1 + old_group.count();
+            let mut new_group = steps.iter().filter(implicit_match);
+            if size != new_group.clone().count() {
+                return None;
+            }
+            if size == 1 {
+                return Some((index, first));
+            }
+            // Identical implicit steps are distinguishable only at unchanged addresses.
+            if new_group.all(|s| at_number(s.step).is_some()) {
+                return at_number(spec.step).map(|old| (index, old));
+            }
+            None
+        })
+        .collect()
+}
+
 fn parse_step_specs(raw_steps: &[Value]) -> Result<Vec<PlanStepState>, String> {
     let mut out = Vec::with_capacity(raw_steps.len());
-    let mut seen_steps = rust_tools::commonw::FastSet::default();
+    let mut seen_steps = FastSet::default();
     for (index, step) in raw_steps.iter().enumerate() {
         let step_obj = step.as_object().ok_or("Each step must be a JSON object.")?;
         let step_num = match step_obj.get("step") {
@@ -433,6 +474,74 @@ mod tests {
             .apply_update_with_verification(1, StepStatus::Skipped, None, Some(replacement.clone()))
             .unwrap();
         assert_eq!(state.steps[0].verification, Some(replacement));
+    }
+
+    #[test]
+    fn replan_does_not_assign_ambiguous_duplicate_progress() {
+        use serde_json::json;
+        let a = json!({"action": "Repeat"});
+        let b = json!({"action": "Report"});
+        let mut prev = PlanState::build("", &[a.clone(), a.clone(), b.clone()], None).unwrap();
+        prev.apply_update(1, StepStatus::Done, Some("first".into()))
+            .unwrap();
+        prev.apply_update(2, StepStatus::Failed, Some("second".into()))
+            .unwrap();
+        let replan = |steps: &[Value]| PlanState::build("", steps, Some(&prev)).unwrap().steps;
+        // Unchanged addresses and explicit identities are distinguishable.
+        assert_eq!(replan(&[a.clone(), a.clone(), b.clone()]), prev.steps);
+        let explicit = replan(&[
+            json!({"step": 2, "action": "Repeat"}),
+            json!({"step": 1, "action": "Repeat"}),
+        ]);
+        assert_eq!(explicit, [prev.steps[1].clone(), prev.steps[0].clone()]);
+        // Overlapping positions after a move, removal or insertion are not identities.
+        for steps in [
+            vec![b.clone(), a.clone(), a.clone()],
+            vec![a.clone()],
+            vec![a.clone(), a.clone(), a.clone()],
+        ] {
+            assert!(
+                replan(&steps)
+                    .iter()
+                    .all(|step| step.status == StepStatus::Pending && step.note.is_none())
+            );
+        }
+        // One explicit address disambiguates the other implicit occurrence.
+        let pinned = replan(&[
+            json!({"step": 9, "action": "Report"}),
+            json!({"step": 1, "action": "Repeat"}),
+            a,
+        ]);
+        assert_eq!(pinned[1], prev.steps[0]);
+        assert_eq!(pinned[2].step, 3);
+        assert_eq!(pinned[2].status, prev.steps[1].status);
+        assert_eq!(pinned[2].note, prev.steps[1].note);
+    }
+
+    #[test]
+    fn replan_reserves_reused_explicit_numbers_and_matches_full_implicit_specs() {
+        use serde_json::json;
+        let prev: PlanState = serde_json::from_value(json!({
+            "schema_version": 1, "summary": "Old", "updated_at_ms": 0,
+            "steps": [{"step": 7, "action": "Inspect", "tool": "read_file", "status": "done", "note": "observed"}]
+        })).unwrap();
+        let inspect = json!({"action": "Inspect", "tool": "read_file"});
+        let build = |steps: &[Value]| PlanState::build("", steps, Some(&prev)).unwrap().steps;
+        let moved = build(&[inspect.clone()]);
+        assert_eq!(moved[0].step, 1);
+        assert_eq!(moved[0].status, StepStatus::Done);
+        assert_eq!(moved[0].note, prev.steps[0].note);
+        for steps in [
+            vec![inspect.clone(), json!({"step": 7, "action": "Replacement"})],
+            vec![inspect.clone(), inspect],
+            vec![json!({"action": "Inspect", "tool": "read_file", "acceptance": "New criterion"})],
+        ] {
+            assert!(
+                build(&steps)
+                    .iter()
+                    .all(|step| step.status == StepStatus::Pending && step.note.is_none())
+            );
+        }
     }
 
     #[test]

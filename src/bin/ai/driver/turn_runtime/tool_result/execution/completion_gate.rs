@@ -35,8 +35,8 @@ pub(in crate::ai::driver::turn_runtime) struct CompletionEvidenceState {
     pub(in crate::ai::driver::turn_runtime) successful_post_mutation_verification: bool,
     successful_post_mutation_scope_review: bool,
     successful_post_mutation_behavior_check: bool,
-    /// Whether any successful tool call ran after the mutation (a command or a read-only
-    /// tool such as read_file). The classifier cannot exhaustively recognize verification
+    /// Whether a successful call other than plan bookkeeping ran after the mutation
+    /// (e.g. a command or read_file). The classifier cannot exhaustively recognize verification
     /// commands (e.g. python3 scripts); such calls do not prove the check passed, but they
     /// do prove the model did post-mutation work. When set, the gate silently Allows —
     /// asserting “no check observed” would be false and would tempt the model to
@@ -219,7 +219,13 @@ pub(in crate::ai::driver::turn_runtime) fn completion_evidence_state(
             state.successful_post_mutation_behavior_check = false;
             state.successful_post_mutation_activity = false;
             state.successful_post_mutation_failed_check = false;
-        } else if state.successful_mutation {
+        } else if state.successful_mutation
+            && !matches!(
+                tool_call.function.name.as_str(),
+                "plan" | "plan_read" | "plan_update"
+            )
+        {
+            // Plan bookkeeping describes work; it does not inspect the mutation.
             // Successful read-only/informational tools after the mutation (read_file,
             // search_overflow, etc.) also count as post-mutation activity; otherwise
             // apply_patch → read_file → final would be misjudged as “nothing done” and

@@ -1546,7 +1546,9 @@ fn system_prompt_uses_criterion_based_parallel_delegation() {
 
     // The Planning section defers the delegation decision to the async_subagent_orchestration
     // section (the single decision source) and keeps only the plan-schema field semantics.
-    assert!(prompt.contains("run those concurrently via `task_spawn`"));
+    assert!(
+        prompt.contains("no dependency on earlier steps (run those concurrently via `task_spawn`)")
+    );
     assert!(prompt.contains("decide delegation per the async_subagent_orchestration guidance"));
     assert!(prompt.contains(
         "delegated steps without it run one at a time via `task_spawn` followed by `task_wait`"
@@ -1633,9 +1635,9 @@ fn system_prompt_routes_single_delegation_to_task_spawn() {
 
     assert!(prompt.contains("Use `task_spawn` for every delegation"));
     assert!(!prompt.contains("synchronous `task`"));
-    assert!(prompt.contains(
-        "Simple tasks: act directly (unless an active skill requires delegation). Complex ones: call `plan` before the first mutating step, after any orientation reads needed to shape the steps"
-    ));
+    assert!(
+        prompt.contains("If one step meets the criteria without a handoff, do it without a plan")
+    );
     assert!(prompt.contains("decide delegation per the async_subagent_orchestration guidance"));
 }
 
@@ -2139,7 +2141,7 @@ fn system_prompt_prioritizes_generic_goal_over_implementation_workflow() {
                 )
             );
             assert_eq!(
-                convergence.contains("For multi-step tasks, encode"),
+                convergence.contains("call `plan` before the first mutation"),
                 plan_available
             );
             assert!(prompt.contains("Focus on unresolved decisions that can change the result"));
@@ -2180,25 +2182,27 @@ fn system_prompt_treats_post_envelope_runtime_user_message_as_current() {
 
 #[test]
 fn system_prompt_links_task_convergence_criteria_to_plan_when_available() {
-    // When plan is visible, convergence adds the acceptance-criteria bridge and
-    // the planning section keeps the decision to plan. Maintenance details live
-    // in tool metadata and first-use guidance, not in the resident prompt.
+    // Convergence owns the planning trigger; maintenance details stay in tool metadata.
     let mut available = SkipSet::new(16);
     available.insert("plan".to_string());
     let prompt = build_system_prompt(None, &[], &Box::new(available), &PromptContext::default())
         .render_system_prompt();
-    assert!(prompt.contains("For multi-step tasks, encode these criteria into the `plan`"));
+    let trigger = "After any orientation reads, if the remaining work has dependent stages, multiple independent deliverables, a handoff, or multiple verification rounds";
+    assert_eq!(prompt.matches(trigger).count(), 1);
+    assert!(prompt.contains("check the outcome against the criteria in the final step"));
     assert!(prompt.contains("Carry material unresolved concerns in the affected step"));
     assert!(prompt.contains("recording closure evidence before marking it done"));
     assert!(prompt.contains("skipping a blocked step does not verify its outcome"));
-    assert!(prompt.contains("No extra plan is needed for a locally resolved concern"));
+    assert!(
+        prompt.contains("If one step meets the criteria without a handoff, do it without a plan")
+    );
     assert!(!prompt.contains("Track step progress with `plan_update`"));
     assert!(
         crate::ai::tools::tool_first_use_guidance("plan")
             .unwrap()
             .contains("Treat the plan as a living roadmap")
     );
-    assert!(prompt.contains("before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work"));
+    assert!(prompt.contains("call `plan` before the first mutation or before starting a multi-stage read-only investigation"));
 
     // When plan is unavailable (e.g. culled by a skill whitelist): the bridging line is absent, but the task_convergence body remains.
     let empty = build_system_prompt(
@@ -2209,7 +2213,7 @@ fn system_prompt_links_task_convergence_criteria_to_plan_when_available() {
     )
     .render_system_prompt();
     assert!(empty.contains("<task_convergence>"));
-    assert!(!empty.contains("encode these criteria into the `plan`"));
+    assert!(!empty.contains(trigger));
     assert!(!empty.contains("Carry material unresolved concerns in the affected step"));
 }
 
@@ -2262,7 +2266,7 @@ fn system_prompt_keeps_operational_details_at_their_tool_trigger() {
                 );
             }
             if names.contains(&"plan") {
-                assert!(prompt.contains("before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work"));
+                assert!(prompt.contains("call `plan` before the first mutation or before starting a multi-stage read-only investigation"));
             }
             if names.contains(&"write_file") {
                 assert!(

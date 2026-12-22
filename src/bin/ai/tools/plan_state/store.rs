@@ -289,7 +289,7 @@ pub(crate) fn record_plan(
     let _guard = PLAN_LOCK
         .lock()
         .map_err(|_| "plan-state lock poisoned".to_string())?;
-    let previous = load_plan_state(app)?;
+    let previous = load_plan_state(app)?.filter(|plan| plan_binds_current_turn(app, plan));
     let mut state = PlanState::build(summary, raw_steps, previous.as_ref())?;
     stamp_current_turn(&mut state);
     save_plan_state(app, &state)?;
@@ -598,6 +598,61 @@ mod tests {
         assert_eq!(state.steps[0].verification, None);
         cache_remove(&path);
         assert_eq!(load_plan_state(&app).unwrap(), Some(state));
+    }
+
+    #[test]
+    fn replan_carries_progress_only_for_work_bound_to_the_current_turn() {
+        use crate::ai::driver::runtime_ctx::{IS_RESUME_TURN, TURN_IDENTITY};
+        use serde_json::json;
+
+        for (turn, resume, goal, carries) in [
+            (2, false, None, false),
+            (1, false, None, true),
+            (2, true, None, true),
+            (2, false, Some("finish the work"), true),
+        ] {
+            let (mut app, _guard) = test_app();
+            let steps = [json!({"action": "Inspect"}), json!({"action": "Verify"})];
+            let previous = TURN_IDENTITY.sync_scope((app.session_id.clone(), 1), || {
+                record_plan(&app, "Demo", &steps).unwrap();
+                let (updates, _) = super::super::parse_updates(&json!({
+                    "step": 1, "status": "done", "note": "inspected",
+                    "verification": {"status": "verified", "evidence": "file.rs:1"}
+                }))
+                .unwrap();
+                update_plan_steps(&app, &updates).unwrap().0
+            });
+            app.goal_mode = goal.map(str::to_owned);
+            let reordered = [steps[1].clone(), steps[0].clone()];
+            TURN_IDENTITY.sync_scope((app.session_id.clone(), turn), || {
+                IS_RESUME_TURN.sync_scope(resume, || {
+                    // An identical title does not make a new turn a continuation;
+                    // a different title does not discard progress in a bound replan.
+                    let summary = if carries { "Reordered" } else { "Demo" };
+                    let state = record_plan(&app, summary, &reordered).unwrap();
+                    assert_eq!(state.turn_id, turn as u64);
+                    assert!(plan_binds_current_turn(&app, &state));
+                    let step = &state.steps[1];
+                    assert_eq!((step.step, step.action.as_str()), (2, "Inspect"));
+                    if carries {
+                        assert_eq!(step.status, previous.steps[0].status);
+                        assert_eq!(step.note, previous.steps[0].note);
+                        assert_eq!(step.verification, previous.steps[0].verification);
+                    } else {
+                        assert_eq!(step.status, StepStatus::Pending);
+                        assert_eq!(step.note, None);
+                        assert_eq!(step.verification, None);
+                    }
+                    let (updated, transition) =
+                        update_plan_step(&app, 1, StepStatus::Running, None).unwrap();
+                    assert_eq!(transition.from, StepStatus::Pending);
+                    assert_eq!(updated.steps[0].action, "Verify");
+                    assert_eq!(updated.steps[0].status, StepStatus::Running);
+                    assert_eq!(&updated.steps[1], step);
+                    assert_eq!(load_plan_state(&app).unwrap(), Some(updated));
+                });
+            });
+        }
     }
 
     #[test]

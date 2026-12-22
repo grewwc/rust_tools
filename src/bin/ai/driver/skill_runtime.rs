@@ -1613,7 +1613,7 @@ fn build_system_prompt(
     // Render convergence rules unconditionally; add the plan bridge only when
     // the tool is available so guidance never refers to an unavailable plan tool.
     let plan_criteria_bridge = if has_tool(available_tools, "plan") {
-        "- For multi-step tasks, encode these criteria into the `plan` (each step states what/why/tool; the final step checks the outcome against the criteria). Carry material unresolved concerns in the affected step, recording closure evidence before marking it done; skipping a blocked step does not verify its outcome. No extra plan is needed for a locally resolved concern.\n"
+        "- After any orientation reads, if the remaining work has dependent stages, multiple independent deliverables, a handoff, or multiple verification rounds, call `plan` before the first mutation or before starting a multi-stage read-only investigation. If one step meets the criteria without a handoff, do it without a plan. State what/why/tool per step and check the outcome against the criteria in the final step. Carry material unresolved concerns in the affected step, recording closure evidence before marking it done; skipping a blocked step does not verify its outcome.\n"
     } else {
         ""
     };
@@ -1737,18 +1737,10 @@ fn build_system_prompt(
         || has_tool(available_tools, "read_mailbox")
     {
         let mut lines = Vec::new();
-        if has_tool(available_tools, "plan") {
-            lines.push("Simple tasks: act directly (unless an active skill requires delegation). Complex ones: call `plan` before the first mutating step, after any orientation reads needed to shape the steps, so the plan is the roadmap for the remaining work.".to_string());
-            // Keep the decision to plan resident; maintenance details belong to
-            // the tool description and first-use guidance after a plan exists.
-            if has_tool(available_tools, "task_spawn") {
-                // The delegation decision is owned by the async_subagent_orchestration
-                // section (rendered under the same `task_spawn` gate below); this line
-                // defers to it and keeps only the plan-schema field semantics. Per-shape
-                // orchestration mechanics come from the plan-time footer in
-                // `plan_state::render::delegation_guidance`.
-                lines.push("When planning, decide delegation per the async_subagent_orchestration guidance below. A delegated step runs in a subagent with a clean, focused context and the parent reviews its result; `parallelizable: true` means no dependency on earlier steps (run those concurrently via `task_spawn`); delegated steps without it run one at a time via `task_spawn` followed by `task_wait`.".to_string());
-            }
+        if has_tool(available_tools, "plan") && has_tool(available_tools, "task_spawn") {
+            // The convergence section owns when to plan; this section only connects
+            // plan fields to the async delegation guidance and plan-time footer.
+            lines.push("When planning, decide delegation per the async_subagent_orchestration guidance below. A delegated step runs in a subagent with a clean, focused context and the parent reviews its result; `parallelizable: true` means no dependency on earlier steps (run those concurrently via `task_spawn`); delegated steps without it run one at a time via `task_spawn` followed by `task_wait`.".to_string());
         }
         if has_tool(available_tools, "spawn_process") {
             lines.push(
@@ -2729,7 +2721,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 16_265_031_848_579_463_629;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 12_489_240_518_338_348_076;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

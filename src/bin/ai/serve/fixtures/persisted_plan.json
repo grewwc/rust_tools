@@ -1,0 +1,10 @@
+{
+  "args": {
+    "summary": "Check the status display",
+    "steps": [
+      { "action": "Inspect the label (running)", "reason": "Keep the literal label", "tool": "read_file", "acceptance": "Label located", "delegate": true, "parallelizable": true },
+      { "action": "Report findings", "tool": "none" }
+    ]
+  },
+  "output": "Plan: Check the status display\n\n  || Step 1. [read_file] [delegate] Inspect the label (running)\n  Reason: Keep the literal label\nStep 2. [none] Report findings\n\n---\n2 step(s) planned. 1 step(s) marked for delegation. 1 step(s) can run in parallel. Spawn the single delegated step via task_spawn, then collect it with task_wait.\nPlan metadata (caller-reported): [{\"step\":1,\"acceptance\":\"Label located\",\"verification\":null}]\n\nPlan state persists in the session assets (plan-state.json) and survives context compression; use `plan_read` to inspect the stored plan without changing it. `plan` only creates or replaces a plan — keep statuses current with `plan_update`.\n"
+}

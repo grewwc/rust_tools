@@ -149,6 +149,22 @@ function assertRaw(card, output, open = false) {
 
 for (const phone of [false, true]) for (const mode of ["live", "replay", "history"]) {
   const label = mode + " phone=" + phone;
+  test("complete persisted plan output uses the real tool footer, " + label, () => {
+    const { args, output } = require("./fixtures/persisted_plan.json");
+    const card = harness({ phone }).emit(mode, "plan", args, output);
+    assert.equal(card.dataset.state, "pending");
+    assert.equal(card.querySelector(".plan-count").textContent, "0/2");
+    const rows = card.querySelectorAll(".plan-step");
+    assert.deepEqual(rows.map((row) => row.dataset.step), ["1", "2"]);
+    assert.equal(rows[0].querySelector(".plan-step-action").textContent, args.steps[0].action);
+    assert.equal(rows[0].querySelector(".plan-step-acceptance").textContent, "Acceptance (caller-reported): Label located");
+    assertRaw(card, output);
+    const note = output.trimEnd().split("\n").at(-1);
+    for (const invalid of [output.replace(note, note + " Extra text."), output + note + "\n", output + "Unknown footer\n",
+      output.replace("\n\n" + note, "\nUnsupported footer\n\n" + note)]) {
+      assertFallback(harness({ phone }).emit(mode, "plan", args, invalid), invalid);
+    }
+  });
   test("batch updates keep each target once, exact counts and caller-reported metadata, " + label, () => {
     const steps = [row(1, "Read", "done"), row(2, "Check", "failed"), row(3, "Inspect", "running"), row(4, "Report"), row(5, "Optional", "skipped")];
     const updates = [steps[2], steps[0], steps[1], steps[4]].map(({ step, status }) => ({ step, status }));

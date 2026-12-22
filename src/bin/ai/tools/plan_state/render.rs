@@ -228,29 +228,28 @@ impl PlanState {
 
         formatted.push('\n');
         formatted.push_str(&format!("---\n{} step(s) planned.", total));
-        let delegated = self.steps.iter().filter(|s| s.delegate).count();
-        if delegated > 0 {
-            formatted.push_str(&format!(" {} step(s) marked for delegation.", delegated));
-        }
-        let parallel = self.steps.iter().filter(|s| s.parallelizable).count();
-        if parallel > 0 {
-            formatted.push_str(&format!(" {} step(s) can run in parallel.", parallel));
-        }
-        let parallel_delegated = self
+        // Only pending work awaits dispatch. A failed step needs a deliberate retry,
+        // and a running step must not be spawned again.
+        let pending = self
             .steps
             .iter()
-            .filter(|s| s.parallelizable && s.delegate)
-            .count();
-        let serial_delegated = self
-            .steps
-            .iter()
-            .filter(|s| !s.parallelizable && s.delegate)
-            .count();
-        formatted.push_str(&delegation_guidance(
-            delegated,
-            parallel_delegated,
-            serial_delegated,
-        ));
+            .filter(|s| s.status == StepStatus::Pending);
+        if pending.clone().next().is_some() {
+            let delegated = pending.clone().filter(|s| s.delegate).count();
+            if delegated > 0 {
+                formatted.push_str(&format!(" {} step(s) marked for delegation.", delegated));
+            }
+            let parallel = pending.clone().filter(|s| s.parallelizable).count();
+            if parallel > 0 {
+                formatted.push_str(&format!(" {} step(s) can run in parallel.", parallel));
+            }
+            let parallel_delegated = pending.filter(|s| s.parallelizable && s.delegate).count();
+            formatted.push_str(&delegation_guidance(
+                delegated,
+                parallel_delegated,
+                delegated - parallel_delegated,
+            ));
+        }
         formatted.push('\n');
         formatted.push_str(&render_metadata(self.steps.iter()));
         formatted
@@ -762,6 +761,36 @@ mod tests {
         expected.push_str(ACTIVE_CONTEXT_RECOVERY);
         assert_eq!(state.render_active_context(4_096), expected);
         assert_eq!(expected.chars().count(), 4_096);
+    }
+
+    #[test]
+    fn plan_delegation_footer_counts_only_steps_awaiting_dispatch() {
+        let steps = (1..=5)
+            .map(|n| {
+                serde_json::json!({
+                    "action": format!("Inspect {n}"), "delegate": true, "parallelizable": n != 3
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut state = PlanState::build("Dispatch", &steps, None).unwrap();
+        for (n, status) in [
+            (1, StepStatus::Done),
+            (2, StepStatus::Skipped),
+            (4, StepStatus::Failed),
+            (5, StepStatus::Running),
+        ] {
+            state.apply_update(n, status, None).unwrap();
+        }
+        let rendered = state.render();
+        assert_eq!(rendered.matches("[delegate]").count(), 5);
+        assert!(rendered.contains("5 step(s) planned. 1 step(s) marked for delegation."));
+        assert!(!rendered.contains("can run in parallel"));
+        assert!(!rendered.contains("concurrently via task_spawn"));
+        state.apply_update(3, StepStatus::Done, None).unwrap();
+        let rendered = state.render();
+        assert!(!rendered.contains("task_spawn"));
+        assert!(!rendered.contains("Proceed to execute"));
+        assert!(rendered.contains("Inspect 4 (failed)"));
     }
 
     #[test]
