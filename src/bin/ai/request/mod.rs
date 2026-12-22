@@ -17,6 +17,7 @@ pub(crate) use normalize::{
 };
 mod protocol;
 mod reasoning;
+pub(in crate::ai) mod responses_stream;
 mod routing;
 mod thinking;
 mod token_budget;
@@ -121,7 +122,7 @@ pub(crate) use types::{
     StreamUsage, merge_reasoning_fragments,
 };
 pub(in crate::ai) use wire_parse::{
-    ParsedStreamPayload, ResponseTerminalStatus, try_parse_anthropic_event,
+    ParsedStreamPayload, ResponseTerminalStatus, try_parse_anthropic_event_value,
     try_parse_stream_chunk_from_value, try_parse_stream_chunk_loose,
 };
 

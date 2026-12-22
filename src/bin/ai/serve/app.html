@@ -6921,13 +6921,45 @@ function typesetMath(root) {
     delete node.dataset.tex;
   }
 }
+function markdownIndentWidth(text) {
+  return String(text || "").replace(/\t/g, "  ").length;
+}
+function markdownDedent(raw, base) {
+  let remove = base, cut = 0;
+  while (cut < raw.length && remove > 0 && (raw[cut] === " " || raw[cut] === "\t")) {
+    remove -= raw[cut] === "\t" ? 2 : 1;
+    cut++;
+  }
+  return raw.slice(cut);
+}
+// Consume one fence exactly as the renderer does. A nested fence dedents by
+// its opener base and terminates before a nonblank line at its owner's indent;
+// a top-level fence instead accepts arbitrary leading whitespace on its closer.
+function markdownFenceBlock(lines, start, opener, ownerIndent = null, base = 0, fenceNeedsBreak = false) {
+  const fence = /^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/.exec(opener);
+  const pending = ownerIndent === null && fenceNeedsBreak
+    && start === lines.length - 1 && !/[ \t]$/.test(lines[start]);
+  if (!fence || pending) return null;
+  const nested = ownerIndent !== null;
+  const closer = new RegExp((nested ? "^" : "^\\s*") + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
+  const body = [];
+  let end = start + 1, closed = false;
+  for (; end < lines.length; end++) {
+    const raw = lines[end];
+    const text = nested ? markdownDedent(raw, base) : raw;
+    if (closer.test(text)) { closed = true; break; }
+    if (nested && raw.trim() && markdownIndentWidth(/^[ \t]*/.exec(raw)[0]) <= ownerIndent) break;
+    body.push(text);
+  }
+  return { fence, body, closed, next: closed ? end + 1 : end };
+}
 // Whole-reply renderer: blocks are recognised on the raw lines (a quote marker
 // is still ">" here, not "&gt;") and each block's text is escaped on the way
 // out. Blank lines inside one paragraph run become the <br> gaps between them.
 // Previews are skipped while a reply is still streaming: the frame would be
 // rebuilt on every paint, and an animation would restart each time. The
 // finished reply is rendered again with previews on.
-function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
+function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false, preserveSourceWhitespace = false) {
   const previews = allowPreviews !== false;
   const compactEdges = typeof window !== "undefined" && typeof window.matchMedia === "function"
     && window.matchMedia("(min-width:701px)").matches;
@@ -7000,12 +7032,18 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
   const out = [];
   let text = [];
   const flushText = () => {
-    // Whitespace-only prose edges should not create empty rows on desktop.
-    // Code fences and internal paragraph line breaks keep their source bytes.
-    const emptyEdge = (line) => !line || (compactEdges && /^[ \t]*$/.test(line));
+    // Replies compact whitespace-only prose edges on desktop. The composer
+    // instead keeps every source line visible so its DOM offsets remain lossless.
+    const emptyEdge = (line) => !preserveSourceWhitespace
+      && (!line || (compactEdges && /^[ \t]*$/.test(line)));
     while (text.length && emptyEdge(text[0])) text.shift();
     while (text.length && emptyEdge(text[text.length - 1])) text.pop();
-    if (text.length) out.push('<div class="p">' + text.map(inline).join("<br>") + "</div>");
+    if (text.length) {
+      // An isolated blank line between lists or other blocks still needs an
+      // editable host; an empty element would collapse its two source breaks.
+      const blankBlock = preserveSourceWhitespace && text.length === 1 && !text[0];
+      out.push('<div class="p">' + (blankBlock ? "\u200B" : text.map(inline).join("<br>")) + "</div>");
+    }
     text = [];
   };
   let i = 0;
@@ -7040,22 +7078,9 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
       i++;
       continue;
     }
-    const fence = /^\s*(`{3,}|~{3,})\s*([^\s`]*)\s*$/.exec(line);
-    // In the composer, an unterminated fence opener only becomes a code block
-    // once the marker is committed by a space or a line break. Typing ``` (or
-    // ```python) on its own line stays literal text while it is being typed.
-    const pendingFence = fenceNeedsBreak && i === lines.length - 1 && !/[ \t]$/.test(line);
-    if (fence && !pendingFence) {
-      // A nested fence inside a longer opener is content: only a run at least
-      // as long as the opening marker closes the block.
-      const closer = new RegExp("^\\s*" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
-      const body = [];
-      let closed = false;
-      for (i++; i < lines.length; i++) {
-        if (closer.test(lines[i])) { closed = true; break; }
-        body.push(lines[i]);
-      }
-      if (closed) i++; // skip the closing fence; a stream cut mid-block stays code
+    const fenceBlock = markdownFenceBlock(lines, i, line, null, 0, fenceNeedsBreak);
+    if (fenceBlock) {
+      const { fence, body, closed, next } = fenceBlock;
       flushText();
       const lang = fence[2].toLowerCase();
       const source = body.join("\n");
@@ -7065,6 +7090,7 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
         else if (lang === "html" || lang === "htm") preview = htmlPreview(source);
       }
       out.push(preview || codeBlock(source, fence[2]));
+      i = next;
       continue;
     }
     const head = /^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
@@ -7116,7 +7142,10 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
       flushText();
       const indent = item[1].replace(/\t/g, "  ").length;
       const body = [];
-      let run = [inline(item[3])];
+      const markerEnd = item[1].length + item[2].length;
+      const bodyStart = item[0].length - item[3].length;
+      const separator = line.slice(markerEnd, bodyStart);
+      let run = [(preserveSourceWhitespace ? esc(separator) : "") + inline(item[3])];
       const flushRun = () => { if (run.length) { body.push(run.join("<br>")); run = []; } };
       // A deeper-indented plain line continues this bullet; anything else ends
       // it, so the next line starts its own block.
@@ -7130,43 +7159,24 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false) {
         // A fence that continues the bullet opens a real code block: its
         // markers never reach the reader, and the block ends the text run so
         // the listing is not glued to the sentence that introduced it.
-        const fence = /^(`{3,}|~{3,})\s*([^\s`]*)\s*$/.exec(cont[2]);
-        if (fence) {
-          const base = cont[1].replace(/\t/g, "  ").length;
-          const closer = new RegExp("^" + fence[1][0] + "{" + fence[1].length + ",}\\s*$");
-          const dedent = (raw) => {
-            let remove = base, cut = 0;
-            while (cut < raw.length && remove > 0 && (raw[cut] === " " || raw[cut] === "\t")) {
-              remove -= raw[cut] === "\t" ? 2 : 1;
-              cut++;
-            }
-            return raw.slice(cut);
-          };
-          const code = [];
-          let end = i + 1;
-          let closed = false;
-          for (; end < lines.length; end++) {
-            const text = dedent(lines[end]);
-            if (closer.test(text)) { closed = true; break; }
-            // The bullet ends before the fence closed: the listing is cut off
-            // there, and the shallower line belongs to the next block.
-            if (lines[end].trim() && /^[ \t]*/.exec(lines[end])[0].replace(/\t/g, "  ").length <= indent) break;
-            code.push(text);
-          }
+        const fenceBlock = markdownFenceBlock(lines, i, cont[2], indent, markdownIndentWidth(cont[1]));
+        if (fenceBlock) {
           flushRun();
-          body.push(codeBlock(code.join("\n"), fence[2]));
-          i = closed ? end : end - 1;
+          body.push(codeBlock(fenceBlock.body.join("\n"), fenceBlock.fence[2]));
+          i = fenceBlock.next - 1;
           continue;
         }
         if ((lightTables && pipeTableAt(i)) || (compactEdges && implicitTableAt(i))) break;
-        run.push(inline(cont[2]));
+        run.push(inline((preserveSourceWhitespace ? cont[1] : "") + cont[2]));
       }
       flushRun();
-      // Cap the indent: replies routinely nest 6+ spaces deep, which on a phone
-      // (92% of ~360px) would leave almost no room for the text itself.
-      const pad = Math.min(indent, 6) * 8;
-      out.push('<div class="li" style="padding-left:' + pad + 'px"><span class="bullet">' +
-        (/^\d/.test(item[2]) ? esc(item[2]) : "•") + '</span><span>' + body.join("") + "</span></div>");
+      // Replies cap deep indentation to leave room on a phone. In the composer
+      // the same whitespace stays as editable text on both sides of the marker.
+      const pad = preserveSourceWhitespace ? 0 : Math.min(indent, 6) * 8;
+      out.push('<div class="li" style="padding-left:' + pad + 'px">' +
+        (preserveSourceWhitespace ? '<span class="prompt-list-indent">' + esc(item[1]) + "</span>" : "") +
+        '<span class="bullet">' + (/^\d/.test(item[2]) ? esc(item[2]) : "•") + '</span><span>' +
+        body.join("") + "</span></div>");
       continue;
     }
     text.push(line);
@@ -7820,7 +7830,7 @@ function renderComposerAttachments() {
 const PROMPT_PREVIEW_MARKER = /\[\[image:([^\]\r\n]+)\]\]/g;
 const PROMPT_PREVIEW_TOKEN = /\uE012ASERVEIMG(\d+)\uE013/g;
 const PROMPT_EDITOR_LINK_TAIL = /^\]\((?:https?:\/\/(?:[^()\s]|\([^()\s]*\))+)\)/;
-const PROMPT_EDITOR_SKIP_TEXT = ".code-block-toolbar,.code-preview-toolbar,.prompt-thumb,script,style";
+const PROMPT_EDITOR_SKIP_TEXT = ".code-block-toolbar,.code-preview-toolbar,.prompt-thumb,.bullet,script,style";
 const PROMPT_EDITOR_WIDGETS = ".prompt-thumb,img,video,canvas,svg,iframe,object,embed,input";
 const promptPreviewUrls = new WeakMap();
 function promptPreviewImageUrl(image) {
@@ -8259,6 +8269,174 @@ function promptEditorLineEnd(value, index) {
   const line = value.indexOf("\n", index);
   return line < 0 ? value.length : line;
 }
+const PROMPT_EDITOR_LIST_ITEM = /^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/;
+// Walk the same main-loop/list-continuation fence paths as renderMarkdown.
+// In particular, a nested unclosed fence can end at its owner's indentation,
+// and an over-indented closer remains code after opener-base dedenting.
+function promptEditorFenceLineFlags(lines) {
+  const flags = new Array(lines.length).fill(false);
+  const mark = (start, end) => { for (let i = start; i < end; i++) flags[i] = true; };
+  let i = 0;
+  while (i < lines.length) {
+    const topLevel = markdownFenceBlock(lines, i, lines[i], null, 0, true);
+    if (topLevel) {
+      mark(i, topLevel.next);
+      i = topLevel.next;
+      continue;
+    }
+    const item = /^([ \t]*)([-*+]|\d{1,3}[.)])\s+(.*)$/.exec(lines[i]);
+    if (!item) { i++; continue; }
+    const indent = markdownIndentWidth(item[1]);
+    let next = i + 1;
+    while (next < lines.length) {
+      const cont = /^([ \t]+)(\S.*)$/.exec(lines[next]);
+      if (!cont || markdownIndentWidth(cont[1]) <= indent) break;
+      if (/^([-*+]|\d{1,3}[.)])(\s|$)/.test(cont[2])) break;
+      const nested = markdownFenceBlock(lines, next, cont[2], indent, markdownIndentWidth(cont[1]));
+      if (nested) {
+        mark(next, nested.next);
+        next = nested.next;
+        continue;
+      }
+      next++;
+    }
+    i = next;
+  }
+  return flags;
+}
+// Each item owns its deeper continuation lines and descendants. Nested fences
+// follow the renderer's dedent/closer rules so their contents stay in the same
+// region when the owning item moves.
+function promptEditorListRegions(lines, fenced) {
+  const regions = [], byLine = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    if (fenced[i] || !PROMPT_EDITOR_LIST_ITEM.test(lines[i])) continue;
+    const indentText = /^[ \t]*/.exec(lines[i])[0];
+    const region = { line: i, end: i + 1, indentText, indent: markdownIndentWidth(indentText) };
+    regions.push(region);
+    byLine.set(i, region);
+  }
+  for (const region of regions) {
+    for (let i = region.line + 1; i < lines.length; i++) {
+      const raw = lines[i];
+      const cont = /^([ \t]+)(\S.*)$/.exec(raw);
+      if (!cont || markdownIndentWidth(cont[1]) <= region.indent) break;
+      // The renderer closes this item's own continuation run at a nested
+      // marker. Descendants are joined below, after their regions are known.
+      if (/^([-*+]|\d{1,3}[.)])(\s|$)/.test(cont[2])) break;
+      const fenceBlock = markdownFenceBlock(lines, i, cont[2], region.indent, markdownIndentWidth(cont[1]));
+      if (fenceBlock) {
+        // Consume the same opener, body, closer, and owner-indent termination
+        // as the renderer instead of maintaining a second fence state machine.
+        region.end = fenceBlock.next;
+        i = fenceBlock.next - 1;
+        continue;
+      }
+      region.end = i + 1;
+    }
+  }
+  // Work backwards so a child's descendants are included before its parent
+  // extends through it. A plain block after a child is not a parent continuation.
+  for (let i = regions.length - 1; i >= 0; i--) {
+    const region = regions[i];
+    let child = byLine.get(region.end);
+    while (child && child.indent > region.indent) {
+      region.end = child.end;
+      child = byLine.get(region.end);
+    }
+  }
+  return regions;
+}
+// Indent only actual Markdown items. A selection may mix prose and lists, but
+// an ordinary prose caret keeps Tab's native focus-navigation behavior.
+function promptEditorIndentPlan(value, start, end, outdent) {
+  const source = String(value || "");
+  const from = Math.max(0, Math.min(source.length, Number.isInteger(start) ? start : source.length));
+  const to = Math.max(from, Math.min(source.length, Number.isInteger(end) ? end : from));
+  const lines = source.split("\n"), starts = [];
+  let offset = 0, firstLine = 0, lastLine = 0;
+  for (let i = 0; i < lines.length; i++) {
+    starts.push(offset);
+    if (offset <= from) firstLine = i;
+    if (offset <= to) lastLine = i;
+    offset += lines[i].length + 1;
+  }
+  // A range ending at the next line's start does not select that next line.
+  if (to > from && to > 0 && source[to - 1] === "\n") lastLine = Math.max(firstLine, lastLine - 1);
+  const fenced = promptEditorFenceLineFlags(lines);
+  const regions = promptEditorListRegions(lines, fenced);
+  const owners = [];
+  for (let line = firstLine; line <= lastLine; line++) {
+    if (fenced[line]) continue;
+    let owner = -1;
+    for (let i = 0; i < regions.length; i++) {
+      const region = regions[i];
+      if (line >= region.line && line < region.end
+        && (owner < 0 || region.line > regions[owner].line)) owner = i;
+    }
+    if (owner >= 0) owners.push(owner);
+  }
+  const roots = [];
+  for (const index of [...new Set(owners)].sort((a, b) => regions[a].line - regions[b].line)) {
+    const region = regions[index];
+    if (!roots.some((parent) => region.line >= regions[parent].line && region.line < regions[parent].end)) {
+      roots.push(index);
+    }
+  }
+  const edits = [];
+  for (const index of roots) {
+    const region = regions[index];
+    // An outermost outdent is a no-op for the whole subtree, not an invitation
+    // to flatten its children independently.
+    if (outdent && !region.indentText.length) continue;
+    for (let i = region.line; i < region.end; i++) {
+      if (!lines[i].trim()) continue;
+      const indent = /^[ \t]*/.exec(lines[i])[0];
+      let remove = 0, insert = "  ";
+      if (outdent) {
+        insert = "";
+        let columns = 0;
+        while (remove < indent.length && columns < 2) {
+          const width = indent[remove] === "\t" ? 2 : 1;
+          if (columns + width > 2) {
+            // Split a tab only when an odd-width prefix requires it, leaving the
+            // excess column as a space instead of outdenting by too much.
+            insert = " ".repeat(columns + width - 2);
+            columns = 2;
+          } else columns += width;
+          remove++;
+        }
+      }
+      const delta = insert.length - remove;
+      if (delta) edits.push({ start: starts[i], end: starts[i] + lines[i].length, remove, insert, delta });
+    }
+  }
+  if (!edits.length) return null;
+  edits.sort((a, b) => a.start - b.start);
+  const mapOffset = (position, rangeStart) => {
+    let shift = 0;
+    for (const edit of edits) {
+      if (position < edit.start || (rangeStart && position === edit.start)) break;
+      if (position > edit.end) { shift += edit.delta; continue; }
+      const local = position - edit.start;
+      if (!local) return edit.start + shift + (outdent ? 0 : edit.insert.length);
+      if (local <= edit.remove) return edit.start + shift + edit.insert.length;
+      return position + shift + edit.delta;
+    }
+    return position + shift;
+  };
+  let next = "", copied = 0;
+  for (const edit of edits) {
+    next += source.slice(copied, edit.start) + edit.insert;
+    copied = edit.start + edit.remove;
+  }
+  next += source.slice(copied);
+  return {
+    value: next,
+    start: mapOffset(from, to > from),
+    end: mapOffset(to, false),
+  };
+}
 // A visible line-start caret can map past hidden Markdown syntax. Ordinary
 // text belongs after that syntax, but a line break must keep the syntax with
 // the text it decorates. Empty rendered lines do not have a visible line start.
@@ -8536,6 +8714,29 @@ function promptEditorInputEvent(inputType, data) {
   }
   if (event) prompt.dispatchEvent(event);
 }
+function promptEditorApplyIndent(outdent) {
+  const prompt = $("prompt");
+  if (!prompt) return false;
+  const value = String(prompt.value || "");
+  const plan = promptEditorIndentPlan(value, prompt.selectionStart, prompt.selectionEnd, outdent);
+  if (!plan) return false;
+  const inputType = outdent ? "formatOutdent" : "formatIndent";
+  if (typeof promptHistory !== "undefined" && promptHistory && typeof promptHistory.beforeInput === "function") {
+    promptHistory.beforeInput({ inputType });
+  }
+  prompt.value = plan.value;
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(plan.start, plan.end, prompt.selectionDirection || "none"); } catch (_) {}
+  } else {
+    prompt.selectionStart = plan.start;
+    prompt.selectionEnd = plan.end;
+  }
+  if (typeof traceMark === "function") traceMark("valueWrite");
+  renderPromptPreview();
+  promptEditorInputEvent(inputType, null);
+  renderPromptPreview();
+  return true;
+}
 function renderPromptPreview() {
   const box = $("promptedit");
   const prompt = $("prompt");
@@ -8563,7 +8764,7 @@ function renderPromptPreview() {
         const index = shown.push(image) - 1;
         return "\uE012ASERVEIMG" + index + "\uE013";
       });
-      box.innerHTML = typeof renderMarkdown === "function" ? renderMarkdown(tokenized, false, true) : "";
+      box.innerHTML = typeof renderMarkdown === "function" ? renderMarkdown(tokenized, false, true, true) : "";
       if (shown.length && typeof document !== "undefined"
         && typeof document.createDocumentFragment === "function") replacePromptPreviewTokens(box, shown);
       const collected = promptEditorCollectText(box);
@@ -8831,19 +9032,32 @@ function isRuntimeSyntheticUser(message) {
   return message.role === "user" && message.reasoning_content === "runtime-origin:synthetic-user:v1";
 }
 // Match history::is_side_note_message: origin plus the first text-part envelope.
+function stripLeadingRuntimeReminders(text) {
+  let rest = text;
+  for (;;) {
+    if (!rest.startsWith("<system-reminder>")) return rest;
+    const close = rest.indexOf("</system-reminder>");
+    if (close < 0) return rest;
+    rest = rest.slice(close + "</system-reminder>".length).replace(/^\r?\n+/, "");
+  }
+}
 function sideNoteInfo(message) {
   if (!isRuntimeSyntheticUser(message)) return null;
-  const content = typeof message.content === "string" ? message.content
-    : Array.isArray(message.content) ? message.content.find((part) => part?.type === "text")?.text : null;
-  if (typeof content !== "string") return null;
-  const match = content.match(/^\[side-note from=(.+) ts=(\d+)\] Live guidance \(side-note\) from /);
-  if (!match || BigInt(match[2]) > 18446744073709551615n) return null;
-  return { from: match[1] };
+  // A leading runtime reminder can be its own text part, so every text part is
+  // checked after stripping reminders, not just the first.
+  const parts = typeof message.content === "string" ? [message.content]
+    : Array.isArray(message.content) ? message.content.filter((part) => part?.type === "text").map((part) => part.text) : [];
+  for (const part of parts) {
+    if (typeof part !== "string") continue;
+    const match = stripLeadingRuntimeReminders(part).match(/^\[side-note from=(.+) ts=(\d+)\] Live guidance \(side-note\) from /);
+    if (match && BigInt(match[2]) <= 18446744073709551615n) return { from: match[1] };
+  }
+  return null;
 }
 function sideNoteText(message) {
   // An image part can precede the envelope as its own `[image: ...]`
   // placeholder line; keep the placeholder and strip only the envelope.
-  return textOf(message.content, true)
+  return stripLeadingRuntimeReminders(textOf(message.content, true))
     .replace(/^([\s\S]*?)\[side-note from=.*? ts=\d+\] Live guidance \(side-note\) from [^\n]*\r?\n\r?\n/, "$1")
     .trim();
 }
@@ -13535,7 +13749,7 @@ function commandKeydown(e) {
     setCommandActive(commandNavigationTarget(commandActive, step, commandMatches));
     return true;
   }
-  if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+  if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
     e.preventDefault();
     acceptCommand(commandActive < 0 ? 0 : commandActive);
     return true;
@@ -21314,6 +21528,10 @@ function wire() {
     // commandKeydown accepts the highlighted command instead.
     if (promptComposing || e.isComposing || e.keyCode === 229) return;
     if (commandKeydown(e)) return;
+    if (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey && promptEditorApplyIndent(e.shiftKey)) {
+      e.preventDefault();
+      return;
+    }
     const key = e.key.toLowerCase();
     if (!e.altKey && (e.ctrlKey || e.metaKey)
         && (key === "z" || (key === "y" && e.ctrlKey && !e.shiftKey))) {
@@ -21388,6 +21606,11 @@ function wire() {
       promptEditorSyncSelection();
       if (promptComposing || event.isComposing || event.keyCode === 229) return;
       if (commandKeydown(event)) return;
+      if (event.key === "Tab" && !event.ctrlKey && !event.metaKey && !event.altKey
+          && promptEditorApplyIndent(event.shiftKey)) {
+        event.preventDefault();
+        return;
+      }
       const key = String(event.key || "").toLowerCase();
       if (event.key === "Enter" && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
         promptEditorShiftExit = "";

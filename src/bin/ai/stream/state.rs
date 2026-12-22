@@ -490,6 +490,9 @@ pub(super) struct StreamContentState {
     /// delivered, so the silence that follows is the socket closing rather than a stalled stream.
     /// It must neither be reported as a stream failure nor discard the tool calls already received.
     pub(super) response_completed: bool,
+    pub(super) responses_calls_seen: bool,
+    pub(super) open_response_calls: rust_tools::commonw::FastSet<usize>,
+    pub(super) response_layout: crate::ai::request_protocol::replay::OutputLayout,
     /// The provider declared this response incomplete (`response.incomplete`, or a terminal event
     /// whose status is not `completed`): the model was stopped, not finished, so partial visible
     /// text is not an answer and the turn must stay retryable.
@@ -629,6 +632,9 @@ impl StreamContentState {
             finish_reason_value: None,
             dropped_malformed_tool_call: false,
             response_completed: false,
+            responses_calls_seen: false,
+            open_response_calls: Default::default(),
+            response_layout: Default::default(),
             response_incomplete: false,
             response_server_text: String::new(),
             done_seen: false,

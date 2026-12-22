@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::super::builder::RequestModelInputs;
 use super::super::protocol::build_http_body_for_json_messages_from_parts;
+use super::super::transport::apply_aux_stream_payload;
 use super::super::*;
 use crate::ai::provider::ApiProvider;
 use serde_json::Value;
@@ -323,6 +324,7 @@ fn json_messages_aux_body_uses_responses_protocol_for_responses_dialect() {
     // Wire behavior pinned on synthetic inputs: the Responses shape comes from
     // the pre-resolved dialect, not from any registry key.
     let inputs = RequestModelInputs {
+        effort_levels: &[],
         request_model: "synthetic-responses-model".to_string(),
         endpoint: "https://modelhub.example.com/v1".to_string(),
         adapter: ApiProvider::Compatible,
@@ -400,23 +402,29 @@ fn aux_stream_payload_reads_responses_text_and_usage_events() {
     let mut content = String::new();
     let mut usage = None;
 
-    super::super::transport::apply_aux_stream_payload(
+    apply_aux_stream_payload(
         r#"{"delta":"hello"}"#,
         Some("response.output_text.delta"),
         &mut content,
         &mut usage,
-    );
-    super::super::transport::apply_aux_stream_payload(
+    )
+    .unwrap();
+    apply_aux_stream_payload(
         r#"{"delta":" world"}"#,
         Some("response.output_text.delta"),
         &mut content,
         &mut usage,
-    );
-    super::super::transport::apply_aux_stream_payload(
-        r#"{"response":{"model":"gpt-5.5","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}"#,
-        Some("response.completed"),
-        &mut content,
-        &mut usage,
+    )
+    .unwrap();
+    let terminal = r#"{"response":{"model":"gpt-5.5","usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18}}}"#;
+    assert_eq!(
+        apply_aux_stream_payload(
+            terminal,
+            Some("response.completed"),
+            &mut content,
+            &mut usage
+        ),
+        Ok(true)
     );
 
     assert_eq!(content, "hello world");
@@ -634,6 +642,7 @@ fn responses_request_body_includes_encrypted_reasoning_flag_for_capable_model() 
         reasoning_content: None,
     }];
     let inputs = RequestModelInputs {
+        effort_levels: &[],
         request_model: "synthetic-responses-model".to_string(),
         endpoint: "https://modelhub.example.com/v1".to_string(),
         adapter: ApiProvider::Compatible,
@@ -945,4 +954,284 @@ fn responses_request_body_orders_reasoning_narration_function_call() {
         "I need the current directory contents."
     );
     assert_eq!(input[2]["type"], "function_call");
+}
+
+#[test]
+fn responses_adapter_aux_visible_text_and_terminal_state() {
+    let reply = json!({"output":[
+        {"type":"reasoning","content":[{"type":"reasoning_text","text":"hidden"}]},
+        {"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"},{"type":"refusal","refusal":"!"}]}
+    ]});
+    use super::super::transport::validate_aux_responses_reply;
+    assert!(validate_aux_responses_reply(&reply).is_ok());
+    assert!(
+        validate_aux_responses_reply(&json!({"status":"incomplete","output_text":"partial"}))
+            .is_err()
+    );
+    assert!(
+        validate_aux_responses_reply(
+            &json!({"error":{"message":"failed"},"output_text":"partial"})
+        )
+        .is_err()
+    );
+    assert_eq!(extract_response_text(&reply).as_deref(), Some("answer!"));
+    let mut text = String::new();
+    let mut usage = None;
+    let private = json!({"type":"response.content_part.done","part":{"type":"reasoning_text","text":"private"}});
+    apply_aux_stream_payload(&private.to_string(), None, &mut text, &mut usage).unwrap();
+    assert!(text.is_empty());
+    let mut feed = |v: Value| apply_aux_stream_payload(&v.to_string(), None, &mut text, &mut usage);
+    assert_eq!(
+        feed(json!({"type":"response.output_text.delta","delta":"ans"})),
+        Ok(false)
+    );
+    assert!(
+        feed(json!({"type":"response.failed","response":{"error":{"message":"failed"}}})).is_err()
+    );
+    assert!(feed(json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}})).is_err());
+    assert_eq!(
+        feed(json!({"type":"response.completed","response":reply})),
+        Ok(true)
+    );
+    assert_eq!(text, "answer!");
+}
+
+#[test]
+fn responses_aux_replay_does_not_duplicate_deltas_before_done() {
+    for (name, sentinel) in [(None, "[DONE]"), (Some("done"), ""), (Some("done"), "{}")] {
+        let mut text = String::new();
+        let mut usage = None;
+        let mut feed =
+            |name, payload| apply_aux_stream_payload(payload, name, &mut text, &mut usage);
+        assert_eq!(
+            feed(
+                Some("response.content_part.added"),
+                r#"{"part":{"type":"output_text","text":"ha"}}"#
+            ),
+            Ok(false)
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                feed(Some("response.output_text.delta"), r#"{"delta":"ha"}"#),
+                Ok(false)
+            );
+        }
+        assert_eq!(feed(None, ""), Ok(false));
+        assert_eq!(feed(name, sentinel), Ok(true));
+        assert_eq!(text, "haha");
+    }
+}
+
+#[test]
+fn responses_aux_untyped_parts_accept_only_direct_text() {
+    for (payload, expected) in [
+        (json!({"part":{"text":"visible"}}), "visible"),
+        (
+            json!({"type":"response.content_part.done","content":"flat"}),
+            "flat",
+        ),
+        (
+            json!({"part":{"content":[{"type":"reasoning_text","text":"private"}]}}),
+            "",
+        ),
+        (json!({"part":{"type":"unknown","text":"private"}}), ""),
+    ] {
+        let mut text = String::new();
+        let result = apply_aux_stream_payload(
+            &payload.to_string(),
+            Some("response.content_part.done"),
+            &mut text,
+            &mut None,
+        );
+        assert_eq!(result, Ok(false));
+        assert_eq!(text, expected);
+    }
+    // A terminal full-text snapshot must not erase an untyped visible part.
+    let response = json!({"output":[{"type":"message","content":[
+        {"text":"untyped"}, {"content":[{"type":"reasoning_text","text":"private"}]},
+        {"type":"output_text","text":"!"}]}]});
+    assert_eq!(
+        extract_response_text(&response).as_deref(),
+        Some("untyped!")
+    );
+}
+
+#[test]
+fn responses_aux_failure_wins_over_done_and_retains_usage() {
+    let response = json!({"model":"billed", "status":"incomplete", "incomplete_details":{"reason":"content_filter"}, "usage":{"input_tokens":7,"output_tokens":3}});
+    for (header, kind) in [
+        ("done", "response.incomplete"),
+        ("done", "response.completed"),
+        ("response.failed", "response.completed"),
+    ] {
+        let payload = json!({"type":kind, "response":response});
+        let mut usage = None;
+        assert!(
+            apply_aux_stream_payload(
+                &payload.to_string(),
+                Some(header),
+                &mut String::new(),
+                &mut usage
+            )
+            .is_err()
+        );
+        let (model, usage) = usage.unwrap();
+        assert_eq!(model, "billed");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (7, 3));
+    }
+    assert!(
+        apply_aux_stream_payload(
+            "[DONE]",
+            Some("response.failed"),
+            &mut String::new(),
+            &mut None
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn responses_adapter_replay_preserves_interleaved_items_after_restore() {
+    use super::super::protocol::json_messages_to_request_messages;
+    use crate::ai::history::compress::{
+        decode_encrypted_reasoning_replay_for_model, encode_encrypted_reasoning_replay_state,
+    };
+    use crate::ai::request_protocol::replay::OutputLayout;
+    let reasoning = |id: &str| json!({"type":"reasoning","id":id,"encrypted_content":"opaque"});
+    let message = |text: &str| json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":text}]});
+    let calls = |id: &str| json!({"type":"function_call","call_id":id});
+    let output = [
+        reasoning("a"),
+        message("Seen: "),
+        calls("first"),
+        reasoning("b"),
+        message("λ"),
+        calls("last"),
+    ];
+    let mut layout = OutputLayout::default();
+    for index in (0..output.len()).rev() {
+        layout.record(index as u64, &output[index]);
+    }
+    let mut items = vec![output[0].clone(), output[3].clone()];
+    layout.attach(&mut items);
+    let marker = encode_encrypted_reasoning_replay_state("fixture", Some("route"), &items);
+    // Older readers load only `items` and replay it verbatim.
+    let payload: Value = serde_json::from_str(
+        marker
+            .strip_prefix(crate::ai::history::compress::PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(payload["items"], json!([output[0], output[3]]));
+    assert!(
+        decode_encrypted_reasoning_replay_for_model("fixture", Some("different"), &marker)
+            .is_none()
+    );
+    use crate::ai::history::compress::decode_response_layout_for_model;
+    assert!(decode_response_layout_for_model("fixture", Some("different"), &marker).is_none());
+    assert!(decode_response_layout_for_model("other", Some("route"), &marker).is_none());
+    let layout_only = decode_response_layout_for_model("fixture", Some("route"), &marker).unwrap();
+    let (hidden, layout) = crate::ai::request_protocol::replay::split_layout(&layout_only);
+    assert!(hidden.is_empty());
+    assert!(layout.is_some());
+    let restored =
+        decode_encrypted_reasoning_replay_for_model("fixture", Some("route"), &marker).unwrap();
+    let map = crate::ai::types::ReasoningItemMap::from_iter([("first".into(), Arc::new(restored))]);
+    let messages = |text: &str| {
+        json_messages_to_request_messages(&[
+            json!({"role":"assistant","content":text,"tool_calls":[{"id":"first","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"last","type":"function","function":{"name":"b","arguments":"{}"}}]}),
+        ])
+    };
+    let build = |text: &str, replay_map: &crate::ai::types::ReasoningItemMap| {
+        let messages = messages(text);
+        let inputs = RequestModelInputs {
+            request_model: "fixture".into(),
+            endpoint: "https://example.test/v1/responses".into(),
+            adapter: ApiProvider::OpenAi,
+            effort_wire: None,
+            effort_levels: &[],
+            dialect: RequestProtocolDialect::Responses,
+            max_output: None,
+            encrypted_replay: true,
+            context_window: 65536,
+        };
+        super::super::protocol::build_responses_request_body(
+            &super::super::builder::build_request_body_from_parts(
+                &inputs,
+                &messages,
+                true,
+                true,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(replay_map),
+            ),
+        )["input"]
+            .clone()
+    };
+    let layout_map =
+        crate::ai::types::ReasoningItemMap::from_iter([("first".into(), Arc::new(layout_only))]);
+    let visible = build("Seen: λ", &layout_map);
+    assert_eq!(visible.as_array().unwrap().len(), 4);
+    assert_eq!(visible[0]["content"][0]["text"], "Seen: ");
+    assert_eq!(visible[1]["call_id"], "first");
+    assert_eq!(visible[2]["content"][0]["text"], "λ");
+    assert_eq!(visible[3]["call_id"], "last");
+    let counts = |map| {
+        super::super::builder::measure_request_prompt(&messages("Seen: λ"), None, map, None)
+            .upper_tokens()
+    };
+    assert_eq!(counts(Some(&layout_map)), counts(None));
+    let input = build("Seen: λ", &map);
+    assert_eq!(input[0], reasoning("a"));
+    assert_eq!(input[1]["content"][0]["text"], "Seen: ");
+    assert_eq!(input[2]["call_id"], "first");
+    assert_eq!(input[3], reasoning("b"));
+    assert_eq!(input[4]["content"][0]["text"], "λ");
+    assert_eq!(input[5]["call_id"], "last");
+    assert_eq!(input.as_array().unwrap().len(), 6);
+    let changed = build("summarized", &map);
+    assert!(!changed.to_string().contains("Seen:"));
+    assert!(!changed.to_string().contains("_aios_"));
+    assert!(changed.to_string().contains("summarized"));
+}
+
+#[test]
+fn responses_adapter_bounds_effort_on_the_wire_for_declared_models_only() {
+    let definition = serde_json::from_value(json!({"key":"effort-fixture", "name":"native-fixture", "adapter":"opencode", "request_protocol":"responses", "endpoint":"https://test/v1/responses", "default_reasoning_effort":"max", "supported_reasoning_efforts":["low","high","max"]})).unwrap();
+    let mut inputs = crate::ai::model_names::with_test_user_models(vec![definition], || {
+        RequestModelInputs::resolve("effort-fixture")
+    });
+    let build = |inputs: &RequestModelInputs, effort| {
+        serde_json::from_slice::<Value>(&build_http_body_for_json_messages_from_parts(
+            inputs,
+            &[],
+            false,
+            Some(effort),
+            false,
+        ))
+        .unwrap()
+    };
+    assert_eq!(build(&inputs, "medium")["reasoning"]["effort"], "low");
+    assert_eq!(build(&inputs, "max")["reasoning"]["effort"], "max");
+    assert!(build(&inputs, "none").get("reasoning").is_none());
+    use crate::ai::provider::{ReasoningEffort as Effort, ThinkingOffCapability};
+    inputs.effort_levels = &[Effort::High, Effort::Max];
+    let label = super::super::reasoning::reasoning_effort_display_label_from_parts(
+        Some(Some(Effort::Minimal)),
+        "",
+        ThinkingOffCapability::Unsupported,
+        true,
+        None,
+        inputs.effort_levels,
+    );
+    assert_eq!(label, "high");
+    assert_eq!(build(&inputs, "minimal")["reasoning"]["effort"], label);
+    inputs.effort_levels = &[Effort::None, Effort::High];
+    assert_eq!(build(&inputs, " None ")["reasoning"]["effort"], "none");
+    inputs.effort_levels = &[];
+    assert_eq!(build(&inputs, "medium")["reasoning"]["effort"], "medium");
 }

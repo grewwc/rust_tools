@@ -27,3 +27,47 @@ impl RequestProtocolDialect {
         }
     }
 }
+
+pub(in crate::ai) mod replay;
+use serde_json::Value;
+
+/// Untyped parts in message content may carry direct text, but nested objects
+/// and arrays can be private reasoning and are never flattened.
+pub(in crate::ai) fn untyped_response_part_text(part: &Value) -> &str {
+    ["delta", "text", "content", "output_text", "refusal"]
+        .into_iter()
+        .find_map(|key| part[key].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+}
+
+pub(in crate::ai) fn append_responses_output_item_text(out: &mut String, item: &Value) {
+    match item.get("type").and_then(Value::as_str) {
+        Some("message")
+            if item
+                .get("role")
+                .and_then(Value::as_str)
+                .is_none_or(|r| r == "assistant") =>
+        {
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                for part in parts {
+                    if part["type"].as_str().unwrap_or_default().trim().is_empty() {
+                        out.push_str(untyped_response_part_text(part));
+                    } else {
+                        append_responses_output_item_text(out, part);
+                    }
+                }
+            } else if let Some(text) = item.get("content").and_then(Value::as_str) {
+                out.push_str(text);
+            }
+        }
+        Some("output_text" | "text") => {
+            out.push_str(item.get("text").and_then(Value::as_str).unwrap_or_default())
+        }
+        Some("refusal") => out.push_str(
+            item.get("refusal")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        ),
+        _ => {}
+    }
+}

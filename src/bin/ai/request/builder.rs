@@ -474,7 +474,7 @@ fn reasoning_item_counts(
         .enumerate()
         .filter_map(|(position, message)| reasoning_replay_owner(message, position, replay_owners))
         .filter_map(|owner| items.get(owner.as_ref()))
-        .flat_map(|items| items.iter());
+        .flat_map(|items| crate::ai::request_protocol::replay::split_layout(items).0);
     for item in replayed {
         let Value::Object(map) = item else {
             counts += compact_json_counts(item);
@@ -680,6 +680,7 @@ pub(super) struct RequestModelInputs {
     pub endpoint: String,
     pub adapter: ApiProvider,
     pub effort_wire: Option<ReasoningEffortWire>,
+    pub effort_levels: &'static [crate::ai::provider::ReasoningEffort],
     pub dialect: RequestProtocolDialect,
     pub max_output: Option<u32>,
     pub encrypted_replay: bool,
@@ -700,6 +701,7 @@ impl RequestModelInputs {
             request_model: models::request_model_name(model),
             adapter: models::model_adapter(model),
             effort_wire: models::reasoning_effort_wire(model),
+            effort_levels: models::supported_reasoning_efforts(model),
             dialect: models::request_protocol_dialect(model, endpoint),
             max_output: models::max_output_tokens(model),
             encrypted_replay: models::reasoning_encrypted_replay_enabled(model),
@@ -834,6 +836,7 @@ pub(super) fn build_request_body_from_parts_with_replay_owners<'a>(
         &request_model,
         endpoint,
         inputs.effort_wire,
+        inputs.effort_levels,
         enable_thinking,
         reasoning_effort,
     );

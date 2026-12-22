@@ -116,11 +116,19 @@ const ANTHROPIC_EVENTS: [&str; 7] = [
 /// `delta.reasoning_content`, tool input → `delta.tool_calls`, `message_stop` →
 /// [`ParsedStreamPayload::Done`]. Returns `None` when the payload is not an
 /// Anthropic event, so callers fall back to the chat-completions parse path.
-pub(in crate::ai) fn try_parse_anthropic_event(
+#[cfg(test)]
+fn try_parse_anthropic_event(
     payload: &str,
     event_type: Option<&str>,
 ) -> Option<ParsedStreamPayload> {
     let value: Value = serde_json::from_str(payload).ok()?;
+    try_parse_anthropic_event_value(&value, event_type)
+}
+
+pub(in crate::ai) fn try_parse_anthropic_event_value(
+    value: &Value,
+    event_type: Option<&str>,
+) -> Option<ParsedStreamPayload> {
     let event = event_type
         .map(str::trim)
         .filter(|name| ANTHROPIC_EVENTS.iter().any(|known| known.eq_ignore_ascii_case(name)))

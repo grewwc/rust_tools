@@ -91,6 +91,7 @@ fn effort_off_keeps_local_flag_for_effort_only_dialects() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         Some(ReasoningEffort::None),
         "effort off must send reasoning_effort: none for effort-only dialects"
@@ -108,6 +109,7 @@ fn effort_off_omits_effort_for_switch_dialects() {
             ThinkingOffCapability::RealSwitch,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         None,
     );
@@ -149,6 +151,7 @@ fn effort_off_on_unsupported_dialect_is_a_noop() {
             ThinkingOffCapability::Unsupported,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         None,
         "effort off must not emit reasoning_effort for Unsupported dialects"
@@ -166,6 +169,7 @@ fn reasoning_effort_display_label_reflects_explicit_off() {
             ThinkingOffCapability::RealSwitch,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         "off"
     );
@@ -177,6 +181,7 @@ fn reasoning_effort_display_label_reflects_explicit_off() {
             ThinkingOffCapability::Unsupported,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         "off (unsupported)"
     );
@@ -188,6 +193,7 @@ fn reasoning_effort_display_label_reflects_explicit_off() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         "max"
     );
@@ -226,6 +232,7 @@ fn effort_defaults_to_registry_when_no_override() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         Some(ReasoningEffort::Max),
     );
@@ -304,6 +311,7 @@ fn sharp_agent_implies_low_effort_from_live_agent() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         Some(ReasoningEffort::Low),
     );
@@ -314,6 +322,7 @@ fn sharp_agent_implies_low_effort_from_live_agent() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         "low",
     );
@@ -326,6 +335,7 @@ fn sharp_agent_implies_low_effort_from_live_agent() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         Some(ReasoningEffort::Max),
     );
@@ -340,6 +350,7 @@ fn explicit_effort_override_wins_over_sharp_default() {
             ThinkingOffCapability::EffortNone,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         Some(ReasoningEffort::Max),
     );
@@ -351,6 +362,7 @@ fn explicit_effort_override_wins_over_sharp_default() {
             ThinkingOffCapability::RealSwitch,
             true,
             Some(ReasoningEffort::Max),
+            &[],
         ),
         None,
     );

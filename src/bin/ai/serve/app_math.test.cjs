@@ -130,6 +130,27 @@ test("composer fence rendering waits for a space or newline after the marker", (
     "transcript replies still render an unclosed fence immediately");
 });
 
+test("composer rendering preserves source whitespace at prose edges", () => {
+  const h = harness();
+  h.context.window.matchMedia = () => ({ matches: true });
+  const render = (source) => h.context.renderMarkdown(source, false, true, true);
+  assert.equal(render("  \nshort\n \t"), '<div class="p">  <br>short<br> \t</div>');
+  assert.equal(render("\n\nshort\n\n"), '<div class="p"><br><br>short<br><br></div>');
+  assert.equal(render(" \t\n "), '<div class="p"> \t<br> </div>');
+});
+
+test("composer list rendering keeps indentation and marker whitespace editable", () => {
+  const h = harness();
+  const render = (source) => h.context.renderMarkdown(source, false, true, true);
+  assert.equal(render("  -   item"), '<div class="li" style="padding-left:0px">' +
+    '<span class="prompt-list-indent">  </span><span class="bullet">•</span><span>   item</span></div>');
+  assert.equal(render("\t1.  item"), '<div class="li" style="padding-left:0px">' +
+    '<span class="prompt-list-indent">\t</span><span class="bullet">1.</span><span>  item</span></div>');
+  assert.equal(render("- \n  continued  \nnext"), '<div class="li" style="padding-left:0px">' +
+    '<span class="prompt-list-indent"></span><span class="bullet">•</span><span> <br>  continued  </span></div>' +
+    '<div class="p">next</div>');
+});
+
 for (const width of [390, 700, 701, 1280]) {
   test("prose whitespace edges compact only on desktop at " + width + "px", () => {
     const h = harness();

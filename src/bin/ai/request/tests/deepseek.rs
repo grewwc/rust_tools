@@ -16,6 +16,7 @@ fn synthetic_inputs(
     effort_wire: Option<crate::ai::model_names::ReasoningEffortWire>,
 ) -> RequestModelInputs {
     RequestModelInputs {
+        effort_levels: &[],
         request_model: request_model.to_string(),
         endpoint: endpoint.to_string(),
         adapter,
@@ -59,6 +60,7 @@ fn apply_aux_thinking_fields_from_parts(
         request_model,
         endpoint,
         None,
+        &[],
         false,
         None,
     );

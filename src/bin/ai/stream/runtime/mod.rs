@@ -40,6 +40,7 @@ mod fold_render;
 mod hints;
 mod metrics;
 mod quality;
+mod responses;
 mod tool_calls;
 
 pub(super) use driver::*;
@@ -708,7 +709,8 @@ async fn process_pending_tail(
         // Even with pending empty, still check whether sse_event_data holds one last
         // unflushed event. Some providers don't send the final blank line (\n\n)
         // before closing the connection, which would drop the last SSE event.
-        if !state.framing.sse_event_data.trim().is_empty() {
+        if state.framing.sse_event_type.is_some() || !state.framing.sse_event_data.trim().is_empty()
+        {
             let assistant_len_before = state.content.assistant_text.len();
             let tool_arg_bytes_before = total_tool_arg_bytes(&state.content);
             let should_stop = flush_sse_event(app, current_history, markers, state, adapter)?.should_stop;
@@ -873,8 +875,12 @@ fn finalize_stream_response(
         .finish_reason_value
         .as_deref()
         .is_some_and(|reason| reason.eq_ignore_ascii_case("length"));
-    let response_truncated =
-        dropped_malformed || truncated_by_length || state.content.response_incomplete;
+    let response_truncated = dropped_malformed
+        || truncated_by_length
+        || state.content.response_incomplete
+        || (state.content.responses_calls_seen
+            && ((!state.content.response_completed && !state.content.done_seen)
+                || !state.content.open_response_calls.is_empty()));
     if stream_error || state.content.tool_args_cap_exceeded || response_truncated {
         // Idle timeout before finish_reason does not prove the tool call is complete; even if the current
         // arguments happen to be valid JSON, an operation that may still be generating must not run early. The same
@@ -1030,6 +1036,10 @@ fn finalize_stream_response(
     // Always-on minimal outcome line (independent of the opt-in verbose wire log).
     state.wire_log.append_outcome_record();
 
+    state
+        .content
+        .response_layout
+        .attach(&mut state.content.reasoning_items);
     Ok(StreamResult {
         outcome,
         tool_calls,
@@ -1896,8 +1906,18 @@ fn process_stream_payload(
     payload: &str,
 ) -> Result<StreamPayloadOutcome, Box<dyn std::error::Error>> {
     state.wire_log.observe(event_type, payload);
-    let parsed = normalize::parse_stream_payload(adapter, payload, event_type);
-    note_function_call_item_lifecycle(event_type, &parsed, &mut state.content);
+    let mut argument_item_id = false;
+    let parsed =
+        normalize::parse_stream_payload_with(adapter, payload, event_type, |name, value| {
+            argument_item_id = [
+                "response.function_call_arguments.delta",
+                "response.function_call_arguments.done",
+            ]
+            .iter()
+            .any(|kind| name.eq_ignore_ascii_case(kind))
+                && value.get("call_id").is_none();
+            responses::observe_response_item(name, value, &mut state.content);
+        });
     let (mut chunk, merge_mode, is_replayed) = match parsed {
         super::state::ParsedStreamPayload::Ignore => {
             return Ok(StreamPayloadOutcome::default());
@@ -1953,7 +1973,7 @@ fn process_stream_payload(
         }
         super::state::ParsedStreamPayload::ResponseTerminal {
             status,
-            chunk,
+            mut chunk,
             server_text,
         } => {
             // The provider declared how this response ended (Responses wire). Record it before
@@ -1962,13 +1982,19 @@ fn process_stream_payload(
             match status {
                 crate::ai::request::ResponseTerminalStatus::Completed => {
                     state.content.response_completed = true;
+                    if state.content.content_replay_text.is_empty() && !server_text.is_empty() {
+                        if chunk.choices.is_empty() {
+                            chunk.choices.push(Default::default());
+                        }
+                        chunk.choices[0].delta.content.clone_from(&server_text);
+                    }
                     state.content.response_server_text = server_text;
                 }
                 crate::ai::request::ResponseTerminalStatus::Incomplete => {
                     state.content.response_incomplete = true;
                 }
             }
-            (chunk, StreamEventMergeMode::Append, false)
+            (chunk, StreamEventMergeMode::AppendMissingSuffix, false)
         }
         super::state::ParsedStreamPayload::ReplayedChunk(chunk) => {
             (chunk, StreamEventMergeMode::Append, true)
@@ -2143,8 +2169,14 @@ fn process_stream_payload(
         choice.delta.reasoning_content = emitted_reasoning;
     }
 
-    let external_tool_progress =
-        process_external_tool_calls_delta(app, markers, state, &chunk, merge_mode);
+    let external_tool_progress = process_external_tool_calls_delta(
+        app,
+        markers,
+        state,
+        &chunk,
+        merge_mode,
+        argument_item_id,
+    );
 
     let (events, mut internal_tool_call_events) = extract_chunk_events_streaming(
         &chunk,

@@ -1403,6 +1403,7 @@ pub(in crate::ai::driver) async fn run_turn(
         history_count,
         question,
         None,
+        false,
         attachments_text,
         reply_selectors,
         next_model,
@@ -1443,6 +1444,7 @@ pub(in crate::ai::driver) async fn run_turn_with_forced_followup(
     history_count: usize,
     mut question: String,
     forced_user_request: Option<String>,
+    pending_side_note_turn: bool,
     attachments_text: String,
     reply_selectors: Vec<history::reply_reference::ReplySelector>,
     next_model: String,
@@ -1532,6 +1534,8 @@ pub(in crate::ai::driver) async fn run_turn_with_forced_followup(
             TurnQuestionOrigin::SchedulerResume
         } else if let Some(user_request) = forced_user_request {
             TurnQuestionOrigin::ForcedFollowup { user_request }
+        } else if pending_side_note_turn {
+            TurnQuestionOrigin::PendingSideNote
         } else {
             TurnQuestionOrigin::User
         };

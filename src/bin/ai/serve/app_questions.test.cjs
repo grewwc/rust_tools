@@ -391,6 +391,17 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " a side
   assert.deepEqual(h.failures, []);
 });
 
+test("side-note parsing tolerates a leading runtime reminder block", async () => {
+  const raw = "[side-note from=user ts=1700000000] Live guidance (side-note) from user\n\nfocus on details";
+  const wrapped = synthetic(`<system-reminder>\n## Current Date\n2026-12-22\n</system-reminder>\n\n${raw}`);
+  const h = harness({ messages: [user("first"), wrapped] });
+  await h.open();
+  assert.deepEqual(h.links().map((link) => link.children[1].textContent), ["first", "focus on details"]);
+  const bubble = h.elements.msgs.querySelector(".msg.side-note");
+  assert.equal(bubble.dataset.question, "focus on details");
+  assert.deepEqual(h.failures, []);
+});
+
 test("image side notes render guidance and image placeholders without exposing transport metadata", async () => {
   const message = sideNote("");
   message.content = [{ type: "text", text: message.content }, { type: "image_url", image_url: { url: "(redacted)" } }];
@@ -400,6 +411,20 @@ test("image side notes render guidance and image placeholders without exposing t
   assert.equal(h.links()[0].children[1].textContent, "[image]");
   await h.tap(0);
   assert.equal(h.scrolls[0].node.dataset.question, "[image]");
+});
+
+test("image side notes with a leading reminder part stay recognized", async () => {
+  const message = sideNote("focus on details");
+  message.content = [
+    { type: "text", text: "<system-reminder>\n## Current Date\n2026-12-22\n</system-reminder>" },
+    { type: "text", text: message.content },
+    { type: "image_url", image_url: { url: "(redacted)" } },
+  ];
+  const h = harness({ messages: [user("first"), message] });
+  await h.open();
+  assert.equal(h.links().length, 2);
+  assert.equal(h.links()[1].children[1].textContent, "focus on details [image]");
+  assert.deepEqual(h.failures, []);
 });
 
 test("image-first side notes strip the transport envelope as well", async () => {

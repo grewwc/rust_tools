@@ -166,6 +166,17 @@ test("Tab and Enter accept the active command", async () => {
   assert.equal(h.prompt.value, "/archive ");
 });
 
+test("phone Shift+Tab leaves completion for list outdent or focus navigation", async () => {
+  const h = harness(catalog);
+  await h.context.loadCommands();
+  h.type("/a");
+  const result = key(h, "Tab", { shiftKey: true });
+  assert.equal(result.handled, false);
+  assert.equal(result.event.prevented, undefined);
+  assert.equal(h.prompt.value, "/a");
+  assert.equal(h.elements.cmdmenu.hidden, false, "the completion remains open for the next ordinary Tab");
+});
+
 test("Arrow keys move the active option and wrap", async () => {
   const h = harness(catalog);
   await h.context.loadCommands();

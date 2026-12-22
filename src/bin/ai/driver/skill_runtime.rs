@@ -2721,7 +2721,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 12_489_240_518_338_348_076;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 11_879_768_799_323_345_958;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

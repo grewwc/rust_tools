@@ -109,7 +109,7 @@ function harness({ width = 701, catalog = commands, media = "known", respond, pl
     setPromptValue(value) { if (context.promptComposing) return false; effects.push(["value", value]); prompt.value = value; return true; },
     growPrompt() { effects.push(["grow"]); }, scheduleGrow() {}, persistDraft() { effects.push(["draft", prompt.value]); },
     traceMark() {}, promptHistory: { capture() {}, record() {}, recordInput() {}, replay() {}, beforeInput() {} },
-    refreshComposerControls() {},
+    renderPromptPreview() {}, refreshComposerControls() {},
     queueImageFiles(files) { effects.push(["images", files]); }, restoreDraft() {},
     setTimeout(fn) { timers.push(fn); return fn; },
     clearTimeout(fn) { const index = timers.indexOf(fn); if (index >= 0) timers.splice(index, 1); },
@@ -133,6 +133,9 @@ function harness({ width = 701, catalog = commands, media = "known", respond, pl
   vm.runInContext(between("function insertPromptText(", "// --- native phone actions"), context);
   vm.runInContext(between("const IMAGE_EXTENSION_MIMES =", "function renderComposerAttachments("), context);
   vm.runInContext(between("function handlePromptPaste(", "function textOf("), context);
+  vm.runInContext(between("function markdownIndentWidth(", "// Whole-reply renderer"), context);
+  vm.runInContext(between("const PROMPT_EDITOR_LIST_ITEM =", "// A visible line-start"), context);
+  vm.runInContext(between("function promptEditorInputEvent(", "function renderPromptPreview("), context);
   vm.runInContext(between('$("prompt").addEventListener("input"', '$("prompt").addEventListener("click"'), context);
   const pointer = script.indexOf('  document.addEventListener("pointerdown", (e) => {\n    if (!$("cmdmenu")');
   vm.runInContext(script.slice(script.indexOf('$("prompt").addEventListener("click"'), script.indexOf("\n  });", pointer) + 7), context);
@@ -160,6 +163,29 @@ test("desktop single slash candidate stays open and repeated Tab is idempotent",
   assert.equal(h.elements.cmdmenu.hidden, false);
   h.key("Tab"); assert.equal(h.prompt.value, "/audit ");
 });
+test("desktop completion has priority over list indentation", async () => {
+  const h = await ready({ catalog: [commands[0]] });
+  let indentCalls = 0;
+  h.context.promptEditorApplyIndent = () => { indentCalls++; return true; };
+  h.type("/a");
+  assert.equal(h.key("Tab").prevented, true);
+  assert.equal(h.prompt.value, "/audit ");
+  assert.equal(indentCalls, 0);
+});
+
+test("desktop composer Tab indents and Shift+Tab outdents through the real key handler", async () => {
+  const h = await ready();
+  h.type("- item", 0);
+  assert.equal(h.key("Tab").prevented, true);
+  assert.equal(h.prompt.value, "  - item");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [2, 2]);
+  assert.equal(h.key("Tab", { shiftKey: true }).prevented, true);
+  assert.equal(h.prompt.value, "- item");
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [0, 0]);
+  assert.equal(h.key("Tab", { shiftKey: true }).prevented, undefined,
+    "a zero-indent outdent falls through to native focus navigation");
+});
+
 test("desktop Tab cycles all matches and wraps using the original range", async () => {
   const h = await ready({ catalog: commands.slice(0, 2) }); h.type("/");
   h.key("Tab"); assert.equal(h.prompt.value, "/audit ");

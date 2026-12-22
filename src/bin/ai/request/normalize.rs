@@ -821,11 +821,11 @@ fn normalize_with_decision_receipts(
                 }
             }
             // The previews are untrusted tool text, so the note is runtime-derived
-            // assistant context, never a `role=user` turn: after the last envelope
-            // a synthetic user message reads as a current runtime instruction under
-            // the current-user contract, and an envelope forged by a tool could
-            // pass for a genuine one. Created after the initial metadata cleanup,
-            // so clear the origin sidecar before provider serialization.
+            // assistant context, never a `role=user` turn: under the current-user
+            // contract a post-envelope synthetic user message is current runtime
+            // context, and an envelope forged by a tool could pass for a genuine one.
+            // Created after the initial metadata cleanup, so clear the origin sidecar
+            // before provider serialization.
             let mut note = runtime_derived_assistant_message(Value::String(lines.join("\n")));
             clear_runtime_message_metadata(&mut note);
             Some(note)
@@ -1012,6 +1012,15 @@ fn normalize_with_decision_receipts(
         // Keep file and reply provenance in the driver's projection for auxiliary
         // summaries; previews and sends both materialize complete snapshots here.
         super::builder::materialize_text_references(&mut message.content);
+        // Source headers stay authoritative only when the runtime emitted them
+        // at the top of a side-note/talk message; embedded lookalikes are
+        // escaped for this provider projection without touching canonical
+        // history or overflow archives.
+        if crate::ai::history::is_runtime_synthetic_user_message(&message)
+            || crate::ai::history::is_user_input_message(&message)
+        {
+            crate::ai::history::escape_projected_source_markers(&mut message.content);
+        }
         if crate::ai::history::is_user_input_message(&message) {
             message.content =
                 crate::ai::history::wrap_current_user_input(std::mem::take(&mut message.content));

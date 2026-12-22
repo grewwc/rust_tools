@@ -251,6 +251,10 @@ pub struct ModelDef {
     #[serde(default)]
     pub reasoning_effort_wire: Option<ReasoningEffortWire>,
 
+    /// Accepted effort values on the wire. Empty preserves the provider dialect defaults.
+    #[serde(default)]
+    pub supported_reasoning_efforts: Vec<ReasoningEffort>,
+
     /// Optional: default reasoning effort tier. The concrete wire shape prefers the model-level override above, and otherwise comes
     /// from the provider adapter. CLI / `/model effort` command overrides take precedence over this.
     ///

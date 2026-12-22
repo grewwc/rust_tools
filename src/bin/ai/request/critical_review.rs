@@ -768,6 +768,7 @@ mod tests {
             RequestProtocolDialect::Messages => "messages",
         };
         RequestModelInputs {
+            effort_levels: &[],
             request_model: "synthetic-review-model".into(),
             endpoint: format!("http://127.0.0.1/v1/{route}"),
             adapter,

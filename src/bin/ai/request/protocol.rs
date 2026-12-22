@@ -16,7 +16,9 @@ use super::{RequestBody, types::extract_displayable_text};
 use crate::ai::history::Message;
 use crate::ai::models;
 use crate::ai::provider::ApiProvider;
-use crate::ai::request_protocol::RequestProtocolDialect;
+use crate::ai::request_protocol::{
+    RequestProtocolDialect, append_responses_output_item_text, replay,
+};
 use crate::ai::types::{ReasoningItemMap, ToolCall};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +407,7 @@ pub(crate) fn build_http_body_for_json_messages_from_parts(
         model,
         endpoint,
         inputs.effort_wire,
+        inputs.effort_levels,
         false,
         reasoning_effort,
     );
@@ -438,19 +441,22 @@ pub(crate) fn extract_response_text(v: &Value) -> Option<String> {
     if let Some(content) = extract_chat_choices_text(v) {
         return Some(content);
     }
-    if let Some(text) = v.get("output_text").and_then(Value::as_str) {
-        return Some(text.to_string());
+    responses_visible_text(v)
+}
+
+pub(in crate::ai) fn responses_visible_text(v: &Value) -> Option<String> {
+    if let Some(text) = v
+        .get("output_text")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(text.to_owned());
     }
-    if let Some(output) = v.get("output").and_then(Value::as_array) {
-        let mut out = String::new();
-        for item in output {
-            append_responses_output_item_text(&mut out, item);
-        }
-        if !out.is_empty() {
-            return Some(out);
-        }
+    let mut text = String::new();
+    for item in v.get("output")?.as_array()? {
+        append_responses_output_item_text(&mut text, item);
     }
-    None
+    (!text.is_empty()).then_some(text)
 }
 
 fn extract_chat_choices_text(v: &Value) -> Option<String> {
@@ -473,26 +479,6 @@ fn extract_content_text(content: &Value) -> Option<String> {
             Some(out)
         }
         _ => None,
-    }
-}
-
-fn append_responses_output_item_text(out: &mut String, item: &Value) {
-    if let Some(content) = item.get("content") {
-        match content {
-            Value::Array(parts) => {
-                for part in parts {
-                    append_content_part_text(out, part);
-                }
-            }
-            Value::String(text) => out.push_str(text),
-            _ => {}
-        }
-        return;
-    }
-
-    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-    if matches!(item_type, "output_text" | "text" | "refusal") {
-        append_content_part_text(out, item);
     }
 }
 
@@ -636,7 +622,7 @@ pub(in crate::ai::request) fn responses_reasoning_replay_stats(
         stats.tool_call_groups += 1;
         let replayed = reasoning_items
             .and_then(|items| items.get(&first_tool_call.id))
-            .is_some_and(|items| !items.is_empty());
+            .is_some_and(|items| !replay::split_layout(items).0.is_empty());
         if replayed {
             stats.replayed_groups += 1;
         } else {
@@ -653,13 +639,15 @@ fn responses_input(
 ) -> Vec<Value> {
     let mut input = Vec::new();
     for (position, message) in messages.iter().enumerate() {
-        // Both plain answers and tool rounds replay reasoning before any
-        // assistant text, preserving the provider's output-item order.
-        if let Some(items) = reasoning_replay_owner(message, position, replay_owners)
+        // Older history uses reasoning, narration, then calls. A captured layout
+        // below restores interleaved items within this assistant message only.
+        let start = input.len();
+        let items = reasoning_replay_owner(message, position, replay_owners)
             .and_then(|owner| reasoning_items?.get(owner.as_ref()))
-        {
-            input.extend(items.iter().cloned());
-        }
+            .map(|v| v.as_slice())
+            .unwrap_or_default();
+        let (items, layout) = replay::split_layout(items);
+        input.extend(items.iter().cloned());
         if let Some(tool_calls) = message
             .tool_calls
             .as_ref()
@@ -694,6 +682,12 @@ fn responses_input(
             }
         } else {
             input.push(responses_message_input(message));
+        }
+        if let Some(ordered) =
+            layout.and_then(|layout| replay::ordered_input(layout, &input[start..]))
+        {
+            input.truncate(start);
+            input.extend(ordered);
         }
     }
     input

@@ -24,6 +24,7 @@ fn synthetic_inputs(
     effort_wire: Option<crate::ai::model_names::ReasoningEffortWire>,
 ) -> RequestModelInputs {
     RequestModelInputs {
+        effort_levels: &[],
         request_model: request_model.to_string(),
         endpoint: endpoint.to_string(),
         adapter,
@@ -596,6 +597,7 @@ fn opencode_disabled_thinking_object_with_declared_effort() {
             REQUEST_MODEL,
             OPENCODE_DEFAULT_ENDPOINT,
             TOP_LEVEL,
+            &[],
             false,
             Some("high"),
         );
@@ -633,6 +635,7 @@ fn effort_value_adaptation_is_per_vendor_on_wire() {
         "synthetic-qwen",
         ALIBABA_DEFAULT_ENDPOINT,
         TOP_LEVEL,
+        &[],
         true,
         Some("max"),
     );
@@ -649,6 +652,7 @@ fn effort_value_adaptation_is_per_vendor_on_wire() {
         "synthetic-deepseek-official",
         DASHSCOPE_DEEPSEEK_OFFICIAL_ENDPOINT,
         TOP_LEVEL,
+        &[],
         true,
         Some("max"),
     );
@@ -669,6 +673,7 @@ fn effort_value_adaptation_is_per_vendor_on_wire() {
         "synthetic-deepseek-volcano",
         VOLCANO_ARK_ENDPOINT,
         TOP_LEVEL,
+        &[],
         true,
         Some("max"),
     );

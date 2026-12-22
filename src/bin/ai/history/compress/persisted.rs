@@ -845,13 +845,59 @@ pub(in crate::ai) fn encode_encrypted_reasoning_replay_state(
     endpoint_identity: Option<&str>,
     items: &[Value],
 ) -> String {
+    let (items, layout) = crate::ai::request_protocol::replay::split_layout(items);
     let mut payload = serde_json::json!({ "model": model, "items": items });
+    // Older readers ignore the sibling field and replay only wire items.
+    if let Some(layout) = layout {
+        payload["layout"] = layout.clone();
+    }
     if let Some(identity) = endpoint_identity
         && let Some(object) = payload.as_object_mut()
     {
         object.insert("endpoint".to_string(), Value::String(identity.to_string()));
     }
     format!("{PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX}{payload}")
+}
+
+/// Read just the layout when durable reasoning replay is disabled. Serde skips
+/// the items field without materializing any plaintext or encrypted reasoning.
+pub(in crate::ai) fn decode_response_layout_for_model(
+    model: &str,
+    endpoint_identity: Option<&str>,
+    encoded: &str,
+) -> Option<Vec<Value>> {
+    #[derive(serde::Deserialize)]
+    struct LayoutMarker {
+        model: String,
+        endpoint: Option<String>,
+        layout: Option<Value>,
+    }
+    let marker: LayoutMarker =
+        serde_json::from_str(encoded.strip_prefix(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX)?)
+            .ok()?;
+    if !replay_route_matches(
+        &marker.model,
+        marker.endpoint.as_deref(),
+        model,
+        endpoint_identity,
+    ) {
+        return None;
+    }
+    let mut items = Vec::new();
+    crate::ai::request_protocol::replay::restore_layout(&mut items, &marker.layout?);
+    Some(items)
+}
+
+fn replay_route_matches(
+    stored_model: &str,
+    stored_endpoint: Option<&str>,
+    model: &str,
+    endpoint: Option<&str>,
+) -> bool {
+    stored_model == model
+        && stored_endpoint
+            .zip(endpoint)
+            .is_none_or(|(stored, current)| stored == current)
 }
 
 /// Decode encrypted reasoning items from the persisted `reasoning_content`.
@@ -879,14 +925,12 @@ pub(in crate::ai) fn decode_encrypted_reasoning_replay_for_model(
 ) -> Option<Vec<Value>> {
     let payload = encoded.strip_prefix(PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX)?;
     let payload: Value = serde_json::from_str(payload).ok()?;
-    if payload.get("model")?.as_str()? != model {
-        return None;
-    }
-    if let (Some(stored), Some(current)) = (
+    if !replay_route_matches(
+        payload.get("model")?.as_str()?,
         payload.get("endpoint").and_then(Value::as_str),
+        model,
         endpoint_identity,
-    ) && stored != current
-    {
+    ) {
         return None;
     }
     let mut items: Vec<Value> = payload.get("items")?.as_array()?.to_vec();
@@ -897,6 +941,9 @@ pub(in crate::ai) fn decode_encrypted_reasoning_replay_for_model(
     // is the protocol's final authoritative state); otherwise replay emits the
     // same resource id twice and modelhub returns 400 (-4003 Duplicate item found).
     dedup_reasoning_items_by_id(&mut items);
+    if let Some(layout) = payload.get("layout") {
+        crate::ai::request_protocol::replay::restore_layout(&mut items, layout);
+    }
     Some(items)
 }
 

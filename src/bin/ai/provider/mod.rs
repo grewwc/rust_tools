@@ -48,7 +48,9 @@ pub(super) enum ModelQualityTier {
 /// LLM reasoning-effort tiers. Protocols like OpenAI / OpenRouter / OpenCode use a top-level
 /// `reasoning_effort`; the DashScope compatible provider uses a nested
 /// `reasoning.effort`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize, serde::Serialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ReasoningEffort {
     /// Explicit lowest tier: sends `reasoning_effort: "none"` (`reasoning: {"effort":"none"}` on
@@ -71,6 +73,39 @@ pub(super) enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
+    /// Prefer the nearest supported tier at or below the request, or the lowest
+    /// active tier if all are higher. Never disable thinking implicitly.
+    pub(in crate::ai) fn supported(self, levels: &[Self]) -> Option<Self> {
+        if levels.is_empty() || levels.contains(&self) {
+            return Some(self);
+        }
+        if self == Self::None {
+            return None;
+        }
+        let active = levels.iter().copied().filter(|level| *level != Self::None);
+        active
+            .clone()
+            .filter(|level| *level <= self)
+            .max()
+            .or_else(|| active.min())
+    }
+
+    pub(in crate::ai) fn wire_for_levels<'a>(
+        raw: Option<&'a str>,
+        levels: &[Self],
+    ) -> Option<&'a str> {
+        if levels.is_empty() {
+            return raw;
+        }
+        let raw = raw?;
+        let tier = if raw.trim().eq_ignore_ascii_case("none") {
+            Self::None
+        } else {
+            Self::parse(raw)?
+        };
+        tier.supported(levels).map(Self::as_str)
+    }
+
     pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",

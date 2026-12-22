@@ -97,7 +97,13 @@ fn side_note_next_input_archives_before_dequeue_and_retains_on_failure() {
     fs::remove_dir(&archive).unwrap();
     let notes = drain_side_notes_to_archive(&history, None).unwrap();
     assert_eq!(notes.notes.len(), 1);
-    assert_eq!(notes.question, "NEXT_INPUT_GUIDANCE");
+    assert_eq!(
+        notes.question,
+        format!(
+            "[side-note from=user ts={}] Live guidance (side-note) from user\n\nNEXT_INPUT_GUIDANCE",
+            notes.notes[0].ts
+        )
+    );
     assert!(notes.image_files.is_empty());
     assert!(archive.is_file());
     assert!(!has_pending_side_notes(&history, None));
@@ -143,7 +149,13 @@ fn side_note_next_input_snapshots_images_before_dequeue() {
     fs::write(&source, b"first screenshot").unwrap();
     let input = drain_side_notes_to_archive(&history, None).unwrap();
     assert_eq!(input.notes.len(), 1);
-    assert!(input.question.is_empty());
+    assert_eq!(
+        input.question,
+        format!(
+            "[side-note from=user ts={}] Live guidance (side-note) from user\n\n",
+            input.notes[0].ts
+        )
+    );
     assert_eq!(input.image_files.len(), 1);
     let snapshot = PathBuf::from(&input.image_files[0]);
     assert!(snapshot.starts_with(assets.join("attachments")));

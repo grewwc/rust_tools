@@ -3879,6 +3879,11 @@ pub async fn do_request_json(
                             ));
                         }
                     }
+                    if models::request_protocol_dialect(model, &endpoint)
+                        == crate::ai::request_protocol::RequestProtocolDialect::Responses
+                    {
+                        validate_aux_responses_reply(&json)?;
+                    }
                     return Ok(json);
                 }
                 let status = response.status();
@@ -3947,119 +3952,92 @@ pub async fn do_request_json(
     }
 }
 
-/// Accumulate one SSE payload's text and latest usage from chat-completions or
-/// Responses events.
+/// A 2xx transport status does not mean the model completed its response.
+pub(super) fn validate_aux_responses_reply(response: &Value) -> Result<(), String> {
+    if let Some(error) = response
+        .get("error")
+        .and_then(super::responses_stream::extract_error_message)
+    {
+        return Err(error);
+    }
+    if super::responses_stream::response_declares_incomplete(response) {
+        let reason = response["incomplete_details"]["reason"]
+            .as_str()
+            .or_else(|| response["status"].as_str())
+            .unwrap_or("unknown reason");
+        return Err(format!("incomplete Responses reply: {reason}"));
+    }
+    Ok(())
+}
+
+/// A completed response or an explicit SSE done marker ends the stream; EOF alone does not.
 pub(super) fn apply_aux_stream_payload(
     payload: &str,
     event_type: Option<&str>,
     content: &mut String,
     pending_usage: &mut Option<(String, StreamUsage)>,
-) {
-    let payload = payload.trim();
-    if payload.is_empty() || payload == "[DONE]" {
-        return;
-    }
-    if let Ok(value) = serde_json::from_str::<Value>(payload) {
-        let event_type = event_type
-            .or_else(|| value.get("type").and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(event_type) = event_type
-            && apply_responses_stream_event(event_type, &value, content, pending_usage)
+) -> Result<bool, String> {
+    use super::{ParsedStreamPayload, ResponseTerminalStatus, responses_stream};
+    let event = if let Ok(value) = serde_json::from_str::<Value>(payload) {
+        // Error terminals can still be billable, including named incomplete reasons
+        // which the shared parser represents as Error rather than ResponseTerminal.
+        let response = value.get("response").unwrap_or(&value);
+        if let Some(usage) = response
+            .get("usage")
+            .and_then(|v| serde_json::from_value::<StreamUsage>(v.clone()).ok())
         {
-            return;
+            *pending_usage = Some((
+                response["model"].as_str().unwrap_or_default().to_owned(),
+                usage.normalized(),
+            ));
         }
-    }
-    if let Ok(chunk) = serde_json::from_str::<StreamChunk>(payload) {
-        // Capture usage: OpenAI-compatible streaming puts the final usage in a trailing chunk with empty choices,
-        // so it must be taken before the choice is read, or it would be missed.
-        if let Some(usage) = chunk.usage {
-            *pending_usage = Some((chunk.model.clone(), usage.normalized()));
-        }
-        if let Some(choice) = chunk.choices.into_iter().next() {
-            content.push_str(&choice.delta.content);
-        }
-    }
-}
-
-fn apply_responses_stream_event(
-    event_type: &str,
-    value: &Value,
-    content: &mut String,
-    pending_usage: &mut Option<(String, StreamUsage)>,
-) -> bool {
-    let event_type = event_type.to_ascii_lowercase();
-    if event_type == "response.completed" {
-        let response = value.get("response").unwrap_or(value);
-        if let Some(usage_val) = response.get("usage")
-            && let Ok(usage) = serde_json::from_value::<StreamUsage>(usage_val.clone())
+        if let Some(err) = value
+            .get("error")
+            .and_then(responses_stream::extract_error_message)
         {
-            let model = response
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            *pending_usage = Some((model, usage.normalized()));
+            return Err(err);
         }
-        if content.is_empty()
-            && let Some(text) = super::protocol::extract_response_text(response)
-                .or_else(|| super::protocol::extract_response_text(value))
-        {
-            content.push_str(&text);
+        responses_stream::event_name(event_type, &value)
+            .and_then(|name| responses_stream::parse_event(name, &value))
+            .or_else(|| {
+                serde_json::from_value::<StreamChunk>(value)
+                    .ok()
+                    .map(ParsedStreamPayload::Chunk)
+            })
+    } else {
+        responses_stream::non_json_control(event_type, payload)
+    };
+    match event {
+        Some(ParsedStreamPayload::Done) => return Ok(true),
+        Some(ParsedStreamPayload::Error(err)) => return Err(err),
+        Some(ParsedStreamPayload::ResponseTerminal {
+            status,
+            server_text,
+            ..
+        }) => {
+            if matches!(status, ResponseTerminalStatus::Incomplete) {
+                return Err("incomplete Responses stream".into());
+            }
+            if !server_text.is_empty() {
+                *content = server_text;
+            }
+            return Ok(true);
         }
-        return true;
+        Some(ParsedStreamPayload::Chunk(chunk)) => {
+            if let Some(choice) = chunk.choices.first() {
+                content.push_str(&choice.delta.content);
+            }
+        }
+        Some(ParsedStreamPayload::SnapshotChunk(chunk)) if content.is_empty() => {
+            if let Some(choice) = chunk.choices.first() {
+                content.push_str(&choice.delta.content);
+            }
+        }
+        // Aux requests have no live preview. Ignore part.added replays: the
+        // following deltas or a completed snapshot supply the visible text.
+        _ => {}
     }
-
-    if event_type.contains("output_text") || event_type.contains("content") {
-        if event_type.ends_with(".delta") {
-            if let Some(delta) = value
-                .get("delta")
-                .or_else(|| value.get("text"))
-                .or_else(|| value.get("content"))
-                .and_then(Value::as_str)
-            {
-                content.push_str(delta);
-            }
-            return true;
-        }
-        if event_type.ends_with(".done") {
-            if content.is_empty()
-                && let Some(text) = value
-                    .get("text")
-                    .or_else(|| value.get("content"))
-                    .and_then(Value::as_str)
-            {
-                content.push_str(text);
-            }
-            return true;
-        }
-    }
-
-    if event_type.contains("refusal") {
-        if event_type.ends_with(".delta") {
-            if let Some(delta) = value
-                .get("delta")
-                .or_else(|| value.get("refusal"))
-                .and_then(Value::as_str)
-            {
-                content.push_str(delta);
-            }
-            return true;
-        }
-        if event_type.ends_with(".done") {
-            if content.is_empty()
-                && let Some(text) = value
-                    .get("refusal")
-                    .or_else(|| value.get("text"))
-                    .and_then(Value::as_str)
-            {
-                content.push_str(text);
-            }
-            return true;
-        }
-    }
-
-    false
+    Ok(false)
 }
 
 /// Send an auxiliary streaming request and return accumulated text without live
@@ -4190,7 +4168,10 @@ pub async fn do_request_text_streaming(
         // Usage carried by the final chunk (OpenAI-compatible streaming: usually returned in a trailing chunk with empty choices).
         let mut pending_usage: Option<(String, StreamUsage)> = None;
         let t0 = std::time::Instant::now();
-        loop {
+        let responses = models::request_protocol_dialect(model, &endpoint)
+            == crate::ai::request_protocol::RequestProtocolDialect::Responses;
+        let mut terminal = Ok(false);
+        'stream: loop {
             enum AuxChunkWait<T> {
                 Ready(T),
                 TimedOut,
@@ -4223,7 +4204,7 @@ pub async fn do_request_text_streaming(
                 let line = String::from_utf8_lossy(&line);
                 let trimmed = line.trim_end_matches(['\r', '\n']);
                 if trimmed.is_empty() {
-                    apply_aux_stream_payload(
+                    terminal = apply_aux_stream_payload(
                         &sse_event_data,
                         sse_event_type.as_deref(),
                         &mut content,
@@ -4231,6 +4212,9 @@ pub async fn do_request_text_streaming(
                     );
                     sse_event_data.clear();
                     sse_event_type = None;
+                    if !matches!(terminal, Ok(false)) {
+                        break 'stream;
+                    }
                     continue;
                 }
                 if trimmed.starts_with(':') {
@@ -4250,7 +4234,7 @@ pub async fn do_request_text_streaming(
                 sse_event_data.push_str(payload);
             }
         }
-        if !buffer.is_empty() {
+        if matches!(terminal, Ok(false)) && !buffer.is_empty() {
             let line = String::from_utf8_lossy(&buffer);
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if let Some(event_type) = trimmed.strip_prefix("event:") {
@@ -4263,12 +4247,14 @@ pub async fn do_request_text_streaming(
                 sse_event_data.push_str(payload);
             }
         }
-        apply_aux_stream_payload(
-            &sse_event_data,
-            sse_event_type.as_deref(),
-            &mut content,
-            &mut pending_usage,
-        );
+        if matches!(terminal, Ok(false)) {
+            terminal = apply_aux_stream_payload(
+                &sse_event_data,
+                sse_event_type.as_deref(),
+                &mut content,
+                &mut pending_usage,
+            );
+        }
 
         // AIOS: charge this streaming auxiliary request's usage to the kernel `/dev/llm`, same as the main path.
         if let Some((echoed_model, usage)) = pending_usage {
@@ -4289,7 +4275,8 @@ pub async fn do_request_text_streaming(
             ));
         }
 
-        if idle_timed_out && content.is_empty() && attempt < REQUEST_MAX_ATTEMPTS {
+        let completed = terminal?;
+        if !completed && idle_timed_out && content.is_empty() && attempt < REQUEST_MAX_ATTEMPTS {
             super::emit_request_diagnostic(format_args!(
                 "[Warning] {}do_request_text_streaming chunk 空闲超时 ({}s) 且无内容, retrying (attempt {}/{})",
                 retry_scope_tag(),
@@ -4299,6 +4286,9 @@ pub async fn do_request_text_streaming(
             ));
             attempt += 1;
             continue;
+        }
+        if responses && !completed {
+            return Err("Responses stream ended without a completion marker".into());
         }
         return Ok(content);
     }

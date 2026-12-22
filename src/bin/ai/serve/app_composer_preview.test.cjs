@@ -10,6 +10,12 @@ const { test } = require("node:test");
 const html = fs.readFileSync(path.join(__dirname, "app.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
+const markdownHelpersSrc = (() => {
+  const from = script.indexOf("function markdownIndentWidth(");
+  const to = script.indexOf("// Whole-reply renderer", from);
+  assert.ok(from >= 0 && to > from, "missing shared Markdown fence helpers");
+  return script.slice(from, to);
+})();
 const editorSrc = (() => {
   const from = script.indexOf("const PROMPT_PREVIEW_MARKER =");
   const to = script.indexOf("function readImageDataUrl(", from);
@@ -37,8 +43,61 @@ function editorHarness({ value = "", images = [], renderer } = {}) {
       return '<div class="p">' + text + "</div>";
     }),
   });
+  vm.runInContext(markdownHelpersSrc, context);
   vm.runInContext(editorSrc, context);
   return { context, prompt, box, rendered };
+}
+
+function parseComposerNodes(markup) {
+  const decode = (text) => text.replace(/&(amp|lt|gt|quot);/g, (_, name) => ({
+    amp: "&", lt: "<", gt: ">", quot: '"',
+  })[name]);
+  const root = { nodeType: 1, tagName: "DIV", childNodes: [] };
+  const stack = [root];
+  for (const match of markup.matchAll(/<[^>]*>|[^<]+/g)) {
+    const token = match[0], parent = stack[stack.length - 1];
+    if (token.startsWith("</")) {
+      stack.pop();
+      continue;
+    }
+    if (token.startsWith("<")) {
+      const tagName = /^<\s*([^\s/>]+)/.exec(token)[1].toUpperCase();
+      const className = /\bclass="([^"]*)"/.exec(token)?.[1] || "";
+      const node = {
+        nodeType: 1, tagName, className, childNodes: [], parentNode: parent,
+        matches(selector) {
+          return selector.split(",").some((part) => {
+            const query = part.trim();
+            return query.startsWith(".")
+              ? this.className.split(/\s+/).includes(query.slice(1))
+              : this.tagName.toLowerCase() === query.toLowerCase();
+          });
+        },
+      };
+      parent.childNodes.push(node);
+      if (!["BR", "HR", "IMG"].includes(tagName) && !token.endsWith("/>")) stack.push(node);
+    } else {
+      parent.childNodes.push({ nodeType: 3, nodeValue: decode(token), childNodes: [], parentNode: parent });
+    }
+  }
+  return root.childNodes;
+}
+
+function realComposerHarness(value) {
+  const h = editorHarness({ value });
+  h.context.window = { matchMedia: () => ({ matches: true }) };
+  h.context.document.documentElement = { getAttribute: () => null };
+  vm.runInContext(script.slice(script.indexOf("const esc ="), script.indexOf("function sessionTitle(")), h.context);
+  let markup = "";
+  Object.defineProperty(h.box, "innerHTML", {
+    configurable: true,
+    get() { return markup; },
+    set(value) {
+      markup = String(value);
+      h.box.childNodes = parseComposerNodes(markup);
+    },
+  });
+  return h;
 }
 
 test("the composer field is a live contenteditable editor with a hidden textarea source", () => {
@@ -244,6 +303,224 @@ test("beforeinput edit kinds update the textarea source and caret", () => {
   assert.equal(h.prompt.value, "abc");
 });
 
+test("Tab and Shift+Tab indent list items as atomic source plans", () => {
+  const h = editorHarness();
+  const plan = (value, start, end, outdent) => h.context.promptEditorIndentPlan(value, start, end, outdent);
+
+  let next = plan("- item", 0, 0, false);
+  assert.deepEqual({ ...next }, { value: "  - item", start: 2, end: 2 });
+  next = plan(next.value, next.value.length, next.value.length, true);
+  assert.deepEqual({ ...next }, { value: "- item", start: 6, end: 6 });
+
+  next = plan("1. item", 2, 2, false);
+  assert.deepEqual({ ...next }, { value: "  1. item", start: 4, end: 4 });
+  next = plan("- ", 2, 2, false);
+  assert.deepEqual({ ...next }, { value: "  - ", start: 4, end: 4 }, "an empty list item can start a nested level");
+
+  assert.equal(plan("plain", 2, 2, false), null, "prose keeps native Tab focus traversal");
+  assert.equal(plan("-", 1, 1, false), null, "a marker without its whitespace is not a rendered list item");
+  assert.equal(plan("- item", 3, 3, true), null, "outdent never goes below zero");
+});
+
+test("list outdent handles tabs and odd indentation without losing columns", () => {
+  const h = editorHarness();
+  let next = h.context.promptEditorIndentPlan("\t- item", 2, 2, true);
+  assert.deepEqual({ ...next }, { value: "- item", start: 1, end: 1 });
+  next = h.context.promptEditorIndentPlan(" \t- item", 2, 2, true);
+  assert.deepEqual({ ...next }, { value: " - item", start: 1, end: 1 });
+  next = h.context.promptEditorIndentPlan(" - item", 1, 1, true);
+  assert.deepEqual({ ...next }, { value: "- item", start: 0, end: 0 });
+});
+
+test("multi-line list indentation preserves mixed content and partial selections", () => {
+  const h = editorHarness();
+  const source = "intro\n- one\n  2. two\nplain\n\t- three\nnext";
+  const start = source.indexOf("- one"), end = source.indexOf("three") + 2;
+  const next = h.context.promptEditorIndentPlan(source, start, end, false);
+  const expected = "intro\n  - one\n    2. two\nplain\n  \t- three\nnext";
+  assert.equal(next.value, expected);
+  assert.equal(next.start, start, "a selection starting at line start includes the inserted indentation");
+  assert.equal(next.end, expected.indexOf("three") + 2);
+
+  const restored = h.context.promptEditorIndentPlan(next.value, next.start, next.end, true);
+  assert.equal(restored.value, source);
+  assert.equal(restored.start, start);
+  assert.equal(restored.end, end);
+
+  const firstOnly = h.context.promptEditorIndentPlan("- one\n- two", 0, 6, false);
+  assert.deepEqual({ ...firstOnly }, { value: "  - one\n- two", start: 0, end: 8 },
+    "a selection ending at the next line start leaves that next line unchanged");
+});
+
+test("list indentation moves continuations and descendants as one rendered region", () => {
+  const h = editorHarness();
+  const plan = (value, start, end, outdent) => h.context.promptEditorIndentPlan(value, start, end, outdent);
+  const structure = (value) => {
+    const rendered = realComposerHarness(value);
+    rendered.context.renderPromptPreview();
+    return rendered.box.childNodes.map((block) => ({
+      kind: block.className,
+      indent: block.className === "li"
+        ? block.childNodes[0].childNodes.map((node) => node.nodeValue || "").join("")
+        : null,
+    }));
+  };
+
+  const continuation = "- parent\n  continuation";
+  assert.deepEqual(structure(continuation).map((block) => block.kind), ["li"]);
+  let next = plan(continuation, 0, 0, false);
+  assert.equal(next.value, "  - parent\n    continuation");
+  assert.deepEqual(structure(next.value).map((block) => block.kind), ["li"],
+    "the shifted continuation remains inside the parent's rendered list block");
+  assert.equal(plan(continuation, continuation.indexOf("continuation"), continuation.indexOf("continuation"), false).value,
+    next.value, "a caret on a continuation moves its owning item region");
+  assert.equal(plan(next.value, 0, 0, true).value, continuation);
+
+  const nested = "- parent\n  - child";
+  assert.deepEqual(structure(nested).map((block) => block.indent), ["", "  "]);
+  next = plan(nested, 0, 0, false);
+  assert.equal(next.value, "  - parent\n    - child");
+  assert.deepEqual(structure(next.value).map((block) => block.indent), ["  ", "    "],
+    "the child remains one level deeper than its parent");
+  assert.equal(plan(next.value, 0, 0, true).value, nested);
+  assert.deepEqual(structure(plan(next.value, 0, 0, true).value).map((block) => block.indent), ["", "  "]);
+  assert.equal(plan(nested, 0, 0, true), null, "outermost outdent leaves the whole subtree untouched");
+
+  const selected = "- parent\n  - child\n    - grand\n- sibling";
+  next = plan(selected, 0, selected.indexOf("- sibling"), false);
+  assert.equal(next.value, "  - parent\n    - child\n      - grand\n- sibling",
+    "selecting a parent and its descendants shifts the subtree only once");
+
+  const proseAfterChild = "- parent\n  - child\n  separate";
+  assert.equal(plan(proseAfterChild, 0, 0, false).value,
+    "  - parent\n    - child\n  separate",
+    "a separate prose block after a child is not pulled into the parent's edit");
+});
+
+test("list indentation excludes list-shaped lines inside backtick and tilde fences", () => {
+  const h = editorHarness();
+  for (const marker of ["```", "~~~"]) {
+    const source = marker + "\n- literal\n  1. also code\n" + marker;
+    for (const outdent of [false, true]) {
+      const caret = source.indexOf("- literal");
+      assert.equal(h.context.promptEditorIndentPlan(source, caret, caret, outdent), null,
+        marker + " code must not become a list indentation target");
+    }
+    const start = source.indexOf("- literal"), end = source.indexOf("also code") + 4;
+    assert.equal(h.context.promptEditorIndentPlan(source, start, end, false), null,
+      "a selection containing only fenced code is a native no-op");
+
+    const nested = "- parent\n  " + marker + "\n  - literal\n  " + marker;
+    const codeCaret = nested.indexOf("- literal");
+    assert.equal(h.context.promptEditorIndentPlan(nested, codeCaret, codeCaret, false), null,
+      "a fence nested in a list still protects its code lines");
+  }
+});
+
+test("nested fences release owner-indent list items without changing their rendered grouping", () => {
+  const h = editorHarness();
+  const plan = (value, start, end, outdent) => h.context.promptEditorIndentPlan(value, start, end, outdent);
+  const kinds = (value) => {
+    const rendered = realComposerHarness(value);
+    rendered.context.renderPromptPreview();
+    return rendered.box.childNodes.map((block) => block.className);
+  };
+
+  for (const marker of ["```", "~~~"]) {
+    // The owner-indent line terminates an unclosed nested fence, even when the
+    // opener is deeper, oddly indented, or followed by a blank code line.
+    for (const indent of ["  ", "   ", "    "]) {
+      for (const gap of ["", "\n"]) {
+        const source = "- parent\n" + indent + marker + "\n" + indent + "code\n" + gap + "- outside";
+        const caret = source.lastIndexOf("- outside");
+        assert.deepEqual(kinds(source), ["li", "li"], marker + " releases the outer item");
+        const next = plan(source, caret, caret, false);
+        assert.equal(next.value, source.slice(0, caret) + "  " + source.slice(caret));
+      }
+    }
+
+    const nested = "  - parent\n    " + marker + "\n    code\n  - outside";
+    const nestedCaret = nested.lastIndexOf("- outside");
+    const outdented = plan(nested, nestedCaret, nestedCaret, true);
+    assert.equal(outdented.value, "  - parent\n    " + marker + "\n    code\n- outside");
+    assert.deepEqual(kinds(outdented.value), ["li", "li"]);
+  }
+});
+
+test("over-indented nested closers keep following list-shaped lines in code", () => {
+  const h = editorHarness();
+  const plan = (value, start, end, outdent) => h.context.promptEditorIndentPlan(value, start, end, outdent);
+  const kinds = (value) => {
+    const rendered = realComposerHarness(value);
+    rendered.context.renderPromptPreview();
+    return rendered.box.childNodes.map((block) => block.className);
+  };
+
+  for (const marker of ["```", "~~~"]) {
+    const exact = "- parent\n  " + marker + "\n  - code\n    " + marker + "\n  - after";
+    const exactCaret = exact.lastIndexOf("- after");
+    assert.deepEqual(kinds(exact), ["li"], "the exact over-indented closer stays in the code block");
+    assert.equal(plan(exact, exactCaret, exactCaret, false), null);
+    assert.equal(plan(exact, exactCaret, exactCaret, true), null);
+
+    for (const openerIndent of ["  ", "   ", "    "]) {
+      // One extra column is enough to make the closer code after dedenting;
+      // the deeper variant checks the same rule at a larger opener base.
+      for (const extra of [1, 2]) {
+        const source = "- parent\n" + openerIndent + marker + "\n" + openerIndent + "- code\n"
+          + " ".repeat(openerIndent.length + extra) + marker + "\n\n" + openerIndent + "- after";
+        const caret = source.lastIndexOf("- after");
+        assert.deepEqual(kinds(source), ["li"], "the over-indented closer remains code");
+        assert.equal(plan(source, caret, caret, false), null,
+          marker + " must not indent a list-shaped code line");
+        assert.equal(plan(source, caret, caret, true), null,
+          marker + " must not outdent a list-shaped code line");
+      }
+    }
+
+    const closed = "- parent\n  " + marker + "\n  - code\n  " + marker + "\n- after";
+    const closedCaret = closed.lastIndexOf("- after");
+    const next = plan(closed, closedCaret, closedCaret, false);
+    assert.equal(next.value, closed.slice(0, closedCaret) + "  " + closed.slice(closedCaret),
+      "an exact nested closer still releases the following list item");
+    assert.deepEqual(kinds(next.value), ["li", "li"]);
+
+    const topLevel = marker + "\n- literal\n  - still code";
+    const topCaret = topLevel.indexOf("- literal");
+    assert.equal(plan(topLevel, topCaret, topCaret, false), null,
+      "an unclosed top-level fence protects list-shaped lines through EOF");
+  }
+});
+
+test("list indentation participates in the composer undo and redo history", () => {
+  const h = editorHarness({ value: "- item" });
+  const saved = [];
+  Object.assign(h.context, {
+    sessionId: "indent-history", promptComposing: false,
+    growPrompt() {}, persistDraft() { saved.push(h.prompt.value); },
+  });
+  vm.runInContext(script.slice(
+    script.indexOf("function createPromptHistory("), script.indexOf("function setPromptValue("),
+  ), h.context);
+  vm.runInContext("promptHistory = createPromptHistory($('prompt'));", h.context);
+  h.prompt.dispatchEvent = (event) => {
+    h.context.promptHistory.recordInput(event);
+    h.context.persistDraft();
+  };
+
+  assert.equal(h.context.promptEditorApplyIndent(false), true);
+  assert.equal(h.prompt.value, "  - item");
+  assert.equal(h.context.promptEditorApplyIndent(true), true);
+  assert.equal(h.prompt.value, "- item");
+  h.context.promptHistory.replay(false);
+  assert.equal(h.prompt.value, "  - item", "one undo reverses only the outdent");
+  h.context.promptHistory.replay(false);
+  assert.equal(h.prompt.value, "- item", "the second undo reverses the indent");
+  h.context.promptHistory.replay(true);
+  assert.equal(h.prompt.value, "  - item");
+  assert.deepEqual(saved, ["  - item", "- item", "  - item", "- item", "  - item"]);
+});
+
 test("rendered markdown replaces image markers with thumbnails before mapping", () => {
   const image = { filename: "shot.png", data_base64: "YWJj" };
   const h = editorHarness({ value: "see [[image:shot.png]]", images: [image] });
@@ -262,7 +539,7 @@ test("rendered markdown replaces image markers with thumbnails before mapping", 
   assert.equal(h.box.textContent, "", "an empty draft clears the rendered field");
 });
 
-test("rendered text collection skips toolbar chrome, keeps bullets and counts line breaks", () => {
+test("rendered text collection skips generated chrome and counts line breaks", () => {
   const h = editorHarness();
   const textNode = (value) => ({ nodeType: 3, nodeValue: value, childNodes: [] });
   const element = (className, children) => ({
@@ -286,11 +563,11 @@ test("rendered text collection skips toolbar chrome, keeps bullets and counts li
   const root = element("md", [paragraph]);
   lineBreak.parentNode = paragraph;
   const collected = h.context.promptEditorCollectText(root);
-  assert.equal(collected.text, "Hi \u2022therex^2\nnext");
+  assert.equal(collected.text, "Hi therex^2\nnext");
   assert.deepEqual(Array.from(collected.nodes, (entry) => [entry.kind, entry.start, entry.end]),
-    [["text", 0, 3], ["text", 3, 4], ["text", 4, 9], ["text", 9, 12], ["br", 12, 13], ["text", 13, 17]]);
-  assert.equal(collected.nodes[4].parent, paragraph);
-  assert.equal(collected.nodes[4].index, 5);
+    [["text", 0, 3], ["text", 3, 8], ["text", 8, 11], ["br", 11, 12], ["text", 12, 16]]);
+  assert.equal(collected.nodes[3].parent, paragraph);
+  assert.equal(collected.nodes[3].index, 5);
 });
 
 test("top-level blocks carry a virtual break so boundary carets stay in the right block", () => {
@@ -360,6 +637,40 @@ test("edge newlines keep a visible blank line so Enter moves the rendered caret"
   const plain = editorHarness({ value: "hi" });
   plain.context.renderPromptPreview();
   assert.equal(plain.rendered[0].text, "hi");
+});
+
+test("stress whitespace keeps the real renderer, DOM offsets, and source carets aligned", () => {
+  const source = "  lead  \n\t\n\n-   first  \n    continued  \n  \t2.  second\n\n\t- \nend   \n \t\n\n";
+  const h = realComposerHarness(source);
+  h.context.renderPromptPreview();
+  const map = h.box._aserveEditorMap;
+  const expected = "  lead  \n\t\n\n   first  \n    continued  \n  \t  second\n\u200B\n\t \nend   \n \t\n\n\u200B";
+  assert.equal(map.text, expected, "blank blocks and list whitespace survive DOM collection");
+
+  for (let offset = 0; offset <= map.text.length; offset++) {
+    const point = h.context.promptEditorPoint(map.nodes, offset);
+    assert.ok(point, "every rendered caret has a DOM host at " + offset);
+    assert.equal(h.context.promptEditorDomOffset(map, point.node, point.offset), offset,
+      "DOM point round-trips at rendered offset " + offset);
+  }
+  assert.equal(map.toSource[0], 0, "the first leading space is editable at source offset zero");
+  const nested = map.text.indexOf("  \t  second");
+  assert.equal(map.toSource[nested], source.indexOf("  \t2.  second"),
+    "a nested list's visible indentation maps before its hidden marker");
+
+  h.prompt.setSelectionRange(map.toSource[0], map.toSource[0]);
+  h.context.promptEditorApplyEdit("insertText", " ");
+  assert.equal(h.prompt.value, " " + source, "typing a leading space changes only the source prefix");
+
+  const nestedHarness = realComposerHarness(source);
+  nestedHarness.context.renderPromptPreview();
+  const nestedMap = nestedHarness.box._aserveEditorMap;
+  const nestedCaret = nestedMap.toSource[nestedMap.text.indexOf("  \t  second")];
+  nestedHarness.prompt.setSelectionRange(nestedCaret, nestedCaret);
+  nestedHarness.context.promptEditorApplyEdit("insertText", " ");
+  assert.equal(nestedHarness.prompt.value,
+    source.replace("  \t2.  second", "   \t2.  second"),
+    "typing at a nested list's line start adds source indentation without moving other text");
 });
 
 test("synthetic input events carry the edit kind back to the textarea pipeline", () => {

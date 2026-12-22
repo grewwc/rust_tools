@@ -70,6 +70,10 @@ pub(super) fn default_reasoning_effort(model: &str) -> Option<ReasoningEffort> {
     model_def(model).and_then(|m| m.reasoning_effort)
 }
 
+pub(super) fn supported_reasoning_efforts(model: &str) -> &'static [ReasoningEffort] {
+    model_def(model).map_or(&[], |m| m.supported_reasoning_efforts.as_slice())
+}
+
 pub(super) fn reasoning_effort_wire(model: &str) -> Option<model_names::ReasoningEffortWire> {
     model_def(model).and_then(|m| m.reasoning_effort_wire)
 }

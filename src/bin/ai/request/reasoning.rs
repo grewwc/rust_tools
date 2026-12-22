@@ -58,6 +58,7 @@ pub(super) fn resolve_reasoning_wire_controls<'a>(
         &request_model,
         endpoint,
         models::reasoning_effort_wire(model),
+        models::supported_reasoning_efforts(model),
         enable_thinking,
         reasoning_effort,
     )
@@ -72,9 +73,11 @@ pub(super) fn resolve_reasoning_wire_controls_from_parts<'a>(
     request_model: &str,
     endpoint: &str,
     effort_wire: Option<crate::ai::model_names::ReasoningEffortWire>,
+    effort_levels: &[ReasoningEffort],
     enable_thinking: bool,
     reasoning_effort: Option<&'a str>,
 ) -> (Map<String, Value>, Option<&'a str>, Option<Value>) {
+    let reasoning_effort = ReasoningEffort::wire_for_levels(reasoning_effort, effort_levels);
     let adapter = adapter_for(adapter_kind, endpoint);
     let thinking_dialect = thinking_dialect_for(adapter_kind, request_model, endpoint);
     // Per-vendor effort **value** adaptation: the dialect owns the mapping and
@@ -553,7 +556,17 @@ pub(super) fn reconstruct_encrypted_reasoning_items_for_model_recorded(
     let mut merged = live.clone();
     let decode_persisted = models::reasoning_encrypted_replay_enabled(model)
         && crate::ai::history::compress::encrypted_reasoning_replay_runtime_enabled();
-    if !decode_persisted && live.is_empty() {
+    let decode_layout = !decode_persisted
+        && models::request_protocol_dialect(model, endpoint)
+            == crate::ai::request_protocol::RequestProtocolDialect::Responses
+        && messages.iter().any(|m| {
+            m.reasoning_content.as_deref().is_some_and(|s| {
+                s.starts_with(
+                    crate::ai::history::compress::PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
+                )
+            })
+        });
+    if !decode_persisted && !decode_layout && live.is_empty() {
         return merged;
     }
     // Resolved even when persisted decoding is off: the rejected-replay ledger
@@ -575,22 +588,38 @@ pub(super) fn reconstruct_encrypted_reasoning_items_for_model_recorded(
             continue;
         }
         if let Some(items) = live.get(&owner) {
-            if !items.is_empty() {
+            if !crate::ai::request_protocol::replay::split_layout(items)
+                .0
+                .is_empty()
+            {
                 spliced.push(owner, ReplayTier::Live);
             }
             continue;
         }
-        if !decode_persisted || merged.contains_key(&owner) {
+        if (!decode_persisted && !decode_layout) || merged.contains_key(&owner) {
             continue;
         }
         let Some(encoded) = message.reasoning_content.as_deref() else {
             continue;
         };
-        if let Some(items) =
+        let restored = if decode_persisted {
             decode_encrypted_reasoning_cached(model, endpoint_identity.as_deref(), encoded)
-        {
-            merged.insert(owner.clone(), items);
-            spliced.push(owner, ReplayTier::Persisted);
+        } else {
+            crate::ai::history::compress::decode_response_layout_for_model(
+                model,
+                endpoint_identity.as_deref(),
+                encoded,
+            )
+            .map(Arc::new)
+        };
+        if let Some(items) = restored {
+            if !crate::ai::request_protocol::replay::split_layout(&items)
+                .0
+                .is_empty()
+            {
+                spliced.push(owner.clone(), ReplayTier::Persisted);
+            }
+            merged.insert(owner, items);
         }
     }
     merged
@@ -951,15 +980,28 @@ pub(super) fn is_nonempty_text_block(block: &Value) -> bool {
 /// Per-vendor thinking-off capability for the current model (see
 /// [`ThinkingDialect::thinking_off_capability`]).
 ///
-/// Deliberately resolved through the provider dialect layer rather than the
-/// registry: registry fields like `reasoning_effort_wire` describe the effort
-/// wire shape, not whether a dedicated thinking off-switch exists (e.g. the
-/// DashScope DeepSeek entries declare `reasoning_effort_wire: "top_level"` yet
-/// still turn thinking off via the `enable_thinking` switch).
+/// A declared tier list constrains effort-based off switches only. A dedicated
+/// boolean switch remains usable independently of the accepted effort values.
 pub(crate) fn model_thinking_off_capability(model: &str) -> ThinkingOffCapability {
     let endpoint = models::endpoint_for_model(model, "");
     let request_model = models::request_model_name(model);
-    thinking_off_capability_from_parts(models::model_adapter(model), &request_model, &endpoint)
+    let capability =
+        thinking_off_capability_from_parts(models::model_adapter(model), &request_model, &endpoint);
+    off_capability_for_supported_efforts(capability, models::supported_reasoning_efforts(model))
+}
+
+fn off_capability_for_supported_efforts(
+    capability: ThinkingOffCapability,
+    levels: &[ReasoningEffort],
+) -> ThinkingOffCapability {
+    if matches!(capability, ThinkingOffCapability::EffortNone)
+        && !levels.is_empty()
+        && !levels.contains(&ReasoningEffort::None)
+    {
+        ThinkingOffCapability::Unsupported
+    } else {
+        capability
+    }
 }
 
 /// Registry-free core of [`model_thinking_off_capability`]: pure dialect
@@ -1031,6 +1073,7 @@ pub(crate) fn resolve_reasoning_effort(app: &App, model: &str) -> Option<Reasoni
         model_thinking_off_capability(model),
         models::enable_thinking(model),
         effective_default_effort(app, model),
+        models::supported_reasoning_efforts(model),
     )
 }
 
@@ -1068,28 +1111,20 @@ pub(crate) fn resolve_reasoning_effort_from_parts(
     off_capability: ThinkingOffCapability,
     thinking_enabled: bool,
     default_effort: Option<ReasoningEffort>,
+    levels: &[ReasoningEffort],
 ) -> Option<ReasoningEffort> {
-    if let Some(Some(level)) = effort_override {
-        return Some(level);
-    }
-    if effort_override == Some(None) {
-        // User explicitly typed `/effort off` (or `--reasoning-effort off`).
-        match off_capability {
-            ThinkingOffCapability::EffortNone if thinking_enabled => {
-                return Some(ReasoningEffort::None);
-            }
-            _ => return None,
+    let requested = match effort_override {
+        Some(None)
+            if thinking_enabled && matches!(off_capability, ThinkingOffCapability::EffortNone) =>
+        {
+            Some(ReasoningEffort::None)
         }
-    }
-    if current_agent == "sharp" {
-        // Sharp means minimal deliberation; the configured default (often
-        // `max`) would defeat it. Derived here — not stored in the override
-        // at CLI parse — so switching agents mid-session (`/agent sharp` /
-        // `/agent build`) and startup fallbacks immediately change the
-        // effective tier instead of leaving a stale value behind.
-        return Some(ReasoningEffort::Low);
-    }
-    default_effort
+        Some(level) => level,
+        // Derive the sharp default from the live agent, not a sticky CLI override.
+        None if current_agent == "sharp" => Some(ReasoningEffort::Low),
+        None => default_effort,
+    }?;
+    requested.supported(levels)
 }
 
 /// Apply the runtime force-off override to the reasoning-effort value.
@@ -1118,7 +1153,10 @@ pub(crate) fn apply_thinking_force_off_effort<'a>(
     apply_thinking_force_off_effort_from_parts(
         thinking_disabled_override,
         reasoning_effort_reduces_thinking_for(provider, model, endpoint),
-        thinking_off_capability_for(provider, model, endpoint),
+        off_capability_for_supported_efforts(
+            thinking_off_capability_for(provider, model, endpoint),
+            models::supported_reasoning_efforts(model),
+        ),
         effort,
     )
 }
@@ -1152,6 +1190,7 @@ pub(crate) fn reasoning_effort_display_label(app: &App, model: &str) -> &'static
         model_thinking_off_capability(model),
         models::enable_thinking(model),
         effective_default_effort(app, model),
+        models::supported_reasoning_efforts(model),
     )
 }
 
@@ -1166,6 +1205,7 @@ pub(crate) fn reasoning_effort_display_label_for_subagent(
         model_thinking_off_capability(model),
         models::enable_thinking(model),
         models::default_reasoning_effort(model),
+        models::supported_reasoning_efforts(model),
     )
 }
 
@@ -1177,6 +1217,7 @@ pub(crate) fn reasoning_effort_display_label_from_parts(
     off_capability: ThinkingOffCapability,
     thinking_enabled: bool,
     default_effort: Option<ReasoningEffort>,
+    levels: &[ReasoningEffort],
 ) -> &'static str {
     if effort_override == Some(None) {
         // Explicit `/effort off`: show "off" (the user's intent) instead of the
@@ -1193,6 +1234,7 @@ pub(crate) fn reasoning_effort_display_label_from_parts(
         off_capability,
         thinking_enabled,
         default_effort,
+        levels,
     ) {
         Some(effort) => effort.as_str(),
         None => "server default",

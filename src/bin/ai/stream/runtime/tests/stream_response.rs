@@ -1101,3 +1101,86 @@ async fn stream_response_keeps_reading_delayed_chunks_after_finish_reason() {
         *guard = None;
     }
 }
+
+#[test]
+fn responses_adapter_only_dispatches_confirmed_calls_and_keeps_the_call_id() {
+    use serde_json::json;
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let item = json!({"type":"function_call","id":"fc_item","call_id":"call_real","name":"read_fixture","arguments":""});
+    let added = json!({"type":"response.output_item.added","output_index":0,"item":item});
+    let delta = json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_item","delta":"{}"});
+    let done = json!({"type":"response.function_call_arguments.done","output_index":0,"item_id":"fc_item","arguments":"{}"});
+    let complete = json!({"type":"response.completed","response":{"status":"completed"}});
+    let mut final_item = item.clone();
+    final_item["arguments"] = json!("{}");
+    for named in [false, true] {
+        let run = |events: &[serde_json::Value]| {
+            let mut app = test_app();
+            let markers = StreamMarkers::new();
+            let mut state = StreamProcessingState::new();
+            let mut history = String::new();
+            for event in events {
+                process_stream_payload(
+                    &mut app,
+                    &mut history,
+                    &markers,
+                    &mut state,
+                    provider::opencode_adapter(),
+                    if named { event["type"].as_str() } else { None },
+                    &event.to_string(),
+                )
+                .unwrap();
+            }
+            finalize_stream_response(&mut app, &mut history, &markers, state).unwrap()
+        };
+        for events in [
+            vec![added.clone()],
+            vec![added.clone(), delta.clone()],
+            vec![added.clone(), complete.clone()],
+            vec![added.clone(), delta.clone(), done.clone()],
+            vec![
+                added.clone(),
+                delta.clone(),
+                json!({"type":"response.function_call_arguments.done", "output_index":0}),
+                complete.clone(),
+            ],
+            vec![
+                json!({"type":"response.completed","output":[{"type":"function_call","call_id":"call_real","name":"read_fixture","arguments":"{}","status":"incomplete"}]}),
+            ],
+        ] {
+            let result = run(&events);
+            assert_eq!(result.outcome, StreamOutcome::Truncated);
+            assert!(result.tool_calls.is_empty());
+        }
+        for events in [
+            vec![added.clone(), delta.clone(), done.clone(), complete.clone()],
+            vec![
+                added.clone(),
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_item","delta":"{\"key\":\"λ\"}"}),
+                done.clone(),
+                complete.clone(),
+            ],
+            vec![json!({"type":"response.completed","response":{"output":[final_item]}})],
+        ] {
+            let result = run(&events);
+            assert_eq!(result.outcome, StreamOutcome::ToolCall);
+            assert_eq!(result.tool_calls.len(), 1);
+            assert_eq!(result.tool_calls[0].id, "call_real");
+            assert_eq!(result.tool_calls[0].function.arguments, "{}");
+        }
+        let completed = json!({"type":"response.completed","response":{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}});
+        for events in [
+            vec![
+                json!({"type":"response.output_text.delta","delta":"hello"}),
+                complete.clone(),
+            ],
+            vec![completed],
+        ] {
+            let result = run(&events);
+            assert_eq!(result.outcome, StreamOutcome::Completed);
+            assert_eq!(result.assistant_text, "hello");
+        }
+    }
+}

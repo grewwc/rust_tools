@@ -58,6 +58,15 @@ function mountComposerEditor(h) {
   vm.runInContext(script.slice(
     script.indexOf("function createPromptHistory("), script.indexOf("function setPromptValue("),
   ), c);
+  vm.runInContext(script.slice(
+    script.indexOf("function markdownIndentWidth("), script.indexOf("// Whole-reply renderer"),
+  ), c);
+  vm.runInContext(script.slice(
+    script.indexOf("const PROMPT_EDITOR_LIST_ITEM ="), script.indexOf("// A visible line-start"),
+  ), c);
+  vm.runInContext(script.slice(
+    script.indexOf("function promptEditorInputEvent("), script.indexOf("function renderPromptPreview("),
+  ), c);
   c.promptHistory = c.createPromptHistory(prompt);
   Object.assign(c, {
     promptEditorSyncSelection() {}, renderPromptPreview() {}, handlePromptPaste() {}, flushLayout() {},
@@ -121,6 +130,41 @@ test("a final editor input commits a dropped composition before the real send cl
   h.reader.eof();
   await submitted;
   await h.dispose();
+});
+
+test("the contenteditable Tab handler indents lists and respects focus and IME guards", () => {
+  const h = harness(), c = h.c, prompt = h.elements.prompt;
+  const editor = mountComposerEditor(h);
+  const key = (fields = {}) => {
+    const event = { type: "keydown", key: "Tab", preventDefault() { this.prevented = true; }, ...fields };
+    editor.dispatchEvent(event);
+    return event;
+  };
+
+  prompt.value = "- item";
+  prompt.setSelectionRange(0, 0);
+  assert.equal(key().prevented, true);
+  assert.equal(prompt.value, "  - item");
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [2, 2]);
+  assert.equal(key({ shiftKey: true }).prevented, true);
+  assert.equal(prompt.value, "- item");
+  assert.deepEqual([prompt.selectionStart, prompt.selectionEnd], [0, 0]);
+  assert.equal(key({ shiftKey: true }).prevented, undefined, "zero-indent outdent keeps native focus traversal");
+
+  prompt.value = "plain";
+  prompt.setSelectionRange(2, 2);
+  assert.equal(key().prevented, undefined, "non-list text keeps native Tab focus traversal");
+  assert.equal(prompt.value, "plain");
+
+  prompt.value = "- item";
+  prompt.setSelectionRange(0, 0);
+  for (const guard of ["promptComposing", "isComposing", "keyCode"]) {
+    const fields = guard === "isComposing" ? { isComposing: true } : guard === "keyCode" ? { keyCode: 229 } : {};
+    if (guard === "promptComposing") c.promptComposing = true;
+    assert.equal(key(fields).prevented, undefined, guard + " must leave the key to the IME");
+    assert.equal(prompt.value, "- item", guard + " changed the source");
+    c.promptComposing = false;
+  }
 });
 
 test("the live-turn limit disables sending before and after a guarded click", async () => {

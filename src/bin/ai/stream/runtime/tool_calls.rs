@@ -63,33 +63,6 @@ pub(super) fn tool_args_stream_stalled(
     open_at.is_some_and(|open_at| now.duration_since(open_at) >= stall_timeout)
 }
 
-/// Track an open `function_call` output item from the Responses item events.
-///
-/// Declared work may stay silent until arguments arrive as a single delta.
-/// Only chunk-shaped parse results reach this path; reasoning items use their
-/// own lifecycle events, so the two paths cannot double count.
-pub(super) fn note_function_call_item_lifecycle(
-    event_type: Option<&str>,
-    parsed: &super::state::ParsedStreamPayload,
-    content: &mut StreamContentState,
-) {
-    if !matches!(
-        parsed,
-        super::state::ParsedStreamPayload::Chunk(_)
-            | super::state::ParsedStreamPayload::SnapshotChunk(_)
-    ) {
-        return;
-    }
-    let Some(name) = event_type else { return };
-    if name.eq_ignore_ascii_case("response.output_item.added") {
-        content.mark_output_started();
-        content.open_output_items = content.open_output_items.saturating_add(1);
-    } else if name.eq_ignore_ascii_case("response.output_item.done") {
-        content.generation_finished_at = Some(Instant::now());
-        content.open_output_items = content.open_output_items.saturating_sub(1);
-    }
-}
-
 pub(super) struct ToolCallRenderChunk {
     pub(crate) function_name: String,
     pub(crate) arguments: String,
@@ -143,6 +116,7 @@ pub(super) fn process_external_tool_calls_delta(
     state: &mut StreamProcessingState,
     chunk: &StreamChunk,
     merge_mode: StreamEventMergeMode,
+    argument_item_id: bool,
 ) -> bool {
     let Some(choice) = chunk.choices.first() else {
         return false;
@@ -171,7 +145,8 @@ pub(super) fn process_external_tool_calls_delta(
                 builder.function_name.len(),
                 builder.arguments.len(),
             );
-            if !stream_tool_call.id.is_empty() {
+            // Argument events identify the output item, not the tool call.
+            if !stream_tool_call.id.is_empty() && (!argument_item_id || builder.id.is_empty()) {
                 builder.id.clone_from(&stream_tool_call.id);
             }
             if !stream_tool_call.tool_type.is_empty() {
@@ -182,11 +157,18 @@ pub(super) fn process_external_tool_calls_delta(
                     crate::ai::types::normalize_tool_call_name(&stream_tool_call.function.name)
                         .to_string();
             }
-            append_tool_call_arguments(
-                &mut builder.arguments,
-                &stream_tool_call.function.arguments,
-                merge_mode,
-            );
+            let arguments = &stream_tool_call.function.arguments;
+            match merge_mode {
+                StreamEventMergeMode::Append => builder.arguments.push_str(arguments),
+                StreamEventMergeMode::AppendMissingSuffix if !arguments.is_empty() => {
+                    // A Responses done event carries the complete argument string, not a suffix.
+                    if !arguments.starts_with(&builder.arguments) {
+                        builder.printed_arguments_len = 0;
+                    }
+                    builder.arguments.clone_from(arguments);
+                }
+                StreamEventMergeMode::AppendMissingSuffix => {}
+            }
             let after = (
                 builder.id.len(),
                 builder.tool_type.len(),
@@ -229,24 +211,6 @@ pub(super) fn resolve_indexless_tool_call_key(state: &mut StreamContentState, id
         return key;
     }
     state.last_indexless_tool_call_key.unwrap_or(0)
-}
-
-pub(super) fn append_tool_call_arguments(
-    existing: &mut String,
-    incoming: &str,
-    merge_mode: StreamEventMergeMode,
-) {
-    if incoming.is_empty() {
-        return;
-    }
-
-    match merge_mode {
-        StreamEventMergeMode::Append => existing.push_str(incoming),
-        StreamEventMergeMode::AppendMissingSuffix => {
-            let suffix = unseen_suffix(existing, incoming);
-            existing.push_str(&suffix);
-        }
-    }
 }
 
 /// Consume internal tool-call events, returning `(hallucinated_marker_seen,

@@ -75,8 +75,9 @@ pub(super) fn consume_sse_line(state: &mut StreamFramingState, line: &str) -> Op
 }
 
 pub(super) fn flush_sse_event(state: &mut StreamFramingState) -> Option<SseEvent> {
-    if state.sse_event_data.trim().is_empty() {
-        state.sse_event_type = None;
+    // Some relays send a named terminal event with no data. Let the decoder
+    // distinguish those control frames from empty keepalives.
+    if state.sse_event_type.is_none() && state.sse_event_data.trim().is_empty() {
         state.sse_event_data.clear();
         return None;
     }
@@ -154,6 +155,16 @@ mod tests {
                 payload: "{\"delta\":\"step\"}".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn sse_header_only_done_reaches_the_decoder() {
+        let mut state = framing_state();
+        assert_eq!(consume_sse_line(&mut state, "event: done\r\n"), None);
+        let event = consume_sse_line(&mut state, "\r\n").unwrap();
+        assert_eq!(event.event_type.as_deref(), Some("done"));
+        assert!(event.payload.is_empty());
+        assert_eq!(flush_sse_event(&mut state), None);
     }
 
     #[test]

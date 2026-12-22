@@ -1174,6 +1174,7 @@ async fn run_loop(
 
         let history_count;
         let mut question;
+        let mut question_from_pending_side_note = false;
         let attachments_text;
         let mut reply_selectors = Vec::new();
         let mut reply_draft = None;
@@ -1401,6 +1402,7 @@ async fn run_loop(
                     let _ = notifier.send(());
                 }
                 question = pending_side_note_input;
+                question_from_pending_side_note = true;
                 app.attached_image_files = pending_side_notes.image_files;
                 attachments_text = String::new();
                 history_count = 0;
@@ -1736,6 +1738,7 @@ async fn run_loop(
                             history_count,
                             question,
                             forced_user_request,
+                            question_from_pending_side_note,
                             attachments_text,
                             reply_selectors,
                             next_model,
