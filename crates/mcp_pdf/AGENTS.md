@@ -5,8 +5,9 @@
 Standalone stdio JSON-RPC **MCP server** exposing PDF text/metadata extraction
 (the `parse_pdf` tool) to MCP hosts. Stateless: each call parses the file
 directly from disk; no session state. The parsing logic lives in the shared
-root lib (`rust_tools::pdfw`, also used by `a` in-process and
-`src/bin/mcp_ocr.rs`); this crate only wraps it in the MCP protocol.
+root lib (`rust_tools::pdfw`, also used by `a` in-process via
+`src/bin/ai/driver/input.rs`, by `src/bin/mcp_ocr.rs`, and by `mcp_computer`
+for OCR); this crate only wraps it in the MCP protocol.
 
 Shared transport, text delivery, error wording, and timeout contracts live in
 [the mcp_stdio guide](../mcp_stdio/AGENTS.md).
@@ -28,8 +29,7 @@ checking metadata and extracted text.
 
 ## Golden rules
 
-1. **Wrapper boundary.** `parse_pdf_tool` (`src/tools.rs`) owns the MCP wrapper;
-   shared result/error/timeout behavior belongs to `crates/mcp_stdio/AGENTS.md`.
+1. **Wrapper boundary.** `parse_pdf_tool` (`src/tools.rs`) owns the MCP wrapper.
    The `with_timeout` wrapper cannot interrupt parsing: the parse future has no
    await points, so a slow parse exceeds the cap without error and the response
    arrives late.

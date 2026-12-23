@@ -12,9 +12,8 @@ io-std/io-util/time + `serde_json`).
 ## Layout
 
 ```text
-src/lib.rs   # JsonRpcErr, text_content, cap_text,
-             # with_timeout (per-op ms cap), write_result / write_err,
-             # McpServer trait, run() loop
+src/lib.rs   # shared protocol skeleton: transport, text capping,
+             # per-op timeout, McpServer trait + run() dispatch loop
 ```
 
 ## Build / Test
@@ -38,8 +37,9 @@ are required only when the consuming server's app integration is affected.
    restarts the subprocess when a returned error matches any phrase in
    `is_transport_error`, `is_protocol_desync_error`, or `is_user_interrupt_error`
    (`src/bin/ai/mcp/client.rs`). These case-insensitive classifiers are the
-   authoritative trigger set; do not maintain a second phrase list here or in
-   consuming servers. Keep operation failures distinct from transport failures.
+   authoritative trigger set. A consuming server may keep a local sanitizer
+   list only as a documented subset of it; never an independent phrase list.
+   Keep operation failures distinct from transport failures.
 3. **`run<S>` is only `block_on`-ed** by the consuming bin's `#[tokio::main]`,
    never `tokio::spawn` - this is why `async fn` sits directly on the trait
    (no `async-trait`, no `Send` bound). Do not add `Send` requirements.

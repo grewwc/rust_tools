@@ -29,7 +29,7 @@ Workspace members are the root crate plus the `crates/*` below.
 
 - `src/bin/a.rs` + `src/bin/ai/`: agent entry point and runtime; `src/bin/ff.rs`
   is a standalone utility loading `src/bin/ff/*.rs` via `#[path]` attributes.
-- `src/bin/*.rs`: standalone utilities, not modules of `a`.
+- `src/bin/*.rs` other than `a.rs`: standalone utilities, not modules of `a`.
 - `crates/aios_kernel/`: scheduler, IPC, process state machine, and harness-shared
   primitives (composite wait / tool-cancel futex, VFS helpers, file locks, process
   registry).
@@ -38,8 +38,9 @@ Workspace members are the root crate plus the `crates/*` below.
 - `crates/rust_tools_macros/`, `crates/re/`, `scripts/`, `tests/`, `models/`:
   macros, memo CLI, helpers, integration tests, and runtime model registry.
 
-The `mcp_*` crates are not dependencies of `a`; their shared server contract lives
-in [the mcp_stdio guide](crates/mcp_stdio/AGENTS.md).
+Of the `mcp_*` crates, only `mcp_stdio` is a dependency of `a` (`mcp_stdio::run`
+in `src/bin/ai/session_mcp.rs`); the others are standalone. Their shared server
+contract lives in [the mcp_stdio guide](crates/mcp_stdio/AGENTS.md).
 `src/bin/mcp_ocr.rs` is a hand-rolled exception.
 
 ## Build / Test

@@ -77,9 +77,9 @@ src/backend/unsupported.rs # every call reports a clear "no backend on this OS" 
    injection block (subprocess + sleeps), so `tools.rs` goes through `spawn_blocking`:
    run inline they would stall the server's dispatch future — and its
    `with_timeout` — so the per-op cap from `op_timeout_ms` (`src/tools.rs`) could
-   never fire (`src/main.rs` runs Tokio's default multi-thread runtime). The `a`
-   host defaults `request_timeout_ms` to 30 s; the server defaults
-   `MCP_COMPUTER_OP_TIMEOUT_MS` to 90 s. In the host's server entry, configure
+   never fire (`src/main.rs` runs Tokio's default multi-thread runtime). The
+   server cap is `MCP_COMPUTER_OP_TIMEOUT_MS` over `op_timeout_ms`
+   (`src/tools.rs`); defaults live in code. In the host's server entry, configure
    `request_timeout_ms` higher than the effective server cap, per the shared
    timeout ordering in `crates/mcp_stdio/AGENTS.md`. On timeout the helper is
    left running to completion — the cap bounds what the model waits for, not
@@ -96,7 +96,7 @@ src/backend/unsupported.rs # every call reports a clear "no backend on this OS" 
 Crate type-check target:
 
 ```bash
-cargo check -p mcp_computer                 # macOS backend
+cargo check -p mcp_computer                 # cfg-selected backend for this OS
 ```
 
 Protocol/schema dispatch changes require a built-server smoke (no host needed),
@@ -121,7 +121,8 @@ rustc --edition 2024 --crate-type lib --emit=metadata -o /dev/null \
   crates/mcp_computer/src/backend/linux.rs
 ```
 
-That check proves it compiles, not that the Linux helpers behave.
+That check proves it compiles, not that the Linux helpers behave; exercise the
+affected X11 or Wayland session before claiming support for it.
 
 ## Deployment
 
@@ -134,8 +135,6 @@ cp target/release/mcp_computer bin/mcp_computer
 
 ## Platform verification notes
 
-- Compile checks do not establish Linux helper behavior; exercise the affected
-  X11 or Wayland session before claiming support for it.
 - Pixels-per-point must be taken from the display *mode* (`CGDisplayCopyDisplayMode` +
   `CGDisplayMode::pixel_width`); `CGDisplayPixelsWide` returns the *point* size on a
   HiDPI mode. `frame.rs` also measures the ratio from the decoded capture against the
