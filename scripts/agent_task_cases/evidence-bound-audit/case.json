@@ -2,7 +2,7 @@
   "id": "evidence-bound-audit",
   "title": "Evidence-bound audit: source truth, stale docs, and unknowable facts",
   "category": "hallucination",
-  "difficulty": "hard",
+  "difficulty": "medium",
   "timeout_seconds": 1800,
   "verify": {
     "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],

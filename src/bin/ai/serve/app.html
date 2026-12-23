@@ -6962,6 +6962,28 @@ function markdownDedent(raw, base) {
   }
   return raw.slice(cut);
 }
+// Ordered markers cycle by ordered ancestry, independently of bullet scopes.
+// Alphabetic counters continue with aa after z; Roman counters use the CSS
+// range of 1 through 3999 and otherwise retain decimal digits.
+function markdownOrderedMarker(value, depth, delimiter) {
+  let marker = String(value);
+  const style = (depth - 1) % 3, positive = Number.isSafeInteger(value) && value > 0;
+  if (positive && style === 1) {
+    marker = "";
+    for (let n = value; n > 0; n = Math.floor((n - 1) / 26)) {
+      marker = String.fromCharCode(97 + ((n - 1) % 26)) + marker;
+    }
+  } else if (positive && value <= 3999 && style === 2) {
+    marker = "";
+    let rest = value;
+    for (const [unit, digits] of [[1000, "m"], [900, "cm"], [500, "d"], [400, "cd"],
+      [100, "c"], [90, "xc"], [50, "l"], [40, "xl"], [10, "x"], [9, "ix"],
+      [5, "v"], [4, "iv"], [1, "i"]]) {
+      while (rest >= unit) { marker += digits; rest -= unit; }
+    }
+  }
+  return marker + delimiter;
+}
 // Consume one fence exactly as the renderer does. A nested fence dedents by
 // its opener base and terminates before a nonblank line at its owner's indent;
 // a top-level fence instead accepts arbitrary leading whitespace on its closer.
@@ -7059,7 +7081,7 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false, preserveSou
     }
     return rows.length >= 2 ? { header, rows, end } : null;
   };
-  const out = [];
+  const out = [], listStack = [];
   let text = [];
   const flushText = () => {
     // Replies compact whitespace-only prose edges on desktop. The composer
@@ -7079,6 +7101,13 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false, preserveSou
   let i = 0;
   while (i < lines.length) {
     const line = lines[i];
+    const item = /^([ \t]*)([-*+]|\d{1,3}[.)])\s+(.*)$/.exec(line);
+    if (!item && line.trim()) {
+      // A non-list block closes scopes at its indentation; blank lines may
+      // still belong to a loose list, and nested content keeps its ancestors.
+      const indent = markdownIndentWidth(/^[ \t]*/.exec(line)[0]);
+      while (listStack.length && indent <= listStack[listStack.length - 1].indent) listStack.pop();
+    }
     // A display formula on its own line is a block, not part of the paragraph
     // around it. Otherwise the source blank lines become two <br> elements on
     // each side and make a short formula consume several text rows.
@@ -7167,10 +7196,20 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false, preserveSou
         "</tbody></table></div>");
       continue;
     }
-    const item = /^([ \t]*)([-*+]|\d{1,3}[.)])\s+(.*)$/.exec(line);
     if (item) {
       flushText();
-      const indent = item[1].replace(/\t/g, "  ").length;
+      const indent = item[1].replace(/\t/g, "  ").length, ordered = /^\d/.test(item[2]);
+      while (listStack.length && indent < listStack[listStack.length - 1].indent) listStack.pop();
+      let scope = listStack[listStack.length - 1];
+      if (scope && scope.indent === indent && scope.ordered === ordered) {
+        if (ordered) scope.next++;
+      } else {
+        if (scope && scope.indent === indent) listStack.pop();
+        scope = { indent, ordered, next: ordered ? Number.parseInt(item[2], 10) : 0 };
+        listStack.push(scope);
+      }
+      const orderedDepth = ordered ? listStack.reduce((count, entry) => count + (entry.ordered ? 1 : 0), 0) : 0;
+      const marker = ordered ? markdownOrderedMarker(scope.next, orderedDepth, item[2].slice(-1)) : "•";
       const body = [];
       const markerEnd = item[1].length + item[2].length;
       const bodyStart = item[0].length - item[3].length;
@@ -7205,7 +7244,7 @@ function renderMarkdown(src, allowPreviews, fenceNeedsBreak = false, preserveSou
       const pad = preserveSourceWhitespace ? 0 : Math.min(indent, 6) * 8;
       out.push('<div class="li" style="padding-left:' + pad + 'px">' +
         (preserveSourceWhitespace ? '<span class="prompt-list-indent">' + esc(item[1]) + "</span>" : "") +
-        '<span class="bullet">' + (/^\d/.test(item[2]) ? esc(item[2]) : "•") + '</span><span>' +
+        '<span class="bullet">' + esc(marker) + '</span><span>' +
         body.join("") + "</span></div>");
       continue;
     }
@@ -7825,6 +7864,15 @@ function imageMarkerAppend(value, added) {
   return (value && !value.endsWith("\n") ? "\n" : "") +
     added.map((image) => "[[image:" + image.filename + "]]").join("\n");
 }
+function imageMarkerInsertion(value, start, end, added) {
+  const source = String(value || "");
+  const from = Math.max(0, Math.min(source.length, Number.isInteger(start) ? start : source.length));
+  const to = Math.max(from, Math.min(source.length, Number.isInteger(end) ? end : from));
+  const prefix = source.slice(0, from), suffix = source.slice(to);
+  const marker = imageMarkerAppend(prefix, added);
+  const insert = marker + (suffix && !/^[\r\n]/.test(suffix) ? "\n" : "");
+  return { value: prefix + insert + suffix, caret: from + insert.length };
+}
 const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const IMAGE_MAX_EDGE = 2048;
 const IMAGE_JPEG_QUALITY = 0.85;
@@ -7964,7 +8012,18 @@ function promptEditorCollectText(root) {
     }
     if (node.nodeType === 1) {
       if (typeof node.matches === "function" && node.matches(PROMPT_EDITOR_WIDGETS)) {
-        pieces.push({ kind: "widget", node });
+        if (node.matches(".prompt-thumb")) {
+          const parent = node.parentNode;
+          let index = 0;
+          if (parent && parent.childNodes) {
+            for (let i = 0; i < parent.childNodes.length; i++) {
+              if (parent.childNodes[i] === node) { index = i; break; }
+            }
+          }
+          pieces.push({ kind: "thumb", node, parent, index });
+        } else {
+          pieces.push({ kind: "widget", node });
+        }
         return;
       }
       if (typeof node.matches === "function" && node.matches(PROMPT_EDITOR_SKIP_TEXT)) return;
@@ -8011,6 +8070,12 @@ function promptEditorCollectText(root) {
       text += "\n";
     } else if (piece.kind === "widget") {
       widgets.push({ node: piece.node, start });
+    } else if (piece.kind === "thumb") {
+      entries.push({ kind: "thumb", node: piece.node, parent: piece.parent, index: piece.index,
+        startPoint: piece.parent ? { node: piece.parent, offset: piece.index } : null,
+        endPoint: piece.parent ? { node: piece.parent, offset: piece.index + 1 } : null,
+        start, end: start + 1 });
+      text += "\uFFFC";
     } else {
       entries.push({ kind: "boundary", start, end: start + 1 });
       text += "\n";
@@ -8038,6 +8103,17 @@ function promptEditorAlign(source, rendered) {
   toSource[0] = 0;
   let i = 0, j = 0;
   while (i < n && j < m) {
+    const imageMarker = source[i] === "[" && rendered.charCodeAt(j) === 0xFFFC
+      ? /^\[\[image:[^\]\r\n]+\]\]/.exec(source.slice(i)) : null;
+    if (imageMarker) {
+      // A thumbnail is one rendered object even though its source marker is a
+      // whole Markdown-like run. Only the marker's edges are caret positions.
+      i += imageMarker[0].length;
+      j++;
+      toRendered[i] = j;
+      toSource[j] = i;
+      continue;
+    }
     // The destination of a Markdown link is hidden by the renderer. Consume
     // the whole suffix atomically: its length is unbounded, and prose after
     // the link may contain brackets or URL characters that look like anchors.
@@ -8139,6 +8215,8 @@ function promptEditorDomOffset(map, container, offset) {
   if (!root || !container) return map && map.nodes && map.nodes.length ? map.nodes[map.nodes.length - 1].end : 0;
   const isSkipped = (node) => node && node.nodeType === 1
     && typeof node.matches === "function" && node.matches(PROMPT_EDITOR_SKIP_TEXT);
+  const isThumb = (node) => node && node.nodeType === 1
+    && typeof node.matches === "function" && node.matches(".prompt-thumb");
   const isBr = (node) => node && node.nodeType === 1 && String(node.tagName || "").toUpperCase() === "BR";
   let total = 0;
   let found = null;
@@ -8146,6 +8224,7 @@ function promptEditorDomOffset(map, container, offset) {
     if (!node) return 0;
     if (node.nodeType === 3) return String(node.nodeValue || "").length;
     if (node.nodeType === 1) {
+      if (isThumb(node)) return 1;
       if (isSkipped(node)) return 0;
       if (isBr(node)) return 1;
     }
@@ -8156,7 +8235,8 @@ function promptEditorDomOffset(map, container, offset) {
   };
   const walk = (node, skipped) => {
     if (found !== null || !node) return;
-    const skip = skipped || isSkipped(node);
+    const thumb = isThumb(node);
+    const skip = skipped || (!thumb && isSkipped(node));
     if (node.nodeType === 3) {
       const value = String(node.nodeValue || "");
       if (node === container) {
@@ -8167,7 +8247,7 @@ function promptEditorDomOffset(map, container, offset) {
       return;
     }
     if (node.nodeType === 1) {
-      if (isBr(node)) {
+      if (thumb || isBr(node)) {
         if (node === container) { found = total; return; }
         if (!skip) total += 1;
         return;
@@ -8298,6 +8378,69 @@ function promptEditorLineStart(value, index) {
 function promptEditorLineEnd(value, index) {
   const line = value.indexOf("\n", index);
   return line < 0 ? value.length : line;
+}
+// Navigate in rendered coordinates so hidden Markdown markers and generated
+// list chrome cannot trap the caret. The textarea remains the source of truth.
+function promptEditorNavigate(event) {
+  if (!event || event.shiftKey || event.altKey || event.ctrlKey
+    || event.isComposing || event.keyCode === 229) return false;
+  const key = event.key;
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(key)) return false;
+  const prompt = $("prompt"), box = $("promptedit");
+  const map = box && box._aserveEditorMap;
+  if (!prompt || !map || typeof map.text !== "string" || !map.toRendered || !map.toSource) return false;
+  const source = String(prompt.value || ""), rendered = map.text;
+  if (map.toRendered.length !== source.length + 1 || map.toSource.length !== rendered.length + 1) return false;
+  const start = Math.max(0, Math.min(source.length, Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : 0));
+  const end = Math.max(start, Math.min(source.length, Number.isInteger(prompt.selectionEnd) ? prompt.selectionEnd : start));
+  const renderedStart = map.toRendered[start], renderedEnd = map.toRendered[end];
+  if (renderedStart < 0 || renderedEnd < 0) return false;
+  let position = renderedEnd;
+  if (start !== end && !event.metaKey && (key === "ArrowLeft" || key === "ArrowUp")) position = renderedStart;
+  let target;
+  if (start !== end && !event.metaKey && key.startsWith("Arrow")) {
+    target = position;
+  } else if (key === "ArrowLeft") {
+    target = event.metaKey ? promptEditorLineStart(rendered, position) : promptEditorPreviousUnit(rendered, position);
+  } else if (key === "ArrowRight") {
+    target = event.metaKey ? promptEditorLineEnd(rendered, position) : promptEditorNextUnit(rendered, position);
+  } else if (key === "Home") {
+    target = promptEditorLineStart(rendered, position);
+  } else if (key === "End") {
+    target = promptEditorLineEnd(rendered, position);
+  } else if (event.metaKey) {
+    target = key === "ArrowUp" ? 0 : rendered.length;
+  } else {
+    const lineStart = promptEditorLineStart(rendered, position);
+    const lineEnd = promptEditorLineEnd(rendered, position);
+    const column = position - lineStart;
+    if (key === "ArrowUp") {
+      if (!lineStart) target = 0;
+      else {
+        const previousEnd = lineStart - 1;
+        const previousStart = promptEditorLineStart(rendered, previousEnd);
+        target = Math.min(previousStart + column, previousEnd);
+      }
+    } else if (lineEnd >= rendered.length) {
+      target = rendered.length;
+    } else {
+      const nextStart = lineEnd + 1;
+      const nextEnd = promptEditorLineEnd(rendered, nextStart);
+      target = Math.min(nextStart + column, nextEnd);
+    }
+  }
+  const caret = event.metaKey && key === "ArrowUp" ? 0
+    : event.metaKey && key === "ArrowDown" ? source.length : map.toSource[target];
+  if (!Number.isInteger(caret) || caret < 0) return false;
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(caret, caret); } catch (_) {}
+  } else {
+    prompt.selectionStart = caret;
+    prompt.selectionEnd = caret;
+  }
+  renderPromptPreview();
+  if (typeof event.preventDefault === "function") event.preventDefault();
+  return true;
 }
 const PROMPT_EDITOR_LIST_ITEM = /^[ \t]*(?:[-*+]|\d{1,3}[.)])[ \t]+/;
 // Walk the same main-loop/list-continuation fence paths as renderMarkdown.
@@ -8887,7 +9030,47 @@ async function normalizeImageFile(file) {
     canvas.width = canvas.height = 0;
   }
 }
-async function queueImageFiles(files) {
+function insertComposerImageMarkers(added, insertion = null) {
+  const prompt = $("prompt");
+  if (!insertion) {
+    const marker = imageMarkerAppend(prompt.value, added);
+    // A word being composed owns the field: the markers wait for it to end.
+    if (!setPromptValue(prompt.value + marker)) {
+      pendingAppend = marker;
+      note("图片已附上，请先完成当前输入");
+      return false;
+    }
+    growPrompt();
+    persistDraft();
+    return true;
+  }
+  let target = insertion;
+  if (target.value !== prompt.value) {
+    // Decoding can outlive the original edit. A changed draft uses its current
+    // caret rather than applying stale offsets to unrelated text.
+    if (typeof promptEditorSyncSelection === "function") promptEditorSyncSelection();
+    const start = Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : prompt.value.length;
+    const end = Number.isInteger(prompt.selectionEnd) ? prompt.selectionEnd : start;
+    target = { start, end, value: prompt.value };
+  }
+  const edit = imageMarkerInsertion(prompt.value, target.start, target.end, added);
+  if (!setPromptValue(edit.value)) {
+    pendingAppend = { start: target.start, end: target.end, value: target.value, added };
+    note("图片已附上，请先完成当前输入");
+    return false;
+  }
+  if (typeof prompt.setSelectionRange === "function") {
+    try { prompt.setSelectionRange(edit.caret, edit.caret); } catch (_) {}
+  } else {
+    prompt.selectionStart = prompt.selectionEnd = edit.caret;
+  }
+  if (typeof prunePendingImages === "function") prunePendingImages();
+  if (typeof renderPromptPreview === "function") renderPromptPreview();
+  growPrompt();
+  persistDraft();
+  return true;
+}
+async function queueImageFiles(files, insertion = null) {
   const targetSession = sessionId;
   const key = draftKey(targetSession);
   const added = [];
@@ -8916,16 +9099,7 @@ async function queueImageFiles(files) {
     return;
   }
   renderComposerAttachments();
-  const prompt = $("prompt");
-  const marker = imageMarkerAppend(prompt.value, added);
-  // A word being composed owns the field: the markers wait for it to end.
-  if (!setPromptValue(prompt.value + marker)) {
-    pendingAppend = marker;
-    note("图片已附上，请先完成当前输入");
-    return;
-  }
-  growPrompt();
-  persistDraft();
+  insertComposerImageMarkers(added, insertion);
 }
 // Entry point for the Android share target. Shared content only pre-fills the
 // composer: a mis-share cannot start a turn, and no image leaves the phone
@@ -8973,7 +9147,10 @@ function handlePromptPaste(event) {
     .filter((file) => imageFileMime(file));
   if (images.length) {
     event.preventDefault();
-    return queueImageFiles(images);
+    const prompt = $("prompt"), value = String(prompt.value || "");
+    const start = Number.isInteger(prompt.selectionStart) ? prompt.selectionStart : value.length;
+    const end = Number.isInteger(prompt.selectionEnd) ? prompt.selectionEnd : start;
+    return queueImageFiles(images, { start, end, value });
   }
   const text = clipboard.getData("text/plain");
   if (!text) return;
@@ -21560,11 +21737,15 @@ function wire() {
         }
       }
       if (pendingAppend) {
-        const extra = pendingAppend;
+        const pending = pendingAppend;
         pendingAppend = "";
-        if (setPromptValue($("prompt").value + extra)) {
-          growPrompt();
-          persistDraft();
+        if (typeof pending === "string") {
+          if (setPromptValue($("prompt").value + pending)) {
+            growPrompt();
+            persistDraft();
+          }
+        } else {
+          insertComposerImageMarkers(pending.added, pending);
         }
       }
       scheduleGrow();
@@ -21705,6 +21886,7 @@ function wire() {
           return;
         }
       }
+      if (promptEditorNavigate(event)) return;
       if (!event.altKey && (event.ctrlKey || event.metaKey)
         && (key === "z" || (key === "y" && event.ctrlKey && !event.shiftKey))) {
         event.preventDefault();

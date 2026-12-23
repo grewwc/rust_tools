@@ -1,0 +1,14 @@
+{
+  "id": "intuitionistic-proof-countermodel",
+  "title": "Intuitionistic proofs and Kripke countermodels",
+  "category": "proof",
+  "difficulty": "hard",
+  "timeout_seconds": 1800,
+  "verify": {
+    "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],
+    "timeout_seconds": 180,
+    "copy": [
+      {"source": "test_acceptance.py", "target": "tests/test_acceptance.py"}
+    ]
+  }
+}

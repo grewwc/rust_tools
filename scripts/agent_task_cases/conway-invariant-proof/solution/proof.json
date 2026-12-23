@@ -1,0 +1,73 @@
+{
+  "local_cases": [
+    {
+      "region": "negative",
+      "landing": "lower",
+      "chain": [
+        {"op": "sub", "left": {"op": "add", "args": [{"op": "const", "value": "1"}, {"op": "q"}]}, "right": {"op": "pow", "base": {"op": "q"}, "exponent": 2}},
+        {"op": "mul", "args": [{"op": "const", "value": "2"}, {"op": "q"}]}
+      ]
+    },
+    {
+      "region": "negative",
+      "landing": "upper",
+      "chain": [
+        {"op": "sub", "left": {"op": "add", "args": [{"op": "pow", "base": {"op": "q"}, "exponent": 2}, {"op": "q"}]}, "right": {"op": "const", "value": "1"}},
+        {"op": "const", "value": "0"}
+      ]
+    },
+    {
+      "region": "zero",
+      "landing": "lower",
+      "chain": [
+        {"op": "sub", "left": {"op": "add", "args": [{"op": "q"}, {"op": "const", "value": "1"}]}, "right": {"op": "q"}}
+      ]
+    },
+    {
+      "region": "zero",
+      "landing": "upper",
+      "chain": [
+        {"op": "sub", "left": {"op": "add", "args": [{"op": "q"}, {"op": "const", "value": "1"}]}, "right": {"op": "q"}}
+      ]
+    },
+    {
+      "region": "positive",
+      "landing": "lower",
+      "chain": [
+        {"op": "sub", "left": {"op": "add", "args": [{"op": "pow", "base": {"op": "q"}, "exponent": 2}, {"op": "q"}]}, "right": {"op": "const", "value": "1"}},
+        {"op": "const", "value": "0"}
+      ]
+    },
+    {
+      "region": "positive",
+      "landing": "upper",
+      "chain": [
+        {"op": "sub", "left": {"op": "add", "args": [{"op": "const", "value": "1"}, {"op": "q"}]}, "right": {"op": "pow", "base": {"op": "q"}, "exponent": 2}},
+        {"op": "mul", "args": [{"op": "const", "value": "2"}, {"op": "q"}]}
+      ]
+    }
+  ],
+  "halfspace": {
+    "transversal_exponent": -3,
+    "transversal_chain": [
+      {"op": "transversal_series"},
+      {"op": "div", "left": {"op": "const", "value": "1"}, "right": {"op": "pow", "base": {"op": "q"}, "exponent": 3}}
+    ],
+    "depth_exponent": -2,
+    "depth_chain": [
+      {"op": "geometric_series"},
+      {"op": "div", "left": {"op": "const", "value": "1"}, "right": {"op": "pow", "base": {"op": "q"}, "exponent": 2}}
+    ],
+    "total_exponent": {"n": 1, "d": -3, "constant": 1},
+    "threshold": {"n": 0, "d": 3, "constant": -1}
+  },
+  "diagonal": {
+    "start": [2, 2],
+    "middle": [1, 1],
+    "landing": [0, 0],
+    "chain": [
+      {"op": "sub", "left": {"op": "const", "value": "1"}, "right": {"op": "add", "args": [{"op": "pow", "base": {"op": "q"}, "exponent": 4}, {"op": "pow", "base": {"op": "q"}, "exponent": 2}]}},
+      {"op": "sub", "left": {"op": "mul", "args": [{"op": "const", "value": "4"}, {"op": "q"}]}, "right": {"op": "const", "value": "2"}}
+    ]
+  }
+}

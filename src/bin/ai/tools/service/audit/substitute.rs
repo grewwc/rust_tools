@@ -422,6 +422,11 @@ fn restricted_outer_shell_words(
         if i == bytes.len() {
             break;
         }
+        if bytes[i] == b'#' {
+            // A `#` at a word start begins a comment; nothing after it runs,
+            // so a substitution there must not be materialized eagerly.
+            break;
+        }
 
         let start = i;
         let mut in_single = false;
@@ -438,10 +443,15 @@ fn restricted_outer_shell_words(
             if in_double {
                 match b {
                     b'"' => in_double = false,
-                    // The restricted grammar rejects backslashes, so they
-                    // cannot alter quoting semantics. Backticks inside double
-                    // quotes are active substitution markers.
-                    b'\\' => return None,
+                    // A backslash escapes the next byte; both stay inside the
+                    // quoted span, so the word boundary is unaffected.
+                    b'\\' => {
+                        if i + 1 >= bytes.len() {
+                            return None;
+                        }
+                        i += 2;
+                        continue;
+                    }
                     b'`' => {
                         let close = find_matching_backtick(command, i)?;
                         markers.push(SubMarker {
@@ -503,9 +513,19 @@ fn restricted_outer_shell_words(
                     i = close + 1;
                     continue;
                 }
-                // The outer word must not contain chars that change command
-                // structure or trigger expansion or globbing.
-                b'\\' | b'(' | b')' | b'{' | b'}' | b'*' | b'?' | b'[' => return None,
+                // A backslash keeps the escaped byte inside the same word.
+                b'\\' => {
+                    if i + 1 >= bytes.len() {
+                        return None;
+                    }
+                    i += 2;
+                    continue;
+                }
+                // Glob characters do not change word boundaries, so they are
+                // ordinary word bytes here.
+                b'*' | b'?' | b'[' | b']' => {}
+                // Parentheses and braces change command structure.
+                b'(' | b')' | b'{' | b'}' => return None,
                 _ => {}
             }
             i += 1;
@@ -1227,7 +1247,15 @@ fn is_literal_seq_substitution(inner: &str) -> bool {
 /// Programs whose arguments the audit treats as pure data: they never
 /// interpret an argument as a program to run, a path to write, or code to
 /// re-interpret. Embedded quoted substitutions are relaxed only for these.
-const PURE_DATA_PROGRAMS: &[&str] = &["echo", "printf", "seq", "date"];
+/// `[` / `test` only evaluate a predicate, so substitution output in their
+/// argument list cannot execute or write anything.
+const PURE_DATA_PROGRAMS: &[&str] = &["echo", "printf", "seq", "date", "[", "test"];
+
+/// Programs whose argument list stays inert even when a bare substitution's
+/// output word-splits into several words: none of their options execute,
+/// write, or assign state. `printf` and `date` are excluded because their
+/// options (`-v`, `-s`) assign a variable and set the clock.
+const BARE_INERT_PROGRAMS: &[&str] = &["echo", "[", "test", "true", "false", ":"];
 
 /// Start of the double-quoted region containing the marker at `marker_at`
 /// (the index just past its opening quote), or `None` when the marker is not
@@ -1521,13 +1549,25 @@ pub(crate) fn check_substitution_at(
     if quoted_exact && PURE_DATA_PROGRAMS.contains(&eff_program) {
         return Ok(());
     }
+    // Bare whole-word substitution in an inert argument list: the inner
+    // command is read-only, so running it raw cannot mutate state or skip a
+    // confirmation gate, and the split words are data for these programs.
+    if bare_exact
+        && BARE_INERT_PROGRAMS.contains(&eff_program)
+        && command_capability(inner) == CommandCapability::ReadOnly
+    {
+        return Ok(());
+    }
     if PURE_DATA_PROGRAMS.contains(&eff_program)
         && !word_follows_redirection(bytes, word_start)
         && command_capability(inner) == CommandCapability::ReadOnly
     {
         if let Some(region_start) = double_quoted_region_start(command, marker_at) {
             let prefix = effective_word_prefix(command, region_start, marker_at);
-            if !prefix.is_empty() && !prefix.starts_with('-') && !prefix.contains('=') {
+            // A non-empty literal prefix that is not an option keeps the word
+            // from being parsed as an option. `=` needs no special case here:
+            // these programs never treat an argument as an assignment.
+            if !prefix.is_empty() && !prefix.starts_with('-') {
                 return Ok(());
             }
         }

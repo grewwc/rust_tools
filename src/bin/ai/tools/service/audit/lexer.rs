@@ -531,14 +531,35 @@ pub(crate) fn is_env_assignment_word(token: &str) -> bool {
     chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
 }
 
-pub(crate) fn command_word_index(tokens: &[String], shell_context: bool) -> Option<usize> {
-    if !shell_context {
-        return (!tokens.is_empty()).then_some(0);
-    }
+/// Leading shell reserved words that introduce or group a command without
+/// being one: `if rm ...`, `then rm ...`, `while ! grep ...`, `{ rm ...; }`.
+/// `for` is deliberately absent: its loop-variable list has dedicated
+/// substitution-position rules that key on `for` being the program.
+const COMMAND_PREFIX_KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "while", "until", "do", "!", "{", "}",
+];
 
+fn is_command_prefix_keyword(token: &str) -> bool {
+    COMMAND_PREFIX_KEYWORDS.contains(&token)
+}
+
+pub(crate) fn command_word_index(tokens: &[String], shell_context: bool) -> Option<usize> {
     let mut i = 0usize;
-    while i < tokens.len() && is_env_assignment_word(&tokens[i]) {
-        i += 1;
+    let mut shell_like = shell_context;
+    while i < tokens.len() {
+        if is_command_prefix_keyword(&tokens[i]) {
+            // A reserved word is shell syntax even when the segment itself has
+            // no metacharacters, so words after it follow shell assignment
+            // rules and the real program is the next non-keyword word.
+            shell_like = true;
+            i += 1;
+            continue;
+        }
+        if shell_like && is_env_assignment_word(&tokens[i]) {
+            i += 1;
+            continue;
+        }
+        break;
     }
     (i < tokens.len()).then_some(i)
 }

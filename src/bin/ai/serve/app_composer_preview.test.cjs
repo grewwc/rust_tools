@@ -100,6 +100,24 @@ function realComposerHarness(value) {
   return h;
 }
 
+function navigationHarness(value) {
+  const h = realComposerHarness(value);
+  h.context.renderPromptPreview();
+  h.context.renderPromptPreview = () => {};
+  return h;
+}
+
+function pressEditorKey(h, key, options = {}) {
+  const event = {
+    key, keyCode: 0, shiftKey: false, altKey: false, ctrlKey: false, metaKey: false,
+    isComposing: false, prevented: false,
+    ...options,
+    preventDefault() { this.prevented = true; },
+  };
+  event.handled = h.context.promptEditorNavigate(event);
+  return event;
+}
+
 test("the composer field is a live contenteditable editor with a hidden textarea source", () => {
   assert.match(html, /<div id="promptedit" class="msg md" contenteditable="true" role="textbox" aria-multiline="true"/);
   assert.match(html, /<textarea id="prompt" class="prompt-source"/);
@@ -200,13 +218,13 @@ test("Enter after a leading thumbnail stays after the image marker", () => {
   thumb.parentNode = text.parentNode = paragraph;
   paragraph.parentNode = root;
   const collected = h.context.promptEditorCollectText(root);
-  assert.equal(collected.text, " text");
+  assert.equal(collected.text, "\uFFFC text", "the thumbnail is one atomic rendered object");
   const aligned = h.context.promptEditorAlign(source, collected.text);
   h.prompt.value = source;
   h.box._aserveEditorMap = { root, nodes: collected.nodes, widgets: collected.widgets,
     text: collected.text, ...aligned };
-  const caret = aligned.toSource[0];
-  assert.equal(caret, "[[image:shot.png]]".length);
+  const caret = aligned.toSource[1];
+  assert.equal(caret, "[[image:shot.png]]".length, "the object end maps after the complete image marker");
   h.prompt.setSelectionRange(caret, caret);
   h.context.promptEditorApplyEdit("insertLineBreak", null);
   assert.equal(h.prompt.value, "[[image:shot.png]]\n text");
@@ -671,6 +689,192 @@ test("stress whitespace keeps the real renderer, DOM offsets, and source carets 
   assert.equal(nestedHarness.prompt.value,
     source.replace("  \t2.  second", "   \t2.  second"),
     "typing at a nested list's line start adds source indentation without moving other text");
+});
+
+test("hierarchical ordered markers stay display-only in composer caret mapping", () => {
+  const source = "1. parent\n   1. child\n      1. grand\n1. sibling\n   1. restarted";
+  const h = realComposerHarness(source);
+  h.context.renderPromptPreview();
+  const markers = [];
+  const collectMarkers = (node) => {
+    if (node.className === "bullet") markers.push(node.childNodes.map((child) => child.nodeValue || "").join(""));
+    for (const child of node.childNodes || []) collectMarkers(child);
+  };
+  for (const node of h.box.childNodes) collectMarkers(node);
+  assert.deepEqual(markers, ["1.", "a.", "i.", "2.", "a."]);
+  assert.equal(h.prompt.value, source, "rendered labels never rewrite the hidden textarea source");
+
+  const map = h.box._aserveEditorMap;
+  for (const word of ["parent", "child", "grand", "sibling", "restarted"]) {
+    const renderedOffset = map.text.indexOf(word);
+    assert.ok(renderedOffset >= 0, word + " remains visible");
+    assert.equal(map.toSource[renderedOffset], source.indexOf(word), word + " maps to its source text");
+    const point = h.context.promptEditorPoint(map.nodes, renderedOffset);
+    assert.ok(point, word + " has a DOM caret host");
+    assert.equal(h.context.promptEditorDomOffset(map, point.node, point.offset), renderedOffset,
+      word + " DOM caret round-trips");
+  }
+});
+
+test("thumbnails are atomic rendered objects with distinct source caret edges", () => {
+  const h = editorHarness();
+  const marker = "[[image:shot.png]]";
+  const source = "a" + marker + "b";
+  const thumb = {
+    nodeType: 1, tagName: "SPAN", className: "prompt-thumb", childNodes: [],
+    matches(selector) {
+      return selector.split(",").map((part) => part.trim()).includes(".prompt-thumb");
+    },
+  };
+  const before = { nodeType: 3, nodeValue: "a", childNodes: [] };
+  const after = { nodeType: 3, nodeValue: "b", childNodes: [] };
+  const paragraph = { nodeType: 1, tagName: "DIV", className: "p", childNodes: [before, thumb, after], matches() { return false; } };
+  const root = { nodeType: 1, tagName: "DIV", className: "md", childNodes: [paragraph], matches() { return false; } };
+  before.parentNode = thumb.parentNode = after.parentNode = paragraph;
+  paragraph.parentNode = root;
+
+  const collected = h.context.promptEditorCollectText(root);
+  assert.equal(collected.text, "a\uFFFCb");
+  assert.deepEqual(Array.from(collected.nodes, (entry) => entry.kind), ["text", "thumb", "text"]);
+  const aligned = h.context.promptEditorAlign(source, collected.text);
+  assert.equal(aligned.toSource[1], 1, "the object start is before the source marker");
+  assert.equal(aligned.toSource[2], 1 + marker.length, "the object end is after the source marker");
+  const map = { root, nodes: collected.nodes, widgets: collected.widgets, text: collected.text, ...aligned };
+  h.box._aserveEditorMap = map;
+  h.prompt.value = source;
+  h.context.renderPromptPreview = () => {};
+
+  assert.equal(h.context.promptEditorDomOffset(map, paragraph, 1), 1, "parent caret before the thumbnail");
+  assert.equal(h.context.promptEditorDomOffset(map, paragraph, 2), 2, "parent caret after the thumbnail");
+  for (let offset = 0; offset <= map.text.length; offset++) {
+    const point = h.context.promptEditorPoint(map.nodes, offset);
+    assert.equal(h.context.promptEditorDomOffset(map, point.node, point.offset), offset,
+      "atomic DOM point round-trips at rendered offset " + offset);
+  }
+
+  h.prompt.setSelectionRange(1, 1);
+  let event = pressEditorKey(h, "ArrowRight");
+  assert.equal(event.handled, true);
+  assert.equal(event.prevented, true);
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [1 + marker.length, 1 + marker.length],
+    "Right crosses the whole thumbnail and source marker");
+  event = pressEditorKey(h, "ArrowLeft");
+  assert.equal(event.handled, true);
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [1, 1],
+    "Left crosses back without entering the source marker");
+});
+
+test("horizontal arrows cross ordered-list boundaries without entering generated markers", () => {
+  const source = "1. one\n2. two";
+  const h = navigationHarness(source);
+  const map = h.box._aserveEditorMap;
+  const two = source.indexOf("two"), newline = source.indexOf("\n");
+  const twoLineStart = map.text.lastIndexOf("\n", map.text.indexOf("two") - 1) + 1;
+  const twoBoundary = map.toSource[twoLineStart];
+  h.prompt.setSelectionRange(twoBoundary, twoBoundary);
+  let event = pressEditorKey(h, "ArrowLeft");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, newline, "Left lands at the preceding visible line end");
+  event = pressEditorKey(h, "ArrowRight");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, twoBoundary, "Right skips the hidden ordered marker");
+
+  const start = source.indexOf("one") + 1, end = two + 1;
+  for (const [key, expected] of [["ArrowLeft", start], ["ArrowUp", start], ["ArrowRight", end], ["ArrowDown", end]]) {
+    h.prompt.setSelectionRange(start, end);
+    event = pressEditorKey(h, key);
+    assert.equal(event.handled, true);
+    assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [expected, expected],
+      key + " collapses a non-collapsed selection without an extra movement");
+  }
+
+  h.prompt.setSelectionRange(two, two);
+  for (const options of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }, { altKey: true }, { ctrlKey: true }]) {
+    event = pressEditorKey(h, "ArrowLeft", options);
+    assert.equal(event.handled, false, "native or IME handling remains untouched");
+    assert.equal(event.prevented, false);
+    assert.equal(h.prompt.selectionStart, two);
+  }
+});
+
+test("Home End and Cmd arrows use rendered line and document boundaries", () => {
+  const source = "1. alpha\n   1. beta\nplain line";
+  const h = navigationHarness(source);
+  const map = h.box._aserveEditorMap;
+  const beta = source.indexOf("beta"), betaCaret = beta + 2;
+  const betaRendered = map.toRendered[betaCaret];
+  const lineStart = map.text.lastIndexOf("\n", betaRendered - 1) + 1;
+  const expectedHome = map.toSource[lineStart];
+
+  for (const [key, options] of [["Home", {}], ["ArrowLeft", { metaKey: true }]]) {
+    h.prompt.setSelectionRange(betaCaret, betaCaret);
+    const event = pressEditorKey(h, key, options);
+    assert.equal(event.handled, true);
+    assert.equal(h.prompt.selectionStart, expectedHome, key + " reaches the rendered list-line start");
+  }
+  for (const [key, options] of [["End", {}], ["ArrowRight", { metaKey: true }]]) {
+    h.prompt.setSelectionRange(betaCaret, betaCaret);
+    const event = pressEditorKey(h, key, options);
+    assert.equal(event.handled, true);
+    assert.equal(h.prompt.selectionStart, beta + "beta".length, key + " reaches the rendered list-line end");
+  }
+
+  const plain = source.indexOf("plain line");
+  h.prompt.setSelectionRange(plain + 3, plain + 3);
+  pressEditorKey(h, "Home");
+  assert.equal(h.prompt.selectionStart, plain);
+  pressEditorKey(h, "End");
+  assert.equal(h.prompt.selectionStart, source.length);
+  h.prompt.setSelectionRange(betaCaret, betaCaret);
+  pressEditorKey(h, "ArrowUp", { metaKey: true });
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [0, 0], "Cmd+Up reaches the document start");
+  h.prompt.setSelectionRange(betaCaret, betaCaret);
+  pressEditorKey(h, "ArrowDown", { metaKey: true });
+  assert.deepEqual([h.prompt.selectionStart, h.prompt.selectionEnd], [source.length, source.length],
+    "Cmd+Down reaches the document end");
+});
+
+test("vertical arrows preserve rendered columns across list and prose lines", () => {
+  const source = "- alphabet\nprose line\n   1. omega\nlast";
+  const h = navigationHarness(source);
+  const map = h.box._aserveEditorMap;
+  const prose = source.indexOf("prose line");
+  const alphabetTarget = map.toSource[4];
+  h.prompt.setSelectionRange(prose + 4, prose + 4);
+  let event = pressEditorKey(h, "ArrowUp");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, alphabetTarget, "Up keeps the rendered column in the list text");
+  event = pressEditorKey(h, "ArrowDown");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, prose + 4, "Down returns to the same prose column");
+
+  const omegaLineStart = map.text.indexOf("\n", map.text.indexOf("prose line")) + 1;
+  const omegaTarget = map.toSource[omegaLineStart + 4];
+  event = pressEditorKey(h, "ArrowDown");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, omegaTarget, "Down keeps the rendered column in the nested list");
+  assert.ok(h.prompt.selectionStart >= source.indexOf("omega"), "the target skips hidden ordered syntax");
+  event = pressEditorKey(h, "ArrowDown");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, source.length, "a shorter final line clamps to its rendered end");
+  event = pressEditorKey(h, "ArrowUp");
+  assert.equal(event.handled, true);
+  assert.equal(h.prompt.selectionStart, omegaTarget, "Up preserves the column back into the list line");
+});
+
+test("rendered keydown keeps IME command and fence handling ahead of navigation", () => {
+  const from = script.indexOf('editBox.addEventListener("keydown"');
+  const to = script.indexOf('editBox.addEventListener("paste"', from);
+  assert.ok(from >= 0 && to > from, "missing rendered editor keydown handler");
+  const handler = script.slice(from, to);
+  const ime = handler.indexOf("promptComposing");
+  const command = handler.indexOf("commandKeydown(event)");
+  const fence = handler.indexOf("promptEditorEnterCodeBlockAbove()");
+  const navigate = handler.indexOf("promptEditorNavigate(event)");
+  assert.ok(ime >= 0 && ime < command, "IME handling stays first");
+  assert.ok(command < fence, "the command menu keeps arrow priority");
+  assert.ok(fence < navigate, "the fenced-code ArrowUp special case keeps priority");
+  assert.ok(navigate >= 0, "rendered navigation is wired into keydown");
 });
 
 test("synthetic input events carry the edit kind back to the textarea pipeline", () => {

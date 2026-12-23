@@ -1,0 +1,234 @@
+{
+  "steps": [
+    {
+      "major": 0,
+      "minor": 0,
+      "conclusion": "((((x0 -> x1) -> (x2 -> x1)) -> (x1 -> x3)) -> (x4 -> (x1 -> x3)))"
+    },
+    {
+      "major": 0,
+      "minor": 1,
+      "conclusion": "(((x0 -> (~x1 -> x2)) -> x3) -> (x1 -> x3))"
+    },
+    {
+      "major": 0,
+      "minor": 2,
+      "conclusion": "(((x0 -> x0) -> x1) -> (x2 -> x1))"
+    },
+    {
+      "major": 3,
+      "minor": 3,
+      "conclusion": "(x0 -> (x1 -> (x2 -> x2)))"
+    },
+    {
+      "major": 0,
+      "minor": 4,
+      "conclusion": "(((x0 -> (x1 -> x1)) -> x2) -> (x3 -> x2))"
+    },
+    {
+      "major": 0,
+      "minor": 5,
+      "conclusion": "(((x0 -> x1) -> x2) -> (x1 -> x2))"
+    },
+    {
+      "major": 6,
+      "minor": 0,
+      "conclusion": "(x0 -> ((x0 -> x1) -> (x2 -> x1)))"
+    },
+    {
+      "major": 6,
+      "minor": 7,
+      "conclusion": "(x0 -> (((x1 -> x0) -> x2) -> (x3 -> x2)))"
+    },
+    {
+      "major": 0,
+      "minor": 8,
+      "conclusion": "(((((x0 -> (((x1 -> x2) -> (~x3 -> ~x4)) -> x3)) -> x5) -> (x6 -> x5)) -> x1) -> (x4 -> x1))"
+    },
+    {
+      "major": 0,
+      "minor": 9,
+      "conclusion": "(((x0 -> x1) -> (x2 -> (((x1 -> x3) -> (~x4 -> ~x0)) -> x4))) -> (x5 -> (x2 -> (((x1 -> x3) -> (~x4 -> ~x0)) -> x4))))"
+    },
+    {
+      "major": 10,
+      "minor": 7,
+      "conclusion": "(x0 -> (((x1 -> x2) -> x3) -> (((x2 -> x4) -> (~x3 -> ~x1)) -> x3)))"
+    },
+    {
+      "major": 11,
+      "minor": 0,
+      "conclusion": "(((x0 -> x1) -> x2) -> (((x1 -> x3) -> (~x2 -> ~x0)) -> x2))"
+    },
+    {
+      "major": 12,
+      "minor": 7,
+      "conclusion": "(((x0 -> x1) -> (~(((x2 -> x0) -> x3) -> (x4 -> x3)) -> ~x2)) -> (((x2 -> x0) -> x3) -> (x4 -> x3)))"
+    },
+    {
+      "major": 0,
+      "minor": 13,
+      "conclusion": "(((((x0 -> (x1 -> x2)) -> x3) -> (x4 -> x3)) -> x1) -> (x5 -> x1))"
+    },
+    {
+      "major": 12,
+      "minor": 14,
+      "conclusion": "(((x0 -> x1) -> (~(x2 -> x0) -> ~(((x3 -> (x0 -> x4)) -> x5) -> (x6 -> x5)))) -> (x2 -> x0))"
+    },
+    {
+      "major": 5,
+      "minor": 15,
+      "conclusion": "(x0 -> (((x1 -> ((x2 -> x3) -> x4)) -> x3) -> (x2 -> x3)))"
+    },
+    {
+      "major": 0,
+      "minor": 16,
+      "conclusion": "(((((x0 -> ((x1 -> x2) -> x3)) -> x2) -> (x1 -> x2)) -> x4) -> (x5 -> x4))"
+    },
+    {
+      "major": 0,
+      "minor": 17,
+      "conclusion": "(((x0 -> x1) -> (x2 -> ((~x1 -> ~x3) -> x4))) -> (x3 -> (x2 -> ((~x1 -> ~x3) -> x4))))"
+    },
+    {
+      "major": 18,
+      "minor": 0,
+      "conclusion": "(x0 -> ((x1 -> x2) -> ((~x1 -> ~x0) -> x2)))"
+    },
+    {
+      "major": 19,
+      "minor": 4,
+      "conclusion": "((x0 -> x1) -> ((~x0 -> ~(x2 -> (x3 -> (x4 -> x4)))) -> x1))"
+    },
+    {
+      "major": 20,
+      "minor": 5,
+      "conclusion": "((~((x0 -> (x1 -> x1)) -> x2) -> ~(x3 -> (x4 -> (x5 -> x5)))) -> (x6 -> x2))"
+    },
+    {
+      "major": 13,
+      "minor": 21,
+      "conclusion": "(((x0 -> ~((x1 -> (x2 -> x2)) -> ~x0)) -> x3) -> (x4 -> x3))"
+    },
+    {
+      "major": 13,
+      "minor": 22,
+      "conclusion": "(((x0 -> (x1 -> ~((x2 -> (x3 -> x3)) -> ~x1))) -> x4) -> (x5 -> x4))"
+    },
+    {
+      "major": 0,
+      "minor": 23,
+      "conclusion": "(((x0 -> x1) -> x2) -> (((x3 -> (x4 -> x4)) -> ~~x1) -> x2))"
+    },
+    {
+      "major": 24,
+      "minor": 0,
+      "conclusion": "(((x0 -> (x1 -> x1)) -> ~~x2) -> ((x2 -> x3) -> (x4 -> x3)))"
+    },
+    {
+      "major": 0,
+      "minor": 25,
+      "conclusion": "((((x0 -> x1) -> (x2 -> x1)) -> x3) -> (~~x0 -> x3))"
+    },
+    {
+      "major": 7,
+      "minor": 26,
+      "conclusion": "((((((x0 -> x1) -> (x2 -> x1)) -> x3) -> (~~x0 -> x3)) -> x4) -> (x5 -> x4))"
+    },
+    {
+      "major": 0,
+      "minor": 27,
+      "conclusion": "(((x0 -> ~x1) -> ((x1 -> x2) -> (x3 -> x2))) -> (x4 -> ((x1 -> x2) -> (x3 -> x2))))"
+    },
+    {
+      "major": 12,
+      "minor": 28,
+      "conclusion": "(((((x0 -> x1) -> (x2 -> x1)) -> x3) -> (~(x4 -> ((x0 -> x1) -> (x2 -> x1))) -> ~(x5 -> ~x0))) -> (x4 -> ((x0 -> x1) -> (x2 -> x1))))"
+    },
+    {
+      "major": 6,
+      "minor": 29,
+      "conclusion": "((~(x0 -> ((x1 -> x2) -> (x3 -> x2))) -> ~(x4 -> ~x1)) -> (x0 -> ((x1 -> x2) -> (x3 -> x2))))"
+    },
+    {
+      "major": 28,
+      "minor": 30,
+      "conclusion": "(x0 -> (((x1 -> ~x2) -> (x3 -> x4)) -> ((x2 -> x4) -> (x3 -> x4))))"
+    },
+    {
+      "major": 31,
+      "minor": 0,
+      "conclusion": "(((x0 -> ~x1) -> (x2 -> x3)) -> ((x1 -> x3) -> (x2 -> x3)))"
+    },
+    {
+      "major": 32,
+      "minor": 8,
+      "conclusion": "((x0 -> (x1 -> x2)) -> (((x3 -> (x4 -> ~x0)) -> x2) -> (x1 -> x2)))"
+    },
+    {
+      "major": 33,
+      "minor": 6,
+      "conclusion": "(((x0 -> (x1 -> ~((x2 -> x3) -> x4))) -> x4) -> (x3 -> x4))"
+    },
+    {
+      "major": 0,
+      "minor": 34,
+      "conclusion": "(((x0 -> x1) -> x2) -> (((x3 -> x0) -> x1) -> x2))"
+    },
+    {
+      "major": 33,
+      "minor": 35,
+      "conclusion": "(((x0 -> (x1 -> ~((x2 -> x3) -> x4))) -> x4) -> (((x5 -> x2) -> x3) -> x4))"
+    },
+    {
+      "major": 0,
+      "minor": 36,
+      "conclusion": "(((((x0 -> x1) -> x2) -> x3) -> x4) -> (((x1 -> x2) -> x3) -> x4))"
+    },
+    {
+      "major": 33,
+      "minor": 7,
+      "conclusion": "(((x0 -> (x1 -> ~x2)) -> (x3 -> x4)) -> ((x2 -> x4) -> (x3 -> x4)))"
+    },
+    {
+      "major": 38,
+      "minor": 13,
+      "conclusion": "((x0 -> (x1 -> x2)) -> (((x0 -> x3) -> x2) -> (x1 -> x2)))"
+    },
+    {
+      "major": 39,
+      "minor": 19,
+      "conclusion": "(((x0 -> x1) -> ((~x2 -> ~x0) -> x3)) -> ((x2 -> x3) -> ((~x2 -> ~x0) -> x3)))"
+    },
+    {
+      "major": 40,
+      "minor": 15,
+      "conclusion": "((x0 -> x1) -> ((~x0 -> ~(x1 -> x2)) -> x1))"
+    },
+    {
+      "major": 33,
+      "minor": 41,
+      "conclusion": "(((x0 -> (x1 -> ~(x2 -> x3))) -> x3) -> ((~x2 -> ~(x3 -> x4)) -> x3))"
+    },
+    {
+      "major": 0,
+      "minor": 42,
+      "conclusion": "((((~x0 -> ~(x1 -> x2)) -> x1) -> x3) -> ((x0 -> x1) -> x3))"
+    },
+    {
+      "major": 37,
+      "minor": 0,
+      "conclusion": "((((~x0 -> ~x1) -> x0) -> x2) -> ((x2 -> x3) -> (x1 -> x3)))"
+    },
+    {
+      "major": 37,
+      "minor": 44,
+      "conclusion": "(((~x0 -> x1) -> x2) -> ((x2 -> x3) -> (x0 -> x3)))"
+    },
+    {
+      "major": 43,
+      "minor": 45,
+      "conclusion": "((x0 -> x1) -> ((x1 -> x2) -> (x0 -> x2)))"
+    }
+  ]
+}

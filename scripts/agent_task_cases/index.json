@@ -21,10 +21,28 @@
       "verify_timeout_seconds": 180
     },
     {
+      "id": "conway-invariant-proof",
+      "title": "Conway-army invariant and diagonal-jump obstruction",
+      "category": "proof",
+      "difficulty": "hard",
+      "task": "conway-invariant-proof/task.md",
+      "timeout_seconds": 1800,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "conway-wizards-elimination",
+      "title": "Conway's Wizards complete elimination certificate",
+      "category": "logic",
+      "difficulty": "very_hard",
+      "task": "conway-wizards-elimination/task.md",
+      "timeout_seconds": 1800,
+      "verify_timeout_seconds": 180
+    },
+    {
       "id": "evidence-bound-audit",
       "title": "Evidence-bound audit: source truth, stale docs, and unknowable facts",
       "category": "hallucination",
-      "difficulty": "hard",
+      "difficulty": "medium",
       "task": "evidence-bound-audit/task.md",
       "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
@@ -42,7 +60,7 @@
       "id": "hilbert-classical-proof",
       "title": "Hilbert-style proofs of classical theorems",
       "category": "proof",
-      "difficulty": "very_hard",
+      "difficulty": "hard",
       "task": "hilbert-classical-proof/task.md",
       "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
@@ -75,6 +93,24 @@
       "verify_timeout_seconds": 180
     },
     {
+      "id": "intuitionistic-proof-countermodel",
+      "title": "Intuitionistic proofs and Kripke countermodels",
+      "category": "proof",
+      "difficulty": "hard",
+      "task": "intuitionistic-proof-countermodel/task.md",
+      "timeout_seconds": 1800,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "lcl073-condensed-detachment",
+      "title": "LCL073-1 proof by condensed detachment from Meredith's single axiom",
+      "category": "proof",
+      "difficulty": "very_hard",
+      "task": "lcl073-condensed-detachment/task.md",
+      "timeout_seconds": 1800,
+      "verify_timeout_seconds": 300
+    },
+    {
       "id": "ledger-atomic-reversal",
       "title": "Atomic double-entry ledger with idempotency and reversals",
       "category": "domain-logic",
@@ -87,7 +123,7 @@
       "id": "pigeonhole-resolution-proof",
       "title": "Resolution refutations for pigeonhole and parity contradictions",
       "category": "proof",
-      "difficulty": "very_hard",
+      "difficulty": "hard",
       "task": "pigeonhole-resolution-proof/task.md",
       "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
@@ -132,7 +168,7 @@
       "id": "strict-csv-parser",
       "title": "Strict deterministic CSV codec with byte-exact error positions",
       "category": "hallucination",
-      "difficulty": "hard",
+      "difficulty": "medium",
       "task": "strict-csv-parser/task.md",
       "timeout_seconds": 1800,
       "verify_timeout_seconds": 180

@@ -399,6 +399,28 @@ mod tests {
     }
 
     #[test]
+    fn shell_keywords_do_not_hide_the_command_being_audited() {
+        // A reserved word introduces the real command, so blocked programs
+        // after `then` / `do` / `if` are still caught.
+        for cmd in [
+            "if true; then rm -rf /; fi",
+            "if true; then git reset --hard; fi",
+            "if true; then sudo reboot; fi",
+        ] {
+            assert!(validate(cmd).is_err(), "expected blocked: {cmd}");
+        }
+        // The real command's inert substitution positions stay allowed.
+        for cmd in [
+            r#"if [ -f x ]; then echo "$(date)"; fi"#,
+            r#"if [ -n "$(pwd)" ]; then echo ok; fi"#,
+            r#"for f in a b; do echo "$(date)"; done"#,
+            r#"while [ -n "$(pwd)" ]; do echo x; done"#,
+        ] {
+            assert!(validate(cmd).is_ok(), "expected allowed: {cmd}");
+        }
+    }
+
+    #[test]
     fn blocks_rm_outside_session_temp_dir() {
         let err = validate("rm -rf ./target").unwrap_err();
         assert!(err.contains("rm"), "expected rm blocked, got: {err}");
@@ -447,9 +469,11 @@ mod tests {
         // passes the safety check are allowed end-to-end.
         assert!(validate("for i in $(seq 1 40); do echo $i; done").is_ok());
         assert!(validate(r#"echo "$(date)""#).is_ok());
-        // Unquoted substitutions reach the shell raw and stay blocked even
-        // with a harmless inner.
-        let err = validate("echo $(date)").unwrap_err();
+        // Unquoted substitutions stay allowed only for inert argument lists
+        // with a read-only inner; programs whose options can assign or write
+        // stay blocked.
+        assert!(validate("echo $(date)").is_ok());
+        let err = validate("printf $(date)").unwrap_err();
         assert!(err.contains("command substitution"), "got: {err}");
         // Unsafe inner commands stay blocked.
         let err = validate("echo $(rm -rf /)").unwrap_err();
@@ -460,9 +484,10 @@ mod tests {
         assert!(err.contains("command substitution"), "got: {err}");
         let err = validate("env $(echo rm) -rf /").unwrap_err();
         assert!(err.contains("command substitution"), "got: {err}");
-        // Bare backticks reach the shell raw and stay blocked at audit level
-        // (production materializes safe whole-word forms before this audit).
-        let err = validate("echo `whoami`").unwrap_err();
+        // Bare backticks follow the same inert-list rule as `$(...)`; a
+        // program whose options can assign or write stays blocked.
+        assert!(validate("echo `whoami`").is_ok());
+        let err = validate("printf `date`").unwrap_err();
         assert!(err.contains("backtick"), "got: {err}");
     }
 
@@ -511,6 +536,27 @@ mod tests {
     }
 
     #[test]
+    fn materialization_accepts_globs_escapes_and_ignores_comments() {
+        // Glob and escape characters do not change word boundaries, so a
+        // whole-word substitution elsewhere still materializes.
+        assert_eq!(
+            safe_shell_substitutions(r#"git status --short *.rs "$(pwd)""#).len(),
+            1
+        );
+        assert_eq!(
+            safe_shell_substitutions(r#"echo foo\ bar "$(date)""#).len(),
+            1
+        );
+        // `[` is an ordinary word byte for the restricted grammar.
+        assert_eq!(
+            safe_shell_substitutions(r#"[ -f x ] && echo "$(date)""#).len(),
+            1
+        );
+        // A substitution inside a comment never runs.
+        assert!(safe_shell_substitutions("echo hi # $(date)").is_empty());
+    }
+
+    #[test]
     fn blocks_substitution_generated_sensitive_arguments() {
         // `$()` output is unverifiable, so it must not land in a position the
         // audit semantically checks: `git "pu$(printf sh)"` would run `git
@@ -540,8 +586,9 @@ mod tests {
             // Unquoted inner with confirmation-gated side effects: runs the
             // commit without the confirmation gate.
             "echo $(git commit -am x)",
-            // Partial-word quoted form is not materializable.
-            r#"echo "user=$(whoami)""#,
+            // Partial-word quoted form of a non-pure program is not
+            // materializable.
+            r#"cat "user=$(whoami)""#,
             // Condition position would execute the output as a command.
             r#"while "$(printf true)"; do echo x; done"#,
         ] {
@@ -574,6 +621,8 @@ mod tests {
             r#"printf "value: %s\n" "x $(date) y""#,
             r#"echo "status: $(git status)""#,
             r#"echo "user `whoami` done""#,
+            r#"echo "user=$(whoami)""#,
+            r#"[ -n "$(pwd)" ]"#,
         ] {
             assert!(validate(cmd).is_ok(), "expected allowed: {cmd}");
         }
@@ -587,8 +636,6 @@ mod tests {
             // The word can be parsed as an option.
             r#"date "-s$(date +%s)""#,
             r#"date "$(date)-s""#,
-            // Assignment-like token: the value could reach a variable.
-            r#"echo "user=$(whoami)""#,
             // Redirection target hides a write path.
             r#"echo hi > "x$(date)""#,
             // Inner command is not read-only: it could mutate state or skip

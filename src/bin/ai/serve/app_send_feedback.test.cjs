@@ -62,7 +62,7 @@ function mountComposerEditor(h) {
     script.indexOf("function markdownIndentWidth("), script.indexOf("// Whole-reply renderer"),
   ), c);
   vm.runInContext(script.slice(
-    script.indexOf("const PROMPT_EDITOR_LIST_ITEM ="), script.indexOf("// A visible line-start"),
+    script.indexOf("function promptEditorPreviousUnit("), script.indexOf("// A visible line-start"),
   ), c);
   vm.runInContext(script.slice(
     script.indexOf("function promptEditorInputEvent("), script.indexOf("function renderPromptPreview("),

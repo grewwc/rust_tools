@@ -1,0 +1,14 @@
+{
+  "id": "lcl073-condensed-detachment",
+  "title": "LCL073-1 proof by condensed detachment from Meredith's single axiom",
+  "category": "proof",
+  "difficulty": "very_hard",
+  "timeout_seconds": 1800,
+  "verify": {
+    "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],
+    "timeout_seconds": 300,
+    "copy": [
+      {"source": "test_acceptance.py", "target": "tests/test_acceptance.py"}
+    ]
+  }
+}

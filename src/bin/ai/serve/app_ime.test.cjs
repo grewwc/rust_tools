@@ -256,6 +256,39 @@ for (const phone of [false, true]) {
   });
 }
 
+test("an image paste waits for composition and inserts at the committed caret", async () => {
+  const readers = [], notes = [];
+  const context = makeContext({
+    DRAFT_PREFIX: "draft:", sessionId: "old", pendingAppend: "",
+    note: (text) => notes.push(text),
+    FileReader: class { readAsDataURL() { readers.push(this); } },
+  });
+  run(context, script.slice(script.indexOf("const composerDrafts = new Map();"), script.indexOf("function closeQuestionPanel(")));
+  run(context, script.slice(script.indexOf("function uniqueImageFilename("), script.indexOf("// Entry point for the Android share target.")));
+  run(context, script.slice(
+    script.indexOf('$("prompt").addEventListener("compositionstart"'),
+    script.indexOf('$("prompt").addEventListener("input"'),
+  ));
+  context.prompt.value = "ab";
+  context.prompt.selectionStart = context.prompt.selectionEnd = 1;
+  context.prompt.dispatch("compositionstart");
+  const upload = run(context, "queueImageFiles([{name: 'ime.png', type: 'image/png'}], {start: 1, end: 1, value: 'ab'});");
+  readers[0].result = "data:image/png;base64,aW1l";
+  readers[0].onload();
+  await upload;
+  assert.equal(context.prompt.value, "ab", "decoding must not write during composition");
+  assert.equal(run(context, "pendingAppend.start"), 1);
+
+  context.prompt.value = "a你b";
+  context.prompt.selectionStart = context.prompt.selectionEnd = 2;
+  context.prompt.dispatch("compositionend");
+  context.timers.shift()();
+  assert.equal(context.prompt.value, "a你\n[[image:ime.png]]\nb");
+  assert.equal(context.prompt.selectionStart, context.prompt.value.indexOf("b"));
+  assert.equal(run(context, "pendingAppend"), "");
+  assert.deepEqual(notes, ["图片已附上，请先完成当前输入"]);
+});
+
 test("an automatic session switch does not replace the composer's text", async () => {
   const switched = [];
   const notes = [];

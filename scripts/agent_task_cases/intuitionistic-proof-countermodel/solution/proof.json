@@ -1,0 +1,405 @@
+{
+  "certificates": {
+    "double_negated_excluded_middle": {
+      "kind": "proof",
+      "tree": {
+        "rule": "imp_intro",
+        "context": [],
+        "goal": "~~(P | ~P)",
+        "premises": [
+          {
+            "rule": "imp_elim",
+            "context": [
+              "~(P | ~P)"
+            ],
+            "goal": "FALSE",
+            "premises": [
+              {
+                "rule": "or_intro_right",
+                "context": [
+                  "~(P | ~P)"
+                ],
+                "goal": "(P | ~P)",
+                "premises": [
+                  {
+                    "rule": "imp_intro",
+                    "context": [
+                      "~(P | ~P)"
+                    ],
+                    "goal": "~P",
+                    "premises": [
+                      {
+                        "rule": "imp_elim",
+                        "context": [
+                          "~(P | ~P)",
+                          "P"
+                        ],
+                        "goal": "FALSE",
+                        "premises": [
+                          {
+                            "rule": "or_intro_left",
+                            "context": [
+                              "~(P | ~P)",
+                              "P"
+                            ],
+                            "goal": "(P | ~P)",
+                            "premises": [
+                              {
+                                "rule": "axiom",
+                                "context": [
+                                  "~(P | ~P)",
+                                  "P"
+                                ],
+                                "goal": "P",
+                                "premises": []
+                              }
+                            ]
+                          },
+                          {
+                            "rule": "axiom",
+                            "context": [
+                              "~(P | ~P)",
+                              "P",
+                              "FALSE"
+                            ],
+                            "goal": "FALSE",
+                            "premises": []
+                          }
+                        ],
+                        "major": "~(P | ~P)"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "rule": "axiom",
+                "context": [
+                  "~(P | ~P)",
+                  "FALSE"
+                ],
+                "goal": "FALSE",
+                "premises": []
+              }
+            ],
+            "major": "~(P | ~P)"
+          }
+        ]
+      }
+    },
+    "peirce_antecedent_double_negation": {
+      "kind": "proof",
+      "tree": {
+        "rule": "imp_intro",
+        "context": [],
+        "goal": "(((P -> Q) -> P) -> ~~P)",
+        "premises": [
+          {
+            "rule": "imp_intro",
+            "context": [
+              "((P -> Q) -> P)"
+            ],
+            "goal": "~~P",
+            "premises": [
+              {
+                "rule": "imp_elim",
+                "context": [
+                  "((P -> Q) -> P)",
+                  "~P"
+                ],
+                "goal": "FALSE",
+                "premises": [
+                  {
+                    "rule": "imp_intro",
+                    "context": [
+                      "((P -> Q) -> P)",
+                      "~P"
+                    ],
+                    "goal": "(P -> Q)",
+                    "premises": [
+                      {
+                        "rule": "imp_elim",
+                        "context": [
+                          "((P -> Q) -> P)",
+                          "~P",
+                          "P"
+                        ],
+                        "goal": "Q",
+                        "premises": [
+                          {
+                            "rule": "axiom",
+                            "context": [
+                              "((P -> Q) -> P)",
+                              "~P",
+                              "P"
+                            ],
+                            "goal": "P",
+                            "premises": []
+                          },
+                          {
+                            "rule": "false_elim",
+                            "context": [
+                              "((P -> Q) -> P)",
+                              "~P",
+                              "P",
+                              "FALSE"
+                            ],
+                            "goal": "Q",
+                            "premises": [
+                              {
+                                "rule": "axiom",
+                                "context": [
+                                  "((P -> Q) -> P)",
+                                  "~P",
+                                  "P",
+                                  "FALSE"
+                                ],
+                                "goal": "FALSE",
+                                "premises": []
+                              }
+                            ]
+                          }
+                        ],
+                        "major": "~P"
+                      }
+                    ]
+                  },
+                  {
+                    "rule": "imp_elim",
+                    "context": [
+                      "((P -> Q) -> P)",
+                      "~P",
+                      "P"
+                    ],
+                    "goal": "FALSE",
+                    "premises": [
+                      {
+                        "rule": "axiom",
+                        "context": [
+                          "((P -> Q) -> P)",
+                          "~P",
+                          "P"
+                        ],
+                        "goal": "P",
+                        "premises": []
+                      },
+                      {
+                        "rule": "axiom",
+                        "context": [
+                          "((P -> Q) -> P)",
+                          "~P",
+                          "P",
+                          "FALSE"
+                        ],
+                        "goal": "FALSE",
+                        "premises": []
+                      }
+                    ],
+                    "major": "~P"
+                  }
+                ],
+                "major": "((P -> Q) -> P)"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "disjunction_of_implications_intro": {
+      "kind": "proof",
+      "tree": {
+        "rule": "imp_intro",
+        "context": [],
+        "goal": "(((P -> Q) | (P -> R)) -> (P -> (Q | R)))",
+        "premises": [
+          {
+            "rule": "imp_intro",
+            "context": [
+              "((P -> Q) | (P -> R))"
+            ],
+            "goal": "(P -> (Q | R))",
+            "premises": [
+              {
+                "rule": "or_elim",
+                "context": [
+                  "((P -> Q) | (P -> R))",
+                  "P"
+                ],
+                "goal": "(Q | R)",
+                "premises": [
+                  {
+                    "rule": "imp_elim",
+                    "context": [
+                      "((P -> Q) | (P -> R))",
+                      "P",
+                      "(P -> Q)"
+                    ],
+                    "goal": "(Q | R)",
+                    "premises": [
+                      {
+                        "rule": "axiom",
+                        "context": [
+                          "((P -> Q) | (P -> R))",
+                          "P",
+                          "(P -> Q)"
+                        ],
+                        "goal": "P",
+                        "premises": []
+                      },
+                      {
+                        "rule": "or_intro_left",
+                        "context": [
+                          "((P -> Q) | (P -> R))",
+                          "P",
+                          "(P -> Q)",
+                          "Q"
+                        ],
+                        "goal": "(Q | R)",
+                        "premises": [
+                          {
+                            "rule": "axiom",
+                            "context": [
+                              "((P -> Q) | (P -> R))",
+                              "P",
+                              "(P -> Q)",
+                              "Q"
+                            ],
+                            "goal": "Q",
+                            "premises": []
+                          }
+                        ]
+                      }
+                    ],
+                    "major": "(P -> Q)"
+                  },
+                  {
+                    "rule": "imp_elim",
+                    "context": [
+                      "((P -> Q) | (P -> R))",
+                      "P",
+                      "(P -> R)"
+                    ],
+                    "goal": "(Q | R)",
+                    "premises": [
+                      {
+                        "rule": "axiom",
+                        "context": [
+                          "((P -> Q) | (P -> R))",
+                          "P",
+                          "(P -> R)"
+                        ],
+                        "goal": "P",
+                        "premises": []
+                      },
+                      {
+                        "rule": "or_intro_right",
+                        "context": [
+                          "((P -> Q) | (P -> R))",
+                          "P",
+                          "(P -> R)",
+                          "R"
+                        ],
+                        "goal": "(Q | R)",
+                        "premises": [
+                          {
+                            "rule": "axiom",
+                            "context": [
+                              "((P -> Q) | (P -> R))",
+                              "P",
+                              "(P -> R)",
+                              "R"
+                            ],
+                            "goal": "R",
+                            "premises": []
+                          }
+                        ]
+                      }
+                    ],
+                    "major": "(P -> R)"
+                  }
+                ],
+                "major": "((P -> Q) | (P -> R))"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "excluded_middle": {
+      "kind": "countermodel",
+      "model": {
+        "root": "r",
+        "worlds": [
+          {
+            "id": "r",
+            "atoms": [],
+            "edges": [
+              "u"
+            ]
+          },
+          {
+            "id": "u",
+            "atoms": [
+              "P"
+            ],
+            "edges": []
+          }
+        ]
+      }
+    },
+    "implication_over_disjunction_converse": {
+      "kind": "countermodel",
+      "model": {
+        "root": "r",
+        "worlds": [
+          {
+            "id": "r",
+            "atoms": [],
+            "edges": [
+              "u",
+              "v"
+            ]
+          },
+          {
+            "id": "u",
+            "atoms": [
+              "P",
+              "Q"
+            ],
+            "edges": []
+          },
+          {
+            "id": "v",
+            "atoms": [
+              "P",
+              "R"
+            ],
+            "edges": []
+          }
+        ]
+      }
+    },
+    "peirce_law": {
+      "kind": "countermodel",
+      "model": {
+        "root": "r",
+        "worlds": [
+          {
+            "id": "r",
+            "atoms": [],
+            "edges": [
+              "u"
+            ]
+          },
+          {
+            "id": "u",
+            "atoms": [
+              "P"
+            ],
+            "edges": []
+          }
+        ]
+      }
+    }
+  }
+}

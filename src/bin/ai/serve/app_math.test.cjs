@@ -76,6 +76,7 @@ function nodesOf(markup) {
     classList: { contains: (name) => name === m[1] },
   }));
 }
+const listMarkers = (markup) => [...markup.matchAll(/<span class="bullet">([^<]+)<\/span>/g)].map((match) => match[1]);
 function harness() {
   const assets = [], calls = [];
   const msgs = {
@@ -149,6 +150,57 @@ test("composer list rendering keeps indentation and marker whitespace editable",
   assert.equal(render("- \n  continued  \nnext"), '<div class="li" style="padding-left:0px">' +
     '<span class="prompt-list-indent"></span><span class="bullet">•</span><span> <br>  continued  </span></div>' +
     '<div class="p">next</div>');
+});
+
+test("ordered markers cycle through three levels and restart below each parent", () => {
+  const { render } = harness();
+  const source = "1. outer\n" +
+    "   1. child\n" +
+    "      1. grand\n" +
+    "      1. grand two\n" +
+    "   1. child two\n" +
+    "1. outer two\n" +
+    "   1. restarted\n" +
+    "      1. restarted grand\n" +
+    "1. outer three";
+  assert.deepEqual(listMarkers(render(source)),
+    ["1.", "a.", "i.", "ii.", "b.", "2.", "a.", "i.", "3."]);
+});
+
+test("ordered marker styles repeat from decimal at depth four", () => {
+  const { render } = harness();
+  const source = "1. one\n" +
+    "  1. two\n" +
+    "    1. three\n" +
+    "      1. four\n" +
+    "      1. four sibling\n" +
+    "        1. five\n" +
+    "          1. six";
+  assert.deepEqual(listMarkers(render(source)), ["1.", "a.", "i.", "1.", "2.", "a.", "i."]);
+});
+
+test("bullet scopes preserve unordered markers without consuming ordered depth", () => {
+  const { render } = harness();
+  const source = "- root\n" +
+    "  1. ordered under bullet\n" +
+    "    - nested bullet\n" +
+    "      1. deep ordered\n" +
+    "1. root ordered\n" +
+    "   - bullet\n" +
+    "     1. second ordered\n" +
+    "   - bullet two\n" +
+    "1. next root";
+  assert.deepEqual(listMarkers(render(source)),
+    ["•", "1.", "•", "a.", "1.", "•", "a.", "•", "2."]);
+});
+
+test("ordered markers preserve delimiters and use decimal fallbacks", () => {
+  const h = harness();
+  const source = "0. zero\n  0. child\n1) root\n  2) child\n    4) grand";
+  assert.deepEqual(listMarkers(h.render(source)), ["0.", "0.", "1)", "b)", "iv)"]);
+  assert.equal(h.context.markdownOrderedMarker(27, 2, "."), "aa.");
+  assert.equal(h.context.markdownOrderedMarker(-1, 2, "."), "-1.");
+  assert.equal(h.context.markdownOrderedMarker(4000, 3, "."), "4000.");
 });
 
 for (const width of [390, 700, 701, 1280]) {
@@ -3025,8 +3077,8 @@ test("composer height is reset after send and refreshed after image attachment",
   assert.match(html, /\$\("prompt"\)\.addEventListener\("paste", handlePromptPaste\);/);
 });
 
-function pasteHarness(value = "") {
-  const calls = [];
+function pasteHarness(value = "", { deferred = false } = {}) {
+  const calls = [], readers = [];
   const prompt = {
     value,
     selectionStart: value.length,
@@ -3039,7 +3091,8 @@ function pasteHarness(value = "") {
   class Reader {
     readAsDataURL(file) {
       this.result = "data:" + file.type + ";base64," + (file.data || "aW1hZ2U=");
-      this.onload();
+      if (deferred) readers.push(this);
+      else this.onload();
     }
   }
   const feedback = { attachments: { hidden: true }, attachmentcount: { textContent: "" }, attachmentnames: { textContent: "" },
@@ -3064,7 +3117,8 @@ function pasteHarness(value = "") {
   const start = script.indexOf("function insertPromptText(");
   const end = script.indexOf("function textOf(", start);
   vm.runInContext(script.slice(start, end), context);
-  return { context, prompt, calls };
+  vm.runInContext(script.slice(script.indexOf("function prunePendingImages("), script.indexOf("function persistDraft(")), context);
+  return { context, prompt, calls, readers };
 }
 
 test("prompt paste inserts plain text at the selection and persists the draft", () => {
@@ -3097,6 +3151,96 @@ test("prompt paste attaches clipboard images without inserting their fallback UR
   assert.equal(JSON.stringify(h.context.pendingImages),
     '[{"filename":"photo_one.png","data_base64":"aW1hZ2U="}]');
   assert.deepEqual(h.calls, ["grow", "draft"]);
+});
+
+test("prompt paste inserts an image at a collapsed caret and leaves the suffix intact", async () => {
+  const h = pasteHarness("before after");
+  h.prompt.selectionStart = h.prompt.selectionEnd = 7;
+  const file = { name: "mid.png", type: "image/png" };
+  await h.context.handlePromptPaste({
+    clipboardData: { items: [{ kind: "file", getAsFile: () => file }], getData: () => "" },
+    preventDefault() {},
+  });
+  assert.equal(h.prompt.value, "before \n[[image:mid.png]]\nafter");
+  assert.equal(h.prompt.selectionStart, h.prompt.value.indexOf("after"));
+  assert.equal(h.prompt.selectionEnd, h.prompt.selectionStart);
+});
+
+test("prompt image paste replaces a multi-line selection and prunes replaced markers", async () => {
+  const source = "intro\n[[image:old.png]]\nselected\noutro";
+  const h = pasteHarness(source);
+  h.context.pendingImages.push({ filename: "old.png", data_base64: "b2xk" });
+  h.prompt.selectionStart = source.indexOf("[[image:old.png]]");
+  h.prompt.selectionEnd = source.indexOf("outro");
+  const file = { name: "new.png", type: "image/png" };
+  await h.context.handlePromptPaste({
+    clipboardData: { items: [{ kind: "file", getAsFile: () => file }], getData: () => "" },
+    preventDefault() {},
+  });
+  assert.equal(h.prompt.value, "intro\n[[image:new.png]]\noutro");
+  assert.deepEqual(h.context.pendingImages.map((image) => image.filename), ["new.png"]);
+  assert.equal(h.prompt.selectionStart, h.prompt.value.indexOf("outro"));
+});
+
+test("prompt image paste separates markers at draft boundaries without blank lines", async () => {
+  for (const [value, caret, expected] of [
+    ["tail", 0, "[[image:edge.png]]\ntail"],
+    ["head", 4, "head\n[[image:edge.png]]"],
+  ]) {
+    const h = pasteHarness(value);
+    h.prompt.selectionStart = h.prompt.selectionEnd = caret;
+    const file = { name: "edge.png", type: "image/png" };
+    await h.context.handlePromptPaste({
+      clipboardData: { files: [file], getData: () => "" }, preventDefault() {},
+    });
+    assert.equal(h.prompt.value, expected);
+    assert.equal(h.prompt.selectionStart, expected.length - (caret === 0 ? 4 : 0));
+  }
+});
+
+test("prompt image paste inserts a same-named batch at one captured caret", async () => {
+  const h = pasteHarness("ab");
+  h.prompt.selectionStart = h.prompt.selectionEnd = 1;
+  const files = [
+    { name: "image.png", type: "image/png", data: "b25l" },
+    { name: "image.png", type: "image/png", data: "dHdv" },
+  ];
+  await h.context.handlePromptPaste({
+    clipboardData: { files, getData: () => "" }, preventDefault() {},
+  });
+  assert.equal(h.prompt.value, "a\n[[image:image.png]]\n[[image:image-2.png]]\nb");
+  assert.deepEqual(h.context.pendingImages.map((image) => image.filename), ["image.png", "image-2.png"]);
+  assert.equal(h.prompt.selectionStart, h.prompt.value.length - 1);
+});
+
+test("delayed image decoding keeps the paste caret when only the selection moves", async () => {
+  const h = pasteHarness("before after", { deferred: true });
+  h.prompt.selectionStart = h.prompt.selectionEnd = 7;
+  const file = { name: "late.png", type: "image/png" };
+  const pasted = h.context.handlePromptPaste({
+    clipboardData: { files: [file], getData: () => "" }, preventDefault() {},
+  });
+  assert.equal(h.readers.length, 1);
+  h.prompt.selectionStart = h.prompt.selectionEnd = 0;
+  h.readers[0].onload();
+  await pasted;
+  assert.equal(h.prompt.value, "before \n[[image:late.png]]\nafter");
+  assert.equal(h.prompt.selectionStart, h.prompt.value.indexOf("after"));
+});
+
+test("delayed image decoding uses the current caret after the source changes", async () => {
+  const h = pasteHarness("before after", { deferred: true });
+  h.prompt.selectionStart = h.prompt.selectionEnd = 7;
+  const file = { name: "late.png", type: "image/png" };
+  const pasted = h.context.handlePromptPaste({
+    clipboardData: { files: [file], getData: () => "" }, preventDefault() {},
+  });
+  h.prompt.value = "before after!";
+  h.prompt.selectionStart = h.prompt.selectionEnd = 0;
+  h.readers[0].onload();
+  await pasted;
+  assert.equal(h.prompt.value, "[[image:late.png]]\nbefore after!");
+  assert.equal(h.prompt.selectionStart, "[[image:late.png]]\n".length);
 });
 
 test("prompt paste accepts mobile clipboard image files without DataTransfer items", async () => {

@@ -2,7 +2,7 @@
   "id": "strict-csv-parser",
   "title": "Strict deterministic CSV codec with byte-exact error positions",
   "category": "hallucination",
-  "difficulty": "hard",
+  "difficulty": "medium",
   "timeout_seconds": 1800,
   "verify": {
     "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],

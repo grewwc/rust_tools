@@ -2,7 +2,7 @@
   "id": "hilbert-classical-proof",
   "title": "Hilbert-style proofs of classical theorems",
   "category": "proof",
-  "difficulty": "very_hard",
+  "difficulty": "hard",
   "timeout_seconds": 1800,
   "verify": {
     "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],

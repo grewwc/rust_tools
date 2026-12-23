@@ -2,7 +2,7 @@
   "id": "pigeonhole-resolution-proof",
   "title": "Resolution refutations for pigeonhole and parity contradictions",
   "category": "proof",
-  "difficulty": "very_hard",
+  "difficulty": "hard",
   "timeout_seconds": 1800,
   "verify": {
     "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],
