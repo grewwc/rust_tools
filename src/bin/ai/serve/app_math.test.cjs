@@ -763,6 +763,40 @@ test("a live user bubble resolves the canonical index before rewinding", async (
   assert.match(script, /addLiveUserBubble\(text\.trim\(\) \? text : "\(images only\)", prompt, sid, rewindFloor, images, skillSelection\.skills\);/);
 });
 
+test("a live image bubble resolves its canonical rewind anchor after interruption", async () => {
+  const start = script.indexOf("function attachUserRewind(");
+  const end = script.indexOf("async function rewindTo(", start);
+  assert.ok(start >= 0 && end > start);
+  const contents = [
+    [
+      { type: "reference", kind: "image", name: "p.png", asset: "attachments/p.png" },
+      { type: "text", text: "look" },
+    ],
+    "look\n\n[Attached Image Content via ocr]\nrecognized text",
+  ];
+  for (const content of contents) {
+    const { actions, bubble, createElement } = rewindDomFixture();
+    const rewinds = [];
+    const notes = [];
+    const context = vm.createContext({
+      document: { createElement },
+      addMsg: () => bubble,
+      api: async () => ({
+        headers: { get: () => "2" },
+        json: async () => [{ role: "user", content }, { role: "assistant", content: "interrupted" }],
+      }),
+      note: (message) => notes.push(message),
+      rewindTo: (...args) => rewinds.push(args),
+    });
+    vm.runInContext(script.slice(start, end), context);
+    vm.runInContext(userOriginHelpers, context);
+    context.addLiveUserBubble("look", "look\n[[image:p.png]]", "session-1", 0);
+    await actions[0].onclick({ stopPropagation() {} });
+    assert.deepEqual(rewinds, [[0, "look", "session-1"]]);
+    assert.deepEqual(notes, []);
+  }
+});
+
 test("rewind action is visible on both layouts", () => {
   assert.match(html, /\.rewind-action \{\s*display:inline-flex;/);
   assert.match(html, /@media \(max-width:700px\) \{[\s\S]*?\.user-msg-row > \.rewind-action \{[\s\S]*?display:inline-flex;/);

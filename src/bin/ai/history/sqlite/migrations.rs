@@ -7,7 +7,7 @@ use super::connection::sqlite_error_kind;
 /// `PRAGMA user_version` value written after every table and column this module
 /// creates exists. Bump it whenever a change here adds or alters schema; an
 /// existing database then runs the migration once more.
-pub(super) const HISTORY_SCHEMA_VERSION: i32 = 8;
+pub(super) const HISTORY_SCHEMA_VERSION: i32 = 9;
 
 pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     // Several operations run per turn and each one opens (or reuses) a
@@ -106,6 +106,13 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))?;
     add_column_if_missing(conn, "messages", "tool_calls", "TEXT")?;
     add_column_if_missing(conn, "messages", "tool_call_id", "TEXT")?;
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_tool_call_id
+         ON messages(tool_call_id)
+         WHERE role = 'tool' AND tool_call_id IS NOT NULL",
+        [],
+    )
+    .map_err(|error| io::Error::new(sqlite_error_kind(&error), error.to_string()))?;
     add_column_if_missing(conn, "messages", "reasoning_content", "TEXT")?;
     add_column_if_missing(conn, "messages", "source_model", "TEXT")?;
     add_column_if_missing(conn, "messages", "reasoning_source_route", "TEXT")?;

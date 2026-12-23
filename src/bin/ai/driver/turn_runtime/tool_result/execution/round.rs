@@ -159,16 +159,17 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
         &tool_call_execution.stream_result.hidden_meta,
         &tool_call_execution.stream_result.assistant_text,
     );
-    let mut persisted_tool_call_ids =
-        crate::ai::history::read_tool_message_ids_sqlite(&app.session_history_file)
-            .unwrap_or_default();
-    persisted_tool_call_ids.extend(
+    // IDs from canonical messages that may no longer be present in the live
+    // request projection. Persisted rows outside this turn are checked only
+    // for this round's candidate IDs during occurrence allocation.
+    let mut reserved_tool_call_ids = Vec::new();
+    reserved_tool_call_ids.extend(
         final_gate_state
             .critical_evidence
             .iter()
             .map(|record| record.tool_call_id.clone()),
     );
-    persisted_tool_call_ids.extend(
+    reserved_tool_call_ids.extend(
         final_gate_state
             .critical_prior_tool_call_ids
             .iter()
@@ -176,7 +177,7 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
     );
     // Canonical turn history retains IDs even when the observation cache evicts
     // them, context folds them, or pending/ephemeral messages never reach SQLite.
-    persisted_tool_call_ids.extend(turn_messages.iter().flat_map(|message| {
+    reserved_tool_call_ids.extend(turn_messages.iter().flat_map(|message| {
         message
             .tool_calls
             .iter()
@@ -187,9 +188,16 @@ pub(in crate::ai::driver::turn_runtime) fn handle_tool_call_round_with_gate(
     let mut tool_calls = tool_call_execution.stream_result.tool_calls.clone();
     uniquify_tool_calls(
         messages,
-        &persisted_tool_call_ids,
+        &reserved_tool_call_ids,
         &mut tool_calls,
         rejection_reason.is_none(),
+        |candidates| {
+            crate::ai::history::read_existing_tool_message_ids_sqlite(
+                &app.session_history_file,
+                candidates,
+            )
+            .unwrap_or_default()
+        },
     );
     // Suppression was selected against provider IDs. Transfer it per occurrence
     // before middleware and registry dispatch observe the canonical IDs.
@@ -465,11 +473,12 @@ pub(in crate::ai::driver::turn_runtime) fn execute_tool_calls_with_suppressed_re
 /// middleware or dispatch so logs, locators, results and history share one identity.
 /// Execution logs can survive an interrupted round without its history commit, so
 /// executed calls must never depend on provider IDs or recovered history for uniqueness.
-fn uniquify_tool_calls(
+pub(in crate::ai::driver::turn_runtime) fn uniquify_tool_calls(
     messages: &[Message],
-    persisted_tool_call_ids: &[String],
+    reserved_tool_call_ids: &[String],
     tool_calls: &mut [ToolCall],
     fresh_execution: bool,
+    read_existing: impl FnMut(&[String]) -> Vec<String>,
 ) {
     let mut used = messages
         .iter()
@@ -481,17 +490,16 @@ fn uniquify_tool_calls(
             .iter()
             .filter_map(|message| message.tool_call_id.clone()),
     );
-    // The context budget may have pruned earlier calls from live messages; the full
-    // persisted history must also join collision detection so a new occurrence never
-    // collides with an old message that is no longer in live context.
-    used.extend(persisted_tool_call_ids.iter().cloned());
+    // The context budget may have pruned earlier calls from live messages; canonical
+    // turn state and prior audit stages also reserve IDs that are not visible live.
+    used.extend(reserved_tool_call_ids.iter().cloned());
 
     // Reserve provider IDs too, including IDs from later calls in this response.
     let provider_ids = tool_calls
         .iter()
         .map(|call| call.id.clone())
         .collect::<FastSet<_>>();
-    for call in tool_calls {
+    for call in &mut *tool_calls {
         // Rejected calls have no execution side effects and retain their association
         // IDs when possible; every dispatched occurrence receives a fresh identity.
         if fresh_execution || !used.insert(call.id.clone()) {
@@ -503,6 +511,48 @@ fn uniquify_tool_calls(
                 }
             }
         }
+    }
+
+    uniquify_persisted_collisions(tool_calls, &provider_ids, &mut used, read_existing);
+}
+
+/// Check only the IDs allocated for this round against persisted tool rows. A
+/// collision is rare for generated UUIDs, so subsequent queries contain only
+/// replacement candidates rather than the whole session history.
+fn uniquify_persisted_collisions(
+    tool_calls: &mut [ToolCall],
+    provider_ids: &FastSet<String>,
+    used: &mut FastSet<String>,
+    mut read_existing: impl FnMut(&[String]) -> Vec<String>,
+) {
+    let mut pending = (0..tool_calls.len()).collect::<Vec<_>>();
+    while !pending.is_empty() {
+        let candidates = pending
+            .iter()
+            .map(|index| tool_calls[*index].id.clone())
+            .collect::<Vec<_>>();
+        let existing = read_existing(&candidates)
+            .into_iter()
+            .collect::<FastSet<_>>();
+        if existing.is_empty() {
+            break;
+        }
+        let mut replacements = Vec::new();
+        for index in pending {
+            let call = &mut tool_calls[index];
+            if !existing.contains(&call.id) {
+                continue;
+            }
+            loop {
+                let candidate = format!("call_{}", uuid::Uuid::new_v4().simple());
+                if !provider_ids.contains(&candidate) && used.insert(candidate.clone()) {
+                    call.id = candidate;
+                    break;
+                }
+            }
+            replacements.push(index);
+        }
+        pending = replacements;
     }
 }
 
@@ -518,6 +568,17 @@ pub(in crate::ai::driver::turn_runtime) fn uniquify_tool_call_occurrences(
         persisted_tool_call_ids,
         &mut result.executed_tool_calls,
         true,
+        |candidates| {
+            candidates
+                .iter()
+                .filter(|candidate| {
+                    persisted_tool_call_ids
+                        .iter()
+                        .any(|existing| existing == *candidate)
+                })
+                .cloned()
+                .collect()
+        },
     );
     let pre_dispatch_error_ids = std::mem::take(&mut result.pre_dispatch_error_ids);
     for (index, call) in result.executed_tool_calls.iter().enumerate() {

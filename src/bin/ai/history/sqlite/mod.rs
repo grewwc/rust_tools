@@ -75,9 +75,9 @@ pub(in crate::ai) use outcomes::{
     read_encrypted_reasoning_replay_rejections_sqlite, read_image_digest_sqlite,
     read_llm_prune_marks_sqlite, read_prompt_residency_sqlite, read_skill_activation_events_sqlite,
     read_stale_patch_targets_sqlite, read_tool_execution_outcomes_cached,
-    read_tool_execution_outcomes_sqlite, read_tool_message_ids_sqlite, upsert_image_digest_sqlite,
-    write_encrypted_reasoning_replay_rejections_sqlite, write_llm_prune_marks_sqlite,
-    write_prompt_residency_sqlite, write_stale_patch_targets_sqlite,
+    read_tool_execution_outcomes_sqlite, read_existing_tool_message_ids_sqlite,
+    upsert_image_digest_sqlite, write_encrypted_reasoning_replay_rejections_sqlite,
+    write_llm_prune_marks_sqlite, write_prompt_residency_sqlite, write_stale_patch_targets_sqlite,
 };
 #[cfg(test)]
 pub(in crate::ai) use revision::history_revision_cache_contains;

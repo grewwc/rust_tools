@@ -9207,6 +9207,25 @@ function replyQuestionText(text) {
   }
   return changed ? out.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") : out;
 }
+// Image markers become reference parts in canonical history, or OCR appends an
+// attached-text section to the question. Live bubbles and history reconciliation
+// must use the same match so an interrupted turn's optimistic row can rewind.
+function historyUserPromptMatcher(prompt, commandText = "") {
+  const source = String(prompt || "");
+  const expected = replyQuestionText(source.replace(/\[\[image:[\s\S]*?\]\]/g, "")).trim();
+  const hadImages = expected !== source.trim();
+  return (message) => {
+    if (message.role !== "user" || isRuntimeSyntheticUser(message)) return false;
+    const actual = textOf(message.content).trim();
+    if (actual === expected) return true;
+    if (hadImages && actual.startsWith(expected)
+      && /^\s*\[Attached Image Content via [^\]\r\n]+\]\n/.test(actual.slice(expected.length))) return true;
+    // The question after a skill command is the stored message; a command line
+    // the reader never sees in history must not keep the local row.
+    const question = actual.replace(/\s+/g, " ");
+    return !!commandText && !!question && commandText.endsWith(" " + question);
+  };
+}
 function decorateReplyReferences(root, content) {
   if (!Array.isArray(content)) return;
   for (const part of content) {
@@ -17459,21 +17478,8 @@ async function loadHistory(prefetched, canCommit = () => true) {
       let acknowledgedThrough = 0;
       for (const input of pendingUserInputs.get(forSession) || []) {
         const floor = Math.max(pendingHistoryFloor(input, history, msgs, baseIndex, canonicalHistoryTotal), acknowledgedThrough);
-        // Image tokens become reference parts, or OCR is appended for non-vision models.
-        const expected = replyQuestionText(input.prompt.replace(/\[\[image:[\s\S]*?\]\]/g, "")).trim();
-        const hadImages = expected !== input.prompt.trim();
         const commandText = skillCommandText(input.prompt);
-        const matches = (message) => {
-          if (message.role !== "user" || isRuntimeSyntheticUser(message)) return false;
-          const actual = textOf(message.content).trim();
-          if (actual === expected) return true;
-          if (hadImages && actual.startsWith(expected)
-            && /^\s*\[Attached Image Content via [^\]\r\n]+\]\n/.test(actual.slice(expected.length))) return true;
-          // The question after a skill command is the stored message; a command
-          // line the reader never sees in history must not keep the local row.
-          const question = actual.replace(/\s+/g, " ");
-          return !!commandText && !!question && commandText.endsWith(" " + question);
-        };
+        const matches = historyUserPromptMatcher(input.prompt, commandText);
         const submissionFloor = input.settled ? pendingSubmissionFloor(input, history, canonicalHistoryTotal) : null;
         let found = msgs.findIndex((message, index) => baseIndex + index >= floor && matches(message));
         if (found < 0 && input.settled) {
@@ -18046,13 +18052,12 @@ function applyUserBubbleSkills(bubble, names) {
   bubble.insertBefore(list, bubble.firstChild || null);
 }
 function findUserHistoryIndex(messages, histTotal, prompt, minIndex) {
-  const expected = replyQuestionText(prompt).trim();
+  const matches = historyUserPromptMatcher(prompt);
   const base = Math.max(0, (histTotal || messages.length) - messages.length);
   for (let i = messages.length - 1; i >= 0; i--) {
     const index = base + i;
     if (index < minIndex) break;
-    const message = messages[i];
-    if (message.role === "user" && !isRuntimeSyntheticUser(message) && textOf(message.content).trim() === expected) return index;
+    if (matches(messages[i])) return index;
   }
   return null;
 }

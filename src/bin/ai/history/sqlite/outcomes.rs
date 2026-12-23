@@ -17,7 +17,6 @@ use super::{
     ENCRYPTED_REASONING_REPLAY_REJECTIONS_META_KEY, LLM_PRUNE_MARKS_META_KEY,
     PROMPT_RESIDENCY_META_KEY, STALE_PATCH_TARGETS_META_KEY,
 };
-
 /// Persist a structured success/failure and execution signature for every real tool call. The tool result body still lives only in
 /// `messages`, so the request projection can fold resolved errors while the human history keeps the original diagnostics.
 pub(in crate::ai) fn append_tool_execution_outcomes_sqlite(
@@ -263,24 +262,41 @@ pub(in crate::ai) fn read_skill_activation_events_sqlite(
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
-/// Read the association IDs used by persisted tool messages. The live context may have pruned the older messages,
-/// but generating a new occurrence ID must still avoid these IDs from the full history.
-pub(in crate::ai) fn read_tool_message_ids_sqlite(path: &Path) -> io::Result<Vec<String>> {
-    if !is_sqlite_path(path) || !path.exists() {
+/// Return the requested association IDs that already occur in persisted tool messages.
+/// Only the current round's candidates need a lookup; loading the full ID set would
+/// make every tool round scan and allocate the entire session history.
+pub(in crate::ai) fn read_existing_tool_message_ids_sqlite(
+    path: &Path,
+    candidates: &[String],
+) -> io::Result<Vec<String>> {
+    if candidates.is_empty() || !is_sqlite_path(path) || !path.exists() {
         return Ok(Vec::new());
     }
     let conn = open_history_db(path)?;
-    let mut statement = conn
-        .prepare(
+    let mut existing = Vec::new();
+    // Keep each statement below SQLite's parameter limit even if a provider
+    // returns an unusually large parallel tool batch.
+    for chunk in candidates.chunks(500) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
             "SELECT DISTINCT tool_call_id FROM messages
-             WHERE role = 'tool' AND tool_call_id IS NOT NULL",
-        )
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    let rows = statement
-        .query_map([], |row| row.get(0))
-        .map_err(|error| io::Error::other(error.to_string()))?;
-    rows.collect::<Result<Vec<_>, _>>()
-        .map_err(|error| io::Error::other(error.to_string()))
+             WHERE role = 'tool' AND tool_call_id IS NOT NULL
+               AND tool_call_id IN ({placeholders})"
+        );
+        let mut statement = conn
+            .prepare(&sql)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let rows = statement
+            .query_map(
+                rusqlite::params_from_iter(chunk.iter().map(String::as_str)),
+                |row| row.get(0),
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        for row in rows {
+            existing.push(row.map_err(|error| io::Error::other(error.to_string()))?);
+        }
+    }
+    Ok(existing)
 }
 
 /// Read the current session's stale-patch ledger. `None` means the database is old and has never written this state,

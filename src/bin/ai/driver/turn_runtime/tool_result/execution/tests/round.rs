@@ -328,6 +328,35 @@ fn reused_tool_call_id_is_rewritten_for_the_whole_occurrence() {
 }
 
 #[test]
+fn persisted_tool_call_id_collision_rechecks_its_replacement() {
+    let mut calls = vec![test_tool_call(
+        "provider-reused",
+        "read_file",
+        serde_json::json!({"file_path": "src/lib.rs"}),
+    )];
+    let mut queries = 0;
+
+    uniquify_tool_calls(&[], &[], &mut calls, false, |candidates| {
+        queries += 1;
+        match queries {
+            1 => {
+                assert_eq!(candidates, &["provider-reused".to_string()]);
+                candidates.to_vec()
+            }
+            2 => {
+                assert_eq!(candidates.len(), 1);
+                assert!(candidates[0].starts_with("call_"));
+                Vec::new()
+            }
+            _ => panic!("replacement must be queried exactly once"),
+        }
+    });
+
+    assert_ne!(calls[0].id, "provider-reused");
+    assert_eq!(queries, 2);
+}
+
+#[test]
 #[cfg(unix)]
 fn reused_tool_call_id_real_dispatch_matches_mutation_and_check_locators() {
     use crate::ai::driver::runtime_ctx;
@@ -811,7 +840,12 @@ fn check_identity_after_uncommitted_round_recovery(same_command: bool, delayed_p
                 assert_eq!(crate::ai::history::read_all_messages_sqlite(&app.session_history_file).unwrap(), saved_history);
                 assert_eq!(state.turn_messages, saved_history);
                 assert_eq!(state.persisted, saved_history.len());
-                assert!(!crate::ai::history::read_tool_message_ids_sqlite(&app.session_history_file).unwrap().contains(&old_origin));
+                let existing = crate::ai::history::read_existing_tool_message_ids_sqlite(
+                    &app.session_history_file,
+                    &[old_origin.clone()],
+                )
+                .unwrap();
+                assert!(!existing.contains(&old_origin));
 
                 // Discard the interrupted runtime and preserve exactly the durable log.
                 // Replacing its inode also forces the incremental index to recover it.
@@ -992,9 +1026,12 @@ fn evicted_tool_call_id_stays_reserved_by_canonical_turn_history() {
     let mut app = test_app_with_tools(&["read_file"]);
     app.tool_middlewares.push(Arc::new(ObservationMiddleware));
     assert!(
-        crate::ai::history::read_tool_message_ids_sqlite(&app.session_history_file)
-            .unwrap_or_default()
-            .is_empty()
+        crate::ai::history::read_existing_tool_message_ids_sqlite(
+            &app.session_history_file,
+            &["read-0".to_string()],
+        )
+        .unwrap_or_default()
+        .is_empty()
     );
     let mut messages = vec![Message {
         role: ROLE_INTERNAL_NOTE.into(),

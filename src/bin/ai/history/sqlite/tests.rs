@@ -1066,12 +1066,65 @@ fn structured_tool_outcomes_ignore_non_sqlite_history_files() {
             .unwrap()
             .is_empty()
     );
-    assert!(read_tool_message_ids_sqlite(&path).unwrap().is_empty());
+    assert!(
+        read_existing_tool_message_ids_sqlite(&path, &["call-1".to_string()])
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "plain text history\n"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn existing_tool_call_id_lookup_only_returns_requested_candidates() {
+    let dir = std::env::temp_dir().join(format!(
+        "tool_id_candidate_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    append_history_sqlite(
+        &path,
+        vec![
+            tool_msg("call-old", "first"),
+            tool_msg("call-other", "second"),
+        ],
+    )
+    .unwrap();
+
+    let existing = read_existing_tool_message_ids_sqlite(
+        &path,
+        &["call-old".to_string(), "call-missing".to_string()],
+    )
+    .unwrap();
+
+    assert_eq!(existing, vec!["call-old".to_string()]);
+    let conn = Connection::open(&path).unwrap();
+    let plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT DISTINCT tool_call_id FROM messages
+             WHERE role = 'tool' AND tool_call_id IS NOT NULL
+               AND tool_call_id IN ('call-old', 'call-missing')",
+        )
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+        .join("\n");
+    assert!(
+        plan.contains("idx_messages_tool_call_id"),
+        "unexpected query plan: {plan}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
