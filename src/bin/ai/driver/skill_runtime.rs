@@ -262,31 +262,24 @@ impl SkillTurnGuard {
     pub(super) fn context_reminder(&mut self) -> Option<String> {
         if self.cached_context_reminder.is_none() {
             let mut parts: Vec<String> = Vec::new();
-            // Point back to the skill contract near the current request. The
-            // names describe the turn-start snapshot: activate_skill and
-            // deactivate_skill can change the set after the user message is
-            // assembled. The current system prompt governs the effective set.
+            // Keep the pointer itself factual. The current-user-input contract
+            // explains how it yields to later activation changes and to older
+            // persisted pointers with stronger wording.
             if !self.matched_skill_names.is_empty() {
                 let mut pointer = String::new();
                 if self.matched_skill_names.len() == 1 {
                     pointer.push_str(&format!(
-                        "Active skill at turn start: {}.\n",
+                        "Active skill at turn start: {} (snapshot only).",
                         self.matched_skill_names[0]
                     ));
-                    pointer.push_str(
-                        "Treat its instructions in the system prompt's <skill_instructions> \
-                         section as the primary behavior contract for this turn.",
-                    );
                 } else {
-                    pointer.push_str("Active skills at turn start (in activation order):\n");
+                    pointer.push_str(
+                        "Active skills at turn start (snapshot only; activation order):\n",
+                    );
                     for (i, name) in self.matched_skill_names.iter().enumerate() {
                         use std::fmt::Write;
                         let _ = writeln!(pointer, "  {}. {}", i + 1, name);
                     }
-                    pointer.push_str(
-                        "Treat their instructions in the system prompt's <skill_instructions> \
-                         section as the primary behavior contract for this turn.",
-                    );
                 }
                 parts.push(format!(
                     "<system-reminder>\n{}\n</system-reminder>",
@@ -1140,8 +1133,7 @@ fn escape_xml_attr(s: &str) -> String {
 }
 
 // Keep project and skill precedence declarations aligned on the protected rules.
-const NON_OVERRIDABLE_PROMPT_CONSTRAINTS: &str =
-    "correctness guardrails (including git-safety rules), intellectual honesty, safety redlines";
+const NON_OVERRIDABLE_PROMPT_CONSTRAINTS: &str = "correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, turn-start skill-pointer rules";
 
 const BASE_TASK_SPAWN_GUIDANCE: &str = "Use `task_spawn` for every delegation, including a single focused subtask whose result you need back. Spawn first, keep doing any independent parent-side work while they run, and collect with `task_wait` only when your next step needs the result; never block before spawning.";
 const BASE_SUBAGENT_RESULT_CONTRACT: &str = "Give each subagent an explicit result contract: return a concise conclusion, the key evidence paths/lines or commands, remaining uncertainty, and suggested verification; do not return raw logs, exhaustive search output, or large source excerpts unless requested.";

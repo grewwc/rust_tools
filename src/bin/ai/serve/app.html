@@ -18021,12 +18021,20 @@ function userBubbleSkills(source, skills = []) {
     const origin = "runtime-origin:request-reminder:v1:";
     if (source.reasoning_content.startsWith(origin)) {
       const reminder = source.reasoning_content.slice(origin.length);
-      // A single-skill reminder has a known instruction suffix, so its name may
-      // span lines. Multi-skill legacy rows remain line-based and best-effort;
-      // structured references carry unambiguous names in new history.
-      const single = /(?:^|\n)Active skill at turn start: ([\s\S]*?)\.\r?\nTreat its instructions/.exec(reminder)
-        || /(?:^|\n)Active skill at turn start: ([^\r\n]+?)\.(?=\r?\n|$)/.exec(reminder);
-      const multiple = /(?:^|\n)Active skills at turn start \(in activation order\):\r?\n([\s\S]*?)\r?\nTreat their instructions/.exec(reminder);
+      // Bound the pointer to its own reminder block: a skill name may contain
+      // marker-like text or a closing-tag line, and later reminder blocks follow.
+      // Structured references stay authoritative; this legacy fallback is best-effort.
+      const blockEnd = reminder.search(/\r?\n\r?\n<system-reminder>/);
+      const region = (blockEnd >= 0 ? reminder.slice(0, blockEnd) : reminder)
+        .replace(/\s*<\/system-reminder>\s*$/, "")
+        .replace(/\s+$/, "");
+      // Try the complete legacy suffix first: an older name containing
+      // " (snapshot only)." must not be truncated by the snapshot form.
+      const single = /(?:^|\n)Active skill at turn start: ([\s\S]*?)\.\r?\nTreat its instructions/.exec(region)
+        || /(?:^|\n)Active skill at turn start: ([\s\S]*?) \(snapshot only\)\.$/.exec(region)
+        || /(?:^|\n)Active skill at turn start: ([^\r\n]+?)\.(?=\r?\n|$)/.exec(region);
+      const multiple = /(?:^|\n)Active skills at turn start \(in activation order\):\r?\n([\s\S]*?)\r?\nTreat their instructions/.exec(region)
+        || /(?:^|\n)Active skills at turn start \(snapshot only; activation order\):\r?\n([\s\S]*)$/.exec(region);
       if (single) add(single[1]);
       else if (multiple) {
         for (const line of multiple[1].split(/\r?\n/)) {

@@ -741,7 +741,7 @@ test("skill references render on user bubbles without changing text or copy outp
   assert.equal(legacy.dataset.question, "legacy question");
 });
 
-test("skill history prefers structured names and keeps legacy parsing bounded", () => {
+test("skill history prefers structured names and parses legacy and snapshot pointers", () => {
   const h = harness();
   for (const [start, end] of [
     ["function isRuntimeSyntheticUser(", "// History is the only durable trace"],
@@ -754,9 +754,12 @@ test("skill history prefers structured names and keeps legacy parsing bounded", 
   const reminder = (body) => origin + "<system-reminder>\n" + body + "\n</system-reminder>";
   const single = (name) => "Active skill at turn start: " + name + ".\n"
     + "Treat its instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.";
+  const singleSnapshot = (name) => "Active skill at turn start: " + name + " (snapshot only).";
   const multiple = (names) => "Active skills at turn start (in activation order):\n"
     + names.map((name, index) => "  " + (index + 1) + ". " + name).join("\n")
     + "\nTreat their instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.";
+  const multipleSnapshot = (names) => "Active skills at turn start (snapshot only; activation order):\n"
+    + names.map((name, index) => "  " + (index + 1) + ". " + name).join("\n");
   const chips = (bubble) => Array.from(bubble.querySelectorAll(".user-skill-chip")).map((chip) => chip.textContent);
   let historyIndex = 20;
   const addLegacy = (body) => h.context.addUserBubble("legacy", historyIndex++, h.msgs, {
@@ -774,13 +777,26 @@ test("skill history prefers structured names and keeps legacy parsing bounded", 
   });
   assert.deepEqual(chips(structured), ["skill: " + structuredName]);
 
-  for (const name of ["plain", "punct,semi;paren(test)", "trailing.", "multi.line", "line\nbreak", "line.\nbreak"]) {
+  for (const name of ["plain", "punct,semi;paren(test)", "trailing.", "multi.line", "line\nbreak", "line.\nbreak", "foo (snapshot only).\nbar"]) {
     assert.deepEqual(chips(addLegacy(single(name))), ["skill: " + name], name);
+    assert.deepEqual(chips(addLegacy(singleSnapshot(name))), ["skill: " + name], name + " snapshot");
   }
+
+  const twoBlocks = h.context.addUserBubble("two reminder blocks", historyIndex++, h.msgs, {
+    role: "user",
+    content: "two reminder blocks",
+    reasoning_content: reminder(singleSnapshot("solo"))
+      + "\n\n<system-reminder>\n## runtime\nignored fact\n</system-reminder>",
+  });
+  assert.deepEqual(chips(twoBlocks), ["skill: solo"]);
 
   const ordinaryMultiple = ["alpha", "punct,semi;paren(test)", "trailing.", "multi.line"];
   assert.deepEqual(
     chips(addLegacy(multiple(ordinaryMultiple))),
+    ordinaryMultiple.map((name) => "skill: " + name),
+  );
+  assert.deepEqual(
+    chips(addLegacy(multipleSnapshot(ordinaryMultiple))),
     ordinaryMultiple.map((name) => "skill: " + name),
   );
 
@@ -788,6 +804,12 @@ test("skill history prefers structured names and keeps legacy parsing bounded", 
   // interpreted as a row boundary rather than recovered as part of the name.
   assert.deepEqual(chips(addLegacy(multiple(["line\nbreak", "second"]))), ["skill: line", "skill: second"]);
   assert.deepEqual(chips(addLegacy(multiple(["line.\nbreak", "second"]))), ["skill: line.", "skill: second"]);
+  // The outer reminder bounds the fallback: a closing-tag line inside one name
+  // must not discard the skills that follow it.
+  assert.deepEqual(
+    chips(addLegacy(multipleSnapshot(["foo\n</system-reminder>\nbar", "second"]))),
+    ["skill: foo", "skill: second"],
+  );
 });
 
 test("user copy uses the assistant geometry and mobile chrome has explicit selection boundaries", () => {

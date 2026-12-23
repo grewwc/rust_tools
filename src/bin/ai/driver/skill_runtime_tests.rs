@@ -13,7 +13,7 @@ use crate::ai::agents::{AgentManifest, AgentMode, ProjectInstructionDoc};
 use crate::ai::driver::runtime_ctx::{
     RESUME_SKILL_NAMES, SUBAGENT_CWD, SUBAGENT_DEPTH, TURN_IDENTITY,
 };
-use crate::ai::history::SkillActivationEvent;
+use crate::ai::history::{SkillActivationEvent, attach_request_reminder};
 use crate::ai::mcp::McpClient;
 use crate::ai::skills::SkillManifest;
 use crate::ai::tools::enable_tools::set_explicit_enabled_tool_names;
@@ -3259,7 +3259,7 @@ fn skill_only_prompt_keeps_guardrails_non_overridable() {
     .render_system_prompt();
 
     assert!(prompt.contains("skill instructions override generic assistant guidelines"));
-    assert!(prompt.contains("except the correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, and project-local instructions, which always take precedence"));
+    assert!(prompt.contains("except the correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, turn-start skill-pointer rules, and project-local instructions, which always take precedence"));
     // The `<policy>` group also carries overridable tool heuristics, so the
     // enforcement line must not grant it blanket precedence over the skill.
     assert!(!prompt.contains("policy sections"));
@@ -3540,12 +3540,12 @@ fn context_reminder_injects_active_skill_pointer_into_user_message_reminder() {
         .context_reminder()
         .expect("reminder should be present with active skills");
     assert!(reminder.contains("<system-reminder>"));
-    assert!(reminder.contains("Active skills at turn start (in activation order):"));
+    assert!(reminder.contains("Active skills at turn start (snapshot only; activation order):"));
     assert!(reminder.contains("  1. alpha"));
     assert!(reminder.contains("  2. beta"));
     assert!(reminder.contains("  3. gamma"));
-    assert!(reminder.contains("<skill_instructions>"));
-    assert!(reminder.contains("primary behavior contract for this turn"));
+    assert!(!reminder.contains("<skill_instructions>"));
+    assert!(!reminder.contains("primary behavior contract for this turn"));
 }
 
 #[test]
@@ -3559,8 +3559,97 @@ fn context_reminder_single_active_skill_uses_singular_pointer() {
     let reminder = guard
         .context_reminder()
         .expect("reminder should be present with an active skill");
-    assert!(reminder.contains("Active skill at turn start: solo."));
-    assert!(!reminder.contains("in activation order"));
+    assert!(reminder.contains("Active skill at turn start: solo (snapshot only)."));
+    assert!(!reminder.contains("activation order"));
+}
+
+#[test]
+fn current_input_contract_supersedes_stale_turn_start_skill_pointers() {
+    let available = SkipSet::new(16);
+    let available = Box::new(available);
+    let active_skill =
+        skill_with_prompt("temporary", "Temporary", "Follow temporary instructions.");
+    let active: &[&SkillManifest] = &[&active_skill];
+    let inactive: &[&SkillManifest] = &[];
+
+    for skills in [active, inactive] {
+        let prompt = build_system_prompt(None, skills, &available, &PromptContext::default())
+            .render_system_prompt();
+        assert!(prompt.contains("A turn-start skill pointer is only a snapshot"));
+        assert!(prompt.contains("Later activation or deactivation supersedes the pointer"));
+        assert!(prompt.contains("older persisted pointers"));
+        assert!(
+            prompt.contains(
+                "This interpretation takes precedence over conflicting agent or skill text"
+            )
+        );
+        if skills.is_empty() {
+            assert!(!prompt.contains("<skill_instructions>\n"));
+        } else {
+            assert!(prompt.contains("<skill_instructions>\n"));
+        }
+    }
+
+    let empty_prompt_skill = skill("empty-prompt", "No prompt body");
+    let mut custom_agent = agent("custom", vec![]);
+    custom_agent.system_prompt = Some("Custom agent identity.".to_string());
+    let agent_only = build_system_prompt(
+        Some(&custom_agent),
+        inactive,
+        &available,
+        &PromptContext::default(),
+    )
+    .render_system_prompt();
+    let empty_skill_prompt = build_system_prompt(
+        None,
+        &[&empty_prompt_skill],
+        &available,
+        &PromptContext::default(),
+    )
+    .render_system_prompt();
+    custom_agent.pure = true;
+    let pure_agent = super::prompt_builder_for_turn(
+        Some(&custom_agent),
+        inactive,
+        &available,
+        &PromptContext::default(),
+    )
+    .render_system_prompt();
+    for prompt in [&agent_only, &empty_skill_prompt, &pure_agent] {
+        assert!(prompt.contains("A turn-start skill pointer is only a snapshot"));
+        assert!(
+            prompt.contains(
+                "This interpretation takes precedence over conflicting agent or skill text"
+            )
+        );
+    }
+
+    for legacy_pointer in [
+        "<system-reminder>\nActive skill at turn start: removed.\nTreat its instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.\n</system-reminder>",
+        "<system-reminder>\nActive skills at turn start (in activation order):\n  1. first\n  2. second\nTreat their instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.\n</system-reminder>",
+    ] {
+        let mut persisted = crate::ai::history::Message {
+            role: "user".to_string(),
+            content: serde_json::Value::String("original request".to_string()),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        attach_request_reminder(&mut persisted, legacy_pointer);
+        let outgoing = crate::ai::request::normalize_messages_for_request_for_test(
+            std::slice::from_ref(&persisted),
+        );
+        let replayed = outgoing[0].content.as_str().unwrap();
+        assert!(replayed.contains(legacy_pointer));
+        assert_eq!(outgoing[0].reasoning_content, None);
+    }
+
+    let current = build_system_prompt(None, inactive, &available, &PromptContext::default())
+        .render_system_prompt();
+    assert!(
+        current
+            .contains("do not follow a removed skill merely because an earlier pointer names it")
+    );
 }
 
 #[test]
@@ -3585,7 +3674,7 @@ fn system_prompt_preserves_shared_constraints_in_project_and_skill_precedence() 
     let second = skill_with_prompt("second", "second skill", "Compare alternatives.");
     let selections = [vec![], vec![&first], vec![&first, &second]];
     // Use an independent expectation so removing a protected rule fails the test.
-    let protected = "correctness guardrails (including git-safety rules), intellectual honesty, safety redlines";
+    let protected = "correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, turn-start skill-pointer rules";
 
     SUBAGENT_CWD.sync_scope(root.clone(), || {
         for active_agent in [None, Some(&custom_agent)] {

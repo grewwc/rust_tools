@@ -2616,6 +2616,119 @@ mod tests {
         assert_eq!(expected.chars().count(), 4001);
     }
 
+    fn skill_manifest(name: &str, prompt: &str) -> crate::ai::skills::SkillManifest {
+        crate::ai::skills::SkillManifest {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            description: name.to_string(),
+            author: None,
+            tools: Vec::new(),
+            tool_groups: Vec::new(),
+            delegation: None,
+            model_invocable: true,
+            mcp_servers: Vec::new(),
+            disable_builtin_tools: false,
+            disable_mcp_tools: false,
+            prompt: prompt.to_string(),
+            system_prompt: None,
+            priority: 0,
+            excludes: Vec::new(),
+            parent: None,
+            source_path: None,
+            resource_path: None,
+        }
+    }
+
+    #[test]
+    fn pending_skill_changes_rebuild_prompt_and_sync_system_message() {
+        use crate::ai::tools::skill_tools::{
+            PENDING_SKILL_ACTIVATION, PendingSkillAction, execute_deactivate_skill,
+        };
+        use serde_json::json;
+
+        let identity = ("iteration-skill-rebuild".to_string(), 1usize);
+        crate::ai::driver::runtime_ctx::TURN_IDENTITY.sync_scope(identity.clone(), || {
+            let dir = std::env::temp_dir().join(format!("skill-rebuild-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut app = crate::ai::middleware::test_util::test_app();
+            app.session_history_file = dir.join("history.sqlite");
+            app.config.history_file = app.session_history_file.clone();
+            let mcp = crate::ai::mcp::McpClient::new();
+            let manifests = vec![
+                skill_manifest("alpha", "Alpha instructions."),
+                skill_manifest("beta", "Beta instructions."),
+            ];
+            let question = "do the work";
+            let mut messages = vec![
+                Message {
+                    role: "system".to_string(),
+                    content: Value::String("stale prompt".to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+                Message {
+                    role: "user".to_string(),
+                    content: Value::String(question.to_string()),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    reasoning_content: None,
+                },
+            ];
+            let mut guard = crate::ai::driver::skill_runtime::force_activate_named_skill(
+                &mut app,
+                &mcp,
+                &manifests,
+                question,
+                &["alpha".to_string()],
+            )
+            .unwrap();
+            assert_eq!(guard.matched_skill_names(), &["alpha".to_string()]);
+
+            execute_deactivate_skill(&json!({"name": "alpha"})).unwrap();
+            assert!(super::refresh_skill_turn_for_iteration(
+                &mut app,
+                &mcp,
+                &manifests,
+                question,
+                2,
+                &mut guard,
+                &[],
+                &mut messages,
+            ));
+            assert!(guard.matched_skill_names().is_empty());
+            let expected = guard.system_prompt().to_string();
+            assert_eq!(messages[0].content.as_str(), Some(expected.as_str()));
+            assert!(!expected.contains("Alpha instructions."));
+            assert!(expected.contains("A turn-start skill pointer is only a snapshot"));
+
+            PENDING_SKILL_ACTIVATION
+                .write()
+                .unwrap()
+                .entry(identity)
+                .or_default()
+                .push(PendingSkillAction::Add("beta".to_string()));
+            assert!(super::refresh_skill_turn_for_iteration(
+                &mut app,
+                &mcp,
+                &manifests,
+                question,
+                2,
+                &mut guard,
+                &[],
+                &mut messages,
+            ));
+            assert_eq!(guard.matched_skill_names(), &["beta".to_string()]);
+            let expected = guard.system_prompt().to_string();
+            assert_eq!(messages[0].content.as_str(), Some(expected.as_str()));
+            assert!(expected.contains("Beta instructions."));
+
+            let projected = crate::ai::request::normalize_messages_for_request_for_test(&messages);
+            assert_eq!(projected[0].content.as_str(), Some(expected.as_str()));
+            std::fs::remove_dir_all(dir).unwrap();
+        });
+    }
+
     #[test]
     fn request_boundary_reclaims_small_backlog_without_model_marks() {
         let dir = std::env::temp_dir().join(format!("ai-runtime-reclaim-{}", uuid::Uuid::new_v4()));
