@@ -14,13 +14,13 @@ use super::super::types::{
     Message, ROLE_INTERNAL_NOTE, StoredMessage, WAKE_NOTE_DEDUP_SCAN,
     parse_still_waiting_wake_identity,
 };
-use aios_kernel::flock::with_session_state_lock;
 use super::{
     connection::open_history_db,
     migrations::init_history_schema,
     outcomes::{drop_ambiguous_tool_execution_outcomes, prune_orphan_tool_execution_outcomes},
     revision::{bump_history_revision, invalidate_context_snapshot, touch_session_activity},
 };
+use aios_kernel::flock::with_session_state_lock;
 
 /// The canonical lineage and physical snapshot epoch used to fence writes.
 /// Ordinary canonical appends leave both counters unchanged.
@@ -846,6 +846,33 @@ pub(in crate::ai) fn read_history_with_ids_sqlite(
 ) -> io::Result<Vec<(Message, Option<String>, Option<i64>)>> {
     let conn = super::connection::open_history_db_read_only(path)?;
     read_history_with_ids(&conn)
+}
+
+/// The `source_model` recorded for the newest message batch, if any. A session
+/// started outside serve (for example with a CLI `--model`) has no stored serve
+/// override, so this provenance is the only record of the model it used.
+pub(in crate::ai) fn read_last_source_model_sqlite(path: &Path) -> io::Result<Option<String>> {
+    let conn = match super::connection::open_history_db_read_only(path) {
+        Ok(conn) => conn,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    // A fresh or pre-migration database has no `messages` table or no
+    // `source_model` column; both read as "no provenance" here.
+    let has_source_model = conn
+        .prepare("SELECT * FROM messages LIMIT 0")
+        .and_then(|stmt| Ok(stmt.column_names().any(|name| name == "source_model")))
+        .unwrap_or(false);
+    if !has_source_model {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT source_model FROM messages WHERE source_model IS NOT NULL ORDER BY id DESC LIMIT 1",
+        [],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|e| io::Error::other(e.to_string()))
 }
 
 fn read_history_with_ids(

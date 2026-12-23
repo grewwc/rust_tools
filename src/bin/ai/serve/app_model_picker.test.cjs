@@ -50,6 +50,7 @@ function select() {
   let value = "";
   return {
     options: [],
+    dataset: {},
     get value() { return value; },
     set value(v) { value = this.options.some((o) => o.value === v) ? v : ""; },
     set innerHTML(_) { this.options = []; value = ""; },
@@ -106,6 +107,16 @@ test("trigger mirrors the committed model and starts on the default", () => {
   h.context.syncModelTrigger();
   assert.equal(h.elements.omodelbtnlabel.textContent, "model: deepseek-v4-flash");
   assert.equal(h.elements.omodelbtn.attrs["aria-label"], "model override: deepseek-v4-flash");
+});
+
+test("the default trigger names the model recorded by the session", () => {
+  const h = harness();
+  h.elements.omodel.dataset.sessionModel = "subq-savant-1.4-free-opencode";
+  h.context.syncModelTrigger();
+  assert.equal(h.elements.omodelbtnlabel.textContent, "model: default · subq-savant-1.4-free-opencode");
+  h.elements.omodel.value = "deepseek-v4-flash";
+  h.context.syncModelTrigger();
+  assert.equal(h.elements.omodelbtnlabel.textContent, "model: deepseek-v4-flash");
 });
 
 test("opening renders a themed row for every option and marks the current one", () => {

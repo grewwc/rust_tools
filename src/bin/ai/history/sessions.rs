@@ -20,13 +20,13 @@ use super::{
     sqlite::{
         MarkMessageUpdate, SessionListMetadata, add_session_write_root_sqlite, backup_sqlite,
         message_count_sqlite_read_only, read_all_messages_sqlite, read_first_user_prompt_sqlite,
-        read_session_archived_sqlite, read_session_cwd_sqlite, read_session_list_metadata_sqlite,
-        read_session_mark_message_sqlite, read_session_marked_sqlite,
-        read_session_serve_config_sqlite, read_session_title_origin_sqlite,
-        read_session_title_sqlite, remap_session_asset_paths_sqlite,
-        remove_session_write_root_sqlite, with_session_state_lock, write_session_archived_sqlite,
-        write_session_cwd_sqlite, write_session_mark_sqlite, write_session_serve_config_sqlite,
-        write_session_title_sqlite,
+        read_last_source_model_sqlite, read_session_archived_sqlite, read_session_cwd_sqlite,
+        read_session_list_metadata_sqlite, read_session_mark_message_sqlite,
+        read_session_marked_sqlite, read_session_serve_config_sqlite,
+        read_session_title_origin_sqlite, read_session_title_sqlite,
+        remap_session_asset_paths_sqlite, remove_session_write_root_sqlite,
+        with_session_state_lock, write_session_archived_sqlite, write_session_cwd_sqlite,
+        write_session_mark_sqlite, write_session_serve_config_sqlite, write_session_title_sqlite,
     },
     types::{Message, StoredMessage},
 };
@@ -1302,6 +1302,22 @@ impl SessionStore {
             return Ok(SessionServeConfig::default());
         }
         read_session_serve_config_sqlite(&path)
+    }
+
+    /// The model recorded for the session's most recent message batch. A
+    /// session started outside serve (for example with a CLI `--model`) has no
+    /// stored serve override, so this provenance is the only record of the
+    /// model it actually used.
+    pub(in crate::ai) fn read_session_last_model(
+        &self,
+        session_id: &str,
+    ) -> io::Result<Option<String>> {
+        Self::validate_session_id(session_id)?;
+        let path = self.session_history_file(session_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        read_last_source_model_sqlite(&path)
     }
 
     /// Atomically persist the session's runtime config (see

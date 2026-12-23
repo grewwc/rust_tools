@@ -22,9 +22,7 @@ pub(super) fn session_activity(
     store: &SessionStore,
     id: &str,
 ) -> SessionActivity {
-    use aios_kernel::flock::{
-        TurnLeaseProbe, probe_session_work_lease, probe_turn_lease,
-    };
+    use aios_kernel::flock::{TurnLeaseProbe, probe_session_work_lease, probe_turn_lease};
 
     let local = state
         .active_turns
@@ -328,11 +326,9 @@ mod tests {
             .lock()
             .expect("active turns")
             .insert("alpha".into(), 123);
-        let lease = aios_kernel::flock::TurnLease::acquire(
-            &store.session_history_file("bravo"),
-            "bravo",
-        )
-        .expect("remote lease");
+        let lease =
+            aios_kernel::flock::TurnLease::acquire(&store.session_history_file("bravo"), "bravo")
+                .expect("remote lease");
         let slot = std::sync::Arc::new(std::sync::Mutex::new(ConfirmSlot {
             pending: Some(PendingConfirm {
                 id: 3,
@@ -1014,7 +1010,10 @@ pub(crate) async fn set_session_title(
 /// Read the session's persisted serve-mode config (`GET /sessions/{id}/config`):
 /// the model/agent/reasoning-effort picks and subagent defaults for this session.
 /// Empty model/agent/effort fields mean no session override; an unmaterialized
-/// session reads as defaults. `output` mirrors the local `/use` state text.
+/// session reads as defaults. `session_model` labels the model recorded by the
+/// session's newest message when no model override is stored, so a session
+/// started outside serve still shows the model it actually used.
+/// `output` mirrors the local `/use` state text.
 pub(crate) async fn get_session_config(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -1028,7 +1027,15 @@ pub(crate) async fn get_session_config(
     }
     let store = SessionStore::new(state.history_file.as_path());
     match store.read_session_serve_config(&id) {
-        Ok(config) => (StatusCode::OK, Json(session_config_response(&config))).into_response(),
+        Ok(config) => {
+            let mut body = session_config_response(&config);
+            if config.model.is_none()
+                && let Some(model) = store.read_session_last_model(&id).unwrap_or_default()
+            {
+                body["session_model"] = serde_json::Value::String(model);
+            }
+            (StatusCode::OK, Json(body)).into_response()
+        }
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": err.to_string()})),

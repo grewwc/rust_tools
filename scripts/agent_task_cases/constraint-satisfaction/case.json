@@ -3,7 +3,7 @@
   "title": "Lexicographic finite-domain constraint solver with validated schemas",
   "category": "logic",
   "difficulty": "very_hard",
-  "timeout_seconds": 600,
+  "timeout_seconds": 1800,
   "verify": {
     "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],
     "timeout_seconds": 180,

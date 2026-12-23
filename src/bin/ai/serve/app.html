@@ -12451,6 +12451,8 @@ function applySessionConfig(cfg, options = {}) {
   set($("omodel"), cfg.model || "");
   set($("oagent"), cfg.agent || "");
   set($("oeffort"), cfg.reasoning_effort || "");
+  const modelSelect = $("omodel");
+  if (modelSelect.dataset) modelSelect.dataset.sessionModel = typeof cfg.session_model === "string" ? cfg.session_model : "";
   syncModelTrigger();
   syncPickTrigger("agent");
   syncPickTrigger("effort");
@@ -12599,8 +12601,10 @@ function syncModelTrigger() {
   const sel = $("omodel"), btn = $("omodelbtn"), label = $("omodelbtnlabel");
   const option = sel.options[sel.selectedIndex];
   const text = option ? option.textContent : "";
+  const sessionModel = (sel.dataset && sel.dataset.sessionModel) || "";
+  const fallback = sessionModel ? "model: default · " + sessionModel : (text || "model: default");
   label.textContent = !sel.options.length ? "model: loading…"
-    : (sel.value ? "model: " + text : (text || "model: default"));
+    : (sel.value ? "model: " + text : fallback);
   btn.disabled = sel.disabled || sel.options.length === 0;
   btn.setAttribute("aria-label", sel.options.length
     ? "model override: " + (sel.value ? text : "default")

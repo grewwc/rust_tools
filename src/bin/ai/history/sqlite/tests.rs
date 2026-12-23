@@ -2472,6 +2472,48 @@ fn read_all_messages_with_models_self_heals_fresh_and_pre_migration_dbs() {
 }
 
 #[test]
+fn read_last_source_model_reports_the_newest_recorded_batch() {
+    let dir = std::env::temp_dir().join(format!(
+        "last_source_model_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.sqlite");
+    // An empty database has no messages table yet: no provenance, no error.
+    drop(Connection::open(&path).unwrap());
+    assert_eq!(read_last_source_model_sqlite(&path).unwrap(), None);
+
+    append_history_sqlite_for_model(&path, vec![msg("user", "first")], Some("first-model"))
+        .unwrap();
+    assert_eq!(
+        read_last_source_model_sqlite(&path).unwrap().as_deref(),
+        Some("first-model")
+    );
+    append_history_sqlite_for_model(
+        &path,
+        vec![msg("assistant", "second")],
+        Some("second-model"),
+    )
+    .unwrap();
+    assert_eq!(
+        read_last_source_model_sqlite(&path).unwrap().as_deref(),
+        Some("second-model")
+    );
+    // A batch without model provenance does not erase the older record.
+    append_history_sqlite_for_model(&path, vec![msg("user", "third")], None).unwrap();
+    assert_eq!(
+        read_last_source_model_sqlite(&path).unwrap().as_deref(),
+        Some("second-model")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn session_origin_reads_first_real_exchange_verbatim_past_synthetic_and_tool_rows() {
     let dir = std::env::temp_dir().join(format!(
         "session_origin_test_{}_{}",

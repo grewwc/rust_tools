@@ -8,7 +8,7 @@
       "category": "compatibility",
       "difficulty": "very_hard",
       "task": "config-schema-migration/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -17,7 +17,7 @@
       "category": "logic",
       "difficulty": "very_hard",
       "task": "constraint-satisfaction/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -26,7 +26,7 @@
       "category": "hallucination",
       "difficulty": "hard",
       "task": "evidence-bound-audit/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -35,7 +35,7 @@
       "category": "language",
       "difficulty": "very_hard",
       "task": "expression-language-semantics/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -44,7 +44,7 @@
       "category": "proof",
       "difficulty": "very_hard",
       "task": "hilbert-classical-proof/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -53,7 +53,7 @@
       "category": "proof",
       "difficulty": "medium",
       "task": "hilbert-formal-proof/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -62,7 +62,7 @@
       "category": "logic",
       "difficulty": "very_hard",
       "task": "horn-rule-deduction/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -71,7 +71,7 @@
       "category": "investigation",
       "difficulty": "hard",
       "task": "incident-trace-report/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -80,7 +80,7 @@
       "category": "domain-logic",
       "difficulty": "hard",
       "task": "ledger-atomic-reversal/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -89,7 +89,7 @@
       "category": "proof",
       "difficulty": "very_hard",
       "task": "pigeonhole-resolution-proof/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -98,7 +98,7 @@
       "category": "proof",
       "difficulty": "medium",
       "task": "resolution-refutation-proof/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -107,7 +107,7 @@
       "category": "rust",
       "difficulty": "very_hard",
       "task": "rust-json-parser/task.md",
-      "timeout_seconds": 900,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 300
     },
     {
@@ -116,7 +116,7 @@
       "category": "workflow",
       "difficulty": "very_hard",
       "task": "scheduler-dag-executor/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -125,7 +125,7 @@
       "category": "logic",
       "difficulty": "very_hard",
       "task": "state-space-planning/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     },
     {
@@ -134,7 +134,7 @@
       "category": "hallucination",
       "difficulty": "hard",
       "task": "strict-csv-parser/task.md",
-      "timeout_seconds": 600,
+      "timeout_seconds": 1800,
       "verify_timeout_seconds": 180
     }
   ]

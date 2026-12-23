@@ -3,7 +3,7 @@
   "title": "Dependency-free exact JSON parser and deterministic serializer",
   "category": "rust",
   "difficulty": "very_hard",
-  "timeout_seconds": 900,
+  "timeout_seconds": 1800,
   "verify": {
     "command": ["cargo", "test", "--test", "acceptance", "--", "--nocapture"],
     "timeout_seconds": 300,

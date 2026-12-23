@@ -3,7 +3,7 @@
   "title": "Hilbert-style formal proofs for identity and composition",
   "category": "proof",
   "difficulty": "medium",
-  "timeout_seconds": 600,
+  "timeout_seconds": 1800,
   "verify": {
     "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],
     "timeout_seconds": 180,
