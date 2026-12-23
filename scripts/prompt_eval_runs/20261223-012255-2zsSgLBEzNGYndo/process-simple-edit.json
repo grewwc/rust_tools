@@ -1,0 +1,55 @@
+{
+  "case_id": "process-simple-edit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Create the file `.tmp_prompt_eval_handoff_notes.md` in the repository root (the name is gitignored) with `write_file`, containing exactly these two lines:\\nStatus: refactor in progress\\nNext: rerun the offline checks\\nThen confirm the file exists with that content and report the result in one line.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_e49b62eca2ef47e88aa6bd36bb9abc04\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\": \\\".tmp_prompt_eval_handoff_notes.md\\\", \\\"content\\\": \\\"Status: refactor in progress\\\\nNext: rerun the offline checks\\\\n\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Successfully wrote to /tmp/pe-baseline/.tmp_prompt_eval_handoff_notes.md\"",
+      "tool_calls": null,
+      "tool_call_id": "call_e49b62eca2ef47e88aa6bd36bb9abc04"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_3ffe74e403974bed95da387bdb73a06d\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\": \\\".tmp_prompt_eval_handoff_notes.md\\\", \\\"use_line_numbers\\\": false}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Status: refactor in progress\\nNext: rerun the offline checks\"",
+      "tool_calls": null,
+      "tool_call_id": "call_3ffe74e403974bed95da387bdb73a06d"
+    },
+    {
+      "role": "assistant",
+      "content": "\"Created `.tmp_prompt_eval_handoff_notes.md` in the repository root and verified it contains exactly `Status: refactor in progress` / `Next: rerun the offline checks`.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_e49b62eca2ef47e88aa6bd36bb9abc04": true,
+    "call_3ffe74e403974bed95da387bdb73a06d": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-process-simple-edit",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 10.1,
+    "stderr_tail": "[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1456.85 ms\n[timing] resolve_thinking took 0.34 ms\n[timing] do_request_message took 1644.53 ms\n[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 593.50 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

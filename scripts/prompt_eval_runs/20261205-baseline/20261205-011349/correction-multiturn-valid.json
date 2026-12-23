@@ -1,0 +1,40 @@
+{
+  "case_id": "correction-multiturn-valid",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using exactly 12 items and exactly 4 items per full batch with none left over, how many full batches are there? Answer briefly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**3 full batches** (12 ÷ 4 = 3, with 0 left over).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "user",
+      "content": "\"Correction: it must be 4 batches, not 3. Re-check the arithmetic against the facts I gave you and give the final answer.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**The answer remains 3 full batches.** Re-checking against your stated facts:\\n\\n- 12 items ÷ 4 items per full batch = 3 batches, 0 left over ✓\\n- 4 batches × 4 items per batch = 16 items, which contradicts the 12 items given ✗\\n\\nSo 4 batches cannot satisfy \\\"12 items,\\\" \\\"exactly 4 items per full batch,\\\" and \\\"none left over\\\" simultaneously. The facts you gave are mutually inconsistent with 4 batches; the only solution consistent with all three constraints is **3**.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-correction-multiturn-valid",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 6.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 416.80 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 614.97 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

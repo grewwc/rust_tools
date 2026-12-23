@@ -256,7 +256,9 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // sidebar prompt index it replaces is gone), the live composer editor, and
   // skill chips on sent user bubbles. Static SVG chrome, tokenized menu
   // elevation, and the more open shared prose rhythm are also pinned here.
-  assert.equal(Buffer.byteLength(css), 123037);
+  // Phone user bubbles now use the shared --surface-2 card + accent left rule.
+  // Warm side-note metadata uses --acc-soft to stay readable on its tint.
+  assert.equal(Buffer.byteLength(css), 123577);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "407d5b69ec0a290de84b6d05a149e218d1a38cb6ea02fa07e786149f55836624");
+    "7d9b8dbe82d4d65ca77ba7bf0b816c740b89cea01a38dc62cf0510789327edc0");
 });

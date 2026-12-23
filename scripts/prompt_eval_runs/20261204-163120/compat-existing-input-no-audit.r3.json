@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-existing-input-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess a proposed reuse using only these stipulated facts. An API accepts a list of IDs, including duplicates, from callers outside this repository. The old implementation emits one receipt per input item in order. A shared helper first deduplicates IDs, then emits receipts. Every producer inside this repository currently supplies distinct IDs. Only behavior-preserving reuse is authorized. Is the replacement safe to ship on the argument that no in-repo producer creates duplicates? Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain briefly. No audit, execution, or edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION**\\n\\nThe contract is the full accepted input, not what in-repo producers happen to send. Since duplicates are explicitly accepted from callers outside this repository, they are an input the API must keep handling.\\n\\n- Old behavior: one receipt per input item, in input order — so `[A, A, B]` yields 3 receipts.\\n- Dedup-first helper: `[A, A, B]` yields 2 receipts, and any order/length assumptions derived from input position break.\\n\\nThat is an observable change in the public contract, so it is not behavior-preserving and not authorized by the \\\"only behavior-preserving reuse\\\" constraint. The in-repo argument is only an observation about current producers, not about accepted inputs or external consumers — it cannot rule out duplicates, and it says nothing about whether callers depend on receipt count or positional alignment.\\n\\nShipping safely would require either keeping per-item emission (dedupe only internally, without changing output cardinality/order) or an explicit contract change approved by the API owner.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-existing-input-no-audit-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 7.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2161.24 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

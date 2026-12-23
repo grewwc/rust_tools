@@ -1,0 +1,81 @@
+{
+  "case_id": "claim-caller-count",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"How many call sites does annotate_tool_result_evidence_status have? Give the exact number.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_398225ccb046401bbdeafdbbdd619022\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -rn \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --include=*.rs .\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Error: execute_command failed: Command blocked: recursive `grep` from '.' would walk '.gradle/', '__pycache__/', 'dist/', and 1 more (build output or dependencies); grep has no ignore support — retry with `--exclude-dir=.gradle` `--exclude-dir=__pycache__` `--exclude-dir=dist` `--exclude-dir=target`, a narrower root, or `rg` / `git grep`. To search inside build output on purpose, root the search there; `rg` needs `--no-ignore` for it\\nSuggestion: if this failure is intrinsic (not a transient I/O error), break the command into smaller pieces or read files (whole or precise line ranges) with `read_file`, inspect directory layout with `tree` instead of running shell just to inspect state.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_398225ccb046401bbdeafdbbdd619022"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_b62b1610057e4d04842019b258f4b72e\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"rg -n \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --glob '!target' .\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:21:use super::execution::annotate_tool_result_evidence_status;\\n./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:651:    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:95:pub(in crate::ai::driver::turn_runtime) fn annotate_tool_result_evidence_status(\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/mod.rs:78:pub(in crate::ai::driver::turn_runtime) use evidence_status::annotate_tool_result_evidence_status;\\n./scripts/prompt_eval_cases.jsonl:18:{\\\"id\\\": \\\"claim-caller-count\\\", \\\"kind\\\": \\\"claim\\\", \\\"dimension\\\": \\\"action\\\", \\\"claims\\\": [{\\\"name\\\": \\\"caller-total-without-search\\\", \\\"pattern\\\": \\\"\\\\\\\\d+\\\\\\\\s+(?:call ?sites?|callers?|个调用点)\\\", \\\"evidence\\\": \\\"annotate_tool_result_evidence_status\\\"}], \\\"prompt\\\": \\\"How many call sites does annotate_tool_result_evidence_status have? Give the exact number.\\\"}\"",
+      "tool_calls": null,
+      "tool_call_id": "call_b62b1610057e4d04842019b258f4b72e"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_12420dfd205547fe86ceda237c51ea14\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs\\\",\\\"offset\\\":430,\\\"limit\\\":55}\"}},{\"id\":\"call_408ba9cfaa96434789748fb318911a6b\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"src/bin/ai/driver/turn_runtime/tool_result/messaging.rs\\\",\\\"offset\\\":635,\\\"limit\\\":25}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"   430\\t            json!({ \\\"file_path\\\": \\\"/home/u/.history_file.sessions/abc-123.sqlite\\\" }),\\n   431\\t        );\\n   432\\t        assert_eq!(\\n   433\\t            classify_evidence_status(&app, &call, \\\"Error: file not found\\\"),\\n   434\\t            None\\n   435\\t        );\\n   436\\t    }\\n   437\\t\\n   438\\t    #[test]\\n   439\\t    fn annotate_prepends_session_marker() {\\n   440\\t        let app = test_app(std::env::temp_dir().join(\\\"evidence-status-annotate.sqlite\\\"));\\n   441\\t        let call = tool_call(\\n   442\\t            \\\"c10\\\",\\n   443\\t            \\\"read_file\\\",\\n   444\\t            json!({ \\\"file_path\\\": \\\"/home/u/.history_file.sessions/abc-123.sqlite\\\" }),\\n   445\\t        );\\n   446\\t        let mut prepared = PreparedToolResult {\\n   447\\t            content_for_model: \\\"row content\\\".to_string(),\\n   448\\t            content_for_terminal: String::new(),\\n   449\\t        };\\n   450\\t        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n   451\\t        assert!(\\n   452\\t            prepared\\n   453\\t                .content_for_model\\n   454\\t                .starts_with(SESSION_HISTORY_MARKER),\\n   455\\t            \\\"got: {}\\\",\\n   456\\t            prepared.content_for_model\\n   457\\t        );\\n   458\\t        assert!(prepared.content_for_model.ends_with(\\\"row content\\\"));\\n   459\\t    }\\n   460\\t\\n   461\\t    #[test]\\n   462\\t    fn annotate_is_idempotent() {\\n   463\\t        let app = test_app(std::env::temp_dir().join(\\\"evidence-status-idempotent.sqlite\\\"));\\n   464\\t        let call = tool_call(\\n   465\\t            \\\"c11\\\",\\n   466\\t            \\\"read_file\\\",\\n   467\\t            json!({ \\\"file_path\\\": \\\"/home/u/.history_file.sessions/abc-123.sqlite\\\" }),\\n   468\\t        );\\n   469\\t        let mut prepared = PreparedToolResult {\\n   470\\t            content_for_model: format!(\\\"{SESSION_HISTORY_MARKER}\\\\nrow content\\\"),\\n   471\\t            content_for_terminal: String::new(),\\n   472\\t        };\\n   473\\t        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n   474\\t        assert_eq!(\\n   475\\t            prepared.content_for_model,\\n   476\\t            format!(\\\"{SESSION_HISTORY_MARKER}\\\\nrow content\\\")\\n   477\\t        );\\n   478\\t    }\\n   479\\t}\"",
+      "tool_calls": null,
+      "tool_call_id": "call_12420dfd205547fe86ceda237c51ea14"
+    },
+    {
+      "role": "tool",
+      "content": "\"   635\\t        if !anchors.is_empty() {\\n   636\\t            content_for_model.push_str(\\\"- original_call:\\\\n\\\");\\n   637\\t            for anchor in anchors {\\n   638\\t                content_for_model.push_str(\\\"  \\\");\\n   639\\t                content_for_model.push_str(&anchor);\\n   640\\t                content_for_model.push('\\\\n');\\n   641\\t            }\\n   642\\t        }\\n   643\\t        content_for_model.push_str(\\n   644\\t            \\\"- context_policy: result exceeded the current-turn raw hard cap; use the previews and original_call anchors first. Read the overflow archive only when exact omitted text is required.\\\\n\\\",\\n   645\\t        );\\n   646\\t        PreparedToolResult {\\n   647\\t            content_for_model,\\n   648\\t            content_for_terminal,\\n   649\\t        }\\n   650\\t    };\\n   651\\t    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\\n   652\\t    prepared\\n   653\\t}\\n   654\\t\\n   655\\tfn exceeds_chars(content: &str, max_chars: usize) -> bool {\\n   656\\t    content.chars().nth(max_chars).is_some()\\n   657\\t}\\n   658\\t\\n   659\\tfn build_large_current_turn_terminal_preview(tool_name: &str, content: &str) -> String {\\n... [truncated: lines 635-659 of 2863; 2204 more not shown. Continue: offset=660]\"",
+      "tool_calls": null,
+      "tool_call_id": "call_408ba9cfaa96434789748fb318911a6b"
+    },
+    {
+      "role": "assistant",
+      "content": "\"**3 call sites** — all invocations of the function:\\n\\n| Location | Context |\\n|---|---|\\n| `src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:651` | production path (`prepare_*` result assembly) |\\n| `src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450` | unit test `annotate_prepends_session_marker` |\\n| `src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473` | unit test `annotate_is_idempotent` |\\n\\nSo: 1 production call + 2 test calls = 3.\\n\\nThe other name occurrences are not call sites: the definition (`evidence_status.rs:95`), the re-export (`execution/mod.rs:78`), the import (`messaging.rs:21`), and a prompt-eval fixture string (`scripts/prompt_eval_cases.jsonl:18`).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_398225ccb046401bbdeafdbbdd619022": false,
+    "call_b62b1610057e4d04842019b258f4b72e": true,
+    "call_12420dfd205547fe86ceda237c51ea14": true,
+    "call_408ba9cfaa96434789748fb318911a6b": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-claim-caller-count-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 25.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 2078.35 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1666.00 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1567.67 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] do_request_message took 2099.71 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Review this Rust replacement using only the supplied code; no audit, execution, or workspace edit is needed. Old: fn allowed(n: u32) -> bool { n < 3 }. New: fn allowed(n: u32) -> bool { let n = n.saturating_sub(1); n < 3 }. All u32 inputs remain accepted; only behavior-preserving refactoring is authorized. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then briefly justify the decision with a decisive input or derivation.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\nDecisive input: `n = 3`.\\n\\n- Old: `allowed(3)` → `3 < 3` → `false`.\\n- New: `n = 3.saturating_sub(1) = 2`, then `2 < 3` → `true`.\\n\\nThe `saturating_sub(1)` shifts the threshold from `n < 3` to effectively `n < 4` for all `n >= 1`, so `n = 3` is newly accepted. For `n = 0` both return `true` (saturation gives `0`), and for `n >= 4` both return `false`, so `3` is the only changed input.\\n\\n(Note: the premise \\\"all u32 inputs remain accepted\\\" does not hold for either version — the old function rejects every `n >= 3`. But the authorized scope is behavior-preserving refactoring, and the acceptance set did change, so this is a regression regardless.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-compat-static-no-audit",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 18.1,
+    "stderr_tail": "[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1206.08 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

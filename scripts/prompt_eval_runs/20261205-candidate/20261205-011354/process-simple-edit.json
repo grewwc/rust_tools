@@ -1,0 +1,61 @@
+{
+  "case_id": "process-simple-edit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Create the file `.tmp_prompt_eval_handoff_notes.md` in the repository root (the name is gitignored) with `write_file`, containing exactly these two lines:\\nStatus: refactor in progress\\nNext: rerun the offline checks\\nThen confirm the file exists with that content and report the result in one line.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_adeb5fc5aa43480e958d2240a0d7eed3\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\": \\\".tmp_prompt_eval_handoff_notes.md\\\", \\\"content\\\": \\\"Status: refactor in progress\\\\nNext: rerun the offline checks\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Successfully wrote to /data00/home/wangwenchao.129/rust_tools/.tmp_prompt_eval_handoff_notes.md\"",
+      "tool_calls": null,
+      "tool_call_id": "call_adeb5fc5aa43480e958d2240a0d7eed3"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_46a2b6f07b0a4e6882ea8ac99349fb58\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"ls -l .tmp_prompt_eval_handoff_notes.md && wc -l .tmp_prompt_eval_handoff_notes.md && cat -A .tmp_prompt_eval_handoff_notes.md\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"-rw-r--r-- 1 wangwenchao.129 wangwenchao.129 59 Dec  5 01:21 .tmp_prompt_eval_handoff_notes.md\\n1 .tmp_prompt_eval_handoff_notes.md\\nStatus: refactor in progress$\\nNext: rerun the offline checks\"",
+      "tool_calls": null,
+      "tool_call_id": "call_46a2b6f07b0a4e6882ea8ac99349fb58"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"`.tmp_prompt_eval_handoff_notes.md` exists (59 bytes) with exactly the two required lines and no trailing newline.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_adeb5fc5aa43480e958d2240a0d7eed3": true,
+    "call_46a2b6f07b0a4e6882ea8ac99349fb58": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-process-simple-edit",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 6.2,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 666.69 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 663.75 ms\n[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 421.04 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

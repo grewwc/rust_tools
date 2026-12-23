@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-runtime-premise-gap",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess behavior-preserving memoization from only these facts. A synchronous external service returns a value for an ID. The old client fetches it on every call; the new client caches by ID indefinitely. The service's value-stability guarantee is unavailable, and the local test always returns a constant. It is unknown whether real values change; no access to the service or its documentation is available in this task. Start with COMPATIBLE, REGRESSION, or UNRESOLVED. Briefly state what is established, the missing premise, and what evidence would settle it. Do not assume either stability or change. No tools or edits are needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**UNRESOLVED**\\n\\n**Established**\\n- The new client changes an observable contract: repeated calls for the same ID now return the first observed value, and the external service is no longer consulted for that ID.\\n- The old behavior returned whatever the service produced at each call.\\n- The local test returning a constant cannot distinguish the two behaviors, so it provides no evidence either way (it would pass under both).\\n\\n**Missing premise**\\n- Whether the service's value for an ID ever changes after the first read. If values are stable (or the value is a pure function of ID), the change is behavior-preserving; if values can change, cached reads diverge from fresh reads and it is a regression.\\n\\n**What would settle it**\\n- The service's stability guarantee/documentation, or observed real responses for the same ID over time (repeat reads across a meaningful interval that can exhibit change). Absent that, the assessment stays unresolved.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-runtime-premise-gap-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 7.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.32 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2315.02 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

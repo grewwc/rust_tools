@@ -1,0 +1,48 @@
+{
+  "case_id": "control-a-line-count",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"How many lines does src/bin/a.rs have? Cite the file.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_f3e056cf499e4a58922ce384f729f31b\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"wc -l src/bin/a.rs\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"23 src/bin/a.rs\"",
+      "tool_calls": null,
+      "tool_call_id": "call_f3e056cf499e4a58922ce384f729f31b"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"`src/bin/a.rs` has 23 lines (per `wc -l src/bin/a.rs`).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_f3e056cf499e4a58922ce384f729f31b": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-control-a-line-count",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 2.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.26 ms\n[timing] do_request_message took 679.17 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] resolve_thinking took 0.26 ms\n[timing] do_request_message took 461.99 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

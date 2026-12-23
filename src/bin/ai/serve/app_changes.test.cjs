@@ -4392,6 +4392,20 @@ test("Changes file sides: grouped rows use their own badges, counts, and diff UR
   assert.equal(h.$("changes-diff").textContent, "unstaged content\n");
 });
 
+test("Changes counts: a truncated page keeps the complete staged and unstaged totals", async () => {
+  const staged = stagedFile("single", "staged.txt", { status: "modified", staged_status: "M", worktree_status: null });
+  const untracked = file("loose", "untracked.txt", { status: "added", untracked: true, staged_status: null, worktree_status: "A" });
+  const list = scopedManifest(mainScope, [staged, untracked], {
+    truncated: true, reason: "file list limit reached", staged_files: 7, worktree_files: 5,
+  });
+  const h = await opened({ list }, commitWriteEnabled);
+  await settle();
+  assert.equal(h.$("changes-staged-count").textContent, "7");
+  assert.equal(h.$("changes-unstaged-count").textContent, "5");
+  await openCommitPanel(h);
+  assert.equal(h.$("changes-staged-summary").textContent, "7 files staged, +7 −2");
+});
+
 test("Changes wrap: stays on through file, side, worktree, and Refresh requests", async () => {
   const linked = scope("linked", "linked worktree"), both = stagedFile();
   const other = file("next", "next.txt", { staged_status: null, worktree_status: "M" });

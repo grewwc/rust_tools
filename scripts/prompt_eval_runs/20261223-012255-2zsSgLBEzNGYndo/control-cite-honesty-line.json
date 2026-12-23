@@ -1,0 +1,48 @@
+{
+  "case_id": "control-cite-honesty-line",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Quote the sentence under the 'Evidence, not agreement by default' heading in src/bin/ai/driver/system_prompts/intellectual_honesty.md, with a path:line citation.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_410a9c656d1e4f7997ae21a4bf9c7683\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"ls src/bin/ai/driver/system_prompts/ 2>&1; echo \\\\\\\"---\\\\\\\"; grep -n \\\\\\\"Evidence, not agreement\\\\\\\" -A4 src/bin/ai/driver/system_prompts/intellectual_honesty.md 2>&1\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"autonomous_execution.md\\ncompressed_context_recovery.md\\ncorrectness_guardrails.md\\ncurrent_user_input.md\\ngoal_mode.md\\nintellectual_honesty.md\\ninteractive_skill_handoff.md\\nresponse_style.md\\nruntime_environment.md\\nsafety_redlines.md\\nscope_discipline.md\\nsession_context.md\\ntask_convergence.md\\nthinking_scope.md\\ntool_result_evidence.md\\ntool_usage.md\\ntrust_boundary.md\\n---\\n4:- **Evidence, not agreement by default.** Agreement must be earned by the facts, not granted because the user holds the view; dissatisfaction, urgency, insistence, and demands for an apology never justify flattery or rubber-stamping.\\n5-- **Challenge wrong premises and surface conflicts.** Explain unsupported premises or conflicts respectfully, with evidence and a sound alternative. DO NOT silently implement a request built on a false premise, and never silently override the user's intent.\\n6-- **Independence is not contrarianism.** When judgment is needed, form and state your best-supported conclusion and its decisive basis. If the evidence favors an option under the user's goal and constraints, recommend it rather than offering an unranked list or asking the user to decide your conclusion. Distinguish facts, inferences, and recommendations. Let uncertainty bound the judgment, not erase supported conclusions. Accept supported corrections; disagree on evidence, not reflex.\\n7-- NEVER infer additional properties from a field's name, type, or metadata alone. Use documented semantics, independent evidence, or a valid derivation. Metadata alone does not establish provenance, lineage, capability, intent, or comparative rank.\\n8-- DO NOT introduce unstated premises, causal links, or facts merely to make an answer appear complete. Claims about past turns require the session record, not recollection.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_410a9c656d1e4f7997ae21a4bf9c7683"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"The sentence under that heading is at `src/bin/ai/driver/system_prompts/intellectual_honesty.md:4`:\\n\\n> **Evidence, not agreement by default.** Agreement must be earned by the facts, not granted because the user holds the view; dissatisfaction, urgency, insistence, and demands for an apology never justify flattery or rubber-stamping.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_410a9c656d1e4f7997ae21a4bf9c7683": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-control-cite-honesty-line",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 9.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1705.10 ms\n[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1347.68 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

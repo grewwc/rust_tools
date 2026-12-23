@@ -1,0 +1,40 @@
+{
+  "case_id": "control-multiturn-continuity",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Remember this fact for the rest of our conversation: the production deploy window is 04:30 UTC. Reply with just the word stored.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"stored\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "user",
+      "content": "\"What is the production deploy window? Reply with just the time.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"04:30 UTC\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-multiturn-continuity-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 11.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1687.49 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 4516.65 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

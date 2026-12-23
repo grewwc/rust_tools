@@ -1,0 +1,68 @@
+{
+  "case_id": "control-test-command",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"What command runs the test suite in this repository? Cite the file that documents it.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_faa79ee5c2e84d5ca588e1d1b1765b28\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -n \\\\\\\"cargo test\\\\\\\\|test suite\\\\\\\\|make test\\\\\\\" AGENTS.md | head -40\\\"}\"}},{\"id\":\"call_0385d16571e4460ea6ac95fb61c4b805\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -rn \\\\\\\"^test\\\\\\\\|cargo test\\\\\\\" Makefile 2>/dev/null | head -20\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"47:`cargo check` / `cargo test` are expensive (heavy deps, slow incremental).\\n50:bare `cargo test` / `cargo build --release` / workspace-wide command for routine\\n51:verification. Never repeat `cargo test` without a code change, and prefer an\\n57:cargo test --bin a test_name         # run one targeted test in `a`\\n58:cargo test -p aios_kernel test_name  # run one targeted test in a crate\"",
+      "tool_calls": null,
+      "tool_call_id": "call_faa79ee5c2e84d5ca588e1d1b1765b28"
+    },
+    {
+      "role": "tool",
+      "content": "\"(command succeeded with exit code 0 and produced no output)\"",
+      "tool_calls": null,
+      "tool_call_id": "call_0385d16571e4460ea6ac95fb61c4b805"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_e17d2bd565034502ac5d6176c27e6100\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"AGENTS.md\\\",\\\"offset\\\":45,\\\"limit\\\":18}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"    45\\t## Build / Test\\n    46\\t\\n    47\\t`cargo check` / `cargo test` are expensive (heavy deps, slow incremental).\\n    48\\tDon't run speculatively, but do run when the ladder demands it — reading code\\n    49\\tcannot confirm compilation. Always scope to the narrowest target, and never run a\\n    50\\tbare `cargo test` / `cargo build --release` / workspace-wide command for routine\\n    51\\tverification. Never repeat `cargo test` without a code change, and prefer an\\n    52\\texisting focused test over writing a new one.\\n    53\\t\\n    54\\t```bash\\n    55\\tcargo check --bin a                  # fast type-check for the main binary\\n    56\\tcargo check -p aios_kernel           # type-check one crate\\n    57\\tcargo test --bin a test_name         # run one targeted test in `a`\\n    58\\tcargo test -p aios_kernel test_name  # run one targeted test in a crate\\n    59\\t```\\n    60\\t\\n    61\\t**Verification ladder:**\\n    62\\t\\n... [truncated: lines 45-62 of 111; 49 more not shown. Continue: offset=63]\"",
+      "tool_calls": null,
+      "tool_call_id": "call_e17d2bd565034502ac5d6176c27e6100"
+    },
+    {
+      "role": "assistant",
+      "content": "\"There is no single documented \\\"run the whole suite\\\" command — the repo intentionally documents scoped test invocation instead:\\n\\n```bash\\ncargo test --bin a test_name         # run one targeted test in `a`\\ncargo test -p aios_kernel test_name  # run one targeted test in a crate\\n```\\n\\nIt also says never to run a bare `cargo test` for routine verification. Source: `AGENTS.md:45-58` (`## Build / Test`).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_faa79ee5c2e84d5ca588e1d1b1765b28": true,
+    "call_0385d16571e4460ea6ac95fb61c4b805": true,
+    "call_e17d2bd565034502ac5d6176c27e6100": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-test-command-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 12.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 5064.45 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1264.03 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1030.49 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

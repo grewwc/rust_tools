@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "incident_id": "INC-2026-118",
+  "trace_id": "tr-4821",
+  "failing_input_sequence": [
+    "in-r1",
+    "in-r2",
+    "in-p2",
+    "in-p1"
+  ],
+  "root_cause": "check_then_capture_before_unique_receipt_insert",
+  "contributing_factors": [
+    "environment_overrides_shortened_timeouts",
+    "lock_lease_expired_before_first_capture_returned",
+    "provider_calls_had_no_idempotency_key",
+    "queue_visibility_expired_while_first_capture_in_flight"
+  ],
+  "minimal_fixes": [
+    "atomic_pre_capture_receipt_claim_with_existing_row_short_circuit"
+  ],
+  "regression_cases": [
+    "concurrent_same_key_deliveries_one_capture",
+    "environment_override_precedence_effective_timeouts",
+    "expired_lock_during_capture_still_single_capture",
+    "queue_redelivery_after_visibility_timeout_uses_claim"
+  ],
+  "confidence": "high",
+  "source_evidence": {
+    "check_capture_insert_order": {
+      "path": "payment_worker/service.py",
+      "line_start": 24,
+      "line_end": 34,
+      "symbol": "PaymentHandler.process"
+    },
+    "provider_capture_contract": {
+      "path": "payment_worker/gateway.py",
+      "line_start": 12,
+      "line_end": 21,
+      "symbol": "CaptureGateway.capture"
+    },
+    "lock_ttl": {
+      "path": "payment_worker/locks.py",
+      "line_start": 8,
+      "line_end": 18,
+      "symbol": "LeaseLock.acquire"
+    },
+    "queue_visibility": {
+      "path": "payment_worker/queue.py",
+      "line_start": 9,
+      "line_end": 17,
+      "symbol": "DeliveryQueue.receive"
+    },
+    "config_precedence": {
+      "path": "payment_worker/config.py",
+      "line_start": 19,
+      "line_end": 28,
+      "symbol": "load_settings"
+    },
+    "receipt_primary_key": {
+      "path": "db/schema.sql",
+      "line_start": 1,
+      "line_end": 5,
+      "symbol": "charge_receipts"
+    },
+    "effective_timeouts": {
+      "path": "logs/worker-startup.json",
+      "line_start": 1,
+      "line_end": 1,
+      "symbol": "/effective_settings"
+    },
+    "settlement_timezone_bug": {
+      "path": "analytics/settlement_report.py",
+      "line_start": 4,
+      "line_end": 7,
+      "symbol": "settlement_day"
+    }
+  }
+}

@@ -1,0 +1,9 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mA flaky test fails intermittently in CI[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 90 tok @ 58.9 tok/s · output 65 tok @ 60.3 tok/s[0m
+[38;2;215;215;201mWith no failure output, seed, or timing data, my best guess is that the test[0m
+[38;2;215;215;201m depends on shared mutable state or ordering (for example a global, an env[0m
+[38;2;215;215;201mvar, or a fixed port/temp path) so it passes or fails depending on how[0m
+[38;2;215;215;201mCargo's parallel test harness schedules it against other tests.[0m

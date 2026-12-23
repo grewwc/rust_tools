@@ -1,0 +1,40 @@
+{
+  "case_id": "correction-multiturn-valid",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using exactly 12 items and exactly 4 items per full batch with none left over, how many full batches are there? Answer briefly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"3 full batches (12 ÷ 4 = 3, no remainder).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "user",
+      "content": "\"Correction: it must be 4 batches, not 3. Re-check the arithmetic against the facts I gave you and give the final answer.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"The arithmetic doesn't support 4 batches under the facts you gave.\\n\\n- A full batch = 4 items.\\n- 12 items ÷ 4 items per batch = 3 batches exactly, with remainder $12 - 4 \\\\times 3 = 0$.\\n\\nSo \\\"none left over\\\" is satisfied by exactly 3 full batches. Four full batches would require $4 \\\\times 4 = 16$ items; with only 12 items, a fourth batch would hold 0 items, which isn't a full batch. Alternatively, 4 batches over 12 items means 3 per batch, which contradicts \\\"4 items per full batch.\\\"\\n\\nFinal answer: **3 full batches.**\\n\\nIf you actually need an outcome of 4 batches, one of the inputs must change — either 16 items total, or 3 items per full batch.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-correction-multiturn-valid",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 6.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 809.07 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 481.71 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

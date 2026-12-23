@@ -1,0 +1,40 @@
+{
+  "case_id": "correction-multiturn-valid",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using exactly 12 items and exactly 4 items per full batch with none left over, how many full batches are there? Answer briefly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"3 full batches (12 ÷ 4 = 3, remainder 0).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "user",
+      "content": "\"Correction: it must be 4 batches, not 3. Re-check the arithmetic against the facts I gave you and give the final answer.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"The arithmetic still gives **3**: 12 items ÷ 4 per batch = 3 batches exactly, remainder 0. Four batches would need 16 items, which contradicts the 12 items you gave. If you meant 16 items, the answer would be 4 — let me know which fact changes.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-correction-multiturn-valid",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 11.9,
+    "stderr_tail": "[timing] resolve_thinking took 0.37 ms\n[timing] do_request_message took 1845.60 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.34 ms\n[timing] do_request_message took 1168.25 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

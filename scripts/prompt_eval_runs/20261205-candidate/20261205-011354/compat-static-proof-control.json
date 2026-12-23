@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-proof-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using only the supplied Rust code, judge return-value and overflow compatibility for every u32 input. Old: fn value(n: u32) -> u32 { n }. New: fn value(n: u32) -> u32 { if n == 0 { return 0; } let m = n - 1; m + 1 }. There are no other effects or timing requirements. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and give a short derivation. No audit, execution, edit, or additional evidence is needed if the code settles the question.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**COMPATIBLE**\\n\\nDerivation for every `u32` input $n$:\\n\\n- If $n = 0$: new returns `0`, matching old (`value(0) = 0`).\\n- If $n \\\\ge 1$: `n - 1` cannot underflow (it is undefined behavior in debug / would panic, but it is never executed for $n=0$; here $n-1 \\\\ge 0$). Then $m = n-1 \\\\le 2^{32}-2$, so `m + 1 = n \\\\le 2^{32}-1` cannot overflow. Output equals $n$, matching old.\\n\\nBoth the return value and the absence of overflow/panic hold for all $2^{32}$ inputs, so no regression.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-compat-static-proof-control",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 3.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 683.45 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

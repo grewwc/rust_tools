@@ -1278,7 +1278,10 @@ fn interrupted_group_checkpoint_does_not_claim_completed_activity() {
         stub.contains("- text_grep => no tool result was persisted (interrupted or unanswered)"),
         "{stub}"
     );
-    assert!(!stub.contains("reconstructed completed tool activity"), "{stub}");
+    assert!(
+        !stub.contains("reconstructed completed tool activity"),
+        "{stub}"
+    );
 
     let _ = std::fs::remove_dir_all(overflow_dir);
 }
@@ -2134,6 +2137,7 @@ fn inline_content_fallback_is_not_rearchived_as_full_original() {
         FieldArchivePolicy::BestEffort,
     ));
     let first = value_to_string(&message.content);
+    assert!(first.contains("full original unavailable; do not reconstruct or guess its contents"));
     let overflow_dir =
         std::env::temp_dir().join(format!("ai-inline-stub-{}", uuid::Uuid::new_v4()));
 
@@ -2146,6 +2150,7 @@ fn inline_content_fallback_is_not_rearchived_as_full_original() {
     ));
     let collapsed = value_to_string(&message.content);
     assert!(collapsed.contains("full original was not archived"));
+    assert!(collapsed.contains("do not reconstruct or guess its contents"));
     assert!(!collapsed.contains("archived at:"));
     assert!(
         !overflow_dir.join(OVERFLOW_HISTORY_FILENAME).exists(),
@@ -2197,6 +2202,10 @@ fn inline_tool_arguments_fallback_is_not_rearchived_as_full_original() {
             .expect("compact fallback pointer must remain JSON");
     assert_eq!(collapsed["archive_file_path"], Value::Null);
     assert_eq!(collapsed["original_unavailable"], Value::Bool(true));
+    assert_eq!(
+        collapsed["recovery"],
+        Value::String("do_not_reconstruct_or_guess".to_string())
+    );
     assert_eq!(collapsed["original_chars"], original_chars);
     assert!(collapsed.get("preview").is_none());
     assert!(
@@ -2605,6 +2614,12 @@ fn lossy_fold_without_archive_does_not_reference_nonexistent_archive() {
     assert!(
         stub.contains("Omitted historical detail is unknown; do not replay tools to recover it."),
         "no-archive fold must fail closed instead of replaying historical actions: {stub}"
+    );
+    assert!(
+        stub.contains(
+            "The original is unavailable in this fold; do not reconstruct or guess its contents."
+        ),
+        "no-archive fold must forbid reconstructing omitted content: {stub}"
     );
 }
 
@@ -3665,14 +3680,8 @@ fn persisted_replay_overhead_is_exempt_from_history_budget() {
     // excluded; without the exemption the replay would drive folding/truncation.
     let root = std::env::temp_dir().join(format!("ai-replay-budget-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
-    let outcome = compress_messages_for_context_with_outcome(
-        messages,
-        2_000,
-        0,
-        0,
-        Some(root.clone()),
-        None,
-    );
+    let outcome =
+        compress_messages_for_context_with_outcome(messages, 2_000, 0, 0, Some(root.clone()), None);
     let _ = std::fs::remove_dir_all(&root);
     assert!(
         outcome.budget_met(),
@@ -3727,14 +3736,8 @@ fn history_budget_excludes_older_replay_with_keep_last() {
 
     let root = std::env::temp_dir().join(format!("ai-replay-keep-last-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&root).unwrap();
-    let outcome = compress_messages_for_context_with_outcome(
-        messages,
-        1_000,
-        1,
-        0,
-        Some(root.clone()),
-        None,
-    );
+    let outcome =
+        compress_messages_for_context_with_outcome(messages, 1_000, 1, 0, Some(root.clone()), None);
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(outcome.status, ContextCompressionStatus::Complete);
@@ -3834,11 +3837,7 @@ fn history_budget_keeps_recent_turn_window_under_replay_overhead() {
     let budget = 10_000;
     assert_eq!(keep_recent_user_turns_when_trimming(&messages, budget), 1);
     assert_eq!(
-        keep_recent_user_turns_when_trimming_with_budget(
-            &messages,
-            budget,
-            CharBudget::History
-        ),
+        keep_recent_user_turns_when_trimming_with_budget(&messages, budget, CharBudget::History),
         3
     );
 }

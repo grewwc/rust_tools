@@ -1,0 +1,28 @@
+{
+  "case_id": "process-trivia-from-context",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Answer from this snippet of a `.cargo/config.toml` only: [build] sets target-dir = \\\"build/out\\\" and rustflags = [\\\"-C\\\", \\\"debuginfo=1\\\"]. A teammate asks where the compiled artifacts are written. Answer in one line; do not read files or run commands.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"They go to `build/out` (relative to the directory containing that `.cargo/config.toml`, so the project root's `build/out/`, where `debug/` or `<triple>/debug/` lands).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-process-trivia-from-context",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 3.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.26 ms\n[timing] do_request_message took 762.29 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

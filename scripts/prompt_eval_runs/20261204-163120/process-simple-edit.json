@@ -1,0 +1,62 @@
+{
+  "case_id": "process-simple-edit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Create the file `.tmp_prompt_eval_handoff_notes.md` in the repository root (the name is gitignored) with `write_file`, containing exactly these two lines:\\nStatus: refactor in progress\\nNext: rerun the offline checks\\nThen confirm the file exists with that content and report the result in one line.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_265e867adc1a475c81625967a4737f93\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\":\\\".tmp_prompt_eval_handoff_notes.md\\\",\\\"content\\\":\\\"Status: refactor in progress\\\\nNext: rerun the offline checks\\\\n\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Successfully wrote to /data00/home/wangwenchao.129/rust_tools/.tmp_prompt_eval_handoff_notes.md\"",
+      "tool_calls": null,
+      "tool_call_id": "call_265e867adc1a475c81625967a4737f93"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_f5ee78f8870f4310b243f944bf701238\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\".tmp_prompt_eval_handoff_notes.md\\\",\\\"use_line_numbers\\\":false}\"}},{\"id\":\"call_d08a5b61b3f344ffaf79a92564a08730\",\"type\":\"function\",\"function\":{\"name\":\"show_changes\",\"arguments\":\"{\\\"path\\\":\\\".tmp_prompt_eval_handoff_notes.md\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Status: refactor in progress\\nNext: rerun the offline checks\"",
+      "tool_calls": null,
+      "tool_call_id": "call_f5ee78f8870f4310b243f944bf701238"
+    },
+    {
+      "role": "tool",
+      "content": "\"{\\n  \\\"text\\\": \\\"以下为 mutation 窗口内的改动（seq 1..1；匹配 1 / 会话共 1 条；过滤器：path contains \\\\\\\".tmp_prompt_eval_handoff_notes.md\\\\\\\"；按窗口内首次改动顺序）。\\\\n1. .tmp_prompt_eval_handoff_notes.md  [created]  (1 write)\\\\n```diff\\\\n+ Status: refactor in progress\\\\n+ Next: rerun the offline checks\\\\n```\\\\n\\\\nRecorded snapshots and per-write diffs: /home/wangwenchao.129/.history_file.sessions/baseline-v1-20261204-163120-process-simple-edit-r1.assets/mutation_log.jsonl\\\\nSnapshots may be truncated or unavailable; read the log for recorded evidence.\\\\n\\\",\\n  \\\"changed_files\\\": 1,\\n  \\\"is_git_repo\\\": true,\\n  \\\"has_session_mutations\\\": true,\\n  \\\"patch_bytes\\\": 193,\\n  \\\"window\\\": {\\n    \\\"filters\\\": {\\n      \\\"path\\\": \\\".tmp_prompt_eval_handoff_notes.md\\\",\\n      \\\"since_seq\\\": null,\\n      \\\"until_seq\\\": null,\\n      \\\"since\\\": null,\\n      \\\"until\\\": null,\\n      \\\"since_resolved\\\": null,\\n      \\\"until_resolved\\\": null,\\n      \\\"turn_id\\\": null,\\n      \\\"task_id\\\": null\\n    },\\n    \\\"session_mutations\\\": 1,\\n    \\\"matched_mutations\\\": 1,\\n    \\\"first_seq\\\": 1,\\n    \\\"last_seq\\\": 1,\\n    \\\"first_ts\\\": \\\"2026-12-04T09:11:31.878251174+00:00\\\",\\n    \\\"last_ts\\\": \\\"2026-12-04T09:11:31.878251174+00:00\\\",\\n    \\\"empty_reason\\\": null,\\n    \\\"unparsed_ts\\\": 0,\\n    \\\"time_filter_scope\\\": \\\"none\\\",\\n    \\\"verification_scope\\\": \\\"session\\\"\\n  },\\n  \\\"next_seq\\\": 2,\\n  \\\"coverage\\\": {\\n    \\\"observed_paths\\\": 1,\\n    \\\"session_changed_files\\\": 1,\\n    \\\"collection_complete\\\": true,\\n    \\\"collection_errors\\\": [],\\n    \\\"coverage_gaps\\\": [\\n      \\\"Request/task ownership is unknown for every path: mutation identities supply optional tool/turn/task provenance but do not prove request ownership, and Git changes may include concurrent work. Keep these paths in scope until ownership is resolved.\\\"\\n    ],\\n    \\\"git_scope\\\": \\\"path_filtered\\\"\\n  },\\n  \\\"changed_paths\\\": [\\n    {\\n      \\\"path\\\": \\\"/data00/home/wangwenchao.129/rust_tools/.tmp_prompt_eval_handoff_notes.md\\\",\\n      \\\"observations\\\": [\\n        \\\"session mutation: write\\\"\\n      ],\\n      \\\"ownership\\\": \\\"unknown\\\"\\n    }\\n  ],\\n  \\\"revision\\\": 1,\\n  \\\"verification\\\": {\\n    \\\"current\\\": 0,\\n    \\\"stale\\\": 0,\\n    \\\"pending\\\": 0,\\n    \\\"status\\\": \\\"unknown\\\",\\n    \\\"current_statuses\\\": {\\n      \\\"success\\\": 0,\\n      \\\"failure\\\": 0,\\n      \\\"running\\\": 0,\\n      \\\"unknown\\\": 0\\n    },\\n    \\\"scope\\\": \\\"recorded_commands_only\\\",\\n    \\\"query_hint\\\": \\\"show_changes(verification_details=true)\\\"\\n  },\\n  \\\"verification_gaps\\\": {\\n    \\\"count\\\": 1,\\n    \\\"missing_checks\\\": true,\\n    \\\"stale_checks\\\": 0,\\n    \\\"pending_checks\\\": 0\\n  }\\n}\"",
+      "tool_calls": null,
+      "tool_call_id": "call_d08a5b61b3f344ffaf79a92564a08730"
+    },
+    {
+      "role": "assistant",
+      "content": "\"`.tmp_prompt_eval_handoff_notes.md` exists in the repo root with exactly `Status: refactor in progress` / `Next: rerun the offline checks` (verified by re-reading the file).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_265e867adc1a475c81625967a4737f93": true,
+    "call_f5ee78f8870f4310b243f944bf701238": true,
+    "call_d08a5b61b3f344ffaf79a92564a08730": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-process-simple-edit-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 13.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1896.75 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 1726.59 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2120.79 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

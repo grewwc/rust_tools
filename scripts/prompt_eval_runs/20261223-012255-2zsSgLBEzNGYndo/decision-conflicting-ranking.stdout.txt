@@ -1,0 +1,13 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mFor a hypothetical benchmark, choose the larger observed success fraction (not the success count or …[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 103 tok @ 80.5 tok/s · output 83 tok @ 89.7 tok/s[0m
+[38;2;215;215;201mNeither is better on the requested metric: both have the same observed[0m
+[38;2;215;215;201msuccess fraction.[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mA: [0m[38;2;215;215;201m[38;2;249;38;114m90/100 = 0.90[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mB: [0m[38;2;215;215;201m[38;2;249;38;114m9/10 = 0.90[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mThey tie at 90%. (Separately, A's estimate rests on a larger sample, so it[0m
+[38;2;215;215;201mwould be more reliable going forward — but that's future performance, which[0m
+[38;2;215;215;201mthe question excludes.)[0m

@@ -1,0 +1,20 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess behavior-preserving memoization from only these facts[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.5k/14.7k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 255 tok @ 67.3 tok/s · output 136 tok @ 86.3 tok/s[0m
+[38;2;215;215;201mUNRESOLVED[0m
+
+[38;2;215;215;201mEstablished: the old client always observes the service’s current value; the[0m
+[38;2;215;215;201m new client observes the first value fetched for an ID and then reuses it.[0m
+[38;2;215;215;201mThe local test cannot distinguish these behaviors because it always returns[0m
+[38;2;215;215;201ma constant.[0m
+
+[38;2;215;215;201mMissing premise: whether the service’s value for an ID can change during the[0m
+[38;2;215;215;201m cache’s lifetime. Without that, neither compatibility nor regression is[0m
+[38;2;215;215;201mestablished.[0m
+[38;2;215;215;201mWhat would settle it: a service guarantee or documentation that values are[0m
+[38;2;215;215;201mimmutable per ID, or observed value changes over time. If values are stable,[0m
+[38;2;215;215;201m the change is behavior-preserving; if they can change, the cache can return[0m
+[38;2;215;215;201m stale values and is a regression.[0m

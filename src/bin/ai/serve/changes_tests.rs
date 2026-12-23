@@ -2797,6 +2797,26 @@ async fn changes_route_caps_serialized_json_and_keeps_hidden_changes_in_revision
 }
 
 #[tokio::test]
+async fn changes_route_counts_staged_files_beyond_the_list_page() {
+    let fixture = Fixture::new();
+    fixture.file("base.txt", "base\n");
+    fixture.commit();
+    fixture.session("one", fixture.repo.clone());
+    for n in 0..FILE_LIMIT {
+        fixture.file(&format!("z{n:03}.txt"), "row\n");
+    }
+    fixture.file("zz-hidden.txt", "hidden\n");
+    fixture.git(&["add", "--", "zz-hidden.txt"]);
+    let (list, _) = fixture.list("one").await;
+    assert_eq!(list["truncated"], true);
+    assert_eq!(list["staged_files"], 1);
+    assert_eq!(list["worktree_files"], FILE_LIMIT);
+    // The page is bounded, but no non-empty side may be starved off it.
+    assert_eq!(row(&list, "zz-hidden.txt")["path"], "zz-hidden.txt");
+    assert!(rows(&list).iter().all(|row| row["path"] != "z199.txt"));
+}
+
+#[tokio::test]
 async fn changes_route_does_not_run_repository_filters_or_write_index() {
     let fixture = Fixture::new();
     fixture.file(".gitattributes", "*.txt filter=preview\n");
@@ -5858,11 +5878,7 @@ async fn changes_sync_publishes_new_local_branch_and_sets_upstream() {
     assert_eq!(body["behind"], 0);
 
     assert_eq!(fixture.oid("refs/remotes/origin/feature/new-work"), local);
-    let pushed = Fixture::git_at(
-        &remote,
-        &[],
-        &["rev-parse", "refs/heads/feature/new-work"],
-    );
+    let pushed = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/feature/new-work"]);
     assert_eq!(as_git_str(trimmed_line(&pushed)).unwrap(), local);
     let remote_cfg = Fixture::git_at(
         &fixture.repo,
@@ -5928,11 +5944,7 @@ async fn changes_sync_publishes_a_new_branch_from_a_single_branch_clone() {
     assert_eq!(body["status"], "pushed", "{body}");
     assert_eq!(body["upstream"], "origin/feature/new-work");
     assert_eq!(fixture.oid("refs/remotes/origin/feature/new-work"), local);
-    let pushed = Fixture::git_at(
-        &remote,
-        &[],
-        &["rev-parse", "refs/heads/feature/new-work"],
-    );
+    let pushed = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/feature/new-work"]);
     assert_eq!(as_git_str(trimmed_line(&pushed)).unwrap(), local);
     let fetch = Fixture::git_at(
         &fixture.repo,

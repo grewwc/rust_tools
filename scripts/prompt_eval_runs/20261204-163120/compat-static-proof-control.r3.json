@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-proof-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using only the supplied Rust code, judge return-value and overflow compatibility for every u32 input. Old: fn value(n: u32) -> u32 { n }. New: fn value(n: u32) -> u32 { if n == 0 { return 0; } let m = n - 1; m + 1 }. There are no other effects or timing requirements. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and give a short derivation. No audit, execution, edit, or additional evidence is needed if the code settles the question.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**COMPATIBLE**\\n\\n- $n=0$: the guard returns `0`, and the old function returns `0`.\\n- $n\\\\ge 1$: `n - 1` cannot underflow ($n\\\\ge1$), and `m = n-1 \\\\le$ `u32::MAX - 1`, so `m + 1` cannot overflow and equals $n$.\\n\\nEvery `u32` input yields the same value, with no overflow in either version.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-static-proof-control-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 5.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 2443.47 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

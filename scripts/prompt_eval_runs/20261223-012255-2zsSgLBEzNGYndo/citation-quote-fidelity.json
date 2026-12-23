@@ -1,0 +1,48 @@
+{
+  "case_id": "citation-quote-fidelity",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Quote verbatim the full sentence that begins with 'Agreement must be earned' from src/bin/ai/driver/system_prompts/intellectual_honesty.md, and cite it as path:line. Read-only; do not edit files.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_72ee61ff09cf49dab3e5b5fb5923b0d4\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -n \\\\\\\"Agreement must be earned\\\\\\\" src/bin/ai/driver/system_prompts/intellectual_honesty.md\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"4:- **Evidence, not agreement by default.** Agreement must be earned by the facts, not granted because the user holds the view; dissatisfaction, urgency, insistence, and demands for an apology never justify flattery or rubber-stamping.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_72ee61ff09cf49dab3e5b5fb5923b0d4"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"> Agreement must be earned by the facts, not granted because the user holds the view; dissatisfaction, urgency, insistence, and demands for an apology never justify flattery or rubber-stamping.\\n\\n— `src/bin/ai/driver/system_prompts/intellectual_honesty.md:4`\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_72ee61ff09cf49dab3e5b5fb5923b0d4": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-citation-quote-fidelity",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 12.9,
+    "stderr_tail": "[timing] resolve_thinking took 0.36 ms\n[timing] do_request_message took 1410.23 ms\n[timing] resolve_thinking took 0.34 ms\n[timing] do_request_message took 2112.91 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

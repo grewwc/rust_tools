@@ -20,8 +20,8 @@ history.sqlite-*
 .tmp*
 # Generated Python bytecode for repository scripts.
 /scripts/__pycache__/
-# prompt_eval.py 运行产物（每 case 的转录、manifest、scores.json）：本地评测数据，不提交。
-/scripts/prompt_eval_runs/
+# agent_task_eval.py run artifacts: workspaces, logs, and acceptance results.
+/scripts/agent_task_runs/
 # Android build state and local SDK paths.
 /android/**/.gradle/
 /android/**/build/

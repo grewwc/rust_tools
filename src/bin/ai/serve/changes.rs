@@ -2623,7 +2623,7 @@ impl Repo {
         &self,
         git: Git,
         scope: &Scope,
-        entries: &'a [Entry],
+        entries: &[&'a Entry],
         side: DiffSide,
         blobs: &FastSet<&[u8]>,
         comparison: Option<&Comparison>,
@@ -4165,11 +4165,7 @@ fn sync_fetch_refspec_coverage(
     Ok((covered && !excluded, excluded))
 }
 
-fn sync_ensure_fetch_refspec(
-    git: Git,
-    directory: &Arc<File>,
-    target: &SyncTarget,
-) -> Result<()> {
+fn sync_ensure_fetch_refspec(git: Git, directory: &Arc<File>, target: &SyncTarget) -> Result<()> {
     let (covered, excluded) = sync_fetch_refspec_coverage(git, directory, target)?;
     if covered {
         return Ok(());
@@ -4215,11 +4211,7 @@ fn sync_ensure_fetch_refspec(
     Ok(())
 }
 
-fn sync_remote_branch_exists(
-    git: Git,
-    directory: &Arc<File>,
-    target: &SyncTarget,
-) -> bool {
+fn sync_remote_branch_exists(git: Git, directory: &Arc<File>, target: &SyncTarget) -> bool {
     if target.remote == "." {
         return false;
     }
@@ -6156,6 +6148,11 @@ struct ListReply {
     #[serde(skip_serializing_if = "Option::is_none")]
     compare: Option<Comparison>,
     files: Vec<FileRow>,
+    /// Entries with staged changes, counted over the whole snapshot so a
+    /// truncated `files` page cannot hide staged work.
+    staged_files: usize,
+    /// Entries with worktree changes, counted over the whole snapshot.
+    worktree_files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     conflict_count: Option<usize>,
     truncated: bool,
@@ -6176,6 +6173,8 @@ impl ListReply {
             revision: format!("{PLAIN_REVISION_PREFIX}{:064x}", 0),
             compare: None,
             files: Vec::new(),
+            staged_files: 0,
+            worktree_files: 0,
             conflict_count: None,
             truncated: true,
             reason: Some(PLAIN_INCOMPLETE),
@@ -6835,6 +6834,16 @@ impl<'a> Snapshot<'a> {
             .iter()
             .take_while(|entry| entry.unmerged)
             .count();
+        let staged_files = self
+            .entries
+            .iter()
+            .filter(|entry| entry.staged_status.is_some())
+            .count();
+        let worktree_files = self
+            .entries
+            .iter()
+            .filter(|entry| entry.worktree_status.is_some())
+            .count();
         let mut list = ListReply {
             source: if self.scope.navigation.is_some() {
                 "git"
@@ -6847,6 +6856,8 @@ impl<'a> Snapshot<'a> {
             revision: self.revision.clone(),
             compare: self.comparison.clone(),
             files: Vec::new(),
+            staged_files,
+            worktree_files,
             conflict_count: (conflict_count > 0).then_some(conflict_count),
             truncated: true,
             reason: Some(LIST_TRUNCATED),
@@ -6858,7 +6869,36 @@ impl<'a> Snapshot<'a> {
         };
         let scan =
             include_directories.then(|| DirectoryScan::read(self.scope, git.deadline, false));
-        let candidates = &self.entries[..self.entries.len().min(FILE_LIMIT)];
+        // A bounded page must still show every non-empty side: hundreds of
+        // staged files must not hide the only unstaged entry.
+        let mut guaranteed = FastSet::default();
+        if self.comparison.is_none() {
+            for index in [
+                self.entries.iter().position(|entry| entry.unmerged),
+                self.entries
+                    .iter()
+                    .position(|entry| entry.staged_status.is_some()),
+                self.entries
+                    .iter()
+                    .position(|entry| entry.worktree_status.is_some()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                guaranteed.insert(index);
+            }
+        }
+        let mut page: Vec<usize> = guaranteed.iter().copied().collect();
+        page.sort_unstable();
+        for index in 0..self.entries.len() {
+            if page.len() >= FILE_LIMIT {
+                break;
+            }
+            if !guaranteed.contains(&index) {
+                page.push(index);
+            }
+        }
+        let candidates: Vec<&Entry> = page.iter().map(|&index| &self.entries[index]).collect();
         let sides: &[DiffSide] = if self.comparison.is_some() {
             &[DiffSide::Compare]
         } else {
@@ -6868,7 +6908,7 @@ impl<'a> Snapshot<'a> {
             .repo
             .available_blobs(
                 git,
-                candidates.iter().flat_map(|entry| {
+                candidates.iter().copied().flat_map(|entry| {
                     sides
                         .iter()
                         .copied()
@@ -6882,7 +6922,7 @@ impl<'a> Snapshot<'a> {
                 .numstats(
                     git,
                     self.scope,
-                    candidates,
+                    &candidates,
                     side,
                     &blobs,
                     self.comparison.as_ref(),
@@ -6899,28 +6939,47 @@ impl<'a> Snapshot<'a> {
         } else {
             DiffSide::Worktree
         });
+        let side_stats = |entry: &Entry| SideStats {
+            staged: staged.get(entry.path.as_path()).copied(),
+            worktree: if self.comparison.is_some() {
+                worktree
+                    .get(entry.path.as_path())
+                    .copied()
+                    .or_else(|| self.comparison_stats(entry, git).ok())
+            } else if entry.untracked && entry.unavailable(DiffSide::Worktree).is_none() {
+                // An untracked file is a diff from /dev/null, not an index entry.
+                self.scope.untracked_stats(entry, git).ok()
+            } else {
+                worktree.get(entry.path.as_path()).copied()
+            },
+        };
         let mut size = wire_size(&list);
-        let mut entries = Vec::new();
-        for entry in candidates {
-            let stats = SideStats {
-                staged: staged.get(entry.path.as_path()).copied(),
-                worktree: if self.comparison.is_some() {
-                    worktree
-                        .get(entry.path.as_path())
-                        .copied()
-                        .or_else(|| self.comparison_stats(entry, git).ok())
-                } else if entry.untracked && entry.unavailable(DiffSide::Worktree).is_none() {
-                    // An untracked file is a diff from /dev/null, not an index entry.
-                    self.scope.untracked_stats(entry, git).ok()
-                } else {
-                    worktree.get(entry.path.as_path()).copied()
-                },
-            };
-            let row = self.row(entry, stats);
-            size += wire_size(&row) + usize::from(!entries.is_empty());
-            if size > LIST_LIMIT {
+        let mut rows: Vec<(usize, &Entry, SideStats, FileRow)> = Vec::new();
+        // Guaranteed rows come first so the byte budget cannot drop them.
+        let mut order: Vec<usize> = guaranteed.iter().copied().collect();
+        order.sort_unstable();
+        order.extend(
+            page.iter()
+                .copied()
+                .filter(|index| !guaranteed.contains(index)),
+        );
+        for index in order {
+            if rows.len() == FILE_LIMIT {
                 break;
             }
+            let entry = &self.entries[index];
+            let stats = side_stats(entry);
+            let row = self.row(entry, stats);
+            let row_size = wire_size(&row) + usize::from(!rows.is_empty());
+            if size + row_size > LIST_LIMIT {
+                break;
+            }
+            size += row_size;
+            rows.push((index, entry, stats, row));
+        }
+        rows.sort_by_key(|(index, ..)| *index);
+        let mut entries = Vec::with_capacity(rows.len());
+        for (_, entry, stats, row) in rows {
             entries.push((entry, stats));
             list.files.push(row);
         }

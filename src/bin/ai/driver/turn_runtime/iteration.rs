@@ -1259,22 +1259,37 @@ fn reclaim_tool_evidence_before_request(app: &App, messages: &mut Vec<Message>) 
 }
 
 /// Absolute cap on the prompt-token size at which lossless evidence reclaim
-/// starts. A pure share of the input allowance scaled with the window: a
-/// 1M-token model only reclaimed past ~500K prompt tokens, so stale tool output
-/// was replayed every round. The cap fixes those large windows, while small
-/// windows still reclaim at half their allowance: the gate is
-/// `min(RECLAIM_PRESSURE_TOKENS, input_allowance / 2)`. Without the relative
-/// term a 128K model would never reach the cap, because its input allowance is
-/// below it. Below the gate, stale results stay in the provider's prompt cache,
-/// which is cheaper than re-prefilling everything after a new stub.
+/// starts for small and medium windows. The relative term still reclaims at
+/// half their input allowance, so a 128K model does not wait for this cap.
 const RECLAIM_PRESSURE_TOKENS: usize = 110_000;
+/// Large windows use 3/8 of their physical window, capped at 400K prompt
+/// tokens. This keeps reclaim below the large-window history budget (about
+/// half the window) without replaying stale tool output until roughly 500K
+/// tokens. The half-allowance term remains a safety bound for tight budgets.
+const LARGE_RECLAIM_WINDOW_TOKENS_NUMERATOR: usize = 3;
+const LARGE_RECLAIM_WINDOW_TOKENS_DENOMINATOR: usize = 8;
+const MAX_LARGE_RECLAIM_PRESSURE_TOKENS: usize = 400_000;
 /// Reclaim rounds per request; each round is itself bounded by the
 /// per-call item/char caps in `llm_prune`.
 const MAX_RECLAIM_ROUNDS_PER_REQUEST: usize = 4;
 
+fn reclaim_pressure_threshold(budget: request::CurrentRequestBudget) -> usize {
+    let allowance_threshold = budget.limits.input_allowance_tokens / 2;
+    if budget.limits.physical_context_tokens >= crate::ai::config::LARGE_CONTEXT_WINDOW_TOKENS {
+        budget
+            .limits
+            .physical_context_tokens
+            .saturating_mul(LARGE_RECLAIM_WINDOW_TOKENS_NUMERATOR)
+            .saturating_div(LARGE_RECLAIM_WINDOW_TOKENS_DENOMINATOR)
+            .min(MAX_LARGE_RECLAIM_PRESSURE_TOKENS)
+            .min(allowance_threshold)
+    } else {
+        RECLAIM_PRESSURE_TOKENS.min(allowance_threshold)
+    }
+}
+
 fn under_reclaim_pressure(budget: request::CurrentRequestBudget) -> bool {
-    let threshold = RECLAIM_PRESSURE_TOKENS.min(budget.limits.input_allowance_tokens / 2);
-    budget.prompt_tokens >= threshold
+    budget.prompt_tokens >= reclaim_pressure_threshold(budget)
 }
 
 /// Reclaim old tool evidence only while the measured request is under token
@@ -1425,11 +1440,7 @@ fn commit_fallback_summary_candidate(
 }
 
 /// Speculative summary savings and insertion only apply to a committed candidate.
-fn fallback_summary_report_flags(
-    effective: bool,
-    inserted: bool,
-    committed: bool,
-) -> (bool, bool) {
+fn fallback_summary_report_flags(effective: bool, inserted: bool, committed: bool) -> (bool, bool) {
     (effective && committed, inserted && committed)
 }
 
@@ -2667,15 +2678,17 @@ mod tests {
 
     #[test]
     fn reclaim_gate_caps_large_windows_and_scales_with_small_allowances() {
-        // The gate is min(absolute cap, half the input allowance): small windows
-        // must still reclaim before their allowance is exhausted, while large
-        // windows stop waiting for a window-sized share.
-        let budget = |prompt_tokens: usize, allowance: usize| -> request::CurrentRequestBudget {
+        // Small and medium windows retain min(110K, half the allowance). Large
+        // windows use min(3/8 of the physical window, 400K, half the allowance).
+        let budget = |prompt_tokens: usize,
+                      allowance: usize,
+                      physical: usize|
+         -> request::CurrentRequestBudget {
             serde_json::from_value(serde_json::json!({
                 "prompt_tokens": prompt_tokens,
                 "source": "normalized_estimate",
                 "limits": {
-                    "physical_context_tokens": 128_000,
+                    "physical_context_tokens": physical,
                     "output_reserve_tokens": 24_000,
                     "safety_margin_tokens": 4_000,
                     "input_allowance_tokens": allowance,
@@ -2686,15 +2699,61 @@ mod tests {
         };
         let cap = super::RECLAIM_PRESSURE_TOKENS;
         // 100K allowance -> half (50K) wins over the 110K cap.
-        assert!(!super::under_reclaim_pressure(budget(49_999, 100_000)));
-        assert!(super::under_reclaim_pressure(budget(50_000, 100_000)));
+        assert!(!super::under_reclaim_pressure(budget(
+            49_999, 100_000, 128_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            50_000, 100_000, 128_000
+        )));
         // 200K allowance -> half (100K) still sits below the cap.
-        assert!(!super::under_reclaim_pressure(budget(99_999, 200_000)));
-        assert!(super::under_reclaim_pressure(budget(100_000, 200_000)));
-        // 1M allowance -> the cap wins, far below the old ~500K share.
-        assert!(!super::under_reclaim_pressure(budget(cap - 1, 1_000_000)));
-        assert!(super::under_reclaim_pressure(budget(cap, 1_000_000)));
-        assert!(super::under_reclaim_pressure(budget(usize::MAX, 1_000_000)));
+        assert!(!super::under_reclaim_pressure(budget(
+            99_999, 200_000, 128_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            100_000, 200_000, 128_000
+        )));
+        // A medium window keeps the old 110K absolute cap.
+        assert!(!super::under_reclaim_pressure(budget(
+            cap - 1,
+            1_000_000,
+            256_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            cap, 1_000_000, 256_000
+        )));
+
+        // A 1M window now reclaims at 375K rather than the old 110K gate.
+        assert!(!super::under_reclaim_pressure(budget(
+            374_999, 1_000_000, 1_000_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            375_000, 1_000_000, 1_000_000
+        )));
+        // The 1,048,576-token window scales to 393,216 tokens.
+        assert!(!super::under_reclaim_pressure(budget(
+            393_215, 1_000_000, 1_048_576
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            393_216, 1_000_000, 1_048_576
+        )));
+        // Very large windows remain bounded, and a tight allowance still wins.
+        assert!(!super::under_reclaim_pressure(budget(
+            399_999, 2_000_000, 2_000_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            400_000, 2_000_000, 2_000_000
+        )));
+        assert!(!super::under_reclaim_pressure(budget(
+            249_999, 500_000, 1_000_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            250_000, 500_000, 1_000_000
+        )));
+        assert!(super::under_reclaim_pressure(budget(
+            usize::MAX,
+            1_000_000,
+            1_000_000
+        )));
     }
 
     #[test]

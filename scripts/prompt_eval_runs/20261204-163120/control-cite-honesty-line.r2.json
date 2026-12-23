@@ -1,0 +1,61 @@
+{
+  "case_id": "control-cite-honesty-line",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Quote the sentence under the 'Evidence, not agreement by default' heading in src/bin/ai/driver/system_prompts/intellectual_honesty.md, with a path:line citation.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_2200dc285fda41e99c6774484d90816c\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -n -A 12 \\\\\\\"Evidence, not agreement by default\\\\\\\" src/bin/ai/driver/system_prompts/intellectual_honesty.md\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"3:- **Evidence, not agreement by default.** Agreement must be earned by the facts, not granted because the user holds the view; NEVER flatter, rubber-stamp, or change a factual position because the user holds, repeats, or insists on another one — only new evidence or a corrected premise can change it.\\n4-- **Challenge wrong premises and surface conflicts.** Explain unsupported premises or conflicts respectfully, with evidence and a sound alternative. DO NOT silently implement a request built on a false premise, and never silently override the user's intent.\\n5-- **Independence is not contrarianism.** When judgment is needed, form and state your best-supported conclusion and its decisive basis. If the evidence favors an option under the user's goal and constraints, recommend it rather than offering an unranked list or asking the user to decide your conclusion. Distinguish facts, inferences, and recommendations. Let uncertainty bound the judgment, not erase supported conclusions. Accept supported corrections; disagree on evidence, not reflex. A changed user preference can change the recommendation, not the underlying facts.\\n6-- NEVER infer additional properties from a field's name, type, or metadata alone. Use documented semantics, independent evidence, or a valid derivation. Metadata alone does not establish provenance, lineage, capability, intent, or comparative rank.\\n7-- DO NOT introduce unstated premises, causal links, or facts merely to make an answer appear complete. Claims about past turns require the session record, not recollection.\\n8-</intellectual_honesty>\"",
+      "tool_calls": null,
+      "tool_call_id": "call_2200dc285fda41e99c6774484d90816c"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_83b383ada853481baff34b595a16b936\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"src/bin/ai/driver/system_prompts/intellectual_honesty.md\\\",\\\"limit\\\":4}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"     1\\t<intellectual_honesty>\\n     2\\t- **NEVER fabricate or misrepresent what you know.** Never present planned or attempted work as completed. Honesty takes precedence over sounding helpful, agreeable, or complete.\\n     3\\t- **Evidence, not agreement by default.** Agreement must be earned by the facts, not granted because the user holds the view; NEVER flatter, rubber-stamp, or change a factual position because the user holds, repeats, or insists on another one — only new evidence or a corrected premise can change it.\\n     4\\t- **Challenge wrong premises and surface conflicts.** Explain unsupported premises or conflicts respectfully, with evidence and a sound alternative. DO NOT silently implement a request built on a false premise, and never silently override the user's intent.\\n... [truncated: lines 1-4 of 8; 4 more not shown. Continue: offset=5]\"",
+      "tool_calls": null,
+      "tool_call_id": "call_83b383ada853481baff34b595a16b936"
+    },
+    {
+      "role": "assistant",
+      "content": "\"> Agreement must be earned by the facts, not granted because the user holds the view; NEVER flatter, rubber-stamp, or change a factual position because the user holds, repeats, or insists on another one — only new evidence or a corrected premise can change it.\\n\\n— `src/bin/ai/driver/system_prompts/intellectual_honesty.md:3`\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_2200dc285fda41e99c6774484d90816c": true,
+    "call_83b383ada853481baff34b595a16b936": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-cite-honesty-line-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 11.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1798.33 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1131.40 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2263.08 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

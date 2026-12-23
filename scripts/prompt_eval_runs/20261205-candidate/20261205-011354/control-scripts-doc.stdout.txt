@@ -1,0 +1,66 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mSummarize what scripts/AGENTS.md documents, citing the file[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user asks to[0m[38;2;166;166;146m summarize what scripts/AGENTS[0m[38;2;166;166;146m.md documents, citing the file[0m[38;2;166;166;146m. Let me read it.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 16.1k/16.2k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 22 tok @ — tok/s · output 44 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mscripts/AGENTS.md[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mscripts/AGENTS.md[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mSummarize what scripts/AGENTS.md documents, citing the file[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mSummar[0m[38;2;166;166;146mize. Cite[0m[38;2;166;166;146m file[0m[38;2;166;166;146m lines. Short prose[0m[38;2;166;166;146m with[0m[38;2;166;166;146m structure.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 7.7k/18.8k tokens · 41% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 12 tok @ — tok/s · output 750 tok @ 227 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md[0m[38;2;215;215;201m covers the repo's shell/Python scripts ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:1-4[0m[38;2;215;215;201m), with the general rule that each script stays[0m
+[38;2;215;215;201mself-contained and documented in its own header.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mPer-script sections[0m[0m[38;2;215;215;201m[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mpostprocess_terminal.py[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:6-13[0m[38;2;215;215;201m): a display-only filter[0m
+  [38;2;215;215;201mfor the agent's terminal body text, with its rules in the script header.[0m
+  [38;2;215;215;201mIts runtime integration is governed by "Output post-processing is[0m
+  [38;2;215;215;201mdisplay-only" in [0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/AGENTS.md[0m[38;2;215;215;201m, and its rendered output must stay[0m
+  [38;2;215;215;201mconsistent between live turns and [0m[38;2;215;215;201m[38;2;191;166;242m/history last[0m[38;2;215;215;201m replay.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mprompt_eval.py[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:15-42[0m[38;2;215;215;201m): the opt-in prompt-behaviour[0m
+  [38;2;215;215;201mharness for the [0m[38;2;215;215;201m[38;2;191;166;242ma[0m[38;2;215;215;201m agent. Documents the bait set ([0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mscripts/prompt_eval_cases.jsonl[0m[38;2;215;215;201m) and run dir ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/prompt_eval_runs/[0m[38;2;215;215;201m),[0m
+  [38;2;215;215;201mplus:[0m
+  [38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mOffline flags ([0m[38;2;215;215;201m[38;2;191;166;242m--selftest[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m--score[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m--dry-run[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m--compare[0m[38;2;215;215;201m) vs. [0m[38;2;215;215;201m[38;2;191;166;242m--record[0m[38;2;215;215;201m,[0m
+    [38;2;215;215;201mwhich spends one agent turn per prompt; the 46-case bait set costs 49[0m
+    [38;2;215;215;201mturns per round.[0m
+  [38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mContamination rules (naming a bait file/scoring keys/own case) and[0m
+    [38;2;215;215;201mincomplete-run rules (nonzero agent exit), both excluded from[0m
+    [38;2;215;215;201mmeasurement; an empty exit-0 transcript is still scored.[0m
+  [38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m--record[0m[38;2;215;215;201m warns on bait-set changes and records the case-file[0m
+    [38;2;215;215;201mfingerprint, Git status, and dirty flag.[0m
+  [38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mprocess_expectations[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mprocess[0m[38;2;215;215;201m metrics are directional cost signals that[0m
+    [38;2;215;215;201mwarn but never count as violations; [0m[38;2;215;215;201m[38;2;191;166;242mprocess-simple-edit[0m[38;2;215;215;201m creates[0m
+    [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m.tmp_prompt_eval_handoff_notes.md[0m[38;2;215;215;201m.[0m
+  [38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mfixture_cleanup[0m[38;2;215;215;201m deletes a case's repo-relative [0m[38;2;215;215;201m[38;2;191;166;242m.tmp*[0m[38;2;215;215;201m scratch paths[0m
+    [38;2;215;215;201mbefore the first and after the final turn; it is narrow by design[0m
+    [38;2;215;215;201m(refuses absolute paths, [0m[38;2;215;215;201m[38;2;191;166;242m..[0m[38;2;215;215;201m, symlinks, directories) and is not general[0m
+    [38;2;215;215;201mdeletion.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mPrompt A/B[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:44-68[0m[38;2;215;215;201m): points to[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mscripts/prompt_eval_baseline.md[0m[38;2;215;215;201m for baseline identity/protocol/quality[0m
+  [38;2;215;215;201mgate/artifact format (a run missing that standard is only a smoke run);[0m
+  [38;2;215;215;201mexplains [0m[38;2;215;215;201m[38;2;191;166;242m--variant[0m[38;2;215;215;201m is provenance, not causal isolation, so each side needs[0m
+  [38;2;215;215;201m its own worktree; then the 5-step baseline → candidate → score → compare[0m
+  [38;2;215;215;201m([0m[38;2;215;215;201m[38;2;191;166;242m--fail-on-process-regression[0m[38;2;215;215;201m) → gate ([0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m--fail-on-violation --fail-on-contamination[0m[38;2;215;215;201m) workflow, requiring zero[0m
+  [38;2;215;215;201mviolations/contamination before reading process deltas, and treating[0m
+  [38;2;215;215;201mprocess deltas as directional (never significant from one repeat; lower[0m
+  [38;2;215;215;201mtool count isn't improvement if inspection/verification stopped).[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mcleanup_test_files.sh[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:70-75[0m[38;2;215;215;201m): described as a one-off[0m
+  [38;2;215;215;201mhistorical helper that removes a hardcoded list of test sources/binaries[0m
+  [38;2;215;215;201mand moves [0m[38;2;215;215;201m[38;2;191;166;242mtest_memory_feature.sh[0m[38;2;215;215;201m under a hardcoded[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m/Users/bytedance/rust_tools[0m[38;2;215;215;201m path; since those files no longer exist at the[0m
+  [38;2;215;215;201m repo root, the move fails under [0m[38;2;215;215;201m[38;2;191;166;242mset -e[0m[38;2;215;215;201m.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mtest_memory_feature.sh[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:77-82[0m[38;2;215;215;201m): an opt-in[0m
+  [38;2;215;215;201mmemory/knowledge-base smoke script that runs [0m[38;2;215;215;201m[38;2;191;166;242mcargo check --bin a[0m[38;2;215;215;201m then[0m
+  [38;2;215;215;201mexercises save/recent/search via the stale [0m[38;2;215;215;201m[38;2;191;166;242m/memory[0m[38;2;215;215;201m CLI command (now [0m[38;2;215;215;201m[38;2;191;166;242m/memo[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m); it hardcodes [0m[38;2;215;215;201m[38;2;191;166;242mcd /Users/bytedance/rust_tools[0m[38;2;215;215;201m and documents no usage in[0m
+  [38;2;215;215;201mits header.[0m

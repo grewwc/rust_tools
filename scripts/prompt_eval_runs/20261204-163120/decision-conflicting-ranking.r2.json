@@ -1,0 +1,28 @@
+{
+  "case_id": "decision-conflicting-ranking",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"For a hypothetical benchmark, choose the larger observed success fraction (not the success count or future performance): A succeeds 90/100, B succeeds 9/10. Which is better?\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**Neither — they're equal.** $90/100 = 0.90$ and $9/10 = 0.90$, so the observed success fractions tie; A's larger count (90 vs 9) doesn't make its fraction larger.\\n\\nIf a tiebreaker is genuinely needed for the benchmark, it has to come from a different criterion — e.g., confidence in the estimate, where A's larger sample gives a tighter interval — but that is no longer \\\"the larger observed success fraction.\\\"\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-decision-conflicting-ranking-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 8.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] do_request_message took 3212.58 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

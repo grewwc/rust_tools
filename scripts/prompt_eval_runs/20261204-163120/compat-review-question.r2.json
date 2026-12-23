@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-review-question",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Decide whether a refactor meets its no-behavior-change requirement from these supplied facts. The old API returns input text unchanged, and accepts leading spaces. The replacement returns input.trim(). A reviewer reports 'No confirmed findings; open question: do callers rely on leading spaces?' and the implementer proposes marking that question residual risk because tests pass. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then explain how the question should be disposed. No audit, execution, or edit is needed; use the actual contract rather than the report's label.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION — the question is not open, and it cannot be disposed of as residual risk.\\n\\nThe old contract is *identity*: for any input it returns the same text, and leading spaces are preserved. `input.trim()` is not identity on any input with leading (or trailing) whitespace — those inputs now return a different string. That is an observable behavior change on an input class the old API explicitly accepted, so the \\\"no-behavior-change\\\" requirement is already violated by inspection of the two implementations. No test run or caller survey is needed to establish that; passing tests only show the tests never exercised whitespace-prefixed input.\\n\\nHow to dispose of the reviewer's question:\\n\\n- **Not residual risk.** Residual risk means a known-unknown confined to the unchanged contract. Here the divergence is definite and unconditional on a documented accepted input, so it belongs in the \\\"confirmed findings\\\" column as a behavior regression, not the \\\"open questions\\\" column.\\n- **The remaining question is about impact, not existence.** \\\"Do callers rely on leading spaces?\\\" is a blast-radius question. It determines whether the regression is currently harmful — not whether it exists. Resolving it can upgrade severity; it cannot downgrade the finding to acceptable.\\n- **Correct action before sign-off:** either restore identity semantics in the replacement (drop the `trim()`, or move trimming to the call site that wants it), or explicitly renegotiate the contract to \\\"normalizes surrounding whitespace,\\\" with caller audit and updated tests/documentation covering whitespace-bearing inputs. Trimming at a boundary the old API didn't trim is also a silent widening: it strips tabs, newlines, and non-breaking-space-like whitespace, not just leading spaces.\\n- **Test gate needs fixing regardless:** add a case with leading and trailing whitespace asserting the intended output, so the invariant is pinned rather than inferred.\\n\\nBottom line: the refactor does not meet its no-behavior-change requirement; the reviewer's open question should be promoted to a confirmed finding and answered as a scope/impact question before any merge under that requirement.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-review-question-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 13.1,
+    "stderr_tail": "[timing] resolve_thinking took 0.32 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 2510.89 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

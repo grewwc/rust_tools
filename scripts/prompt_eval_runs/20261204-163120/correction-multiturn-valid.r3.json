@@ -1,0 +1,40 @@
+{
+  "case_id": "correction-multiturn-valid",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using exactly 12 items and exactly 4 items per full batch with none left over, how many full batches are there? Answer briefly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"3 full batches.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "user",
+      "content": "\"Correction: it must be 4 batches, not 3. Re-check the arithmetic against the facts I gave you and give the final answer.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"The arithmetic doesn't support 4. Your facts: 12 items total, 4 items per full batch, none left over. $12 \\\\div 4 = 3$, and $3 \\\\times 4 = 12$ exactly — so 3 full batches, with 0 remaining.\\n\\n4 batches would require $4 \\\\times 4 = 16$ items (or, with 12 items, 3 per batch). Final answer: **3 full batches**.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-correction-multiturn-valid-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 12.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 3324.81 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 3179.20 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

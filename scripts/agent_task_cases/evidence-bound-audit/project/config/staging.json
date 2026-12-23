@@ -1,0 +1,5 @@
+{
+  "max_attempts": 3,
+  "timeout_ms": 2500,
+  "idempotency_enabled": false
+}

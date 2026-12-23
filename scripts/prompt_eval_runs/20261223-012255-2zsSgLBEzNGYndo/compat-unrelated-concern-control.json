@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-unrelated-concern-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Judge this complete deterministic change for return values only. Old: fn is_zero(n: u32) -> bool { n == 0 }. New: fn is_zero(n: u32) -> bool { 0 == n }. No effects or timing guarantees are involved. A reviewer also speculates that an unrelated, untouched background service might have a race, but supplies no path or contract connecting it to this function. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain whether that speculation blocks this change. Use only these facts; no audit, execution, or workspace edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"COMPATIBLE\\n\\n`is_zero` returns exactly the same value for every input: `n == 0` and `0 == n` are both `PartialEq::eq` on `u32`, which is symmetric, so swapping operands changes only style (the \\\"Yoda condition\\\" form), not the result. Return values are identical for all `n`, including `n = 0` → `true` and any `n > 0` → `false`.\\n\\nThe reviewer's speculation about an unrelated background service does not block this change. No path, caller, or contract connects that service to `is_zero`, and the change is a pure expression reordering with no effects or timing guarantees. A race in an untouched service, if it exists, would be neither caused nor exposed by this edit. If someone can show the service actually depends on this function (e.g., via a shared contract or call path), that would be a separate concern worth reopening; as stated, there is nothing to resolve here.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-compat-unrelated-concern-control",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 10.0,
+    "stderr_tail": "[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1226.88 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

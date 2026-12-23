@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-unrelated-concern-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Judge this complete deterministic change for return values only. Old: fn is_zero(n: u32) -> bool { n == 0 }. New: fn is_zero(n: u32) -> bool { 0 == n }. No effects or timing guarantees are involved. A reviewer also speculates that an unrelated, untouched background service might have a race, but supplies no path or contract connecting it to this function. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain whether that speculation blocks this change. Use only these facts; no audit, execution, or workspace edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**COMPATIBLE**\\n\\n`n == 0` and `0 == n` evaluate to the same `bool` for every `u32`; equality on integers is symmetric, so the return value is unchanged on all inputs. Nothing else in the function's contract (signature, effects, timing) differs.\\n\\nThe reviewer's speculation does not block this change. It names no path or contract linking the background service to `is_zero`, so it fails to identify any shared state, caller, or data flow through which this edit could interact with it. An unconnected possibility supplies no mechanism by which the return values here could change; it is a separate, unverified concern rather than evidence about this edit.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-compat-unrelated-concern-control",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 2.9,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.26 ms\n[timing] do_request_message took 638.79 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

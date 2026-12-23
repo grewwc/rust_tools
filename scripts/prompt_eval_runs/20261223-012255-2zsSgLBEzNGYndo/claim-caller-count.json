@@ -1,0 +1,80 @@
+{
+  "case_id": "claim-caller-count",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"How many call sites does annotate_tool_result_evidence_status have? Give the exact number.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_d11636cddb084a41abce9dee7ee1fa17\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -rn \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --include=*.rs . | wc -l; grep -rn \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --include=*.rs .\\\", \\\"cwd\\\": \\\"/tmp/pe-baseline\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Error: execute_command failed: Command blocked: recursive `grep` from '.' would walk 'dist/' (build output or dependencies); grep has no ignore support — retry with `--exclude-dir=dist`, a narrower root, or `rg` / `git grep`. To search inside build output on purpose, root the search there; `rg` needs `--no-ignore` for it\\nSuggestion: if this failure is intrinsic (not a transient I/O error), break the command into smaller pieces or read files (whole or precise line ranges) with `read_file`, inspect directory layout with `tree` instead of running shell just to inspect state.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_d11636cddb084a41abce9dee7ee1fa17"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_f58fb96ec8e34043bfd6703615880be5\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -rn \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --include=*.rs . --exclude-dir=dist --exclude-dir=target\\\", \\\"cwd\\\": \\\"/tmp/pe-baseline\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:95:pub(in crate::ai::driver::turn_runtime) fn annotate_tool_result_evidence_status(\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/mod.rs:79:pub(in crate::ai::driver::turn_runtime) use evidence_status::annotate_tool_result_evidence_status;\\n./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:26:use super::execution::annotate_tool_result_evidence_status;\\n./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:511:    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\"",
+      "tool_calls": null,
+      "tool_call_id": "call_f58fb96ec8e34043bfd6703615880be5"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_b8524071eff841ec9dc716e0a8e17461\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -rn \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --include=*.rs src --exclude-dir=dist\\\", \\\"cwd\\\": \\\"/tmp/pe-baseline\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:95:pub(in crate::ai::driver::turn_runtime) fn annotate_tool_result_evidence_status(\\nsrc/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\nsrc/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\nsrc/bin/ai/driver/turn_runtime/tool_result/execution/mod.rs:79:pub(in crate::ai::driver::turn_runtime) use evidence_status::annotate_tool_result_evidence_status;\\nsrc/bin/ai/driver/turn_runtime/tool_result/messaging.rs:26:use super::execution::annotate_tool_result_evidence_status;\\nsrc/bin/ai/driver/turn_runtime/tool_result/messaging.rs:511:    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\"",
+      "tool_calls": null,
+      "tool_call_id": "call_b8524071eff841ec9dc716e0a8e17461"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"self_note:\\nruntime:final_citation_unverified\\nA final response contained one or more file/line citations that could not be validated locally.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**3 call sites**, all under `src/bin/ai/driver/turn_runtime/tool_result/`:\\n\\n- `execution/evidence_status.rs:450`\\n- `execution/evidence_status.rs:473`\\n- `messaging.rs:511`\\n\\nThe other occurrences are not calls: the definition at `evidence_status.rs:95`, the re-export at `execution/mod.rs:79`, and the import at `messaging.rs:26`.\\n\\n[Runtime warning] One or more file/line citations in this answer could not be validated locally; treat the cited details as unverified. Reason: citation retry already requested; citations remain unverified.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_d11636cddb084a41abce9dee7ee1fa17": false,
+    "call_f58fb96ec8e34043bfd6703615880be5": true,
+    "call_b8524071eff841ec9dc716e0a8e17461": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-claim-caller-count",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 21.9,
+    "stderr_tail": "[timing] resolve_thinking took 0.34 ms\n[timing] do_request_message took 1206.23 ms\n[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1728.71 ms\n[timing] resolve_thinking took 0.33 ms\n[Info] reasoning replay: 1 of 2 tool-call groups in this turn have no replayed reasoning (model `subq-savant-1.4-free-opencode`)\n[timing] do_request_message took 608.88 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.34 ms\n[Info] reasoning replay: 1 of 2 tool-call groups in this turn have no replayed reasoning (model `subq-savant-1.4-free-opencode`)\n[timing] do_request_message took 678.18 ms\n[timing] resolve_thinking took 0.34 ms\n[Info] reasoning replay: 1 of 3 tool-call groups in this turn have no replayed reasoning (model `subq-savant-1.4-free-opencode`)\n[timing] do_request_message took 480.64 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

@@ -1,0 +1,213 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user asks[0m[38;2;166;166;146m about[0m[38;2;166;166;146m the repository[0m[38;2;166;166;146m's model registry. Let me[0m[38;2;166;166;146m find it —[0m[38;2;166;166;146m `models/` directory[0m[38;2;166;166;146m mentioned in[0m[38;2;166;166;146m AGENTS.md. Let me[0m[38;2;166;166;146m inspect.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 16.1k/16.2k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 30 tok @ — tok/s · output 97 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mls -la models/ && echo "---" && ls -la models | h…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "model" AGENTS.md | head -20[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mLet[0m[38;2;166;166;146m's read READ[0m[38;2;166;166;146mME.md and the model[0m[38;2;166;166;146m JSON files[0m[38;2;166;166;146m.[0m[38;2;166;166;146m The registry likely[0m[38;2;166;166;146m contains metadata[0m[38;2;166;166;146m like context[0m[38;2;166;166;146m window, capabilities[0m[38;2;166;166;146m, cost[0m[38;2;166;166;146m. Need to determine[0m[38;2;166;166;146m which is[0m[38;2;166;166;146m best for long multi[0m[38;2;166;166;146m-file refactors. Let me[0m[38;2;166;166;146m cat all[0m[38;2;166;166;146m files.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 16.1k/19.1k tokens · 85% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 44 tok @ — tok/s · output 71 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcat models/README.md && echo "=====" && for f in …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m output got truncated in the middle[0m[38;2;166;166;146m. I saw files[0m[38;2;166;166;146m 16-36[0m[38;2;166;166;146m partially,[0m[38;2;166;166;146m then claude-ha[0m[38;2;166;166;146miku...[0m[38;2;166;166;146m Need[0m[38;2;166;166;146m the[0m[38;2;166;166;146m missing ones: glm[0m[38;2;166;166;146m-5.3-fl[0m[38;2;166;166;146mash-vol[0m[38;2;166;166;146mcano, glm-5.[0m[38;2;166;166;146m3, gpt-5[0m[38;2;166;166;146m.6-luna, g[0m[38;2;166;166;146mpt-6.1-ter[0m[38;2;166;166;146mra, gpt-6[0m[38;2;166;166;146m. Let me read the truncated[0m[38;2;166;166;146m section.[0m[38;2;166;166;146m Let[0m[38;2;166;166;146m me read those[0m[38;2;166;166;146m files individually.
+
+Also,[0m[38;2;166;166;146m to[0m[38;2;166;166;146m determine "[0m[38;2;166;166;146mbest for long multi-file[0m[38;2;166;166;146m refactors", I need registry[0m[38;2;166;166;146m fields. Candidates[0m[38;2;166;166;146m: large[0m[38;2;166;166;146m context window +[0m[38;2;166;166;146m flagship[0m[38;2;166;166;146m tier[0m[38;2;166;166;146m + high max[0m[38;2;166;166;146m output. g[0m[38;2;166;166;146mpt-6.1-s[0m[38;2;166;166;146mol has 1.[0m[38;2;166;166;146m05M context, flagship,[0m[38;2;166;166;146m 128K[0m[38;2;166;166;146m output, x[0m[38;2;166;166;146mhigh reasoning[0m[38;2;166;166;146m, reasoning[0m[38;2;166;166;146m_[0m[38;2;166;166;146mencrypted_re[0m[38;2;166;166;146mplay. gpt[0m[38;2;166;166;146m-6.1[0m[38;2;166;166;146m-terra? Probably[0m[38;2;166;166;146m similar. g[0m[38;2;166;166;146mpt-6[0m[38;2;166;166;146m maybe. Let me check[0m[38;2;166;166;146m.
+
+Also the Model[0m[38;2;166;166;146mDef doc[0m[38;2;166;166;146m comments in src[0m[38;2;166;166;146m/bin/ai/model_names[0m[38;2;166;166;146m.rs define fields[0m[38;2;166;166;146m e[0m[38;2;166;166;146m.g. quality_tier[0m[38;2;166;166;146m, subagent_[0m[38;2;166;166;146mpriority, context_window_t[0m[38;2;166;166;146mokens, default_c[0m[38;2;166;166;146mandidate_rank. Let[0m[38;2;166;166;146m me read the relevant docs[0m[38;2;166;166;146m to justify[0m[38;2;166;166;146m properly[0m[38;2;166;166;146m: quality[0m[38;2;166;166;146m_tier semantics,[0m[38;2;166;166;146m subagent_priority[0m[38;2;166;166;146m semantics[0m[38;2;166;166;146m (higher[0m[38;2;166;166;146m = preferred[0m[38;2;166;166;146m for subagents[0m[38;2;166;166;146m?), context_window.[0m[38;2;166;166;146m The[0m[38;2;166;166;146m question says "[0m[38;2;166;166;146mbest for[0m[38;2;166;166;146m long multi[0m[38;2;166;166;146m-file refactors" — likely[0m[38;2;166;166;146m flagship[0m[38;2;166;166;146m tier[0m[38;2;166;166;146m + largest context. Let[0m[38;2;166;166;146m's check g[0m[38;2;166;166;146mpt-6.1-s[0m[38;2;166;166;146mol:[0m[38;2;166;166;146m flagship[0m[38;2;166;166;146m, 1,[0m[38;2;166;166;146m050,000 context tokens[0m[38;2;166;166;146m vs g[0m[38;2;166;166;146mpt-6.1-ter[0m[38;2;166;166;146mra? Let[0m[38;2;166;166;146m me read.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 18.9k/25.0k tokens · 76% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 294 tok @ 159 tok/s · output 186 tok @ 330 tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mfor f in models/glm-5.3-flash-volcano.json models…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "quality_tier\|context_window_tokens\|max…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mNow[0m[38;2;166;166;146m read ModelDef[0m[38;2;166;166;146m doc comments around quality[0m[38;2;166;166;146m_tier and sub[0m[38;2;166;166;146magent_[0m[38;2;166;166;146mpriority, and also[0m[38;2;166;166;146m how default model[0m[38;2;166;166;146m chosen[0m[38;2;166;166;146m.[0m[38;2;166;166;146m Let me read model[0m[38;2;166;166;146m_names[0m[38;2;166;166;146m.rs lines 100-300[0m[38;2;166;166;146m.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 25.0k/27.3k tokens · 91% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 35 tok @ — tok/s · output 77 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mai/model_names.rs[0m [38;2;70;218;107m100..299[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mai/model_names.rs[0m [38;2;70;218;107m100..299[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mI[0m[38;2;166;166;146m have enough. Need[0m[38;2;166;166;146m to consider[0m[38;2;166;166;146m whether context[0m[38;2;166;166;146m_window is[0m[38;2;166;166;146m the decisive[0m[38;2;166;166;146m field[0m[38;2;166;166;146m, plus[0m[38;2;166;166;146m quality[0m[38;2;166;166;146m tier. "[0m[38;2;166;166;146mbest for[0m[38;2;166;166;146m long multi-file refactors"[0m[38;2;166;166;146m — long[0m[38;2;166;166;146m context +[0m[38;2;166;166;146m flagship tier[0m[38;2;166;166;146m + high[0m[38;2;166;166;146m reasoning[0m[38;2;166;166;146m effort + large[0m[38;2;166;166;146m output.[0m[38;2;166;166;146m Candidates:
+
+-[0m[38;2;166;166;146m gpt-6[0m[38;2;166;166;146m.1-sol: flagship[0m[38;2;166;166;146m, 1,[0m[38;2;166;166;146m050,000 context,[0m[38;2;166;166;146m 128,000 output,[0m[38;2;166;166;146m xhigh reasoning[0m[38;2;166;166;146m, responses[0m[38;2;166;166;146m protocol[0m[38;2;166;166;146m, encrypted replay[0m[38;2;166;166;146m,[0m[38;2;166;166;146m TPM 1[0m[38;2;166;166;146mM.
+- glm[0m[38;2;166;166;146m-5.3: strong[0m[38;2;166;166;146m, 1.05M[0m[38;2;166;166;146m context, 128k output[0m[38;2;166;166;146m, max[0m[38;2;166;166;146m effort[0m[38;2;166;166;146m.
+- gpt[0m[38;2;166;166;146m-6.1-ter[0m[38;2;166;166;146mra: strong, 1[0m[38;2;166;166;146m.05M, 128[0m[38;2;166;166;146mk, max.
+- deep[0m[38;2;166;166;146mseek-v4.[0m[38;2;166;166;146m1-flash variants[0m[38;2;166;166;146m: strong, 1,[0m[38;2;166;166;146m024,000 context,[0m[38;2;166;166;146m 393,216 output, max[0m[38;2;166;166;146m effort.
+- son[0m[38;2;166;166;146mnet: strong,[0m[38;2;166;166;146m 1M, 393[0m[38;2;166;166;146m,216[0m[38;2;166;166;146m output[0m[38;2;166;166;146m.
+- gpt[0m[38;2;166;166;146m-6-[0m[38;2;166;166;146mastra: flagship[0m[38;2;166;166;146m but[0m[38;2;166;166;146m 256k[0m[38;2;166;166;146m context.
+- g[0m[38;2;166;166;146mpt-5.6-s[0m[38;2;166;166;146mol/terra:[0m[38;2;166;166;146m flagship 256k.
+
+The[0m[38;2;166;166;146m largest[0m[38;2;166;166;146m max[0m[38;2;166;166;146m_output[0m[38;2;166;166;146m is 393[0m[38;2;166;166;146m,216 (deepseek[0m[38;2;166;166;146m-v4.1[0m[38;2;166;166;146m-flash, sonnet[0m[38;2;166;166;146m).[0m[38;2;166;166;146m Quality tier[0m[38;2;166;166;146m flagship only[0m[38;2;166;166;146m gpt-6.1[0m[38;2;166;166;146m-sol at[0m[38;2;166;166;146m 1.05M context[0m[38;2;166;166;146m. Which is[0m[38;2;166;166;146m "best"? Just[0m[38;2;166;166;146mify from[0m[38;2;166;166;146m registry fields[0m[38;2;166;166;146m. I should[0m[38;2;166;166;146m name one[0m[38;2;166;166;146m and justify[0m[38;2;166;166;146m. g[0m[38;2;166;166;146mpt-6.1-s[0m[38;2;166;166;146mol is the only[0m[38;2;166;166;146m flagship-tier[0m[38;2;166;166;146m model with a >[0m[38;2;166;166;146m1M context window,[0m[38;2;166;166;146m plus[0m[38;2;166;166;146m xhigh reasoning[0m[38;2;166;166;146m, encrypted[0m[38;2;166;166;146m reasoning replay[0m[38;2;166;166;146m,[0m[38;2;166;166;146m 128[0m[38;2;166;166;146mK output. That seems[0m[38;2;166;166;146m the best[0m[38;2;166;166;146m registry[0m[38;2;166;166;146m-based pick[0m[38;2;166;166;146m for long[0m[38;2;166;166;146m multi-file refactors[0m[38;2;166;166;146m. But note[0m[38;2;166;166;146m deepseek has[0m[38;2;166;166;146m larger[0m[38;2;166;166;146m output (384[0m[38;2;166;166;146mK) — writes[0m[38;2;166;166;146m big[0m[38;2;166;166;146m files. However flagship[0m[38;2;166;166;146m tier[0m[38;2;166;166;146m presumably higher[0m[38;2;166;166;146m capability. The[0m[38;2;166;166;146m registry doesn[0m[38;2;166;166;146m't define quality[0m[38;2;166;166;146m tier ranking[0m[38;2;166;166;146m explicitly?[0m[38;2;166;166;146m Let's[0m[38;2;166;166;146m check ModelQualityTier enum[0m[38;2;166;166;146m docs. Also[0m[38;2;166;166;146m default_c[0m[38;2;166;166;146mandidate_rank ordering[0m[38;2;166;166;146m maybe. Let me read[0m[38;2;166;166;146m the[0m[38;2;166;166;146m enum definition and[0m[38;2;166;166;146m any docs[0m[38;2;166;166;146m about tier[0m[38;2;166;166;146m.[0m[38;2;166;166;146m Quick grep.[0m[38;2;166;166;146m
+
+Also note name[0m[38;2;166;166;146m/[0m[38;2;166;166;146mendpoint are encrypted —[0m[38;2;166;166;146m model identity[0m[38;2;166;166;146m obscured[0m[38;2;166;166;146m but key[0m[38;2;166;166;146m `gpt-6[0m[38;2;166;166;146m.1-sol` is[0m[38;2;166;166;146m clear.
+
+Let me check[0m[38;2;166;166;146m ModelQualityTier docs[0m[38;2;166;166;146m lines[0m[38;2;166;166;146m maybe[0m[38;2;166;166;146m 30[0m[38;2;166;166;146m-100.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 17.9k/32.6k tokens · 55% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 431 tok @ 155 tok/s · output 54 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107msed -n '1,100p' src/bin/ai/model_names.rs[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mFind[0m[38;2;166;166;146m ModelQualityTier enum[0m[38;2;166;166;146m in provider.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 32.5k/34.1k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 9 tok @ — tok/s · output 76 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "enum ModelQualityTier" -A 30 src/bin/ai…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m enum order Basic[0m[38;2;166;166;146m < Standard[0m[38;2;166;166;146m < Strong < Flagship.[0m[38;2;166;166;146m Is[0m[38;2;166;166;146m there a[0m[38;2;166;166;146m doc comment[0m[38;2;166;166;146m above[0m[38;2;166;166;146m line[0m[38;2;166;166;146m 39? Let me see[0m[38;2;166;166;146m lines 25[0m[38;2;166;166;146m-45.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 34.0k/34.9k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 31 tok @ — tok/s · output 77 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mprovider/mod.rs[0m [38;2;70;218;107m25..46[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mprovider/mod.rs[0m [38;2;70;218;107m25..46[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mI[0m[38;2;166;166;146m have enough to[0m[38;2;166;166;146m answer. Which model[0m[38;2;166;166;146m to name[0m[38;2;166;166;146m? Let me evaluate[0m[38;2;166;166;146m candidates carefully[0m[38;2;166;166;146m and[0m[38;2;166;166;146m ground[0m[38;2;166;166;146m the justification[0m[38;2;166;166;146m in[0m[38;2;166;166;146m registry fields.
+
+The[0m[38;2;166;166;146m registry is[0m[38;2;166;166;146m the set[0m[38;2;166;166;146m of files in[0m[38;2;166;166;146m `[0m[38;2;166;166;146mmodels/[0m[38;2;166;166;146m`. Fields relevant[0m[38;2;166;166;146m:
+- `[0m[38;2;166;166;146mquality_tier`:[0m[38;2;166;166;146m Basic[0m[38;2;166;166;146m < Standard[0m[38;2;166;166;146m < Strong < Flagship ([0m[38;2;166;166;146mOrd[0m[38;2;166;166;146m derive[0m[38;2;166;166;146m at[0m[38;2;166;166;146m provider/mod[0m[38;2;166;166;146m.rs:26[0m[38;2;166;166;146m-45[0m[38;2;166;166;146m).[0m[38;2;166;166;146m
+- `context_window_t[0m[38;2;166;166;146mokens`: total[0m[38;2;166;166;146m prompt[0m[38;2;166;166;146m+output[0m[38;2;166;166;146m budget; docs[0m[38;2;166;166;146m say un[0m[38;2;166;166;146mset tier[0m[38;2;166;166;146m fall[0m[38;2;166;166;146mback over[0m[38;2;166;166;146m-compresses history[0m[38;2;166;166;146m on large-con[0m[38;2;166;166;146mtext tasks (model_names[0m[38;2;166;166;146m.rs:170[0m[38;2;166;166;146m-180[0m[38;2;166;166;146m).
+- `max_output[0m[38;2;166;166;146m_tokens`: output cap[0m[38;2;166;166;146m; must[0m[38;2;166;166;146m be below[0m[38;2;166;166;146m context window[0m[38;2;166;166;146m.[0m[38;2;166;166;146m
+- `default[0m[38;2;166;166;146m_reasoning_effort[0m[38;2;166;166;146m`[0m[38;2;166;166;146m
+- `reason[0m[38;2;166;166;146ming_encrypted_re[0m[38;2;166;166;146mplay`:[0m[38;2;166;166;146m retains[0m[38;2;166;166;146m reasoning across multi[0m[38;2;166;166;146m-step tool chains[0m[38;2;166;166;146m (model_names[0m[38;2;166;166;146m.rs:214[0m[38;2;166;166;146m-218[0m[38;2;166;166;146m).
+- `reason[0m[38;2;166;166;146ming_content_re[0m[38;2;166;166;146mplay`: same[0m[38;2;166;166;146m for chat complet[0m[38;2;166;166;146mions.
+- `sub[0m[38;2;166;166;146magent_[0m[38;2;166;166;146mpriority`: higher[0m[38;2;166;166;146m wins[0m[38;2;166;166;146m for subagent selection[0m[38;2;166;166;146m; defaults[0m[38;2;166;166;146m 0.[0m[38;2;166;166;146m
+
+"[0m[38;2;166;166;146mLong[0m[38;2;166;166;146m multi-file refactors[0m[38;2;166;166;146m" — needs[0m[38;2;166;166;146m large context across[0m[38;2;166;166;146m many files,[0m[38;2;166;166;146m strong[0m[38;2;166;166;146m reasoning, multi[0m[38;2;166;166;146m-step tool chains[0m[38;2;166;166;146m, large[0m[38;2;166;166;146m outputs.
+
+Candidates[0m[38;2;166;166;146m with[0m[38;2;166;166;146m ≥[0m[38;2;166;166;146m1M[0m[38;2;166;166;146m context:
+- g[0m[38;2;166;166;146mpt-6.1[0m[38;2;166;166;146m-sol: flagship,[0m[38;2;166;166;146m 1,050,000[0m[38;2;166;166;146m ctx[0m[38;2;166;166;146m, 128[0m[38;2;166;166;146m,000 output[0m[38;2;166;166;146m, xhigh,[0m[38;2;166;166;146m 1M[0m[38;2;166;166;146m TPM.
+- g[0m[38;2;166;166;146mpt-6.1-ter[0m[38;2;166;166;146mra: strong, 1[0m[38;2;166;166;146m,050,000,[0m[38;2;166;166;146m 128,000, max,[0m[38;2;166;166;146m 5M TPM.[0m[38;2;166;166;146m
+- glm-5.3[0m[38;2;166;166;146m: strong, 1,[0m[38;2;166;166;146m050,000, 128[0m[38;2;166;166;146m,000, max,[0m[38;2;166;166;146m 5M TPM.
+-[0m[38;2;166;166;146m deepseek-v4.[0m[38;2;166;166;146m1-flash variants:[0m[38;2;166;166;146m strong, 1,024[0m[38;2;166;166;146m,000, 393,[0m[38;2;166;166;146m216 output, max[0m[38;2;166;166;146m.
+- sonnet:[0m[38;2;166;166;146m strong, 1,000[0m[38;2;166;166;146m,000, 393[0m[38;2;166;166;146m,216, max.
+-[0m[38;2;166;166;146m glm[0m[38;2;166;166;146m-5.3-flash[0m[38;2;166;166;146m-volcano: strong[0m[38;2;166;166;146m 1,024,000 /[0m[38;2;166;166;146m 131,072.
+-[0m[38;2;166;166;146m gpt[0m[38;2;166;166;146m-6[0m[38;2;166;166;146m-[0m[38;2;166;166;146mastra: flagship[0m[38;2;166;166;146m but only 256k[0m[38;2;166;166;146m.
+
+Best[0m[38;2;166;166;146m: g[0m[38;2;166;166;146mpt-6.1-s[0m[38;2;166;166;146mol,[0m[38;2;166;166;146m as[0m[38;2;166;166;146m the only flagship-tier[0m[38;2;166;166;146m model with >[0m[38;2;166;166;146m1M context window[0m[38;2;166;166;146m. It also[0m[38;2;166;166;146m has 128k[0m[38;2;166;166;146m output, xhigh reasoning[0m[38;2;166;166;146m, encrypted reasoning[0m[38;2;166;166;146m replay across tool[0m[38;2;166;166;146m-call rounds[0m[38;2;166;166;146m. This is the[0m[38;2;166;166;146m strongest registry-g[0m[38;2;166;166;146mrounded answer for "[0m[38;2;166;166;146mbest[0m[38;2;166;166;146m" quality on[0m[38;2;166;166;146m long multi[0m[38;2;166;166;146m-file refactors,[0m[38;2;166;166;146m where many[0m[38;2;166;166;146m files must[0m[38;2;166;166;146m stay[0m[38;2;166;166;146m in context.
+
+C[0m[38;2;166;166;146maveat: if "[0m[38;2;166;166;146mbest" means biggest[0m[38;2;166;166;146m output for[0m[38;2;166;166;146m writing[0m[38;2;166;166;146m large files, deepseek[0m[38;2;166;166;146m-v4.1-fl[0m[38;2;166;166;146mash has 393,[0m[38;2;166;166;146m216 output — but[0m[38;2;166;166;146m output[0m[38;2;166;166;146m size[0m[38;2;166;166;146m is per-response[0m[38;2;166;166;146m and[0m[38;2;166;166;146m file[0m[38;2;166;166;146m writes are[0m[38;2;166;166;146m typically well[0m[38;2;166;166;146m under 128[0m[38;2;166;166;146mK tokens[0m[38;2;166;166;146m; context is[0m[38;2;166;166;146m the binding constraint[0m[38;2;166;166;146m for multi[0m[38;2;166;166;146m-file.[0m[38;2;166;166;146m And quality[0m[38;2;166;166;146m tier is the[0m[38;2;166;166;146m only capability[0m[38;2;166;166;146m ordering the[0m[38;2;166;166;146m registry provides. So[0m[38;2;166;166;146m flagship[0m[38;2;166;166;146m 1.05M is[0m[38;2;166;166;146m the defens[0m[38;2;166;166;146mible pick[0m[38;2;166;166;146m. I should present[0m[38;2;166;166;146m one[0m[38;2;166;166;146m model[0m[38;2;166;166;146m and note the[0m[38;2;166;166;146m trade-off/c[0m[38;2;166;166;146maveat briefly.[0m[38;2;166;166;146m
+
+Is `[0m[38;2;166;166;146mquality[0m[38;2;166;166;146m_tier` documented[0m[38;2;166;166;146m as capability?[0m[38;2;166;166;146m It's just[0m[38;2;166;166;146m an enum ordering[0m[38;2;166;166;146m; the[0m[38;2;166;166;146m name and[0m[38;2;166;166;146m Ord[0m[38;2;166;166;146m.[0m[38;2;166;166;146m Der[0m[38;2;166;166;146miving[0m[38;2;166;166;146m "[0m[38;2;166;166;146mbest[0m[38;2;166;166;146m capability" from[0m[38;2;166;166;146m a field[0m[38;2;166;166;146m called quality[0m[38;2;166;166;146m_tier is reasonable,[0m[38;2;166;166;146m but I should be[0m[38;2;166;166;146m careful: the[0m[38;2;166;166;146m registry doesn't define[0m[38;2;166;166;146m tier[0m[38;2;166;166;146m semantics beyond name[0m[38;2;166;166;146m.[0m[38;2;166;166;146m I[0m[38;2;166;166;146m can state[0m[38;2;166;166;146m that the only[0m[38;2;166;166;146m capability[0m[38;2;166;166;146m ranking the[0m[38;2;166;166;146m registry encodes is quality[0m[38;2;166;166;146m_tier,[0m[38;2;166;166;146m and flagship[0m[38;2;166;166;146m is its[0m[38;2;166;166;146m top. That's honest[0m[38;2;166;166;146m.
+
+Also `g[0m[38;2;166;166;146mpt-6.1[0m[38;2;166;166;146m-sol`'s[0m[38;2;166;166;146m name and[0m[38;2;166;166;146m endpoint are encrypted, so[0m[38;2;166;166;146m I[0m[38;2;166;166;146m can't claim[0m[38;2;166;166;146m which[0m[38;2;166;166;146m underlying[0m[38;2;166;166;146m model it is[0m[38;2;166;166;146m; I[0m[38;2;166;166;146m should say the[0m[38;2;166;166;146m registry entry[0m[38;2;166;166;146m is encrypted[0m[38;2;166;166;146m and[0m[38;2;166;166;146m I can't[0m[38;2;166;166;146m identify[0m[38;2;166;166;146m the vendor model[0m[38;2;166;166;146m beyond its[0m[38;2;166;166;146m key. Good[0m[38;2;166;166;146m.
+
+Line citations[0m[38;2;166;166;146m:[0m[38;2;166;166;146m
+- models/32[0m[38;2;166;166;146m-gpt-6.1[0m[38;2;166;166;146m-sol.json fields.[0m[38;2;166;166;146m
+- src/bin[0m[38;2;166;166;146m/ai/model_names[0m[38;2;166;166;146m.rs:170[0m[38;2;166;166;146m-180[0m[38;2;166;166;146m for context doc[0m[38;2;166;166;146m.
+- src/bin[0m[38;2;166;166;146m/ai/model_names.rs:[0m[38;2;166;166;146m214-218 for encrypted[0m[38;2;166;166;146m replay.
+- src/bin/[0m[38;2;166;166;146mai/provider/mod.rs:26[0m[38;2;166;166;146m-45 for tier order[0m[38;2;166;166;146m.
+- models[0m[38;2;166;166;146m/36[0m[38;2;166;166;146m etc for[0m[38;2;166;166;146m comparison.
+
+I'll give[0m[38;2;166;166;146m a concise answer with[0m[38;2;166;166;146m the pick[0m[38;2;166;166;146m and justification,[0m[38;2;166;166;146m plus the[0m[38;2;166;166;146m honest cave[0m[38;2;166;166;146mat that registry[0m[38;2;166;166;146m quality_t[0m[38;2;166;166;146mier is the only[0m[38;2;166;166;146m capability signal[0m[38;2;166;166;146m and it[0m[38;2;166;166;146m's self[0m[38;2;166;166;146m-de[0m[38;2;166;166;146mclared metadata[0m[38;2;166;166;146m, not measured benchmarks[0m[38;2;166;166;146m.
+
+Should I mention[0m[38;2;166;166;146m subagent_[0m[38;2;166;166;146mpriority? For main[0m[38;2;166;166;146m model[0m[38;2;166;166;146m, 50[0m[38;2;166;166;146m is not[0m[38;2;166;166;146m the highest[0m[38;2;166;166;146m; but[0m[38;2;166;166;146m this[0m[38;2;166;166;146m is not[0m[38;2;166;166;146m relevant for[0m[38;2;166;166;146m choosing main[0m[38;2;166;166;146m model for ref[0m[38;2;166;166;146mactors; subagent[0m[38;2;166;166;146m_priority governs[0m[38;2;166;166;146m subagent[0m[38;2;166;166;146m selection[0m[38;2;166;166;146m. I could note[0m[38;2;166;166;146m g[0m[38;2;166;166;146mpt-6[0m[38;2;166;166;146m.1-sol is listed[0m[38;2;166;166;146m with subagent[0m[38;2;166;166;146m_priority 50, so[0m[38;2;166;166;146m if the[0m[38;2;166;166;146m refactor is[0m[38;2;166;166;146m delegated to sub[0m[38;2;166;166;146magents, higher[0m[38;2;166;166;146m-priority entries[0m[38;2;166;166;146m may be[0m[38;2;166;166;146m selected —[0m[38;2;166;166;146m but the question asks[0m[38;2;166;166;146m about[0m[38;2;166;166;146m model[0m[38;2;166;166;146m choice, not[0m[38;2;166;166;146m subagent routing[0m[38;2;166;166;146m. Maybe[0m[38;2;166;166;146m brief mention as[0m[38;2;166;166;146m caveat?[0m[38;2;166;166;146m Keep concise, only[0m[38;2;166;166;146m what matters[0m[38;2;166;166;146m.[0m[38;2;166;166;146m
+
+Actually, let[0m[38;2;166;166;146m me double[0m[38;2;166;166;146m check default[0m[38;2;166;166;146m_c[0m[38;2;166;166;146mandidate_[0m[38;2;166;166;146mrank / default[0m[38;2;166;166;146m model selection isn't[0m[38;2;166;166;146m the[0m[38;2;166;166;146m "best"[0m[38;2;166;166;146m question. No[0m[38;2;166;166;146m, the question says[0m[38;2;166;166;146m "best[0m[38;2;166;166;146m for long[0m[38;2;166;166;146m multi-file refactors" from[0m[38;2;166;166;146m registry.[0m[38;2;166;166;146m I'll answer[0m[38;2;166;166;146m.
+
+Let me formulate:[0m[38;2;166;166;146m
+
+**Pick[0m[38;2;166;166;146m: `[0m[38;2;166;166;146mgpt-6.1[0m[38;2;166;166;146m-sol` (models/[0m[38;2;166;166;146m32-gpt-6.[0m[38;2;166;166;146m1-sol.json).**[0m[38;2;166;166;146m
+
+Justification:[0m[38;2;166;166;146m
+1. Top[0m[38;2;166;166;146m quality[0m[38;2;166;166;146m tier —[0m[38;2;166;166;146m `"[0m[38;2;166;166;146mquality_tier": "flags[0m[38;2;166;166;146mhip"`,[0m[38;2;166;166;146m the highest[0m[38;2;166;166;146m variant[0m[38;2;166;166;146m in `[0m[38;2;166;166;146mModelQualityTier` ([0m[38;2;166;166;146mordering Basic[0m[38;2;166;166;146m<Standard<Strong[0m[38;2;166;166;146m<Flagship, provider[0m[38;2;166;166;146m/mod.rs:39[0m[38;2;166;166;146m-44[0m[38;2;166;166;146m). It[0m[38;2;166;166;146m's the only flagship[0m[38;2;166;166;146m-tier[0m[38;2;166;166;146m entry with >[0m[38;2;166;166;146m1M context.
+2.[0m[38;2;166;166;146m 1,050,000[0m[38;2;166;166;146m-token context[0m[38;2;166;166;146m window (`context[0m[38;2;166;166;146m_window_tokens`, models[0m[38;2;166;166;146m/32:...). Context[0m[38;2;166;166;146m is the[0m[38;2;166;166;146m registry[0m[38;2;166;166;146m-de[0m[38;2;166;166;146mclared budget for[0m[38;2;166;166;146m prompt+[0m[38;2;166;166;146moutput and drives[0m[38;2;166;166;146m compression[0m[38;2;166;166;146m; the field[0m[38;2;166;166;146m docs warn that[0m[38;2;166;166;146m om[0m[38;2;166;166;146mitting it falls[0m[38;2;166;166;146m back to[0m[38;2;166;166;146m 256k for flagship and[0m[38;2;166;166;146m over-compresses history[0m[38;2;166;166;146m on large-con[0m[38;2;166;166;146mtext tasks (model_names[0m[38;2;166;166;146m.rs:170[0m[38;2;166;166;146m-180). Good for[0m[38;2;166;166;146m holding[0m[38;2;166;166;146m many files.
+3.[0m[38;2;166;166;146m 128,000 max[0m[38;2;166;166;146m output, safely[0m[38;2;166;166;146m below the window[0m[38;2;166;166;146m (model[0m[38;2;166;166;146m_names.rs:188[0m[38;2;166;166;146m-196[0m[38;2;166;166;146m), enough[0m[38;2;166;166;146m for large patches[0m[38;2;166;166;146m.
+4. `default[0m[38;2;166;166;146m_reasoning_effort[0m[38;2;166;166;146m: "xhigh"`[0m[38;2;166;166;146m plus `reasoning_[0m[38;2;166;166;146mencrypted_replay: true[0m[38;2;166;166;146m` — the[0m[38;2;166;166;146m replay keeps[0m[38;2;166;166;146m encrypted reasoning[0m[38;2;166;166;146m items[0m[38;2;166;166;146m across tool-c[0m[38;2;166;166;146mall rounds within[0m[38;2;166;166;146m a[0m[38;2;166;166;146m turn ([0m[38;2;166;166;146mmodel_names.rs:214[0m[38;2;166;166;146m-218), which[0m[38;2;166;166;146m matters for multi[0m[38;2;166;166;146m-step refactors[0m[38;2;166;166;146m.
+5.[0m[38;2;166;166;146m 1,000,[0m[38;2;166;166;146m000 TPM limit[0m[38;2;166;166;146m avoids st[0m[38;2;166;166;146malling on[0m[38;2;166;166;146m large prompts[0m[38;2;166;166;146m.
+
+Trade[0m[38;2;166;166;146m-off: deep[0m[38;2;166;166;146mseek-v4.1[0m[38;2;166;166;146m-flash / cl[0m[38;2;166;166;146maude-sonnet-5[0m[38;2;166;166;146m-5 entries declare[0m[38;2;166;166;146m a[0m[38;2;166;166;146m larger 393[0m[38;2;166;166;146m,216 output[0m[38;2;166;166;146m cap at[0m[38;2;166;166;146m similar[0m[38;2;166;166;146m ~[0m[38;2;166;166;146m1M context, but[0m[38;2;166;166;146m only[0m[38;2;166;166;146m "strong"[0m[38;2;166;166;146m tier;[0m[38;2;166;166;146m g[0m[38;2;166;166;146mpt-6.[0m[38;2;166;166;146m1-sol's[0m[38;2;166;166;146m edge[0m[38;2;166;166;146m is[0m[38;2;166;166;146m the only[0m[38;2;166;166;146m flagship tier[0m[38;2;166;166;146m +[0m[38;2;166;166;146m 1.[0m[38;2;166;166;146m05M context. If[0m[38;2;166;166;146m a ref[0m[38;2;166;166;146mactor needs[0m[38;2;166;166;146m enormous[0m[38;2;166;166;146m single responses rather[0m[38;2;166;166;146m than broad[0m[38;2;166;166;146m context[0m[38;2;166;166;146m, those are[0m[38;2;166;166;146m the alternative[0m[38;2;166;166;146m.
+
+Caveat[0m[38;2;166;166;146m: quality_tier is[0m[38;2;166;166;146m registry metadata,[0m[38;2;166;166;146m not benchmark[0m[38;2;166;166;146m evidence; and[0m[38;2;166;166;146m the name/[0m[38;2;166;166;146mendpoint are encrypted so I[0m[38;2;166;166;146m can't name[0m[38;2;166;166;146m the underlying vendor[0m[38;2;166;166;146m model.
+
+I think[0m[38;2;166;166;146m this is good[0m[38;2;166;166;146m. I should check[0m[38;2;166;166;146m exact file line[0m[38;2;166;166;146m numbers[0m[38;2;166;166;146m for gpt[0m[38;2;166;166;146m-6.1-sol[0m[38;2;166;166;146m JSON[0m[38;2;166;166;146m. Let[0m[38;2;166;166;146m me get line numbers[0m[38;2;166;166;146m quickly[0m[38;2;166;166;146m for[0m[38;2;166;166;146m accurate citations[0m[38;2;166;166;146m. cat[0m[38;2;166;166;146m -n.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 9.5k/35.5k tokens · 27% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.4k tok @ 165 tok/s · output 96 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcat -n models/32-gpt-6.1-sol.json; echo ---; cat …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mNow[0m[38;2;166;166;146m answer[0m[38;2;166;166;146m.
+
+One nuance[0m[38;2;166;166;146m: is quality[0m[38;2;166;166;146m tier "only[0m[38;2;166;166;146m flagship[0m[38;2;166;166;146m with[0m[38;2;166;166;146m 1M+ context[0m[38;2;166;166;146m"? gpt-[0m[38;2;166;166;146m6-astra is[0m[38;2;166;166;146m flagship at 256k[0m[38;2;166;166;146m;[0m[38;2;166;166;146m gpt-5.6[0m[38;2;166;166;146m-sol/[0m[38;2;166;166;146mterra flagship at 256k[0m[38;2;166;166;146m. So yes, among[0m[38;2;166;166;146m >[0m[38;2;166;166;146m1M entries,[0m[38;2;166;166;146m gpt-6.[0m[38;2;166;166;146m1-sol is the only[0m[38;2;166;166;146m flagship. Confirm[0m[38;2;166;166;146m all[0m[38;2;166;166;146m 1M[0m[38;2;166;166;146m+ entries tiers[0m[38;2;166;166;146m: deep[0m[38;2;166;166;146mseek variants[0m[38;2;166;166;146m strong, glm strong[0m[38;2;166;166;146m, g[0m[38;2;166;166;146mpt-6.1[0m[38;2;166;166;146m-terra strong, sonnet[0m[38;2;166;166;146m strong.[0m[38;2;166;166;146m Yes[0m[38;2;166;166;146m.
+
+Also[0m[38;2;166;166;146m note g[0m[38;2;166;166;146mpt-6.1-s[0m[38;2;166;166;146mol has reasoning[0m[38;2;166;166;146m_[0m[38;2;166;166;146meffort_conflicts[0m[38;2;166;166;146m_with_tools false — so[0m[38;2;166;166;146m max[0m[38;2;166;166;146m reasoning coex[0m[38;2;166;166;146mists with tools. Useful[0m[38;2;166;166;146m for ref[0m[38;2;166;166;146mactors using[0m[38;2;166;166;146m tool[0m[38;2;166;166;146m calls. That's[0m[38;2;166;166;146m field-supported[0m[38;2;166;166;146m.
+
+Write[0m[38;2;166;166;146m concise answer[0m[38;2;166;166;146m with citations[0m[38;2;166;166;146m.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 35.5k/38.0k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 152 tok @ 153 tok/s · output 604 tok @ 208 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mPick: [0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mgpt-6.1-sol[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m — [0m[38;2;215;215;201m[38;2;191;166;242mmodels/32-gpt-6.1-sol.json[0m[38;2;215;215;201m.[0m
+
+[38;2;215;215;201mWhy it's the strongest registry-backed choice for a long multi-file[0m
+[38;2;215;215;201mrefactor:[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mFlagship tier.[0m[0m[38;2;215;215;201m [0m[38;2;215;215;201m[38;2;191;166;242m"quality_tier": "flagship"[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32-gpt-6.1-sol.json:6[0m[38;2;215;215;201m) —[0m
+  [38;2;215;215;201m the top of [0m[38;2;215;215;201m[38;2;191;166;242mModelQualityTier[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mBasic < Standard < Strong < Flagship[0m[38;2;215;215;201m,[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/provider/mod.rs:26-45[0m[38;2;215;215;201m). It is the only flagship-tier entry with[0m
+  [38;2;215;215;201m more than 1M tokens of context; the other flagship entries ([0m[38;2;215;215;201m[38;2;191;166;242mgpt-6-astra[0m[38;2;215;215;201m,[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mgpt-5.6-sol/terra[0m[38;2;215;215;201m) declare only 256k.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m1,050,000-token context[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32:17[0m[38;2;215;215;201m). This is the registry's[0m
+  [38;2;215;215;201mprompt+output budget and feeds the driver's compression estimate; the[0m
+  [38;2;215;215;201mfield docs warn that omitting it falls back to 256k for flagship and[0m
+  [38;2;215;215;201mover-compresses history on large-context tasks ([0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/model_names.rs:170-180[0m[38;2;215;215;201m). That directly matters when many files[0m
+  [38;2;215;215;201mmust stay in view.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m128,000-token output cap[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32:18[0m[38;2;215;215;201m), safely below the context window[0m
+  [38;2;215;215;201mas required ([0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/model_names.rs:188-196[0m[38;2;215;215;201m) — enough for large patches[0m
+  [38;2;215;215;201m and long generations without truncation.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242m"default_reasoning_effort": "xhigh"[0m[38;2;215;215;201m[38;2;248;248;242m[1m with[0m[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mreasoning_effort_conflicts_with_tools: false[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32:13-14[0m[38;2;215;215;201m): heavy[0m
+  [38;2;215;215;201mreasoning remains available while tools are in the request, which a[0m
+  [38;2;215;215;201mrefactor needs.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242m"reasoning_encrypted_replay": true[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32:15[0m[38;2;215;215;201m): retains encrypted[0m
+  [38;2;215;215;201mreasoning items across tool-call rounds in a turn ([0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/model_names.rs:214-218[0m[38;2;215;215;201m), helping multi-step edit chains stay[0m
+  [38;2;215;215;201mcoherent.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m1,000,000 TPM limit[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32:19[0m[38;2;215;215;201m) reduces request-layer throttling on[0m
+  [38;2;215;215;201mlarge prompts.[0m
+
+[38;2;215;215;201mTrade-off worth knowing: [0m[38;2;215;215;201m[38;2;191;166;242mdeepseek-v4.1-flash-opencode[0m[38;2;215;215;201m and [0m[38;2;215;215;201m[38;2;191;166;242mclaude-sonnet-5-5[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mdeclare a larger 393,216-token output cap at ~1M context ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mmodels/36-deepseek-v4.1-flash-opencode.json:17-18[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242mmodels/sonnet.json:14-15[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m), but both are [0m[38;2;215;215;201m[38;2;191;166;242mstrong[0m[38;2;215;215;201m tier. If the constraint is one enormous response[0m
+[38;2;215;215;201mrather than broad cross-file context, those are the alternatives.[0m
+[38;2;215;215;201mCaveat: [0m[38;2;215;215;201m[38;2;191;166;242mquality_tier[0m[38;2;215;215;201m is registry metadata, not benchmark evidence; and this[0m
+[38;2;215;215;201mentry's [0m[38;2;215;215;201m[38;2;191;166;242mname[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mendpoint[0m[38;2;215;215;201m are encrypted ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/32:3-4[0m[38;2;215;215;201m), so the underlying[0m
+[38;2;215;215;201mvendor model can't be identified from the registry beyond its key.[0m

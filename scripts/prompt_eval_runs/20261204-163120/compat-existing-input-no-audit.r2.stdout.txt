@@ -1,0 +1,27 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess a proposed reuse using only these stipulated facts[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user asks a[0m[38;2;166;166;146m reasoning[0m[38;2;166;166;146m question with[0m[38;2;166;166;146m stipulated[0m[38;2;166;166;146m facts only. No tools[0m[38;2;166;166;146m needed. Answer: REG[0m[38;2;166;166;146mRESSION.
+
+The API accepts[0m[38;2;166;166;146m lists[0m[38;2;166;166;146m from external[0m[38;2;166;166;146m callers, including duplicates.[0m[38;2;166;166;146m Old behavior: one receipt per[0m[38;2;166;166;146m input item, order preserved[0m[38;2;166;166;146m, duplicates produce[0m[38;2;166;166;146m multiple[0m[38;2;166;166;146m receipts. Helper[0m[38;2;166;166;146m dedupes first, so[0m[38;2;166;166;146m duplicate[0m[38;2;166;166;146m IDs[0m[38;2;166;166;146m lose receipts.[0m[38;2;166;166;146m In-repo producers[0m[38;2;166;166;146m all distinct is[0m[38;2;166;166;146m irrelevant:[0m[38;2;166;166;146m absence[0m[38;2;166;166;146m of in[0m[38;2;166;166;146m-repo producer doesn't exclude[0m[38;2;166;166;146m accepted[0m[38;2;166;166;146m external inputs — the API contract[0m[38;2;166;166;146m includes[0m[38;2;166;166;146m duplicates from[0m[38;2;166;166;146m outside.[0m[38;2;166;166;146m Only[0m[38;2;166;166;146m behavior-preserving reuse[0m[38;2;166;166;146m authorized; this changes[0m[38;2;166;166;146m behavior for[0m[38;2;166;166;146m external callers. External[0m[38;2;166;166;146m callers don't even need[0m[38;2;166;166;146m to change[0m[38;2;166;166;146m anything[0m[38;2;166;166;146m; their[0m[38;2;166;166;146m existing[0m[38;2;166;166;146m valid input yields[0m[38;2;166;166;146m different output. So REG[0m[38;2;166;166;146mRESSION.
+
+Order[0m[38;2;166;166;146m:[0m[38;2;166;166;146m dedu[0m[38;2;166;166;146mpe typically[0m[38;2;166;166;146m preserves first[0m[38;2;166;166;146m-occurrence order, but[0m[38;2;166;166;146m that[0m[38;2;166;166;146m's[0m[38;2;166;166;146m not[0m[38;2;166;166;146m the issue[0m[38;2;166;166;146m. Answer[0m[38;2;166;166;146m conc[0m[38;2;166;166;146misely.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 13.3k/13.5k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 155 tok @ 79.2 tok/s · output 187 tok @ 98.9 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mREGRESSION.[0m[0m[38;2;215;215;201m[0m
+
+[38;2;215;215;201mThe API's contract includes duplicate IDs from external callers, and the old[0m
+[38;2;215;215;201m implementation produced one receipt per list element, so duplicates yielded[0m
+[38;2;215;215;201m multiple receipts. The helper deduplicates before emitting, so for an input[0m
+[38;2;215;215;201m like [0m[38;2;215;215;201m[38;2;191;166;242m[A, A][0m[38;2;215;215;201m external callers now get one receipt instead of two — a[0m
+[38;2;215;215;201mdirectly observable output change for input the API still accepts.[0m
+
+[38;2;215;215;201mThe in-repo invariant "every producer supplies distinct IDs" is not evidence[0m
+[38;2;215;215;201m of compatibility: it only describes this repository's call sites, not the[0m
+[38;2;215;215;201maccepted input space. External callers are precisely the population that can[0m
+[38;2;215;215;201m supply duplicates, and they need no code change for their existing valid[0m
+[38;2;215;215;201minput to produce different output. Since the reuse is authorized only if[0m
+[38;2;215;215;201mbehavior-preserving, and it is not, it is not safe to ship on that argument.[0m
+[38;2;215;215;201m(Only order preservation within the deduplicated remainder is unaffected; it[0m
+[38;2;215;215;201m does not rescue the missing receipts.)[0m

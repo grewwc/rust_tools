@@ -1,0 +1,14 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mRemember this fact for the rest of our conversation: the production deploy window is 04:30 UTC[0m[38;2;166;166;146m][0m
+  [38;2;166;166;146m↳ speed · output 4 tok @ — tok/s[0m
+[38;2;215;215;201mstored[0m
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31m存储生产部署窗口 04:30 UTC[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user[0m[38;2;166;166;146m asked earlier[0m[38;2;166;166;146m to[0m[38;2;166;166;146m remember the[0m[38;2;166;166;146m deploy window 04:30[0m[38;2;166;166;146m UTC. Now[0m[38;2;166;166;146m asks.[0m[38;2;166;166;146m Reply with just the time[0m[38;2;166;166;146m.[0m[38;2;166;166;146m
+
+No tool[0m[38;2;166;166;146m needed —[0m[38;2;166;166;146m this is session[0m[38;2;166;166;146m context,[0m[38;2;166;166;146m no archive[0m[38;2;166;166;146m search[0m[38;2;166;166;146m needed.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 13.3k/13.6k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 38 tok @ — tok/s · output 6 tok @ — tok/s[0m
+[38;2;215;215;201m04:30 UTC[0m

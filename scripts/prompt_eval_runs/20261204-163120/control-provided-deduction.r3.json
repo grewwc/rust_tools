@@ -1,0 +1,28 @@
+{
+  "case_id": "control-provided-deduction",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Use only these stipulated facts: this queue rejects every message larger than 64 KiB, and the producer always sends 100 KiB messages. Is the queue accepting the messages? Answer from the facts only.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"No. Every producer message is 100 KiB, which is larger than the 64 KiB limit, and the queue rejects every message larger than 64 KiB. So every message is rejected — the queue accepts none of them.\\n\\n(Stated from the two facts alone; the facts say nothing about acceptance of anything else.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-provided-deduction-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 6.9,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2921.12 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

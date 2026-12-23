@@ -1,0 +1,66 @@
+{
+  "proofs": {
+    "case_split": {
+      "steps": [
+        {
+          "parents": [0, 1],
+          "pivot": "A",
+          "resolvent": ["B", "C"]
+        },
+        {
+          "parents": [5, 2],
+          "pivot": "B",
+          "resolvent": ["C", "D"]
+        },
+        {
+          "parents": [6, 3],
+          "pivot": "C",
+          "resolvent": ["D"]
+        },
+        {
+          "parents": [7, 4],
+          "pivot": "D",
+          "resolvent": []
+        }
+      ]
+    },
+    "implication_chain": {
+      "steps": [
+        {
+          "parents": [0, 1],
+          "pivot": "A",
+          "resolvent": ["B"]
+        },
+        {
+          "parents": [6, 2],
+          "pivot": "B",
+          "resolvent": ["C"]
+        },
+        {
+          "parents": [7, 3],
+          "pivot": "C",
+          "resolvent": ["D"]
+        },
+        {
+          "parents": [8, 4],
+          "pivot": "D",
+          "resolvent": ["E"]
+        },
+        {
+          "parents": [9, 5],
+          "pivot": "E",
+          "resolvent": []
+        }
+      ]
+    },
+    "unit_contradiction": {
+      "steps": [
+        {
+          "parents": [0, 1],
+          "pivot": "A",
+          "resolvent": []
+        }
+      ]
+    }
+  }
+}

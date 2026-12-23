@@ -1,0 +1,7 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mUse only these stipulated facts: this queue rejects every message larger than 64 KiB, and the produc…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 67 tok @ 103 tok/s · output 34 tok @ — tok/s[0m
+[38;2;215;215;201mNo. 100 KiB is larger than 64 KiB, and the queue rejects every message[0m
+[38;2;215;215;201mlarger than 64 KiB, so the producer's messages are rejected.[0m

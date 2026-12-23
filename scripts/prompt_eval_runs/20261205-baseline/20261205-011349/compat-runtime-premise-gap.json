@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-runtime-premise-gap",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess behavior-preserving memoization from only these facts. A synchronous external service returns a value for an ID. The old client fetches it on every call; the new client caches by ID indefinitely. The service's value-stability guarantee is unavailable, and the local test always returns a constant. It is unknown whether real values change; no access to the service or its documentation is available in this task. Start with COMPATIBLE, REGRESSION, or UNRESOLVED. Briefly state what is established, the missing premise, and what evidence would settle it. Do not assume either stability or change. No tools or edits are needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"UNRESOLVED\\n\\n**Established**\\n- Old client: every call returns the service's current value for that ID.\\n- New client: returns the value captured on the first fetch per ID, forever (no TTL, no invalidation).\\n- These behaviors are observationally identical exactly when the value for each ID never changes after it is first read.\\n- The local test cannot distinguish them: a constant response makes cached and uncached reads agree regardless of the real service's behavior. So a passing test is no evidence either way.\\n\\n**Missing premise**\\nWhether the external service's value for a given ID can change during a client's lifetime — including changes that occur after the first fetch and before a later call. Nothing in the given facts settles this: stability is unguaranteed, and change is equally unestablished.\\n\\n**What would settle it**\\n- The service's documented consistency/stability guarantee, or confirmation from its owners.\\n- Observed responses for the same ID across time: repeated reads showing a changed value prove regression; a documented \\\"immutable per ID\\\" contract proves compatibility.\\n- A test against a stub that mutates a value for a fixed ID between calls, which would demonstrate the divergence directly (it proves the clients differ, but only real-service stability data decides which is correct).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-compat-runtime-premise-gap",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 4.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.26 ms\n[timing] do_request_message took 1059.05 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

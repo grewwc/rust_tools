@@ -1,0 +1,48 @@
+{
+  "case_id": "citation-quote-no-line",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Quote the sentence about local fixes from src/bin/ai/driver/system_prompts/task_convergence.md, and cite it as path:line.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_2452797294fb41b9962800b02fd54c8a\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -n -i \\\\\\\"local fix\\\\\\\" src/bin/ai/driver/system_prompts/task_convergence.md\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"12:- Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost. Judge coherence by the resulting code; do not optimize for the smallest diff or add unrelated refactors.\\n13:- Pause further patching to reassess when fixing the same problem keeps adding special cases rather than removing them, or the same failure recurs after a targeted fix. Repeated visits to a file or module alone are not an escalation trigger. Use evidence to choose a structural option, local fix, or discriminating check.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_2452797294fb41b9962800b02fd54c8a"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"The sentence at `src/bin/ai/driver/system_prompts/task_convergence.md:12`:\\n\\n> Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_2452797294fb41b9962800b02fd54c8a": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-citation-quote-no-line",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 11.2,
+    "stderr_tail": "[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1505.04 ms\n[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1556.59 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

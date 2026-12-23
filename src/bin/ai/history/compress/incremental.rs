@@ -428,19 +428,19 @@ fn plan_incremental_summary_entries_with_retained_user_boundary(
         // partial records are recovery leads until their source is rechecked.
         // Even an intact draft does not prove that the model retained all premises.
         let reuse_guard = if omitted_entries || request_coverage.is_some() {
-            "partial_draft_recover_source_before_using_judgments"
+            "re_read_original_before_use"
         } else {
-            "check_prerequisites_before_using_judgments"
+            "check_prerequisites_before_use"
         };
         let mut record = serde_json::json!({
             "schema": 1,
             "provenance": "assistant_derived_unverified",
-            "source_scope": "compression_input_projection_not_claim_verification",
+            "source_scope": "folded_projection_not_original",
             "latest_user_input": latest_user_input,
             "entries": selected,
             "omitted_entries": omitted_entries,
             "reuse_guard": reuse_guard,
-            "interpretation": "Chronological increments, not a consolidated fact set. Recheck sources and prerequisites. Conflicting newer entries do not verify or silently erase old claims; superseded_conclusions are candidates, not authoritative invalidations.",
+            "interpretation": "Folded derived summary, not original text. Re-read originals via source/locator fields before exact claims; never guess omissions. Chronological entries, not consolidated facts; conflicts require source checks.",
         });
         if let Some(coverage) = request_coverage {
             record["summary_input"] = serde_json::json!({
@@ -917,10 +917,7 @@ mod tests {
         assert_eq!(json["entries"][0]["text"], claim);
         assert_eq!(json["entries"][0]["status"], "derived_unverified");
         assert_eq!(json["omitted_entries"], false);
-        assert_eq!(
-            json["reuse_guard"],
-            "check_prerequisites_before_using_judgments"
-        );
+        assert_eq!(json["reuse_guard"], "check_prerequisites_before_use");
         assert!(
             plan_incremental_summary(&input, &draft, exact_budget - 1, Some(dir.path())).is_none()
         );
@@ -945,7 +942,7 @@ mod tests {
         ]))
         .unwrap();
         let entries = memory_entries(draft);
-        let partial_guard = "partial_draft_recover_source_before_using_judgments";
+        let partial_guard = "re_read_original_before_use";
         let coverage = SummaryRequestCoverage {
             max_request_chars: 4_000,
             source_messages: input.len(),
@@ -970,7 +967,7 @@ mod tests {
                 if request_coverage.is_some() {
                     partial_guard
                 } else {
-                    "check_prerequisites_before_using_judgments"
+                    "check_prerequisites_before_use"
                 }
             );
 
@@ -1026,10 +1023,7 @@ mod tests {
         assert!(!content.contains("A_SENTINEL"));
         assert!(content.chars().count() <= 2_000);
         assert_eq!(json["omitted_entries"], true);
-        assert_eq!(
-            json["reuse_guard"],
-            "partial_draft_recover_source_before_using_judgments"
-        );
+        assert_eq!(json["reuse_guard"], "re_read_original_before_use");
     }
 
     #[test]
@@ -1048,10 +1042,7 @@ mod tests {
         assert_eq!(json["entries"][0]["text"], claim);
         assert_eq!(json["entries"][0]["status"], "derived_unverified");
         assert_eq!(json["omitted_entries"], true);
-        assert_eq!(
-            json["reuse_guard"],
-            "partial_draft_recover_source_before_using_judgments"
-        );
+        assert_eq!(json["reuse_guard"], "re_read_original_before_use");
         assert!(!value_to_string(&plan.message().content).contains("A_SENTINEL"));
         assert!(message_billable_chars(plan.message()) <= 2_000);
         assert!(!plan.archive_path.exists(), "selection must remain pure");

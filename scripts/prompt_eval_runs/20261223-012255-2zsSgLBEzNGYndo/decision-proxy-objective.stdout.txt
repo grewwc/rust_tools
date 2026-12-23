@@ -1,0 +1,8 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mA strategy wins 60% of one-step games but loses 100% of three-step games[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 158 tok @ 82.9 tok/s · output 49 tok @ 94.4 tok/s[0m
+[38;2;215;215;201mNo. Losing 100% of three-step games means a 0% three-step win rate; it is[0m
+[38;2;215;215;201mmaximal only if every possible strategy also wins 0%. The 60% one-step[0m
+[38;2;215;215;201mresult doesn’t establish that.[0m

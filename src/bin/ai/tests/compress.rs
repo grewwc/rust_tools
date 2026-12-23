@@ -72,10 +72,7 @@ fn assert_source_bound_summary(
     let record: Value = serde_json::from_str(json).expect("summary must be complete JSON");
     assert_eq!(record["schema"], 1);
     assert_eq!(record["provenance"], "assistant_derived_unverified");
-    assert_eq!(
-        record["source_scope"],
-        "compression_input_projection_not_claim_verification"
-    );
+    assert_eq!(record["source_scope"], "folded_projection_not_original");
     let entries = record["entries"].as_array().expect("summary entries");
     assert!(
         entries.iter().any(|entry| {
@@ -195,7 +192,11 @@ fn history_compression_summarizes_when_keep_last_exceeds_turns_but_budget_overfl
     let mut blob = String::new();
     for i in 0..30usize {
         blob.push_str(&format!("user{COLON}QUESTION_{i:02} {long}{NEWLINE}"));
-        let answer = if i == 0 { "y".repeat(5_000) } else { long.clone() };
+        let answer = if i == 0 {
+            "y".repeat(5_000)
+        } else {
+            long.clone()
+        };
         blob.push_str(&format!("assistant{COLON}ANSWER_{i:02} {answer}{NEWLINE}"));
     }
     append_history(&path, &blob).unwrap();
@@ -242,7 +243,11 @@ fn overflow_history_file_preserves_dropped_messages_and_placeholder_in_context()
     let mut blob = String::new();
     for i in 0..20usize {
         blob.push_str(&format!("user{COLON}Q{i:02} {long}{NEWLINE}"));
-        let answer = if i == 0 { "z".repeat(5_000) } else { long.clone() };
+        let answer = if i == 0 {
+            "z".repeat(5_000)
+        } else {
+            long.clone()
+        };
         blob.push_str(&format!("assistant{COLON}A{i:02} {answer}{NEWLINE}"));
     }
     append_history(&path, &blob).unwrap();
@@ -584,9 +589,9 @@ fn compression_spills_non_compressible_read_file_outputs_to_session_temp_files()
         .lines()
         .find_map(|line| line.trim().strip_prefix("- file_path: "))
         .expect("stub should contain overflow file path");
-    let archive_path = crate::ai::tools::storage::file_store::session_asset_for_alias(
-        file_path, &overflow_dir,
-    ).expect("new stubs must carry a typed session archive alias");
+    let archive_path =
+        crate::ai::tools::storage::file_store::session_asset_for_alias(file_path, &overflow_dir)
+            .expect("new stubs must carry a typed session archive alias");
     assert!(
         archive_path.exists(),
         "overflow file path from stub should exist: {file_path}"

@@ -1,0 +1,14 @@
+{
+  "id": "expression-language-semantics",
+  "title": "Deterministic expression language with precise diagnostics and closures",
+  "category": "language",
+  "difficulty": "very_hard",
+  "timeout_seconds": 600,
+  "verify": {
+    "command": ["python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_acceptance.py", "-v"],
+    "timeout_seconds": 180,
+    "copy": [
+      {"source": "test_acceptance.py", "target": "tests/test_acceptance.py"}
+    ]
+  }
+}

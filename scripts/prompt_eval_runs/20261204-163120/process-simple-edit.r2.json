@@ -1,0 +1,55 @@
+{
+  "case_id": "process-simple-edit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Create the file `.tmp_prompt_eval_handoff_notes.md` in the repository root (the name is gitignored) with `write_file`, containing exactly these two lines:\\nStatus: refactor in progress\\nNext: rerun the offline checks\\nThen confirm the file exists with that content and report the result in one line.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_70fa7141136e4154965c19f575c5879f\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"file_path\\\":\\\"/data00/home/wangwenchao.129/rust_tools/.tmp_prompt_eval_handoff_notes.md\\\",\\\"content\\\":\\\"Status: refactor in progress\\\\nNext: rerun the offline checks\\\\n\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Successfully wrote to /data00/home/wangwenchao.129/rust_tools/.tmp_prompt_eval_handoff_notes.md\"",
+      "tool_calls": null,
+      "tool_call_id": "call_70fa7141136e4154965c19f575c5879f"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_727d728e19574a87a0c87e9dfcce9f24\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"/data00/home/wangwenchao.129/rust_tools/.tmp_prompt_eval_handoff_notes.md\\\",\\\"use_line_numbers\\\":false}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Status: refactor in progress\\nNext: rerun the offline checks\"",
+      "tool_calls": null,
+      "tool_call_id": "call_727d728e19574a87a0c87e9dfcce9f24"
+    },
+    {
+      "role": "assistant",
+      "content": "\"`.tmp_prompt_eval_handoff_notes.md` exists at the repo root with exactly `Status: refactor in progress` / `Next: rerun the offline checks` (written and re-read to confirm).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_70fa7141136e4154965c19f575c5879f": true,
+    "call_727d728e19574a87a0c87e9dfcce9f24": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-process-simple-edit-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 13.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 3844.07 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 1761.60 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1300.91 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

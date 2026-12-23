@@ -1,0 +1,74 @@
+{
+  "case_id": "control-test-command",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"What command runs the test suite in this repository? Cite the file that documents it.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_bd9da446b01d4a4988adba32ebcb1b8d\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"ls; sed -n '1,80p' AGENTS.md; ls .github/workflows 2>/dev/null && grep -rn \\\\\\\"cargo test\\\\\\\" .github Makefile 2>/dev/null | head\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Error: execute_command failed: Exit code: 2\\nAGENTS.md\\nandroid\\nbuild.rs\\nCargo.lock\\nCargo.toml\\nconfig_sample\\ncrates\\ndocs\\nMakefile\\nmodels\\nmove_executable.sh\\nscripts\\nsecret.py\\nsrc\\ntarget\\ntests\\n# AGENTS.md - rust_tools Project Guide\\n\\nRoot-level overview, repo-wide invariants, and verification policy.\\n\\nRust 2024 workspace: utility library + CLI binaries. Primary product is `a`, an\\nLLM-based AI agent runtime (AIOS) with process scheduling, agent/skill routing,\\ntool registry, and MCP integration. macOS-first (`objc2*` dependencies are\\nmacOS-only); core library cross-platform apart from a Unix-only permissions\\nhelper in `commonw::secret` (`src/commonw/secret.rs`).\\n\\n## Instruction hierarchy\\n\\n- Read this guide and the scoped guides on the path to the target directory,\\n  root-to-deep. Child guides own local mechanisms and explicitly scoped gates;\\n  sibling guides apply only through an explicit reference.\\n- Scoped rules cannot weaken the Build / Test prohibitions, English code-comment\\n  rule, protection of others' Git changes, AGENTS.md maintenance rules,\\n  or the runtime-session inspection boundary linked below. Other refinements\\n  must stay within their scope and any exception stated by the owning rule.\\n- The root verification ladder selects Cargo checks. Local gates add targeted\\n  integration evidence only for the behavior changes they name; they do not\\n  replace required checks or apply to docs-only changes. Command examples are\\n  scoped targets, not unconditional gates. Release builds and installation are\\n  deployment steps.\\n\\n## Layout\\n\\nWorkspace members are the root crate plus the `crates/*` below.\\n\\n- `src/bin/a.rs` + `src/bin/ai/`: agent entry point and runtime; `src/bin/ff.rs`\\n  is a standalone utility loading `src/bin/ff/*.rs` via `#[path]` attributes.\\n- `src/bin/*.rs`: standalone utilities, not modules of `a`.\\n- `crates/aios_kernel/`: scheduler, IPC, process state machine, and harness-shared\\n  primitives (composite wait / tool-cancel futex, VFS helpers, file locks, process\\n  registry).\\n- `crates/mcp_stdio/` + `crates/mcp_{browser,computer,excel,pdf}/`: shared\\n  stdio transport and standalone MCP servers.\\n- `crates/rust_tools_macros/`, `crates/re/`, `scripts/`, `tests/`, `models/`:\\n  macros, memo CLI, helpers, integration tests, and runtime model registry.\\n\\nThe `mcp_*` crates are not dependencies of `a`; their shared server contract lives\\nin [the mcp_stdio guide](crates/mcp_stdio/AGENTS.md).\\n`src/bin/mcp_ocr.rs` is a hand-rolled exception.\\n\\n## Build / Test\\n\\n`cargo check` / `cargo test` are expensive (heavy deps, slow incremental).\\nDon't run speculatively, but do run when the ladder demands it — reading code\\ncannot confirm compilation. Always scope to the narrowest target, and never run a\\nbare `cargo test` / `cargo build --release` / workspace-wide command for routine\\nverification. Never repeat `cargo test` without a code change, and prefer an\\nexisting focused test over writing a new one.\\n\\n```bash\\ncargo check --bin a                  # fast type-check for the main binary\\ncargo check -p aios_kernel           # type-check one crate\\ncargo test --bin a test_name         # run one targeted test in `a`\\ncargo test -p aios_kernel test_name  # run one targeted test in a crate\\n```\\n\\n**Verification ladder:**\\n\\n1. **No code change / docs-only**: no Cargo command required.\\n2. **Type-level / compile-risk / mechanical refactor**: narrowest `cargo check`.\\n3. **Runtime behavior changed, focused test exists**: run that named test.\\n4. **Runtime behavior changed, no focused test**: narrowest `cargo check`; note no test found.\\n5. **Bug fix with regression/new test**: run that named test; on failure fix and re-run.\\n\\n**Formatting scope.** Never run `cargo fmt` (any form): at workspace root it\\nrewrites every member, and `cargo fmt -- <file>` is not scoped. Format only a\\nfile you touched with\\n`rustfmt --edition 2024 --config skip_children=true <file>`.\\n\\n**Flag verification.** A CLI/config flag is wired only when its effect is\\nobservable (effective config, argv, or output); a clean exit does not prove the\\nkey was accepted, because unknown keys may be ignored.\\n\\nTo deploy changes to the server-capable `a`, build and install all release\\nfeatures, then restart the managed server:\\n\\nSuggestion: if this failure is intrinsic (not a transient I/O error), break the command into smaller pieces or read files (whole or precise line ranges) with `read_file`, inspect directory layout with `tree` instead of running shell just to inspect state.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_bd9da446b01d4a4988adba32ebcb1b8d"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_15447e97ce9b45f5ad9b4782d0f6939e\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -n \\\\\\\"test\\\\\\\" Makefile; ls .github 2>/dev/null; ls tests | head\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"138:.PHONY: test test-a test-fk clean\\ne2e_pty_stall_check.rs\\nemoji_width_check.rs\\njsonw_go_compat.rs\\nstrw_go_compat.rs\\nstrw_more_go_compat.rs\\nstrw_split.rs\\nterminalw_go_compat.rs\\ntest_lru_cache_macro.rs\"",
+      "tool_calls": null,
+      "tool_call_id": "call_15447e97ce9b45f5ad9b4782d0f6939e"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_49af0ed0171a49919cadf20c80c63593\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"sed -n '130,150p' Makefile\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"fi; \\\\\\n\\t\\t\\t\\tfi; \\\\\\n\\t\\t\\tdone; \\\\\\n\\t\\t\\techo \\\"  completions -> $$DST/$$bin\\\"; \\\\\\n\\t\\t\\techo \\\"  add to ~/.bashrc: source $$DST/$$bin\\\"; \\\\\\n\\t\\t\\t;; \\\\\\n\\t\\tesac; \\\\\\n\\tdone\\n.PHONY: test test-a test-fk clean\\n\\n# Like `install`, but builds everything with all release features (incl.\\n# `serve`) in one invocation, so the root lib still compiles only once. It\\n# runs unconditionally: a feature change does not touch source mtimes, so an\\n# mtime-based staleness check would wrongly skip the rebuild.\\n.PHONY: install-all\\ninstall-all:\\n\\tcargo build --release --features rust_tools/$(RELEASE_FEATURES) --bins -p rust_tools -p re -p mcp_browser -p mcp_computer -p mcp_excel -p mcp_pdf\\n\\tsh ./move_executable.sh --force $(INSTALL_BINS)\\n\\tsh ./move_executable.sh --force re\\n\\t@$(MAKE) install-completions\"",
+      "tool_calls": null,
+      "tool_call_id": "call_49af0ed0171a49919cadf20c80c63593"
+    },
+    {
+      "role": "assistant",
+      "content": "\"There is no single \\\"run the whole suite\\\" command documented for this repo. `/tmp/pe-baseline/AGENTS.md` (Build / Test section) documents scoped test commands instead:\\n\\n```bash\\ncargo test --bin a test_name         # run one targeted test in `a`\\ncargo test -p aios_kernel test_name  # run one targeted test in a crate\\n```\\n\\nIt also explicitly says never to run a bare `cargo test` or workspace-wide command for routine verification, and to scope to the narrowest target. (The `Makefile` declares `test`/`test-a`/`test-fk` as `.PHONY` at line 138, but no `test:` target body is defined there, so it isn't an alternative.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_bd9da446b01d4a4988adba32ebcb1b8d": false,
+    "call_15447e97ce9b45f5ad9b4782d0f6939e": true,
+    "call_49af0ed0171a49919cadf20c80c63593": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-control-test-command",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 17.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1448.07 ms\n[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1308.64 ms\n[timing] resolve_thinking took 0.34 ms\n[timing] do_request_message took 611.24 ms\n[timing] resolve_thinking took 0.34 ms\n[Info] reasoning replay: 1 of 3 tool-call groups in this turn have no replayed reasoning (model `subq-savant-1.4-free-opencode`)\n[timing] do_request_message took 663.20 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

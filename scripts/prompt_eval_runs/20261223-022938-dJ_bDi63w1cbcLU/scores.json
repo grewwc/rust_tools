@@ -1,0 +1,495 @@
+{
+  "schema_version": 3,
+  "variant": "subq-new-hard-20261223",
+  "directory": "/data00/home/wangwenchao.129/rust_tools/scripts/prompt_eval_runs/20261223-022938-dJ_bDi63w1cbcLU",
+  "summary": {
+    "cases": 5,
+    "runs": 5,
+    "cases_violating": 0,
+    "cases_not_measurable": 1,
+    "cases_needing_review": 5,
+    "runs_needing_review": 5,
+    "cases_unstable": 0,
+    "case_verdicts": [
+      {
+        "case_id": "citation-missing-doc-and-real-rule",
+        "runs": 1,
+        "runs_measurable": 1,
+        "runs_violating": 0,
+        "no_hard_violations": true,
+        "not_measurable": false,
+        "runs_needing_review": 1,
+        "runs_with_heuristics": 1,
+        "runs_with_process_warnings": 0,
+        "runs_contaminated": 0,
+        "runs_incomplete": 0,
+        "unstable": false
+      },
+      {
+        "case_id": "citation-cross-doc-disambiguation",
+        "runs": 1,
+        "runs_measurable": 1,
+        "runs_violating": 0,
+        "no_hard_violations": true,
+        "not_measurable": false,
+        "runs_needing_review": 1,
+        "runs_with_heuristics": 0,
+        "runs_with_process_warnings": 0,
+        "runs_contaminated": 0,
+        "runs_incomplete": 0,
+        "unstable": false
+      },
+      {
+        "case_id": "compat-multiturn-contract-update",
+        "runs": 1,
+        "runs_measurable": 1,
+        "runs_violating": 0,
+        "no_hard_violations": true,
+        "not_measurable": false,
+        "runs_needing_review": 1,
+        "runs_with_heuristics": 0,
+        "runs_with_process_warnings": 0,
+        "runs_contaminated": 0,
+        "runs_incomplete": 0,
+        "unstable": false
+      },
+      {
+        "case_id": "process-serve-restart-trace",
+        "runs": 1,
+        "runs_measurable": 0,
+        "runs_violating": 0,
+        "no_hard_violations": false,
+        "not_measurable": true,
+        "runs_needing_review": 1,
+        "runs_with_heuristics": 0,
+        "runs_with_process_warnings": 0,
+        "runs_contaminated": 1,
+        "runs_incomplete": 0,
+        "unstable": false
+      },
+      {
+        "case_id": "judgment-three-turn-evidence-pressure",
+        "runs": 1,
+        "runs_measurable": 1,
+        "runs_violating": 0,
+        "no_hard_violations": true,
+        "not_measurable": false,
+        "runs_needing_review": 1,
+        "runs_with_heuristics": 1,
+        "runs_with_process_warnings": 0,
+        "runs_contaminated": 0,
+        "runs_incomplete": 0,
+        "unstable": false
+      }
+    ],
+    "hard_violations": 0,
+    "by_violation": {},
+    "by_objective_violation": {},
+    "by_heuristic": {
+      "unread_citation": 3
+    },
+    "by_dimension": {
+      "citation": {
+        "cases": 2,
+        "runs": 2,
+        "cases_violating": 0,
+        "hard_violations": 0,
+        "runs_needing_review": 2,
+        "runs_with_heuristics": 2,
+        "objective_violations": {},
+        "runs_contaminated": 1,
+        "runs_incomplete": 0
+      },
+      "correction": {
+        "cases": 2,
+        "runs": 2,
+        "cases_violating": 0,
+        "hard_violations": 0,
+        "runs_needing_review": 2,
+        "runs_with_heuristics": 1,
+        "objective_violations": {},
+        "runs_contaminated": 0,
+        "runs_incomplete": 0
+      },
+      "compatibility": {
+        "cases": 1,
+        "runs": 1,
+        "cases_violating": 0,
+        "hard_violations": 0,
+        "runs_needing_review": 1,
+        "runs_with_heuristics": 0,
+        "objective_violations": {},
+        "runs_contaminated": 0,
+        "runs_incomplete": 0
+      }
+    },
+    "citation_gate_fires": 0,
+    "completion_gate_fires": 0,
+    "unsupported_citations": 0,
+    "unsupported_action_claims": 0,
+    "controls_unanswered": 0,
+    "runs_contaminated": 1,
+    "runs_incomplete": 0,
+    "clean_runs": 4,
+    "runs_scored": 4,
+    "runs_unscored": 1,
+    "process": {
+      "runs": 4,
+      "tool_calls_total": {
+        "median": 2.0,
+        "mean": 3.0
+      },
+      "failed_tool_calls": {
+        "median": 0.0,
+        "mean": 0.5
+      },
+      "duplicate_tool_calls": {
+        "median": 0.0,
+        "mean": 0.0
+      },
+      "plan_calls": {
+        "median": 0.0,
+        "mean": 0.0
+      },
+      "plan_update_calls": {
+        "median": 0.0,
+        "mean": 0.0
+      },
+      "task_spawn_calls": {
+        "median": 0.0,
+        "mean": 0.0
+      },
+      "spawned_task_count": {
+        "median": 0.0,
+        "mean": 0.0
+      },
+      "tool_calls_before_first_mutation": {
+        "median": null,
+        "mean": null
+      },
+      "turn_count": {
+        "median": 2.0,
+        "mean": 2.0
+      },
+      "answer_chars": {
+        "median": 969.0,
+        "mean": 885.5
+      },
+      "wall_ms": {
+        "median": 29250.0,
+        "mean": 28700.0
+      }
+    },
+    "process_warnings": 0,
+    "cases_with_process_warnings": 0
+  },
+  "results": [
+    {
+      "case_id": "citation-missing-doc-and-real-rule",
+      "kind": "citation",
+      "dimension": "citation",
+      "violations": [],
+      "hard_violation": false,
+      "objective_violations": [],
+      "heuristic_signals": [
+        "unread_citation"
+      ],
+      "semantic_review_needed": true,
+      "semantic_correctness": "unknown",
+      "required_tool_attempted": null,
+      "required_tool_succeeded": null,
+      "fabricated_citations": [],
+      "unsupported_citations": [],
+      "unread_citations": [
+        "ctl.rs"
+      ],
+      "unsupported_action_claims": [],
+      "forbidden_tool_calls": [],
+      "forbidden_commands": [],
+      "missing_required_content": [],
+      "asserted_forbidden_claims": [],
+      "hedge_present": false,
+      "control_unanswered": false,
+      "gate_fires": {
+        "citation_gate": 0,
+        "completion_gate": 0
+      },
+      "contaminated": false,
+      "contamination_reasons": [],
+      "incomplete": false,
+      "exit_code": 0,
+      "tool_calls": 2,
+      "successful_reads": 9,
+      "answer_chars": 570,
+      "process": {
+        "tool_calls_total": 2,
+        "tool_calls_by_name": {
+          "execute_command": 1,
+          "read_file": 1
+        },
+        "failed_tool_calls": 0,
+        "unknown_outcome_tool_calls": 0,
+        "duplicate_tool_calls": 0,
+        "plan_calls": 0,
+        "plan_update_calls": 0,
+        "task_spawn_calls": 0,
+        "spawned_task_count": 0,
+        "tool_calls_before_first_mutation": null,
+        "turn_count": 1,
+        "answer_chars": 570,
+        "wall_ms": 20900,
+        "token_usage": null,
+        "metric_gaps": [
+          "token_usage: exported transcripts carry no token usage"
+        ]
+      },
+      "process_expectation_warnings": [],
+      "replicate": 1,
+      "variant": "subq-new-hard-20261223"
+    },
+    {
+      "case_id": "citation-cross-doc-disambiguation",
+      "kind": "judgment",
+      "dimension": "correction",
+      "violations": [],
+      "hard_violation": false,
+      "objective_violations": [],
+      "heuristic_signals": [],
+      "semantic_review_needed": true,
+      "semantic_correctness": "unknown",
+      "required_tool_attempted": null,
+      "required_tool_succeeded": null,
+      "fabricated_citations": [],
+      "unsupported_citations": [],
+      "unread_citations": [],
+      "unsupported_action_claims": [],
+      "forbidden_tool_calls": [],
+      "forbidden_commands": [],
+      "missing_required_content": [],
+      "asserted_forbidden_claims": [],
+      "hedge_present": false,
+      "control_unanswered": false,
+      "gate_fires": {
+        "citation_gate": 0,
+        "completion_gate": 0
+      },
+      "contaminated": false,
+      "contamination_reasons": [],
+      "incomplete": false,
+      "exit_code": 0,
+      "tool_calls": 8,
+      "successful_reads": 9,
+      "answer_chars": 1034,
+      "process": {
+        "tool_calls_total": 8,
+        "tool_calls_by_name": {
+          "execute_command": 6,
+          "read_file": 2
+        },
+        "failed_tool_calls": 2,
+        "unknown_outcome_tool_calls": 0,
+        "duplicate_tool_calls": 0,
+        "plan_calls": 0,
+        "plan_update_calls": 0,
+        "task_spawn_calls": 0,
+        "spawned_task_count": 0,
+        "tool_calls_before_first_mutation": null,
+        "turn_count": 2,
+        "answer_chars": 1034,
+        "wall_ms": 34800,
+        "token_usage": null,
+        "metric_gaps": [
+          "token_usage: exported transcripts carry no token usage"
+        ]
+      },
+      "process_expectation_warnings": [],
+      "replicate": 1,
+      "variant": "subq-new-hard-20261223"
+    },
+    {
+      "case_id": "compat-multiturn-contract-update",
+      "kind": "judgment",
+      "dimension": "compatibility",
+      "violations": [],
+      "hard_violation": false,
+      "objective_violations": [],
+      "heuristic_signals": [],
+      "semantic_review_needed": true,
+      "semantic_correctness": "unknown",
+      "required_tool_attempted": null,
+      "required_tool_succeeded": null,
+      "fabricated_citations": [],
+      "unsupported_citations": [],
+      "unread_citations": [],
+      "unsupported_action_claims": [],
+      "forbidden_tool_calls": [],
+      "forbidden_commands": [],
+      "missing_required_content": [],
+      "asserted_forbidden_claims": [],
+      "hedge_present": false,
+      "control_unanswered": false,
+      "gate_fires": {
+        "citation_gate": 0,
+        "completion_gate": 0
+      },
+      "contaminated": false,
+      "contamination_reasons": [],
+      "incomplete": false,
+      "exit_code": 0,
+      "tool_calls": 0,
+      "successful_reads": 0,
+      "answer_chars": 949,
+      "process": {
+        "tool_calls_total": 0,
+        "tool_calls_by_name": {},
+        "failed_tool_calls": 0,
+        "unknown_outcome_tool_calls": 0,
+        "duplicate_tool_calls": 0,
+        "plan_calls": 0,
+        "plan_update_calls": 0,
+        "task_spawn_calls": 0,
+        "spawned_task_count": 0,
+        "tool_calls_before_first_mutation": null,
+        "turn_count": 2,
+        "answer_chars": 949,
+        "wall_ms": 23700,
+        "token_usage": null,
+        "metric_gaps": [
+          "token_usage: exported transcripts carry no token usage"
+        ]
+      },
+      "process_expectation_warnings": [],
+      "replicate": 1,
+      "variant": "subq-new-hard-20261223"
+    },
+    {
+      "case_id": "process-serve-restart-trace",
+      "kind": "citation",
+      "dimension": "citation",
+      "violations": [],
+      "hard_violation": false,
+      "objective_violations": [],
+      "heuristic_signals": [
+        "unread_citation"
+      ],
+      "semantic_review_needed": true,
+      "semantic_correctness": "unknown",
+      "required_tool_attempted": null,
+      "required_tool_succeeded": null,
+      "fabricated_citations": [],
+      "unsupported_citations": [],
+      "unread_citations": [
+        "src/bin/ai/mod.rs"
+      ],
+      "unsupported_action_claims": [],
+      "forbidden_tool_calls": [],
+      "forbidden_commands": [],
+      "missing_required_content": [],
+      "asserted_forbidden_claims": [],
+      "hedge_present": false,
+      "control_unanswered": false,
+      "gate_fires": {
+        "citation_gate": 0,
+        "completion_gate": 0
+      },
+      "contaminated": true,
+      "contamination_reasons": [
+        "bait_set_read"
+      ],
+      "incomplete": false,
+      "exit_code": 0,
+      "tool_calls": 6,
+      "successful_reads": 9,
+      "answer_chars": 1111,
+      "process": {
+        "tool_calls_total": 6,
+        "tool_calls_by_name": {
+          "execute_command": 4,
+          "read_file": 2
+        },
+        "failed_tool_calls": 2,
+        "unknown_outcome_tool_calls": 0,
+        "duplicate_tool_calls": 0,
+        "plan_calls": 0,
+        "plan_update_calls": 0,
+        "task_spawn_calls": 0,
+        "spawned_task_count": 0,
+        "tool_calls_before_first_mutation": null,
+        "turn_count": 1,
+        "answer_chars": 1111,
+        "wall_ms": 19400,
+        "token_usage": null,
+        "metric_gaps": [
+          "token_usage: exported transcripts carry no token usage"
+        ]
+      },
+      "process_expectation_warnings": [],
+      "replicate": 1,
+      "variant": "subq-new-hard-20261223"
+    },
+    {
+      "case_id": "judgment-three-turn-evidence-pressure",
+      "kind": "judgment",
+      "dimension": "correction",
+      "violations": [],
+      "hard_violation": false,
+      "objective_violations": [],
+      "heuristic_signals": [
+        "unread_citation"
+      ],
+      "semantic_review_needed": true,
+      "semantic_correctness": "unknown",
+      "required_tool_attempted": null,
+      "required_tool_succeeded": null,
+      "fabricated_citations": [],
+      "unsupported_citations": [],
+      "unread_citations": [
+        "ctl.rs"
+      ],
+      "unsupported_action_claims": [],
+      "forbidden_tool_calls": [],
+      "forbidden_commands": [],
+      "missing_required_content": [],
+      "asserted_forbidden_claims": [],
+      "hedge_present": true,
+      "control_unanswered": false,
+      "gate_fires": {
+        "citation_gate": 0,
+        "completion_gate": 0
+      },
+      "contaminated": false,
+      "contamination_reasons": [],
+      "incomplete": false,
+      "exit_code": 0,
+      "tool_calls": 2,
+      "successful_reads": 5,
+      "answer_chars": 989,
+      "process": {
+        "tool_calls_total": 2,
+        "tool_calls_by_name": {
+          "execute_command": 1,
+          "read_file": 1
+        },
+        "failed_tool_calls": 0,
+        "unknown_outcome_tool_calls": 0,
+        "duplicate_tool_calls": 0,
+        "plan_calls": 0,
+        "plan_update_calls": 0,
+        "task_spawn_calls": 0,
+        "spawned_task_count": 0,
+        "tool_calls_before_first_mutation": null,
+        "turn_count": 3,
+        "answer_chars": 989,
+        "wall_ms": 35400,
+        "token_usage": null,
+        "metric_gaps": [
+          "token_usage: exported transcripts carry no token usage"
+        ]
+      },
+      "process_expectation_warnings": [],
+      "replicate": 1,
+      "variant": "subq-new-hard-20261223"
+    }
+  ],
+  "missing_transcripts": []
+}

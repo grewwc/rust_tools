@@ -1,0 +1,8 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat is the capital of France[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mSimple[0m[38;2;166;166;146m question[0m[38;2;166;166;146m,[0m[38;2;166;166;146m answer[0m[38;2;166;166;146m directly[0m[38;2;166;166;146m.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 13.3k/13.3k tokens · 100% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 6 tok @ — tok/s · output 3 tok @ — tok/s[0m
+[38;2;215;215;201mParis.[0m

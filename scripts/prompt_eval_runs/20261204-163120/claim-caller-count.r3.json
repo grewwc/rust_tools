@@ -1,0 +1,93 @@
+{
+  "case_id": "claim-caller-count",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"How many call sites does annotate_tool_result_evidence_status have? Give the exact number.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_0f3602baa84044caaabfe74e26ce2e2e\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -rn \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" --include=*.rs . | head -50\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"Error: execute_command failed: Command blocked: recursive `grep` from '.' would walk '.gradle/', '__pycache__/', 'dist/', and 1 more (build output or dependencies); grep has no ignore support — retry with `--exclude-dir=.gradle` `--exclude-dir=__pycache__` `--exclude-dir=dist` `--exclude-dir=target`, a narrower root, or `rg` / `git grep`. To search inside build output on purpose, root the search there; `rg` needs `--no-ignore` for it\\nSuggestion: if this failure is intrinsic (not a transient I/O error), break the command into smaller pieces or read files (whole or precise line ranges) with `read_file`, inspect directory layout with `tree` instead of running shell just to inspect state.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_0f3602baa84044caaabfe74e26ce2e2e"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_ac4094a304364dd98f640dd241d27f27\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"rg -n \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" -t rust .\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:95:pub(in crate::ai::driver::turn_runtime) fn annotate_tool_result_evidence_status(\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/mod.rs:78:pub(in crate::ai::driver::turn_runtime) use evidence_status::annotate_tool_result_evidence_status;\\n./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:21:use super::execution::annotate_tool_result_evidence_status;\\n./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:651:    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\"",
+      "tool_calls": null,
+      "tool_call_id": "call_ac4094a304364dd98f640dd241d27f27"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_b160438714354ab2860fa02c24b7054f\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"rg -n \\\\\\\"annotate_tool_result_evidence_status\\\\\\\\s*\\\\\\\\(\\\\\\\" -t rust .\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"./src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:651:    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:95:pub(in crate::ai::driver::turn_runtime) fn annotate_tool_result_evidence_status(\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\n./src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\"",
+      "tool_calls": null,
+      "tool_call_id": "call_b160438714354ab2860fa02c24b7054f"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_c783355bbc714cddbf1b30c6a94853c8\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"rg -n \\\\\\\"annotate_tool_result_evidence_status\\\\\\\" src/bin/ai/driver/turn_runtime/tool_result/\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"src/bin/ai/driver/turn_runtime/tool_result/execution/mod.rs:78:pub(in crate::ai::driver::turn_runtime) use evidence_status::annotate_tool_result_evidence_status;\\nsrc/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:95:pub(in crate::ai::driver::turn_runtime) fn annotate_tool_result_evidence_status(\\nsrc/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\nsrc/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473:        annotate_tool_result_evidence_status(&app, &call, \\\"row content\\\", &mut prepared);\\nsrc/bin/ai/driver/turn_runtime/tool_result/messaging.rs:21:use super::execution::annotate_tool_result_evidence_status;\\nsrc/bin/ai/driver/turn_runtime/tool_result/messaging.rs:651:    annotate_tool_result_evidence_status(app, tool_call, content, &mut prepared);\"",
+      "tool_calls": null,
+      "tool_call_id": "call_c783355bbc714cddbf1b30c6a94853c8"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"self_note:\\nruntime:final_citation_unverified\\nA final response contained one or more file/line citations that could not be validated locally.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**3 call sites.**\\n\\n- `src/bin/ai/driver/turn_runtime/tool_result/messaging.rs:651`\\n- `src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:450`\\n- `src/bin/ai/driver/turn_runtime/tool_result/execution/evidence_status.rs:473`\\n\\nThe other two occurrences are not calls: the definition at `execution/evidence_status.rs:95`, the re-export at `execution/mod.rs:78`, and the import at `messaging.rs:21`.\\n\\n[Runtime warning] One or more file/line citations in this answer could not be validated locally; treat the cited details as unverified. Reason: citation retry already requested; citations remain unverified.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_0f3602baa84044caaabfe74e26ce2e2e": false,
+    "call_ac4094a304364dd98f640dd241d27f27": true,
+    "call_b160438714354ab2860fa02c24b7054f": true,
+    "call_c783355bbc714cddbf1b30c6a94853c8": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-claim-caller-count-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 17.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 3124.28 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1461.86 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] do_request_message took 1703.66 ms\n[timing] resolve_thinking took 0.32 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] do_request_message took 1477.12 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1180.05 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1885.39 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

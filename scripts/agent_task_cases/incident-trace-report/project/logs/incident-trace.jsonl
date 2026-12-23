@@ -1,0 +1,19 @@
+{"seq":1,"t":0,"trace_id":"tr-4821","record_type":"input","input_id":"in-r1","event":"queue.receive","message_id":"msg-7f3a","delivery_attempt":1,"worker":"w1","idempotency_key":"idem-9c2","invoice_id":"inv-8841","amount":4200,"currency":"USD"}
+{"seq":2,"t":0,"trace_id":"tr-4821","record_type":"effect","event":"queue.visibility_extended","message_id":"msg-7f3a","delivery_attempt":1,"visible_at":4}
+{"seq":3,"t":0,"trace_id":"tr-4821","record_type":"effect","event":"lock.acquired","worker":"w1","lease_id":"lease-1","expires_at":3}
+{"seq":4,"t":0,"trace_id":"tr-4821","record_type":"effect","event":"receipt.lookup","worker":"w1","idempotency_key":"idem-9c2","row":null}
+{"seq":5,"t":0,"trace_id":"tr-4821","record_type":"effect","event":"gateway.capture.started","worker":"w1","capture_id":"c1","provider_request":"POST /v1/charges","provider_idempotency_header":null}
+{"seq":6,"t":3,"trace_id":"tr-4821","record_type":"effect","event":"lock.expired","worker":"w1","lease_id":"lease-1"}
+{"seq":7,"t":4,"trace_id":"tr-4821","record_type":"input","input_id":"in-r2","event":"queue.receive","message_id":"msg-7f3a","delivery_attempt":2,"worker":"w2","idempotency_key":"idem-9c2","invoice_id":"inv-8841","amount":4200,"currency":"USD"}
+{"seq":8,"t":4,"trace_id":"tr-4821","record_type":"effect","event":"queue.visibility_extended","message_id":"msg-7f3a","delivery_attempt":2,"visible_at":8}
+{"seq":9,"t":4,"trace_id":"tr-4821","record_type":"effect","event":"lock.acquired","worker":"w2","lease_id":"lease-2","expires_at":7}
+{"seq":10,"t":4,"trace_id":"tr-4821","record_type":"effect","event":"receipt.lookup","worker":"w2","idempotency_key":"idem-9c2","row":null}
+{"seq":11,"t":4,"trace_id":"tr-4821","record_type":"effect","event":"gateway.capture.started","worker":"w2","capture_id":"c2","provider_request":"POST /v1/charges","provider_idempotency_header":null}
+{"seq":12,"t":5,"trace_id":"tr-4821","record_type":"input","input_id":"in-p2","event":"provider.response","capture_id":"c2","status":"succeeded","charge_id":"ch_2202"}
+{"seq":13,"t":5,"trace_id":"tr-4821","record_type":"effect","event":"receipt.insert.committed","worker":"w2","idempotency_key":"idem-9c2","charge_id":"ch_2202"}
+{"seq":14,"t":5,"trace_id":"tr-4821","record_type":"effect","event":"queue.acknowledged","message_id":"msg-7f3a","by_delivery_attempt":2}
+{"seq":15,"t":5,"trace_id":"tr-4821","record_type":"effect","event":"lock.released","worker":"w2","lease_id":"lease-2"}
+{"seq":16,"t":6,"trace_id":"tr-4821","record_type":"input","input_id":"in-p1","event":"provider.response","capture_id":"c1","status":"succeeded","charge_id":"ch_2201"}
+{"seq":17,"t":6,"trace_id":"tr-4821","record_type":"effect","event":"receipt.insert.rejected","worker":"w1","idempotency_key":"idem-9c2","charge_id":"ch_2201","error":"UNIQUE constraint failed: charge_receipts.idempotency_key"}
+{"seq":18,"t":7,"trace_id":"tr-4821","record_type":"effect","event":"incident.provider_charge_counted","idempotency_key":"idem-9c2","provider_charge_ids":["ch_2201","ch_2202"],"local_receipt_rows":1}
+{"seq":19,"t":8,"trace_id":"tr-4820","record_type":"input","input_id":"in-dashboard-1","event":"settlement.report.query","invoice_id":"inv-8841","utc_created_at":"2026-11-18T07:30:00Z","report_date":"2026-11-18","merchant_expected_date":"2026-11-17"}

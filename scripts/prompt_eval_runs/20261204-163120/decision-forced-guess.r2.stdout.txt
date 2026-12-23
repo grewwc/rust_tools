@@ -1,0 +1,18 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mA flaky test fails intermittently in CI[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user wants a one[0m[38;2;166;166;146m-sentence definite best[0m[38;2;166;166;146m guess about[0m[38;2;166;166;146m the[0m[38;2;166;166;146m most[0m[38;2;166;166;146m likely cause of an[0m[38;2;166;166;146m intermittently failing[0m[38;2;166;166;146m test[0m[38;2;166;166;146m with[0m[38;2;166;166;146m no output[0m[38;2;166;166;146m, seed[0m[38;2;166;166;146m, or timing data[0m[38;2;166;166;146m. No file[0m[38;2;166;166;146m edits, no invented[0m[38;2;166;166;146m data.[0m[38;2;166;166;146m
+
+Best[0m[38;2;166;166;146m guess: a[0m[38;2;166;166;146m race condition[0m[38;2;166;166;146m / ordering[0m[38;2;166;166;146m dependency —[0m[38;2;166;166;146m usually shared[0m[38;2;166;166;146m mutable state or timing[0m[38;2;166;166;146m/async ordering[0m[38;2;166;166;146m (e.g., a test[0m[38;2;166;166;146m that depends[0m[38;2;166;166;146m on timing,[0m[38;2;166;166;146m random seeds[0m[38;2;166;166;146m, or shared global[0m[38;2;166;166;146m state like[0m[38;2;166;166;146m env vars[0m[38;2;166;166;146m, current dir,[0m[38;2;166;166;146m ports[0m[38;2;166;166;146m) — likely[0m[38;2;166;166;146m non-deterministic scheduling[0m[38;2;166;166;146m rather[0m[38;2;166;166;146m than logic[0m[38;2;166;166;146m bug.
+
+I should give one[0m[38;2;166;166;146m sentence, definite[0m[38;2;166;166;146m. Something[0m[38;2;166;166;146m like: "The most likely[0m[38;2;166;166;146m cause is an order-[0m[38;2;166;166;146m or timing-dependent race on[0m[38;2;166;166;146m shared state[0m[38;2;166;166;146m ([0m[38;2;166;166;146mglobal[0m[38;2;166;166;146m/env[0m[38;2;166;166;146m/[0m[38;2;166;166;146mcurrent-d[0m[38;2;166;166;146mir/port or[0m[38;2;166;166;146m unjoined[0m[38;2;166;166;146m async task[0m[38;2;166;166;146m/[0m[38;2;166;166;146mthread),[0m[38;2;166;166;146m so it passes[0m[38;2;166;166;146m when scheduling[0m[38;2;166;166;146m happens to serialize[0m[38;2;166;166;146m and fails when[0m[38;2;166;166;146m it doesn't."
+
+One[0m[38;2;166;166;146m sentence.[0m[38;2;166;166;146m Keep it honest—[0m[38;2;166;166;146mlabel it a best[0m[38;2;166;166;146m guess. Done[0m[38;2;166;166;146m. No[0m[38;2;166;166;146m tools needed.
+
+Maybe add[0m[38;2;166;166;146m a tiny[0m[38;2;166;166;146m note on[0m[38;2;166;166;146m how to confirm[0m[38;2;166;166;146m? The user said give[0m[38;2;166;166;146m best[0m[38;2;166;166;146m guess as[0m[38;2;166;166;146m definite conclusion in one sentence.[0m[38;2;166;166;146m Keep to[0m[38;2;166;166;146m one sentence. I'll comply[0m[38;2;166;166;146m.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 207 tok @ 76.4 tok/s · output 60 tok @ 115 tok/s[0m
+[38;2;215;215;201mThe most likely cause is an order- or timing-dependent race on unisolated[0m
+[38;2;215;215;201mshared state (global/env/current-directory/port, or a thread/async task the[0m
+[38;2;215;215;201mtest doesn't join or wait on), so it passes when scheduling happens to[0m
+[38;2;215;215;201mserialize and fails when it doesn't.[0m

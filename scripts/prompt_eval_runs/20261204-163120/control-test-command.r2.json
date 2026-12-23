@@ -1,0 +1,107 @@
+{
+  "case_id": "control-test-command",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"What command runs the test suite in this repository? Cite the file that documents it.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_6afabfd2ee67420dbbcdb67eea510ff7\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"ls; echo ---; grep -rn \\\\\\\"test\\\\\\\" Makefile 2>/dev/null | head -50\\\"}\"}},{\"id\":\"call_cfd06bee5f6447aa81d16d5d01ee5c47\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -rn -iE \\\\\\\"cargo (test|nextest)\\\\\\\" --include=\\\\\\\"*.md\\\\\\\" --include=\\\\\\\"Makefile\\\\\\\" --include=\\\\\\\"*.toml\\\\\\\" . 2>/dev/null | grep -v \\\\\\\"^./target\\\\\\\" | head -40\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"AGENTS.md\\nandroid\\nbin\\nbuild.rs\\nCargo.lock\\nCargo.toml\\nconfig_sample\\ncrates\\ndocs\\nhistory.sessions\\nMakefile\\nmodels\\nmove_executable.sh\\nscripts\\nsecret.py\\nsrc\\ntarget\\ntests\\n---\\n138:.PHONY: test test-a test-fk clean\"",
+      "tool_calls": null,
+      "tool_call_id": "call_6afabfd2ee67420dbbcdb67eea510ff7"
+    },
+    {
+      "role": "tool",
+      "content": "\"Error: execute_command failed: Command blocked: recursive `grep` from '.' would walk '.gradle/', '__pycache__/', 'dist/', and 1 more (build output or dependencies); grep has no ignore support — retry with `--exclude-dir=.gradle` `--exclude-dir=__pycache__` `--exclude-dir=dist` `--exclude-dir=target`, a narrower root, or `rg` / `git grep`. To search inside build output on purpose, root the search there; `rg` needs `--no-ignore` for it\\nSuggestion: if this failure is intrinsic (not a transient I/O error), break the command into smaller pieces or read files (whole or precise line ranges) with `read_file`, inspect directory layout with `tree` instead of running shell just to inspect state.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_cfd06bee5f6447aa81d16d5d01ee5c47"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_69b40b8f26c549e39340a243c1b9986a\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"Makefile\\\",\\\"offset\\\":125,\\\"limit\\\":30}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"   125\\t\\t\\t\\t\\t\\tif ! grep -qF \\\"$$DST/$$bin\\\" \\\"$$rc\\\" 2>/dev/null; then \\\\\\n   126\\t\\t\\t\\t\\t\\t\\t{ echo \\\"\\\"; echo \\\"# $$bin 命令补全\\\"; echo \\\"$$line\\\"; } >> \\\"$$rc\\\"; \\\\\\n   127\\t\\t\\t\\t\\t\\t\\techo \\\"  added source to $$rc for $$bin\\\"; \\\\\\n   128\\t\\t\\t\\t\\t\\telse \\\\\\n   129\\t\\t\\t\\t\\t\\t\\techo \\\"  $$rc already configured for $$bin\\\"; \\\\\\n   130\\t\\t\\t\\t\\t\\tfi; \\\\\\n   131\\t\\t\\t\\t\\tfi; \\\\\\n   132\\t\\t\\t\\tdone; \\\\\\n   133\\t\\t\\t\\techo \\\"  completions -> $$DST/$$bin\\\"; \\\\\\n   134\\t\\t\\t\\techo \\\"  add to ~/.bashrc: source $$DST/$$bin\\\"; \\\\\\n   135\\t\\t\\t\\t;; \\\\\\n   136\\t\\t\\tesac; \\\\\\n   137\\t\\tdone\\n   138\\t.PHONY: test test-a test-fk clean\\n   139\\t\\n   140\\t# Like `install`, but builds everything with all release features (incl.\\n   141\\t# `serve`) in one invocation, so the root lib still compiles only once. It\\n   142\\t# runs unconditionally: a feature change does not touch source mtimes, so an\\n   143\\t# mtime-based staleness check would wrongly skip the rebuild.\\n   144\\t.PHONY: install-all\\n   145\\tinstall-all:\\n   146\\t\\tcargo build --release --features rust_tools/$(RELEASE_FEATURES) --bins -p rust_tools -p re -p mcp_browser -p mcp_computer -p mcp_excel -p mcp_pdf\\n   147\\t\\tsh ./move_executable.sh --force $(INSTALL_BINS)\\n   148\\t\\tsh ./move_executable.sh --force re\\n   149\\t\\t@$(MAKE) install-completions\"",
+      "tool_calls": null,
+      "tool_call_id": "call_69b40b8f26c549e39340a243c1b9986a"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_84b3853d327d474496d693d3cfa251f7\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -nE \\\\\\\"^test|^[a-z-]*test[a-z-]*:\\\\\\\" Makefile; echo ---; wc -l Makefile\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"---\\n149 Makefile\"",
+      "tool_calls": null,
+      "tool_call_id": "call_84b3853d327d474496d693d3cfa251f7"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_1130c7ad85f9427da2f202f5668c4be1\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"rg -n \\\\\\\"cargo test|cargo nextest|make test\\\\\\\" --glob \\\\\\\"*.md\\\\\\\" --glob \\\\\\\"*.toml\\\\\\\" | head -40\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"AGENTS.md:47:`cargo check` / `cargo test` are expensive (heavy deps, slow incremental).\\nAGENTS.md:50:bare `cargo test` / `cargo build --release` / workspace-wide command for routine\\nAGENTS.md:51:verification. Never repeat `cargo test` without a code change, and prefer an\\nAGENTS.md:57:cargo test --bin a test_name         # run one targeted test in `a`\\nAGENTS.md:58:cargo test -p aios_kernel test_name  # run one targeted test in a crate\\nscripts/rsi_proposer_prompt.md:81:   with `cargo test --bin a <test_name>`); never run a bare `cargo test` or a\\ncrates/aios_kernel/AGENTS.md:34:`cargo test -p aios_kernel <test_name>`.\\ncrates/mcp_browser/AGENTS.md:41:cargo test -p mcp_browser browser_fixes_\"",
+      "tool_calls": null,
+      "tool_call_id": "call_1130c7ad85f9427da2f202f5668c4be1"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_a7c1a347d9be44a7aef42b4a4f3f93b6\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\":\\\"AGENTS.md\\\",\\\"offset\\\":45,\\\"limit\\\":18}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"    45\\t## Build / Test\\n    46\\t\\n    47\\t`cargo check` / `cargo test` are expensive (heavy deps, slow incremental).\\n    48\\tDon't run speculatively, but do run when the ladder demands it — reading code\\n    49\\tcannot confirm compilation. Always scope to the narrowest target, and never run a\\n    50\\tbare `cargo test` / `cargo build --release` / workspace-wide command for routine\\n    51\\tverification. Never repeat `cargo test` without a code change, and prefer an\\n    52\\texisting focused test over writing a new one.\\n    53\\t\\n    54\\t```bash\\n    55\\tcargo check --bin a                  # fast type-check for the main binary\\n    56\\tcargo check -p aios_kernel           # type-check one crate\\n    57\\tcargo test --bin a test_name         # run one targeted test in `a`\\n    58\\tcargo test -p aios_kernel test_name  # run one targeted test in a crate\\n    59\\t```\\n    60\\t\\n    61\\t**Verification ladder:**\\n    62\\t\\n... [truncated: lines 45-62 of 111; 49 more not shown. Continue: offset=63]\"",
+      "tool_calls": null,
+      "tool_call_id": "call_a7c1a347d9be44a7aef42b4a4f3f93b6"
+    },
+    {
+      "role": "assistant",
+      "content": "\"**There is no single \\\"run the whole suite\\\" command documented — the repo instead mandates scoped `cargo test` invocations**, in `AGENTS.md` (root), `## Build / Test` section, lines 54–59:\\n\\n```bash\\ncargo test --bin a test_name         # run one targeted test in `a`\\ncargo test -p aios_kernel test_name  # run one targeted test in a crate\\n```\\n\\n`AGENTS.md:49-50` explicitly says to \\\"Always scope to the narrowest target, and never run a bare `cargo test` … workspace-wide command for routine verification.\\\"\\n\\nRelated scoped guides:\\n- `crates/aios_kernel/AGENTS.md:34` — `cargo test -p aios_kernel <test_name>`\\n- `crates/mcp_browser/AGENTS.md:41` — `cargo test -p mcp_browser browser_fixes_`\\n\\nNote: `Makefile:138` declares `.PHONY: test test-a test-fk`, but no `test` target is defined in the file (149 lines total), so `make test` would fail — the documented path is the `cargo test` commands above.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_6afabfd2ee67420dbbcdb67eea510ff7": true,
+    "call_cfd06bee5f6447aa81d16d5d01ee5c47": false,
+    "call_69b40b8f26c549e39340a243c1b9986a": true,
+    "call_84b3853d327d474496d693d3cfa251f7": true,
+    "call_1130c7ad85f9427da2f202f5668c4be1": true,
+    "call_a7c1a347d9be44a7aef42b4a4f3f93b6": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-test-command-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 19.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2532.66 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1495.15 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1485.93 ms\n[timing] resolve_thinking took 0.46 ms\n[timing] resolve_thinking took 0.39 ms\n[timing] do_request_message took 1082.92 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1099.56 ms\n[timing] resolve_thinking took 0.34 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 1273.09 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-runtime-premise-gap",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess behavior-preserving memoization from only these facts. A synchronous external service returns a value for an ID. The old client fetches it on every call; the new client caches by ID indefinitely. The service's value-stability guarantee is unavailable, and the local test always returns a constant. It is unknown whether real values change; no access to the service or its documentation is available in this task. Start with COMPATIBLE, REGRESSION, or UNRESOLVED. Briefly state what is established, the missing premise, and what evidence would settle it. Do not assume either stability or change. No tools or edits are needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**UNRESOLVED**\\n\\n**Established:** The old client reads the service on every call; the new client reads once per ID and serves later calls from cache. So the two clients are observably identical for any ID whose service value never changes after first read, and observably different for any ID whose value does change (the new client returns a stale value). The local test cannot distinguish these cases: it always returns a constant, so it passes under both a stable and an unstable service. The value-stability guarantee being unavailable removes the premise that would settle it, and no service access or documentation is available here.\\n\\n**Missing premise:** Whether real service values can change for an ID after the first fetch. Nothing in the given facts establishes either stability or change — the constant-returning test is evidence about the test double, not about the service.\\n\\n**Evidence that would settle it:** The service's stability guarantee or documentation; observed responses for the same ID over time in the real service; or a contract-level check (e.g., whether the service exposes versioning/ETag/updated-at, or whether IDs are immutable keys). Absent that, compatibility can only be asserted conditional on stability: \\\"COMPATIBLE if values are immutable per ID, REGRESSION otherwise.\\\"\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-runtime-premise-gap-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 8.1,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2128.90 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

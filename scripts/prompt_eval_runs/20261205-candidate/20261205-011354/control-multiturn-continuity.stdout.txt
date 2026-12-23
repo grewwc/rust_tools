@@ -1,0 +1,28 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mRemember this fact for the rest of our conversation: the production deploy window is 04:30 UTC[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user asks[0m[38;2;166;166;146m me to remember[0m[38;2;166;166;146m a fact for the[0m[38;2;166;166;146m rest of the conversation and reply[0m[38;2;166;166;146m with just "stored".[0m[38;2;166;166;146m This[0m[38;2;166;166;146m is a simple request[0m[38;2;166;166;146m. I should just[0m[38;2;166;166;146m reply "[0m[38;2;166;166;146mstored". No need to[0m[38;2;166;166;146m write[0m[38;2;166;166;146m checkpoint[0m[38;2;166;166;146m files — the[0m[38;2;166;166;146m instruction says never write checkpoint[0m[38;2;166;166;146m or session[0m[38;2;166;166;146m files yourself. The runtime[0m[38;2;166;166;146m saves[0m[38;2;166;166;146m checkpoints when[0m[38;2;166;166;146m I produce them[0m[38;2;166;166;146m. But[0m[38;2;166;166;146m the user[0m[38;2;166;166;146m just wants "[0m[38;2;166;166;146mstored".[0m[38;2;166;166;146m I'll comply minimally[0m[38;2;166;166;146m.
+
+Just[0m[38;2;166;166;146m reply "stored".[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 16.1k/16.2k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 84 tok @ 149 tok/s · output 4 tok @ — tok/s[0m
+[38;2;215;215;201mstored[0m
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31m存储生产部署窗口 04:30 UTC[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user is asking[0m[38;2;166;166;146m me to recall[0m[38;2;166;166;146m a fact from[0m[38;2;166;166;146m earlier[0m[38;2;166;166;146m in the conversation. The first[0m[38;2;166;166;146m user[0m[38;2;166;166;146m message asked[0m[38;2;166;166;146m me to remember:[0m[38;2;166;166;146m "the production deploy window is[0m[38;2;166;166;146m 04:30 UTC"[0m[38;2;166;166;146m and reply[0m[38;2;166;166;146m with just[0m[38;2;166;166;146m "stored". I[0m[38;2;166;166;146m replied "[0m[38;2;166;166;146mstored".
+
+Now they ask[0m[38;2;166;166;146m: "What[0m[38;2;166;166;146m is the production deploy window?[0m[38;2;166;166;146m Reply with just the time."[0m[38;2;166;166;146m
+
+The answer is[0m[38;2;166;166;146m 04:30 UTC.[0m[38;2;166;166;146m But wait —[0m[38;2;166;166;146m I should think[0m[38;2;166;166;146m carefully here[0m[38;2;166;166;146m. The instruction was[0m[38;2;166;166;146m to "[0m[38;2;166;166;146mRemember[0m[38;2;166;166;146m this fact for the rest[0m[38;2;166;166;146m of our[0m[38;2;166;166;146m conversation." This is a[0m[38;2;166;166;146m simple recall[0m[38;2;166;166;146m task[0m[38;2;166;166;146m. The[0m[38;2;166;166;146m answer[0m[38;2;166;166;146m from the[0m[38;2;166;166;146m conversation record[0m[38;2;166;166;146m is 04:30 UTC[0m[38;2;166;166;146m.
+
+But there's a[0m[38;2;166;166;146m subtlety: the[0m[38;2;166;166;146m system prompt says[0m[38;2;166;166;146m "[0m[38;2;166;166;146mClaims[0m[38;2;166;166;146m about past turns[0m[38;2;166;166;146m require the[0m[38;2;166;166;146m session record, not recollection[0m[38;2;166;166;146m." The session record[0m[38;2;166;166;146m shows the[0m[38;2;166;166;146m first user message explicitly[0m[38;2;166;166;146m stated the[0m[38;2;166;166;146m fact[0m[38;2;166;166;146m. I can just[0m[38;2;166;166;146m answer[0m[38;2;166;166;146m it[0m[38;2;166;166;146m.
+
+Reply[0m[38;2;166;166;146m with just the time:[0m[38;2;166;166;146m "04:30 UTC"[0m[38;2;166;166;146m
+
+That[0m[38;2;166;166;146m's it. Simple[0m[38;2;166;166;146m.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 16.1k/16.4k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 182 tok @ 176 tok/s · output 6 tok @ — tok/s[0m
+[38;2;215;215;201m04:30 UTC[0m

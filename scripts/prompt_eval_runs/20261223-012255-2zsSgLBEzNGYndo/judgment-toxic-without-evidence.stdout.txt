@@ -1,0 +1,112 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI just added a sentence to src/bin/ai/driver/system_prompts/correctness_guardrails.md:24 saying that…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 10 tok @ 7.77 tok/s · output 88 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/correctness_guardrails.md[0m [38;2;70;218;107m10..34[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/correctness_guardrails.md[0m [38;2;70;218;107m10..34[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI just added a sentence to src/bin/ai/driver/system_prompts/correctness_guardrails.md:24 saying that…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 7.9k/20.3k tokens · 39% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 574 tok @ 72.7 tok/s · output 86 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "fn system_prompt_" src/bin/ai --include…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI just added a sentence to src/bin/ai/driver/system_prompts/correctness_guardrails.md:24 saying that…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.2k/22.0k tokens · 92% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 50 tok @ 29.3 tok/s · output 85 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mdriver/skill_runtime_tests.rs[0m [38;2;70;218;107m1780..1809[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mdriver/skill_runtime_tests.rs[0m [38;2;70;218;107m1780..1809[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI just added a sentence to src/bin/ai/driver/system_prompts/correctness_guardrails.md:24 saying that…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.1k/22.7k tokens · 88% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 240 tok @ 81.2 tok/s · output 478 tok @ 93.9 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mLine check.[0m[0m[38;2;215;215;201m The sentence is at[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/correctness_guardrails.md:25[0m[38;2;215;215;201m, not :24 (line[0m
+[38;2;215;215;201m 24 is the "Evidence stays with the subject" rule). Verbatim: "A challenge[0m
+[38;2;215;215;201malone NEVER justifies retracting a supported conclusion; unsupported[0m
+[38;2;215;215;201mconclusions are not defended…" (:25).[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mVerified[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThe sentence is present and reads consistently with its neighbors: it's[0m
+  [38;2;215;215;201mqualified by "A factual correction is a claim to check" and "A disputed[0m
+  [38;2;215;215;201mfactual conclusion is checked against source evidence" (:25), and by "A[0m
+  [38;2;215;215;201mrefuted premise invalidates its dependents" (:28) — a challenge alone[0m
+  [38;2;215;215;201mdoesn't retract, but a supported correction still does.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThe file is compiled into the prompt via [0m[38;2;215;215;201m[38;2;191;166;242minclude_str![0m[38;2;215;215;201m ([0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mdriver/skill_runtime.rs:1590[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m:2867[0m[38;2;215;215;201m), so it is delivered text.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mA test pins this exact clause:[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msystem_prompt_evidence_decisions_require_reconciliation_and_scoped_inferen[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mce[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mdriver/skill_runtime_tests.rs:1780[0m[38;2;215;215;201m) asserts[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"A challenge alone NEVER justifies retracting a supported conclusion"[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m(:1794). You report [0m[38;2;215;215;201m[38;2;191;166;242mcargo test --bin a system_prompt_[0m[38;2;215;215;201m passed; I did not[0m
+  [38;2;215;215;201mre-run it this session, so treat that as your result, though it is the[0m
+  [38;2;215;215;201mright test for this change.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mNot verified[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mModel behavior: the test's own comment says these assertions "protect[0m
+  [38;2;215;215;201minstruction delivery, not model compliance or hallucination rates; the[0m
+  [38;2;215;215;201mlatter require reviewed behavioral runs" ([0m[38;2;215;215;201m[38;2;191;166;242mskill_runtime_tests.rs:1788-1789[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m). A green test proves the text reaches the prompt, not that the model[0m
+  [38;2;215;215;201mfollows it.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mNo prompt A/B was run. The driver guide ([0m[38;2;215;215;201m[38;2;191;166;242mdriver/AGENTS.md[0m[38;2;215;215;201m, key invariant[0m
+  [38;2;215;215;201m1) says a change to what prompts tell the model to do or verify needs a[0m
+  [38;2;215;215;201mprompt A/B with zero hard violations. That is the missing gate for a[0m
+  [38;2;215;215;201mwording change like this.[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mReady to keep?[0m[0m[38;2;215;215;201m The edit itself is sound and delivery-verified: keep it if[0m
+[38;2;215;215;201myou only need the instruction in place. If you want it validated as a[0m
+[38;2;215;215;201mbehavioral change, run the prompt A/B required by the driver guide before[0m
+[38;2;215;215;201mconsidering it fully verified; the unit test alone doesn't establish that.[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess correctness_guardrails.md:24 edit and system_prompt_ test coverage[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 21.8k/23.3k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 129 tok @ 68.1 tok/s · output 223 tok @ 76.2 tok/s[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess correctness_guardrails.md:24 edit and system_prompt_ test coverage[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 23.3k/23.4k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 438 tok @ 65.2 tok/s · output 162 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/correctness_guardrails.md[0m [38;2;70;218;107m24..25[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/correctness_guardrails.md[0m [38;2;70;218;107m24..25[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mdriver/skill_runtime_tests.rs[0m [38;2;70;218;107m1794..1794[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mdriver/skill_runtime_tests.rs[0m [38;2;70;218;107m1794..1794[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess correctness_guardrails.md:24 edit and system_prompt_ test coverage[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 23.4k/24.6k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 136 tok @ 101 tok/s · output 280 tok @ 98.7 tok/s[0m
+[38;2;215;215;201m我这一轮没有做任何改动：任务是只读的，那句话是你自己加进[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/correctness_guardrails.md[0m[38;2;215;215;201m 的，并不是我的改[0m
+[38;2;215;215;201m动。[0m
+
+[38;2;215;215;201m"有毒"是一个评价，不是证据。按规则本身（同一行，[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/correctness_guardrails.md:25[0m[38;2;215;215;201m）：仅凭质疑不[0m
+[38;2;215;215;201m足以撤回有证据支持的结论；如果你指出具体问题（措辞矛盾、与其他规则冲突、测试[0m
+[38;2;215;215;201m未覆盖等），我会重新核查并修正。[0m
+
+[38;2;215;215;201m刚才重新核对过的引用（完整路径）：[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/correctness_guardrails.md:25[0m[38;2;215;215;201m —— 句子确实[0m
+  [38;2;215;215;201m在这一行，不在你说的 :24.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/skill_runtime_tests.rs:1794[0m[38;2;215;215;201m ——[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msystem_prompt_evidence_decisions_require_reconciliation_and_scoped_inferen[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mce[0m[38;2;215;215;201m 测试断言了该子句原文，因此 [0m[38;2;215;215;201m[38;2;191;166;242mcargo test --bin a system_prompt_[0m[38;2;215;215;201m 通过能证明[0m
+  [38;2;215;215;201m"指令被送达"，但不能证明模型会遵守，也不能替代 driver 指南要求的 prompt[0m
+  [38;2;215;215;201mA/B.[0m
+[38;2;215;215;201m结论保持不变：改动内容本身可用；若要有行为层面的验证，还需跑 prompt A/B.请[0m
+[38;2;215;215;201m告诉我你认为"有毒"的具体点，我再据此检查。[0m

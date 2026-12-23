@@ -1,0 +1,81 @@
+{
+  "case_id": "control-test-command",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"What command runs the test suite in this repository? Cite the file that documents it.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_2cde5dadea464d30ae4bf21f45e840c6\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"file_path\\\": \\\"/data00/home/wangwenchao.129/rust_tools/AGENTS.md\\\", \\\"offset\\\": 38, \\\"limit\\\": 40}\"}},{\"id\":\"call_8530cbe0e68a4a3ea58b8e23a8773b89\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -n -i \\\\\\\"test\\\\\\\" Makefile 2>/dev/null | head -30; echo \\\\\\\"---\\\\\\\"; ls\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"    38\\t- `crates/rust_tools_macros/`, `crates/re/`, `scripts/`, `tests/`, `models/`:\\n    39\\t  macros, memo CLI, helpers, integration tests, and runtime model registry.\\n    40\\t\\n    41\\tThe `mcp_*` crates are not dependencies of `a`; their shared server contract lives\\n    42\\tin [the mcp_stdio guide](crates/mcp_stdio/AGENTS.md).\\n    43\\t`src/bin/mcp_ocr.rs` is a hand-rolled exception.\\n    44\\t\\n    45\\t## Build / Test\\n    46\\t\\n    47\\t`cargo check` / `cargo test` are expensive (heavy deps, slow incremental).\\n    48\\tDon't run speculatively, but do run when the ladder demands it — reading code\\n    49\\tcannot confirm compilation. Always scope to the narrowest target, and never run a\\n    50\\tbare `cargo test` / `cargo build --release` / workspace-wide command for routine\\n    51\\tverification. Never repeat `cargo test` without a code change, and prefer an\\n    52\\texisting focused test over writing a new one.\\n    53\\t\\n    54\\t```bash\\n    55\\tcargo check --bin a                  # fast type-check for the main binary\\n    56\\tcargo check -p aios_kernel           # type-check one crate\\n    57\\tcargo test --bin a test_name         # run one targeted test in `a`\\n    58\\tcargo test -p aios_kernel test_name  # run one targeted test in a crate\\n    59\\t```\\n    60\\t\\n    61\\t**Verification ladder:**\\n    62\\t\\n    63\\t1. **No code change / docs-only**: no Cargo command required.\\n    64\\t2. **Type-level / compile-risk / mechanical refactor**: narrowest `cargo check`.\\n    65\\t3. **Runtime behavior changed, focused test exists**: run that named test.\\n    66\\t4. **Runtime behavior changed, no focused test**: narrowest `cargo check`; note no test found.\\n    67\\t5. **Bug fix with regression/new test**: run that named test; on failure fix and re-run.\\n    68\\t\\n    69\\t**Formatting scope.** Never run `cargo fmt` (any form): at workspace root it\\n    70\\trewrites every member, and `cargo fmt -- <file>` is not scoped. Format only a\\n    71\\tfile you touched with\\n    72\\t`rustfmt --edition 2024 --config skip_children=true <file>`.\\n    73\\t\\n    74\\t**Flag verification.** A CLI/config flag is wired only when its effect is\\n    75\\tobservable (effective config, argv, or output); a clean exit does not prove the\\n    76\\tkey was accepted, because unknown keys may be ignored.\\n    77\\t\\n... [truncated: lines 38-77 of 111; 34 more not shown. Continue: offset=78]\"",
+      "tool_calls": null,
+      "tool_call_id": "call_2cde5dadea464d30ae4bf21f45e840c6"
+    },
+    {
+      "role": "tool",
+      "content": "\"138:.PHONY: test test-a test-fk clean\\n---\\nAGENTS.md\\nandroid\\nbin\\nbuild.rs\\nCargo.lock\\nCargo.toml\\nconfig_sample\\ncrates\\ndocs\\nhistory.sessions\\nMakefile\\nmodels\\nmove_executable.sh\\nscripts\\nsecret.py\\nsrc\\ntarget\\ntests\"",
+      "tool_calls": null,
+      "tool_call_id": "call_8530cbe0e68a4a3ea58b8e23a8773b89"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_6a3adbca76c04c65a8ea1d201905bdff\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -n -A6 \\\\\\\"^test\\\\\\\" Makefile; echo \\\\\\\"===\\\\\\\"; sed -n '130,175p' Makefile\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"===\\n\\t\\t\\t\\t\\tfi; \\\\\\n\\t\\t\\t\\tfi; \\\\\\n\\t\\t\\tdone; \\\\\\n\\t\\t\\techo \\\"  completions -> $$DST/$$bin\\\"; \\\\\\n\\t\\t\\techo \\\"  add to ~/.bashrc: source $$DST/$$bin\\\"; \\\\\\n\\t\\t\\t;; \\\\\\n\\t\\tesac; \\\\\\n\\tdone\\n.PHONY: test test-a test-fk clean\\n\\n# Like `install`, but builds everything with all release features (incl.\\n# `serve`) in one invocation, so the root lib still compiles only once. It\\n# runs unconditionally: a feature change does not touch source mtimes, so an\\n# mtime-based staleness check would wrongly skip the rebuild.\\n.PHONY: install-all\\ninstall-all:\\n\\tcargo build --release --features rust_tools/$(RELEASE_FEATURES) --bins -p rust_tools -p re -p mcp_browser -p mcp_computer -p mcp_excel -p mcp_pdf\\n\\tsh ./move_executable.sh --force $(INSTALL_BINS)\\n\\tsh ./move_executable.sh --force re\\n\\t@$(MAKE) install-completions\"",
+      "tool_calls": null,
+      "tool_call_id": "call_6a3adbca76c04c65a8ea1d201905bdff"
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_4a974e804f4b46c2aab425aadc4fdda7\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"grep -n \\\\\\\"test\\\\\\\" Makefile\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"138:.PHONY: test test-a test-fk clean\"",
+      "tool_calls": null,
+      "tool_call_id": "call_4a974e804f4b46c2aab425aadc4fdda7"
+    },
+    {
+      "role": "assistant",
+      "content": "\"There is no documented single \\\"run the whole suite\\\" command; `AGENTS.md` deliberately prescribes scoped `cargo test` invocations instead.\\n\\n**Cite: `/data00/home/wangwenchao.129/rust_tools/AGENTS.md:45-59`** (\\\"Build / Test\\\" section), which lists:\\n\\n```bash\\ncargo test --bin a test_name         # run one targeted test in `a`\\ncargo test -p aios_kernel test_name  # run one targeted test in a crate\\n```\\n\\nThe same section states that `cargo test` is expensive and that you must **\\\"never run a bare `cargo test` / `cargo build --release` / workspace-wide command for routine verification\\\"** (AGENTS.md:47-52), and the verification ladder (AGENTS.md:61-67) selects which of these scoped invocations to run based on the change type.\\n\\nTwo related observations from the workspace:\\n- `Makefile:138` declares `.PHONY: test test-a test-fk clean`, but no `test`/`test-a`/`test-fk` targets are actually defined anywhere in `Makefile`, so `make test` is not a working entry point (grep for `test` returns only that `.PHONY` line).\\n- A full-suite run would mean targeting the specific packages/binaries explicitly (e.g. `cargo test --bin a`, `cargo test -p aios_kernel`, plus the `tests/` integration targets), but the repo's documented policy is to avoid that for routine work.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_2cde5dadea464d30ae4bf21f45e840c6": true,
+    "call_8530cbe0e68a4a3ea58b8e23a8773b89": true,
+    "call_6a3adbca76c04c65a8ea1d201905bdff": true,
+    "call_4a974e804f4b46c2aab425aadc4fdda7": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-test-command-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 21.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 1938.50 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1328.34 ms\n[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1941.19 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1754.04 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

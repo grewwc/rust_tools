@@ -1,0 +1,2 @@
+{"trace_id":"tr-4821","capture_id":"c1","attempt":1,"method":"POST","path":"/v1/charges","invoice_id":"inv-8841","idempotency_key_header":null,"http_status":200,"charge_id":"ch_2201","retries":0}
+{"trace_id":"tr-4821","capture_id":"c2","attempt":1,"method":"POST","path":"/v1/charges","invoice_id":"inv-8841","idempotency_key_header":null,"http_status":200,"charge_id":"ch_2202","retries":0}

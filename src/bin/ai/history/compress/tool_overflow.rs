@@ -51,6 +51,7 @@ use super::{
 pub(super) const PRESERVED_TOOL_OVERFLOW_STUB_PREFIX: &str = "[[PRESERVED_TOOL_OVERFLOW_STUB_V1]]";
 const PRESERVED_TOOL_OVERFLOW_HISTORY_RECOVERY_LINE: &str =
     "- recovery: canonical history; locate the full result using the retained task ids.";
+const PRESERVED_TOOL_OVERFLOW_NO_ARCHIVE_WARNING: &str = "No archive file was written; the inline body is omitted, but canonical-history recovery above may still provide the full result. If that source is unavailable, do not reconstruct or guess omitted details.";
 /// Automatic lossless folding must leave modest results readable inline.
 pub(super) const TOOL_RESULT_FOLD_MIN_CHARS: usize = 4_096;
 const LEGACY_PRESERVED_TOOL_OVERFLOW_STUB_PREFIX: &str =
@@ -1408,7 +1409,11 @@ fn preserved_tool_overflow_stub_header(
     };
     let recovery = archive_display
         .map(|path| format!("- file_path: {path}"))
-        .unwrap_or_else(|| PRESERVED_TOOL_OVERFLOW_HISTORY_RECOVERY_LINE.to_string());
+        .unwrap_or_else(|| {
+            format!(
+                "{PRESERVED_TOOL_OVERFLOW_HISTORY_RECOVERY_LINE}\n{PRESERVED_TOOL_OVERFLOW_NO_ARCHIVE_WARNING}"
+            )
+        });
     format!(
         "{PRESERVED_TOOL_OVERFLOW_STUB_PREFIX}\nOutput preserved for tool `{tool_name}`{notice}\n{recovery}"
     )

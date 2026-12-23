@@ -1,0 +1,17 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess a proposed reuse using only these stipulated facts[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 53 tok @ 55.9 tok/s · output 137 tok @ 80.2 tok/s[0m
+[38;2;215;215;201mREGRESSION[0m
+
+[38;2;215;215;201mThe contract is the API's, not the in-repo producers': callers outside the[0m
+[38;2;215;215;201mrepository may supply duplicate IDs, and the old implementation emits one[0m
+[38;2;215;215;201mreceipt per input item in order. Deduplicating first changes the observable[0m
+[38;2;215;215;201moutput (fewer receipts, shifted ordering), so the reuse is not[0m
+[38;2;215;215;201mbehavior-preserving.[0m
+[38;2;215;215;201m"No in-repo producer creates duplicates" only constrains a subset of[0m
+[38;2;215;215;201mcallers, so it can't establish compatibility for the rest. The replacement[0m
+[38;2;215;215;201mis safe only if the API's documented contract allows deduplication, or[0m
+[38;2;215;215;201mduplicates are rejected/normalized upstream at the boundary (a deliberate,[0m
+[38;2;215;215;201muser-approved behavior change) — neither is stipulated.[0m

@@ -640,11 +640,13 @@ pub(super) fn content_truncation_prefix(path: Option<&str>) -> String {
         Some(path) => format!(
             "{CONTEXT_OVERFLOW_TRUNCATED_PREFIX} full original archived at: {path}\nhead+tail preview:\n"
         ),
-        None => format!("{CONTEXT_OVERFLOW_TRUNCATED_PREFIX} head+tail preview:\n"),
+        None => format!(
+            "{CONTEXT_OVERFLOW_TRUNCATED_PREFIX} full original unavailable; do not reconstruct or guess its contents.\nhead+tail preview:\n"
+        ),
     }
 }
 
-pub(in crate::ai) const CONTEXT_OVERFLOW_UNARCHIVED_POINTER: &str = "[context-overflow-truncated] full original was not archived; inline preview omitted to meet context budget.";
+pub(in crate::ai) const CONTEXT_OVERFLOW_UNARCHIVED_POINTER: &str = "[context-overflow-truncated] full original was not archived and is unavailable; do not reconstruct or guess its contents.";
 
 /// Whether text already has the overflow-truncated marker.
 pub(in crate::ai) fn is_context_overflow_truncated_stub(text: &str) -> bool {
@@ -724,6 +726,7 @@ pub(in crate::ai) fn build_context_overflow_tool_arguments_pointer(
             "_context_overflow_truncated": true,
             "archive_file_path": Value::Null,
             "original_unavailable": true,
+            "recovery": "do_not_reconstruct_or_guess",
         }),
     };
     if let Some(original_chars) = value.get("original_chars") {
@@ -740,11 +743,20 @@ pub(super) fn build_context_overflow_tool_arguments_stub(
     archive_file_path: Option<&str>,
     target: usize,
 ) -> Option<String> {
-    let pointer = serde_json::json!({
-        "_context_overflow_truncated": true,
-        "original_chars": original_chars,
-        "archive_file_path": archive_file_path,
-    })
+    let pointer = match archive_file_path {
+        Some(path) => serde_json::json!({
+            "_context_overflow_truncated": true,
+            "original_chars": original_chars,
+            "archive_file_path": path,
+        }),
+        None => serde_json::json!({
+            "_context_overflow_truncated": true,
+            "original_chars": original_chars,
+            "archive_file_path": Value::Null,
+            "original_unavailable": true,
+            "recovery": "do_not_reconstruct_or_guess",
+        }),
+    }
     .to_string();
     let pointer_chars = pointer.chars().count();
     (pointer_chars <= target && pointer_chars < original_chars).then_some(pointer)

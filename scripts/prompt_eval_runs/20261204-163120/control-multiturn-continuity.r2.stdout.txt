@@ -1,0 +1,19 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mRemember this fact for the rest of our conversation: the production deploy window is 04:30 UTC[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user says "Remember this[0m[38;2;166;166;146m fact for the rest of our[0m[38;2;166;166;146m conversation: the production deploy window[0m[38;2;166;166;146m is 04:30 UTC[0m[38;2;166;166;146m. Reply with just the word[0m[38;2;166;166;146m stored."
+
+This[0m[38;2;166;166;146m is a simple[0m[38;2;166;166;146m instruction. They[0m[38;2;166;166;146m want me[0m[38;2;166;166;146m to reply with just[0m[38;2;166;166;146m "stored". There's[0m[38;2;166;166;146m no persistence[0m[38;2;166;166;146m mechanism for me[0m[38;2;166;166;146m across[0m[38;2;166;166;146m conversations[0m[38;2;166;166;146m except this session's context[0m[38;2;166;166;146m. But within[0m[38;2;166;166;146m this conversation[0m[38;2;166;166;146m, I can remember it[0m[38;2;166;166;146m. Should[0m[38;2;166;166;146m I write[0m[38;2;166;166;146m a checkpoint? The instruction says[0m[38;2;166;166;146m reply with just the word "[0m[38;2;166;166;146mstored". I[0m[38;2;166;166;146m should comply with just[0m[38;2;166;166;146m that word[0m[38;2;166;166;146m.
+
+But hold on —[0m[38;2;166;166;146m is there a subtle[0m[38;2;166;166;146mty? The user says "[0m[38;2;166;166;146mRemember this fact for[0m[38;2;166;166;146m the rest of our conversation."[0m[38;2;166;166;146m I can[0m[38;2;166;166;146m hold it in context[0m[38;2;166;166;146m. Fine. Reply[0m[38;2;166;166;146m "stored".
+
+No[0m[38;2;166;166;146m tool needed[0m[38;2;166;166;146m. Keep[0m[38;2;166;166;146m it minimal.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 13.3k/13.4k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 146 tok @ 107 tok/s · output 4 tok @ — tok/s[0m
+[38;2;215;215;201mstored[0m
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31m记住生产部署窗口 04:30 UTC[0m[38;2;166;166;146m][0m
+  [38;2;166;166;146m↳ cache · 13.3k/13.6k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · output 6 tok @ — tok/s[0m
+[38;2;215;215;201m04:30 UTC[0m

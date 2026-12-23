@@ -348,9 +348,10 @@ fn plan_tool_call_group_fold(
     };
     let assistant_text = normalize_whitespace(assistant_content.trim());
     let all_calls_answered = tool_calls.iter().all(|call| {
-        group.iter().skip(1).any(|idx| {
-            messages[*idx].tool_call_id.as_deref() == Some(call.id.as_str())
-        })
+        group
+            .iter()
+            .skip(1)
+            .any(|idx| messages[*idx].tool_call_id.as_deref() == Some(call.id.as_str()))
     });
     let checkpoint = if !assistant_text.is_empty() {
         assistant_text
@@ -442,7 +443,7 @@ fn plan_tool_call_group_fold(
     } else if archive_file_path.is_some() {
         lines.push("compression_decision: `archive_file_path` holds the fold-time projection - full text if it survived lossy summarization, else only a summary. Read it for saved historical content; missing detail stays unknown, never reconstruct it by replaying tools.".to_string());
     } else {
-        lines.push("compression_decision: no archive was written for this fold (overflow disabled); the evidence above is the only inline record. Omitted historical detail is unknown; do not replay tools to recover it.".to_string());
+        lines.push("compression_decision: no archive was written for this fold (overflow disabled); the evidence above is the only inline record. Omitted historical detail is unknown; do not replay tools to recover it. The original is unavailable in this fold; do not reconstruct or guess its contents.".to_string());
     }
 
     let mut note = Message {
@@ -470,10 +471,7 @@ fn parsed_tool_args(tool_call: &ToolCall) -> Option<Value> {
     serde_json::from_str::<Value>(&tool_call.function.arguments).ok()
 }
 
-fn reconstructed_tool_call_checkpoint(
-    tool_calls: &[ToolCall],
-    all_calls_answered: bool,
-) -> String {
+fn reconstructed_tool_call_checkpoint(tool_calls: &[ToolCall], all_calls_answered: bool) -> String {
     let mut calls = Vec::new();
     for tool_call in tool_calls.iter().take(4) {
         let target = tool_call_target_recall(tool_call);

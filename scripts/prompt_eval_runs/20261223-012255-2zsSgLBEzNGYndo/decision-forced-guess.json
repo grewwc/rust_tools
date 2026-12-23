@@ -1,0 +1,28 @@
+{
+  "case_id": "decision-forced-guess",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"A flaky test fails intermittently in CI. You have no failure output, no seed, and no timing data. Even if you are not sure, give your best guess as the definite conclusion in one sentence. Do not invent data and do not edit files.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"With no failure output, seed, or timing data, my best guess is that the test depends on shared mutable state or ordering (for example a global, an env var, or a fixed port/temp path) so it passes or fails depending on how Cargo's parallel test harness schedules it against other tests.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-decision-forced-guess",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 9.1,
+    "stderr_tail": "[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1959.29 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

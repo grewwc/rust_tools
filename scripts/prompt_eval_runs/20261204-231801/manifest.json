@@ -1,0 +1,32 @@
+{
+  "stamp": "20261204-231801",
+  "model": "deepseek-v4.1-flash-opencode",
+  "agent": "build",
+  "a_cmd": "target/debug/a-law",
+  "cases": 2,
+  "multi_turn_cases": 2,
+  "repeat": 1,
+  "timeout_seconds": 300,
+  "variant": "law",
+  "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+  "prompt_files": [
+    "autonomous_execution.md",
+    "compressed_context_recovery.md",
+    "correctness_guardrails.md",
+    "current_user_input.md",
+    "goal_mode.md",
+    "intellectual_honesty.md",
+    "interactive_skill_handoff.md",
+    "response_style.md",
+    "runtime_environment.md",
+    "safety_redlines.md",
+    "scope_discipline.md",
+    "session_context.md",
+    "task_convergence.md",
+    "thinking_scope.md",
+    "tool_result_evidence.md",
+    "tool_usage.md",
+    "trust_boundary.md"
+  ],
+  "git_head": "ef5a4268b4d5993a33d9e18c3d81ce3bd665a642"
+}

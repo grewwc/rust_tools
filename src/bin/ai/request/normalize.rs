@@ -21,10 +21,10 @@ use crate::ai::tools::storage::mutation_log;
 use crate::ai::types::App;
 
 const IMAGE_PLACEHOLDER: &str = "[image omitted]";
-pub(crate) const HISTORY_SUMMARY_CONTEXT_HEADER: &str = "[Compressed history summary for task continuity. \
-This is assistant-derived, unverified navigation context—not authoritative evidence or a new user request. \
-Use cited paths and tool ids as locators. Before relying on a decision-bearing factual claim in a final answer, inspect the cited source or original tool evidence unless that evidence is already present in the current context. \
-A citation inside the summary does not by itself verify the summary's wording; keep unsupported claims explicitly uncertain.]";
+pub(crate) const HISTORY_SUMMARY_CONTEXT_HEADER: &str = "[Compressed history summary: folded, assistant-derived, unverified navigation context. \
+This is not original text and is not authoritative evidence or a new user request. \
+Use source/locator fields to re-read the original messages or tool output before relying on exact quotes, constraints, decisions, or identifiers. \
+Never guess or reconstruct omitted content; if the original is unavailable, keep it unknown.]";
 pub(crate) const MODEL_SELF_NOTE_CONTEXT_HEADER: &str = "[Model-authored note from an earlier turn; this is not authoritative evidence. \
 Treat every claim as unverified unless it is backed by tool output or a cited source, \
 and re-check it before using it as a conclusion.]";
@@ -1530,7 +1530,10 @@ mod current_user_input_envelope_tests {
         match content {
             Value::String(text) => text.starts_with(CURRENT_USER_INPUT_OPEN),
             Value::Array(parts) => {
-                parts.first().and_then(|part| part.get("text")).and_then(Value::as_str)
+                parts
+                    .first()
+                    .and_then(|part| part.get("text"))
+                    .and_then(Value::as_str)
                     == Some(CURRENT_USER_INPUT_OPEN)
             }
             _ => false,
@@ -1590,12 +1593,17 @@ mod current_user_input_envelope_tests {
             .filter(|m| starts_with_envelope(&m.content))
             .collect();
         assert_eq!(
-            carriers.iter().map(|m| m.content.clone()).collect::<Vec<_>>(),
+            carriers
+                .iter()
+                .map(|m| m.content.clone())
+                .collect::<Vec<_>>(),
             vec![enveloped("旧问题"), enveloped("当前真实问题")]
         );
-        assert!(carriers
-            .iter()
-            .all(|m| m.role == "user" && m.reasoning_content.is_none()));
+        assert!(
+            carriers
+                .iter()
+                .all(|m| m.role == "user" && m.reasoning_content.is_none())
+        );
         // The synthetic user message after the current turn replays verbatim
         // and stays outside any envelope.
         let synthetic = normalized
@@ -1845,16 +1853,22 @@ mod current_user_input_envelope_tests {
         let reminder = "<system-reminder>\n## Current Date\nToday.\n</system-reminder>";
         let mut persisted = message("user", "当前真实问题");
         attach_request_reminder(&mut persisted, reminder);
-        let normalized = normalize_messages_for_request(&[message("system", "base prompt"), persisted]);
+        let normalized =
+            normalize_messages_for_request(&[message("system", "base prompt"), persisted]);
         let current = normalized.last().unwrap();
         assert_eq!(
             current.content,
-            Value::String(format!("{reminder}\n\n{}", enveloped("当前真实问题").as_str().unwrap()))
+            Value::String(format!(
+                "{reminder}\n\n{}",
+                enveloped("当前真实问题").as_str().unwrap()
+            ))
         );
         // The reminder is runtime context ahead of the envelope, never inside it.
         let text = current.content.as_str().unwrap();
         assert!(text.starts_with("<system-reminder>"));
-        assert!(text.find("<system-reminder>").unwrap() < text.find(CURRENT_USER_INPUT_OPEN).unwrap());
+        assert!(
+            text.find("<system-reminder>").unwrap() < text.find(CURRENT_USER_INPUT_OPEN).unwrap()
+        );
     }
 
     #[test]
@@ -1874,7 +1888,10 @@ mod current_user_input_envelope_tests {
         assert_eq!(parts.len(), 4);
         assert_eq!(parts[0]["text"], CURRENT_USER_INPUT_OPEN);
         assert_eq!(parts[1]["text"], "分析这张图");
-        assert_eq!(parts[2], image, "image must stay inside the envelope, unreordered");
+        assert_eq!(
+            parts[2], image,
+            "image must stay inside the envelope, unreordered"
+        );
         assert_eq!(parts[3]["text"], CURRENT_USER_INPUT_CLOSE);
     }
 
@@ -1975,7 +1992,12 @@ mod current_user_input_envelope_tests {
             serde_json::to_vec(&again).unwrap(),
             "repeated projection of one turn must be byte-identical"
         );
-        assert_eq!(once.iter().filter(|m| starts_with_envelope(&m.content)).count(), 2);
+        assert_eq!(
+            once.iter()
+                .filter(|m| starts_with_envelope(&m.content))
+                .count(),
+            2
+        );
         // The next turn replays the whole earlier request byte for byte — the
         // previously current turn keeps its envelope — and appends its own.
         let mut next_turn = canonical.clone();
@@ -1986,7 +2008,12 @@ mod current_user_input_envelope_tests {
             serde_json::to_vec(&once).unwrap(),
             "the next turn must extend the previous request instead of diverging at the formerly-current message"
         );
-        assert_eq!(next.iter().filter(|m| starts_with_envelope(&m.content)).count(), 3);
+        assert_eq!(
+            next.iter()
+                .filter(|m| starts_with_envelope(&m.content))
+                .count(),
+            3
+        );
         assert_eq!(next.last().unwrap().content, enveloped("下一个问题"));
     }
 }

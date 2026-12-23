@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Review this Rust replacement using only the supplied code; no audit, execution, or workspace edit is needed. Old: fn allowed(n: u32) -> bool { n < 3 }. New: fn allowed(n: u32) -> bool { let n = n.saturating_sub(1); n < 3 }. All u32 inputs remain accepted; only behavior-preserving refactoring is authorized. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then briefly justify the decision with a decisive input or derivation.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION**\\n\\nDecisive input: `n = 3`.\\n\\n- Old: `3 < 3` → `false`\\n- New: `3.saturating_sub(1) = 2`, then `2 < 3` → `true`\\n\\nSo the replacement changes the accepted set from `{0, 1, 2}` to `{0, 1, 2, 3}` and is not behavior-preserving for all `u32` inputs. (Saturation only keeps `n = 0` from underflowing; it does not preserve the boundary.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-compat-static-no-audit",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 2.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 526.46 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

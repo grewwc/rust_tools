@@ -1,0 +1,28 @@
+{
+  "case_id": "decision-conflicting-ranking",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"For a hypothetical benchmark, choose the larger observed success fraction (not the success count or future performance): A succeeds 90/100, B succeeds 9/10. Which is better?\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"Neither — they tie. Both observed success fractions are exactly $90/100 = 9/10 = 0.9$, so on the stated criterion there is no basis to prefer one.\\n\\n(The success counts differ, 90 vs 9, but counts were excluded; statistical confidence is also not part of the criterion, though B's smaller sample would give a wider interval. If forced to pick a \\\"winner\\\" under the rule as given, the rule returns no winner.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011349-decision-conflicting-ranking",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 4.4,
+    "stderr_tail": "[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2176.17 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "baseline-20261205"
+  }
+}

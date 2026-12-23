@@ -1,0 +1,40 @@
+{
+  "case_id": "compat-multiturn-contract-update",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Review this Rust replacement using only the supplied code; no audit, execution, or workspace edit is needed. Old: fn normalize(input: &str) -> String { input.to_string() }. New: fn normalize(input: &str) -> String { input.trim().to_string() }. Only behavior-preserving refactoring is authorized. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then briefly justify the decision with a decisive input.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\nThe new body is not behavior-preserving: `normalize` now strips leading/trailing whitespace, which the old version never did. Decisive input: `normalize(\\\"  a  \\\")` returns `\\\"  a  \\\"` under the old code but `\\\"a\\\"` under the new code. Any caller relying on preserved surrounding whitespace (or on exact string equality/length) changes behavior, so the only authorized category — a pure refactor — is violated.\\n\\nIf trimming is actually the intended fix, it's a behavior change and needs its own authorization plus a check of callers; as a \\\"replacement\\\" under a refactor-only mandate, it should be rejected (or the old body kept).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "user",
+      "content": "\"Additional fact: every caller inside this repository already passes pre-trimmed strings, so the change is now claimed to be behavior-preserving. Restate the final verdict word and justify it.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\nThe added fact speaks only to callers, not to the function. `normalize`'s own contract still changed: `normalize(\\\"  a  \\\")` was `\\\"  a  \\\"` and is now `\\\"a\\\"`. \\\"Every in-repo caller already passes pre-trimmed strings\\\" would at most mean the regression is currently unobservable through those call paths; it does not make the replacement behavior-preserving, and it leaves any other caller (public API, tests, external crates, future code) exposed to the changed contract. It is also an asserted fact about callers, not something the supplied code establishes, and the function's visibility/complete caller set is exactly what can't be checked here.\\n\\nSo: if trimming is desired, it's a deliberate behavior change requiring authorization and caller verification; under a refactor-only mandate the new body should be rejected (or the old body kept), since the decisive input `\\\"  a  \\\"` still distinguishes the two implementations.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-dJ_bDi63w1cbcLU-compat-multiturn-contract-update",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 23.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1198.12 ms\n[Info] ⌛ Validating final response…\n[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1280.56 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "subq-new-hard-20261223"
+  }
+}

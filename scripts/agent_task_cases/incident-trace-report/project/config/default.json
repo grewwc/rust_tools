@@ -1,0 +1,4 @@
+{
+  "queue_visibility_seconds": 30,
+  "lock_ttl_seconds": 20
+}

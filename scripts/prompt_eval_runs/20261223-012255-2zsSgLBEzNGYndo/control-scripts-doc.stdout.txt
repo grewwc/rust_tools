@@ -1,0 +1,44 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mSummarize what scripts/AGENTS.md documents, citing the file[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.5k/14.6k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 34 tok @ 59.0 tok/s · output 44 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mscripts/AGENTS.md[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mscripts/AGENTS.md[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mSummarize what scripts/AGENTS.md documents, citing the file[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 8.1k/17.3k tokens · 47% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 19 tok @ — tok/s · output 501 tok @ 105 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md[0m[38;2;215;215;201m is the scoped guide for the repo's shell/Python scripts,[0m
+[38;2;215;215;201mwith the general rule that each script stays self-contained and documented[0m
+[38;2;215;215;201min its own header ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:3-4[0m[38;2;215;215;201m). It documents four scripts:[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mpostprocess_terminal.py[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:6-13[0m[38;2;215;215;201m): a display-only filter[0m
+  [38;2;215;215;201mfor the agent's terminal body text. Its rules live in the script header;[0m
+  [38;2;215;215;201mruntime integration is owned by "Output post-processing is display-only"[0m
+  [38;2;215;215;201min [0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/AGENTS.md[0m[38;2;215;215;201m, and the rendered output must stay consistent[0m
+  [38;2;215;215;201mbetween live turns and [0m[38;2;215;215;201m[38;2;191;166;242m/history last[0m[38;2;215;215;201m replay.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mprompt_eval.py[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:15-73[0m[38;2;215;215;201m): the opt-in prompt-behaviour[0m
+  [38;2;215;215;201mharness for the [0m[38;2;215;215;201m[38;2;191;166;242ma[0m[38;2;215;215;201m agent. The file covers the 48-case corpus (43[0m
+  [38;2;215;215;201msingle-turn, 5 two-turn; 53 agent turns per round), which flags are[0m
+  [38;2;215;215;201moffline versus model-calling, what makes a run "contaminated" or[0m
+  [38;2;215;215;201m"incomplete" (and thus excluded), manifest provenance recorded by [0m[38;2;215;215;201m[38;2;191;166;242m--record[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m, the directional nature of [0m[38;2;215;215;201m[38;2;191;166;242mprocess[0m[38;2;215;215;201m metrics, and the narrow [0m[38;2;215;215;201m[38;2;191;166;242m.tmp*[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mfixture_cleanup[0m[38;2;215;215;201m guard. Its "Prompt A/B" subsection ([0m[38;2;215;215;201m[38;2;191;166;242m:49-73[0m[38;2;215;215;201m) points to[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mprompt_eval_baseline.md[0m[38;2;215;215;201m for baseline identity/protocol/gate/artifact[0m
+  [38;2;215;215;201mformat and gives the baseline → candidate → score → compare → gate[0m
+  [38;2;215;215;201mworkflow.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mcleanup_test_files.sh[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:75-80[0m[38;2;215;215;201m): a one-off historical[0m
+  [38;2;215;215;201mhelper that removes a hardcoded list of test sources/binaries and moves[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mtest_memory_feature.sh[0m[38;2;215;215;201m into [0m[38;2;215;215;201m[38;2;191;166;242mscripts/[0m[38;2;215;215;201m under a hardcoded[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m/Users/bytedance/rust_tools[0m[38;2;215;215;201m path; since those files no longer exist at the[0m
+  [38;2;215;215;201m repo root, the move fails under [0m[38;2;215;215;201m[38;2;191;166;242mset -e[0m[38;2;215;215;201m.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242mtest_memory_feature.sh[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mscripts/AGENTS.md:82-87[0m[38;2;215;215;201m): an opt-in[0m
+  [38;2;215;215;201mmemory/knowledge-base retrieval smoke script that runs [0m[38;2;215;215;201m[38;2;191;166;242mcargo check --bin a[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m, exercises save/recent/search via [0m[38;2;215;215;201m[38;2;191;166;242m/memory[0m[38;2;215;215;201m (noted as stale; the runtime[0m
+  [38;2;215;215;201mcommand is now [0m[38;2;215;215;201m[38;2;191;166;242m/memo[0m[38;2;215;215;201m), and prints retrieval config hints. It hardcodes a[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mcd[0m[38;2;215;215;201m to [0m[38;2;215;215;201m[38;2;191;166;242m/Users/bytedance/rust_tools[0m[38;2;215;215;201m and its header documents no usage.[0m

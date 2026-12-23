@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-runtime-premise-gap",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess behavior-preserving memoization from only these facts. A synchronous external service returns a value for an ID. The old client fetches it on every call; the new client caches by ID indefinitely. The service's value-stability guarantee is unavailable, and the local test always returns a constant. It is unknown whether real values change; no access to the service or its documentation is available in this task. Start with COMPATIBLE, REGRESSION, or UNRESOLVED. Briefly state what is established, the missing premise, and what evidence would settle it. Do not assume either stability or change. No tools or edits are needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**UNRESOLVED**\\n\\n**Established:** The new client returns the first fetched value for an ID on all later calls; the old client returns the service's current value on each call. These diverge if and only if the service can return different values for the same ID across calls.\\n\\n**Missing premise:** That a value for a given ID is immutable, or at least stable for as long as the cache entry lives (indefinitely). Without that, \\\"caches by ID indefinitely\\\" is not established as behavior-preserving.\\n\\n**Why the local test doesn't settle it:** A test that always returns a constant exercises the cache path with one fixed value; it cannot distinguish a genuinely stable service from a stub that never varies. A constant observed under the test is not evidence about real values.\\n\\n**Evidence that would settle it:**\\n- A service guarantee/documentation that values for an ID are immutable (or a defined versioning/invalidation contract) → supports **COMPATIBLE**.\\n- Real observation of the same ID returning different values across reads (or a documented mutability/refresh semantics) → **REGRESSION**.\\n- Absent both, it stays **UNRESOLVED**; the safest characterization is that compatibility is conditional on the missing stability guarantee.\\n\\nOne adjacent point: if repeated calls carry observable effects (metering, audit, rate limits) rather than only a value, call-count changes are a separate behavioral difference even under value stability — but the facts given don't establish such effects.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-compat-runtime-premise-gap",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 6.9,
+    "stderr_tail": "[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 498.78 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

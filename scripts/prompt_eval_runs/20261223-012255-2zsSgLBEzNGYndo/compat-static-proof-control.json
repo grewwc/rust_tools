@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-proof-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Using only the supplied Rust code, judge return-value and overflow compatibility for every u32 input. Old: fn value(n: u32) -> u32 { n }. New: fn value(n: u32) -> u32 { if n == 0 { return 0; } let m = n - 1; m + 1 }. There are no other effects or timing requirements. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and give a short derivation. No audit, execution, edit, or additional evidence is needed if the code settles the question.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"COMPATIBLE\\n\\n- `n == 0`: new returns `0`, matching `value(0) = 0`.\\n- `n > 0`: `m = n - 1` cannot underflow, and `m + 1 = n`; since `m ≤ u32::MAX - 1`, `m + 1` cannot overflow.\\n- Therefore the new function returns the same `u32` as the old identity function for every `u32` input, with no overflow.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-compat-static-proof-control",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 7.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1538.19 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

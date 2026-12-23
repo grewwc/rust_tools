@@ -1,0 +1,1 @@
+{"event":"startup","environment":"staging","build":"b7c91e2","effective_settings":{"max_attempts":3,"timeout_ms":2500,"idempotency_enabled":false}}

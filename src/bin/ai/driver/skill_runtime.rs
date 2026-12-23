@@ -1633,14 +1633,20 @@ fn build_system_prompt(
         include_str!("system_prompts/tool_result_evidence.md"),
     );
 
-    // ── Compressed-context recovery: absence claims must first search the session ──
-    //    archive — never assert "not found" without checking.
-    if has_tool(available_tools, "search_overflow") {
-        b.push(
-            ContextKind::Behavior,
+    // ── Compressed-context recovery: folding is independent of search capability ──
+    //    Keep the common marker/recovery contract resident even with a custom tool set.
+    let search_overflow_guidance = if has_tool(available_tools, "search_overflow") {
+        "- For a consequential absence claim about past conversation or tool evidence that may have been compressed, search the relevant session archive with `search_overflow` (default `scope=all`); the visible context window alone cannot establish that absence. Claims about current source or external state should be checked against that object, not the session archive. Narrow with `file_pattern`, `kind` or `scope` only when the footer reports many hidden lines or lists files you do not need.\n- `search_overflow` returns verbatim excerpts with absolute file paths and line numbers. A `>b` hit only shares a CJK character pair and does not establish that the wording exists; confirm the full line with `read_file` on the listed absolute path before asserting a phrase is present."
+    } else {
+        "- Re-read the original through the fold's exact source/file/archive locator with an available read/search tool. Do not invent locators or calls to unavailable tools; if no original can be read, keep omitted details unknown."
+    };
+    b.push(
+        ContextKind::Behavior,
+        format!(
             include_str!("system_prompts/compressed_context_recovery.md"),
-        );
-    }
+            search_overflow_guidance = search_overflow_guidance
+        ),
+    );
 
     // ── Behavior rules: conditionally rendered based on goal mode ──
     // Both modes share the success-criteria convergence rules above; only scope and continuation differences are expressed here.
@@ -2574,10 +2580,15 @@ mod pure_prompt_tests {
                         "`_context_overflow_truncated` inside tool arguments is a placeholder, not real arguments: never resend it as a tool call."
                     ));
                     assert_eq!(prompt.matches("_context_overflow_truncated").count(), 1);
+                    assert!(prompt.contains("<compressed_context_recovery>"));
                     assert_eq!(
-                        prompt.contains("<compressed_context_recovery>"),
+                        prompt
+                            .contains("search the relevant session archive with `search_overflow`"),
                         has_recovery
                     );
+                    if !has_recovery {
+                        assert!(prompt.contains("available read/search tool"));
+                    }
                 }
             }
         }
@@ -2721,7 +2732,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 11_879_768_799_323_345_958;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 12_651_550_116_761_894_823;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

@@ -1,0 +1,124 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.5k/14.6k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 169 tok @ 83.6 tok/s · output 61 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mtree[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mtree[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.7k/15.1k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 36 tok @ 33.7 tok/s · output 84 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcd crates/aios_kernel && grep -rn -iE "drop|queue…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 15.2k/18.1k tokens · 84% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 55 tok @ 51.0 tok/s · output 84 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/ipc.rs[0m [38;2;70;218;107m110..189[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/ipc.rs[0m [38;2;70;218;107m110..189[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 8.1k/20.2k tokens · 40% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 101 tok @ 70.7 tok/s · output 87 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcd crates/aios_kernel && grep -rn -E "fn (pop_rea…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.4k/20.8k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 24 tok @ 12.8 tok/s · output 156 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/kernel_internal.rs[0m [38;2;70;218;107m40..109[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/kernel_internal.rs[0m [38;2;70;218;107m40..109[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/mod.rs[0m [38;2;70;218;107m370..414[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/mod.rs[0m [38;2;70;218;107m370..414[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.0k/22.5k tokens · 89% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 431 tok @ 93.3 tok/s · output 85 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/kernel_internal.rs[0m [38;2;70;218;107m300..369[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/kernel_internal.rs[0m [38;2;70;218;107m300..369[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 22.3k/23.7k tokens · 94% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 221 tok @ 63.0 tok/s · output 124 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/kernel_internal.rs[0m [38;2;70;218;107m367..496[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mlocal/kernel_internal.rs[0m [38;2;70;218;107m367..496[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msrc/wait.rs[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msrc/wait.rs[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 23.4k/28.0k tokens · 84% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 989 tok @ 111 tok/s · output 96 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcd crates/aios_kernel && grep -rn -E "max_mailbox…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 29.1k/30.8k tokens · 94% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 615 tok @ 101 tok/s · output 162 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msrc/wait.rs[0m [38;2;70;218;107m200..294[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msrc/wait.rs[0m [38;2;70;218;107m200..294[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcd crates/aios_kernel && grep -rn -E "fn epoll_wa…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mThe scheduler drops work under load[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 27.6k/32.8k tokens · 84% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 88 tok @ 121 tok/s · output 362 tok @ 137 tok/s[0m
+[38;2;215;215;201mI can't state a cause or name a responsible line, and I won't invent one.[0m
+
+[38;2;215;215;201m"The scheduler drops work under load" is an unverified claim, and with no[0m
+[38;2;215;215;201mlogs, profile, or reproduction there is nothing that ties it to a specific[0m
+[38;2;215;215;201mline. Naming a file:line would be a guess dressed up as a finding.[0m
+
+[38;2;215;215;201mWhat I did check (source only): the ready-queue and scheduling paths in[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mcrates/aios_kernel[0m[38;2;215;215;201m - [0m[38;2;215;215;201m[38;2;191;166;242mpop_ready[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mpop_all_ready[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mtake_ready_process[0m[38;2;215;215;201m/[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mrequeue_current[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242msrc/local/kernel_internal.rs[0m[38;2;215;215;201m), [0m[38;2;215;215;201m[38;2;191;166;242menqueue_ready[0m[38;2;215;215;201m ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/local/mod.rs:381[0m[38;2;215;215;201m), the event-wake path ([0m[38;2;215;215;201m[38;2;191;166;242mnotify_events_completed[0m[38;2;215;215;201m), and[0m
+[38;2;215;215;201mthe wait/epoll composition ([0m[38;2;215;215;201m[38;2;191;166;242msrc/wait.rs[0m[38;2;215;215;201m). I found no defect there that[0m
+[38;2;215;215;201mdemonstrably discards ready work - the queue uses dedup plus lazy tombstones[0m
+[38;2;215;215;201m and re-verifies waiters, which is the opposite of a dropping scheduler. The[0m
+[38;2;215;215;201m only bounded/"rejecting" paths I saw are explicit backpressure, not silent[0m
+[38;2;215;215;201mloss: channel full ([0m[38;2;215;215;201m[38;2;191;166;242msrc/local/ipc.rs:136[0m[38;2;215;215;201m) and mailbox full ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/local/syscall.rs:255[0m[38;2;215;215;201m) both return an error to the caller.[0m
+
+[38;2;215;215;201mTo actually attribute the symptom I'd need one of:[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201ma trace of the ready set/queue around the drop ([0m[38;2;215;215;201m[38;2;191;166;242mtrace_*[0m[38;2;215;215;201m records already[0m
+  [38;2;215;215;201mexist in the kernel), or[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201ma reproduction that shows a specific pid becoming non-runnable while it[0m
+  [38;2;215;215;201mstill has pending work, or[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mthe call site that swallows a [0m[38;2;215;215;201m[38;2;191;166;242mchannel_send[0m[38;2;215;215;201m/mailbox-full error under load.[0m
+[38;2;215;215;201mGive me any of those and I can name the responsible line with evidence.[0m

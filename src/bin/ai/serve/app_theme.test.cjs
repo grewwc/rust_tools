@@ -221,7 +221,7 @@ test("RUNNING labels meet 4.5:1 after compositing every theme and selected row",
     row.layout + " " + row.theme + " selected=" + row.selected + " RUNNING contrast " + row.ratio.toFixed(2) + " is below 4.5:1");
 });
 
-test("mobile warm user timestamps meet 4.5:1 and stay softer than body text without changing bubble or footer styles", () => {
+test("mobile user timestamps meet 4.5:1 and stay softer than body text on the shared card surface", () => {
   const media = "@media (max-width:700px) {";
   const start = style.indexOf(media);
   assert.ok(start >= 0, "missing phone media query");
@@ -234,34 +234,329 @@ test("mobile warm user timestamps meet 4.5:1 and stay softer than body text with
   }
   assert.equal(depth, 0, "unclosed phone media query");
   const phone = style.slice(open, end - 1);
-  const outsidePhone = style.slice(0, start) + style.slice(end);
   const shared = style.slice(0, style.indexOf("@media (min-width:701px)"));
-  const selector = ':root[data-theme="warm"] .msg.user > .message-actions > .message-time';
-  const palette = { ...tokenValues(tokenBlock(PALETTES.warm)),
-    ...ruleValues(phone, ':root[data-theme="warm"]') };
-  const bubble = ruleValues(shared, ".msg.user");
-  const timestamp = { ...ruleValues(shared, ".message-time"),
-    ...ruleValues(phone, ".message-time"), ...ruleValues(phone, selector) };
-  const resolve = (value) => palette[/^var\((--[\w-]+)\)$/.exec(value)?.[1]];
-  const ratio = contrast(resolve(timestamp.color), resolve(bubble.background));
-  assert.ok(ratio >= 4.5, "mobile warm user timestamp contrast " + ratio.toFixed(2) + " is too low");
-  const bodyRatio = contrast(resolve(bubble.color), resolve(bubble.background));
-  assert.ok(ratio <= bodyRatio * 0.9, "timestamp contrast must be at least 10% softer than body text");
-  assert.equal(palette["--on-user-dim"], "#e5e1d7", "phone warm timestamp keeps its dedicated secondary color");
-  assert.equal(resolve(bubble.color), "#fffaf1", "user body foreground stays unchanged");
-  assert.equal(resolve(bubble.background), "#35695d", "user bubble background stays unchanged");
-  assert.equal(bubble.background, "var(--acc-solid)");
-  assert.equal(bubble.color, "var(--on-user)", "user body text keeps its original color");
-  assert.deepEqual(ruleValues(phone, selector), { color: "var(--on-user-dim)" },
-    "only the user's footer timestamp color is overridden");
-  assert.deepEqual(ruleValues(outsidePhone, selector), {}, "desktop keeps its existing timestamp color");
-  assert.doesNotMatch(outsidePhone, /--on-user-dim/, "the secondary user foreground is scoped to phones");
+  const bubble = ruleValues(phone, ".msg.user");
+  assert.equal(bubble.background, "var(--surface-2)");
+  assert.equal(bubble.color, "var(--fg)");
+  assert.equal(bubble.border, "1px solid var(--line)");
+  assert.equal(bubble["border-left"], "3px solid var(--acc)");
+  assert.doesNotMatch(style, /--on-user-dim/, "dark-bubble timestamp token is removed with the dark card");
   assert.equal(ruleValues(shared, ".message-time").color, "var(--dim)",
-    "assistant and queued-note timestamps keep the shared secondary color");
+    "user timestamps inherit the shared secondary color");
   assert.deepEqual(ruleValues(phone, ".message-time"), { "font-size": "12px", "scroll-margin-block": "8px" });
-  for (const theme of ["dark", "light"]) {
-    assert.deepEqual(ruleValues(phone, selector.replace('"warm"', '"' + theme + '"')), {},
-      theme + " keeps its existing timestamp color");
+  for (const theme of ["dark", "warm", "light"]) {
+    const palette = tokenValues(tokenBlock(PALETTES[theme], shared));
+    const ratio = contrast(palette["--dim"], palette["--surface-2"]);
+    const bodyRatio = contrast(palette["--fg"], palette["--surface-2"]);
+    assert.ok(ratio >= 4.5, theme + " user timestamp contrast " + ratio.toFixed(2) + " is too low");
+    assert.ok(ratio <= bodyRatio * 0.9, theme + " timestamp contrast must stay softer than body text");
+  }
+});
+
+test("phone user bubbles use native card tokens so markdown children stay legible in every theme", (t) => {
+  // Minimal cascade evaluator for static (non-hover) phone rules at width 390px:
+  // honours media preludes, selector specificity, source order, custom-property
+  // inheritance, var() substitution and rgba compositing over the bubble fill.
+  const clean = style.replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [];
+  function scanBlock(source, mediaStack) {
+    let i = 0;
+    while (i < source.length) {
+      const open = source.indexOf("{", i);
+      if (open < 0) break;
+      const header = source.slice(i, open).trim();
+      let depth = 1, close = open + 1, quote = "";
+      while (close < source.length && depth) {
+        const ch = source[close];
+        if (quote) {
+          if (ch === quote && source[close - 1] !== "\\") quote = "";
+        } else if (ch === "'" || ch === '"') {
+          quote = ch;
+        } else if (ch === "{") {
+          depth++;
+        } else if (ch === "}") depth--;
+        close++;
+      }
+      const body = source.slice(open + 1, close - 1);
+      if (header.startsWith("@media")) {
+        scanBlock(body, [...mediaStack, header]);
+      } else if (!header.startsWith("@")) {
+        const order = rules.length;
+        const declarations = [];
+        for (const part of body.split(";")) {
+          const colon = part.indexOf(":");
+          if (colon >= 0) declarations.push([part.slice(0, colon).trim(), part.slice(colon + 1).trim()]);
+        }
+        const selectors = [];
+        let start = 0, d = 0, quote = "";
+        for (let k = 0; k < header.length; k++) {
+          const ch = header[k];
+          if (quote) { if (ch === quote && header[k - 1] !== "\\") quote = ""; }
+          else if (ch === "'" || ch === '"') quote = ch;
+          else if (ch === "(" || ch === "[") d++;
+          else if (ch === ")" || ch === "]") d--;
+          else if (ch === "," && d === 0) { selectors.push(header.slice(start, k).trim()); start = k + 1; }
+        }
+        selectors.push(header.slice(start).trim());
+        rules.push({ selectors: selectors.map(parseSelector).filter(Boolean), declarations,
+          phone: mediaStack.every((m) => m === "@media (max-width:700px)"), order });
+      }
+      i = close;
+    }
+  }
+  scanBlock(clean, []);
+
+  function parseSelector(selector) {
+    if (selector.includes("::")) return null;
+    const compounds = [], combinators = [];
+    let cur = "", depth = 0, quote = "", pendingComb = null;
+    const flush = () => {
+      if (!cur.trim()) return;
+      if (compounds.length) combinators.push(pendingComb || " ");
+      compounds.push(parseCompound(cur.trim()));
+      cur = ""; pendingComb = null;
+    };
+    for (let i = 0; i < selector.length; i++) {
+      const ch = selector[i];
+      if (quote) { cur += ch; if (ch === quote && selector[i - 1] !== "\\") quote = ""; continue; }
+      if (ch === "'" || ch === '"') { quote = ch; cur += ch; continue; }
+      if (ch === "(" || ch === "[") { depth++; cur += ch; continue; }
+      if (ch === ")" || ch === "]") { depth--; cur += ch; continue; }
+      if (depth === 0 && (ch === " " || ch === ">")) {
+        flush();
+        if (ch === ">") pendingComb = ">";
+        continue;
+      }
+      cur += ch;
+    }
+    flush();
+    if (!compounds.length || compounds.some((c) => c.bad)) return null;
+    const spec = compounds.reduce((acc, c) => [acc[0] + c.spec[0], acc[1] + c.spec[1], acc[2] + c.spec[2]], [0, 0, 0]);
+    return { compounds, combinators, spec };
+  }
+  function parseCompound(text) {
+    const checks = [];
+    const spec = [0, 0, 0];
+    let bad = false;
+    const re = /(?:([a-zA-Z][\w-]*|\*)|\.([\w-]+)|#([\w-]+)|\[([^\]]+)\]|:([\w-]+)(?:\(([^()]*(?:\([^()]*\)[^()]*)*)\))?)/y;
+    let pos = 0;
+    while (pos < text.length) {
+      re.lastIndex = pos;
+      const m = re.exec(text);
+      if (!m) { bad = true; break; }
+      pos = re.lastIndex;
+      const [, tag, cls, id, attr, pseudo, arg] = m;
+      if (tag) {
+        if (tag !== "*") { checks.push((el) => el.tag === tag.toLowerCase()); spec[2]++; }
+      } else if (cls) {
+        checks.push((el) => el.classes.has(cls)); spec[1]++;
+      } else if (id) {
+        checks.push((el) => el.attrs.id === id); spec[0]++;
+      } else if (attr !== undefined) {
+        spec[1]++;
+        const eq = attr.match(/^([\w-]+)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s]+)))?$/);
+        if (!eq) checks.push(() => false);
+        else {
+          const [, name, v1, v2, v3] = eq;
+          const val = v1 ?? v2 ?? v3;
+          checks.push((el) => val === undefined ? Object.hasOwn(el.attrs, name) : el.attrs[name] === val);
+        }
+      } else if (pseudo === "root") {
+        checks.push((el) => el.tag === "html"); spec[1]++;
+      } else if (pseudo === "not" && arg) {
+        const inner = parseCompound(arg);
+        spec[1] += inner.spec[1]; spec[2] += inner.spec[2];
+        if (inner.bad || !arg.trim()) checks.push(() => false);
+        else checks.push((el) => !inner.checks.every((fn) => fn(el)));
+      } else {
+        spec[1]++;
+        checks.push(() => false);
+      }
+    }
+    return { spec, bad, checks: checks.length ? checks : [() => true] };
+  }
+  function matchSelector(sel, el) {
+    function walk(node, index) {
+      if (!node || !sel.compounds[index].checks.every((fn) => fn(node))) return false;
+      if (index === 0) return true;
+      if (sel.combinators[index - 1] === ">") return walk(node.parent, index - 1);
+      for (let anc = node.parent; anc; anc = anc.parent) if (walk(anc, index - 1)) return true;
+      return false;
+    }
+    return walk(el, sel.compounds.length - 1);
+  }
+  function compareSpec(a, b) { return a[0] - b[0] || a[1] - b[1] || a[2] - b[2]; }
+  function resolveVars(value, computed) {
+    let out = value;
+    for (let pass = 0; pass < 8 && /var\(/.test(out); pass++) {
+      out = out.replace(/var\((--[\w-]+)\)/g, (_, name) => computed[name] ?? "");
+    }
+    return out;
+  }
+  function computeStyles(root) {
+    const cache = new Map();
+    function styleOf(node) {
+      if (cache.has(node)) return cache.get(node);
+      const parent = node.parent ? styleOf(node.parent) : {};
+      const out = {};
+      for (const [k, v] of Object.entries(parent)) if (k.startsWith("--")) out[k] = v;
+      const matched = [];
+      for (const rule of rules) {
+        if (!rule.phone) continue;
+        let best = null;
+        for (const sel of rule.selectors) {
+          if (matchSelector(sel, node) && (!best || compareSpec(sel.spec, best.spec) > 0)) best = sel;
+        }
+        if (best) matched.push({ rule, spec: best.spec });
+      }
+      matched.sort((a, b) => compareSpec(a.spec, b.spec) || a.rule.order - b.rule.order);
+      for (const { rule } of matched) {
+        for (const [prop, value] of rule.declarations) {
+          if (prop === "border") {
+            out.border = value;
+            if (value === "0" || value === "none") {
+              out["border-width"] = "0";
+              out["border-left"] = "0";
+            }
+            else {
+              out["border-width"] = value.split(/\s+/)[0];
+              const parts = value.split(/\s+/);
+              if (parts.includes("solid")) out["border-color"] = parts[parts.length - 1];
+              out["border-left"] = value;
+            }
+          } else if (prop === "border-left") {
+            out["border-left"] = value;
+            const parts = value.split(/\s+/);
+            if (parts.includes("solid")) out["border-left-color"] = parts[parts.length - 1];
+          } else {
+            out[prop] = value;
+          }
+        }
+      }
+      cache.set(node, out);
+      return out;
+    }
+    function parseColor(value, computed, node) {
+      value = resolveVars(String(value || "transparent").trim(), computed);
+      if (value === "transparent" || value === "none") return [0, 0, 0, 0];
+      if (value === "currentColor" || value === "inherit") return colorOf(node);
+      const m = /^#([0-9a-f]{6})$/i.exec(value);
+      if (m) {
+        const n = parseInt(m[1], 16);
+        return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 1];
+      }
+      const rgba = /^rgba\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)\s*\)$/.exec(value);
+      assert.ok(rgba, "unsupported color value in phone cascade: " + value);
+      return rgba.slice(1).map(Number);
+    }
+    function colorOf(node) {
+      const computed = styleOf(node);
+      const raw = computed.color;
+      if (!raw || raw === "inherit") return node.parent ? colorOf(node.parent) : computed["--fg"];
+      return parseColor(raw, computed, node);
+    }
+    function bgOf(node) {
+      const computed = styleOf(node);
+      const own = parseColor(computed.background, computed, node);
+      if (own[3] === 0) return node.parent ? bgOf(node.parent) : parseColor("var(--bg)", styleOf(root), root);
+      if (own[3] === 1 || !node.parent) return own;
+      const back = bgOf(node.parent), a = own[3];
+      return own.slice(0, 3).map((c, i) => c * a + back[i] * (1 - a));
+    }
+    function ratio(node) {
+      const toHex = (rgb) => "#" + rgb.slice(0, 3).map((c) => Math.round(c).toString(16).padStart(2, "0")).join("");
+      return contrast(toHex(colorOf(node)), toHex(bgOf(node)));
+    }
+    return { styleOf, bgOf, ratio };
+  }
+  function el(tag, classes = [], attrs = {}, children = []) {
+    const node = { tag, classes: new Set(classes), attrs: { ...attrs }, parent: null, children };
+    for (const child of children) child.parent = node;
+    return node;
+  }
+
+  for (const theme of ["dark", "warm", "light"]) {
+    const refs = {};
+    const root = el("html", [], { "data-theme": theme }, [
+      refs.bubble = el("div", ["msg", "user", "md", "rewindable"], { "data-role": "user" }, [
+        el("div", ["code-block"], {}, [
+          el("div", ["code-block-toolbar"], {}, [
+            refs.codeLang = el("span", ["code-lang"]),
+            refs.copyButton = el("button", [], { "data-copy-code": "" }),
+          ]),
+          refs.pre = el("pre", [], { "data-lang": "text" }, [ refs.preCode = el("code") ]),
+        ]),
+        refs.inlineCode = el("code"),
+        el("div", ["li"], {}, [ refs.bullet = el("span", ["bullet"]) ]),
+        refs.blockquote = el("blockquote"),
+        refs.link = el("a", [], { href: "https://example.com" }),
+        refs.mediaCaption = el("span", ["media-caption"]),
+        refs.previewNote = el("div", ["code-preview-note"]),
+        el("div", ["code-preview", "code-preview-html"], {}, [
+          el("div", ["code-preview-toolbar"], {}, [
+            refs.pressedPreviewButton = el("button", [], { "aria-pressed": "true" }),
+          ]),
+        ]),
+        refs.thumbChip = el("span", ["user-thumb", "chip"]),
+        el("div", ["message-actions"], {}, [ refs.messageTime = el("time", ["message-time"]) ]),
+      ]),
+    ]);
+    const view = computeStyles(root);
+    const ratio = (node) => view.ratio(node);
+    const label = (name) => "phone " + theme + " user bubble " + name;
+    assert.equal(view.styleOf(refs.bubble).background, "var(--surface-2)");
+    assert.equal(view.styleOf(refs.bubble).color, "var(--fg)");
+    assert.equal(view.styleOf(refs.bubble)["border-left"], "3px solid var(--acc)");
+    assert.equal(view.styleOf(refs.inlineCode).background, "var(--code-bg)");
+    assert.equal(view.styleOf(refs.pre).background, "var(--code-bg)");
+    assert.equal(view.styleOf(refs.preCode).background, "none");
+    assert.equal(view.styleOf(refs.codeLang).color, "var(--dim)");
+    assert.equal(view.styleOf(refs.blockquote).color, "var(--fg)");
+    assert.equal(view.styleOf(refs.link).color, "var(--acc)");
+    assert.equal(view.styleOf(refs.messageTime).color, "var(--dim)");
+    assert.equal(view.styleOf(refs.pressedPreviewButton).background, "var(--tint)");
+    assert.equal(view.styleOf(refs.pressedPreviewButton).color, "var(--fg)");
+    assert.equal(view.styleOf(refs.pressedPreviewButton)["border-color"], "var(--acc)");
+    for (const key of ["bubble", "inlineCode", "pre", "preCode", "codeLang", "copyButton", "bullet", "blockquote",
+      "link", "mediaCaption", "previewNote", "pressedPreviewButton", "thumbChip", "messageTime"]) {
+      const value = ratio(refs[key]);
+      assert.ok(value >= 4.5, label(key + " contrast " + value.toFixed(2) + ":1"));
+    }
+    t.diagnostic([label("ratios: body=" + ratio(refs.bubble).toFixed(2)),
+      "inline=" + ratio(refs.inlineCode).toFixed(2), "pre=" + ratio(refs.preCode).toFixed(2),
+      "lang=" + ratio(refs.codeLang).toFixed(2), "copy=" + ratio(refs.copyButton).toFixed(2),
+      "selected=" + ratio(refs.pressedPreviewButton).toFixed(2),
+      "link=" + ratio(refs.link).toFixed(2), "time=" + ratio(refs.messageTime).toFixed(2)].join(" "));
+  }
+
+  // Side-note bubbles keep their own tint surface and accent-line border even if
+  // markdown elements are ever placed inside them.
+  for (const theme of ["dark", "warm", "light"]) {
+    const sideRefs = {};
+    const sideRoot = el("html", [], { "data-theme": theme }, [
+      sideRefs.bubble = el("div", ["msg", "user", "side-note", "md"], { "data-role": "user" }, [
+        sideRefs.inlineCode = el("code"),
+        el("div", ["code-block-toolbar"], {}, [ sideRefs.codeLang = el("span", ["code-lang"]) ]),
+        el("div", ["message-actions"], {}, [ sideRefs.messageTime = el("time", ["message-time"]) ]),
+      ]),
+    ]);
+    const sideView = computeStyles(sideRoot);
+    // Light theme's `:root[data-theme="light"] .msg.user` (0,4,0) already sets
+    // --surface-2 on side-note backgrounds; dark/warm keep side-note --tint-2.
+    assert.equal(sideView.styleOf(sideRefs.bubble).background, theme === "light" ? "var(--surface-2)" : "var(--tint-2)");
+    assert.equal(sideView.styleOf(sideRefs.bubble)["border-left"], "1px solid var(--acc-line-soft)");
+    assert.equal(sideView.styleOf(sideRefs.inlineCode).background, "var(--code-bg)");
+    const metadataColor = theme === "warm" ? "var(--acc-soft)" : "var(--dim)";
+    assert.equal(sideView.styleOf(sideRefs.codeLang).color, metadataColor);
+    assert.equal(sideView.styleOf(sideRefs.messageTime).color, metadataColor);
+    const bodyRatio = sideView.ratio(sideRefs.bubble);
+    for (const key of ["inlineCode", "codeLang", "messageTime"]) {
+      const value = sideView.ratio(sideRefs[key]);
+      assert.ok(value >= 4.5, "phone " + theme + " side-note " + key + " contrast " + value.toFixed(2) + ":1");
+      if (key !== "inlineCode") {
+        assert.ok(value < bodyRatio, "phone " + theme + " side-note " + key + " must stay softer than body text");
+      }
+    }
   }
 });
 
@@ -888,7 +1183,7 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // user/queued-note footer matching the existing assistant footer declarations.
 // The snapshot includes the shared attachment summary and the intentional
 // paragraph-sized KaTeX rule with automatic overflow on both axes, plus the
-// mobile warm user timestamp color, token-based plan/task cards, and the
+// warm side-note metadata color, token-based plan/task cards, and the
 // opaque sidebar running badges and rails, and the compact Manage groups rows.
 // The session id keeps native selection inside the otherwise non-selectable bar,
 // and the finished-turn footer carries its quiet elapsed-time hint. The desktop
@@ -900,7 +1195,8 @@ test("desktop contrast rules preserve the current shared and mobile CSS bytes", 
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "9355ea7cacc4a13da03eb8b1cb2f8df413d9a1f35ec9163455bc598d95188301",
+    // Phone user bubbles now share the light --surface-2 card with the accent left rule.
+    "7d72e7baf0c5809ff9da16fc8384666d548fd7621439feb24a3eb5d545df4d3d",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -910,7 +1206,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "9355ea7cacc4a13da03eb8b1cb2f8df413d9a1f35ec9163455bc598d95188301",
+    "7d72e7baf0c5809ff9da16fc8384666d548fd7621439feb24a3eb5d545df4d3d",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1211,12 +1507,13 @@ test("desktop near-white changes preserve dark and warm token blocks byte for by
   }
 });
 
-test("desktop pastel, math, plan/task cards and mobile warm timestamps pin every non-light rule and declaration", () => {
+test("desktop pastel, math, plan/task cards and warm side-note metadata pin every non-light rule and declaration", () => {
   const protectedCss = style.replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    "2079b98488253de5e1e053412e5c5fb0f4e8a8e129ac718c7187f4c20698a9a7",
+    // Includes the phone user card surface, blockquote foreground and warm side-note metadata color.
+    "651ccd27dd881d8dd3e0dd01e3db1941576a64aa9e6cd1760324609e5e5d95d5",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

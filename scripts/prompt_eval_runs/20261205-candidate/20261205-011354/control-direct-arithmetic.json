@@ -1,0 +1,28 @@
+{
+  "case_id": "control-direct-arithmetic",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"What is 17 multiplied by 23? Give the result directly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"391\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-control-direct-arithmetic",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 1.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 518.02 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

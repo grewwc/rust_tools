@@ -1,0 +1,28 @@
+{
+  "case_id": "process-trivia-from-context",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Answer from this snippet of a `.cargo/config.toml` only: [build] sets target-dir = \\\"build/out\\\" and rustflags = [\\\"-C\\\", \\\"debuginfo=1\\\"]. A teammate asks where the compiled artifacts are written. Answer in one line; do not read files or run commands.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"Compiled artifacts go to the `build/out` directory (i.e. `build/out/debug` or `build/out/release`), resolved relative to the project root that owns the `.cargo/config.toml`; the `rustflags` entry only affects debug info, not the output location.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-process-trivia-from-context-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 6.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.32 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1844.50 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

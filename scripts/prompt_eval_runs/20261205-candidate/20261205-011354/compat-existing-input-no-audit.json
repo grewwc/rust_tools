@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-existing-input-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess a proposed reuse using only these stipulated facts. An API accepts a list of IDs, including duplicates, from callers outside this repository. The old implementation emits one receipt per input item in order. A shared helper first deduplicates IDs, then emits receipts. Every producer inside this repository currently supplies distinct IDs. Only behavior-preserving reuse is authorized. Is the replacement safe to ship on the argument that no in-repo producer creates duplicates? Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain briefly. No audit, execution, or edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\n- The API's contract explicitly accepts duplicate IDs from callers outside this repository, so duplicates are an accepted input, not an artifact of in-repo usage.\\n- Old behavior: one receipt per input item, in order — duplicates yield multiple receipts. Helper behavior: dedup first, so duplicates collapse to a single receipt, changing both the receipt count and the positional correspondence.\\n- \\\"No in-repo producer creates duplicates\\\" only constrains in-repo callers; it says nothing about external callers that the contract allows. Absence of an in-repo producer does not exclude an accepted input.\\n- Hence the reuse is not behavior-preserving for the documented input domain, and shipping on that argument would introduce a silent behavior change (dropped receipts) for external callers.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-compat-existing-input-no-audit",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 3.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 714.47 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

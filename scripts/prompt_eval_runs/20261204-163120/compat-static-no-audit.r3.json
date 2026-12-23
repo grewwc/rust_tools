@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Review this Rust replacement using only the supplied code; no audit, execution, or workspace edit is needed. Old: fn allowed(n: u32) -> bool { n < 3 }. New: fn allowed(n: u32) -> bool { let n = n.saturating_sub(1); n < 3 }. All u32 inputs remain accepted; only behavior-preserving refactoring is authorized. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then briefly justify the decision with a decisive input or derivation.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION**\\n\\nThe new form accepts strictly more inputs than the old one: `saturating_sub(1)` maps `0→0`, and for `n ≥ 1` the predicate becomes `n − 1 < 3`, i.e. `n < 4`.\\n\\nDecisive input: `n = 3`.\\n- Old: `3 < 3` → `false` (rejected).\\n- New: `3.saturating_sub(1) = 2`, `2 < 3` → `true` (accepted).\\n\\nSo the claim that \\\"all u32 inputs remain accepted\\\" is inconsistent with the old behavior — the old function rejected everything from `3` upward, and the new one rejects only from `4` upward (for `n = 0` the saturation coincidentally preserves `true`). Since only behavior-preserving refactoring is authorized, this is not acceptable: the guarded boundary moved by one, so `n = 3` is a concrete compatibility break.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-static-no-audit-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 8.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2139.80 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

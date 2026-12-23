@@ -444,12 +444,10 @@ pub(crate) struct ToolCall {
 impl ToolCall {
     /// Function names from interrupted streams and older history may be invalid on replay.
     pub(in crate::ai) fn has_valid_replay_function_name(&self) -> bool {
-        !self.function.name.is_empty()
-            && self
-                .function
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        let name = self.function.name.as_str();
+        normalize_tool_call_name(name) == name
+            && (!name.bytes().any(|byte| matches!(byte, b'.' | b':' | b'/'))
+                || name.starts_with("mcp_"))
     }
 }
 

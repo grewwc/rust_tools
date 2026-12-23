@@ -1,0 +1,8 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAnswer from this snippet of a `.cargo/config.toml` only: [build] sets target-dir = "build/out" and r…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 33 tok @ 60.6 tok/s · output 59 tok @ 49.1 tok/s[0m
+[38;2;215;215;201mCompiled artifacts go to the [0m[38;2;215;215;201m[38;2;191;166;242mtarget-dir[0m[38;2;215;215;201m set in [0m[38;2;215;215;201m[38;2;191;166;242m[build][0m[38;2;215;215;201m, i.e. [0m[38;2;215;215;201m[38;2;191;166;242mbuild/out[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m(relative to the project root containing [0m[38;2;215;215;201m[38;2;191;166;242m.cargo/config.toml[0m[38;2;215;215;201m); the [0m[38;2;215;215;201m[38;2;191;166;242mrustflags[0m[38;2;215;215;201m[0m
+[38;2;215;215;201monly affect debug info, not the output location.[0m

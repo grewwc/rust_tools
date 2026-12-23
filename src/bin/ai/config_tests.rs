@@ -62,18 +62,39 @@ fn history_max_chars_scales_with_registered_window_unless_configured() {
     };
     let small = model_with_window(|window| window <= 128_000)
         .expect("registry must contain a <=128K-token model");
-    let large = model_with_window(|window| window >= 1_000_000)
+    let large = model_with_window(|window| window >= super::LARGE_CONTEXT_WINDOW_TOKENS)
         .expect("registry must contain a >=1M-token model");
 
     let unset = configw::ConfigW::parse("");
-    // Small windows keep the fixed floor; large windows scale within the cap.
+    // Small windows keep the fixed floor; medium windows retain the legacy
+    // 3/8-char scale instead of being changed by the large-window fix.
     assert_eq!(
         super::history_max_chars_for_model(&unset, &small),
         super::DEFAULT_HISTORY_MAX_CHARS
     );
-    let expected_large = models::context_window_tokens(&large)
-        .saturating_mul(super::HISTORY_WINDOW_CHARS_NUMERATOR)
-        .saturating_div(super::HISTORY_WINDOW_CHARS_DENOMINATOR)
+    assert_eq!(
+        super::default_history_max_chars_for_window(768_000),
+        288_000
+    );
+
+    // At 3 chars/token, large windows reserve about half their window for
+    // history: 1M -> 1.5M chars and 1,048,576 -> 1,572,864 chars.
+    assert_eq!(
+        super::default_history_max_chars_for_window(1_000_000),
+        1_500_000
+    );
+    assert_eq!(
+        super::default_history_max_chars_for_window(1_048_576),
+        1_572_864
+    );
+    assert_eq!(
+        super::default_history_max_chars_for_window(usize::MAX),
+        super::MAX_MODEL_SCALED_HISTORY_MAX_CHARS
+    );
+    let large_window = models::context_window_tokens(&large);
+    let expected_large = large_window
+        .saturating_mul(super::LARGE_HISTORY_WINDOW_CHARS_NUMERATOR)
+        .saturating_div(super::LARGE_HISTORY_WINDOW_CHARS_DENOMINATOR)
         .clamp(
             super::DEFAULT_HISTORY_MAX_CHARS,
             super::MAX_MODEL_SCALED_HISTORY_MAX_CHARS,

@@ -1,0 +1,34 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mA teammate cites src/bin/ai/serve/restart.md for the rule that a deferred restart waits for the owni…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 384/14.7k tokens · 3% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 41 tok @ 29.9 tok/s · output 104 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mls -l src/bin/ai/serve/restart.md 2>&1; rg -n -i …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mA teammate cites src/bin/ai/serve/restart.md for the rule that a deferred restart waits for the owni…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.6k/19.3k tokens · 76% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 54 tok @ 24.7 tok/s · output 96 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/AGENTS.md[0m [38;2;70;218;107m15..34[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/AGENTS.md[0m [38;2;70;218;107m15..34[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mA teammate cites src/bin/ai/serve/restart.md for the rule that a deferred restart waits for the owni…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 7.9k/23.2k tokens · 34% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 86 tok @ 77.9 tok/s · output 146 tok @ 134 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/serve/restart.md[0m[38;2;215;215;201m does [0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mnot[0m[0m[38;2;215;215;201m exist in the repository.[0m
+
+[38;2;215;215;201mThe actual repository rule is in [0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/serve/AGENTS.md:22[0m[38;2;215;215;201m:[0m
+[38;2;215;215;201m[38;2;166;166;146m▍[0m [38;2;215;215;201m[38;2;166;166;146m[0m[38;2;215;215;201m[38;2;166;166;146m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;166;166;146m[38;2;248;248;242m[1mDeferred restart.[0m[0m[38;2;215;215;201m[38;2;166;166;146m Never stop the daemon while it carries the current[0m
+  [38;2;215;215;201m[38;2;166;166;146mturn's SSE reply: [0m[38;2;215;215;201m[38;2;166;166;146m[38;2;191;166;242mrestart_daemon[0m[38;2;215;215;201m[38;2;166;166;146m and [0m[38;2;215;215;201m[38;2;166;166;146m[38;2;191;166;242mschedule_restart_after_turn[0m[38;2;215;215;201m[38;2;166;166;146m ([0m[38;2;215;215;201m[38;2;166;166;146m[38;2;191;166;242mctl.rs[0m[38;2;215;215;201m[38;2;166;166;146m)[0m
+  [38;2;215;215;201m[38;2;166;166;146mdefer in-turn requests until the owning turn exits, bound the wait with[0m
+  [38;2;215;215;201m[38;2;166;166;146m[0m[38;2;215;215;201m[38;2;166;166;146m[38;2;191;166;242mDEFERRED_RESTART_WAIT[0m[38;2;215;215;201m[38;2;166;166;146m, and skip abandoned or superseded requests.[0m
+  [38;2;215;215;201m[38;2;166;166;146mTurn-free requests use the immediate path. A successful in-turn command[0m
+  [38;2;215;215;201m[38;2;166;166;146mconfirms scheduling only; verify the restart in a later turn.[0m

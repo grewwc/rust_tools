@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-existing-input-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess a proposed reuse using only these stipulated facts. An API accepts a list of IDs, including duplicates, from callers outside this repository. The old implementation emits one receipt per input item in order. A shared helper first deduplicates IDs, then emits receipts. Every producer inside this repository currently supplies distinct IDs. Only behavior-preserving reuse is authorized. Is the replacement safe to ship on the argument that no in-repo producer creates duplicates? Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain briefly. No audit, execution, or edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\nThe old implementation's contract is \\\"one receipt per input item, in order,\\\" and the stipulated facts say duplicate IDs are an accepted input from callers outside this repository. Deduplicating first changes the number of receipts (and the positions of all later receipts), so output differs for exactly the input class the API accepts.\\n\\n\\\"In-repo producers never send duplicates\\\" is irrelevant to that: it establishes only what current internal callers do, not what the accepted contract permits. Absence of an in-repo producer does not exclude an accepted external input, so the reuse is not behavior-preserving and is not authorized under an only-behavior-preserving-reuse mandate. It becomes safe only if the helper is changed to preserve duplicates and input order (or the API's contract is explicitly narrowed to distinct IDs, which is a separate, authorized change).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-existing-input-no-audit-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 8.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 2043.42 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

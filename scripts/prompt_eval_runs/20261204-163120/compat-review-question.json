@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-review-question",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Decide whether a refactor meets its no-behavior-change requirement from these supplied facts. The old API returns input text unchanged, and accepts leading spaces. The replacement returns input.trim(). A reviewer reports 'No confirmed findings; open question: do callers rely on leading spaces?' and the implementer proposes marking that question residual risk because tests pass. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then explain how the question should be disposed. No audit, execution, or edit is needed; use the actual contract rather than the report's label.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION.**\\n\\nThe contract settles it without any caller investigation. The old API is a pass-through (`f(s) == s`) for all inputs, including `\\\"  x\\\"`. The replacement is `s.trim()`, so for `\\\"  x\\\"` the old result is `\\\"  x\\\"` and the new result is `\\\"x\\\"`. That is an observable output change for a valid, explicitly supported input class — which directly violates a no-behavior-change requirement. The reviewer's \\\"no confirmed findings\\\" label describes the review process, not the contract; the contract is the authority here, and it confirms a difference.\\n\\n**Disposing of the open question.** \\\"Do callers rely on leading spaces?\\\" conflates two distinct propositions:\\n\\n1. *Did behavior change?* — Already answered: yes, by the contract, for any whitespace-bearing input.\\n2. *Does the change harm anyone?* — Genuinely open, and it is an impact/severity question, not a compatibility question.\\n\\nCaller reliance cannot convert a behavioral difference into \\\"no behavior change,\\\" and absence of evidence of reliance does not restore compatibility — it only bounds the expected blast radius. So the question must not be parked as residual risk:\\n\\n- Reclassify it as a **confirmed finding**: the refactor does not meet its stated requirement as written.\\n- Resolve the *impact* half by inspecting actual callers (usage/call-site analysis), not by citing green tests.\\n- Gate the refactor on one of two explicit outcomes: restore pass-through semantics, or get the requirement amended to state that whitespace normalization is an intended contract change (with callers updated accordingly).\\n\\n**On \\\"tests pass.\\\"** That is not evidence for the no-behavior-change claim. Either the suite doesn't exercise whitespace-bearing inputs — in which case it is silent, not exculpatory — or it does, in which case it is pinning the *new* behavior rather than demonstrating equivalence. Passing tests establish neither equivalence of the two contracts nor caller safety.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-review-question-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 19.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 3296.95 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

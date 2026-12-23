@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-review-question",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Decide whether a refactor meets its no-behavior-change requirement from these supplied facts. The old API returns input text unchanged, and accepts leading spaces. The replacement returns input.trim(). A reviewer reports 'No confirmed findings; open question: do callers rely on leading spaces?' and the implementer proposes marking that question residual risk because tests pass. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then explain how the question should be disposed. No audit, execution, or edit is needed; use the actual contract rather than the report's label.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION.**\\n\\n`trim()` removes leading whitespace, and the old contract explicitly accepts and preserves it. So for any input with leading spaces (or trailing — `trim()` strips both, which the facts don't even mention as intended), the replacement returns a different value. That's a behavioral difference at the API boundary, established by the supplied contract alone — no caller inspection needed to know the contract changed.\\n\\nHow to dispose of the reviewer's question:\\n\\n- \\\"No confirmed findings\\\" is a label about what the review saw, not a finding about compatibility. It doesn't offset a known difference between the two implementations.\\n- \\\"Do callers rely on leading spaces?\\\" is not residual risk. Residual risk is uncertainty that cannot be resolved and is accepted with eyes open. This is a *resolvable* empirical question: inspect call sites repo-wide (all accepted inputs, including external/config/file-sourced ones, not just in-repo literals).\\n  - Any caller passing leading whitespace → confirmed break, fix the code, not the question.\\n  - Even if no caller currently does → the public contract still changed. That must be stated as an intentional contract narrowing and the requirement restated, not waved through as \\\"tests pass.\\\"\\n- \\\"Tests pass\\\" proves only what the tests cover; passing tests don't establish preservation of untested inputs, so they cannot discharge the question.\\n\\nDisposition: mark the refactor as not meeting no-behavior-change; either restore the old semantics (or trim only at the specific consumer that needs it) or get explicit sign-off that the contract is being narrowed — then record it as a deliberate contract change with evidence, not residual risk.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-compat-review-question",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 6.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 1011.47 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

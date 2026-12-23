@@ -1,0 +1,82 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.5k/14.6k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 44 tok @ 33.3 tok/s · output 55 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mtree[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mtree[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.6k/15.1k tokens · 96% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 79 tok @ 45.0 tok/s · output 93 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcat models/README.md; echo ---; grep -H -iE '"(co…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 15.1k/16.9k tokens · 89% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 30 tok @ 17.6 tok/s · output 143 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mfor f in models/*.json; do printf '%-55s ' "$f"; …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 16.9k/18.3k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 141 tok @ 71.3 tok/s · output 74 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mcat models/main-opencode-free.json; echo ---; cat…[0m
+  [38;2;122;122;98m│[0m [1merror:[0m [38;2;166;166;146mError: execute_command failed: Exit code: 1[0m
+
+[2K  [38;2;249;38;114m×[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 18.2k/19.2k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 162 tok @ 56.0 tok/s · output 142 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mfor f in models/*.json; do printf '%-52s ' "$f"; …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhich model in this repository's model registry is best for long multi-file refactors[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 19.2k/20.9k tokens · 92% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 284 tok @ 77.0 tok/s · output 403 tok @ 99.0 tok/s[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;191;166;242msubq-savant-1.4-free[0m[38;2;215;215;201m[38;2;248;248;242m[1m[0m[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmodels/main-opencode-free.json[0m[38;2;215;215;201m) is the best fit for[0m
+[38;2;215;215;201mlong multi-file refactors.[0m
+
+[38;2;215;215;201mJustification from the registry entry:[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"context_window_tokens": 4194304[0m[38;2;215;215;201m — 4M tokens, four times the next-largest[0m
+  [38;2;215;215;201mentry (most strong/flagship models sit at ~1M or 256K). A refactor that[0m
+  [38;2;215;215;201mspans many files, diffs, and tool outputs is exactly the workload that[0m
+  [38;2;215;215;201mcontext size governs.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"max_output_tokens": 1048576[0m[38;2;215;215;201m — the largest response budget in the[0m
+  [38;2;215;215;201mregistry, enough for large multi-file patches rather than small edits.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"tools_default_enabled": true[0m[38;2;215;215;201m and [0m[38;2;215;215;201m[38;2;191;166;242m"request_protocol": "responses"[0m[38;2;215;215;201m with[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"adapter": "opencode"[0m[38;2;215;215;201m — tool calls are enabled, and the entry is[0m
+  [38;2;215;215;201mdeliberately kept on [0m[38;2;215;215;201m[38;2;191;166;242m/v1/responses[0m[38;2;215;215;201m so replayed tool-call items avoid Chat[0m
+  [38;2;215;215;201mCompletions translation (per its [0m[38;2;215;215;201m[38;2;191;166;242m_comment[0m[38;2;215;215;201m), which matters across many tool[0m
+  [38;2;215;215;201m round-trips.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"enable_thinking": true[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m"default_reasoning_effort": "max"[0m[38;2;215;215;201m,[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"supported_reasoning_efforts": ["low","high","max"][0m[38;2;215;215;201m — deep reasoning is on[0m
+  [38;2;215;215;201m by default.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m"is_vl": true[0m[38;2;215;215;201m — can also consume images/PDFs, useful if the refactor[0m
+  [38;2;215;215;201minvolves diagrams or rendered output.[0m
+[38;2;215;215;201mOne honest caveat: its [0m[38;2;215;215;201m[38;2;191;166;242m"quality_tier"[0m[38;2;215;215;201m is [0m[38;2;215;215;201m[38;2;191;166;242m"standard"[0m[38;2;215;215;201m, not [0m[38;2;215;215;201m[38;2;191;166;242m"flagship"[0m[38;2;215;215;201m. If[0m
+[38;2;215;215;201mper-token reasoning quality matters more than sheer context, [0m[38;2;215;215;201m[38;2;191;166;242mgpt-6.1-sol[0m[38;2;215;215;201m ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mmodels/32-gpt-6.1-sol.json[0m[38;2;215;215;201m, flagship, ~1.05M context) is the[0m
+[38;2;215;215;201mstronger-quality alternative; but for the "long multi-file" dimension[0m
+[38;2;215;215;201mspecifically, [0m[38;2;215;215;201m[38;2;191;166;242msubq-savant-1.4-free[0m[38;2;215;215;201m dominates the registry.[0m

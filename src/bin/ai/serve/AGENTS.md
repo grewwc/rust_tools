@@ -55,6 +55,13 @@ HTTP/SSE surface lives in `mod.rs`.
    only if the process is still executing a frozen copy from this state's run
    directory. If that identity cannot be verified, or the cwd is missing or
    relative, restart uses the caller's cwd.
+7. **Evaluation sessions belong to `abtest`.** The `agent_task_eval.py`
+   coding-task harness reuses or creates that group and assigns every fresh session
+   through `POST /sessions/{id}/group` before launching its agent. This endpoint
+   intentionally accepts a syntactically valid session ID whose history does
+   not exist yet; do not add a session-existence requirement. Group assignment
+   is persisted in the organization sidecar so it survives the later first
+   history write.
 
 ## Front-end test contract
 

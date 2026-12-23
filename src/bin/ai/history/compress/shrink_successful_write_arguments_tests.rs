@@ -499,6 +499,8 @@ fn metadata_only_tool_argument_stub_rejects_long_archive_path() {
             "_context_overflow_truncated": true,
             "original_chars": original_chars,
             "archive_file_path": Value::Null,
+            "original_unavailable": true,
+            "recovery": "do_not_reconstruct_or_guess",
         })
     );
     assert!(is_context_overflow_truncated_tool_arguments(&no_path));

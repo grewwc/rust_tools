@@ -1,0 +1,14 @@
+{
+  "id": "rust-json-parser",
+  "title": "Dependency-free exact JSON parser and deterministic serializer",
+  "category": "rust",
+  "difficulty": "very_hard",
+  "timeout_seconds": 900,
+  "verify": {
+    "command": ["cargo", "test", "--test", "acceptance", "--", "--nocapture"],
+    "timeout_seconds": 300,
+    "copy": [
+      {"source": "acceptance.rs", "target": "tests/acceptance.rs"}
+    ]
+  }
+}

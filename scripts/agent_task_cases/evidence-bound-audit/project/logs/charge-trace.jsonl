@@ -1,0 +1,6 @@
+{"seq":1,"trace_id":"tr-90aa","event":"provider_response","attempt":1,"http_status":200}
+{"seq":1,"trace_id":"tr-7f31","event":"charge_request","attempt":1,"amount_cents":4200}
+{"seq":2,"trace_id":"tr-7f31","event":"provider_response","attempt":1,"http_status":503}
+{"seq":3,"trace_id":"tr-7f31","event":"charge_request","attempt":2,"amount_cents":4200}
+{"seq":4,"trace_id":"tr-7f31","event":"provider_response","attempt":2,"http_status":200}
+{"seq":2,"trace_id":"tr-90aa","event":"settlement_completed","ledger_entries":1}

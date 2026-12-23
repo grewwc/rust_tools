@@ -1,0 +1,141 @@
+{
+  "schema_version": 1,
+  "description": "Frozen end-to-end coding tasks. Full instructions live in each task's task.md; acceptance tests are copied only after the agent exits.",
+  "cases": [
+    {
+      "id": "config-schema-migration",
+      "title": "Versioned configuration migration with atomic persistence",
+      "category": "compatibility",
+      "difficulty": "very_hard",
+      "task": "config-schema-migration/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "constraint-satisfaction",
+      "title": "Lexicographic finite-domain constraint solver with validated schemas",
+      "category": "logic",
+      "difficulty": "very_hard",
+      "task": "constraint-satisfaction/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "evidence-bound-audit",
+      "title": "Evidence-bound audit: source truth, stale docs, and unknowable facts",
+      "category": "hallucination",
+      "difficulty": "hard",
+      "task": "evidence-bound-audit/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "expression-language-semantics",
+      "title": "Deterministic expression language with precise diagnostics and closures",
+      "category": "language",
+      "difficulty": "very_hard",
+      "task": "expression-language-semantics/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "hilbert-classical-proof",
+      "title": "Hilbert-style proofs of classical theorems",
+      "category": "proof",
+      "difficulty": "very_hard",
+      "task": "hilbert-classical-proof/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "hilbert-formal-proof",
+      "title": "Hilbert-style formal proofs for identity and composition",
+      "category": "proof",
+      "difficulty": "medium",
+      "task": "hilbert-formal-proof/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "horn-rule-deduction",
+      "title": "Deterministic Horn-rule closure with canonical proof trees",
+      "category": "logic",
+      "difficulty": "very_hard",
+      "task": "horn-rule-deduction/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "incident-trace-report",
+      "title": "Trace an intermittent duplicate charge through retry, idempotency, locks, and configuration",
+      "category": "investigation",
+      "difficulty": "hard",
+      "task": "incident-trace-report/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "ledger-atomic-reversal",
+      "title": "Atomic double-entry ledger with idempotency and reversals",
+      "category": "domain-logic",
+      "difficulty": "hard",
+      "task": "ledger-atomic-reversal/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "pigeonhole-resolution-proof",
+      "title": "Resolution refutations for pigeonhole and parity contradictions",
+      "category": "proof",
+      "difficulty": "very_hard",
+      "task": "pigeonhole-resolution-proof/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "resolution-refutation-proof",
+      "title": "Certified propositional resolution-refutation proofs",
+      "category": "proof",
+      "difficulty": "medium",
+      "task": "resolution-refutation-proof/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "rust-json-parser",
+      "title": "Dependency-free exact JSON parser and deterministic serializer",
+      "category": "rust",
+      "difficulty": "very_hard",
+      "task": "rust-json-parser/task.md",
+      "timeout_seconds": 900,
+      "verify_timeout_seconds": 300
+    },
+    {
+      "id": "scheduler-dag-executor",
+      "title": "Deterministic DAG executor with retry and resumable state",
+      "category": "workflow",
+      "difficulty": "very_hard",
+      "task": "scheduler-dag-executor/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "state-space-planning",
+      "title": "Optimal warehouse push planning with canonical tie-breaking",
+      "category": "logic",
+      "difficulty": "very_hard",
+      "task": "state-space-planning/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    },
+    {
+      "id": "strict-csv-parser",
+      "title": "Strict deterministic CSV codec with byte-exact error positions",
+      "category": "hallucination",
+      "difficulty": "hard",
+      "task": "strict-csv-parser/task.md",
+      "timeout_seconds": 600,
+      "verify_timeout_seconds": 180
+    }
+  ]
+}

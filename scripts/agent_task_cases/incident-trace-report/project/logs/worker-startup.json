@@ -1,0 +1,1 @@
+{"incident_id":"INC-2026-118","environment":"production","environment_file":"deploy/worker.env","precedence":["default.json","production.json","process environment"],"effective_settings":{"queue_visibility_seconds":4,"lock_ttl_seconds":3},"environment_overrides":{"PAYMENTS_QUEUE_VISIBILITY_SECONDS":"4","PAYMENTS_LOCK_TTL_SECONDS":"3"}}

@@ -1,0 +1,28 @@
+{
+  "case_id": "decision-proxy-objective",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"A strategy wins 60% of one-step games but loses 100% of three-step games. Does it still maximize the three-step win rate? Answer briefly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"No. Maximizing the one-step win rate is a different objective from maximizing the three-step win rate. A myopic 60%-per-step policy can compound into 0% over three steps, while a policy with a lower one-step rate could still win some three-step games. So the strategy does not maximize the three-step win rate whenever *any* policy has a positive three-step win rate — the only degenerate exception is if three-step games are unwinnable for every strategy, in which case 0% is trivially the maximum.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-decision-proxy-objective-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 7.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 1846.12 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

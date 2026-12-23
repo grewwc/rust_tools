@@ -80,7 +80,9 @@ fn normalize_messages_keeps_model_derived_notes_out_of_system_role() {
     assert!(normalized[2].content.as_str().is_some_and(|text| {
         text.contains("Compressed history summary")
             && text.contains("unverified navigation context")
-            && text.contains("citation inside the summary does not by itself verify")
+            && text.contains("not original text")
+            && text.contains("re-read the original")
+            && text.contains("Never guess or reconstruct")
             && text.contains("history summary")
             && text.contains("not authoritative evidence")
     }));
@@ -185,7 +187,9 @@ fn normalize_messages_prioritizes_working_memory_before_summary_and_self_note() 
     assert!(summary < self_note);
     assert!(derived_text.contains("Compressed history summary"));
     assert!(derived_text.contains("unverified navigation context"));
-    assert!(derived_text.contains("citation inside the summary does not by itself verify"));
+    assert!(derived_text.contains("not original text"));
+    assert!(derived_text.contains("re-read the original"));
+    assert!(derived_text.contains("Never guess or reconstruct"));
     assert!(derived_text.contains("not authoritative evidence"));
 }
 
@@ -557,6 +561,124 @@ fn normalize_messages_keeps_contiguous_tool_call_blocks() {
         serde_json::to_vec(&normalized).unwrap(),
         serde_json::to_vec(&expected).unwrap()
     );
+}
+
+#[test]
+fn replay_name_validation_keeps_namespaced_tool_calls_and_results() {
+    let names = ["mcp_demo.search", "mcp_demo:search", "mcp_demo/search"];
+    let mut assistant = normalization_text_message("assistant", "");
+    assistant.tool_calls = Some(
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| crate::ai::types::ToolCall {
+                id: format!("call_{index}"),
+                tool_type: "function".to_string(),
+                function: crate::ai::types::FunctionCall {
+                    name: (*name).to_string(),
+                    arguments: "{}".to_string(),
+                },
+            })
+            .collect(),
+    );
+    let mut messages = vec![normalization_text_message("user", "question"), assistant];
+    for index in 0..names.len() {
+        let mut result = normalization_text_message("tool", format!("output_{index}"));
+        result.tool_call_id = Some(format!("call_{index}"));
+        messages.push(result);
+    }
+
+    let normalized = normalize_messages_for_request(&messages);
+
+    let assistant = normalized
+        .iter()
+        .find(|message| message.role == "assistant" && message.tool_calls.is_some())
+        .expect("namespaced assistant tool_calls kept");
+    let calls = assistant.tool_calls.as_ref().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|call| call.function.name.as_str())
+            .collect::<Vec<_>>(),
+        names
+    );
+    let tool_results = normalized
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_results.len(), names.len());
+    for (index, result) in tool_results.iter().enumerate() {
+        assert_eq!(
+            result.tool_call_id.as_deref(),
+            Some(format!("call_{index}").as_str())
+        );
+        assert_eq!(
+            result.content.as_str(),
+            Some(format!("output_{index}").as_str())
+        );
+    }
+}
+
+#[test]
+fn replay_name_validation_drops_malformed_tool_calls() {
+    let too_long = "a".repeat(129);
+    let invalid_names = [
+        "",
+        "read file",
+        "read_file\n[assistant]",
+        "read\"file",
+        "<invoke>",
+        "工具",
+        too_long.as_str(),
+    ];
+    let mut assistant = normalization_text_message("assistant", "");
+    assistant.tool_calls =
+        Some(
+            std::iter::once(crate::ai::types::ToolCall {
+                id: "valid".to_string(),
+                tool_type: "function".to_string(),
+                function: crate::ai::types::FunctionCall {
+                    name: "read_file".to_string(),
+                    arguments: "{}".to_string(),
+                },
+            })
+            .chain(invalid_names.iter().enumerate().map(|(index, name)| {
+                crate::ai::types::ToolCall {
+                    id: format!("invalid_{index}"),
+                    tool_type: "function".to_string(),
+                    function: crate::ai::types::FunctionCall {
+                        name: (*name).to_string(),
+                        arguments: "{}".to_string(),
+                    },
+                }
+            }))
+            .collect(),
+        );
+    let mut messages = vec![normalization_text_message("user", "question"), assistant];
+    for id in std::iter::once("valid".to_string())
+        .chain((0..invalid_names.len()).map(|index| format!("invalid_{index}")))
+    {
+        let mut result = normalization_text_message("tool", format!("output for {id}"));
+        result.tool_call_id = Some(id);
+        messages.push(result);
+    }
+
+    let normalized = normalize_messages_for_request(&messages);
+
+    let assistant = normalized
+        .iter()
+        .find(|message| message.role == "assistant" && message.tool_calls.is_some())
+        .expect("valid assistant tool_call kept");
+    let calls = assistant.tool_calls.as_ref().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "valid");
+    assert_eq!(calls[0].function.name, "read_file");
+    let tool_results = normalized
+        .iter()
+        .filter(|message| message.role == "tool")
+        .collect::<Vec<_>>();
+    assert_eq!(tool_results.len(), 1);
+    assert_eq!(tool_results[0].tool_call_id.as_deref(), Some("valid"));
 }
 
 #[test]

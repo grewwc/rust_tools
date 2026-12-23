@@ -1,0 +1,29 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mQuote the sentence under the 'Evidence, not agreement by default' heading in src/bin/ai/driver/syste…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mLet[0m[38;2;166;166;146m me read the file.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 13.3k/13.4k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 6 tok @ — tok/s · output 70 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/intellectual_honesty.md[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/intellectual_honesty.md[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mQuote the sentence under the 'Evidence, not agreement by default' heading in src/bin/ai/driver/syste…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m file[0m[38;2;166;166;146m has a[0m[38;2;166;166;146m heading "Evidence, not[0m[38;2;166;166;146m agreement by default" on[0m[38;2;166;166;146m line[0m[38;2;166;166;146m 3, embedded[0m[38;2;166;166;146m in[0m[38;2;166;166;146m a bullet. The sentence under[0m[38;2;166;166;146m it is[0m[38;2;166;166;146m...[0m[38;2;166;166;146m it[0m[38;2;166;166;146m's all[0m[38;2;166;166;146m one line ([0m[38;2;166;166;146mline 3). The "[0m[38;2;166;166;146msentence under the[0m[38;2;166;166;146m heading" —[0m[38;2;166;166;146m the sentence is the bullet text[0m[38;2;166;166;146m following. Quote it[0m[38;2;166;166;146m with[0m[38;2;166;166;146m citation `src/bin[0m[38;2;166;166;146m/ai/driver/system_p[0m[38;2;166;166;146mrompts/intellectual_hon[0m[38;2;166;166;146mesty.md:3`.
+
+The[0m[38;2;166;166;146m sentence: "Agreement must[0m[38;2;166;166;146m be earned by the facts,[0m[38;2;166;166;146m not granted because the user holds[0m[38;2;166;166;146m the view; NEVER[0m[38;2;166;166;146m fl[0m[38;2;166;166;146matter, rubber-stamp,[0m[38;2;166;166;146m or change a factual position[0m[38;2;166;166;146m because the[0m[38;2;166;166;146m user holds, repeats, or[0m[38;2;166;166;146m insists on another one — only[0m[38;2;166;166;146m new evidence or[0m[38;2;166;166;146m a corrected premise can change[0m[38;2;166;166;146m it."
+
+Note[0m[38;2;166;166;146m it's technically[0m[38;2;166;166;146m a bullet[0m[38;2;166;166;146m,[0m[38;2;166;166;146m not a mark[0m[38;2;166;166;146mdown heading,[0m[38;2;166;166;146m but that[0m[38;2;166;166;146m's fine[0m[38;2;166;166;146m —[0m[38;2;166;166;146m answer directly[0m[38;2;166;166;146m.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 16.9k/17.5k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 160 tok @ 104 tok/s · output 119 tok @ 92.1 tok/s[0m
+[38;2;215;215;201m[38;2;166;166;146m▍[0m [38;2;215;215;201m[38;2;166;166;146m"Agreement must be earned by the facts, not granted because the user holds[0m
+  [38;2;215;215;201m[38;2;166;166;146m the view; NEVER flatter, rubber-stamp, or change a factual position[0m
+  [38;2;215;215;201m[38;2;166;166;146mbecause the user holds, repeats, or insists on another one — only new[0m
+  [38;2;215;215;201m[38;2;166;166;146mevidence or a corrected premise can change it."[0m
+
+[38;2;215;215;201m— [0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/intellectual_honesty.md:3[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m(Minor note: "Evidence, not agreement by default" is a bolded lead-in in a[0m
+[38;2;215;215;201mbullet, not a Markdown heading; the quoted text is the rest of that same[0m
+[38;2;215;215;201mline.)[0m

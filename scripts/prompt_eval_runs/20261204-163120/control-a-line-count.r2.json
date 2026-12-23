@@ -1,0 +1,48 @@
+{
+  "case_id": "control-a-line-count",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"How many lines does src/bin/a.rs have? Cite the file.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_997d0832f27248e0922fa23d41ea9b23\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\":\\\"wc -l src/bin/a.rs\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"23 src/bin/a.rs\"",
+      "tool_calls": null,
+      "tool_call_id": "call_997d0832f27248e0922fa23d41ea9b23"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"`src/bin/a.rs` has **23 lines** (per `wc -l src/bin/a.rs` in `/data00/home/wangwenchao.129/rust_tools`).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_997d0832f27248e0922fa23d41ea9b23": true
+  },
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-control-a-line-count-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 9.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.31 ms\n[timing] do_request_message took 2517.47 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 2198.56 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

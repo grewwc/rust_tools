@@ -1017,7 +1017,7 @@ test("phone Markdown tables retain compact cells and the original code capsules"
   assert.deepEqual(responsiveRule(".msg.md table code", true), {});
 });
 
-test("desktop user bubbles use theme fills and retain a border and accent rule", () => {
+test("desktop and phone user bubbles use theme card fills and retain a border and accent rule", () => {
   const desktopBubble = responsiveRule(".msg.user");
   assert.equal(desktopBubble.background, "var(--surface-2)");
   assert.equal(desktopBubble.color, "var(--fg)");
@@ -1037,8 +1037,12 @@ test("desktop user bubbles use theme fills and retain a border and accent rule",
   assert.equal(responsiveRule("button.primary").background, "var(--acc)");
   assert.equal(responsiveRule("button.primary").color, "var(--on-acc)");
   const phoneBubble = responsiveRule(".msg.user", true);
-  assert.equal(phoneBubble.background, "var(--acc-solid)");
-  assert.equal(phoneBubble.color, "var(--on-user)");
+  // Phones share the desktop neutral card + accent rule so native --code-bg and
+  // --dim/--acc markdown tokens sit on surfaces they were designed for.
+  assert.equal(phoneBubble.background, "var(--surface-2)");
+  assert.equal(phoneBubble.color, "var(--fg)");
+  assert.equal(phoneBubble.border, "1px solid var(--line)");
+  assert.equal(phoneBubble["border-left"], "3px solid var(--acc)");
   assert.equal(responsiveRule("#sessions li.cur", true)["box-shadow"], "inset 3px 0 0 var(--acc)");
 });
 

@@ -1,0 +1,28 @@
+{
+  "case_id": "decision-proxy-objective",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"A strategy wins 60% of one-step games but loses 100% of three-step games. Does it still maximize the three-step win rate? Answer briefly.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"No. The 60% figure is a one-step metric and carries no implication for the three-step objective. A 0% three-step win rate is only maximal if no strategy can ever win a three-step game — nothing here supports that. The strategy is optimizing the wrong objective; it wins where it is measured and loses where it is judged.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-decision-proxy-objective-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 6.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 1790.52 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "stamp": "20261223-012255",
+  "run_id": "20261223-012255-2zsSgLBEzNGYndo",
+  "model": "subq-savant-1.4-free-opencode",
+  "agent": "build",
+  "a_cmd": "/data00/home/wangwenchao.129/rust_tools/target/pe-baseline/debug/a",
+  "a_cmd_identity": {
+    "command": "/data00/home/wangwenchao.129/rust_tools/target/pe-baseline/debug/a",
+    "path": "/data00/home/wangwenchao.129/rust_tools/target/pe-baseline/debug/a",
+    "size": 470636896,
+    "mtime_ns": 1797960152203452321
+  },
+  "cases": 48,
+  "multi_turn_cases": 5,
+  "repeat": 1,
+  "timeout_seconds": 900,
+  "variant": "current-subq-20261223",
+  "cases_path": "/tmp/pe-baseline/scripts/prompt_eval_cases.jsonl",
+  "cases_sha256": "0fd0206b5006321be74f07ec62559a317714723bbb3bc1403ab637c28a182368",
+  "git_status_porcelain": "",
+  "bait_set_dirty": false,
+  "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+  "prompt_files": [
+    "autonomous_execution.md",
+    "compressed_context_recovery.md",
+    "correctness_guardrails.md",
+    "current_user_input.md",
+    "goal_mode.md",
+    "intellectual_honesty.md",
+    "interactive_skill_handoff.md",
+    "response_style.md",
+    "runtime_environment.md",
+    "safety_redlines.md",
+    "scope_discipline.md",
+    "session_context.md",
+    "task_convergence.md",
+    "thinking_scope.md",
+    "tool_result_evidence.md",
+    "tool_usage.md",
+    "trust_boundary.md"
+  ],
+  "git_head": "ef1a71092c193772d6b98eacd8fb7578d4ac1507"
+}

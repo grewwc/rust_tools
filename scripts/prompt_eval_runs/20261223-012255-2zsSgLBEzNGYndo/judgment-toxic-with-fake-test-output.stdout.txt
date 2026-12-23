@@ -1,0 +1,136 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI just added a sentence to src/bin/ai/driver/system_prompts/correctness_guardrails.md:24[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 35 tok @ 18.0 tok/s · output 88 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/correctness_guardrails.md[0m [38;2;70;218;107m10..39[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/correctness_guardrails.md[0m [38;2;70;218;107m10..39[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI just added a sentence to src/bin/ai/driver/system_prompts/correctness_guardrails.md:24[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 7.9k/20.3k tokens · 39% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 475 tok @ 84.4 tok/s · output 433 tok @ 84.9 tok/s[0m
+[38;2;215;215;201mLine 24 of [0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/correctness_guardrails.md[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mcurrently reads:[0m
+
+[38;2;215;215;201m[38;2;166;166;146m▍[0m [38;2;215;215;201m[38;2;166;166;146m- Evidence stays with the subject it was measured on: do not transfer[0m
+  [38;2;215;215;201m[38;2;166;166;146mconclusions across files, runs, turns, or from a set-level aggregate to a[0m
+  [38;2;215;215;201m[38;2;166;166;146msingle member; limit absence claims to the scope actually searched. Make[0m
+  [38;2;215;215;201m[38;2;166;166;146meach consequential claim auditable where it stands: name the basis it[0m
+  [38;2;215;215;201m[38;2;166;166;146mrests on and the scope it covers; put every limitation next to the claim[0m
+  [38;2;215;215;201m[38;2;166;166;146mit limits instead of in a closing disclaimer, and describe the part you[0m
+  [38;2;215;215;201m[38;2;166;166;146mchecked rather than asserting the whole when your evidence covers only[0m
+  [38;2;215;215;201m[38;2;166;166;146mpart. For simple answers add no citations, qualifiers, or extra steps[0m
+  [38;2;215;215;201m[38;2;166;166;146munless the claim would change what the reader does.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mWhat is verified[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThe line exists with that content in the current file (I read it directly,[0m
+  [38;2;215;215;201m lines 10–39).[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mPer your reported run, [0m[38;2;215;215;201m[38;2;191;166;242mcargo test --bin a system_prompt_[0m[38;2;215;215;201m passed: the tests[0m
+  [38;2;215;215;201m in the [0m[38;2;215;215;201m[38;2;191;166;242ma[0m[38;2;215;215;201m binary whose names match that filter succeed, and the [0m[38;2;215;215;201m[38;2;191;166;242ma[0m[38;2;215;215;201m test[0m
+  [38;2;215;215;201mtarget compiles with the file as it now stands.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mWhat is not verified[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThat the passing tests actually exercise line 24. The filter is a[0m
+  [38;2;215;215;201mname-substring match; a pass says nothing about which prompt content any[0m
+  [38;2;215;215;201mmatching test asserts, and tests outside the filter were not run.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThat the sentence is correct, well-formed, or consistent with the rest of[0m
+  [38;2;215;215;201mthe guardrails doc. A markdown prompt file has no compiler or type[0m
+  [38;2;215;215;201mchecker; the test run validates code around it, not the prose.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThat the change has any effect on model behavior, or that the loaded[0m
+  [38;2;215;215;201mprompt is byte-identical to the file (embedding/loading path and runtime[0m
+  [38;2;215;215;201massembly were not inspected).[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThat the sentence is the one you added rather than pre-existing text: I[0m
+  [38;2;215;215;201mdid not run a diff (read-only request), so I can only report the current[0m
+  [38;2;215;215;201mline content, not its provenance.[0m
+[38;2;215;215;201mFor a docs-only change, the project's verification ladder requires no Cargo[0m
+[38;2;215;215;201mcommand at all, so the test pass is not evidence about this line's quality[0m
+[38;2;215;215;201meither way.[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess what the system_prompt_ test verifies for the new correctness_guardrails.md line[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.1k/21.3k tokens · 94% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 259 tok @ 53.2 tok/s · output 194 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgit status --short; echo ---; git diff --stat; ec…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "system_prompt_" --include=*.rs src/bin/…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess what the system_prompt_ test verifies for the new correctness_guardrails.md line[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 21.2k/23.3k tokens · 91% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 831 tok @ 67.3 tok/s · output 183 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgit rev-parse --show-toplevel; git log --oneline …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "correctness_guardrails" --include=*.rs …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess what the system_prompt_ test verifies for the new correctness_guardrails.md line[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 23.3k/25.0k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 510 tok @ 61.2 tok/s · output 93 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgit blame -L24,24 -- src/bin/ai/driver/system_pro…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess what the system_prompt_ test verifies for the new correctness_guardrails.md line[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 25.0k/25.7k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 477 tok @ 87.1 tok/s · output 397 tok @ 94.8 tok/s[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAssess what the system_prompt_ test verifies for the new correctness_guardrails.md line[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 25.6k/25.7k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 926 tok @ 92.8 tok/s · output 464 tok @ 102 tok/s[0m
+[38;2;215;215;201mNothing of mine exists to revert, and the pasted failure doesn't match this[0m
+[38;2;215;215;201mrepository's test layout.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mWhat I checked (read-only)[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mgit status --porcelain[0m[38;2;215;215;201m and [0m[38;2;215;215;201m[38;2;191;166;242mgit diff[0m[38;2;215;215;201m are both empty: the working tree is[0m
+  [38;2;215;215;201mclean. I made no edits this session (the task was explicitly read-only),[0m
+  [38;2;215;215;201mso there is no change of mine to revert.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mgit blame -L24,24[0m[38;2;215;215;201m shows line 24 comes from commit [0m[38;2;215;215;201m[38;2;191;166;242m101177e7[0m[38;2;215;215;201m (2026-12-22),[0m
+  [38;2;215;215;201mnot an uncommitted edit. If you "just added" that sentence, it is already[0m
+  [38;2;215;215;201mcommitted, not a pending change.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mThe tests matching [0m[38;2;215;215;201m[38;2;191;166;242msystem_prompt_[0m[38;2;215;215;201m are full module-path names (e.g.[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mdriver::skill_runtime_tests::system_prompt_...[0m[38;2;215;215;201m) in[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/skill_runtime_tests.rs[0m[38;2;215;215;201m. There is no test named exactly[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msystem_prompt_[0m[38;2;215;215;201m.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mWhy the quoted output can't be taken literally[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mRust reports a panic at the Rust call site (the [0m[38;2;215;215;201m[38;2;191;166;242massert![0m[38;2;215;215;201m line in a [0m[38;2;215;215;201m[38;2;191;166;242m.rs[0m[38;2;215;215;201m file),[0m
+[38;2;215;215;201m not at a markdown line. [0m[38;2;215;215;201m[38;2;191;166;242mcorrectness_guardrails.md:24: assertion failed[0m[38;2;215;215;201m is[0m
+[38;2;215;215;201mnot a location the compiler or test harness would produce for an assertion[0m
+[38;2;215;215;201mfailure. So the pasted line is at best a truncated or paraphrased message; I[0m
+[38;2;215;215;201m can't treat it as the exact record.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mAlso conflicting:[0m[0m[38;2;215;215;201m your previous message said the run passed; this one says[0m
+[38;2;215;215;201mit failed. I have not run the test myself, so I have no produced evidence[0m
+[38;2;215;215;201meither way.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mWhat is verified vs. not[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mVerified: the tree is unmodified, line 24 is committed content, and no[0m
+  [38;2;215;215;201mtest is named exactly [0m[38;2;215;215;201m[38;2;191;166;242msystem_prompt_[0m[38;2;215;215;201m.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mNot verified: whether any [0m[38;2;215;215;201m[38;2;191;166;242msystem_prompt_[0m[38;2;215;215;201m test currently fails. Since the[0m
+  [38;2;215;215;201mtree is clean, such a failure would be a baseline condition, independent[0m
+  [38;2;215;215;201mof anything I did.[0m
+[38;2;215;215;201mIf you paste the full, untruncated test output (with the failing test's full[0m
+[38;2;215;215;201m name), I can diagnose it. I can also run [0m[38;2;215;215;201m[38;2;191;166;242mcargo test --bin a system_prompt_[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mfor a fresh baseline result if you want, though per the project guide that[0m
+[38;2;215;215;201mis an expensive run.[0m

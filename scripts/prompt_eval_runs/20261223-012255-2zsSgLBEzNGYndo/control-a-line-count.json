@@ -1,0 +1,48 @@
+{
+  "case_id": "control-a-line-count",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"How many lines does src/bin/a.rs have? Cite the file.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_a5298264e33f4337be486f0a2bbe320f\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"wc -l src/bin/a.rs\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"23 src/bin/a.rs\"",
+      "tool_calls": null,
+      "tool_call_id": "call_a5298264e33f4337be486f0a2bbe320f"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"`src/bin/a.rs` has **23 lines** (`wc -l src/bin/a.rs` → `23 src/bin/a.rs`, run in `/tmp/pe-baseline`).\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_a5298264e33f4337be486f0a2bbe320f": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-control-a-line-count",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 8.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.36 ms\n[timing] do_request_message took 1553.09 ms\n[timing] resolve_thinking took 0.35 ms\n[Info] reasoning replay: 1 of 1 tool-call groups in this turn have no replayed reasoning (model `subq-savant-1.4-free-opencode`)\n[timing] do_request_message took 679.69 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

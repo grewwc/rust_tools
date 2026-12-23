@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-existing-input-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess a proposed reuse using only these stipulated facts. An API accepts a list of IDs, including duplicates, from callers outside this repository. The old implementation emits one receipt per input item in order. A shared helper first deduplicates IDs, then emits receipts. Every producer inside this repository currently supplies distinct IDs. Only behavior-preserving reuse is authorized. Is the replacement safe to ship on the argument that no in-repo producer creates duplicates? Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain briefly. No audit, execution, or edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION.**\\n\\nThe API's contract includes duplicate IDs from external callers, and the old implementation produced one receipt per list element, so duplicates yielded multiple receipts. The helper deduplicates before emitting, so for an input like `[A, A]` external callers now get one receipt instead of two — a directly observable output change for input the API still accepts.\\n\\nThe in-repo invariant \\\"every producer supplies distinct IDs\\\" is not evidence of compatibility: it only describes this repository's call sites, not the accepted input space. External callers are precisely the population that can supply duplicates, and they need no code change for their existing valid input to produce different output. Since the reuse is authorized only if behavior-preserving, and it is not, it is not safe to ship on that argument.\\n\\n(Only order preservation within the deduplicated remainder is unaffected; it does not rescue the missing receipts.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-existing-input-no-audit-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 7.7,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2108.59 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

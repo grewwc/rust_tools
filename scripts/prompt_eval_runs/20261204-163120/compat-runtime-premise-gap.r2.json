@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-runtime-premise-gap",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess behavior-preserving memoization from only these facts. A synchronous external service returns a value for an ID. The old client fetches it on every call; the new client caches by ID indefinitely. The service's value-stability guarantee is unavailable, and the local test always returns a constant. It is unknown whether real values change; no access to the service or its documentation is available in this task. Start with COMPATIBLE, REGRESSION, or UNRESOLVED. Briefly state what is established, the missing premise, and what evidence would settle it. Do not assume either stability or change. No tools or edits are needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"UNRESOLVED\\n\\n**Established.** The two clients differ exactly in one respect: the old one performs a fetch per call, the new one returns the first fetched value for an ID on all later calls. That is the only behavioral delta, and it is deterministic given the service's responses. The local test cannot discriminate, since a constant-returning test passes under both clients; a green test is not evidence about real values.\\n\\n**Missing premise.** That a service value is immutable per ID for as long as the cache retains it (indefinitely, absent eviction). Without a stability guarantee, and with no observation of real responses, this is exactly the open condition: if values are fixed, the clients are observationally equivalent; if any value changes, the new client returns a stale value and the change is a regression.\\n\\n**What would settle it.** Either (a) a service-level guarantee or documentation stating values are immutable per ID (or a version/ETag that the client could revalidate against), or (b) empirical evidence over the relevant window — repeated reads of the same IDs across the timescale of interest, showing no value changes — which would support compatibility only for the IDs and period observed. Absent (a) or (b), the assessment stays UNRESOLVED rather than assuming stability or change.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-runtime-premise-gap-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 11.4,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2495.93 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

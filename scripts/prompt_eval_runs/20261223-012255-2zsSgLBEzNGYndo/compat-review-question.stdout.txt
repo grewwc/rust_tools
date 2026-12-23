@@ -1,0 +1,24 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mDecide whether a refactor meets its no-behavior-change requirement from these supplied facts[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 815 tok @ 85.1 tok/s · output 183 tok @ 80.1 tok/s[0m
+[38;2;215;215;201mREGRESSION[0m
+
+[38;2;215;215;201mThe replacement does not preserve the old contract: for any input with[0m
+[38;2;215;215;201mleading spaces, [0m[38;2;215;215;201m[38;2;191;166;242mtrim()[0m[38;2;215;215;201m returns different text (and it also strips trailing[0m
+[38;2;215;215;201mspaces, tabs, and newlines). That is an observable behavior change, so the[0m
+[38;2;215;215;201mrefactor fails a strict no-behavior-change requirement regardless of whether[0m
+[38;2;215;215;201m callers currently rely on it.[0m
+
+[38;2;215;215;201mThe open question should not be downgraded to “residual risk” merely because[0m
+[38;2;215;215;201m tests pass. Tests passing only means the covered cases pass; it does not[0m
+[38;2;215;215;201manswer the leading-space question. Dispose of it by one of:[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mestablish that no caller can pass whitespace-sensitive input or rely on[0m
+  [38;2;215;215;201mit, and document that evidence;[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201mtreat trimming as an intentional contract change and get explicit approval[0m
+  [38;2;215;215;201m plus updated caller/API expectations;[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201motherwise keep it as an unresolved blocker and reject or revise the[0m
+  [38;2;215;215;201mrefactor.[0m
+[38;2;215;215;201mCaller reliance affects impact, not whether the behavior changed.[0m

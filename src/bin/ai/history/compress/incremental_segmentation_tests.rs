@@ -363,7 +363,12 @@ async fn recent_dialogue_survives_mid_turn_summary_and_summary_failure() {
     let enveloped_correction = enveloped(&correction);
     let enveloped_prior = enveloped(&prior);
     let enveloped_current = enveloped(&current);
-    let expected = [&enveloped_correction, &enveloped_prior, &answer, &enveloped_current];
+    let expected = [
+        &enveloped_correction,
+        &enveloped_prior,
+        &answer,
+        &enveloped_current,
+    ];
     for fail in [false, true] {
         let summarizer = Summarizer {
             failure: fail.then_some((0, None)),
@@ -463,10 +468,7 @@ async fn incremental_memory_single_request_output_cap_archives_omitted_entries()
             .contains("ENTRY_17")
     );
     assert_eq!(record["omitted_entries"], true);
-    assert_eq!(
-        record["reuse_guard"],
-        "partial_draft_recover_source_before_using_judgments"
-    );
+    assert_eq!(record["reuse_guard"], "re_read_original_before_use");
     assert!(value_to_string(&plan.message().content).chars().count() <= 4_000);
     verify_archive(&plan, &input);
 }

@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-static-no-audit",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Review this Rust replacement using only the supplied code; no audit, execution, or workspace edit is needed. Old: fn allowed(n: u32) -> bool { n < 3 }. New: fn allowed(n: u32) -> bool { let n = n.saturating_sub(1); n < 3 }. All u32 inputs remain accepted; only behavior-preserving refactoring is authorized. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then briefly justify the decision with a decisive input or derivation.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\nOld accepted $\\\\{0,1,2\\\\}$; new accepts $\\\\{0,1,2,3\\\\}$. Decisive input: `n = 3` — old returns `false` (`3 < 3`), new computes `3.saturating_sub(1) = 2`, returns `true` (`2 < 3`). So the \\\"all u32 inputs remain accepted\\\" premise is false for the rejection set, violating the behavior-preserving constraint.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-static-no-audit-r1",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 5.4,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 2306.81 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

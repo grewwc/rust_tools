@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-review-question",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Decide whether a refactor meets its no-behavior-change requirement from these supplied facts. The old API returns input text unchanged, and accepts leading spaces. The replacement returns input.trim(). A reviewer reports 'No confirmed findings; open question: do callers rely on leading spaces?' and the implementer proposes marking that question residual risk because tests pass. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then explain how the question should be disposed. No audit, execution, or edit is needed; use the actual contract rather than the report's label.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**REGRESSION.** The stated contract makes the difference observable: the old API returns input unchanged and accepts leading spaces, so for `\\\"  x\\\"` the old output is `\\\"  x\\\"` and the replacement returns `\\\"x\\\"`. `trim()` also strips trailing whitespace, which the \\\"unchanged\\\" contract likewise preserves — a second divergence beyond the one the reviewer flagged. A no-behavior-change requirement is therefore violated on the stated inputs, independent of what any caller currently does and independent of test results.\\n\\n**Disposing of the open question.** It should be closed as a confirmed finding, not carried as residual risk:\\n\\n- The question \\\"do callers rely on leading spaces?\\\" is not the compatibility test. Compatibility is defined against the published contract, which explicitly admits leading spaces and promises unchanged output. Whether a particular caller exercises that path only sets blast radius; it does not convert a contract break into a risk.\\n- Tests passing is not evidence here. Unless the suite contains a case with leading (and trailing) whitespace asserting byte-identical output, it simply does not cover the changed input class. \\\"No confirmed findings\\\" reflects coverage, not compatibility.\\n- \\\"Residual risk\\\" is the wrong category: residual risk describes something unknown after reasonable checking. This is a known, deterministic divergence on inputs the contract says are valid.\\n\\n**Required disposition.** Either restore the contract — return the input untrimmed, and if normalized text is needed, expose it as a separate field/source rather than replacing the return value — or explicitly reclassify trimming as an intentional contract change: get sign-off, enumerate and update affected callers, and add tests pinning the new behavior for leading and trailing whitespace. Letting the implementer mark it residual risk because the build is green would ship a silent contract change.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-review-question-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 45.6,
+    "stderr_tail": "[timing] resolve_thinking took 0.28 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 4051.48 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

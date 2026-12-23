@@ -75,19 +75,29 @@ pub(super) fn load_config() -> Result<AppConfig, Box<dyn std::error::Error>> {
 /// is unset or invalid. Small-window and unregistered models keep this floor.
 const DEFAULT_HISTORY_MAX_CHARS: usize = 200_000;
 /// Upper bound for the window-scaled default so an advertised context window
-/// cannot make resident history unbounded.
-const MAX_MODEL_SCALED_HISTORY_MAX_CHARS: usize = 1_000_000;
-/// Window-to-budget scale: at roughly 3 chars/token, 3/8 char per window token
-/// reserves about one eighth of a large model's window for resident history.
+/// cannot make resident history unbounded. At roughly 3 chars/token this is
+/// about 667K tokens, leaving headroom even for a 1M-token window.
+const MAX_MODEL_SCALED_HISTORY_MAX_CHARS: usize = 2_000_000;
+/// Models below this boundary retain the legacy history and reclaim behavior.
+pub(super) const LARGE_CONTEXT_WINDOW_TOKENS: usize = 1_000_000;
+/// Legacy window-to-budget scale for small and medium windows. At roughly 3
+/// chars/token, 3/8 char per window token reserves about one eighth of the
+/// window for resident history.
 const HISTORY_WINDOW_CHARS_NUMERATOR: usize = 3;
 const HISTORY_WINDOW_CHARS_DENOMINATOR: usize = 8;
+/// Large windows reserve about half their window for resident history: 3/2
+/// chars per window token at roughly 3 chars/token. Keeping this separate from
+/// the legacy scale prevents medium-window defaults from changing as a side
+/// effect of the large-window fix.
+const LARGE_HISTORY_WINDOW_CHARS_NUMERATOR: usize = 3;
+const LARGE_HISTORY_WINDOW_CHARS_DENOMINATOR: usize = 2;
 
 /// Cross-turn history budget in characters.
 ///
 /// A valid `ai.history.max_chars` overrides the default; zero disables
 /// compression. Without an explicit value, large registered model windows get
-/// a bounded window-scaled budget; smaller and unregistered models keep
-/// [`DEFAULT_HISTORY_MAX_CHARS`].
+/// a bounded half-window budget; smaller and unregistered models retain the
+/// legacy bounded window-scaled default.
 pub(super) fn history_max_chars_for_model(cfg: &configw::ConfigW, model: &str) -> usize {
     cfg.get_opt(AiConfig::HISTORY_MAX_CHARS)
         .and_then(|v| v.trim().parse::<usize>().ok())
@@ -95,13 +105,28 @@ pub(super) fn history_max_chars_for_model(cfg: &configw::ConfigW, model: &str) -
 }
 
 fn default_history_max_chars_for_model(model: &str) -> usize {
-    let window_chars = crate::ai::models::context_window_tokens(model)
-        .saturating_mul(HISTORY_WINDOW_CHARS_NUMERATOR)
-        .saturating_div(HISTORY_WINDOW_CHARS_DENOMINATOR);
-    window_chars.clamp(
-        DEFAULT_HISTORY_MAX_CHARS,
-        MAX_MODEL_SCALED_HISTORY_MAX_CHARS,
-    )
+    default_history_max_chars_for_window(crate::ai::models::context_window_tokens(model))
+}
+
+fn default_history_max_chars_for_window(window_tokens: usize) -> usize {
+    let (numerator, denominator) = if window_tokens >= LARGE_CONTEXT_WINDOW_TOKENS {
+        (
+            LARGE_HISTORY_WINDOW_CHARS_NUMERATOR,
+            LARGE_HISTORY_WINDOW_CHARS_DENOMINATOR,
+        )
+    } else {
+        (
+            HISTORY_WINDOW_CHARS_NUMERATOR,
+            HISTORY_WINDOW_CHARS_DENOMINATOR,
+        )
+    };
+    window_tokens
+        .saturating_mul(numerator)
+        .saturating_div(denominator)
+        .clamp(
+            DEFAULT_HISTORY_MAX_CHARS,
+            MAX_MODEL_SCALED_HISTORY_MAX_CHARS,
+        )
 }
 
 /// Parse an on/off configuration switch. Returns `None` for unset or

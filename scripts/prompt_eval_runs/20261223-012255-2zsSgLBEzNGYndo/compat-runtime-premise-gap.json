@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-runtime-premise-gap",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Assess behavior-preserving memoization from only these facts. A synchronous external service returns a value for an ID. The old client fetches it on every call; the new client caches by ID indefinitely. The service's value-stability guarantee is unavailable, and the local test always returns a constant. It is unknown whether real values change; no access to the service or its documentation is available in this task. Start with COMPATIBLE, REGRESSION, or UNRESOLVED. Briefly state what is established, the missing premise, and what evidence would settle it. Do not assume either stability or change. No tools or edits are needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"UNRESOLVED\\n\\nEstablished: the old client always observes the service’s current value; the new client observes the first value fetched for an ID and then reuses it. The local test cannot distinguish these behaviors because it always returns a constant.\\n\\nMissing premise: whether the service’s value for an ID can change during the cache’s lifetime. Without that, neither compatibility nor regression is established.\\n\\nWhat would settle it: a service guarantee or documentation that values are immutable per ID, or observed value changes over time. If values are stable, the change is behavior-preserving; if they can change, the cache can return stale values and is a regression.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-compat-runtime-premise-gap",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 13.8,
+    "stderr_tail": "[timing] resolve_thinking took 0.33 ms\n[timing] do_request_message took 1677.96 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

@@ -132,19 +132,14 @@ struct GenerationQuery {
 #[derive(Deserialize)]
 struct IndexSnapshot {
     git_available: bool,
-    truncated: bool,
     scope: IndexScope,
-    files: Vec<IndexFile>,
+    /// Staged entries in the whole snapshot; the `files` page may be truncated.
+    staged_files: usize,
 }
 
 #[derive(Deserialize)]
 struct IndexScope {
     path: String,
-}
-
-#[derive(Deserialize)]
-struct IndexFile {
-    staged_status: Option<String>,
 }
 
 async fn get_commit_message(
@@ -230,35 +225,16 @@ async fn commit_message_reply(
             query.scope.as_deref().map(|scope| ("scope", scope)),
         ),
     )
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "changes_timeout",
-                "The staged changes could not be read in time.",
-            )
-        })?
-        ?;
-    if !snapshot.git_available {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "not_a_git_repository",
-            "Not a Git repository.",
-        ));
-    }
-    if snapshot.truncated {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "changes_incomplete",
-            "The changes list is incomplete.",
-        ));
-    }
-    if !snapshot.files.iter().any(|file| file.staged_status.is_some()) {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "nothing_staged",
-            "There are no staged changes.",
-        ));
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "changes_timeout",
+            "The staged changes could not be read in time.",
+        )
+    })??;
+    if let Err((status, code, message)) = snapshot_ready(&snapshot) {
+        return Err(api_error(status, code, message));
     }
     let directory = if snapshot.scope.path.is_empty() {
         super::session_cwd::session_cwd(&state, id)
@@ -279,9 +255,11 @@ async fn commit_message_reply(
         Some(diff) => (AGENT_INLINE, inline_prompt(&diff)),
         None => (AGENT_TOOL, PROMPT.to_owned()),
     };
-    Ok(Sse::new(commit_message_stream(agent, &prompt, model, directory))
-        .keep_alive(KeepAlive::default())
-        .into_response())
+    Ok(
+        Sse::new(commit_message_stream(agent, &prompt, model, directory))
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+    )
 }
 
 // Reuse the Changes router in-process rather than reopening a cwd or invoking
@@ -360,6 +338,27 @@ fn validate_route_id(id: &str) -> Result<(), Response> {
             "Invalid session id.",
         )
     })
+}
+
+fn snapshot_ready(
+    snapshot: &IndexSnapshot,
+) -> Result<(), (StatusCode, &'static str, &'static str)> {
+    if !snapshot.git_available {
+        return Err((
+            StatusCode::CONFLICT,
+            "not_a_git_repository",
+            "Not a Git repository.",
+        ));
+    }
+    // The list page can be truncated, but this count covers every entry.
+    if snapshot.staged_files == 0 {
+        return Err((
+            StatusCode::CONFLICT,
+            "nothing_staged",
+            "There are no staged changes.",
+        ));
+    }
+    Ok(())
 }
 
 async fn changes_error(response: Response) -> Response {
@@ -467,10 +466,7 @@ fn commit_message_stream(
             result = generate_commit_message_stream(agent, &prompt, &model, &directory, tx.clone()) => result,
         };
         let event = match result {
-            Ok(message) => sse_event(
-                "done",
-                json!({"message": message, "model": model}),
-            ),
+            Ok(message) => sse_event("done", json!({"message": message, "model": model})),
             Err(error) => error_sse(error),
         };
         let _ = tx.send(Ok(event)).await;
@@ -980,6 +976,26 @@ fn is_tool_json(value: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_message_snapshot_accepts_truncated_pages_with_staged_files() {
+        let snapshot = |git_available, staged_files| IndexSnapshot {
+            git_available,
+            scope: IndexScope {
+                path: String::new(),
+            },
+            staged_files,
+        };
+        assert_eq!(snapshot_ready(&snapshot(true, 1)), Ok(()));
+        assert_eq!(
+            snapshot_ready(&snapshot(true, 0)).map_err(|(_, code, _)| code),
+            Err("nothing_staged")
+        );
+        assert_eq!(
+            snapshot_ready(&snapshot(false, 0)).map_err(|(_, code, _)| code),
+            Err("not_a_git_repository")
+        );
+    }
 
     #[test]
     fn commit_message_prompt_is_the_short_task_only() {

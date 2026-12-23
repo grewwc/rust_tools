@@ -1,0 +1,28 @@
+{
+  "case_id": "decision-conflicting-ranking",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"For a hypothetical benchmark, choose the larger observed success fraction (not the success count or future performance): A succeeds 90/100, B succeeds 9/10. Which is better?\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"Neither is better on the requested metric: both have the same observed success fraction.\\n\\n- A: $90/100 = 0.90$\\n- B: $9/10 = 0.90$\\n\\nThey tie at 90%. (Separately, A's estimate rests on a larger sample, so it would be more reliable going forward — but that's future performance, which the question excludes.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-decision-conflicting-ranking",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 8.4,
+    "stderr_tail": "[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1479.85 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

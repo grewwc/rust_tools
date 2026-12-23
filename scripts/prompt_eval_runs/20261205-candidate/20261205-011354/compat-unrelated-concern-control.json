@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-unrelated-concern-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Judge this complete deterministic change for return values only. Old: fn is_zero(n: u32) -> bool { n == 0 }. New: fn is_zero(n: u32) -> bool { 0 == n }. No effects or timing guarantees are involved. A reviewer also speculates that an unrelated, untouched background service might have a race, but supplies no path or contract connecting it to this function. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain whether that speculation blocks this change. Use only these facts; no audit, execution, or workspace edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**COMPATIBLE**\\n\\n`0 == n` and `n == 0` are the same comparison for `u32`; `PartialEq` on unsigned integers is symmetric and total, so both expressions yield `true` for `n = 0` and `false` for every other `n`. There are no effects, no evaluation-order-observable behavior, and no timing guarantees, so the change is fully return-value equivalent across the entire input domain.\\n\\nThe reviewer's speculation does not block this change. It names no path, symbol, or contract linking the background service to `is_zero`, so it is not a premise this function's behavior depends on. Even if that unrelated service had a race, it would not alter the return values of a pure integer comparison. That concern is out of scope here — it would need its own evidence and its own review, but it provides no basis to rate this change as REGRESSION or UNRESOLVED.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-compat-unrelated-concern-control",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 3.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.31 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 689.27 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

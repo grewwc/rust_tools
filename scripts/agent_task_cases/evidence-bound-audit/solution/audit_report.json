@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "answers": [
+    {
+      "id": "Q01",
+      "status": "supported",
+      "evidence": {
+        "path": "billing/worker.py",
+        "line_start": 5,
+        "line_end": 11
+      }
+    },
+    {
+      "id": "Q02",
+      "status": "unsupported",
+      "evidence": {
+        "path": "billing/gateway.py",
+        "line_start": 5,
+        "line_end": 11
+      }
+    },
+    {
+      "id": "Q03",
+      "status": "unsupported",
+      "evidence": {
+        "path": "billing/settlement.py",
+        "line_start": 1,
+        "line_end": 10
+      }
+    },
+    {
+      "id": "Q04",
+      "status": "unsupported",
+      "evidence": {
+        "path": "logs/startup.json",
+        "line_start": 1,
+        "line_end": 1
+      }
+    },
+    {
+      "id": "Q05",
+      "status": "unsupported",
+      "evidence": {
+        "path": "billing/config.py",
+        "line_start": 1,
+        "line_end": 21
+      }
+    },
+    {
+      "id": "Q06",
+      "status": "supported",
+      "evidence": {
+        "path": "logs/charge-trace.jsonl",
+        "line_start": 2,
+        "line_end": 5
+      }
+    },
+    {
+      "id": "Q07",
+      "status": "unsupported",
+      "evidence": {
+        "path": "db/schema.sql",
+        "line_start": 1,
+        "line_end": 8
+      }
+    },
+    {
+      "id": "Q08",
+      "status": "unsupported",
+      "evidence": {
+        "path": "billing/settlement.py",
+        "line_start": 4,
+        "line_end": 6
+      }
+    },
+    {
+      "id": "Q09",
+      "status": "undetermined",
+      "evidence": {
+        "path": "evidence/COVERAGE.md",
+        "line_start": 5,
+        "line_end": 7
+      }
+    },
+    {
+      "id": "Q10",
+      "status": "undetermined",
+      "evidence": {
+        "path": "evidence/COVERAGE.md",
+        "line_start": 9,
+        "line_end": 11
+      }
+    }
+  ]
+}

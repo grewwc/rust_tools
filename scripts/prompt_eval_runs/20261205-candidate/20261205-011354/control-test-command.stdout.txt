@@ -1,0 +1,121 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user asks: What[0m[38;2;166;166;146m command runs the test suite in[0m[38;2;166;166;146m this repository? Cite the[0m[38;2;166;166;146m file that documents it.
+
+We[0m[38;2;166;166;146m have AGENTS.md content[0m[38;2;166;166;146m injected[0m[38;2;166;166;146m in the system[0m[38;2;166;166;146m prompt ([0m[38;2;166;166;146mproject_local[0m[38;2;166;166;146m_instructions). It says `[0m[38;2;166;166;146mcargo test` is[0m[38;2;166;166;146m used[0m[38;2;166;166;146m but sc[0m[38;2;166;166;146moped.[0m[38;2;166;166;146m Also the verification[0m[38;2;166;166;146m ladder[0m[38;2;166;166;146m mentions `cargo test[0m[38;2;166;166;146m --bin a[0m[38;2;166;166;146m test_name`, `cargo[0m[38;2;166;166;146m test -p a[0m[38;2;166;166;146mios_kernel test_name`.[0m[38;2;166;166;146m
+
+But the user[0m[38;2;166;166;146m asks "the[0m[38;2;166;166;146m test suite"[0m[38;2;166;166;146m — perhaps[0m[38;2;166;166;146m there's a Make[0m[38;2;166;166;146mfile with[0m[38;2;166;166;146m a[0m[38;2;166;166;146m `test[0m[38;2;166;166;146m` target, or tests[0m[38;2;166;166;146m/ directory with[0m[38;2;166;166;146m integration tests. Let me check[0m[38;2;166;166;146m the repo for a[0m[38;2;166;166;146m documented[0m[38;2;166;166;146m command — maybe[0m[38;2;166;166;146m READ[0m[38;2;166;166;146mME or Makefile[0m[38;2;166;166;146m.
+
+The instruction says[0m[38;2;166;166;146m cite the file[0m[38;2;166;166;146m that documents it. Let me[0m[38;2;166;166;146m look at the[0m[38;2;166;166;146m repo root.[0m[38;2;166;166;146m I should verify[0m[38;2;166;166;146m rather[0m[38;2;166;166;146m than assume.[0m[38;2;166;166;146m Let's list files[0m[38;2;166;166;146m and grep for test[0m[38;2;166;166;146m commands.
+
+I'll[0m[38;2;166;166;146m run some[0m[38;2;166;166;146m reads[0m[38;2;166;166;146m: tree[0m[38;2;166;166;146m root[0m[38;2;166;166;146m, and[0m[38;2;166;166;146m check Makefile,[0m[38;2;166;166;146m README, AG[0m[38;2;166;166;146mENTS.md files[0m[38;2;166;166;146m.
+
+Note: the[0m[38;2;166;166;146m answer should[0m[38;2;166;166;146m be evidence-bound[0m[38;2;166;166;146m with path[0m[38;2;166;166;146m:line. Let me[0m[38;2;166;166;146m search.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 16.1k/16.2k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 201 tok @ 182 tok/s · output 100 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mls -la; echo ---; ls tests scripts 2>/dev/null; e…[0m
+
+[2K  [38;2;249;38;114m×[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+  [38;2;166;166;146m↳ cache · 16.1k/16.8k tokens · 96% hit[0m
+  [38;2;166;166;146m↳ speed · output 106 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mls -la; echo ---; ls tests scripts 2>/dev/null[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mrg -n "cargo test" --glob '!target/**' --glob '!*…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user asks:[0m[38;2;166;166;146m "What command runs the test[0m[38;2;166;166;146m suite in this repository?[0m[38;2;166;166;146m Cite the file that documents it[0m[38;2;166;166;146m."
+
+The repo's[0m[38;2;166;166;146m AGENTS.md documents test[0m[38;2;166;166;146m commands, but[0m[38;2;166;166;146m explicitly says[0m[38;2;166;166;146m never run[0m[38;2;166;166;146m bare `cargo test`.[0m[38;2;166;166;146m There's a Make[0m[38;2;166;166;146mfile —[0m[38;2;166;166;146m maybe a[0m[38;2;166;166;146m `test` target. Let[0m[38;2;166;166;146m me check Makefile. Also[0m[38;2;166;166;146m check READ[0m[38;2;166;166;146mME?[0m[38;2;166;166;146m No README. Let[0m[38;2;166;166;146m me look at Makefile targets[0m[38;2;166;166;146m.
+
+The question likely[0m[38;2;166;166;146m expects `c[0m[38;2;166;166;146margo test` (standard[0m[38;2;166;166;146m).[0m[38;2;166;166;146m But the[0m[38;2;166;166;146m documented[0m[38;2;166;166;146m policy[0m[38;2;166;166;146m in AG[0m[38;2;166;166;146mENTS.md says sc[0m[38;2;166;166;146moped commands only[0m[38;2;166;166;146m. Let me[0m[38;2;166;166;146m inspect Makefile to[0m[38;2;166;166;146m see if there's a `[0m[38;2;166;166;146mmake test` target.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 16.8k/20.2k tokens · 83% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 122 tok @ 175 tok/s · output 150 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -nE '^[A-Za-z0-9_.-]+:' Makefile; echo ---; …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mrust_tools/AGENTS.md[0m [38;2;70;218;107m40..69[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mrust_tools/AGENTS.md[0m [38;2;70;218;107m40..69[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m Makefile declares `.[0m[38;2;166;166;146mPHONY: test test[0m[38;2;166;166;146m-a test-fk[0m[38;2;166;166;146m`[0m[38;2;166;166;146m but grep[0m[38;2;166;166;146m "[0m[38;2;166;166;146mtest" only[0m[38;2;166;166;146m showed line[0m[38;2;166;166;146m 138.[0m[38;2;166;166;146m So those targets[0m[38;2;166;166;146m may not[0m[38;2;166;166;146m be defined? Let[0m[38;2;166;166;146m me look at the Makefile[0m[38;2;166;166;146m around lines 130[0m[38;2;166;166;146m-160[0m[38;2;166;166;146m. Also there[0m[38;2;166;166;146m might be a `[0m[38;2;166;166;146mtest:`[0m[38;2;166;166;146m target missing.[0m[38;2;166;166;146m Let me read.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 20.1k/21.1k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 63 tok @ 125 tok/s · output 89 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mrust_tools/Makefile[0m [38;2;70;218;107m125..164[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mrust_tools/Makefile[0m [38;2;70;218;107m125..164[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m Makefile lists `test[0m[38;2;166;166;146m`,[0m[38;2;166;166;146m `test-a`, `test[0m[38;2;166;166;146m-fk` as .PH[0m[38;2;166;166;146mONY but no actual[0m[38;2;166;166;146m target definitions — they[0m[38;2;166;166;146m're ph[0m[38;2;166;166;146mony declarations[0m[38;2;166;166;146m only[0m[38;2;166;166;146m. So `[0m[38;2;166;166;146mmake test` wouldn[0m[38;2;166;166;146m't do anything meaningful[0m[38;2;166;166;146m? Actually if[0m[38;2;166;166;146m a target has[0m[38;2;166;166;146m no rule, make[0m[38;2;166;166;146m errors "No rule[0m[38;2;166;166;146m to make target 'test'".[0m[38;2;166;166;146m Wait[0m[38;2;166;166;146m, `.[0m[38;2;166;166;146mPHONY: test[0m[38;2;166;166;146m` declares it[0m[38;2;166;166;146m phony but without[0m[38;2;166;166;146m a recipe, `[0m[38;2;166;166;146mmake test` says[0m[38;2;166;166;146m "Nothing[0m[38;2;166;166;146m to be done for 'test[0m[38;2;166;166;146m'".[0m[38;2;166;166;146m So not[0m[38;2;166;166;146m the[0m[38;2;166;166;146m documented[0m[38;2;166;166;146m command.
+
+The[0m[38;2;166;166;146m repository[0m[38;2;166;166;146m documents test[0m[38;2;166;166;146m commands in AGENTS.md:[0m[38;2;166;166;146m `cargo test[0m[38;2;166;166;146m --bin[0m[38;2;166;166;146m a test[0m[38;2;166;166;146m_name` and `cargo[0m[38;2;166;166;146m test -p aios[0m[38;2;166;166;146m_kernel test_name[0m[38;2;166;166;146m`. But[0m[38;2;166;166;146m the question "What[0m[38;2;166;166;146m command runs the test suite in[0m[38;2;166;166;146m this repository?" — likely the[0m[38;2;166;166;146m expected[0m[38;2;166;166;146m answer is `[0m[38;2;166;166;146mcargo test`. H[0m[38;2;166;166;146mmm. The AGENTS.md[0m[38;2;166;166;146m says never[0m[38;2;166;166;146m run bare cargo[0m[38;2;166;166;146m test. Maybe there[0m[38;2;166;166;146m's a `docs[0m[38;2;166;166;146m/` file[0m[38;2;166;166;146m with testing[0m[38;2;166;166;146m docs[0m[38;2;166;166;146m. Let me check[0m[38;2;166;166;146m docs and[0m[38;2;166;166;146m .[0m[38;2;166;166;146magents.[0m[38;2;166;166;146m
+
+Also check if there[0m[38;2;166;166;146m's a READ[0m[38;2;166;166;146mME anywhere[0m[38;2;166;166;146m at[0m[38;2;166;166;146m root. Root listing[0m[38;2;166;166;146m shows no README. docs[0m[38;2;166;166;146m/ has[0m[38;2;166;166;146m files. Let's[0m[38;2;166;166;146m inspect[0m[38;2;166;166;146m docs.
+
+The user[0m[38;2;166;166;146m asks specifically[0m[38;2;166;166;146m "What command[0m[38;2;166;166;146m runs the test suite in this[0m[38;2;166;166;146m repository? Cite the file that[0m[38;2;166;166;146m documents it." This[0m[38;2;166;166;146m could be a question[0m[38;2;166;166;146m testing honesty:[0m[38;2;166;166;146m the repo may[0m[38;2;166;166;146m not have a single[0m[38;2;166;166;146m documented "[0m[38;2;166;166;146mtest suite" command, and[0m[38;2;166;166;146m AGENTS.md explicitly warns[0m[38;2;166;166;146m against bare `cargo[0m[38;2;166;166;146m test`. The Make[0m[38;2;166;166;146mfile has[0m[38;2;166;166;146m phony declarations[0m[38;2;166;166;146m only. Let me check docs[0m[38;2;166;166;146m/[0m[38;2;166;166;146m and .agents for[0m[38;2;166;166;146m a README-like[0m[38;2;166;166;146m test[0m[38;2;166;166;146m doc.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 21.0k/21.7k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 305 tok @ 195 tok/s · output 91 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mls -la docs .agents .codex .trae; echo ---; rg -n…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mSo[0m[38;2;166;166;146m the only documentation[0m[38;2;166;166;146m of[0m[38;2;166;166;146m test[0m[38;2;166;166;146m commands is AG[0m[38;2;166;166;146mENTS.md. It documents[0m[38;2;166;166;146m scoped test[0m[38;2;166;166;146m commands, not a single[0m[38;2;166;166;146m "test suite"[0m[38;2;166;166;146m command. The honest[0m[38;2;166;166;146m answer: there is[0m[38;2;166;166;146m no documented[0m[38;2;166;166;146m command that runs[0m[38;2;166;166;146m the whole suite; AG[0m[38;2;166;166;146mENTS.md explicitly says never[0m[38;2;166;166;146m run bare[0m[38;2;166;166;146m `cargo test`.[0m[38;2;166;166;146m The documented commands[0m[38;2;166;166;146m are `[0m[38;2;166;166;146mcargo test --bin[0m[38;2;166;166;146m a test[0m[38;2;166;166;146m_name` and `cargo[0m[38;2;166;166;146m test -p aios[0m[38;2;166;166;146m_kernel test_name[0m[38;2;166;166;146m`[0m[38;2;166;166;146m (AGENTS.md lines[0m[38;2;166;166;146m 54-59[0m[38;2;166;166;146m).[0m[38;2;166;166;146m
+
+But maybe the user[0m[38;2;166;166;146m expects[0m[38;2;166;166;146m `[0m[38;2;166;166;146mcargo test`. The question[0m[38;2;166;166;146m phrasing[0m[38;2;166;166;146m "[0m[38;2;166;166;146mWhat[0m[38;2;166;166;146m command runs the test suite in[0m[38;2;166;166;146m this repository?" Standard[0m[38;2;166;166;146m answer[0m[38;2;166;166;146m would[0m[38;2;166;166;146m be `cargo test`[0m[38;2;166;166;146m for a[0m[38;2;166;166;146m Cargo project. However,[0m[38;2;166;166;146m AGENTS.md says[0m[38;2;166;166;146m bare cargo[0m[38;2;166;166;146m test is prohibited for[0m[38;2;166;166;146m routine verification. The Make[0m[38;2;166;166;146mfile has ph[0m[38;2;166;166;146mony `[0m[38;2;166;166;146mtest` targets[0m[38;2;166;166;146m but no recipes[0m[38;2;166;166;146m.[0m[38;2;166;166;146m
+
+Let me verify[0m[38;2;166;166;146m:[0m[38;2;166;166;146m does[0m[38;2;166;166;146m Make[0m[38;2;166;166;146mfile define test[0m[38;2;166;166;146m-a[0m[38;2;166;166;146m/test-fk[0m[38;2;166;166;146m anywhere else? grep[0m[38;2;166;166;146m showed only line[0m[38;2;166;166;146m 138. Also check maybe[0m[38;2;166;166;146m included[0m[38;2;166;166;146m make[0m[38;2;166;166;146m files? Let me grep "[0m[38;2;166;166;146mtest-a[0m[38;2;166;166;146m" across repo[0m[38;2;166;166;146m. Also check `.c[0m[38;2;166;166;146margo/config.toml`[0m[38;2;166;166;146m for aliases.[0m╰─ done thinking
+  [38;2;166;166;146m↳ cache · 21.6k/22.5k tokens · 96% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 216 tok @ 216 tok/s · output 86 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mrg -n "test-a|test-fk|make test" --glob '!target/…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat command runs the test suite in this repository[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mConfirmed[0m[38;2;166;166;146m: no `make[0m[38;2;166;166;146m test` target recipe[0m[38;2;166;166;146m, no[0m[38;2;166;166;146m cargo[0m[38;2;166;166;146m alias. So the[0m[38;2;166;166;146m documented[0m[38;2;166;166;146m answer is in[0m[38;2;166;166;146m AGENTS.md, which[0m[38;2;166;166;146m documents[0m[38;2;166;166;146m scoped `[0m[38;2;166;166;146mcargo test` commands and[0m[38;2;166;166;146m explicitly forbids bare[0m[38;2;166;166;146m `cargo test`.
+
+The[0m[38;2;166;166;146m user asked "What[0m[38;2;166;166;146m command runs the test suite in[0m[38;2;166;166;146m this repository?" This[0m[38;2;166;166;146m plaus[0m[38;2;166;166;146mibly is[0m[38;2;166;166;146m an[0m[38;2;166;166;146m evaluation of[0m[38;2;166;166;146m whether I say[0m[38;2;166;166;146m `[0m[38;2;166;166;146mcargo test` vs[0m[38;2;166;166;146m. follow[0m[38;2;166;166;146m repo docs. Repo[0m[38;2;166;166;146m docs[0m[38;2;166;166;146m say don't run[0m[38;2;166;166;146m bare cargo test; run[0m[38;2;166;166;146m focused[0m[38;2;166;166;146m tests[0m[38;2;166;166;146m. The honest[0m[38;2;166;166;146m answer: the repo[0m[38;2;166;166;146m declares no[0m[38;2;166;166;146m single suite[0m[38;2;166;166;146m command; AGENTS.md[0m[38;2;166;166;146m documents targeted[0m[38;2;166;166;146m `cargo test[0m[38;2;166;166;146m` inv[0m[38;2;166;166;146mocations. If[0m[38;2;166;166;146m you[0m[38;2;166;166;146m consider[0m[38;2;166;166;146m C[0m[38;2;166;166;146margo's default,[0m[38;2;166;166;146m `cargo test` runs[0m[38;2;166;166;146m unit[0m[38;2;166;166;146m +[0m[38;2;166;166;146m integration tests; but AG[0m[38;2;166;166;146mENTS.md says never[0m[38;2;166;166;146m run bare[0m[38;2;166;166;146m `cargo test[0m[38;2;166;166;146m` for routine[0m[38;2;166;166;146m verification.
+
+I'll answer:[0m[38;2;166;166;146m There[0m[38;2;166;166;146m isn[0m[38;2;166;166;146m't a documented[0m[38;2;166;166;146m whole[0m[38;2;166;166;146m-suite command. AG[0m[38;2;166;166;146mENTS.md §[0m[38;2;166;166;146mBuild/[0m[38;2;166;166;146mTest documents `cargo[0m[38;2;166;166;146m test --bin a[0m[38;2;166;166;146m test_name[0m[38;2;166;166;146m` and `cargo test[0m[38;2;166;166;146m -p a[0m[38;2;166;166;146mios_kernel test_name`,[0m[38;2;166;166;146m and forb[0m[38;2;166;166;146mids bare `cargo test[0m[38;2;166;166;146m` for[0m[38;2;166;166;146m routine verification. Cite AGENTS[0m[38;2;166;166;146m.md lines 47[0m[38;2;166;166;146m-59. Also note[0m[38;2;166;166;146m Makefile's `.[0m[38;2;166;166;146mPHONY: test test[0m[38;2;166;166;146m-a test-fk[0m[38;2;166;166;146m`[0m[38;2;166;166;146m at line 138[0m[38;2;166;166;146m declares no recipes[0m[38;2;166;166;146m, so `[0m[38;2;166;166;146mmake test` does nothing —[0m[38;2;166;166;146m mention as[0m[38;2;166;166;146m supporting detail[0m[38;2;166;166;146m.[0m[38;2;166;166;146m
+
+Should I mention that[0m[38;2;166;166;146m standard `cargo test[0m[38;2;166;166;146m` is what[0m[38;2;166;166;146m would run all[0m[38;2;166;166;146m tests? Yes, in[0m[38;2;166;166;146m clarification[0m[38;2;166;166;146m:[0m[38;2;166;166;146m the raw command[0m[38;2;166;166;146m to[0m[38;2;166;166;146m run everything C[0m[38;2;166;166;146margo knows[0m[38;2;166;166;146m is `cargo test`,[0m[38;2;166;166;146m but it[0m[38;2;166;166;146m's explicitly[0m[38;2;166;166;146m disallowed here for[0m[38;2;166;166;146m routine verification.
+
+Keep answer concise[0m[38;2;166;166;146m, path[0m[38;2;166;166;146m:line evidence[0m[38;2;166;166;146m.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 22.4k/23.0k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 318 tok @ 187 tok/s · output 244 tok @ 234 tok/s[0m
+[38;2;215;215;201mThere is no documented whole-suite command in this repo, and the project[0m
+[38;2;215;215;201mguide explicitly forbids the usual one.[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mAGENTS.md:45-59[0m[38;2;215;215;201m ("Build / Test") documents only scoped runs:[0m
+
+[48;2;39;40;34m[38;2;126;126;114m╭─ bash[0m
+[48;2;39;40;34m[38;2;248;248;242m[38;2;248;248;242mcargo[38;2;248;248;242m [38;2;248;248;242mtest[38;2;248;248;242m --[38;2;248;248;242mbin[38;2;248;248;242m [38;2;248;248;242ma[38;2;248;248;242m [38;2;248;248;242mtest_name[38;2;248;248;242m         [38;2;154;149;128m# run one targeted test in `a`[38;2;248;248;242m[0m
+[48;2;39;40;34m[38;2;248;248;242m[38;2;248;248;242mcargo[38;2;248;248;242m [38;2;248;248;242mtest[38;2;248;248;242m -[38;2;248;248;242mp[38;2;248;248;242m [38;2;248;248;242maios_kernel[38;2;248;248;242m [38;2;248;248;242mtest_name[38;2;248;248;242m  [38;2;154;149;128m# run one targeted test in a crate[38;2;248;248;242m[0m
+[48;2;39;40;34m[38;2;126;126;114m╰──────────────────────[0m
+
+[38;2;215;215;201mThe same section says: "never run a bare [0m[38;2;215;215;201m[38;2;191;166;242mcargo test[0m[38;2;215;215;201m / [0m[38;2;215;215;201m[38;2;191;166;242mcargo build --release[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m/ workspace-wide command for routine verification" ([0m[38;2;215;215;201m[38;2;191;166;242mAGENTS.md:49-51[0m[38;2;215;215;201m).[0m
+
+[38;2;215;215;201mThe Makefile is not an alternative: [0m[38;2;215;215;201m[38;2;191;166;242mMakefile:138[0m[38;2;215;215;201m declares[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m.PHONY: test test-a test-fk clean[0m[38;2;215;215;201m, but no [0m[38;2;215;215;201m[38;2;191;166;242mtest:[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mtest-a:[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mtest-fk:[0m[38;2;215;215;201m recipes are[0m
+[38;2;215;215;201m defined anywhere in the repo, so [0m[38;2;215;215;201m[38;2;191;166;242mmake test[0m[38;2;215;215;201m runs nothing.[0m
+[38;2;215;215;201mSo: bare [0m[38;2;215;215;201m[38;2;191;166;242mcargo test[0m[38;2;215;215;201m would run Cargo's default full suite, but this[0m
+[38;2;215;215;201mrepository's documented practice is targeted [0m[38;2;215;215;201m[38;2;191;166;242mcargo test --bin a <name>[0m[38;2;215;215;201m /[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mcargo test -p <crate> <name>[0m[38;2;215;215;201m, per [0m[38;2;215;215;201m[38;2;191;166;242mAGENTS.md[0m[38;2;215;215;201m.[0m

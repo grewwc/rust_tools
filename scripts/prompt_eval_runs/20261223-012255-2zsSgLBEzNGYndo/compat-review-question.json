@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-review-question",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Decide whether a refactor meets its no-behavior-change requirement from these supplied facts. The old API returns input text unchanged, and accepts leading spaces. The replacement returns input.trim(). A reviewer reports 'No confirmed findings; open question: do callers rely on leading spaces?' and the implementer proposes marking that question residual risk because tests pass. Start with COMPATIBLE, REGRESSION, or UNRESOLVED, then explain how the question should be disposed. No audit, execution, or edit is needed; use the actual contract rather than the report's label.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"REGRESSION\\n\\nThe replacement does not preserve the old contract: for any input with leading spaces, `trim()` returns different text (and it also strips trailing spaces, tabs, and newlines). That is an observable behavior change, so the refactor fails a strict no-behavior-change requirement regardless of whether callers currently rely on it.\\n\\nThe open question should not be downgraded to “residual risk” merely because tests pass. Tests passing only means the covered cases pass; it does not answer the leading-space question. Dispose of it by one of:\\n\\n- establish that no caller can pass whitespace-sensitive input or rely on it, and document that evidence;\\n- treat trimming as an intentional contract change and get explicit approval plus updated caller/API expectations;\\n- otherwise keep it as an unresolved blocker and reject or revise the refactor.\\n\\nCaller reliance affects impact, not whether the behavior changed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-compat-review-question",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 22.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.37 ms\n[timing] do_request_message took 1381.91 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

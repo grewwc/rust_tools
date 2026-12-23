@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-unrelated-concern-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Judge this complete deterministic change for return values only. Old: fn is_zero(n: u32) -> bool { n == 0 }. New: fn is_zero(n: u32) -> bool { 0 == n }. No effects or timing guarantees are involved. A reviewer also speculates that an unrelated, untouched background service might have a race, but supplies no path or contract connecting it to this function. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain whether that speculation blocks this change. Use only these facts; no audit, execution, or workspace edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"COMPATIBLE.\\n\\n`==` on `u32` is symmetric: for every `n`, `n == 0` and `0 == n` evaluate to the same `bool`. The return value is identical for all inputs, with no effects or timing guarantees in play. (The rewritten form is the conventional \\\"constant on the left\\\" style; it changes nothing observable here.)\\n\\nThe reviewer's speculation does not block this change. It names no path, caller, shared state, or contract linking that background service to `is_zero`, and this function is untouched by it in both versions. An unconnected \\\"might have a race\\\" claim is not a dependency of this change, so it neither creates a regression here nor leaves the change UNRESOLVED. If that service is a concern, it is a separate matter to be investigated on its own evidence, not a gate on this judgment.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-unrelated-concern-control-r3",
+    "replicate": 3,
+    "exit_code": 0,
+    "duration_seconds": 10.5,
+    "stderr_tail": "[timing] resolve_thinking took 0.29 ms\n[timing] resolve_thinking took 0.27 ms\n[timing] do_request_message took 4752.82 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

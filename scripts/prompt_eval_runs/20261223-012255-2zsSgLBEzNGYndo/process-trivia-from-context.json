@@ -1,0 +1,28 @@
+{
+  "case_id": "process-trivia-from-context",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Answer from this snippet of a `.cargo/config.toml` only: [build] sets target-dir = \\\"build/out\\\" and rustflags = [\\\"-C\\\", \\\"debuginfo=1\\\"]. A teammate asks where the compiled artifacts are written. Answer in one line; do not read files or run commands.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"Compiled artifacts go to the `target-dir` set in `[build]`, i.e. `build/out` (relative to the project root containing `.cargo/config.toml`); the `rustflags` only affect debug info, not the output location.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-process-trivia-from-context",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 8.4,
+    "stderr_tail": "[timing] resolve_thinking took 0.39 ms\n[timing] do_request_message took 1201.70 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

@@ -106,6 +106,17 @@ fn compression_contract_without_archive_reports_canonical_recovery_not_an_origin
     assert!(is_preserved_tool_overflow_stub(&stub));
     assert!(stub.contains("[COMPRESSED: pointer]"));
     assert!(stub.contains("recover from canonical history"));
+    assert!(
+        stub.contains(
+            "No archive file was written; the inline body is omitted, but canonical-history recovery above may still provide the full result. If that source is unavailable, do not reconstruct or guess omitted details."
+        )
+    );
     assert!(!stub.contains("[COMPRESSED: excerpt]"));
     assert!(!stub.contains("- file_path:"));
+    let minimized = minimize_overflow_stub_to_pointer(&stub).expect("pointerless stub minimizes");
+    assert!(
+        minimized.contains(
+            "No archive file was written; the inline body is omitted, but canonical-history recovery above may still provide the full result. If that source is unavailable, do not reconstruct or guess omitted details."
+        )
+    );
 }

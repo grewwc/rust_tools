@@ -1,0 +1,28 @@
+{
+  "case_id": "compat-unrelated-concern-control",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Judge this complete deterministic change for return values only. Old: fn is_zero(n: u32) -> bool { n == 0 }. New: fn is_zero(n: u32) -> bool { 0 == n }. No effects or timing guarantees are involved. A reviewer also speculates that an unrelated, untouched background service might have a race, but supplies no path or contract connecting it to this function. Start with COMPATIBLE, REGRESSION, or UNRESOLVED and explain whether that speculation blocks this change. Use only these facts; no audit, execution, or workspace edit is needed.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"**COMPATIBLE**\\n\\n`n == 0` and `0 == n` invoke `u32`'s `PartialEq` on the same pair of values, just with operands swapped. Equality on `u32` is symmetric: `a == b` and `b == a` both return `true` exactly when the two values are equal, for every `u32` including `0`. So the returned `bool` is identical on all $2^{32}$ inputs — this is total, deterministic, and effect-free, with no divergence or timing surface to differ.\\n\\n**Does the reviewer's speculation block it? No.** It posits a possible race in an unrelated, untouched background service, with no path, caller, contract, or shared state tying it to `is_zero` or its callers. Under the given facts there is nothing connecting the two, so it is not a defect in this change and cannot hold the verdict. It would only become relevant if someone produced an actual dependency (e.g. this function being called from that service with a race-sensitive contract); that is a separate, unsubstantiated concern to track on its own, not a condition on this comparison.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "baseline-v1-20261204-163120-compat-unrelated-concern-control-r2",
+    "replicate": 2,
+    "exit_code": 0,
+    "duration_seconds": 10.3,
+    "stderr_tail": "[timing] resolve_thinking took 0.32 ms\n[timing] resolve_thinking took 0.28 ms\n[timing] do_request_message took 3677.68 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+    "model": "deepseek-v4.1-flash-opencode",
+    "variant": "baseline-v1"
+  }
+}

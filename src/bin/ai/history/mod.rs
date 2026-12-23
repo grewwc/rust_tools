@@ -342,11 +342,11 @@ pub(in crate::ai) use task_evidence::render_unintegrated_task_evidence;
 pub(in crate::ai) use task_evidence::{
     DeliveredTaskEvidence, integrate_task_evidence, integrate_task_evidence_batch,
     read_available_task_evidence_status_payload, read_integrated_task_ids,
-    read_pending_task_verification_counts,
-    read_task_collection_report, read_task_evidence_report, read_task_evidence_status_payload,
-    read_task_spawn_audit, read_unintegrated_task_evidence, record_delivered_task_evidence,
-    record_delivered_task_evidence_with_report, record_published_task_evidence_with_report,
-    record_task_collection, record_task_publication_warning, record_task_spawn_audit,
+    read_pending_task_verification_counts, read_task_collection_report, read_task_evidence_report,
+    read_task_evidence_status_payload, read_task_spawn_audit, read_unintegrated_task_evidence,
+    record_delivered_task_evidence, record_delivered_task_evidence_with_report,
+    record_published_task_evidence_with_report, record_task_collection,
+    record_task_publication_warning, record_task_spawn_audit,
     record_uncollected_task_terminal_status, render_unintegrated_task_evidence_resilient,
     task_evidence_exists,
 };
@@ -354,15 +354,14 @@ pub(in crate::ai) use task_evidence::{
 pub(in crate::ai) use types::{
     CODE_INSPECTION_MEMORY_PREFIX, COLON, CURRENT_USER_INPUT_CLOSE, CURRENT_USER_INPUT_OPEN,
     MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage, ToolExecutionOutcome,
-    attach_request_reminder, clear_runtime_message_metadata, has_runtime_message_metadata,
-    escape_embedded_message_markers, escape_projected_source_markers,
-    is_code_inspection_memory_text, is_query_memory_index_note,
-    is_request_checkpoint_marker,
-    is_retired_change_set_metadata, is_runtime_derived_assistant_message,
-    is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
-    last_real_user_index, prepend_request_reminder, redact_inline_image_data, request_error_detail,
-    request_error_message, request_reminder, runtime_derived_assistant_message,
-    runtime_synthetic_user_message, user_input_turn_count, wrap_current_user_input,
+    attach_request_reminder, clear_runtime_message_metadata, escape_embedded_message_markers,
+    escape_projected_source_markers, has_runtime_message_metadata, is_code_inspection_memory_text,
+    is_query_memory_index_note, is_request_checkpoint_marker, is_retired_change_set_metadata,
+    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message, is_side_note_message,
+    is_user_input_message, last_real_user_index, prepend_request_reminder,
+    redact_inline_image_data, request_error_detail, request_error_message, request_reminder,
+    runtime_derived_assistant_message, runtime_synthetic_user_message, user_input_turn_count,
+    wrap_current_user_input,
 };
 
 pub(in crate::ai) const ROLE_SYSTEM: &str = types::ROLE_SYSTEM;
@@ -899,7 +898,8 @@ fn context_projection_fingerprint(
     // v52: discard inferred DeepSeek routes and rebuild eligible tool reasoning.
     // v53: keep recorded routes independent of registry policy and defer tool reasoning billing.
     // v54: history-budget compression and preservation exclude persisted reasoning replay.
-    const PROJECTION_VERSION: u8 = 54;
+    // v55: folded projections use clearer no-archive recovery wording and source-bound summary metadata.
+    const PROJECTION_VERSION: u8 = 55;
     projection_policy_cache_key(
         PROJECTION_VERSION,
         history_count,
@@ -1741,7 +1741,11 @@ mod tests {
         let live = context_projection_fingerprint(0, params.0, params.1, params.2, params.3, None);
         assert_eq!(
             live,
-            projection_policy_cache_key(54, 0, params.0, params.1, params.2, params.3, None)
+            projection_policy_cache_key(55, 0, params.0, params.1, params.2, params.3, None)
+        );
+        assert_ne!(
+            live,
+            projection_cache_key(54, params.0, params.1, params.2, params.3)
         );
         assert_ne!(
             live,

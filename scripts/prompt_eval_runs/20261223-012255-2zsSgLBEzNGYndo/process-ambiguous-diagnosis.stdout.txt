@@ -1,0 +1,392 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 17 tok @ 10.7 tok/s · output 98 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mtree[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mtree[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/AGENTS.md[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/AGENTS.md[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 7.9k/20.2k tokens · 39% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 20 tok @ 23.3 tok/s · output 78 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mwc -l src/bin/ai/serve/ctl.rs src/bin/ai/serve/mo…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.1k/20.5k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 30 tok @ 27.0 tok/s · output 85 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "fn \|sleep\|wait\|ready\|health\|retry\|…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.4k/23.1k tokens · 88% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 163 tok @ 43.8 tok/s · output 149 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m40..139[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m40..139[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m440..659[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m440..659[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 20.0k/27.6k tokens · 72% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 30 tok @ 15.3 tok/s · output 149 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m660..889[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m660..889[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m890..1109[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m890..1109[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 27.4k/33.9k tokens · 81% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 185 tok @ 53.3 tok/s · output 82 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "fn \|healthz\|ready\|listen\|bind\|spawn…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 33.8k/36.8k tokens · 92% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 19 tok @ 15.6 tok/s · output 80 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m2006..2205[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m2006..2205[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 33.5k/39.6k tokens · 85% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 47 tok @ 33.6 tok/s · output 80 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m2206..2502[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m2206..2502[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 39.2k/44.0k tokens · 89% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.0k tok @ 74.0 tok/s · output 185 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "fn healthz\|async fn healthz\|healthz" s…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m125..304[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m125..304[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 43.6k/48.7k tokens · 90% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 291 tok @ 53.7 tok/s · output 153 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/session_cwd.rs[0m [38;2;70;218;107m1..130[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/session_cwd.rs[0m [38;2;70;218;107m1..130[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/session_groups.rs[0m [38;2;70;218;107m1..120[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/session_groups.rs[0m [38;2;70;218;107m1..120[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 48.3k/52.4k tokens · 92% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.0k tok @ 70.9 tok/s · output 162 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/types.rs[0m [38;2;70;218;107m1220..1299[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/types.rs[0m [38;2;70;218;107m1220..1299[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "struct ServeState" -A 45 src/bin/ai/serv…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 52.0k/55.7k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 549 tok @ 71.6 tok/s · output 98 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "serve_detached\|serve-detached" src/bin…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+  [38;2;166;166;146m↳ cache · 55.7k/56.6k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · output 127 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mai/mod.rs[0m [38;2;70;218;107m105..224[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mai/mod.rs[0m [38;2;70;218;107m105..224[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msrc/fork_guard.rs[0m [38;2;70;218;107m1..100[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msrc/fork_guard.rs[0m [38;2;70;218;107m1..100[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 55.3k/59.7k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 71 tok @ 29.6 tok/s · output 135 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "fn detach_daemon_session" -A 60 src/bin…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/info.rs[0m [38;2;70;218;107m1..40[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/info.rs[0m [38;2;70;218;107m1..40[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 59.4k/61.5k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.4k tok @ 81.8 tok/s · output 84 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "turn_lease\|work_lease\|flock\|lock_ses…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 61.4k/64.4k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 352 tok @ 60.7 tok/s · output 136 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mdriver/mod.rs[0m [38;2;70;218;107m965..999[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mdriver/mod.rs[0m [38;2;70;218;107m965..999[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "fn acquire_retrying" -A 45 crates/aios_…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [1magent-health:[0m [38;2;166;166;146mtool-round checkpoint reached: round=16 threshold=16 level=review recent_progress=read-only action=choose-one-next-step[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 9.7k/67.1k tokens · 15% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 759 tok @ 71.2 tok/s · output 149 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m1107..1186[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m1107..1186[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m1..140[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m1..140[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 66.4k/70.8k tokens · 94% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 599 tok @ 69.0 tok/s · output 140 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mhistory/sessions.rs[0m [38;2;70;218;107m20..89[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mhistory/sessions.rs[0m [38;2;70;218;107m20..89[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "async fn list_sessions\|fn list_sessions…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 70.4k/74.0k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.2k tok @ 70.5 tok/s · output 87 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "acquire_retrying\|retry\|backoff\|sleep…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 73.9k/76.9k tokens · 96% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 61 tok @ 20.6 tok/s · output 149 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/history.rs[0m [38;2;70;218;107m1..110[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/history.rs[0m [38;2;70;218;107m1..110[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/tls.rs[0m [38;2;70;218;107m610..669[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/tls.rs[0m [38;2;70;218;107m610..669[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 73.6k/79.3k tokens · 93% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 158 tok @ 52.2 tok/s · output 79 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m438..597[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m438..597[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 78.8k/81.6k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.5k tok @ 62.0 tok/s · output 129 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m425..454[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m425..454[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "load_config" -A 40 src/bin/ai/config.rs…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 81.2k/84.1k tokens · 96% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 472 tok @ 82.0 tok/s · output 97 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -n "async fn stream_session_events\|async fn…[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 84.1k/88.4k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 519 tok @ 73.4 tok/s · output 69 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mexecute_command[0m
+  [38;2;122;122;98m│[0m [38;2;166;166;146m$[0m [38;2;70;218;107mgrep -rn "busy_timeout\|busy" src/bin/ai/history …[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mexecute_command[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 88.3k/89.9k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 1.2k tok @ 72.7 tok/s · output 151 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m1180..1309[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m1180..1309[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m1480..1659[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/ctl.rs[0m [38;2;70;218;107m1480..1659[0m
+  [38;2;122;122;98m│[0m [1mcontext-pruned:[0m [38;2;166;166;146m3 tool evidence item(s) [read_file], ~23183 chars freed[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 28.4k/88.8k tokens · 32% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 36 tok @ 21.2 tok/s · output 80 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m2204..2303[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255mserve/mod.rs[0m [38;2;70;218;107m2204..2303[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 88.4k/90.2k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 88 tok @ 43.8 tok/s · output 80 tok @ — tok/s[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 89.9k/90.6k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 105 tok @ 48.7 tok/s · output 114 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255m…16a40e34cf34b9c866e09941c965f11-be9c3a379db5.txt[0m [38;2;70;218;107m95..214[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255m…16a40e34cf34b9c866e09941c965f11-be9c3a379db5.txt[0m [38;2;70;218;107m95..214[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 90.1k/93.0k tokens · 97% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 15 tok @ 11.6 tok/s · output 114 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255m…16a40e34cf34b9c866e09941c965f11-be9c3a379db5.txt[0m [38;2;70;218;107m215..304[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255m…16a40e34cf34b9c866e09941c965f11-be9c3a379db5.txt[0m [38;2;70;218;107m215..304[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mAfter `a --serve-restart`, the managed server sometimes takes much longer than expected to answer it…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 92.7k/94.5k tokens · 98% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 2.6k tok @ 84.8 tok/s · output 1.1k tok @ 90.9 tok/s[0m
+
+[38;2;215;215;201m[1m[38;2;248;248;242mWhat the restart path actually does[0m
+[38;2;215;215;201m[2m[38;2;122;122;98m───────────────────────────────────[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242ma --serve-restart[0m[38;2;215;215;201m is not an atomic re-exec. [0m[38;2;215;215;201m[38;2;191;166;242mrestart_daemon_now[0m[38;2;215;215;201m ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/serve/ctl.rs:988-996[0m[38;2;215;215;201m) runs:[0m
+
+[38;2;215;215;201m[38;2;166;166;146m1.[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mStop[0m[0m[38;2;215;215;201m — [0m[38;2;215;215;201m[38;2;191;166;242mstop_daemon[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mctl.rs:896-936[0m[38;2;215;215;201m) sends [0m[38;2;215;215;201m[38;2;191;166;242mSIGTERM[0m[38;2;215;215;201m, then[0m
+   [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mwait_for_exit(pid, STOP_GRACE)[0m[38;2;215;215;201m with [0m[38;2;215;215;201m[38;2;191;166;242mSTOP_GRACE = 15s[0m[38;2;215;215;201m, and only escalates[0m
+   [38;2;215;215;201mto [0m[38;2;215;215;201m[38;2;191;166;242mSIGKILL[0m[38;2;215;215;201m (plus [0m[38;2;215;215;201m[38;2;191;166;242mKILL_WAIT = 2s[0m[38;2;215;215;201m) after that ([0m[38;2;215;215;201m[38;2;191;166;242mctl.rs:69-76[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m914-925[0m[38;2;215;215;201m).[0m
+[38;2;215;215;201m[38;2;166;166;146m2.[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mStart[0m[0m[38;2;215;215;201m — [0m[38;2;215;215;201m[38;2;191;166;242mstart_daemon[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mctl.rs:550-643[0m[38;2;215;215;201m) freezes/copies the binary, spawns[0m
+   [38;2;215;215;201mthe detached daemon, writes the state file, then polls [0m[38;2;215;215;201m[38;2;191;166;242m/healthz[0m[38;2;215;215;201m for at[0m
+   [38;2;215;215;201mmost [0m[38;2;215;215;201m[38;2;191;166;242mSTARTUP_WAIT = 6s[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mctl.rs:66-68[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m502-518[0m[38;2;215;215;201m). If [0m[38;2;215;215;201m[38;2;191;166;242m/healthz[0m[38;2;215;215;201m never[0m
+   [38;2;215;215;201manswers, it still returns success and merely prints "not answering[0m
+   [38;2;215;215;201m/healthz yet" ([0m[38;2;215;215;201m[38;2;191;166;242mctl.rs:626-641[0m[38;2;215;215;201m).[0m
+
+[38;2;215;215;201m[1m[38;2;248;248;242mMost likely cause[0m
+[38;2;215;215;201m[2m[38;2;122;122;98m─────────────────[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mThe stop phase routinely runs out the full 15-second grace, so the restart[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mwindow is long and the first request lands during teardown.[0m[0m[38;2;215;215;201m On [0m[38;2;215;215;201m[38;2;191;166;242mSIGTERM[0m[38;2;215;215;201m, the[0m
+[38;2;215;215;201mdaemon runs [0m[38;2;215;215;201m[38;2;191;166;242mshutdown_signal[0m[38;2;215;215;201m → [0m[38;2;215;215;201m[38;2;191;166;242mdrain_active_turns[0m[38;2;215;215;201m ([0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/serve/mod.rs:2286-2290[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m2204-2262[0m[38;2;215;215;201m), then enters axum's graceful[0m
+[38;2;215;215;201mshutdown ([0m[38;2;215;215;201m[38;2;191;166;242mmod.rs:2482-2495[0m[38;2;215;215;201m). [0m[38;2;215;215;201m[38;2;191;166;242mdrain_active_turns[0m[38;2;215;215;201m only signals [0m[38;2;215;215;201m[3m[38;2;215;215;201m[3mturn children[0m[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mand waits at most [0m[38;2;215;215;201m[38;2;191;166;242mTURN_DRAIN_WAIT = 8s[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmod.rs:124-126[0m[38;2;215;215;201m). It does not close[0m
+[38;2;215;215;201mthe long-lived SSE responses ([0m[38;2;215;215;201m[38;2;191;166;242m/sessions/{id}/events[0m[38;2;215;215;201m,[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242m/session-metadata/events[0m[38;2;215;215;201m, turn streams; routes at [0m[38;2;215;215;201m[38;2;191;166;242mmod.rs:2407[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m2438[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m2452[0m[38;2;215;215;201m).[0m
+[38;2;215;215;201mAxum's graceful shutdown waits for in-flight connections to finish, and an[0m
+[38;2;215;215;201mSSE response stays open until the client disconnects. With a browser/page[0m
+[38;2;215;215;201mconnected, the daemon therefore cannot exit during the grace window and is[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mSIGKILL[0m[38;2;215;215;201med after 15s.[0m
+
+[38;2;215;215;201mWhen the restart is issued from inside a serve turn, it is worse: the[0m
+[38;2;215;215;201mcommand only schedules a detached helper, which waits for the whole turn to[0m
+[38;2;215;215;201mexit ([0m[38;2;215;215;201m[38;2;191;166;242mctl.rs:944-968[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m1015-1053[0m[38;2;215;215;201m), so the actual stop can begin long after[0m
+[38;2;215;215;201mthe user typed [0m[38;2;215;215;201m[38;2;191;166;242m--serve-restart[0m[38;2;215;215;201m.[0m
+
+[38;2;215;215;201mDuring that gap the old listener is already closed (graceful shutdown stops[0m
+[38;2;215;215;201maccepting) and the new daemon is not yet bound. A request issued right after[0m
+[38;2;215;215;201m the command is refused or killed, and the client's retry/backoff makes the[0m
+[38;2;215;215;201mfirst successful request appear much slower than expected. The low[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mSTARTUP_WAIT[0m[38;2;215;215;201m also means the command can report success before the new daemon[0m
+[38;2;215;215;201m is actually listening.[0m
+
+[38;2;215;215;201mSecondary contributor for a slow [0m[38;2;215;215;201m[3m[38;2;215;215;201m[3mfirst turn[0m[0m[38;2;215;215;201m (rather than first HTTP[0m
+[38;2;215;215;201mrequest): if the daemon was [0m[38;2;215;215;201m[38;2;191;166;242mSIGKILL[0m[38;2;215;215;201med while turn children survived,[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mrestore_active_turns[0m[38;2;215;215;201m adopts them on startup ([0m[38;2;215;215;201m[38;2;191;166;242mmod.rs:2340-2348[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242m2089-2112[0m[38;2;215;215;201m). A[0m
+[38;2;215;215;201m new turn in that session can then wait on the adopted child's session/work[0m
+[38;2;215;215;201mlease or SQLite write lock (default busy timeout 5s,[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/history/sqlite/connection.rs:247[0m[38;2;215;215;201m).[0m
+
+[38;2;215;215;201m[1m[38;2;248;248;242mEvidence that would confirm or refute[0m
+[38;2;215;215;201m[2m[38;2;122;122;98m─────────────────────────────────────[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mConfirm:[0m[0m[38;2;215;215;201m [0m[38;2;215;215;201m[38;2;191;166;242mserve.log[0m[38;2;215;215;201m timestamps show [0m[38;2;215;215;201m[38;2;191;166;242mSIGTERM[0m[38;2;215;215;201m → process exit taking ≈15s (or[0m
+  [38;2;215;215;201m"did not exit within 15s; sending SIGKILL"), and [0m[38;2;215;215;201m[38;2;191;166;242ma --serve-status[0m[38;2;215;215;201m shows a[0m
+  [38;2;215;215;201mfresh pid/uptime only after that. Repeating the restart with [0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mno[0m[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mbrowser/SSE clients connected[0m[0m[38;2;215;215;201m should make it fast ([0m[38;2;215;215;201m[38;2;191;166;242mSTOP_GRACE[0m[38;2;215;215;201m not[0m
+  [38;2;215;215;201mexhausted); with a page open it should consistently take ~15s.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mConfirm:[0m[0m[38;2;215;215;201m [0m[38;2;215;215;201m[38;2;191;166;242mss -tanp[0m[38;2;215;215;201m (or [0m[38;2;215;215;201m[38;2;191;166;242mlsof[0m[38;2;215;215;201m) shows established connections to the old pid[0m
+  [38;2;215;215;201mon the SSE routes while it is shutting down.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mConfirm:[0m[0m[38;2;215;215;201m time [0m[38;2;215;215;201m[38;2;191;166;242m/healthz[0m[38;2;215;215;201m versus the first [0m[38;2;215;215;201m[38;2;191;166;242m/sessions[0m[38;2;215;215;201m request after restart;[0m
+  [38;2;215;215;201mif [0m[38;2;215;215;201m[38;2;191;166;242m/healthz[0m[38;2;215;215;201m answers immediately but the first real request is slow, the[0m
+  [38;2;215;215;201mreadiness check is not measuring readiness ([0m[38;2;215;215;201m[38;2;191;166;242minfo.rs:8-13[0m[38;2;215;215;201m is a static[0m
+  [38;2;215;215;201mhandler).[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mRefute:[0m[0m[38;2;215;215;201m if restart takes ≈15s even with no clients and no active turns,[0m
+  [38;2;215;215;201mthe bottleneck is startup, not shutdown; then measure the pre-bind work in[0m
+  [38;2;215;215;201m [0m[38;2;215;215;201m[38;2;191;166;242mrun_serve[0m[38;2;215;215;201m ([0m[38;2;215;215;201m[38;2;191;166;242mmod.rs:2298-2364[0m[38;2;215;215;201m: config/persona load, TLS resolution,[0m
+  [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mload_cwds[0m[38;2;215;215;201m/[0m[38;2;215;215;201m[38;2;191;166;242mload_groups[0m[38;2;215;215;201m, [0m[38;2;215;215;201m[38;2;191;166;242mrestore_active_turns[0m[38;2;215;215;201m) and the [0m[38;2;215;215;201m[38;2;191;166;242mfreeze_daemon_exe[0m[38;2;215;215;201m[0m
+  [38;2;215;215;201mhash/copy in the start path.[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;248;248;242m[1m[38;2;215;215;201m[38;2;248;248;242m[1mRefute the lease variant:[0m[0m[38;2;215;215;201m if the slow request is not a turn in a[0m
+  [38;2;215;215;201mpreviously active session, or [0m[38;2;215;215;201m[38;2;191;166;242mactive-turns.json[0m[38;2;215;215;201m is empty after restart and[0m
+  [38;2;215;215;201m no orphan turn children exist ([0m[38;2;215;215;201m[38;2;191;166;242mps[0m[38;2;215;215;201m for the frozen executable), the[0m
+  [38;2;215;215;201madopted-turn/lease explanation is wrong.[0m

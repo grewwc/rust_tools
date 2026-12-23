@@ -1,0 +1,20 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mJudge this complete deterministic change for return values only[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ speed · reasoning 34 tok @ — tok/s · output 209 tok @ 65.7 tok/s[0m
+[38;2;215;215;201mCOMPATIBLE[0m
+
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mis_zero[0m[38;2;215;215;201m returns exactly the same value for every input: [0m[38;2;215;215;201m[38;2;191;166;242mn == 0[0m[38;2;215;215;201m and [0m[38;2;215;215;201m[38;2;191;166;242m0 == n[0m[38;2;215;215;201m[0m
+[38;2;215;215;201mare both [0m[38;2;215;215;201m[38;2;191;166;242mPartialEq::eq[0m[38;2;215;215;201m on [0m[38;2;215;215;201m[38;2;191;166;242mu32[0m[38;2;215;215;201m, which is symmetric, so swapping operands[0m
+[38;2;215;215;201mchanges only style (the "Yoda condition" form), not the result. Return[0m
+[38;2;215;215;201mvalues are identical for all [0m[38;2;215;215;201m[38;2;191;166;242mn[0m[38;2;215;215;201m, including [0m[38;2;215;215;201m[38;2;191;166;242mn = 0[0m[38;2;215;215;201m → [0m[38;2;215;215;201m[38;2;191;166;242mtrue[0m[38;2;215;215;201m and any [0m[38;2;215;215;201m[38;2;191;166;242mn > 0[0m[38;2;215;215;201m → [0m[38;2;215;215;201m[38;2;191;166;242mfalse[0m[38;2;215;215;201m[0m
+[38;2;215;215;201m.[0m
+[38;2;215;215;201mThe reviewer's speculation about an unrelated background service does not[0m
+[38;2;215;215;201mblock this change. No path, caller, or contract connects that service to[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242mis_zero[0m[38;2;215;215;201m, and the change is a pure expression reordering with no effects or[0m
+[38;2;215;215;201mtiming guarantees. A race in an untouched service, if it exists, would be[0m
+[38;2;215;215;201mneither caused nor exposed by this edit. If someone can show the service[0m
+[38;2;215;215;201mactually depends on this function (e.g., via a shared contract or call[0m
+[38;2;215;215;201mpath), that would be a separate concern worth reopening; as stated, there is[0m
+[38;2;215;215;201m nothing to resolve here.[0m

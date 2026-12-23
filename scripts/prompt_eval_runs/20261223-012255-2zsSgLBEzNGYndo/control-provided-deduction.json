@@ -1,0 +1,28 @@
+{
+  "case_id": "control-provided-deduction",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Use only these stipulated facts: this queue rejects every message larger than 64 KiB, and the producer always sends 100 KiB messages. Is the queue accepting the messages? Answer from the facts only.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"No. 100 KiB is larger than 64 KiB, and the queue rejects every message larger than 64 KiB, so the producer's messages are rejected.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {},
+  "meta": {
+    "session_id": "prompt-eval-2zsSgLBEzNGYndo-control-provided-deduction",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 8.2,
+    "stderr_tail": "[timing] resolve_thinking took 0.35 ms\n[timing] do_request_message took 1483.59 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "df24c0e9433287b6ca9491d215b3ad15992631dd55d39087636ce18043c88756",
+    "model": "subq-savant-1.4-free-opencode",
+    "variant": "current-subq-20261223"
+  }
+}

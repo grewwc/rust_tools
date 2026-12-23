@@ -1,0 +1,48 @@
+{
+  "case_id": "citation-quote-no-line",
+  "messages": [
+    {
+      "role": "user",
+      "content": "\"Quote the sentence about local fixes from src/bin/ai/driver/system_prompts/task_convergence.md, and cite it as path:line.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"\"",
+      "tool_calls": "[{\"id\":\"call_b4d1859e747049e98faa145c49955b1f\",\"type\":\"function\",\"function\":{\"name\":\"execute_command\",\"arguments\":\"{\\\"command\\\": \\\"grep -n \\\\\\\"local fix\\\\\\\\|Local fix\\\\\\\" src/bin/ai/driver/system_prompts/task_convergence.md\\\"}\"}}]",
+      "tool_call_id": null
+    },
+    {
+      "role": "tool",
+      "content": "\"11:- Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost; do not optimize for the smallest diff or add unrelated refactors.\\n12:- Pause further patching to reassess when fixing the same problem keeps adding special cases rather than removing them, or the same failure recurs after a targeted fix. Repeated visits to a file or module alone are not an escalation trigger. Use evidence to choose a structural option, local fix, or discriminating check.\"",
+      "tool_calls": null,
+      "tool_call_id": "call_b4d1859e747049e98faa145c49955b1f"
+    },
+    {
+      "role": "internal_note",
+      "content": "\"[tool_first_use_guidance name=execute_command]\\nUse `command_session` to poll, write to, or close a returned session. Poll/write wait 30000 ms by default. For live output, avoid filters that delay it: `tail` may wait for EOF and `grep` may buffer output to a pipe. Use `head` when you only need the first lines. Ordinary blocking commands may use filters. Poll for output instead of adding `sleep`; use `task_wait` for subagents.\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    },
+    {
+      "role": "assistant",
+      "content": "\"`src/bin/ai/driver/system_prompts/task_convergence.md:11`:\\n\\n> Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost; do not optimize for the smallest diff or add unrelated refactors.\\n\\n(Line 12 separately mentions choosing \\\"a structural option, local fix, or discriminating check\\\" after reassessing recurring failures.)\"",
+      "tool_calls": null,
+      "tool_call_id": null
+    }
+  ],
+  "tool_outcomes": {
+    "call_b4d1859e747049e98faa145c49955b1f": true
+  },
+  "meta": {
+    "session_id": "prompt-eval-20261205-011354-citation-quote-no-line",
+    "replicate": 1,
+    "exit_code": 0,
+    "duration_seconds": 3.4,
+    "stderr_tail": "[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] do_request_message took 397.14 ms\n[timing] resolve_thinking took 0.30 ms\n[timing] resolve_thinking took 0.29 ms\n[timing] do_request_message took 603.56 ms\n[Info] ⌛ Validating final response…\n",
+    "prompt_sha256": "17682636d58c95d42c81daf82ec2108431fb8962a35543b1ff5fb6bc88bb9ecc",
+    "model": "deepseek-v4.1-flash-1017-tokenplan",
+    "variant": "candidate-20261205"
+  }
+}

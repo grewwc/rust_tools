@@ -1,0 +1,32 @@
+{
+  "stamp": "20261204-163015",
+  "model": "deepseek-v4.1-flash-opencode",
+  "agent": "build",
+  "a_cmd": "target/debug/a",
+  "cases": 46,
+  "multi_turn_cases": 3,
+  "repeat": 3,
+  "timeout_seconds": 900,
+  "variant": "baseline-v1",
+  "prompt_sha256": "a73273019bb831a9c1f2b1c6ad921213403ba8905ab8dbd837e05884dc12137c",
+  "prompt_files": [
+    "autonomous_execution.md",
+    "compressed_context_recovery.md",
+    "correctness_guardrails.md",
+    "current_user_input.md",
+    "goal_mode.md",
+    "intellectual_honesty.md",
+    "interactive_skill_handoff.md",
+    "response_style.md",
+    "runtime_environment.md",
+    "safety_redlines.md",
+    "scope_discipline.md",
+    "session_context.md",
+    "task_convergence.md",
+    "thinking_scope.md",
+    "tool_result_evidence.md",
+    "tool_usage.md",
+    "trust_boundary.md"
+  ],
+  "git_head": "4ce716c63400bdca2b2673057469ff4ea0183156"
+}

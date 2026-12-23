@@ -1,0 +1,8 @@
+[agent] using: build
+[38;2;166;166;146m[[38;2;166;226;46mdeepseek-v4.1-flash-1017-token-plan[38;2;166;166;146m (effort: [38;2;102;217;239mmedium[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mWhat is the capital of France[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146mThe[0m[38;2;166;166;146m user[0m[38;2;166;166;146m asks a[0m[38;2;166;166;146m simple factual question.[0m[38;2;166;166;146m Answer directly[0m[38;2;166;166;146m: Paris. No[0m[38;2;166;166;146m tools needed.[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 15.9k/15.9k tokens · 100% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 17 tok @ — tok/s · output 4 tok @ — tok/s[0m
+[38;2;215;215;201mParis.[0m

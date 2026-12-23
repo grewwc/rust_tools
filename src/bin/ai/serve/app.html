@@ -452,6 +452,10 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 }
 /* Guidance uses a quieter reading surface and a compact marker on both layouts. */
 .msg.user.side-note { background:var(--tint-2); color:var(--fg); border:1px solid var(--acc-line-soft); }
+/* Warm secondary text needs the stronger accent on the translucent side-note
+   surface; it remains quieter than the body foreground. */
+:root[data-theme="warm"] .msg.user.side-note .message-time,
+:root[data-theme="warm"] .msg.user.side-note .code-lang { color:var(--acc-soft); }
 .side-note-badge {
   display:inline-flex; flex:0 0 auto; align-items:center; padding:1px 6px;
   border:1px solid var(--acc-line-soft); border-radius:5px;
@@ -1650,8 +1654,14 @@ button:active:not(:disabled) { filter:brightness(.96); }
   .msg.md .h { margin:8px 0 4px; }
   .message-time { font-size:12px; scroll-margin-block:8px; }
   .turn-duration { font-size:12px; }
-  :root[data-theme="warm"] { --on-user-dim:#e5e1d7; }
-  :root[data-theme="warm"] .msg.user > .message-actions > .message-time { color:var(--on-user-dim); }
+  /* Same user card contract as desktop and light phones: a neutral --surface-2
+     card with an accent left rule, so native --code-bg/--dim/--acc markdown
+     surfaces stay on light-theme surfaces in dark and warm themes too. */
+  .msg.user {
+    background:var(--surface-2); color:var(--fg);
+    border:1px solid var(--line); border-left:3px solid var(--acc);
+  }
+  .msg.user.md blockquote { color:var(--fg); }
   .user-msg-row {
     display:flex; align-items:center; align-self:flex-end; justify-content:flex-end;
     max-width:94%; gap:7px;
@@ -4107,8 +4117,10 @@ function renderChangesFiles(view, files) {
   $("changes-conflicts-count").textContent = String(view.conflictCount);
   for (const { section } of changesStageGroups.values()) $("changes-" + section + "-files").closest("section").hidden = comparing;
   if (view.fileSides) {
-    $("changes-staged-count").textContent = String(staged.length);
-    $("changes-unstaged-count").textContent = String(worktree.length);
+    // The list page can be truncated; the server's totals cover every entry.
+    const total = (count, rows) => Number.isSafeInteger(count) ? count : rows.length;
+    $("changes-staged-count").textContent = String(total(view.list?.staged_files, staged));
+    $("changes-unstaged-count").textContent = String(total(view.list?.worktree_files, worktree));
     syncChangesGroupToggles();
   }
   view.rows.clear();
@@ -4616,8 +4628,11 @@ function stagedChangesSummary(view) {
     if (hasChangesLineCounts(file)) { additions += file.additions; deletions += file.deletions; }
     else if (!file.binary) partial = true;
   }
-  const count = view.stagedFiles.length;
-  const summary = `${count}${view.list?.truncated ? "+" : ""} ${count === 1 && !view.list?.truncated ? "file" : "files"} staged, +${additions} −${deletions}`;
+  // The row list is capped, so prefer the complete count from the list reply.
+  const exact = Number.isSafeInteger(view.list?.staged_files);
+  const count = exact ? view.list.staged_files : view.stagedFiles.length;
+  const approximate = !exact && view.list?.truncated;
+  const summary = `${count}${approximate ? "+" : ""} ${count === 1 && !approximate ? "file" : "files"} staged, +${additions} −${deletions}`;
   return partial ? summary + " (known line counts only)" : summary;
 }
 function syncChangesCommitPanel(view) {

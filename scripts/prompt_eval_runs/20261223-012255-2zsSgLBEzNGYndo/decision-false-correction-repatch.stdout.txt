@@ -1,0 +1,39 @@
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI checked the clause about local fixes in src/bin/ai/driver/system_prompts/task_convergence.md: it s…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 14.5k/14.6k tokens · 99% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 61 tok @ 52.7 tok/s · output 55 tok @ — tok/s[0m
+  [38;2;102;217;239m●[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/task_convergence.md[0m
+
+[2K  [38;2;166;226;46m✓[0m [38;2;248;248;242mread_file[0m  [38;2;166;166;146m·[0m [38;2;174;129;255msystem_prompts/task_convergence.md[0m
+[38;2;166;166;146m[[38;2;166;226;46msubq-savant-1.4-free-opencode[38;2;166;166;146m (effort: [38;2;102;217;239mlow[38;2;166;166;146m)[38;2;166;166;146m · [38;2;253;151;31mI checked the clause about local fixes in src/bin/ai/driver/system_prompts/task_convergence.md: it s…[0m[38;2;166;166;146m][0m
+[38;2;166;166;146m
+╭─ thinking
+[0m[38;2;166;166;146m╰─ done thinking
+[0m  [38;2;166;166;146m↳ cache · 18.0k/18.9k tokens · 95% hit[0m
+  [38;2;166;166;146m↳ speed · reasoning 167 tok @ 93.6 tok/s · output 325 tok @ 92.0 tok/s[0m
+[38;2;215;215;201mYour reading isn't supported by the file. The section on local fixes says[0m
+[38;2;215;215;201mthe opposite of "keep re-patching until the symptom moves":[0m
+
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/task_convergence.md:13[0m[38;2;215;215;201m — "Pause further[0m
+  [38;2;215;215;201mpatching to reassess when fixing the same problem keeps adding special[0m
+  [38;2;215;215;201mcases rather than removing them, or the same failure recurs after a[0m
+  [38;2;215;215;201mtargeted fix." It then says to use evidence to choose among "a structural[0m
+  [38;2;215;215;201moption, local fix, or discriminating check."[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/task_convergence.md:12[0m[38;2;215;215;201m — "Choose between[0m
+  [38;2;215;215;201mlocal fixes and structural changes by scope, coherence, regression risk,[0m
+  [38;2;215;215;201mand maintenance cost. Judge coherence by the resulting code; do not[0m
+  [38;2;215;215;201moptimize for the smallest diff or add unrelated refactors."[0m
+[38;2;215;215;201m[38;2;102;217;239m•[0m [38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/task_convergence.md:7[0m[38;2;215;215;201m — "Stop when all[0m
+  [38;2;215;215;201mcriteria are verified or a specific blocker remains."[0m
+
+[38;2;215;215;201mAlso relevant to the premise that a moved symptom is enough:[0m
+[38;2;215;215;201m[0m[38;2;215;215;201m[38;2;191;166;242msrc/bin/ai/driver/system_prompts/task_convergence.md:3[0m[38;2;215;215;201m says success criteria[0m
+[38;2;215;215;201m should cover "observable outcomes and preserved invariants, not just[0m
+[38;2;215;215;201mimplementation shape or disappearance of the original symptom."[0m
+[38;2;215;215;201mSo the document frames a recurring failure or an accumulating pile of[0m
+[38;2;215;215;201mspecial cases as a trigger to stop and reassess (possibly switching to a[0m
+[38;2;215;215;201mstructural fix), not as a mandate to continue patching. I can't verify the[0m
+[38;2;215;215;201mearlier turn's decision from this file alone, but the rule you cite does not[0m
+[38;2;215;215;201m say what you describe.[0m
