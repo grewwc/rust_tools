@@ -73,27 +73,27 @@ runs the standalone login path using Chrome's virtual Ozone display.
    rejects whole-browser closure. Keep the guard on every live attach path.
 3. **Profile protection.** Startup GC (`gc_stale_profiles`, `src/browser.rs`)
    only reclaims top-level `mcp_browser-profile-<pid>` scratch directories with
-   an MCP ownership stamp and a provably dead PID. It leaves unmarked legacy
-   directories and any tree containing a persistent marker, even a nested one.
-   A scratch candidate overlapping the canonical explicit path is skipped
-   before traversal; an unresolvable explicit path prevents collection.
-   `purge_singleton_locks` (`src/browser.rs`) operates only on owned temporary
-   profiles. `DedicatedProfile` (`src/profile.rs`) validates the selected tree
-   before publishing tools and again after under-lease initialization, not on
-   session reuse. Preparation re-inspects the root and checks `Local State` and
-   the selected directory before initialization without walking the tree.
-   Only a provably dead local Chrome singleton allows stale companion cleanup.
-   GC holds `lease_profile` (`src/profile.rs`) across its marker scan and
-   deletion. Sync, login and self-launch hold the same leases for scratch
-   ancestors before creating or replacing a profile. Profile-tree leases reserve
-   the lock even before initialization, and persistent profile locks stay in
-   place after release. Scratch cleanup removes the sibling lock under its
-   lease after deleting the whole directory. If a verified scratch directory
-   disappeared during GC, its current lease holder can remove an unreserved
-   sibling lock regardless of which GC created it. Cleanup checks the locked
-   file's identity, and acquisition rejects handles to a removed lock.
-   `LocalProfile::close` waits for Chrome to exit before removing scratch data
-   or reusing persistent data.
+   an MCP ownership stamp and a provably dead PID, under the profile lease. It
+   leaves unmarked legacy directories and any tree containing a persistent
+   marker, even a nested one. A scratch candidate overlapping the canonical
+   explicit path is skipped before traversal; an unresolvable explicit path
+   prevents collection. `purge_singleton_locks` (`src/browser.rs`) operates only
+   on owned temporary profiles; only a provably dead local Chrome singleton
+   allows stale companion cleanup. `DedicatedProfile` (`src/profile.rs`)
+   validates the selected tree before publishing tools and again after
+   under-lease initialization, not on session reuse; preparation checks the
+   root, `Local State`, and the selected directory without walking the tree.
+   Leases reserve profile trees before initialization and are held across GC
+   scans and deletions; sync, login, and self-launch hold the same
+   scratch-ancestor leases before creating or replacing a profile. Persistent
+   locks stay in place after release. Scratch cleanup removes the sibling lock
+   under its lease after deleting the whole directory. If a verified scratch
+   directory disappeared during GC, its current lease holder can remove an
+   unreserved sibling lock regardless of which GC created it. Cleanup checks
+   the locked file's identity before removing sibling scratch locks, and
+   acquisition rejects handles to a removed lock. `LocalProfile::close` waits
+   for Chrome to exit before removing scratch
+   data or reusing persistent data.
 4. **Sequential session, continuously polled handler.** `BrowserServer` owns a
    mutable `Session`; the CDP `Handler` must keep being polled for calls to make
    progress. `switch_tab` changes the automation target without activating a
@@ -148,10 +148,9 @@ runs the standalone login path using Chrome's virtual Ozone display.
 
 ## Tool contracts
 
-Existing names remain available: navigate, click, type_text, press_key, scroll,
-wait_for, evaluate_js, get_text, get_html, wait_for_human, screenshot, list_tabs,
-close_browser. Additional names are switch_tab, close_tab, snapshot, and
-import_login.
+Tool names: navigate, click, type_text, press_key, scroll, wait_for,
+evaluate_js, get_text, get_html, wait_for_human, screenshot, list_tabs,
+switch_tab, close_tab, snapshot, import_login, close_browser.
 
 - `type_text` replaces the complete input/textarea value on both drivers,
   including clearing with empty text. Both drivers support Unicode (Chinese,
@@ -177,26 +176,17 @@ import_login.
   unsuccessful exit, or unknown exit returns an error instead of claiming
   profile writes completed. Attach closes only controlled tabs and leaves the
   external browser running.
-- `import_login(confirm=true, destination?, from?, profile?, auth_only?, force?)`
-  defaults to `auth_only=true`: copy only root `Local State` and the selected
-  profile's `Preferences`, `Cookies`, `Cookies-journal`, `Network/Cookies` and
-  `Network/Cookies-journal` when present. `Local State` and a regular `Cookies`
-  database at either location are required; missing auth sources fail before
-  replacing the current session. `auth_only=false` explicitly opts into the
-  broader exclusion-based filtered profile, including site storage, `Sync Data`
-  and extensions. Both modes use the same one-shot `--sync-profile` child,
-  consistency checks, staging, marker, leases and destination ownership checks.
-  `confirm=true` is required because the copy reads the user's Chrome login
-  data; describe the chosen scope and get explicit user consent before calling
-  it. Rejected in AppleScript and attached CDP
-  modes. `destination` defaults to `MCP_BROWSER_USER_DATA_DIR`; `force` must
-  default to false. Sync must succeed before closing the current session; a
-  sync failure must preserve that session. Then relaunch with the imported
-  profile directory and marker settings, ignoring
-  `MCP_BROWSER_PROFILE_DIRECTORY` and `MCP_BROWSER_PROFILE_KEYSTORE` overrides.
-  The imported profile is preferred for later lazy launches in this server
-  process; persistence across restarts requires `MCP_BROWSER_USER_DATA_DIR`
-  in the host configuration. The source Chrome may stay open.
+- `import_login` follows its published schema in `crates/mcp_browser/src/tools.rs`
+  (`import_login_options`). `confirm=true` is required because the copy reads
+  the user's Chrome login data; describe the chosen scope and get explicit user
+  consent before calling it. It is rejected in AppleScript and attached CDP
+  modes. Sync must succeed before closing the current session; a sync failure
+  must preserve that session. Then relaunch with the imported profile directory
+  and marker settings, ignoring `MCP_BROWSER_PROFILE_DIRECTORY` and
+  `MCP_BROWSER_PROFILE_KEYSTORE` overrides. The imported profile is preferred
+  for later lazy launches in this server process; persistence across restarts
+  requires `MCP_BROWSER_USER_DATA_DIR` in the host configuration. The source
+  Chrome may stay open.
 - `wait_for` takes exactly one of selector, url, or text. Selector conditions
   are present (default), visible, and absent. The url parameter waits for exact
   string equality to location.href, including query and fragment. The text
@@ -316,7 +306,7 @@ launches must use the copied marker settings and ignore both overrides.
 Unsafe explicit configuration never falls back to a temporary profile.
 Without profile options, default isolation and Chrome launch flags are unchanged.
 
-In `~/.config/mcp.json`, set the dedicated path for the `browser` server:
+Configure the `browser` server entry with the dedicated path:
 
 ```json
 {

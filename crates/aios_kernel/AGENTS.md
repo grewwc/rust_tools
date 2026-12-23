@@ -28,17 +28,12 @@ src/process_registry.rs  # `ProcessRegistry`: session -> pgid bookkeeping, no gl
 src/types.rs        # FastMap / FastSet (rustc-hash re-exports)
 ```
 
-## Build / Test
-
-Crate targets: `cargo check -p aios_kernel`,
-`cargo test -p aios_kernel <test_name>`.
-
 ## Invariants (do not break)
 
 1. **Runtime-agnostic core.** `aios_kernel` must not depend on the root
    `rust_tools` crate, tokio, or any async runtime. Blocking waits are implemented
-   agent-side; futex wait uses the waker-token pattern (or a sync `try_wait`), never
-   a lock held across `.await`.
+   agent-side; futex wait uses the waker-token pattern (or a sync
+   `futex_try_wait`), never a lock held across `.await`.
 2. **One `Kernel` trait = Syscall + KernelInternal + all primitives ops.** New
    capability = a new trait in `primitives.rs` (or a method on an existing
    trait) + an impl on `LocalOS`; don't special-case callers.

@@ -37,5 +37,5 @@ Tools guide owns schemas and execution for the `knowledge_*` family.
    and **Derived-context provenance** in `src/bin/ai/AGENTS.md`. Lexical ranking
    stays in `MemoryStore::search` (BM25 + priority weight); hybrid search merges
    that with the vector index using `hybrid_vector_weight`. The notebook
-   (`a -n` / `-ns` memo search, `driver/note_search.rs`) is an independent
+   (`a -ns` memo search, `a -n` memo save; `driver/note_search.rs`) is an independent
    context source, not coupled to knowledge retrieval.

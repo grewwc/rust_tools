@@ -25,13 +25,9 @@ workbook lifecycle, reads/writes, or CSV export additionally require
 
 ## AppleScript rules (binding — do not simplify)
 
-The rule set lives with the templates: `src/osa.rs` module docstring,
-"已验证的 AppleScript 铁律" (7 rules, traced to real `-50`/`-10003`
-diagnostic). The three that cost the most when broken:
-
-- One `tell worksheet` block = one op kind — mixing a write then a read → `-10003`.
-- `range "A1"`, never `cell "A1"` — cross-call `cell` refs → `-10003`.
-- `open` is async — `open_workbook` polls until the workbook is registered, or the next call → `-50`.
+The verified rule set lives in the `src/osa.rs` module docstring ("Verified
+AppleScript rules (learned the hard way; must be followed)"). The templates
+are traced to real `-50`/`-10003` diagnostics, so do not simplify them.
 
 ## Invariants (do not break)
 
@@ -48,7 +44,7 @@ diagnostic). The three that cost the most when broken:
 ## Environment / Tool surface
 
 - macOS-only (Excel + `osascript`). `op_timeout_ms` (`src/tools.rs`) owns the
-  operation-cap environment setting; shared ordering lives in the mcp_stdio guide.
+  operation-cap environment setting.
 - Tool schemas belong to `tools_list_result` (`src/tools.rs`); expose workbook
   operations rather than raw AppleScript. Reads/writes are in-memory;
   `export_csv` persists and `save_workbook` remains experimental.

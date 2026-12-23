@@ -7,7 +7,7 @@ Runtime-wide contracts for the `a` binary, applying to `src/bin/ai/**`.
 ## Runtime layout
 
 - `config*`, `models*`, and repo/user `models/`: configuration and model registry.
-- `skills.rs`, `agents.rs`, and `builtin_*`: runtime and compiled manifests.
+- `src/bin/ai/skills.rs`, `src/bin/ai/agents.rs`, and `builtin_*`: runtime and compiled manifests.
   `builtin_agents/*.agent` and `builtin_skills/*.skill` are compiled via
   `include_str!`; user `.skill` files load at runtime.
 - `driver/` owns turns; `history/` owns persistence and context projection.
@@ -21,7 +21,7 @@ Runtime-wide contracts for the `a` binary, applying to `src/bin/ai/**`.
 - `pipeline/`, `ports/`, and `middleware/`: pipeline stages, traits, and middleware.
 - `tools/`, `mcp/`, and `knowledge/`: tool stack, MCP transport, and retrieval.
 - `serve/`: the HTTP/SSE server and the `--serve-*` process supervisor.
-- `cli.rs`, `theme.rs`, `background.rs`, and `terminal_session/`: user-facing
+- `src/bin/ai/cli.rs`, `src/bin/ai/theme.rs`, `src/bin/ai/background.rs`, and `terminal_session/`: user-facing
   process and terminal infrastructure.
 - `tool_descriptions/`: build-discovered per-tool JSON metadata.
 
@@ -52,20 +52,20 @@ Session guidance follows the driver's prompt-residency contract.
 4. **Tool contracts.** Names/schemas/display/history policy are registry-driven; visibility and naming rules live in `tools/AGENTS.md` and `mcp/AGENTS.md`.
 5. **Path/session authority.** `runtime_ctx::effective_cwd()` is the working-directory authority for user paths (tools and sub-agents); runtime helpers for session/temp state.
 6. **History is truth.** Canonical `turn_messages` are distinct from the
-   rebuildable context projection; only explicit user lifecycle operations and
+   rebuildable context projection. Only explicit user lifecycle operations and
    automatic deduplication of repeated waiting notes
    (`coalesce_repeated_wait_wake_notes` in `history/blob.rs`) may truncate
-   canonical history. Compression, pruning, and offloading change the projection
-   only. Archive truth-bearing reads, commands, and task evidence durably before
-   replacing them with self-describing overflow/file pointers; retain raw
+   canonical history; compression, pruning, and offloading change the projection
+   only. Before replacing truth-bearing reads, commands, or task evidence with
+   self-describing overflow/file pointers, archive them durably; retain raw
    messages when the archive commit fails. Persist delivered subagent results
    before IPC cleanup; sync cleanup retains child history on execution failure,
    and a failed memory merge preserves the private memory file only. Task
    evidence becomes prunable only when the durable ledger proves every named
    task integrated through explicit `task_integrate` or automatic Team/Graph
-   integration (`integrate_collected_task` in `tools/task_tools/agent_team.rs`).
-   Reads preserve the integration state. The Driver guide owns projection and
-   recovery. The Tools guide owns ledger and tool policies.
+   integration (`integrate_collected_task` in `tools/task_tools/agent_team.rs`);
+   reads preserve integration state. The Driver guide owns projection and
+   recovery; the Tools guide owns ledger and tool policies.
 7. **Derived-context provenance.** Runtime policy notes may map to `system`; model-authored self-notes/checkpoints stay `assistant`-derived and unverified. Never promote prior assistant wording into system fact; project via user/assistant handoff pairs only.
 8. **Synthetic user messages.** Runtime-injected `role=="user"` (subagent handoff, image followup, etc.) must use `history::runtime_synthetic_user_message` and be detected via `history::is_runtime_synthetic_user_message`/`last_real_user_index` — never bare `rposition(role=="user")`. Clear the origin sidecar in `request/normalize` before provider serialization. `reasoning_content` on user/internal-note messages is runtime metadata (origin, request reminder, fold provenance): check `history::has_runtime_message_metadata` before treating it as model reasoning.
 9. **Compression purity.** Speculative fold/summary candidates stay pure until

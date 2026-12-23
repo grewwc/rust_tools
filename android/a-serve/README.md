@@ -48,13 +48,13 @@ The app never bypasses TLS errors. Rebuild the APK after intentionally rotating
 the default server's CA.
 
 The default server is configured at build time. If it later changes, long
-press the app icon and choose **服务器地址**. A failed connection also opens
+press the app icon and choose **Server address**. A failed connection also opens
 the same settings dialog.
 
 The activity uses `singleTask`, so tapping the launcher icon reuses the
 existing app window instead of creating another browser tab.
 
-## Chat-driven phone tools (1.10.0)
+## Chat-driven phone tools
 
 Ask in the normal composer; no extra action buttons or skill selection are
 needed. Android-only `phone_action` supports timers, ISO-weekday repeating
@@ -86,7 +86,7 @@ native confirmation, and inserts the raw contact, name, and number in one
 ContactsProvider batch. Direct calls likewise require a native confirmation;
 successful dispatch does not prove that the call connected.
 
-`phone_search` (1.16.2) opens a visible in-app search page for one query and
+`phone_search` opens a visible in-app search page for one query and
 returns up to ten extracted result entries marked untrusted. Agent-triggered
 searches are pinned to Quark; the server discards any stale or unsolicited
 engine override before invoking the fixed on-device URL template.
@@ -112,9 +112,9 @@ picture is the page you were looking at rather than the one behind a
 notification shade. The button can be dragged; its position is remembered.
 
 Drawing it needs the "display over other apps" permission, which the user
-grants once in the system settings. The chat page has a **悬浮截屏球** entry
+grants once in the system settings. The chat page has a **floating capture bubble** entry
 in its connection panel that opens that page. Without the permission the
-notification action **立即截屏** stays the trigger: the shade covers the
+notification action **Capture now** stays the trigger: the shade covers the
 content, so the app keeps a short in-memory history of mirrored frames and
 delivers the one visible just before the tap, and falls back to taking the
 frame once the shade closed.
@@ -125,7 +125,7 @@ after a delivered frame or an expired or failed request, so no sharing
 indicator remains to be stopped manually. The conversation shows the delivered
 frame, so you can confirm which moment was sent. Idle frames are discarded, not
 uploaded. While a request is waiting, the foreground notification offers
-**立即截屏** and **停止共享**. Use `screen_stop`, the notification, or Android's
+**Capture now** and **Stop sharing**. Use `screen_stop`, the notification, or Android's
 sharing control to revoke it early. The session also ends on page replacement,
 app destruction, system revocation, or after 30 minutes; no consent token
 survives restart. Protected screens are not bypassed. Screen images are resized
