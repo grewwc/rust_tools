@@ -1,0 +1,18 @@
+{
+  "key": "kimi-k3.2-flash",
+  "name": "kimi-k3.2-flash",
+  "adapter": "opencode",
+  "quality_tier": "strong",
+  "is_vl": true,
+  "search_enabled": false,
+  "tools_default_enabled": true,
+  "enable_thinking": true,
+  "supported_reasoning_efforts": ["low", "high", "max"],
+  "default_reasoning_effort": "max",
+  "reasoning_content_replay": true,
+  "subagent_priority": 80,
+  "context_window_tokens": 1048576,
+  "max_output_tokens": 524288,
+  "endpoint": "https://opencode.ai/inference/go/v1/chat/completions",
+  "_comment": "OpenCode Go gateway model (https://opencode.ai/v2/docs/console/go/): Kimi K3.2 Flash (id kimi-k3.2-flash), always-on reasoning with effort low/high/max and interleaved reasoning_content, tool calling, text/image/video input. Catalog pricing per 1M tokens: $0.30 input, $1.20 output, $0.006 cache read, $0.30 cache write. The catalog declares a 1M context window and a 1M output limit; the registry requires the output cap to stay strictly below the context window, so the cap is declared as 512K and the prompt shares the rest of the window (the driver clamps the cap to what fits anyway)."
+}
