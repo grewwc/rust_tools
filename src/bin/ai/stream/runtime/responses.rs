@@ -58,6 +58,28 @@ pub(super) fn observe_response_item(name: &str, value: &Value, content: &mut Str
     {
         // A full terminal output array is authoritative for calls. Never execute a
         // dangling earlier builder or use its partial arguments in place of the snapshot.
+        let streamed_call_count = if content.responses_calls_seen {
+            // Argument events without output_index can derive a different key
+            // for the same call, so count distinct IDs instead of map entries.
+            let mut ids = rust_tools::commonw::FastSet::default();
+            let mut unidentified = 0;
+            for (_, call) in content.tool_calls_map.iter() {
+                if call.id.is_empty() {
+                    unidentified += 1;
+                } else {
+                    ids.insert(call.id.as_str());
+                }
+            }
+            unidentified
+                + content
+                    .open_response_calls
+                    .iter()
+                    .filter(|index| !content.tool_calls_map.contains_key(index))
+                    .count()
+                + ids.len()
+        } else {
+            0
+        };
         if content.responses_calls_seen {
             content.tool_calls_map.clear();
             content.open_output_items = content
@@ -65,6 +87,7 @@ pub(super) fn observe_response_item(name: &str, value: &Value, content: &mut Str
                 .saturating_sub(content.open_response_calls.len());
             content.open_response_calls.clear();
         }
+        let mut terminal_call_count = 0;
         content.response_layout = Default::default();
         for (index, item) in output.iter().enumerate() {
             if item["type"] == "reasoning"
@@ -75,11 +98,19 @@ pub(super) fn observe_response_item(name: &str, value: &Value, content: &mut Str
             }
             record_layout(content, index as u64, item);
             if is_call(item) {
+                terminal_call_count += 1;
                 content.responses_calls_seen = true;
                 if unfinished(item) || !has_arguments(item) {
                     content.open_response_calls.insert(index);
                 }
             }
+        }
+        // The snapshot may replace streamed arguments, but it cannot silently
+        // make an already-streamed call disappear. Fewer terminal calls means
+        // the array is empty or partial; mark the response incomplete so the
+        // finalize path discards every call and enters the retry ladder.
+        if terminal_call_count < streamed_call_count {
+            content.response_incomplete = true;
         }
         crate::ai::history::compress::dedup_reasoning_items_by_id(&mut content.reasoning_items);
     }

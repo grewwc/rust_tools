@@ -455,8 +455,8 @@ fn output_caps_above_the_tier_default_window_declare_an_explicit_window() {
         let out = out as usize;
         match def.context_window_tokens.filter(|window| *window > 0) {
             Some(window) => assert!(
-                out < window,
-                "{}: max_output_tokens {out} must stay below the declared window {window}",
+                out <= window,
+                "{}: max_output_tokens {out} must not exceed the declared window {window}",
                 def.key
             ),
             None => {
@@ -495,8 +495,8 @@ fn half_window_entries_declare_window_consistent_with_output_cap() {
 }
 
 #[test]
-fn all_models_declare_output_cap_below_context_window() {
-    // A declared output cap must fit below the effective context window,
+fn all_models_declare_output_cap_within_context_window() {
+    // A declared output cap must not exceed the effective context window,
     // including the tier fallback when no window is declared. Check every
     // registry entry so new models preserve this pairing.
     for def in super::model_names::all() {
@@ -505,8 +505,8 @@ fn all_models_declare_output_cap_below_context_window() {
         };
         let window = context_window_tokens(&def.key);
         assert!(
-            (out as usize) < window,
-            "{}: max_output_tokens {} must stay below context window {} (declared or tier fallback)",
+            (out as usize) <= window,
+            "{}: max_output_tokens {} must not exceed context window {} (declared or tier fallback)",
             def.key,
             out,
             window

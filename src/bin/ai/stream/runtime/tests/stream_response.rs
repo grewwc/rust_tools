@@ -1279,3 +1279,116 @@ fn responses_adapter_only_dispatches_confirmed_calls_and_keeps_the_call_id() {
         }
     }
 }
+
+#[test]
+fn responses_terminal_output_must_not_drop_streamed_calls() {
+    use serde_json::{Value, json};
+
+    fn streamed_call(index: u64, call_id: &str) -> Vec<Value> {
+        vec![
+            json!({
+                "type": "response.output_item.added",
+                "output_index": index,
+                "item": {
+                    "id": format!("fc_{call_id}"),
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "name": "read_fixture",
+                    "call_id": call_id,
+                    "arguments": ""
+                }
+            }),
+            json!({
+                "type": "response.function_call_arguments.done",
+                "output_index": index,
+                "item_id": format!("fc_{call_id}"),
+                "arguments": "{}"
+            }),
+        ]
+    }
+
+    fn terminal_call(call_id: &str) -> Value {
+        json!({
+            "id": format!("fc_{call_id}"),
+            "type": "function_call",
+            "status": "completed",
+            "name": "read_fixture",
+            "call_id": call_id,
+            "arguments": "{}"
+        })
+    }
+
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for named in [false, true] {
+        let run = |events: &[Value]| {
+            let mut app = test_app();
+            let markers = StreamMarkers::new();
+            let mut state = StreamProcessingState::new();
+            let mut history = String::new();
+            for event in events {
+                process_stream_payload(
+                    &mut app,
+                    &mut history,
+                    &markers,
+                    &mut state,
+                    provider::opencode_adapter(),
+                    if named { event["type"].as_str() } else { None },
+                    &event.to_string(),
+                )
+                .unwrap();
+            }
+            finalize_stream_response(&mut app, &mut history, &markers, state).unwrap()
+        };
+
+        let mut empty_output = streamed_call(0, "call_a");
+        empty_output.push(json!({
+            "type": "response.completed",
+            "response": {"status": "completed", "output": []}
+        }));
+        let result = run(&empty_output);
+        assert_eq!(
+            result.outcome,
+            StreamOutcome::Truncated,
+            "named={named}: an empty terminal output array must not erase a streamed call"
+        );
+        assert!(result.tool_calls.is_empty());
+
+        let mut partial_output = streamed_call(0, "call_a");
+        partial_output.extend(streamed_call(1, "call_b"));
+        partial_output.push(json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [terminal_call("call_a")]
+            }
+        }));
+        let result = run(&partial_output);
+        assert_eq!(
+            result.outcome,
+            StreamOutcome::Truncated,
+            "named={named}: a partial terminal output array must not silently drop a call"
+        );
+        assert!(result.tool_calls.is_empty());
+
+        let mut full_output = streamed_call(0, "call_a");
+        full_output.extend(streamed_call(1, "call_b"));
+        full_output.push(json!({
+            "type": "response.completed",
+            "response": {
+                "status": "completed",
+                "output": [terminal_call("call_a"), terminal_call("call_b")]
+            }
+        }));
+        let result = run(&full_output);
+        assert_eq!(
+            result.outcome,
+            StreamOutcome::ToolCall,
+            "named={named}: a complete terminal snapshot remains authoritative"
+        );
+        assert_eq!(result.tool_calls.len(), 2);
+        assert_eq!(result.tool_calls[0].id, "call_a");
+        assert_eq!(result.tool_calls[1].id, "call_b");
+    }
+}

@@ -210,7 +210,8 @@ fn builtin_pure_agent_pins_minimal_rendering_contract() {
     // its manifest flags are load-bearing: `pure` switches rendering,
     // `mode: all` keeps it switchable and subagent-nameable, and
     // `auto_select: false` keeps the router from silently stripping the full
-    // stack. Empty tools/tool_groups fall through to the default tool set.
+    // stack. Empty tools/tool_groups do not fall through to a default tool set:
+    // a pure agent runs tool-free unless it pins `execute_command`.
     let (_, content) = BUILTIN_AGENTS
         .iter()
         .find(|(filename, _)| *filename == "pure.agent")

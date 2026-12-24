@@ -1132,9 +1132,6 @@ fn escape_xml_attr(s: &str) -> String {
     out
 }
 
-// Keep project and skill precedence declarations aligned on the protected rules.
-const NON_OVERRIDABLE_PROMPT_CONSTRAINTS: &str = "correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, turn-start skill-pointer rules";
-
 const BASE_TASK_SPAWN_GUIDANCE: &str = "Use `task_spawn` for every delegation, including a single focused subtask whose result you need back. Spawn first, keep doing any independent parent-side work while they run, and collect with `task_wait` only when your next step needs the result; never block before spawning.";
 const BASE_SUBAGENT_RESULT_CONTRACT: &str = "Give each subagent an explicit result contract: return a concise conclusion, the key evidence paths/lines or commands, remaining uncertainty, and suggested verification; do not return raw logs, exhaustive search output, or large source excerpts unless requested.";
 
@@ -1178,9 +1175,9 @@ fn build_project_instruction_prompt() -> Option<String> {
         return None;
     }
 
-    let mut out = format!(
+    let mut out = String::from(
         "- The current working directory provides project-specific instruction documents.\n\
-         - Follow these repo-local constraints and preferences; only {NON_OVERRIDABLE_PROMPT_CONSTRAINTS}, and explicit user instructions take precedence over them, and they override agent, skill, and generic guidance.\n",
+         - Apply them using the priority rules in <current_user_input_contract>.\n",
     );
     for doc in docs {
         out.push_str(&format!(
@@ -1479,35 +1476,27 @@ fn build_system_prompt(
                  Its instructions are the primary behavior contract for this turn."
             )
         } else {
-            // Multiple skills: list all and state the stacking rules
+            // List skills in activation order, not priority order.
             let mut header = String::from(
-                "Active skills (activation order; equal peers):\n\
+                "Active skills (activation order):\n\
                  Their instructions compose additively and form the primary behavior contract \
-                 for this turn.\n",
+                 for this turn.",
             );
             for (i, skill) in skills.iter().enumerate() {
                 use std::fmt::Write;
-                let _ = writeln!(header, "  {}. {}", i + 1, skill.name);
+                let _ = write!(header, "\n  {}. {}", i + 1, skill.name);
             }
-            header.push_str("No active skill overrides another.");
             header
         };
         s.push_str("\n\n<skill_instructions>\n");
         s.push_str(skill_text.trim());
         s.push_str("\n</skill_instructions>");
-        // Precedence names only the sections that must never yield. The
-        // `<policy>` group also carries tool heuristics (knowledge retrieval,
-        // discovery) that a skill contract may legitimately override, so it is
-        // not named wholesale; project-local instructions are named instead,
-        // and their own preamble states the same ordering.
         if let Some(agent_text) = &agent_extra {
             s.push_str("\n\n<agent_instructions>\n");
             s.push_str(agent_text.trim());
             s.push_str("\n</agent_instructions>");
-            s.push_str(&format!("\n\nEnforcement: skill instructions override agent instructions when they differ. Use agent instructions only for capabilities, workflow, and defaults not covered by the active skill. Neither skill nor agent instructions override the {NON_OVERRIDABLE_PROMPT_CONSTRAINTS}, or project-local instructions, which always take precedence."));
-        } else {
-            s.push_str(&format!("\n\nEnforcement: skill instructions override generic assistant guidelines when they differ, except the {NON_OVERRIDABLE_PROMPT_CONSTRAINTS}, and project-local instructions, which always take precedence."));
         }
+        s.push_str("\n\nEnforcement: follow the priority rules in <current_user_input_contract>.");
         s
     } else {
         agent_extra.unwrap_or_else(|| String::from(include_str!("prompts/default_identity.md")))
@@ -1548,8 +1537,7 @@ fn build_system_prompt(
     // while fact tracing / evidence calibration stay single-sourced in
     // correctness_guardrails, so this block holds only the dangerous-operation
     // prohibitions and the confirmation requirement.
-    // Never relaxed by task, skill, or goal mode; when a skill activates, the
-    // enforcement line folds these into the highest priority.
+    // The shared input contract defines their precedence.
     b.push(
         ContextKind::Behavior,
         include_str!("system_prompts/safety_redlines.md"),
@@ -1863,13 +1851,13 @@ fn build_system_prompt(
     b
 }
 
-/// Pure mode renders the pure agent's authored baseline plus the runtime
-/// environment. The baseline already owns identity, non-fabrication,
-/// tool-evidence, safety, and response style, so re-adding those blocks here
-/// would duplicate contracts. Two runtime blocks are added because no static
-/// agent prompt can carry them: the environment (per-process fact) and the
-/// current-user-input contract (the request projection applies the envelope to
-/// pure turns too, so the model must know how to read it).
+/// Pure mode renders the pure agent's authored baseline plus two runtime
+/// blocks: the environment and the shared current-user-input contract. The
+/// baseline already owns identity, non-fabrication, tool-evidence, safety, and
+/// response style, so re-adding those blocks here would duplicate contracts.
+/// The environment (per-process fact) and the contract (the request projection
+/// applies the envelope to pure turns too, so the model must know how to read
+/// it) cannot live in a static agent prompt.
 fn build_pure_system_prompt(agent: &AgentManifest) -> SystemPromptBuilder {
     let mut b = SystemPromptBuilder::new();
     // Behavior, not Identity: the authored block is a whole behaviour contract
@@ -1889,7 +1877,8 @@ fn build_pure_system_prompt(agent: &AgentManifest) -> SystemPromptBuilder {
 }
 
 /// Chooses the prompt builder for one turn. A pure agent renders its authored
-/// baseline plus the environment; skill and turn-context guidance are omitted.
+/// baseline, the runtime environment, and the shared input contract; skill
+/// and turn-context guidance are omitted.
 fn prompt_builder_for_turn(
     active_agent: Option<&AgentManifest>,
     skills: &[&SkillManifest],
@@ -2136,7 +2125,7 @@ fn build_skill_turn_guard(
             persona_prompt.push_str(app.active_persona.prompt.trim());
         }
         persona_prompt.push_str(
-            "\n\nApply this persona consistently across turns, but never let it override the correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, project-local instructions, or user instructions.",
+            "\n\nApply this persona consistently across turns without overriding user or project instructions or the protected system constraints in <current_user_input_contract>.",
         );
         builder.push_labeled(ContextKind::Identity, "persistent_persona", persona_prompt);
     }
@@ -2481,7 +2470,7 @@ mod pure_prompt_tests {
     }
 
     #[test]
-    fn pure_mode_renders_only_the_authored_baseline_and_environment() {
+    fn pure_mode_renders_baseline_environment_and_input_contract() {
         let pure_agent = pure_agent_manifest();
         let prompt = render_turn(
             Some(&pure_agent),
@@ -2604,14 +2593,20 @@ mod pure_prompt_tests {
             pure.contains("You are a general-purpose AI assistant"),
             "pure mode must keep the authored baseline:\n{pure}"
         );
-        for dropped in [
-            "SKILL_SCOPE_MARKER",
+        assert!(pure.contains(
+            "Resolve conflicts only among instructions in effect for this turn, including earlier instructions not yet superseded."
+        ));
+        assert!(!pure.contains("SKILL_SCOPE_MARKER"));
+        // A reference to a tag in the shared contract is not a rendered section.
+        for tag in [
             "<skill_instructions>",
             "<agent_instructions>",
+            "<project_local_instructions>",
+            "<target_scoped_project_instructions>",
         ] {
             assert!(
-                !pure.contains(dropped),
-                "pure mode must skip {dropped}:\n{pure}"
+                !pure.lines().any(|line| line.trim() == tag),
+                "pure mode must skip the {tag} section:\n{pure}"
             );
         }
 
@@ -2627,7 +2622,7 @@ mod pure_prompt_tests {
         for kept in [
             "AGENT_SCOPE_MARKER",
             "SKILL_SCOPE_MARKER",
-            "<skill_instructions>",
+            "\n<skill_instructions>\n",
         ] {
             assert!(
                 standard.contains(kept),
@@ -2724,7 +2719,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 12_651_550_116_761_894_823;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 189_992_559_700_800_382;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),

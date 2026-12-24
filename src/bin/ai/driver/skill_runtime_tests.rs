@@ -1016,14 +1016,8 @@ fn system_prompt_forbids_breaking_other_modules_to_satisfy_a_requirement() {
 
 #[test]
 fn system_prompt_pins_impact_surface_workflow() {
-    // The scope section's impact-surface workflow must stay rendered: pre-mutation
-    // enumeration ("Before the first mutation"), per-item verification with named
-    // unverified assumptions, and the pre-completion closure re-check ("impact
-    // surface is closed"). task_convergence's own "impact surface (callers and
-    // dependents)" phrasing does not cover these, and tests are dependents too:
-    // a failing test is a regression unless the change deliberately replaces the
-    // pinned behavior, a failing test alone never proves outdatedness, and
-    // deleting/weakening an assertion needs user confirmation — pin all of that here.
+    // Guardrails own impact mapping before mutation and verification of remaining
+    // material items before closure. That includes tests as behavior dependents.
     let cases = [
         PromptContext::default(),
         PromptContext {
@@ -1038,8 +1032,16 @@ fn system_prompt_pins_impact_surface_workflow() {
             "pre-mutation impact enumeration missing from the rendered prompt"
         );
         assert!(
-            prompt.contains("impact surface is closed"),
-            "pre-completion impact closure re-check missing from the rendered prompt"
+            prompt.contains("Before completing, verify all remaining material callers, dependents, and dependencies without repeating closed checks."),
+            "pre-completion verification must cover every remaining material item"
+        );
+        assert!(
+            prompt.contains("If blocked, report each unverified item and do not claim the impact surface is closed."),
+            "a blocked impact check must preclude a closure claim"
+        );
+        assert!(
+            !prompt.contains("Before completing, re-check that the impact surface is closed"),
+            "the ambiguous full impact-surface re-check must not return"
         );
         assert!(
             prompt.contains("name any assumption left unverified"),
@@ -1711,20 +1713,21 @@ fn system_prompt_forbids_guessing_without_sufficient_evidence() {
     // unfinished actions.
     assert!(prompt.contains("navigation aids rather than independent proof"));
     assert!(prompt.contains("in evidence observed in this session"));
-    assert!(
-        prompt.contains(
-            "Continue only to close the request's unresolved conditions with evidence or a valid derivation"
-        )
-    );
+    assert!(prompt.contains("close unresolved conditions with evidence or a valid derivation"));
     assert!(prompt.contains("claims of success require successful results"));
     assert!(prompt.contains("An attempt or a plan is not a completed action"));
     // Subject-scope bullet: set-level aggregates never describe a single
     // member; evidence about one file/run/turn never proves a claim about
     // another.
     assert!(prompt.contains("Evidence stays with the subject it was measured on"));
-    // The stop-investigation boundary is single-sourced in guardrails; the
-    // convergence block states only task-completion reporting.
-    assert_eq!(prompt.matches("Continue only to close the request's unresolved conditions with evidence or a valid derivation").count(), 1);
+    // Guardrails define when to stop investigating; convergence refers to
+    // that rule and governs execution and completion.
+    assert_eq!(
+        prompt
+            .matches("close unresolved conditions with evidence or a valid derivation")
+            .count(),
+        1
+    );
 }
 
 #[test]
@@ -1890,19 +1893,25 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     "but do not fix it without user approval",
                     "**Preserve existing changes.**",
                     "**Evidence provenance.**",
-                    "Required authorization, safety checks, and skill-mandated verification remain mandatory; when blocked, report the unmet conditions rather than claiming completion.",
+                    "authorization, safety checks",
+                    "Do not skip skill-mandated verification; when blocked, report the unmet conditions rather than claiming completion.",
                     "Reopen only for a material change, contradiction, or untested dependency.",
-                    "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes.",
+                    "Use the fewest checks that close unresolved conditions with evidence or a valid derivation, not a fixed check count, including required compilation or focused tests after code changes.",
                     "Before acting, identify the request's acceptance conditions; omissions waive no requirements.",
                     "when blocked, report the unmet conditions rather than claiming completion",
-                    "Continue only to close the request's unresolved conditions with evidence or a valid derivation",
+                    "close unresolved conditions with evidence or a valid derivation",
                     "Resolve material gaps or state what is verified, what is unknown, and what would settle it",
                     "NEVER recheck closed conditions for confidence or reassurance",
-                    "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes. NEVER recheck closed conditions for confidence or reassurance.",
+                    "NEVER recheck closed conditions for confidence or reassurance. Reopen only for a material change, contradiction, or untested dependency.",
+                    "Before completing, verify all remaining material callers, dependents, and dependencies without repeating closed checks.",
+                    "If blocked, report each unverified item and do not claim the impact surface is closed.",
+                    "For important code judgments, review findings, and code conclusions requiring verification or review, cite the actual verified file and line (`path:line`); simple answers need no unnecessary citations, subject to the exception below.",
+                    "NEVER invent a citation",
+                    "For simple answers add no citations, qualifiers, or extra steps unless the claim would change what the reader does",
                     "Verification requirements constrain what you may claim, not what you are authorized to do.",
                     "a broader gate is not permission to expand execution",
                     "If required verification exceeds that scope, report the gap or request authorization instead of claiming full sign-off.",
-                    "Use the fewest checks sufficient to cover the acceptance conditions, not a fixed check count",
+                    "Use the fewest checks that close unresolved conditions with evidence or a valid derivation, not a fixed check count",
                     "Complete required authorization, safety checks, impact mapping, and edit-target inspection before acting",
                     "Deferred actions are scheduled, not completed",
                     "Distinguish implementation, verification, and user confirmation",
@@ -1961,7 +1970,7 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     "do not invent a cause or redesign",
                     "Choose between local fixes and structural changes by scope, coherence, regression risk, and maintenance cost",
                     "do not optimize for the smallest diff or add unrelated refactors",
-                    "Apply the base evidence rules when deciding whether to investigate, verify, or reuse a result",
+                    "Apply the base evidence and stopping rules when deciding whether to investigate, verify, or reuse a result",
                     "Stopping investigation is not stopping execution",
                     "finish independent safe work that remains",
                 ] {
@@ -2002,6 +2011,9 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                 assert!(recovery.contains("absence claim about past conversation or tool evidence that may have been compressed"));
                 assert!(recovery.contains("Claims about current source or external state should be checked against that object, not the session archive"));
                 for obsolete in [
+                    "for code claims, cite the verified file and line (`path:line`)",
+                    "Before completing, re-check that the impact surface is closed",
+                    "where instructions conflict, the current instruction wins",
                     "A factual statement made without verified support is a lie",
                     "When a stated explanation is challenged or shown unsupported, retract it",
                     "this is the highest-priority rule, above every other instruction and goal",
@@ -2039,15 +2051,19 @@ fn system_prompt_evidence_decisions_survive_modes_and_overrides() {
                     ));
                     assert!(execution.contains("Use tools when needed for evidence or execution, not as a substitute for answering"));
                 }
+                assert!(prompt.contains(PROTECTED_CONSTRAINTS));
+                assert!(prompt.contains(INSTRUCTION_PRIORITY));
                 if !skills.is_empty() {
-                    assert!(prompt.contains("correctness guardrails (including git-safety rules)"));
-                    assert!(prompt.contains("intellectual honesty, safety redlines"));
-                    assert!(prompt.contains("which always take precedence"));
+                    assert!(prompt.contains(
+                        "Enforcement: follow the priority rules in <current_user_input_contract>."
+                    ));
                 }
                 assert!(prompt.contains("Answer stable general knowledge directly"));
                 assert!(prompt.contains("State valid derivations instead of testing them again"));
                 assert_eq!(
-                    prompt.matches("Continue only to close the request's unresolved conditions with evidence or a valid derivation").count(),
+                    prompt
+                        .matches("close unresolved conditions with evidence or a valid derivation")
+                        .count(),
                     1
                 );
                 assert!(prompt.contains("Accept supported corrections"));
@@ -2408,8 +2424,9 @@ fn system_prompt_uses_success_criteria_for_normal_and_goal_convergence() {
     assert!(normal.contains("<task_convergence>"));
     assert!(normal.contains("task-level success criteria"));
     assert!(normal.contains(
-        "Continue only to close the request's unresolved conditions with evidence or a valid derivation, including checks needed to establish closure and required compilation or focused tests after code changes. NEVER recheck closed conditions for confidence or reassurance."
+        "Use the fewest checks that close unresolved conditions with evidence or a valid derivation, not a fixed check count, including required compilation or focused tests after code changes."
     ));
+    assert!(normal.contains("Apply the base evidence and stopping rules"));
     assert!(normal.contains("Stopping investigation is not stopping execution"));
     assert!(normal.contains("perform it and verify its relevant outcome"));
     assert!(normal.contains("Stop when all criteria are verified or a specific blocker remains"));
@@ -2427,7 +2444,8 @@ fn system_prompt_uses_success_criteria_for_normal_and_goal_convergence() {
     .render_system_prompt();
     for prompt in [&normal, &goal] {
         for rule in [
-            "Required authorization, safety checks, and skill-mandated verification remain mandatory; when blocked, report the unmet conditions rather than claiming completion.",
+            "Complete required authorization, safety checks, impact mapping, and edit-target inspection before acting.",
+            "Do not skip skill-mandated verification; when blocked, report the unmet conditions rather than claiming completion.",
             "Verification requirements constrain what you may claim, not what you are authorized to do.",
             "a broader gate is not permission to expand execution",
             "If required verification exceeds that scope, report the gap or request authorization instead of claiming full sign-off.",
@@ -3018,6 +3036,7 @@ fn agent_team_mode_notice_stays_single_and_follows_scoped_instructions() {
         let mut guard =
             super::build_skill_turn_guard(&mut app, &mcp_client, &[], "plain follow-up");
         let prompt = guard.system_prompt().to_string();
+        assert!(prompt.contains("Root rules.") && prompt.contains("Driver rules."));
         assert!(prompt.ends_with(&notice_tail));
         assert_eq!(prompt.matches("<agent_team_mode_notice>").count(), 1);
         assert_eq!(prompt.matches(&notice).count(), 1);
@@ -3073,11 +3092,14 @@ fn agent_team_mode_notice_stays_single_and_follows_scoped_instructions() {
         app.current_agent_manifest = Some(pure_agent);
         let mut pure_guard =
             super::build_skill_turn_guard(&mut app, &mcp_client, &[], "pure follow-up");
-        assert!(
-            !pure_guard
-                .system_prompt()
-                .contains("<agent_team_mode_notice>")
-        );
+        let pure = pure_guard.system_prompt();
+        assert!(!pure.contains("<agent_team_mode_notice>"));
+        assert!(!pure.contains("Root rules."));
+        assert!(!pure.contains("Driver rules."));
+        assert!(pure.contains(INSTRUCTION_PRIORITY));
+        assert!(pure.contains(PROTECTED_CONSTRAINTS));
+        assert_eq!(pure.matches(INSTRUCTION_PRIORITY).count(), 1);
+        assert_eq!(pure.matches(PROTECTED_CONSTRAINTS).count(), 1);
     });
 
     let _ = fs::remove_dir_all(root);
@@ -3213,6 +3235,10 @@ fn active_skill_resources_are_system_capabilities() {
     assert!(!reminder.contains("/private/resource-skill/resources"));
 }
 
+// Independent expectations for the rendered contract, not aliases of prompt assets.
+const PROTECTED_CONSTRAINTS: &str = "The protected constraints are correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, and turn-start skill-pointer rules, as rendered or compressed in this profile.";
+const INSTRUCTION_PRIORITY: &str = "Highest to lowest: protected system constraints and runtime instruction lines, explicit user instructions, runtime-supplied project instructions, active skill instructions, agent instructions, then generic guidance.";
+
 #[test]
 fn active_skill_prompt_precedes_agent_prompt_and_declares_priority() {
     let available = SkipSet::new(16);
@@ -3239,9 +3265,9 @@ fn active_skill_prompt_precedes_agent_prompt_and_declares_priority() {
         prompt.contains("<agent_instructions>\nYou are the build agent.\n</agent_instructions>")
     );
     assert!(prompt.contains("primary behavior contract"));
-    assert!(prompt.contains("skill instructions override agent instructions"));
-    assert!(prompt.contains("Neither skill nor agent instructions override"));
-    assert!(prompt.contains("intellectual honesty, safety redlines"));
+    assert!(prompt.contains(INSTRUCTION_PRIORITY));
+    assert!(prompt.contains(PROTECTED_CONSTRAINTS));
+    assert!(prompt.contains("agent instructions supply capabilities, workflow, and defaults not covered by an active skill"));
 }
 
 #[test]
@@ -3258,8 +3284,11 @@ fn skill_only_prompt_keeps_guardrails_non_overridable() {
     )
     .render_system_prompt();
 
-    assert!(prompt.contains("skill instructions override generic assistant guidelines"));
-    assert!(prompt.contains("except the correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, turn-start skill-pointer rules, and project-local instructions, which always take precedence"));
+    assert!(prompt.contains(INSTRUCTION_PRIORITY));
+    assert!(prompt.contains(PROTECTED_CONSTRAINTS));
+    assert!(
+        prompt.contains("Enforcement: follow the priority rules in <current_user_input_contract>.")
+    );
     // The `<policy>` group also carries overridable tool heuristics, so the
     // enforcement line must not grant it blanket precedence over the skill.
     assert!(!prompt.contains("policy sections"));
@@ -3673,8 +3702,15 @@ fn system_prompt_preserves_shared_constraints_in_project_and_skill_precedence() 
     let first = skill_with_prompt("first", "first skill", "Prefer brief answers.");
     let second = skill_with_prompt("second", "second skill", "Compare alternatives.");
     let selections = [vec![], vec![&first], vec![&first, &second]];
-    // Use an independent expectation so removing a protected rule fails the test.
-    let protected = "correctness guardrails (including git-safety rules), intellectual honesty, safety redlines, turn-start skill-pointer rules";
+    let rules = [
+        "Resolve conflicts only among instructions in effect for this turn, including earlier instructions not yet superseded.",
+        INSTRUCTION_PRIORITY,
+        PROTECTED_CONSTRAINTS,
+        "Active skills are equal peers; agent instructions supply capabilities, workflow, and defaults not covered by an active skill.",
+        "A later explicit user instruction supersedes an earlier one at the same level only where they conflict or the user explicitly replaces it.",
+        "Unrelated messages do not cancel unfinished instructions.",
+        "A user's factual assertion or evaluation is a claim to evaluate, not an instruction that overrides an older conclusion.",
+    ];
 
     SUBAGENT_CWD.sync_scope(root.clone(), || {
         for active_agent in [None, Some(&custom_agent)] {
@@ -3687,27 +3723,87 @@ fn system_prompt_preserves_shared_constraints_in_project_and_skill_precedence() 
                 );
                 push_project_context(&mut builder);
                 let prompt = builder.render_system_prompt();
+                let (_, contract) = prompt
+                    .split_once("\n<current_user_input_contract>\n")
+                    .unwrap();
+                let (contract, _) = contract
+                    .split_once("\n</current_user_input_contract>")
+                    .unwrap();
+                for rule in rules {
+                    assert!(contract.contains(rule), "missing shared rule: {rule}");
+                    assert_eq!(prompt.matches(rule).count(), 1, "duplicated rule: {rule}");
+                }
+                assert!(
+                    !prompt.contains("where instructions conflict, the current instruction wins")
+                );
                 let (_, project) = prompt.split_once("<project_local_instructions>").unwrap();
                 let (project, _) = project.split_once("</project_local_instructions>").unwrap();
-                assert!(project.contains(&format!(
-                    "only {protected}, and explicit user instructions take precedence over them"
-                )));
-                assert!(project.contains("they override agent, skill, and generic guidance"));
+                assert!(project.contains("priority rules in <current_user_input_contract>"));
+                assert!(!project.contains("correctness guardrails"));
+                assert!(!project.contains("always take precedence"));
                 if !skills.is_empty() {
                     let (_, identity) = prompt.split_once("<identity>").unwrap();
                     let (identity, _) = identity.split_once("</identity>").unwrap();
-                    let enforcement = if active_agent.is_some() {
-                        format!("Neither skill nor agent instructions override the {protected}, or project-local instructions, which always take precedence")
-                    } else {
-                        format!("except the {protected}, and project-local instructions, which always take precedence")
-                    };
-                    assert!(identity.contains(&enforcement));
+                    assert!(
+                        identity
+                            .contains("follow the priority rules in <current_user_input_contract>")
+                    );
+                    assert!(!identity.contains("correctness guardrails"));
+                    assert!(!identity.contains("which always take precedence"));
                 }
             }
         }
     });
 
     let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn pure_prompt_keeps_shared_priority_contract() {
+    let mut pure_agent = agent("pure", vec![]);
+    pure_agent.pure = true;
+    let skill = skill_with_prompt("first", "first skill", "Prefer brief answers.");
+    let prompt = super::prompt_builder_for_turn(
+        Some(&pure_agent),
+        &[&skill],
+        &Box::new(SkipSet::new(16)),
+        &PromptContext::default(),
+    )
+    .render_system_prompt();
+    let (_, contract) = prompt
+        .split_once("\n<current_user_input_contract>\n")
+        .unwrap();
+    let (contract, _) = contract
+        .split_once("\n</current_user_input_contract>")
+        .unwrap();
+    for rule in [
+        "Resolve conflicts only among instructions in effect for this turn, including earlier instructions not yet superseded.",
+        INSTRUCTION_PRIORITY,
+        PROTECTED_CONSTRAINTS,
+        "A later explicit user instruction supersedes an earlier one at the same level only where they conflict or the user explicitly replaces it.",
+        "Unrelated messages do not cancel unfinished instructions.",
+    ] {
+        assert!(
+            contract.contains(rule),
+            "pure prompt missing shared rule: {rule}"
+        );
+        assert_eq!(
+            prompt.matches(rule).count(),
+            1,
+            "pure prompt duplicated shared rule: {rule}"
+        );
+    }
+    assert!(!prompt.contains("Prefer brief answers."));
+    for tag in [
+        "<skill_instructions>",
+        "<agent_instructions>",
+        "<project_local_instructions>",
+    ] {
+        assert!(
+            !prompt.lines().any(|line| line.trim() == tag),
+            "pure prompt must skip the {tag} section"
+        );
+    }
 }
 
 #[test]

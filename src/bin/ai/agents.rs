@@ -230,9 +230,10 @@ pub(super) struct AgentManifest {
     #[serde(default = "default_auto_select")]
     pub(super) auto_select: bool,
     /// Whether this agent replaces the full prompt stack with its own minimal
-    /// baseline. A pure agent renders only its prompt body plus the runtime
-    /// environment: no skills, tool catalogs, project instructions, or
-    /// lifecycle guidance. The prompt body must therefore stay self-contained.
+    /// baseline. A pure agent renders its authored baseline, the runtime
+    /// environment, and the shared current-user-input contract: no skills, tool
+    /// catalogs, project instructions, or lifecycle guidance. The authored
+    /// baseline must therefore stay self-contained.
     #[serde(default)]
     pub(super) pure: bool,
     #[serde(default)]

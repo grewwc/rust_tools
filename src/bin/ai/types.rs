@@ -672,10 +672,12 @@ pub(super) struct StreamResult {
     /// retry policy keeps such productive long attempts on the automatic retry ladder
     /// instead of treating them as prompt failures.
     pub(super) had_meaningful_progress: bool,
-    /// The provider declared the response incomplete (for example, a Responses
-    /// `incomplete` event without a named reason). Such a response is not a
-    /// completed generation even when `truncated_by_length` and `stream_error`
-    /// stay false, so the malformed-tool-call retry path must not treat it as one.
+    /// The response was incomplete: the provider declared a stop (for example,
+    /// a Responses `incomplete` event without a named reason), or terminal
+    /// output reconciliation found omitted streamed calls. Such a response is
+    /// not a completed generation even when `truncated_by_length` and
+    /// `stream_error` stay false, so the malformed-tool-call retry path must
+    /// not treat it as one.
     pub(super) response_incomplete: bool,
     /// Tool-call assembly dropped at least one call because its arguments were
     /// not valid JSON. The response itself completed (`finish_reason` is

@@ -267,21 +267,38 @@ fn short_prompt_keeps_every_declared_output_budget() {
         32_768
     );
 
-    // Registry coverage: every entry declaring an output cap must keep a window
-    // large enough that the short "hi" prompt preserves its full budget —
-    // iterating the registry (instead of naming keys) keeps this true after
-    // registry renames.
+    // Registry coverage: every declared cap must fit within its window. When
+    // the window is larger, the short "hi" prompt must preserve the full budget.
+    // Equality intentionally leaves no prompt reserve, so its request cap is
+    // clamped below the declared maximum instead. Iterating the registry keeps
+    // these properties independent of model renames.
     let mut checked = 0;
     for def in crate::ai::model_names::all() {
         let Some(model_max) = models::max_output_tokens(&def.key) else {
             continue;
         };
+        let output = model_max as usize;
         let window = models::context_window_tokens(&def.key);
         assert!(
-            window >= model_max as usize + CONTEXT_WINDOW_SAFETY_MARGIN_TOKENS + est,
-            "{}: window {window} must cover max_output {model_max} + margin + short prompt {est}",
+            window >= output,
+            "{}: window {window} must cover max_output {model_max}",
             def.key
         );
+        let clamped = clamp_with_estimated_prompt_from_parts(window, est, model_max);
+        if window > output {
+            assert!(
+                window >= output + CONTEXT_WINDOW_SAFETY_MARGIN_TOKENS + est,
+                "{}: window {window} must cover max_output {model_max} + margin + short prompt {est}",
+                def.key
+            );
+            assert_eq!(clamped, model_max, "{}: short prompt", def.key);
+        } else {
+            assert!(
+                clamped < model_max,
+                "{}: an output cap equal to the window must yield prompt room",
+                def.key
+            );
+        }
         checked += 1;
     }
     assert!(checked > 0, "registry must declare at least one output cap");

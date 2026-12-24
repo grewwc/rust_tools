@@ -176,8 +176,8 @@ pub struct ModelDef {
     /// `clamp_with_estimated_prompt`): when unset, a conservative per-tier
     /// fallback applies (flagship 256k / strong 200k / standard 128k / basic
     /// 100k), which over-compresses history and squeezes the output cap on
-    /// large-context tasks. When declaring either output cap, also declare a
-    /// context window strictly larger than the cap.
+    /// large-context tasks. An explicitly declared context window must be at
+    /// least as large as either output cap.
     #[serde(
         default,
         alias = "context_window",
@@ -191,9 +191,10 @@ pub struct ModelDef {
     /// Many OpenAI-compatible providers apply a conservative completion cap when the client does not specify one,
     /// truncating large `write_file` payloads / long documents mid-generation. Declaring a value close to the
     /// model's real limit mitigates truncation; an omitted budget leaves ordinary requests uncapped by the client.
-    /// Must stay strictly below `context_window_tokens`: declare both together,
-    /// otherwise the prompt clamp squeezes the cap to the 1024 floor on long
-    /// tasks and every response truncates.
+    /// When both are declared, this must not exceed `context_window_tokens`.
+    /// Equality leaves no separate prompt reserve, so the request clamp reduces
+    /// the cap to what fits; on long tasks it can reach the 1024 floor and every
+    /// response truncates.
     #[serde(
         default,
         alias = "max_tokens",
@@ -602,7 +603,7 @@ impl ModelDef {
 }
 
 /// Reject unusable declared values before publishing a registry snapshot.
-/// Empty keys, zero limits, and output caps at or above an explicitly declared
+/// Empty keys, zero limits, and output caps strictly above an explicitly declared
 /// context window are errors; suspicious values only produce warnings.
 fn validate_model_def(model: &ModelDef, path: &Path) -> Result<(), String> {
     if model.key.trim().is_empty() {
@@ -651,7 +652,7 @@ fn validate_model_def(model: &ModelDef, path: &Path) -> Result<(), String> {
             && out as usize > window
         {
             return Err(format!(
-                "model '{}' declares {field} {out} >= context window {window}; declare a window strictly larger than the cap",
+                "model '{}' declares {field} {out} above context window {window}; declare a window at least as large as the cap",
                 model.key
             ));
         }

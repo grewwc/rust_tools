@@ -493,9 +493,10 @@ pub(super) struct StreamContentState {
     pub(super) responses_calls_seen: bool,
     pub(super) open_response_calls: rust_tools::commonw::FastSet<usize>,
     pub(super) response_layout: crate::ai::request_protocol::replay::OutputLayout,
-    /// The provider declared this response incomplete (`response.incomplete`, or a terminal event
-    /// whose status is not `completed`): the model was stopped, not finished, so partial visible
-    /// text is not an answer and the turn must stay retryable.
+    /// The response is incomplete because the provider declared a stop (`response.incomplete`,
+    /// or a terminal event whose status is not `completed`), or because its terminal output
+    /// snapshot omitted already-streamed calls. Partial visible text is not an answer and the
+    /// turn must stay retryable.
     pub(super) response_incomplete: bool,
     /// Server-assembled visible text carried by the terminal event (`response.completed`
     /// `output[]`; see `ParsedStreamPayload::ResponseTerminal::server_text`). Empty when
