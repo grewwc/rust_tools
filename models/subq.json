@@ -1,0 +1,18 @@
+{
+  "key": "subq-savant-1.5",
+  "name": "subq-savant-1.5",
+  "adapter": "opencode",
+  "request_protocol": "responses",
+  "quality_tier": "standard",
+  "is_vl": true,
+  "search_enabled": false,
+  "tools_default_enabled": true,
+  "enable_thinking": true,
+  "default_reasoning_effort": "max",
+  "supported_reasoning_efforts": ["low", "high", "max"],
+  "reasoning_encrypted_replay": true,
+  "subagent_priority": 80,
+  "context_window_tokens": 4194304,
+  "max_output_tokens": 4194304,
+  "endpoint": "https://opencode.ai/inference/go/openai/v1/responses"
+}

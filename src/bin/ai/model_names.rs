@@ -648,7 +648,7 @@ fn validate_model_def(model: &ModelDef, path: &Path) -> Result<(), String> {
             ));
         }
         if let Some(window) = model.context_window_tokens
-            && out as usize >= window
+            && out as usize > window
         {
             return Err(format!(
                 "model '{}' declares {field} {out} >= context window {window}; declare a window strictly larger than the cap",

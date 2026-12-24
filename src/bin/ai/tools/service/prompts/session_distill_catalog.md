@@ -4,6 +4,6 @@ unrelated: an independent scoped conclusion, not a paraphrase or a disagreement;
 same: exactly the same scoped conclusion (the caller reuses its canonical note);
 replace: explicit cited evidence supersedes the old conclusion;
 conflict: a related conclusion conflicts without sufficient replacement evidence.
-Existing knowledge is canonical for the project. Different wording or language
+Existing entries are the baseline for deduplication and comparison, not proof that their claims remain true. Different wording or language
 does not justify a new topic. Mere archive import order establishes no freshness.
 The original source will independently audit any accepted same/replace decision.

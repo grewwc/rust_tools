@@ -1,6 +1,6 @@
 ---
 name: pure
-description: Minimal system prompt agent. Renders only the core baseline (identity, honesty, tool evidence, safety, response style) plus the runtime environment. No skills, tool catalogs, or project context.
+description: Minimal system prompt agent. Renders only the core baseline (identity, honesty, tool evidence, safety, response style), the runtime environment, and the current-user-input contract. No skills, tool catalogs, or project context.
 mode: all
 color: info
 auto_select: false
