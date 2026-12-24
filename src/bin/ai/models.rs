@@ -448,12 +448,18 @@ pub(super) fn api_key_for_model(model: &str, global_fallback: &str) -> String {
     maybe_decrypt(global_fallback.trim())
 }
 
-pub(super) fn endpoint_supports_anonymous_auth(endpoint: &str) -> bool {
+/// `true` for loopback HTTP endpoints: local inference servers that serve
+/// every request from the same process and device.
+pub(super) fn endpoint_is_local(endpoint: &str) -> bool {
     let endpoint = endpoint.trim().to_ascii_lowercase();
     endpoint.starts_with("http://127.0.0.1")
         || endpoint.starts_with("http://localhost")
         || endpoint.starts_with("http://0.0.0.0")
         || endpoint.starts_with("http://[::1]")
+}
+
+pub(super) fn endpoint_supports_anonymous_auth(endpoint: &str) -> bool {
+    endpoint_is_local(endpoint)
 }
 
 pub(super) fn model_quality_tier(model: &str) -> ModelQualityTier {

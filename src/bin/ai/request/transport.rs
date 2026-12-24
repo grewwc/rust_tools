@@ -188,6 +188,17 @@ fn maybe_emit_responses_reasoning_replay_diagnostic(
     ));
 }
 
+/// Local endpoints always send once: a backup would hit the same local process
+/// and device, competing with the primary prefill instead of reaching an
+/// independent replica.
+fn hedged_max_sends_for_endpoint(max_sends: usize, endpoint: &str) -> usize {
+    if models::endpoint_is_local(endpoint) {
+        1
+    } else {
+        max_sends.max(1)
+    }
+}
+
 /// Hedged send with TPM preflight.
 ///
 /// The budget must be counted per actual physical send, not per logical request: when no hedged backup
@@ -206,7 +217,7 @@ async fn send_with_budgeted_hedged_backup(
 ) -> Result<Response, RequestError> {
     use futures_util::stream::{FuturesUnordered, StreamExt};
 
-    let max_sends = max_sends.max(1);
+    let max_sends = hedged_max_sends_for_endpoint(max_sends, endpoint);
     let hedge = Duration::from_secs(backup_after_secs);
     let mut in_flight = FuturesUnordered::new();
 
@@ -4771,6 +4782,32 @@ mod session_prompt_cache_key_tests {
                 "https://opencode.ai/inference/go/v1/responses"
             ),
             None
+        );
+    }
+}
+
+#[cfg(test)]
+mod hedged_backup_tests {
+    use super::hedged_max_sends_for_endpoint;
+
+    #[test]
+    fn local_endpoints_disable_hedged_backup() {
+        let local = [
+            "http://localhost:11434/v1/chat/completions",
+            "http://127.0.0.1:11434/v1/chat/completions",
+            "http://0.0.0.0:11434/v1/chat/completions",
+            "http://[::1]:11434/v1/chat/completions",
+        ];
+        for endpoint in local {
+            assert_eq!(hedged_max_sends_for_endpoint(3, endpoint), 1, "{endpoint}");
+        }
+        assert_eq!(
+            hedged_max_sends_for_endpoint(3, "https://api.example.com/v1/chat/completions"),
+            3
+        );
+        assert_eq!(
+            hedged_max_sends_for_endpoint(0, "https://api.example.com/v1/chat/completions"),
+            1
         );
     }
 }
