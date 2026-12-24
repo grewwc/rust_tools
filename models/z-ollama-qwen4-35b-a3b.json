@@ -1,0 +1,26 @@
+{
+  "key": "qwen4-35b-a3b",
+  "aliases": [
+    "qwen4",
+    "qwen4:35b-a3b"
+  ],
+  "name": "qwen4:35b-a3b",
+  "platform": "ollama",
+  "adapter": "compatible",
+  "endpoint": "http://localhost:11434/v1/chat/completions",
+  "quality_tier": "standard",
+  "is_vl": true,
+  "search_enabled": false,
+  "tools_default_enabled": true,
+  "enable_thinking": true,
+  "reasoning_effort_wire": "top_level",
+  "supported_reasoning_efforts": [
+    "low",
+    "high",
+    "xhigh"
+  ],
+  "default_reasoning_effort": "xhigh",
+  "context_window_tokens": 32768,
+  "max_output_tokens": 8192,
+  "_comment": "Local Ollama model qwen4:35b-a3b (Qwen4 MoE, 57.2B total / 3B active, nvfp4 MLX runner). Ollama /api/show declares vision + tools + thinking, with thinking values off/low/high/xhigh and default high; its OpenAI-compatible endpoint accepts top-level reasoning_effort (other tiers are accepted and clamped by the runner) and streams hidden reasoning as delta.reasoning. The model card reports a 1M context window, but /api/ps shows the Ollama runner loaded this model with context_length 32768, so the registry budgets for 32K. No api key: localhost endpoints use anonymous auth."
+}
