@@ -36,6 +36,7 @@ use serde_json::Value;
 use crate::ai::types::{McpServerConfig, McpTransportKind};
 
 use super::{
+    connection::RequestFailure,
     io::{tool_cancel_error, tool_cancel_requested},
     jsonrpc::{InboundJsonRpc, classify_inbound_value, unsupported_server_request_payload},
 };
@@ -142,7 +143,7 @@ impl HttpTransport {
         id: u64,
         body: &str,
         timeout_ms: u64,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RequestFailure> {
         match self.mode {
             HttpMode::Streamable => self.request_streamable(id, body, timeout_ms),
             HttpMode::LegacySse => self.request_legacy(id, body, timeout_ms),
@@ -152,7 +153,7 @@ impl HttpTransport {
     pub(in crate::ai) fn notify(&mut self, body: &str, timeout_ms: u64) -> Result<(), String> {
         let response = self
             .post(body, timeout_ms)
-            .map_err(|e| format!("MCP HTTP notification failed: {}", e))?;
+            .map_err(|failure| format!("MCP HTTP notification failed: {}", failure.message))?;
         self.capture_session_id(&response);
         ensure_success(response)
     }
@@ -186,28 +187,53 @@ impl HttpTransport {
         id: u64,
         body: &str,
         timeout_ms: u64,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RequestFailure> {
         let response = self.post(body, timeout_ms)?;
         self.capture_session_id(&response);
         if !response.status().is_success() {
-            return Err(http_error(response));
+            return Err(http_rejection(response));
         }
         if response.status() == reqwest::StatusCode::NO_CONTENT {
-            return Err("MCP HTTP server returned no response body".to_string());
+            // The POST was accepted; a missing body may hide an executed call.
+            return Err(RequestFailure {
+                message: "MCP HTTP server returned no response body".to_string(),
+                possibly_sent: true,
+            });
         }
 
-        if is_event_stream(&response) {
-            return self.await_streamable_sse(response, id, timeout_ms);
-        }
-
-        let text = response
-            .text()
-            .map_err(|e| format!("MCP HTTP response read failed: {}", e))?;
-        self.parse_json_response(&text, id, timeout_ms)
+        let result = if is_event_stream(&response) {
+            self.await_streamable_sse(response, id, timeout_ms)
+        } else {
+            response
+                .text()
+                .map_err(|e| format!("MCP HTTP response read failed: {}", e))
+                .and_then(|text| self.parse_json_response(&text, id, timeout_ms))
+        };
+        // The POST succeeded, so the server received the request; every later
+        // failure only proves the response was lost, not that it never ran.
+        result.map_err(|message| RequestFailure {
+            message,
+            possibly_sent: true,
+        })
     }
 
-    fn request_legacy(&mut self, id: u64, body: &str, timeout_ms: u64) -> Result<Value, String> {
+    fn request_legacy(
+        &mut self,
+        id: u64,
+        body: &str,
+        timeout_ms: u64,
+    ) -> Result<Value, RequestFailure> {
+        // A failed POST proves the request never reached the server. Once it
+        // is accepted, the wait loop below only proves the response was lost.
         self.post_no_wait(body, timeout_ms)?;
+        self.recv_legacy_response(id, timeout_ms)
+            .map_err(|message| RequestFailure {
+                message,
+                possibly_sent: true,
+            })
+    }
+
+    fn recv_legacy_response(&self, id: u64, timeout_ms: u64) -> Result<Value, String> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let rx = &self
             .legacy
@@ -356,22 +382,32 @@ impl HttpTransport {
         let body = serde_json::to_string(&payload)
             .map_err(|e| format!("Failed to serialize MCP server-request rejection: {}", e))?;
         self.post_no_wait(&body, timeout_ms)
-            .map_err(|e| format!("Failed to reject MCP server request: {}", e))
+            .map_err(|failure| format!("Failed to reject MCP server request: {}", failure.message))
     }
 
-    fn post(&self, body: &str, timeout_ms: u64) -> Result<Response, String> {
+    fn post(&self, body: &str, timeout_ms: u64) -> Result<Response, RequestFailure> {
         self.client
             .post(self.post_url.clone())
             .timeout(Duration::from_millis(timeout_ms))
             .headers(self.request_headers())
             .body(body.to_string())
             .send()
-            .map_err(|e| format!("MCP HTTP request failed: {}", e))
+            .map_err(|e| RequestFailure {
+                // A connect failure proves the request never reached the
+                // server; any other send failure may have followed a
+                // delivered request, so only connect errors are replay-safe.
+                message: format!("MCP HTTP request failed: {}", e),
+                possibly_sent: !e.is_connect(),
+            })
     }
 
-    fn post_no_wait(&self, body: &str, timeout_ms: u64) -> Result<(), String> {
+    fn post_no_wait(&self, body: &str, timeout_ms: u64) -> Result<(), RequestFailure> {
         let response = self.post(body, timeout_ms)?;
-        ensure_success(response)
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(http_rejection(response))
+        }
     }
 
     fn request_headers(&self) -> HeaderMap {
@@ -648,6 +684,18 @@ fn ensure_success(response: Response) -> Result<(), String> {
         Ok(())
     } else {
         Err(http_error(response))
+    }
+}
+
+/// A non-success HTTP status: a 4xx means the server rejected the request
+/// before processing it, so replaying cannot duplicate side effects. A 5xx may
+/// have executed the handler before failing, so it stays possibly sent.
+fn http_rejection(response: Response) -> RequestFailure {
+    let possibly_sent = response.status().is_server_error();
+    let message = http_error(response);
+    RequestFailure {
+        message,
+        possibly_sent,
     }
 }
 

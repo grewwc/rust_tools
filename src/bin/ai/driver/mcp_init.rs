@@ -591,7 +591,8 @@ fn initialize_server(
     });
 
     let id1 = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    send_request_to_conn(conn, id1, "initialize", Some(params))?;
+    send_request_to_conn(conn, id1, "initialize", Some(params))
+        .map_err(|failure| failure.message)?;
 
     // notifications/initialized is a notification (no id, no response
     // expected) and cannot be sent as a request.
@@ -607,11 +608,11 @@ fn list_tools(
     let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let result = match send_request_to_conn(conn, id, "tools/list", None) {
         Ok(v) => v,
-        Err(err) => {
-            if is_method_not_found(&err) {
+        Err(failure) => {
+            if is_method_not_found(&failure.message) {
                 return Ok(Vec::new());
             }
-            return Err(err);
+            return Err(failure.message);
         }
     };
     let tools = result["tools"]
@@ -633,11 +634,11 @@ fn list_resources(
     let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let result = match send_request_to_conn(conn, id, "resources/list", None) {
         Ok(v) => v,
-        Err(err) => {
-            if is_method_not_found(&err) {
+        Err(failure) => {
+            if is_method_not_found(&failure.message) {
                 return Ok(Vec::new());
             }
-            return Err(err);
+            return Err(failure.message);
         }
     };
     let resources = result["resources"]
@@ -659,11 +660,11 @@ fn list_prompts(
     let id = next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let result = match send_request_to_conn(conn, id, "prompts/list", None) {
         Ok(v) => v,
-        Err(err) => {
-            if is_method_not_found(&err) {
+        Err(failure) => {
+            if is_method_not_found(&failure.message) {
                 return Ok(Vec::new());
             }
-            return Err(err);
+            return Err(failure.message);
         }
     };
     let prompts = result["prompts"]

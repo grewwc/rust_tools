@@ -2499,7 +2499,19 @@ mod tests {
                 "check the subject, time window, measurement scope, and artifact version"
             )
         );
-        assert!(prompt.contains("apply `A refuted premise invalidates its dependents`"));
+        for rule in [
+            "Reconcile corrections and conflicts",
+            "A refuted premise invalidates its dependents",
+        ] {
+            assert!(
+                prompt.contains(&format!("`{rule}`")),
+                "integrated critic no longer references: {rule}"
+            );
+            assert!(
+                base.contains(&format!("**{rule}.**")),
+                "integrated critic references missing guardrail rule: {rule}"
+            );
+        }
         // Simple, already-determined answers must not turn into a confirmation loop.
         assert!(prompt.contains("no confirmation question when the answer is already determined"));
     }

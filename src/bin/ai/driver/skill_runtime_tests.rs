@@ -1738,15 +1738,11 @@ fn system_prompt_requires_self_contained_comments() {
     let prompt = build_system_prompt(None, &[], &Box::new(available), &PromptContext::default())
         .render_system_prompt();
     assert!(prompt.contains("<correctness_guardrails>"));
-    assert!(prompt.contains("Write comments for a reader who only has the code"));
-    assert!(prompt.contains("Never reference a discussion-only shorthand or codename"));
-    assert!(prompt.contains("state what was decided and why"));
-    // Task artifacts (problem files, ticket/session ids, review comments) are
-    // not code context: a later reader cannot open them, so the comment must
-    // state the behavior or reason in terms the code itself defines.
-    assert!(prompt.contains("Never reference the task that produced the change"));
-    assert!(prompt.contains("problem/task description file"));
+    assert!(prompt.contains("Write code comments for a reader who only has the code"));
     assert!(prompt.contains("in terms the code itself defines"));
+    // Task artifacts (problem files, ticket/session ids, review comments) are
+    // not code context: a later reader cannot open them.
+    assert!(prompt.contains("never referencing the task, ticket, session, or review shorthand"));
 }
 
 #[test]

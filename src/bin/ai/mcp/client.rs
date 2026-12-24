@@ -8,16 +8,18 @@ use serde_json::{Value, json};
 
 use crate::ai::types::{FunctionDefinition, McpPrompt, McpResource, McpTool, ToolDefinition};
 
-use super::connection::McpServerConnection;
+use super::connection::{McpServerConnection, RequestFailure};
 
 /// Sends a JSON-RPC request to an MCP server connection. The transport owns
 /// request/response correlation, so stdio and HTTP share this entry point.
+/// The failure carries whether the request may have reached the server;
+/// callers that only propagate the message can discard that detail.
 pub(in crate::ai) fn send_request_to_conn(
     conn: &mut McpServerConnection,
     id: u64,
     method: &str,
     params: Option<Value>,
-) -> Result<Value, String> {
+) -> Result<Value, RequestFailure> {
     conn.request(id, method, params)
 }
 
@@ -28,6 +30,26 @@ pub(in crate::ai) fn send_notification_to_conn(
     params: Option<Value>,
 ) -> Result<(), String> {
     conn.notify(method, params)
+}
+
+/// Text content of a `tools/call` result: the first content block's text.
+fn tool_call_content(result: &Value) -> String {
+    result["content"]
+        .as_array()
+        .and_then(|arr| arr.first())
+        .and_then(|c| c["text"].as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Error for a tool call whose request may have reached the server but whose
+/// result was lost. The call is never replayed automatically: a retry could
+/// duplicate an external side effect (a sent message, a created ticket). The
+/// message tells the model to verify the external state before retrying.
+fn unknown_result_error(tool_name: &str, cause: &str) -> String {
+    format!(
+        "MCP tool call result unknown for '{tool_name}': {cause}. The request may have reached the server before the failure, so it was NOT retried automatically to avoid duplicating side effects; verify the external state before calling the tool again."
+    )
 }
 
 pub(in crate::ai) type SharedMcpClient = Arc<std::sync::Mutex<McpClient>>;
@@ -223,7 +245,7 @@ impl McpClient {
         params: Option<Value>,
     ) -> Result<Value, String> {
         let id = self.next_request_id();
-        send_request_to_conn(conn, id, method, params)
+        send_request_to_conn(conn, id, method, params).map_err(|failure| failure.message)
     }
 
     fn initialize_server(&self, conn: &mut McpServerConnection) -> Result<(), String> {
@@ -241,7 +263,8 @@ impl McpClient {
         });
 
         let id1 = self.next_request_id();
-        send_request_to_conn(conn, id1, "initialize", Some(params))?;
+        send_request_to_conn(conn, id1, "initialize", Some(params))
+            .map_err(|failure| failure.message)?;
         // notifications/initialized is a notification (no id, no response
         // expected); it must not be sent as a request.
         send_notification_to_conn(conn, "notifications/initialized", None)?;
@@ -335,72 +358,80 @@ impl McpClient {
         let params1 = json!({ "name": tool_name, "arguments": arguments.clone() });
         let first = send_request_to_conn(&mut conn, id1, "tools/call", Some(params1));
         match first {
-            Ok(result) => {
-                let content = result["content"]
-                    .as_array()
-                    .and_then(|arr| arr.first())
-                    .and_then(|c| c["text"].as_str())
-                    .unwrap_or("")
-                    .to_string();
-                return Ok(content);
-            }
-            Err(err) if Self::is_user_interrupt_error(&err) => {
-                let restart_res = self.restart_connection(&mut conn);
-                drop(conn);
-                if restart_res.is_ok() {
-                    // A restart re-runs tools/list; keep the routing/schema
-                    // cache in sync with the live tool set.
-                    self.rebuild_metadata_cache();
+            Ok(result) => return Ok(tool_call_content(&result)),
+            Err(failure) => {
+                let err = failure.message;
+                if Self::is_user_interrupt_error(&err) {
+                    let restart_res = self.restart_connection(&mut conn);
+                    drop(conn);
+                    if restart_res.is_ok() {
+                        // A restart re-runs tools/list; keep the routing/schema
+                        // cache in sync with the live tool set.
+                        self.rebuild_metadata_cache();
+                    }
+                    return match restart_res {
+                        Ok(()) => Err(format!(
+                            "MCP tool call canceled by user (Ctrl+C): {}",
+                            tool_name
+                        )),
+                        Err(restart_err) => Err(format!(
+                            "MCP tool call canceled by user (Ctrl+C): {} | restart failed: {}",
+                            tool_name, restart_err
+                        )),
+                    };
                 }
-                return match restart_res {
-                    Ok(()) => Err(format!(
-                        "MCP tool call canceled by user (Ctrl+C): {}",
-                        tool_name
-                    )),
-                    Err(restart_err) => Err(format!(
-                        "MCP tool call canceled by user (Ctrl+C): {} | restart failed: {}",
-                        tool_name, restart_err
-                    )),
-                };
-            }
-            Err(err) if Self::is_transport_error(&err) || Self::is_protocol_desync_error(&err) => {
-                // Try restart once and retry
+                if !Self::is_transport_error(&err) && !Self::is_protocol_desync_error(&err) {
+                    return Err(err);
+                }
+                // Reconnect unconditionally, but replay only when the failure
+                // proves the request never reached the server. A timeout or a
+                // dead stream after the write only proves the response was
+                // lost: the server may have executed the call, and replaying
+                // could duplicate its side effects.
                 let restart_res = self.restart_connection(&mut conn);
                 drop(conn);
                 if restart_res.is_ok() {
                     self.rebuild_metadata_cache();
                 }
                 match restart_res {
+                    Ok(()) if failure.possibly_sent => Err(unknown_result_error(tool_name, &err)),
                     Ok(()) => {
                         let mut conn2 = conn_cell
                             .lock()
                             .map_err(|_| format!("Server connection poisoned: {}", server_name))?;
                         let id2 = self.next_request_id();
                         let params2 = json!({ "name": tool_name, "arguments": arguments.clone() });
-                        let result =
-                            send_request_to_conn(&mut conn2, id2, "tools/call", Some(params2))?;
-                        let content = result["content"]
-                            .as_array()
-                            .and_then(|arr| arr.first())
-                            .and_then(|c| c["text"].as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        return Ok(content);
+                        match send_request_to_conn(&mut conn2, id2, "tools/call", Some(params2)) {
+                            Ok(result) => Ok(tool_call_content(&result)),
+                            // The replay itself may have executed; report the
+                            // same unknown-result contract instead of a bare
+                            // timeout the model would simply retry.
+                            Err(retry) if retry.possibly_sent => {
+                                Err(unknown_result_error(tool_name, &retry.message))
+                            }
+                            Err(retry) => Err(retry.message),
+                        }
                     }
                     Err(restart_err) => {
+                        if failure.possibly_sent {
+                            return Err(format!(
+                                "{} | restart failed: {}",
+                                unknown_result_error(tool_name, &err),
+                                restart_err
+                            ));
+                        }
                         let kind = if Self::is_protocol_desync_error(&err) {
                             "Protocol desync"
                         } else {
                             "Transport error"
                         };
-                        return Err(format!(
+                        Err(format!(
                             "{}: {} | restart failed: {}",
                             kind, err, restart_err
-                        ));
+                        ))
                     }
                 }
             }
-            Err(err) => return Err(err),
         }
     }
 
@@ -540,5 +571,84 @@ mod tests {
         assert_eq!(snapshot[0].function.name, "mcp_beta_lookup");
         assert!(client.cached_tool_definitions_arc().is_empty());
         assert!(client.get_all_tools().is_empty());
+    }
+
+    /// Regression: a `tools/call` whose response is lost (the fake server
+    /// stalls past the request timeout) must not be replayed after the
+    /// reconnect, because the server may already have executed its side
+    /// effect. The fake server logs every `tools/call` it receives; after the
+    /// call returns, the log must hold exactly one entry.
+    #[cfg(unix)]
+    #[test]
+    fn call_tool_reports_unknown_result_instead_of_replaying() {
+        use crate::ai::types::{McpServerConfig, McpTransportKind};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let log_path = std::env::temp_dir().join(format!("mcp_replay_regression_{unique}.log"));
+        let script = r#"
+log="__LOG__"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"tools/call"'*)
+      printf 'call\n' >> "$log"
+      sleep 10
+      ;;
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"do_thing","inputSchema":{"type":"object"}}]}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let script = script.replace("__LOG__", log_path.to_str().unwrap());
+        let config = McpServerConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            env: Default::default(),
+            url: String::new(),
+            headers: Default::default(),
+            transport: Some(McpTransportKind::Stdio),
+            // Short enough that the fake server's stall reliably times out.
+            request_timeout_ms: 800,
+            disabled: false,
+        };
+
+        let mut client = McpClient::new();
+        let mut conn = McpServerConnection::connect("fake", &config).unwrap();
+        client.initialize_server(&mut conn).unwrap();
+        conn.tools = client.list_tools(&mut conn).unwrap();
+        assert_eq!(conn.tools.len(), 1);
+        client
+            .servers
+            .insert("fake".to_string(), Arc::new(Mutex::new(conn)));
+
+        let err = client
+            .call_tool("fake", "do_thing", json!({}))
+            .expect_err("an unknown-result error is expected; replay is forbidden");
+        assert!(
+            err.contains("result unknown"),
+            "expected the unknown-result contract, got: {err}"
+        );
+
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        let calls = log.lines().filter(|line| *line == "call").count();
+        assert_eq!(
+            calls, 1,
+            "the timed-out call was replayed after reconnect: {log}"
+        );
+        std::fs::remove_file(&log_path).ok();
     }
 }

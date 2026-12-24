@@ -23,6 +23,20 @@ const STDERR_TAIL_LIMIT: usize = 16 * 1024;
 const STDERR_SNIPPET_LIMIT: usize = 400;
 const STDIO_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Outcome of a failed JSON-RPC request dispatch.
+///
+/// `possibly_sent` records whether the request may already have reached the
+/// server. A failure while writing or POSTing the request proves the call
+/// never left the client, so replaying cannot duplicate its side effects. A
+/// timeout, dead stream, or protocol desync after a successful write only
+/// proves the response was lost: the server may have executed the call.
+/// `McpClient::call_tool` uses this to separate reconnecting from replaying.
+#[derive(Debug)]
+pub(in crate::ai) struct RequestFailure {
+    pub(in crate::ai) message: String,
+    pub(in crate::ai) possibly_sent: bool,
+}
+
 /// A connected MCP server. Only one transport is active for the lifetime of a
 /// connection; restart replaces it while keeping the same `Arc<Mutex<...>>`
 /// identity used by the shared client.
@@ -88,22 +102,28 @@ impl McpServerConnection {
         id: u64,
         method: &str,
         params: Option<Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, RequestFailure> {
         let request = JsonRpcRequest {
             jsonrpc: "2.0".to_string(),
             id,
             method: method.to_string(),
             params,
         };
-        let request_str = serde_json::to_string(&request)
-            .map_err(|e| format!("Failed to serialize request: {}", e))?;
+        let request_str = serde_json::to_string(&request).map_err(|e| RequestFailure {
+            message: format!("Failed to serialize request: {}", e),
+            // Serialization fails before anything reaches the transport.
+            possibly_sent: false,
+        })?;
         let timeout_ms = self.request_timeout_ms;
 
         let result = match &mut self.transport {
             McpTransport::Stdio(stdio) => request_stdio(stdio, id, &request_str, timeout_ms),
             McpTransport::Http(http) => http.request(id, &request_str, timeout_ms),
         };
-        result.map_err(|e| self.decorate_transport_error(e))
+        result.map_err(|failure| RequestFailure {
+            message: self.decorate_transport_error(failure.message),
+            possibly_sent: failure.possibly_sent,
+        })
     }
 
     pub(in crate::ai) fn notify(
@@ -283,8 +303,25 @@ fn request_stdio(
     id: u64,
     request_str: &str,
     timeout_ms: u64,
+) -> Result<Value, RequestFailure> {
+    // A failed write proves the request never reached the server, so a retry
+    // cannot duplicate its side effects. Every failure after the write
+    // (timeout, dead stream, desync) only proves the response was lost.
+    stdio.write(request_str).map_err(|message| RequestFailure {
+        message,
+        possibly_sent: false,
+    })?;
+    await_stdio_response(stdio, id, timeout_ms).map_err(|message| RequestFailure {
+        message,
+        possibly_sent: true,
+    })
+}
+
+fn await_stdio_response(
+    stdio: &mut StdioTransport,
+    id: u64,
+    timeout_ms: u64,
 ) -> Result<Value, String> {
-    stdio.write(request_str)?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         let now = Instant::now();

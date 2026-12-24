@@ -1694,7 +1694,7 @@ fn build_system_prompt(
     if has_tool(available_tools, "save_skill") {
         let lines = vec![
             "Create or update skills with `save_skill` (use `dry_run` for a preview), not `write_file` or another direct file editor: save_skill renders the manifest, owns the package layout, and rejects reserved paths.".to_string(),
-            "Bundle scripts, examples, references, and archives through `resources`; use `from` to copy existing files or whole directories (binary-safe) instead of inlining large or non-UTF-8 content.".to_string(),
+            "Bundle scripts, examples, references, and archives through `resources`; use `from` for existing files/directories (binary-safe) instead of inlining large or non-UTF-8 content.".to_string(),
             "Set `executable: true` on inline scripts that must be runnable.".to_string(),
         ];
         push_tool_guidance_section(&mut b, ContextKind::Policy, "skill_authoring", lines);
@@ -1705,8 +1705,7 @@ fn build_system_prompt(
         // renders whenever a retrieval tool is available.
         let lines = vec![
             "If the user asks to remember or states a durable preference/constraint, call `knowledge_save`.".to_string(),
-            "When saving a durable principle, preference, safety rule, or coding rule, choose a guideline category such as `common_sense`, `coding_guideline`, `preference`, `user_preference`, or `safety_rules`.".to_string(),
-            "Use `user_memory` / `project_info` / `architecture` / `decision_log` for factual knowledge.".to_string(),
+            "When saving a durable principle, preference, safety rule, or coding rule, choose a guideline category such as `common_sense`, `coding_guideline`, `preference`, `user_preference`, or `safety_rules`; use `user_memory` / `project_info` / `architecture` / `decision_log` for factual knowledge.".to_string(),
             "Save each distinct durable fact at most once per turn. Do not save temporary work notes, raw tool output, or speculative conclusions as global knowledge.".to_string(),
         ];
         push_tool_guidance_section(&mut b, ContextKind::Policy, "knowledge_save", lines);
@@ -1726,7 +1725,7 @@ fn build_system_prompt(
         if has_tool(available_tools, "plan") && has_tool(available_tools, "task_spawn") {
             // The convergence section owns when to plan; this section only connects
             // plan fields to the async delegation guidance and plan-time footer.
-            lines.push("When planning, decide delegation per the async_subagent_orchestration guidance below. A delegated step runs in a subagent with a clean, focused context and the parent reviews its result; `parallelizable: true` means no dependency on earlier steps (run those concurrently via `task_spawn`); delegated steps without it run one at a time via `task_spawn` followed by `task_wait`.".to_string());
+            lines.push("When planning, decide delegation per the async_subagent_orchestration guidance below. `parallelizable: true` means no dependency on earlier steps (run those concurrently via `task_spawn`); delegated steps without it run one at a time via `task_spawn` followed by `task_wait`.".to_string());
         }
         if has_tool(available_tools, "spawn_process") {
             lines.push(
@@ -1771,9 +1770,9 @@ fn build_system_prompt(
             if !dedupe_agent_team_base {
                 lines.push(BASE_TASK_SPAWN_GUIDANCE.to_string());
             }
-            lines.push("When no active skill requires delegation, qualify a subtask when it has a distinct, bounded goal and its expected latency or context-isolation benefit outweighs handoff overhead — a serial step qualifies too when it keeps substantial intermediate reads, searches, logs, or experiments out of the parent context while returning a concise result; parallel branches are not required.".to_string());
+            lines.push("When no active skill requires delegation, qualify a subtask when it has a distinct, bounded goal and its expected latency or context-isolation benefit outweighs handoff overhead; a serial step qualifies when it keeps substantial intermediate reads, searches, logs, or experiments out of the parent context and returns a concise result; parallel branches are not required.".to_string());
             lines.push("Keep pre-division shared discovery sequential; never run dependent steps concurrently, do not delegate merely to create parallelism, and keep work in the parent when net benefit is marginal or uncertain — unless an active skill requires delegation.".to_string());
-            lines.push("Prefer delegating broad read-only discovery, cross-module caller or consumer mapping, noisy log or dependency research, and independent adversarial verification. Keep final decisions and end-to-end synthesis in the parent; when an active skill requires delegation, hand a tightly coupled edit to exactly one worker instead of doing it in the parent. Iteration limits, tool failures, and recovery steps are not delegation benefits.".to_string());
+            lines.push("Prefer delegating broad read-only discovery, cross-module caller or consumer mapping, noisy log or dependency research, and independent adversarial verification. Keep final decisions and end-to-end synthesis in the parent; when an active skill requires delegation, hand a tightly coupled edit to exactly one worker instead of doing it in the parent.".to_string());
             if !dedupe_agent_team_base {
                 lines.push(BASE_SUBAGENT_RESULT_CONTRACT.to_string());
             }
@@ -1804,11 +1803,7 @@ fn build_system_prompt(
                     .to_string(),
             );
             lines.push(
-                "Reuse a successful knowledge search for the rest of the turn. Search again only after knowledge changes or when the query is materially different."
-                    .to_string(),
-            );
-            lines.push(
-                "Never fabricate memory: when retrieval returns nothing or insufficient evidence, state that plainly; do not present unretrieved details as remembered facts."
+                "Reuse a successful knowledge search for the rest of the turn; search again only after knowledge changes or when the query is materially different. Never fabricate memory: when retrieval returns nothing or insufficient evidence, state that plainly; do not present unretrieved details as remembered facts."
                     .to_string(),
             );
         }
@@ -1825,13 +1820,13 @@ fn build_system_prompt(
         // apply_patch.
         let mut lines = Vec::new();
         lines.push(
-            "To run a script, dump intermediate data, or write a test fixture, create it with `write_file(temp=true)` first, then run it with `execute_command`. Prefer this over inline `python -c '...'` whenever the code is more than a few lines or you need to inspect/edit the file.".to_string(),
+            "To run a script, dump intermediate data, or write a test fixture, create it with `write_file(temp=true)` first, then run it with `execute_command`; prefer this over inline `python -c '...'` for multi-line code or files you need to inspect/edit.".to_string(),
         );
         lines.push(
-            "Do NOT use `execute_command` to create temp files (e.g. `echo > /tmp/foo`, `python -c '...' > out.json`) — files created outside `write_file(temp=true)` will accumulate. `execute_command` may `rm` only inside the session temp directory. Allowed commands run directly against the real workspace, not a sandbox.".to_string(),
+            "Do NOT use `execute_command` to create temp files (`echo > /tmp/foo`, `python -c '...' > out.json`): files outside `write_file(temp=true)` accumulate. `execute_command` may `rm` only inside the session temp directory; allowed commands run directly against the real workspace, not a sandbox.".to_string(),
         );
         lines.push(
-            "Save content downloaded from the network in the session temp directory, not the current working directory. Reserve the destination with `write_file(temp=true)`, then pass the returned path to the downloader; use a project or user-selected path only when the user explicitly requests that destination.".to_string(),
+            "Save content downloaded from the network in the session temp directory, not the current working directory. Reserve the destination with `write_file(temp=true)`, then pass the returned path to the downloader; use a project or user-selected path only when explicitly requested.".to_string(),
         );
         if has_tool(available_tools, "apply_patch") {
             lines.push(
@@ -2719,7 +2714,7 @@ mod pure_prompt_tests {
     #[test]
     fn default_profile_prompt_bytes_are_unchanged() {
         // Update this golden value only for deliberate prompt changes.
-        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 189_992_559_700_800_382;
+        const DEFAULT_PROFILE_PROMPT_HASH: u64 = 2_160_585_609_056_352_450;
         let prompt = render_turn(None, &[], &tools(FULL_TOOL_SET), &PromptContext::default());
         assert_eq!(
             stable_hash(without_environment_block(&prompt).as_bytes()),
@@ -2782,7 +2777,7 @@ mod agent_team_optimization_tests {
 
     fn assert_legacy_async_bytes(builder: &SystemPromptBuilder) {
         let section = async_section(builder);
-        assert_eq!(section.len(), 2262);
+        assert_eq!(section.len(), 2170);
         let hash = Sha256::digest(section.as_bytes())
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -2790,7 +2785,7 @@ mod agent_team_optimization_tests {
         // Captured from the authored section before adding prompt deduplication.
         assert_eq!(
             hash,
-            "097e32ccf71353ef98c47e515f7d998414deac8053cbcc47b95072968d176b7a"
+            "82a7b7935ef6c2bfbc3aec86adb69ee6bf6622ee07befafd1f21989e6c750378"
         );
     }
 
