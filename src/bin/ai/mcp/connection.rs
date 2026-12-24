@@ -26,11 +26,14 @@ const STDIO_PROTOCOL_VERSION: &str = "2024-11-05";
 /// Outcome of a failed JSON-RPC request dispatch.
 ///
 /// `possibly_sent` records whether the request may already have reached the
-/// server. A failure while writing or POSTing the request proves the call
-/// never left the client, so replaying cannot duplicate its side effects. A
-/// timeout, dead stream, or protocol desync after a successful write only
-/// proves the response was lost: the server may have executed the call.
-/// `McpClient::call_tool` uses this to separate reconnecting from replaying.
+/// server may have executed the call. It is false only when the failure
+/// proves non-execution: serialization errors and HTTP connect failures never
+/// let the request leave the client, and an explicit HTTP rejection (4xx)
+/// shows the server declined to process it. A stdio write failure can deliver
+/// the request body before the failing write, and a timeout, dead stream, or
+/// protocol desync follows a delivered request, so all of those are possibly
+/// sent. `McpClient::call_tool` uses this to separate reconnecting from
+/// replaying.
 #[derive(Debug)]
 pub(in crate::ai) struct RequestFailure {
     pub(in crate::ai) message: String,
@@ -304,12 +307,14 @@ fn request_stdio(
     request_str: &str,
     timeout_ms: u64,
 ) -> Result<Value, RequestFailure> {
-    // A failed write proves the request never reached the server, so a retry
-    // cannot duplicate its side effects. Every failure after the write
-    // (timeout, dead stream, desync) only proves the response was lost.
+    // A failed write does not prove nothing was delivered: the request body
+    // and its framing newline are written separately, so the body can reach
+    // the pipe before the failing write. The client cannot prove the server
+    // never saw any part of the request, so write failures count as possibly
+    // sent and are never replayed automatically.
     stdio.write(request_str).map_err(|message| RequestFailure {
         message,
-        possibly_sent: false,
+        possibly_sent: true,
     })?;
     await_stdio_response(stdio, id, timeout_ms).map_err(|message| RequestFailure {
         message,

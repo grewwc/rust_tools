@@ -4475,6 +4475,81 @@ fn sync_merge(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<Git
     merge.run_sync(&mut command)
 }
 
+fn sync_merge_diverged(git: Git, directory: &Arc<File>, upstream_ref: &str) -> Result<GitOutput> {
+    let merge = git.limited(SYNC_FETCH_TIME_LIMIT);
+    let mut command = merge.network_command_in(directory);
+    for key in ["user.name", "user.email"] {
+        let mut query = merge.in_directory(directory);
+        query
+            .env_remove("GIT_CONFIG_NOSYSTEM")
+            .env_remove("GIT_CONFIG_GLOBAL");
+        let Ok(output) = merge.run(query.args(["config", "--get", key]), PROBE_LIMIT) else {
+            continue;
+        };
+        if output.code() == Some(0)
+            && let Some(value) = output.data.text().map(str::trim).filter(|value| !value.is_empty())
+        {
+            let setting = format!("{key}={value}");
+            command.args(["-c", setting.as_str()]);
+        }
+    }
+    // The shared sync configuration forces fast-forward-only merges. This
+    // invocation explicitly permits a merge commit for diverged branches.
+    command.args(["-c", "merge.ff=false", "merge", "--no-ff", upstream_ref]);
+    merge.run_sync(&mut command)
+}
+
+fn sync_abort_merge(
+    git: Git,
+    directory: &Arc<File>,
+    upstream_ref: &str,
+    head: &str,
+) -> Result<()> {
+    let abort = git.limited(SYNC_FETCH_TIME_LIMIT);
+    let mut command = abort.network_command_in(directory);
+    command.args(["merge", "--abort"]);
+    let aborted = abort.run_sync(&mut command).map_err(|error| {
+        Failure::SyncFailed(format!("merge abort could not run: {error:?}"))
+    })?;
+    if aborted.code() != Some(0) {
+        return Err(Failure::SyncFailed(sync_error("merge abort", &aborted)));
+    }
+    let restored = sync_head(git, directory).map_err(|_| {
+        Failure::SyncFailed("could not verify HEAD after merge abort".to_string())
+    })?;
+    if restored != head {
+        return Err(Failure::SyncFailed(
+            "merge abort did not restore the original HEAD".to_string(),
+        ));
+    }
+    let clean = sync_worktree_clean(git, directory, upstream_ref).map_err(|_| {
+        Failure::SyncFailed("could not verify the worktree after merge abort".to_string())
+    })?;
+    if !clean {
+        return Err(Failure::SyncFailed(
+            "merge abort left the worktree dirty".to_string(),
+        ));
+    }
+    let merge_head = git
+        .run(
+            git.in_directory(directory)
+                .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]),
+            PROBE_LIMIT,
+        )
+        .map_err(|_| {
+            Failure::SyncFailed("could not verify merge state after merge abort".to_string())
+        })?;
+    match merge_head.code() {
+        Some(1) => Ok(()),
+        Some(0) => Err(Failure::SyncFailed(
+            "merge abort left MERGE_HEAD behind".to_string(),
+        )),
+        _ => Err(Failure::SyncFailed(
+            "could not verify merge state after merge abort".to_string(),
+        )),
+    }
+}
+
 fn sync_push(git: Git, directory: &Arc<File>, target: &SyncTarget, oid: &str) -> Result<GitOutput> {
     let push = git.limited(SYNC_PUSH_TIME_LIMIT);
     let mut command = push.network_command_in(directory);
@@ -4620,19 +4695,31 @@ fn write_sync(
     } else {
         sync_counts(sync, &layout.root_directory, &target.upstream_ref)?
     };
-    if ahead > 0 && behind > 0 {
-        return Err(Failure::Diverged);
-    }
+    let diverged = ahead > 0 && behind > 0;
     let mut status = "up_to_date";
-    let mut head_after = head;
+    let mut head_after = head.clone();
     if behind > 0 {
         if !sync_worktree_clean(sync, &layout.root_directory, &target.upstream_ref)? {
             return Err(Failure::DirtyWorktree);
         }
         verify_scope()?;
-        let merged = sync_merge(sync, &layout.root_directory, &target.upstream_ref)?;
-        if merged.code() != Some(0) {
-            return Err(Failure::SyncFailed(sync_error("fast-forward", &merged)));
+        if diverged {
+            match sync_merge_diverged(sync, &layout.root_directory, &target.upstream_ref) {
+                Ok(merged) if merged.code() == Some(0) => {}
+                Ok(_) => {
+                    sync_abort_merge(sync, &layout.root_directory, &target.upstream_ref, &head)?;
+                    return Err(Failure::Diverged);
+                }
+                Err(error) => {
+                    sync_abort_merge(sync, &layout.root_directory, &target.upstream_ref, &head)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            let merged = sync_merge(sync, &layout.root_directory, &target.upstream_ref)?;
+            if merged.code() != Some(0) {
+                return Err(Failure::SyncFailed(sync_error("fast-forward", &merged)));
+            }
         }
         verify_scope()?;
         let after_merge = sync_target(sync, &layout.root_directory)?;
@@ -4641,7 +4728,13 @@ fn write_sync(
         }
         let (ahead_after, behind_after) =
             sync_counts(sync, &layout.root_directory, &target.upstream_ref)?;
-        if ahead_after != 0 || behind_after != 0 {
+        if diverged {
+            if ahead_after == 0 || behind_after != 0 {
+                return Err(Failure::SyncFailed(
+                    "merge did not integrate upstream".to_string(),
+                ));
+            }
+        } else if ahead_after != 0 || behind_after != 0 {
             return Err(Failure::SyncFailed(
                 "fast-forward did not reach upstream".to_string(),
             ));

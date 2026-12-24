@@ -384,10 +384,11 @@ impl McpClient {
                     return Err(err);
                 }
                 // Reconnect unconditionally, but replay only when the failure
-                // proves the request never reached the server. A timeout or a
-                // dead stream after the write only proves the response was
-                // lost: the server may have executed the call, and replaying
-                // could duplicate its side effects.
+                // proves the call never executed (`possibly_sent == false`:
+                // the request never left the client, or the server explicitly
+                // rejected it). A timeout, dead stream, or failed write may
+                // have delivered the request; replaying could duplicate its
+                // side effects.
                 let restart_res = self.restart_connection(&mut conn);
                 drop(conn);
                 if restart_res.is_ok() {
@@ -649,6 +650,108 @@ done
             calls, 1,
             "the timed-out call was replayed after reconnect: {log}"
         );
+        std::fs::remove_file(&log_path).ok();
+    }
+
+    /// Regression: a stdio write failure must not replay the call. The
+    /// request body and its framing newline are written separately, so a
+    /// failure can leave the server holding part of the request; the client
+    /// cannot prove nothing executed, so the unknown-result contract applies
+    /// even though the connection is restarted. The fake server closes its
+    /// stdin (flag mode) so the first write fails with EPIPE; after the
+    /// restart the call log must stay empty — no replayed `tools/call` may
+    /// arrive at the fresh server.
+    #[cfg(unix)]
+    #[test]
+    fn call_tool_does_not_replay_after_stdio_write_failure() {
+        use crate::ai::types::{McpServerConfig, McpTransportKind};
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("mcp_write_failure_{unique}"));
+        let flag_path = base.with_extension("flag");
+        let marker_path = base.with_extension("marker");
+        let log_path = base.with_extension("log");
+        let script = r#"
+if [ -f "__FLAG__" ]; then
+  exec 0<&-
+  touch "__MARKER__"
+  sleep 30
+  exit 0
+fi
+log="__LOG__"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"tools/call"'*)
+      printf 'call\n' >> "$log"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id"
+      ;;
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"do_thing","inputSchema":{"type":"object"}}]}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"Method not found"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let script = script
+            .replace("__FLAG__", flag_path.to_str().unwrap())
+            .replace("__MARKER__", marker_path.to_str().unwrap())
+            .replace("__LOG__", log_path.to_str().unwrap());
+        let config = McpServerConfig {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), script],
+            env: Default::default(),
+            url: String::new(),
+            headers: Default::default(),
+            transport: Some(McpTransportKind::Stdio),
+            request_timeout_ms: 2000,
+            disabled: false,
+        };
+
+        // Flag mode: the fake server closes its stdin and signals readiness,
+        // so the first tools/call write fails with EPIPE.
+        std::fs::write(&flag_path, b"").unwrap();
+        let mut client = McpClient::new();
+        let mut conn = McpServerConnection::connect("fake", &config).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !marker_path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the fake server never closed its stdin"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The restarted server must behave normally so the test observes the
+        // replay decision, not a broken restart.
+        std::fs::remove_file(&flag_path).unwrap();
+        client
+            .servers
+            .insert("fake".to_string(), Arc::new(Mutex::new(conn)));
+
+        let err = client
+            .call_tool("fake", "do_thing", json!({}))
+            .expect_err("a write failure must surface as an error; replay is forbidden");
+        assert!(
+            err.contains("result unknown"),
+            "expected the unknown-result contract, got: {err}"
+        );
+        assert!(
+            !log_path.exists(),
+            "the failed write was replayed after reconnect: {:?}",
+            std::fs::read_to_string(&log_path)
+        );
+        std::fs::remove_file(&flag_path).ok();
+        std::fs::remove_file(&marker_path).ok();
         std::fs::remove_file(&log_path).ok();
     }
 }

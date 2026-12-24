@@ -1,12 +1,12 @@
 {
   "name": "write_file",
-  "description": "Write content to a file, replacing its entire contents (no append/merge); returns the absolute path. Writable roots include the working directory (or configured roots) and the session/system temp dirs; temp=true writes under the per-session temp dir. Paths outside them are rejected with `Write blocked`. Sensitive paths/names such as `.ssh/`, `.aws/`, `.npmrc`, and `config.json` are rejected even with temp=true. A truncated preview is not a full file body; re-read current source.",
+  "description": "Overwrite a file (no append/merge) and return its absolute path. Writes outside allowed roots fail with `Write blocked`; sensitive paths/names such as `.ssh/`, `.aws/`, `.npmrc`, and `config.json` are rejected even with temp=true. Truncated output is incomplete; re-read the file before rewriting.",
   "parameters": {
     "type": "object",
     "properties": {
       "file_path": {
         "type": "string",
-        "description": "Absolute or working-directory-relative when temp=false; relative filename when temp=true (absolute paths rejected)."
+        "description": "temp=false: absolute or cwd-relative. temp=true: relative path with a filename; absolute paths are rejected and only the basename is kept."
       },
       "content": {
         "type": "string",
@@ -14,7 +14,7 @@
       },
       "temp": {
         "type": "boolean",
-        "description": "Write under the per-session temp directory for scratch/intermediate files (scripts, data dumps, fixtures); only the basename is kept; cleaned up when the session ends. (default: false)"
+        "description": "Scratch files in the session temp dir; cleaned up at session end (default: false). The returned absolute path works with read_file, apply_patch.patch_file, or commands. Do not reuse it verbatim for another temp=true write; pass a relative filename."
       }
     },
     "required": [

@@ -11,6 +11,27 @@ use serde_json::Value;
 
 use crate::ai::serve::{SessionCwd, SessionTitleOrigin, run_session_cd, server_info};
 
+struct HomeOverride(Option<std::ffi::OsString>);
+
+impl HomeOverride {
+    fn new(home: &Path) -> Self {
+        let previous = std::env::var_os("HOME");
+        // SAFETY: the caller holds ENV_LOCK while changing process-wide state.
+        unsafe { std::env::set_var("HOME", home) };
+        Self(previous)
+    }
+}
+
+impl Drop for HomeOverride {
+    fn drop(&mut self) {
+        // SAFETY: the caller holds ENV_LOCK until this guard is dropped.
+        match &self.0 {
+            Some(previous) => unsafe { std::env::set_var("HOME", previous) },
+            None => unsafe { std::env::remove_var("HOME") },
+        }
+    }
+}
+
 struct Fixture {
     scratch: Scratch,
     repo: PathBuf,
@@ -6004,8 +6025,10 @@ async fn changes_sync_repairs_a_missing_tracking_refspec() {
 }
 
 #[tokio::test]
-async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
+async fn changes_sync_rejects_no_upstream_and_dirty_worktree_and_merges_divergence() {
     let fixture = Fixture::new();
+    fixture.git(&["config", "user.name", "Test"]);
+    fixture.git(&["config", "user.email", "test@example.invalid"]);
     fixture.file("note.txt", "one\n");
     fixture.file("other.txt", "one\n");
     fixture.commit_named("initial");
@@ -6032,6 +6055,8 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
     Fixture::git_at(&peer, &[], &["add", "note.txt"]);
     Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
     Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
+    let upstream = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    let upstream = as_git_str(trimmed_line(&upstream)).unwrap().to_owned();
 
     fs::write(fixture.repo.join("other.txt"), "dirty\n").unwrap();
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
@@ -6042,10 +6067,129 @@ async fn changes_sync_rejects_no_upstream_dirty_worktree_and_divergence() {
     fs::write(fixture.repo.join("other.txt"), "local\n").unwrap();
     fixture.git(&["add", "other.txt"]);
     fixture.git(&["commit", "--quiet", "-m", "local"]);
+    let local = fixture.oid("HEAD");
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pushed", "{body}");
+    assert_eq!(body["ahead"], 0, "{body}");
+    assert_eq!(body["behind"], 0, "{body}");
+    let merged = fixture.oid("HEAD");
+    assert_ne!(merged, local);
+    assert_eq!(fixture.oid("HEAD^1"), local);
+    assert_eq!(fixture.oid("HEAD^2"), upstream);
+    assert_eq!(fixture.oid("refs/remotes/origin/main"), merged);
+    let remote_head = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    assert_eq!(trimmed_line(&remote_head), merged.as_bytes());
+}
+
+#[tokio::test]
+async fn changes_sync_merges_divergence_with_global_identity() {
+    let fixture = Fixture::new();
+    fixture.file("note.txt", "one\n");
+    fixture.file("other.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.session("one", fixture.repo.clone());
+    let remote = fixture.remote();
+    let peer = fixture.scratch.0.join("peer");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(peer.join("note.txt"), "peer\n").unwrap();
+    Fixture::git_at(&peer, &[], &["add", "note.txt"]);
+    Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
+    Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
+    let upstream = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    let upstream = as_git_str(trimmed_line(&upstream)).unwrap().to_owned();
+    fixture.file("other.txt", "local\n");
+    let local = fixture.commit_named("local");
+
+    // The repository has no local identity; only this fixture HOME supplies it.
+    let home = fixture.scratch.0.join("home");
+    fs::create_dir(&home).unwrap();
+    fs::write(
+        home.join(".gitconfig"),
+        "[user]\n\tname = Global Test\n\temail = global@example.invalid\n",
+    )
+    .unwrap();
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let _home = HomeOverride::new(&home);
+    let inventory = fixture.get("/sessions/one/changes", true).await.1;
+    let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pushed", "{body}");
+    assert_eq!(body["ahead"], 0, "{body}");
+    assert_eq!(body["behind"], 0, "{body}");
+    let merged = fixture.oid("HEAD");
+    assert_ne!(merged, local);
+    assert_eq!(fixture.oid("HEAD^1"), local);
+    assert_eq!(fixture.oid("HEAD^2"), upstream);
+    let identity = Fixture::git_at(
+        &fixture.repo,
+        &[],
+        &["show", "-s", "--format=%an <%ae>", "HEAD"],
+    );
+    assert_eq!(trimmed_line(&identity), b"Global Test <global@example.invalid>");
+    let remote_head = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    assert_eq!(trimmed_line(&remote_head), merged.as_bytes());
+}
+
+#[tokio::test]
+async fn changes_sync_aborts_conflicting_divergence_and_restores_repository() {
+    let fixture = Fixture::new();
+    fixture.git(&["config", "user.name", "Test"]);
+    fixture.git(&["config", "user.email", "test@example.invalid"]);
+    fixture.file("note.txt", "one\n");
+    fixture.commit_named("initial");
+    fixture.session("one", fixture.repo.clone());
+    let remote = fixture.remote();
+    let peer = fixture.scratch.0.join("peer");
+    Fixture::git_at(
+        &fixture.scratch.0,
+        &[("GIT_ALLOW_PROTOCOL", "file")],
+        &[
+            "clone",
+            "--quiet",
+            remote.to_str().unwrap(),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(peer.join("note.txt"), "peer\n").unwrap();
+    Fixture::git_at(&peer, &[], &["add", "note.txt"]);
+    Fixture::git_at(&peer, &[], &["commit", "--quiet", "-m", "peer"]);
+    Fixture::git_at(&peer, &[("GIT_ALLOW_PROTOCOL", "file")], &["push"]);
+    let upstream = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    let upstream = as_git_str(trimmed_line(&upstream)).unwrap().to_owned();
+
+    fixture.file("note.txt", "local\n");
+    let local = fixture.commit_named("local");
     let inventory = fixture.get("/sessions/one/changes", true).await.1;
     let (status, body) = fixture.sync(inventory["revision"].as_str().unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "diverged");
+    assert_eq!(fixture.oid("HEAD"), local);
+    assert!(Fixture::git_at(&fixture.repo, &[], &["status", "--porcelain=v1"]).is_empty());
+    assert_eq!(fs::read(fixture.repo.join("note.txt")).unwrap(), b"local\n");
+    let remote_head = Fixture::git_at(&remote, &[], &["rev-parse", "refs/heads/main"]);
+    assert_eq!(trimmed_line(&remote_head), upstream.as_bytes());
+    let git = Git {
+        deadline: Instant::now() + TIME_LIMIT,
+    };
+    let merge_head = crate::fork_guard::output(
+        git.command(&fixture.repo)
+            .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]),
+    )
+    .unwrap();
+    assert_eq!(merge_head.status.code(), Some(1));
 }
 
 #[tokio::test]
