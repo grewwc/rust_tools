@@ -1791,6 +1791,76 @@ async fn session_events_stream_reports_replay_user_message_id() {
     let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
 }
 
+#[tokio::test]
+async fn serve_proxy_backend_survives_replay_tail_and_log_eviction() {
+    use crate::ai::background::ServeLiveKind;
+
+    const HEADER: &str = "x-replay-proxy-backend";
+    let state = lifecycle_test_state();
+    let id = "proxy-replay";
+    let attach = |tail| {
+        stream_session_events(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.to_owned()),
+            Query(EventsQuery {
+                after: 0,
+                tail,
+                client: String::new(),
+            }),
+        )
+    };
+    seed_rewind_session(&state, id, &["user", "assistant"]);
+    let store = SessionStore::new(&state.history_file);
+    let mut metadata = history::ServeTurnMetadata::new(store, id.to_owned());
+    seed_rewind_session(&state, id, &["user"]);
+    let log = state.events.begin(id);
+    let (client, mut live) = mpsc::channel(8);
+    let tx = TurnEventSink::new(Arc::clone(&log), client);
+    assert!(!attach(None).await.headers().contains_key(HEADER));
+
+    let wire = [
+        test_frame(ServeLiveKind::ProxyBackend, b"unknown"),
+        test_frame(ServeLiveKind::ProxyBackend, b"traecli"),
+    ]
+    .concat();
+    let mut decoder = ServeFrameDecoder::default();
+    let events = decoder.push(&wire);
+    assert_eq!(events, [ServeLiveEvent::ProxyBackend(BackendId::TRAECLI)]);
+    for event in events {
+        forward_live_event(
+            event,
+            &AtomicBool::new(false),
+            &tx,
+            &TurnSendTiming::default(),
+            std::time::Instant::now(),
+            None,
+            Some(&mut metadata),
+        );
+    }
+    let live_event = live.try_recv().unwrap().unwrap();
+    assert_eq!(live_event.kind, "proxy_backend");
+    let payload: serde_json::Value = serde_json::from_str(&live_event.data).unwrap();
+    assert_eq!(payload["backend"], "traecli");
+    assert_eq!(payload["user_message"]["message_id"], 3);
+
+    tx.send(delta_event("recent".into()));
+    assert_eq!(attach(Some(1)).await.headers()[HEADER], "traecli");
+    tx.send(delta_event("x".repeat(types::MAX_EVENT_BYTES)));
+    tx.send(delta_event("tail".into()));
+    drop(tx);
+    let (backlog, _) = log.since(0);
+    assert_eq!(backlog.len(), 1);
+    assert_eq!(backlog[0].event, "delta");
+    assert_eq!(attach(None).await.headers()[HEADER], "traecli");
+
+    let next = state.events.begin(id);
+    next.publish("thinking_start", "");
+    next.finish();
+    assert!(!attach(None).await.headers().contains_key(HEADER));
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
 /// Reattach streams close with the turn stream's terminal marker so clients
 /// can distinguish completion from a dropped connection and avoid repeatedly
 /// rebuilding their progress view.
@@ -2010,6 +2080,54 @@ async fn confirm_reports_an_adopted_turn_as_remote_with_its_pid() {
     assert_eq!(view["turn"], 0);
     assert_eq!(view["remote"], "4242");
     assert_eq!(view["adopted"], true);
+}
+
+/// An SSE submission must leave an adopted child reachable by Stop.
+#[cfg(unix)]
+#[tokio::test]
+async fn adopted_turn_rejects_new_sse_and_preserves_stop_target() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut state = lifecycle_test_state();
+    let root = state.history_file.parent().unwrap().to_path_buf();
+    let path = root.join("active-turns.json");
+    state.active_turns_file = Some(path.clone());
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("5")
+        .spawn()
+        .expect("synthetic adopted child");
+    let pid = child.id();
+    let id = "adopted-session";
+    state.active_turns.lock().unwrap().insert(id.into(), pid);
+    state.adopted_turns.lock().unwrap().insert(id.into());
+    super::turn::persist_active_turn_map(Some(&path), &state.active_turns);
+
+    let req = serde_json::from_value(serde_json::json!({
+        "prompt": "new submission",
+        "title_seed": ""
+    }))
+    .unwrap();
+    let reply = super::post_turn_sse(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(id.into()),
+        Json(req),
+    )
+    .await
+    .into_response();
+    assert_eq!(reply.status(), StatusCode::CONFLICT);
+    assert_eq!(state.active_turns.lock().unwrap().get(id), Some(&pid));
+    assert_eq!(super::turn::load_active_turns(&path).get(id), Some(&pid));
+
+    let reply = super::post_interrupt(State(state), HeaderMap::new(), Path(id.into()))
+        .await
+        .into_response();
+    let body = axum::body::to_bytes(reply.into_body(), 1024).await.unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let status = child.wait().unwrap();
+    assert_eq!(reply["interrupted"], true);
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// The durable map is only a recovery hint: a pid is adopted only while it
@@ -2672,7 +2790,7 @@ async fn confirm_answer_reaches_the_child_stdin_once() {
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(
         echo.and_then(|handle| handle.join().ok()).as_deref(),
-        Some("yes\n")
+        Some("{\"id\":7,\"answer\":\"yes\"}\n")
     );
     // The question is gone, so a second tap (or a second device) is
     // refused rather than writing another line.
@@ -2820,9 +2938,8 @@ async fn input_answer_reaches_the_child_stdin_once() {
         .expect("body");
     let view: serde_json::Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(view["error"], "empty answer for an input question");
-    // A multi-line paste must be refused too: one answer is one stdin
-    // line, and leftover lines would be read as the next question's
-    // answer. The slot must stay pending afterwards.
+    // The input route still accepts single-line answers only. A rejected
+    // paste leaves the current question pending.
     state.confirms.lock().expect("confirms").insert(
         "sid".to_string(),
         Arc::new(std::sync::Mutex::new(super::ConfirmSlot {
@@ -2869,7 +2986,7 @@ async fn input_answer_reaches_the_child_stdin_once() {
     assert_eq!(view["pending"]["input"], true);
     assert_eq!(
         echo.and_then(|handle| handle.join().ok()).as_deref(),
-        Some("abc123\n")
+        Some("{\"id\":9,\"answer\":\"abc123\"}\n")
     );
     let _ = child.wait();
 }
@@ -2985,6 +3102,11 @@ async fn side_note_list_reports_pending_queue() {
     assert_eq!(notes[0]["from"], "user");
     assert_eq!(notes[0]["content"], "first note");
     assert_eq!(notes[1]["content"], "second note");
+    let ids = notes
+        .iter()
+        .map(|note| uuid::Uuid::parse_str(note["delivery_id"].as_str().unwrap()).unwrap())
+        .collect::<Vec<_>>();
+    assert_ne!(ids[0], ids[1]);
     // The read endpoint is a queue snapshot, not a consumer: draining is what
     // clears it for the next model request.
     let store = super::SessionStore::new(state.history_file.as_path());
@@ -2993,6 +3115,7 @@ async fn side_note_list_reports_pending_queue() {
         None,
     );
     assert_eq!(drained.len(), 2);
+    assert_eq!(drained[0].delivery_id.as_deref(), notes[0]["delivery_id"].as_str());
     let resp = super::get_side_notes(State(state), HeaderMap::new(), Path("fresh".to_string()))
         .await
         .into_response();
@@ -3284,6 +3407,296 @@ async fn delete_unknown_session_still_succeeds() {
     .await
     .into_response();
     assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn serve_proxy_pwd_responds_while_the_session_lock_is_held() {
+    use axum::{
+        Json,
+        body::to_bytes,
+        extract::{Path, State},
+        http::{HeaderMap, StatusCode},
+    };
+
+    let state = lifecycle_test_state();
+    let id = "cwd-read-during-turn";
+    let lock = super::session_lock(&state, id).await;
+    let _guard = lock.lock().await;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::post_session_cd(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.to_owned()),
+            Json(super::CdCommandRequest {
+                command: "/pwd".into(),
+            }),
+        ),
+    )
+    .await
+    .expect("read-only cwd command should finish while a turn owns the lock");
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        result["cwd"],
+        super::session_cwd(&state, id).display().to_string()
+    );
+}
+
+#[tokio::test]
+async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_native_context() {
+    use crate::ai::history::{
+        append_proxy_input, append_proxy_reply, build_context_history, proxy_side_note_message,
+    };
+    use axum::{
+        body::to_bytes,
+        extract::{Path, Query, State},
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+    };
+
+    let state = lifecycle_test_state();
+    let id = "proxy-transcript";
+    seed_rewind_session(&state, id, &["user", "assistant"]);
+    let store = super::SessionStore::new(&state.history_file);
+    let session_file = store.session_history_file(id);
+    let mut metadata = super::history::ServeTurnMetadata::new(store.clone(), id.into());
+    let mut live_metadata = metadata.clone();
+    assert!(metadata.proxy_transcript_events(None).is_empty());
+    assert!(metadata.proxy_done_event().is_none());
+    let prompt = "  raw @skills:review\nfollow-up  ";
+    let reply = "First paragraph.\n\nSecond paragraph.";
+    let note = "Follow-up @skills:raw\n检查第二段";
+    let note_reply = "Side-note reply.";
+    let activity = [
+        "[traecli] command: sample".to_owned(),
+        "[traecli] Failed — tool sample".to_owned(),
+    ];
+    let note_activity = ["[traecli] tool follow_up".to_owned()];
+    let input_id = append_proxy_input(&session_file, prompt.into()).unwrap();
+    append_proxy_reply(&session_file, None, reply.into(), &activity).unwrap();
+    append_proxy_reply(
+        &session_file,
+        Some(proxy_side_note_message(note.into(), "user")),
+        note_reply.into(),
+        &note_activity,
+    )
+    .unwrap();
+
+    let recovered = metadata.proxy_transcript_events(None);
+    assert_eq!(
+        recovered
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["replace", "proxy_side_note", "replace"]
+    );
+    let payload =
+        |event: &ServeSse| serde_json::from_str::<serde_json::Value>(&event.data).unwrap();
+    assert_eq!(payload(&recovered[0])["text"], reply);
+    assert_eq!(payload(&recovered[0])["proxy_input_message_id"], input_id);
+    assert_eq!(
+        payload(&recovered[0])["proxy_activity"],
+        serde_json::json!(activity)
+    );
+    assert_eq!(payload(&recovered[1])["content"], note);
+    assert_eq!(payload(&recovered[1])["proxy_side_note_from"], "user");
+    assert_eq!(payload(&recovered[2])["text"], note_reply);
+    assert_eq!(
+        payload(&recovered[2])["proxy_activity"],
+        serde_json::json!(note_activity)
+    );
+    let note_id = payload(&recovered[1])["message_id"].as_i64().unwrap();
+    assert_eq!(payload(&recovered[2])["proxy_input_message_id"], note_id);
+    let frames = ServeFrameDecoder::default().push(&test_frame(
+        background::ServeLiveKind::ProxySideNote,
+        note_id.to_string().as_bytes(),
+    ));
+    assert_eq!(frames, [ServeLiveEvent::ProxySideNote(note_id)]);
+    let (client, mut sse) = mpsc::channel(8);
+    let sink = TurnEventSink::new(Arc::new(SessionEventLog::default()), client);
+    for frame in frames {
+        forward_live_event(
+            frame,
+            &std::sync::atomic::AtomicBool::new(false),
+            &sink,
+            &TurnSendTiming::default(),
+            std::time::Instant::now(),
+            None,
+            Some(&mut live_metadata),
+        );
+    }
+    for expected in &recovered[..2] {
+        let frame = sse.try_recv().unwrap().unwrap();
+        assert_eq!((&frame.kind, &frame.data), (&expected.kind, &expected.data));
+    }
+    assert!(sse.try_recv().is_err());
+    let finished = live_metadata.proxy_transcript_events(None);
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].data, recovered[2].data);
+    let done = metadata.proxy_done_event().expect("committed final reply");
+    assert_eq!(done.kind, "done");
+    let completion = payload(&done);
+
+    for (query, start) in [
+        (serde_json::json!({}), 2),
+        (serde_json::json!({"limit": 4}), 0),
+    ] {
+        let response = super::read_history(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Query(serde_json::from_value(query).unwrap()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-history-total"], "6");
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let transcript: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            transcript[..start]
+                .iter()
+                .all(|row| row.get("proxy_activity").is_none())
+        );
+        let transcript = &transcript[start..];
+        assert_eq!(transcript[0]["role"], "user");
+        assert_eq!(transcript[0]["content"], prompt);
+        assert_eq!(
+            transcript[0]["message_id"],
+            completion["user_message"]["message_id"]
+        );
+        assert!(transcript[0].get("proxy_activity").is_none());
+        assert_eq!(transcript[1]["role"], "assistant");
+        assert_eq!(transcript[1]["content"], reply);
+        assert_eq!(transcript[1]["proxy_activity"], serde_json::json!(activity));
+        assert!(transcript[1]["reasoning_content"].is_null());
+        assert_eq!(transcript[2]["content"], note);
+        assert_eq!(transcript[2]["proxy_side_note_from"], "user");
+        assert_eq!(transcript[2]["message_id"], note_id);
+        assert!(transcript[2].get("proxy_activity").is_none());
+        assert_eq!(transcript[3]["message_id"], completion["message_id"]);
+        assert_eq!(
+            transcript[3]["proxy_activity"],
+            serde_json::json!(note_activity)
+        );
+    }
+
+    let context = build_context_history(0, &session_file, 0, 8, 0, None, None).unwrap();
+    assert_eq!(context.len(), 2);
+    assert_eq!(context[0].content, "user says hi");
+    assert_eq!(context[1].content, "assistant says hi");
+}
+
+#[test]
+fn serve_proxy_side_note_started_is_forwarded_without_a_transcript_row() {
+    let delivery_id = uuid::Uuid::new_v4().to_string();
+    let frames = ServeFrameDecoder::default().push(&test_frame(
+        background::ServeLiveKind::ProxySideNoteStarted,
+        delivery_id.as_bytes(),
+    ));
+    assert_eq!(frames, [ServeLiveEvent::ProxySideNoteStarted(delivery_id.clone())]);
+    let (client, mut sse) = mpsc::channel(2);
+    let sink = TurnEventSink::new(Arc::new(SessionEventLog::default()), client);
+    for frame in frames {
+        forward_live_event(
+            frame,
+            &std::sync::atomic::AtomicBool::new(false),
+            &sink,
+            &TurnSendTiming::default(),
+            std::time::Instant::now(),
+            None,
+            None,
+        );
+    }
+    let event = sse.try_recv().unwrap().unwrap();
+    assert_eq!(event.kind, "proxy_side_note_started");
+    let payload: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+    assert_eq!(payload, serde_json::json!({"delivery_id": delivery_id}));
+    assert!(sse.try_recv().is_err());
+}
+
+#[test]
+fn serve_proxy_activity_frames_preserve_ownership_in_sse_and_replay() {
+    let payload = serde_json::json!({
+        "text": "[traecli] tool read", "proxy_input_message_id": 17, "proxy_activity_index": 2,
+    });
+    let frames = ServeFrameDecoder::default().push(&test_frame(
+        background::ServeLiveKind::ProxyActivity,
+        payload.to_string().as_bytes(),
+    ));
+    let (client, mut sse) = mpsc::channel(8);
+    let log = Arc::new(SessionEventLog::default());
+    let sink = TurnEventSink::new(Arc::clone(&log), client);
+    for frame in frames {
+        forward_live_event(
+            frame,
+            &std::sync::atomic::AtomicBool::new(false),
+            &sink,
+            &TurnSendTiming::default(),
+            std::time::Instant::now(),
+            None,
+            None,
+        );
+    }
+    let event = sse.try_recv().unwrap().unwrap();
+    assert_eq!(event.kind, "command_output");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&event.data).unwrap(),
+        payload
+    );
+    assert_eq!(log.since(0).0[0].data, event.data);
+}
+
+#[test]
+fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
+    use crate::ai::history::{append_proxy_input, append_proxy_reply};
+
+    let state = lifecycle_test_state();
+    let store = SessionStore::new(&state.history_file);
+    for (id, text, activity) in [
+        (
+            "large-activity",
+            String::new(),
+            vec!["[traecli] tool read".to_owned(); 70_000],
+        ),
+        (
+            "large-prose",
+            "a".repeat(types::MAX_EVENT_BYTES - 8 * 1024),
+            vec!["[traecli] tool read".to_owned(); 1_024],
+        ),
+    ] {
+        seed_rewind_session(&state, id, &["user", "assistant"]);
+        let path = store.session_history_file(id);
+        let mut metadata = super::history::ServeTurnMetadata::new(store.clone(), id.into());
+        let input_id = append_proxy_input(&path, "question".into()).unwrap();
+        append_proxy_reply(&path, None, text.clone(), &activity).unwrap();
+        let events = metadata.proxy_transcript_events(None);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        let payload: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+        assert_eq!(payload["text"], text);
+        assert_eq!(payload["proxy_input_message_id"], input_id);
+        assert_eq!(payload["proxy_activity_in_history"], true);
+        assert!(payload.get("proxy_activity").is_none());
+        let done = metadata.proxy_done_event().unwrap();
+        let log = SessionEventLog::default();
+        log.publish(&event.kind, &event.data);
+        log.publish(&done.kind, &done.data);
+        let (rows, _) = log.since(0);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.event.as_str())
+                .collect::<Vec<_>>(),
+            ["replace", "done"]
+        );
+        assert_eq!(
+            store.read_stored_messages(id, input_id).unwrap()[0].proxy_activity,
+            activity
+        );
+    }
+    std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -4078,6 +4491,75 @@ async fn session_config_test_response(
 }
 
 #[tokio::test]
+async fn session_config_projects_valid_proxy_mode() {
+    use crate::ai::history::{SessionProxyTarget, SessionServeProxy};
+    use serde_json::json;
+
+    let state = lifecycle_test_state();
+    let id = "proxy-config";
+    let store = SessionStore::new(&state.history_file);
+    let read = || session_config_test_response(state.clone(), id, None);
+    let patch = |body| session_config_test_response(state.clone(), id, Some(body));
+    let (status, fresh) = read().await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(fresh.get("proxy").is_none());
+    let (status, forged) = patch(json!({"proxy": {"backend": "traecli", "model": "forged"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(forged.get("proxy").is_none());
+
+    let mut proxy = SessionServeProxy {
+        session_id: id.to_owned(),
+        cwd: session_cwd(&state, id),
+        thread_id: Some("private-thread".to_owned()),
+        thread_sandbox: Some("danger-full-access".into()),
+        target: SessionProxyTarget::Subagent,
+    };
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+    assert!(read().await.1.get("proxy").is_none());
+    let (status, configured) =
+        patch(json!({"subagents": {"action": "subagent", "backend": "traecli"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        configured["proxy"],
+        json!({"backend": "traecli", "model": null})
+    );
+    assert_eq!(read().await.1["proxy"], configured["proxy"]);
+
+    let (status, modeled) = patch(json!({
+        "subagents": {"action": "subagent", "backend": "traecli", "model": "worker-model"}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        modeled["proxy"],
+        json!({"backend": "traecli", "model": "worker-model"})
+    );
+
+    let (status, kernel) =
+        patch(json!({"subagents": {"action": "subagent", "backend": "kernel"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(kernel.get("proxy").is_none());
+    assert!(read().await.1.get("proxy").is_none());
+
+    proxy.target = SessionProxyTarget::Global {
+        backend: "traecli".to_owned(),
+        model: "direct-model".to_owned(),
+    };
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+    assert_eq!(
+        read().await.1["proxy"],
+        json!({"backend": "traecli", "model": "direct-model"})
+    );
+    proxy.cwd = proxy.cwd.join("different");
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+    assert!(read().await.1.get("proxy").is_none());
+
+    store.write_session_serve_proxy(id, None).unwrap();
+    assert!(read().await.1.get("proxy").is_none());
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[tokio::test]
 async fn session_config_subagents_use_reset_roundtrip() {
     let state = lifecycle_test_state();
     let store = super::SessionStore::new(&state.history_file);
@@ -4328,6 +4810,7 @@ fn merge_session_config_fills_absent_fields_only() {
         agent: None,
         reasoning_effort: None,
         skills: Vec::new(),
+        native_skill_prefix: false,
         add_dirs: Vec::new(),
     };
     super::merge_session_config(&mut overrides, &stored);
@@ -4357,6 +4840,7 @@ fn turn_args_keep_options_before_terminator_and_prompt_verbatim() {
         agent: Some("sharp".to_string()),
         reasoning_effort: Some("high".to_string()),
         skills: Vec::new(),
+        native_skill_prefix: false,
         add_dirs: Vec::new(),
     };
     let mut cmd = std::process::Command::new("a");
@@ -4403,6 +4887,76 @@ fn seed_rewind_session(state: &super::ServeState, id: &str, roles: &[&str]) {
         })
         .collect();
     append_history_messages(&path, &messages).expect("seed messages");
+}
+
+#[tokio::test]
+async fn serve_proxy_rewind_invalidates_only_a_thread_with_removed_proxy_messages() {
+    use crate::ai::history::{
+        SessionProxyTarget, SessionServeProxy, append_history_messages, append_proxy_reply,
+        proxy_transcript_message,
+    };
+
+    let state = lifecycle_test_state();
+    let id = "proxy-rewind";
+    seed_rewind_session(&state, id, &["user", "assistant"]);
+    let store = SessionStore::new(&state.history_file);
+    let path = store.session_history_file(id);
+    append_history_messages(
+        &path,
+        &[proxy_transcript_message("user", "relay this".into())],
+    )
+    .unwrap();
+    let activity = ["[traecli] command started".to_owned()];
+    append_proxy_reply(&path, None, "relayed answer".into(), &activity).unwrap();
+    seed_rewind_session(&state, id, &["user", "assistant"]);
+    let mut proxy = SessionServeProxy {
+        session_id: id.into(),
+        cwd: std::env::current_dir().unwrap(),
+        thread_id: Some("external-thread".into()),
+        thread_sandbox: Some("danger-full-access".into()),
+        target: SessionProxyTarget::Global {
+            backend: "traecli".into(),
+            model: "fixture".into(),
+        },
+    };
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+
+    let rewind = |message_index| {
+        super::rewind_history(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Json(super::RewindReq { message_index }),
+        )
+    };
+    let turn = aios_kernel::flock::TurnLease::acquire(&path, id).unwrap();
+    assert_eq!(
+        rewind(2).await.into_response().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(store.read_all_messages(id).unwrap().len(), 6);
+    drop(turn);
+
+    assert_eq!(rewind(4).await.into_response().status(), StatusCode::OK);
+    assert_eq!(
+        store.read_stored_messages(id, 0).unwrap()[3].proxy_activity,
+        activity
+    );
+    assert_eq!(
+        store.read_session_serve_proxy(id).unwrap().as_ref(),
+        Some(&proxy)
+    );
+    assert_eq!(rewind(2).await.into_response().status(), StatusCode::OK);
+    proxy.thread_id = None;
+    proxy.thread_sandbox = None;
+    assert_eq!(
+        store.read_session_serve_proxy(id).unwrap().as_ref(),
+        Some(&proxy)
+    );
+    let rows = store.read_stored_messages(id, 0).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|row| row.proxy_activity.is_empty()));
+    std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
 }
 
 #[tokio::test]
@@ -4583,6 +5137,10 @@ async fn rewind_rejects_non_user_out_of_range_and_missing() {
     };
     let state = lifecycle_test_state();
     seed_rewind_session(&state, "s1", &["user", "assistant"]);
+    let store = super::SessionStore::new(state.history_file.as_path());
+    #[cfg(unix)]
+    let _lease = aios_kernel::flock::TurnLease::acquire(&store.session_history_file("s1"), "s1")
+        .expect("competing turn lease");
     // Assistant anchor and past-the-end indexes must not truncate.
     for index in [1usize, 2, 99] {
         let resp = super::rewind_history(
@@ -4609,7 +5167,6 @@ async fn rewind_rejects_non_user_out_of_range_and_missing() {
     .into_response();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     // Failed rewinds leave the session untouched.
-    let store = super::SessionStore::new(state.history_file.as_path());
     assert_eq!(store.read_all_messages("s1").expect("read back").len(), 2);
 }
 
@@ -5454,6 +6011,7 @@ fn live_done_timestamps_match_persisted_final_answer_and_replay() {
         message: message("assistant", "answer"),
         message_id: 9,
         created_at: None,
+        proxy_activity: Vec::new(),
     };
     assert!(
         super::history::serve_stored_history_message(&missing)
@@ -6546,6 +7104,141 @@ fn turn_skills_prefix_splices_inline_references() {
     );
 }
 
+#[test]
+fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
+    use crate::ai::driver::turn_runtime::SessionTitleSeed;
+    use crate::ai::history::{SessionProxyTarget, SessionServeProxy};
+
+    let state = lifecycle_test_state();
+    let root = state.history_file.parent().unwrap();
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cwd = workspace.canonicalize().unwrap();
+    let id = "proxy-test";
+    let store = SessionStore::new(&state.history_file);
+    let config = super::SessionServeConfig {
+        subagent_backend: Some("traecli".to_owned()),
+        ..Default::default()
+    };
+    let proxy = SessionServeProxy {
+        session_id: id.to_owned(),
+        cwd: cwd.clone(),
+        thread_id: Some("thread-id".to_owned()),
+        thread_sandbox: Some("danger-full-access".into()),
+        target: SessionProxyTarget::Subagent,
+    };
+    assert!(
+        super::run_session_cd(&state, id, &format!("/cd {}", cwd.display()))
+            .unwrap()
+            .stderr
+            .is_empty()
+    );
+    store.write_session_serve_config(id, &config).unwrap();
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+    assert_eq!(store.read_session_serve_proxy(id).unwrap().as_ref(), Some(&proxy));
+
+    let mut overrides = TurnOverrides {
+        skills: vec!["code-review".to_owned()],
+        ..Default::default()
+    };
+    let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    assert!(context.proxy_active);
+    let prompt = "  unknown /path\n[[image:a.png]]  \n";
+    let title = SessionTitleSeed::Explicit("fixture".to_owned());
+    for (text, active, native_prefix, expected) in [
+        (prompt, true, false, SessionTitleSeed::Disabled),
+        (
+            "@skills:literal /help",
+            true,
+            false,
+            SessionTitleSeed::Disabled,
+        ),
+        ("/help", true, true, title.clone()),
+        ("/task review", true, true, title.clone()),
+        ("/proxy off", false, false, SessionTitleSeed::Disabled),
+        (
+            "/proxy traecli explicit-model",
+            false,
+            false,
+            SessionTitleSeed::Disabled,
+        ),
+    ] {
+        let (prepared, seed) =
+            super::prepare_child_prompt(text.to_owned(), &mut overrides, active, title.clone());
+        let expected_prompt = if native_prefix {
+            format!("@skills:code-review {text}")
+        } else {
+            text.to_owned()
+        };
+        assert_eq!(
+            (prepared.as_str(), seed),
+            (expected_prompt.as_str(), expected)
+        );
+        let mut child = std::process::Command::new("a");
+        super::push_turn_args(&mut child, id, &prepared, &overrides);
+        assert_eq!(child.get_args().last().unwrap(), prepared.as_str());
+        assert_eq!(
+            child.get_envs().any(|(name, value)| {
+                name == background::SERVE_NATIVE_SKILL_PREFIX_ENV && value.is_some()
+            }),
+            native_prefix
+        );
+    }
+
+    store.write_session_serve_config(id, &Default::default()).unwrap();
+    assert!(store.read_session_serve_proxy(id).unwrap().is_none());
+
+    let explicit = SessionServeProxy {
+        target: SessionProxyTarget::Global {
+            backend: "traecli".to_string(),
+            model: "explicit-model".to_string(),
+        },
+        ..proxy
+    };
+    store.write_session_serve_proxy(id, Some(&explicit)).unwrap();
+    let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    assert!(context.proxy_active);
+    store.write_session_serve_config(id, &super::SessionServeConfig {
+        subagent_backend: Some("kernel".to_owned()),
+        default_skills: vec!["agent-team".to_owned()],
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(
+        store.read_session_serve_proxy(id).unwrap().as_ref(),
+        Some(&explicit)
+    );
+    let context =
+        super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    assert_eq!(
+        super::prepare_child_prompt(
+            prompt.to_owned(),
+            &mut overrides,
+            context.proxy_active,
+            title.clone()
+        ),
+        (prompt.to_owned(), SessionTitleSeed::Disabled)
+    );
+    assert!(
+        super::run_session_cd(&state, id, "/cd ..")
+            .unwrap()
+            .stderr
+            .is_empty()
+    );
+    assert!(store.read_session_serve_proxy(id).unwrap().is_none());
+    let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    assert!(!context.proxy_active);
+    assert_eq!(
+        super::prepare_child_prompt(
+            prompt.to_owned(),
+            &mut overrides,
+            context.proxy_active,
+            title.clone()
+        ),
+        (format!("@skills:code-review {prompt}"), title)
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn upload(name: &str, bytes: &[u8]) -> ServeImageUpload {
     use base64::Engine as _;
     ServeImageUpload {
@@ -7427,6 +8120,7 @@ fn reply_reference_serve_identity_survives_missing_timestamp_and_requires_commit
         },
         message_id: id,
         created_at: None,
+        proxy_activity: Vec::new(),
     };
     let messages = vec![
         message("user", "question", 7),
@@ -7463,6 +8157,7 @@ fn serve_history_strips_image_digest_blocks_from_assistant_content() {
         },
         message_id: id,
         created_at: None,
+        proxy_activity: Vec::new(),
     };
     let digest = "<<<IMAGE_DIGEST>>>\nDark-theme Changes modal\n<<<END_IMAGE_DIGEST>>>";
     let answer = format!("{digest}\n\n已修好，两个问题分开处理。");
@@ -7494,6 +8189,7 @@ fn serve_history_strips_bare_context_checkpoint_blocks() {
         },
         message_id: id,
         created_at: None,
+        proxy_activity: Vec::new(),
     };
     let checkpoint =
         "<context_checkpoint>\nsummary: Located the gate.\nNext: relax it.\n</context_checkpoint>";
@@ -7558,6 +8254,19 @@ fn turn_stream_pipe_child_fixture() {
         std::thread::sleep(std::time::Duration::from_secs(3));
         std::process::exit(0);
     }
+    if mode == "proxy-backend" {
+        use std::io::Read;
+
+        background::mark_serve_child_from_env();
+        background::open_serve_live_fifo_from_env();
+        assert!(std::env::var_os(background::SERVE_PROXY_BACKEND_PREFIX_ENV).is_none());
+        let mut stdout = std::io::stdout();
+        stdout.write_all(b"observation before marker").unwrap();
+        stdout.flush().unwrap();
+        background::publish_serve_proxy_backend("traecli");
+        std::io::stdin().read_exact(&mut [0]).unwrap_err();
+        return;
+    }
     let mut stdout = std::io::stdout();
     stdout.write_all("héllo\r\n".as_bytes()).unwrap();
     // Split one codepoint between writes to exercise incremental decoding.
@@ -7589,6 +8298,109 @@ fn turn_stream_pipe_child_fixture() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn serve_proxy_backend_arrives_live_without_usable_fifo() {
+    use crate::ai::history::{append_history_messages, proxy_transcript_message};
+    use std::{
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    let state = lifecycle_test_state();
+    for (id, requested_fifo) in [("proxy-no-fifo", false), ("proxy-broken-fifo", true)] {
+        seed_rewind_session(&state, id, &["user", "assistant"]);
+        let store = SessionStore::new(&state.history_file);
+        let metadata = history::ServeTurnMetadata::new(store.clone(), id.to_owned());
+        append_history_messages(
+            &store.session_history_file(id),
+            &[proxy_transcript_message("user", "relay this".into())],
+        )
+        .unwrap();
+
+        let prefix = format!("\x1easerve-proxy:{id}:");
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "ai::serve::tests::turn_stream_pipe_child_fixture",
+                "--nocapture",
+            ])
+            .env("A_SERVE_PIPE_FIXTURE", "proxy-backend")
+            .env(
+                background::SERVE_CHILD_ENV,
+                background::SERVE_SSE_CHILD_VALUE,
+            )
+            .env(background::SERVE_PROXY_BACKEND_PREFIX_ENV, &prefix)
+            .env_remove(background::SERVE_LIVE_FIFO_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if requested_fifo {
+            command.env(
+                background::SERVE_LIVE_FIFO_ENV,
+                state.history_file.with_file_name("unavailable.fifo"),
+            );
+        }
+        let mut child = command.spawn().unwrap();
+        let log = state.events.begin(id);
+        let (client, mut live) = mpsc::channel(32);
+        let sink = TurnEventSink::new(Arc::clone(&log), client);
+        let child_done = Arc::new(AtomicBool::new(false));
+        let workers = TurnPipeWorkers::start(
+            &mut child,
+            &sink,
+            &child_done,
+            TurnSendTiming::default(),
+            Instant::now(),
+            TURN_PIPE_DRAIN_GRACE,
+            Some((prefix.clone(), metadata)),
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(event)) = live.recv().await {
+                if event.kind == "proxy_backend" {
+                    return event;
+                }
+            }
+            panic!("stream closed before the proxy backend arrived");
+        })
+        .await;
+        let was_running = child.try_wait().unwrap().is_none();
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        child_done.store(true, Ordering::SeqCst);
+        let stderr = workers.join();
+
+        assert!(status.success(), "{stderr}");
+        let event = event.expect("backend confirmation must arrive before child exit");
+        assert!(was_running);
+        let payload: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+        assert_eq!(payload["backend"], "traecli");
+        assert_eq!(payload["user_message"]["message_id"], 3);
+        let (events, _) = log.since(0);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.data == "observation before marker")
+        );
+        assert!(events.iter().all(|event| !event.data.contains(&prefix)));
+
+        let response = stream_session_events(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.to_owned()),
+            Query(EventsQuery {
+                after: 0,
+                tail: Some(0),
+                client: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(response.headers()["x-replay-proxy-backend"], "traecli");
+    }
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[cfg(unix)]
 #[test]
 fn turn_stream_retained_writers_finish_workers_and_event_log() {
     use std::process::{Command, Stdio};
@@ -7617,6 +8429,7 @@ fn turn_stream_retained_writers_finish_workers_and_event_log() {
             TurnSendTiming::default(),
             Instant::now(),
             Duration::from_millis(50),
+            None,
         );
         assert_eq!(child.wait().unwrap().code(), Some(7));
         let reaped_at = Instant::now();

@@ -2,6 +2,8 @@
 //!
 //! Usage accounting is shared with the main request path.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -20,7 +22,7 @@ use crate::ai::history::compress::summary_input::{
 use crate::ai::{
     history::{
         HistoryMessageSummarizer, Message, compress::is_preserved_user_or_image_stub,
-        is_runtime_synthetic_user_message,
+        is_proxy_transcript_message, is_runtime_synthetic_user_message,
     },
     models,
     provider::adapter_for,
@@ -532,7 +534,10 @@ struct UserTitleScripts {
 /// assistant's answer must not change the title.
 fn first_session_title_user_text(messages: &[crate::ai::history::Message]) -> Option<String> {
     messages.iter().find_map(|message| {
-        if message.role != "user" || is_runtime_synthetic_user_message(message) {
+        if message.role != "user"
+            || is_runtime_synthetic_user_message(message)
+            || is_proxy_transcript_message(message)
+        {
             return None;
         }
         let text = session_title_text_content(&message.content);
@@ -1310,30 +1315,463 @@ pub(crate) fn charge_llm_usage_via_kernel(
         cached_prompt_tokens: cached,
         latency_ms,
     };
-    // Serialize the whole "drain -> persist -> advance cursor" sequence: the cursor is
-    // read and the ledger drained under the kernel lock, but it only advances after a
-    // successful commit in `persist_drained`. Without this guard, concurrent LLM calls
-    // (e.g. in-process subagents) could both read the same cursor and double-insert the
-    // same records. A concurrent caller blocks here until we commit, then reads the
-    // already-advanced cursor and only fetches new records.
-    let _drain_guard = crate::ai::tools::storage::token_usage_store::drain_lock();
-    // Settle the call in the kernel (billing + rusage + trace + appending to the audit
-    // ledger) and fetch the incremental records to drain for this call. SQLite I/O
-    // happens after the guard is released, so we never hold the kernel lock for disk writes.
-    let (outcome, drained, head) = {
+    settle_kernel_usage(os, None, |kernel, pid| {
+        kernel.llm_account_attributed(pid, report, current_usage_attribution())
+    })
+}
+
+pub(super) fn current_usage_attribution() -> aios_kernel::primitives::LlmUsageAttribution {
+    let source = if crate::ai::driver::runtime_ctx::current_subagent_depth() > 0 {
+        "subagent:kernel"
+    } else {
+        "main"
+    };
+    aios_kernel::primitives::LlmUsageAttribution {
+        source: Some(source),
+        receipt: None,
+    }
+}
+
+/// Billing owner captured before dispatching an external process or blocking worker.
+#[derive(Clone)]
+pub(crate) struct LlmUsageAccount {
+    pub(crate) os: aios_kernel::kernel::SharedKernel,
+    pub(crate) pid: u64,
+    _temporary: Option<Arc<PreTurnUsageProcess>>,
+}
+
+impl LlmUsageAccount {
+    pub(crate) fn new(os: aios_kernel::kernel::SharedKernel, pid: u64) -> Self {
+        Self {
+            os,
+            pid,
+            _temporary: None,
+        }
+    }
+
+    pub(crate) fn capture_for_sync_external(os: &aios_kernel::kernel::SharedKernel) -> Option<Self> {
+        let mut kernel = os.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pid) = kernel.current_process_id() {
+            return Some(Self::new(os.clone(), pid));
+        }
+        // Image pre-parse can dispatch before the parent foreground turn.
+        // Reserve a non-foreground owner and withdraw it from the ready queue
+        // under the same lock so pending settlements cannot park the REPL.
+        let pid = match kernel.spawn(
+            None,
+            "External subagent usage".to_string(),
+            String::new(),
+            10,
+            usize::MAX,
+            None,
+            None,
+        ) {
+            Ok(pid) => pid,
+            Err(error) => {
+                eprintln!("[TokenUsage] could not allocate a pre-turn usage owner: {error}");
+                return None;
+            }
+        };
+        kernel
+            .take_ready_process(pid)
+            .expect("new billing owner is ready");
+        Some(Self {
+            os: os.clone(),
+            pid,
+            _temporary: Some(Arc::new(PreTurnUsageProcess {
+                os: os.clone(),
+                pid,
+            })),
+        })
+    }
+
+    pub(crate) fn record_reported_tokens(
+        &self,
+        model: &str,
+        tokens: aios_kernel::primitives::LlmReportedTokens,
+        attribution: aios_kernel::primitives::LlmUsageAttribution,
+    ) {
+        use crate::ai::tools::storage::token_usage_store as store;
+
+        // Claim before configuration or lock work so even a direct receipt
+        // caller is visible to a shutdown timeout snapshot.
+        let claim = attribution.receipt.is_some().then(ReceiptSettlementClaim::new);
+        if attribution.receipt.is_some() && store::is_enabled() {
+            // The claim lives in a pending receipt until its durable commit.
+            let _drain_guard = store::drain_lock();
+            let record = self
+                .os
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .llm_prepare_reported_usage(self.pid, model.to_string(), tokens, attribution);
+            let pending = PendingReceipt {
+                account: self.clone(),
+                record,
+                _claim: claim.expect("receipt branch creates a settlement claim"),
+            };
+            if let Err(error) = pending.commit(store::persist_receipted) {
+                eprintln!("[TokenUsage] receipt settlement deferred: {error}");
+                pending_usage().receipts.push(pending);
+            }
+            return;
+        }
+
+        // A queued report can settle after its task PID is reclaimed. The
+        // kernel still appends the usage row. Per-PID quota and usage counters
+        // need the process table entry.
+        let _ = settle_kernel_usage(&self.os, Some(self.pid), |kernel, pid| {
+            kernel.llm_account_reported_attributed(pid, model.to_string(), tokens, attribution)
+        });
+    }
+}
+
+static RECEIPT_SETTLEMENT_CLAIMS: AtomicUsize = AtomicUsize::new(0);
+
+/// A nonblocking signal that a receipt is active or awaiting durable settlement.
+/// This is deliberately independent of the drain and store locks: shutdown can
+/// inspect it even when ordinary SQLite persistence is stalled.
+struct ReceiptSettlementClaim;
+
+impl ReceiptSettlementClaim {
+    fn new() -> Self {
+        RECEIPT_SETTLEMENT_CLAIMS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for ReceiptSettlementClaim {
+    fn drop(&mut self) {
+        RECEIPT_SETTLEMENT_CLAIMS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn receipt_settlement_pending() -> bool {
+    RECEIPT_SETTLEMENT_CLAIMS.load(Ordering::SeqCst) != 0
+}
+
+struct PendingReceipt {
+    account: LlmUsageAccount,
+    record: aios_kernel::primitives::LlmUsageRecord,
+    _claim: ReceiptSettlementClaim,
+}
+
+impl PendingReceipt {
+    fn commit(
+        &self,
+        persist: impl FnOnce(&aios_kernel::primitives::LlmUsageRecord) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        // SQLite owns the cross-process decision. A crash after commit leaves
+        // the durable row intact; kernel counters are local to this process.
+        if persist(&self.record)? {
+            self.account
+                .os
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .llm_account_prepared_usage(self.record.clone());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct PendingUsage {
+    ledger: Vec<aios_kernel::primitives::LlmUsageRecord>,
+    ledger_head: u64,
+    receipts: Vec<PendingReceipt>,
+}
+
+impl PendingUsage {
+    fn persist_ledger(
+        &mut self,
+        persist: impl FnOnce(&[aios_kernel::primitives::LlmUsageRecord], u64) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if !self.ledger.is_empty() {
+            persist(&self.ledger, self.ledger_head)?;
+            self.ledger.clear();
+        }
+        Ok(())
+    }
+
+    fn retry_once(
+        &mut self,
+        deadline: Instant,
+        persist_ledger: impl FnOnce(
+            &[aios_kernel::primitives::LlmUsageRecord],
+            u64,
+        ) -> Result<(), String>,
+        mut persist_receipt: impl FnMut(
+            &aios_kernel::primitives::LlmUsageRecord,
+        ) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        if self.ledger.is_empty() && self.receipts.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            // Ordinary usage is telemetry: leave it queued for a later
+            // best-effort attempt rather than reversing a successful turn.
+            return if self.receipts.is_empty() {
+                Ok(())
+            } else {
+                Err("timed out retrying uncommitted receipted usage".to_string())
+            };
+        }
+        if let Err(error) = self.persist_ledger(persist_ledger) {
+            // Keep the batch for a future attempt, but do not make ordinary
+            // telemetry persistence a condition for turn success.
+            eprintln!("[TokenUsage] ordinary ledger settlement deferred: {error}");
+        }
+        let mut error = None;
+        self.receipts.retain(|receipt| {
+            if Instant::now() >= deadline {
+                return true;
+            }
+            match receipt.commit(&mut persist_receipt) {
+                Ok(()) => false,
+                Err(failure) => {
+                    error = Some(failure);
+                    true
+                }
+            }
+        });
+        if self.receipts.is_empty() {
+            Ok(())
+        } else {
+            Err(error
+                .unwrap_or_else(|| "timed out retrying uncommitted receipted usage".to_string()))
+        }
+    }
+}
+
+fn pending_usage() -> std::sync::MutexGuard<'static, PendingUsage> {
+    static PENDING: std::sync::LazyLock<std::sync::Mutex<PendingUsage>> =
+        std::sync::LazyLock::new(Default::default);
+    PENDING.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Retry receipt-bearing records strictly, while ordinary token telemetry stays
+/// best-effort and cannot change the outcome of an already-successful turn.
+pub(crate) fn retry_pending_usage_once(deadline: Instant) -> Result<(), String> {
+    use crate::ai::tools::storage::token_usage_store as store;
+
+    let _drain_guard = store::drain_lock();
+    pending_usage().retry_once(deadline, store::persist_drained, store::persist_receipted)
+}
+
+/// Keep the pre-turn billing owner alive for the reader and queued settlements.
+/// A descendant holding stdout open can keep its account alive until the
+/// reader exits or the host process ends. This owner stays outside scheduling.
+struct PreTurnUsageProcess {
+    os: aios_kernel::kernel::SharedKernel,
+    pid: u64,
+}
+
+impl Drop for PreTurnUsageProcess {
+    fn drop(&mut self) {
+        use crate::ai::driver::{TASK_PID, terminate_and_cleanup};
+        TASK_PID.sync_scope(None, || {
+            let mut kernel = self
+                .os
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let current = kernel.current_process_id();
+            terminate_and_cleanup(kernel.as_mut(), self.pid, "Usage settled".to_string(), true);
+            kernel.set_current_pid(current.filter(|pid| *pid != self.pid));
+        });
+    }
+}
+
+pub(super) fn settle_kernel_usage(
+    os: &aios_kernel::kernel::SharedKernel,
+    pid: Option<u64>,
+    account: impl FnOnce(
+        &mut (dyn aios_kernel::kernel::Kernel + Send),
+        u64,
+    ) -> aios_kernel::primitives::LlmAccountOutcome,
+) -> Option<aios_kernel::primitives::LlmAccountOutcome> {
+    use crate::ai::tools::storage::token_usage_store as store;
+
+    let _drain_guard = store::drain_lock();
+    let mut pending = pending_usage();
+    let outcome = {
         let mut guard = match os.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let pid = guard.current_process_id()?;
-        let outcome = guard.llm_account(pid, report);
-        let cursor = crate::ai::tools::storage::token_usage_store::drain_cursor();
-        let drained = guard.llm_usage_drain_since(cursor);
-        let head = guard.llm_usage_head_seq();
-        (outcome, drained, head)
+        // Synchronous kernel tasks use the same caller context for billing,
+        // quota checks, and syscalls. Their usage is skipped when that context
+        // has no PID until the driver gives them a full process lifecycle.
+        let pid = pid.or_else(|| guard.current_process_id())?;
+        let outcome = account(guard.as_mut(), pid);
+        // Hold failed records outside the bounded kernel ring until commit.
+        let cursor = pending.ledger_head.max(store::drain_cursor());
+        pending.ledger.extend(
+            guard
+                .llm_usage_drain_since(cursor)
+                .into_iter()
+                // Receipted reports were either committed before they reached
+                // the kernel or accounted with persistence disabled.
+                .filter(|record| record.attribution.receipt.is_none()),
+        );
+        pending.ledger_head = guard.llm_usage_head_seq();
+        outcome
     };
-    // Best-effort persistence into the dedicated token-usage stats table;
-    // failures never block the main flow.
-    crate::ai::tools::storage::token_usage_store::persist_drained(&drained, head);
+    if let Err(error) = pending.persist_ledger(store::persist_drained) {
+        eprintln!("[TokenUsage] ledger settlement deferred: {error}");
+    }
     Some(outcome)
+}
+
+#[cfg(test)]
+mod usage_account_tests {
+    use super::*;
+    use aios_kernel::primitives::{LlmReportedTokens, LlmUsageAttribution, LlmUsageReceipt};
+
+    fn pending_receipt_fixture() -> PendingReceipt {
+        let os = aios_kernel::kernel::new_shared_kernel(aios_kernel::local::LocalOS::new());
+        let account = LlmUsageAccount::capture_for_sync_external(&os).unwrap();
+        let record = os.lock().unwrap().llm_prepare_reported_usage(
+            account.pid,
+            "fixture".into(),
+            LlmReportedTokens {
+                prompt_tokens: Some(25),
+                ..Default::default()
+            },
+            LlmUsageAttribution {
+                source: Some("proxy:traecli"),
+                receipt: Some(LlmUsageReceipt {
+                    backend: "traecli",
+                    thread_id: "thread".into(),
+                    turn_id: "turn".into(),
+                }),
+            },
+        );
+        PendingReceipt {
+            account,
+            record,
+            _claim: ReceiptSettlementClaim::new(),
+        }
+    }
+
+    #[test]
+    fn token_usage_commit_failure_retains_ledger_batch_and_receipt_replay_skips_charge() {
+        let first = pending_receipt_fixture();
+        let replay = pending_receipt_fixture();
+        let used_tokens = |receipt: &PendingReceipt| {
+            let kernel = receipt.account.os.lock().unwrap();
+            kernel.rusage_get(receipt.record.pid).unwrap().tokens_in
+        };
+        let mut batch = PendingUsage {
+            ledger: vec![first.record.clone()],
+            ledger_head: 4,
+            ..Default::default()
+        };
+        assert!(
+            batch
+                .persist_ledger(|_, _| Err("database locked".into()))
+                .is_err()
+        );
+        assert_eq!(batch.ledger.len(), 1);
+        batch
+            .persist_ledger(|rows, head| {
+                assert_eq!(rows[0].prompt_tokens, 25);
+                assert_eq!(head, 4);
+                Ok(())
+            })
+            .unwrap();
+        assert!(batch.ledger.is_empty());
+
+        assert!(first.commit(|_| Err("database locked".into())).is_err());
+        assert_eq!(used_tokens(&first), 0);
+        first.commit(|_| Ok(true)).unwrap();
+        assert_eq!(used_tokens(&first), 25);
+        replay.commit(|_| Ok(false)).unwrap();
+        assert_eq!(used_tokens(&replay), 0);
+        assert!(
+            replay
+                .account
+                .os
+                .lock()
+                .unwrap()
+                .llm_usage_drain_since(0)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ordinary_usage_persistence_failure_does_not_fail_turn_settlement() {
+        let fixture = pending_receipt_fixture();
+        let mut record = fixture.record.clone();
+        record.attribution.receipt = None;
+        let mut pending = PendingUsage {
+            ledger: vec![record],
+            ledger_head: 4,
+            ..Default::default()
+        };
+        let mut receipt_attempts = 0;
+        pending
+            .retry_once(
+                Instant::now() + Duration::from_secs(1),
+                |_, _| Err("database locked".into()),
+                |_| {
+                    receipt_attempts += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+        assert_eq!(pending.ledger.len(), 1, "ordinary usage remains retryable");
+        assert_eq!(receipt_attempts, 0);
+
+        // Even an expired best-effort retry is not a turn failure.
+        pending
+            .retry_once(Instant::now(), |_, _| Ok(()), |_| Ok(true))
+            .unwrap();
+    }
+
+    #[test]
+    fn receipted_usage_persistence_failure_remains_strict_and_retries() {
+        let fixture = pending_receipt_fixture();
+        let mut pending = PendingUsage {
+            receipts: vec![fixture],
+            ..Default::default()
+        };
+        let error = pending
+            .retry_once(
+                Instant::now() + Duration::from_secs(1),
+                |_, _| Ok(()),
+                |_| Err("migration failed".into()),
+            )
+            .unwrap_err();
+        assert!(error.contains("migration failed"), "{error}");
+        assert_eq!(pending.receipts.len(), 1);
+
+        pending
+            .retry_once(
+                Instant::now() + Duration::from_secs(1),
+                |_, _| Ok(()),
+                |_| Ok(true),
+            )
+            .unwrap();
+        assert!(pending.receipts.is_empty());
+    }
+
+    #[test]
+    fn sync_external_usage_pid_survives_until_last_account_drops() {
+        let os = aios_kernel::kernel::new_shared_kernel(aios_kernel::local::LocalOS::new());
+        let account = LlmUsageAccount::capture_for_sync_external(&os).unwrap();
+        let pid = account.pid;
+        let queued = account.clone();
+        drop(account);
+        let foreground = {
+            let mut kernel = os.lock().unwrap();
+            assert_eq!(kernel.current_process_id(), None);
+            assert!(!kernel.has_pending_foreground_process());
+            assert!(!kernel.has_ready());
+            assert!(kernel.get_process(pid).is_some());
+            kernel.begin_foreground("next".into(), String::new(), 10, 0, None)
+        };
+        drop(queued);
+        let kernel = os.lock().unwrap();
+        assert!(kernel.get_process(pid).is_none());
+        assert_eq!(kernel.current_process_id(), Some(foreground));
+    }
 }

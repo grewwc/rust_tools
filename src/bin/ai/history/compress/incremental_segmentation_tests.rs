@@ -43,6 +43,7 @@ fn side_note(text: &str, ts: u64) -> Message {
             content: text.to_string(),
             ts,
             target: None,
+            delivery_id: None,
         },
     ])
     .remove(0)

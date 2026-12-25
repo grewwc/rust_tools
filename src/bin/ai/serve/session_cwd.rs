@@ -210,6 +210,21 @@ fn switch_outcome(state: &ServeState, id: &str, target: &str) -> CwdOutcome {
 fn apply_switch(state: &ServeState, id: &str, dir: &Path) -> CwdOutcome {
     let now = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     let previous = session_cwd(state, id);
+    if now != previous {
+        let store = crate::ai::history::SessionStore::new(&state.history_file);
+        let cleared = store.read_session_serve_proxy(id).and_then(|proxy| {
+            if proxy.is_some() {
+                store.write_session_serve_proxy(id, None)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = cleared {
+            return CwdOutcome {
+                stdout: String::new(),
+                stderr: format!("[cd] Could not clear the session proxy mode: {error}\n"),
+            };
+        }
+    }
     if let Ok(mut guard) = state.cwds.lock() {
         guard.insert(
             id.to_string(),

@@ -14,6 +14,7 @@ const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 function harness({ sessionId = "s1", images = [], items = [], respond } = {}) {
   const calls = [];
   const cards = [];
+  const configRefreshes = [];
   let renders = 0;
   const context = vm.createContext({
     sessionId,
@@ -42,6 +43,7 @@ function harness({ sessionId = "s1", images = [], items = [], respond } = {}) {
     shortLine: (s) => s.slice(0, 80),
     scrollToLatest: () => {},
     renderSessionBar: () => { renders += 1; },
+    loadSessionConfig: (options) => configRefreshes.push({ session: context.sessionId, teamOnly: options.teamOnly }),
     localStorage: { setItem: () => {} },
   });
   const code = script.slice(script.indexOf("const CD_LINE_RE"), script.indexOf("async function send()"));
@@ -53,6 +55,7 @@ function harness({ sessionId = "s1", images = [], items = [], respond } = {}) {
   return {
     calls,
     cards,
+    configRefreshes,
     context,
     renders: () => renders,
     run: (text) => vm.runInContext(`runCdCommand(${JSON.stringify(text)})`, context),
@@ -66,6 +69,7 @@ test("a cd line posts to the session endpoint instead of starting a turn", async
   assert.equal(h.calls.length, 1, "one request, and it is not a turn");
   assert.equal(h.calls[0].url, "/sessions/s1/cd");
   assert.deepEqual(JSON.parse(h.calls[0].opts.body), { command: "/cd /tmp" });
+  assert.deepEqual(h.configRefreshes, [{ session: "s1", teamOnly: true }]);
   assert.ok(h.cards.some((c) => c.role === "user" && c.text === "/cd /tmp"));
   const fold = h.cards.find((c) => c.fold);
   assert.match(fold.fold, /^activity log \(1\) · Working directory: \/tmp$/);

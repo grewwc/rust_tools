@@ -742,6 +742,7 @@ mod tests {
             },
             message_id: 42,
             created_at: None,
+            proxy_activity: Vec::new(),
         }];
         let scope = super::previous_turn_artifact(&records);
         super::AUDIT_SCOPE_CONTEXT.sync_scope(scope.clone(), || {
@@ -809,6 +810,7 @@ mod tests {
             },
             message_id: 1,
             created_at: None,
+            proxy_activity: Vec::new(),
         };
         let artifact = super::previous_turn_artifact(&[record]);
         assert!(artifact.contains("record truncated"));

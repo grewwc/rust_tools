@@ -4,12 +4,16 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
+use aios_kernel::primitives::{LlmReportedTokens, LlmUsageAttribution, LlmUsageReceipt};
 use serde_json::Value;
+use tokio::runtime::Handle;
 
 use crate::ai::driver::runtime_ctx::{self, SubagentPhaseSlot, SubagentProgressSnapshot};
+use crate::ai::request::LlmUsageAccount;
 
 use super::backend_session::{DeferredNotes, SessionSlot};
 
@@ -220,6 +224,281 @@ impl RunContext {
 pub(crate) struct Events {
     pub(crate) phase_slot: Option<SubagentPhaseSlot>,
     pub(crate) session_slot: Option<SessionSlot>,
+    /// Billing owner captured by the driver for external runs.
+    pub(crate) usage_account: Option<LlmUsageAccount>,
+}
+
+/// Interprets streamed usage events for one backend invocation.
+pub(crate) trait BackendUsageAccounting: Send {
+    fn record_event(&mut self, event: &str);
+}
+
+/// Queues normalized usage against the billing owner captured for the task.
+#[derive(Clone)]
+pub(crate) struct UsageSettlement {
+    account: LlmUsageAccount,
+    requested_model: String,
+    source: &'static str,
+    runtime: Handle,
+    _reader: Arc<SettlementCompletion>,
+}
+
+impl UsageSettlement {
+    pub(crate) fn new(
+        account: LlmUsageAccount,
+        requested_model: String,
+        source: &'static str,
+    ) -> Option<Self> {
+        // Register before dispatching the runner. The last observer keeps
+        // this registration alive even after the runner has stopped draining.
+        let reader = PENDING_SETTLEMENTS.register_reader()?;
+        Some(Self {
+            account,
+            requested_model,
+            source,
+            runtime: Handle::current(),
+            _reader: Arc::new(reader),
+        })
+    }
+
+    pub(crate) fn report(
+        &self,
+        model: Option<&str>,
+        tokens: LlmReportedTokens,
+        receipt: Option<LlmUsageReceipt>,
+    ) {
+        let model = model.unwrap_or(&self.requested_model).to_owned();
+        let account = self.account.clone();
+        let receipt_bearing = receipt.is_some()
+            && crate::ai::tools::storage::token_usage_store::is_enabled();
+        let attribution = LlmUsageAttribution { source: Some(self.source), receipt };
+        PENDING_SETTLEMENTS.dispatch_with_receipt(&self.runtime, receipt_bearing, move || {
+            account.record_reported_tokens(&model, tokens, attribution)
+        });
+    }
+}
+
+static PENDING_SETTLEMENTS: PendingSettlements = PendingSettlements::new();
+
+pub(crate) const USAGE_SETTLEMENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) fn flush_pending_usage_settlements(
+    deadline: Instant,
+    wait_for_readers: bool,
+) -> Result<(), String> {
+    if wait_for_readers {
+        // Close admission before any blocking work so no new reader can add a
+        // receipt after the timeout snapshot below.
+        PENDING_SETTLEMENTS.close_readers();
+    }
+    run_usage_flush_with_deadline(
+        deadline,
+        move || {
+            PENDING_SETTLEMENTS.flush(
+                deadline,
+                wait_for_readers,
+                crate::ai::request::retry_pending_usage_once,
+            )
+        },
+        || PENDING_SETTLEMENTS.strict_pending(wait_for_readers),
+    )
+}
+
+/// Run persistence off-thread, but classify every timeout/error without taking
+/// the drain or store locks. Ordinary telemetry may be abandoned at shutdown;
+/// receipt-bearing work must remain fail-closed.
+fn run_usage_flush_with_deadline(
+    deadline: Instant,
+    flush: impl FnOnce() -> Result<(), String> + Send + 'static,
+    strict_pending: impl Fn() -> bool,
+) -> Result<(), String> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    if let Err(error) = std::thread::Builder::new()
+        .name("usage-persistence-retry".to_string())
+        .spawn(move || {
+            let _ = send.send(flush());
+        })
+    {
+        return finish_usage_flush(Err(error.to_string()), strict_pending);
+    }
+    // Bound the caller even if SQLite or its underlying filesystem stalls.
+    let result = match receive.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => result,
+        Err(error) => Err(format!("could not finish retrying usage persistence: {error}")),
+    };
+    finish_usage_flush(result, strict_pending)
+}
+
+fn finish_usage_flush(
+    result: Result<(), String>,
+    strict_pending: impl Fn() -> bool,
+) -> Result<(), String> {
+    let strict = strict_pending();
+    match result {
+        Ok(()) if !strict => Ok(()),
+        Ok(()) => Err("receipted usage remains unsettled after settlement flush".into()),
+        Err(error) if strict => Err(error),
+        Err(error) => {
+            eprintln!("[TokenUsage] ordinary usage settlement skipped: {error}");
+            Ok(())
+        }
+    }
+}
+
+struct PendingSettlements {
+    counts: Mutex<SettlementCounts>,
+    drained: Condvar,
+}
+
+struct SettlementCounts {
+    jobs: usize,
+    receipt_jobs: usize,
+    readers: usize,
+    closed: bool,
+    receipt_failed: bool,
+}
+
+impl PendingSettlements {
+    const fn new() -> Self {
+        Self {
+            counts: Mutex::new(SettlementCounts {
+                jobs: 0,
+                receipt_jobs: 0,
+                readers: 0,
+                closed: false,
+                receipt_failed: false,
+            }),
+            drained: Condvar::new(),
+        }
+    }
+
+    fn close_readers(&self) {
+        self.counts.lock().unwrap().closed = true;
+    }
+
+    /// This snapshot never touches the drain/store locks. A live reader is
+    /// receipt-capable until it closes, so one-shot shutdown stays conservative.
+    fn strict_pending(&self, wait_for_readers: bool) -> bool {
+        let counts = self.counts.lock().unwrap();
+        counts.receipt_failed
+            || counts.receipt_jobs != 0
+            || (wait_for_readers && counts.readers != 0)
+            || crate::ai::request::receipt_settlement_pending()
+    }
+
+    fn register_reader(&'static self) -> Option<SettlementCompletion> {
+        let mut counts = self.counts.lock().unwrap();
+        if counts.closed {
+            return None;
+        }
+        counts.readers += 1;
+        Some(SettlementCompletion {
+            pending: self,
+            reader: true,
+            receipt_job: false,
+            completed: false,
+        })
+    }
+
+    fn dispatch(&'static self, runtime: &Handle, settle: impl FnOnce() + Send + 'static) {
+        self.dispatch_with_receipt(runtime, false, settle);
+    }
+
+    fn dispatch_with_receipt(
+        &'static self,
+        runtime: &Handle,
+        receipt_bearing: bool,
+        settle: impl FnOnce() + Send + 'static,
+    ) {
+        let mut counts = self.counts.lock().unwrap();
+        counts.jobs += 1;
+        if receipt_bearing {
+            counts.receipt_jobs += 1;
+        }
+        drop(counts);
+        let completion = SettlementCompletion {
+            pending: self,
+            reader: false,
+            receipt_job: receipt_bearing,
+            completed: false,
+        };
+        // Keep the reader independent of SQLite and cover jobs canceled before they start.
+        drop(runtime.spawn_blocking(move || {
+            let mut completion = completion;
+            settle();
+            completion.completed = true;
+        }));
+    }
+
+    fn flush(
+        &self,
+        deadline: Instant,
+        wait_for_readers: bool,
+        mut persist: impl FnMut(Instant) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut counts = self.counts.lock().unwrap();
+        if wait_for_readers {
+            // One-shot exit closes admission but lets already admitted
+            // readers report buffered output within the shared deadline.
+            counts.closed = true;
+        }
+        let has_pending = |counts: &SettlementCounts| {
+            counts.jobs != 0 || (wait_for_readers && counts.readers != 0)
+        };
+        loop {
+            let pending_before_persist = has_pending(&counts);
+            drop(counts);
+            // Retry immediately, including while a reader is draining.
+            // Once producers are idle, a final pass covers their last reports.
+            let persisted = persist(deadline);
+            counts = self.counts.lock().unwrap();
+            if !pending_before_persist && !has_pending(&counts) && persisted.is_ok() {
+                return Ok(());
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return persisted.and(Err(
+                    "timed out waiting for usage readers or settlements".into()
+                ));
+            }
+            if pending_before_persist && !has_pending(&counts) {
+                continue;
+            }
+            (counts, _) = self
+                .drained
+                .wait_timeout(counts, remaining.min(Duration::from_millis(25)))
+                .unwrap();
+        }
+    }
+}
+
+struct SettlementCompletion {
+    pending: &'static PendingSettlements,
+    reader: bool,
+    receipt_job: bool,
+    completed: bool,
+}
+
+impl Drop for SettlementCompletion {
+    fn drop(&mut self) {
+        let mut counts = self.pending.counts.lock().unwrap();
+        if self.reader {
+            counts.readers -= 1;
+        } else {
+            counts.jobs -= 1;
+            if self.receipt_job {
+                counts.receipt_jobs -= 1;
+                if !self.completed {
+                    // A canceled receipt job has no durable outcome to retry;
+                    // keep shutdown fail-closed instead of losing that fact.
+                    counts.receipt_failed = true;
+                }
+            }
+        }
+        if counts.jobs == 0 {
+            self.pending.drained.notify_all();
+        }
+    }
 }
 
 /// Execution failure and evidence are independent. A failed run can still have
@@ -271,6 +550,14 @@ pub(crate) trait Backend: Send + Sync {
     fn attribution(&self, context: &ModelContext<'_>) -> ExecutionIdentity;
     fn continuation(&self, context: &ContinueContext<'_>) -> Result<Continuation, String>;
     fn model_names(&self) -> Vec<String>;
+    /// Creates the usage observer for a new or resumed invocation, when supported.
+    fn usage_accounting(
+        &self,
+        _settlement: UsageSettlement,
+        _resume_session: Option<&str>,
+    ) -> Option<Box<dyn BackendUsageAccounting>> {
+        None
+    }
     fn run<'a>(
         &'a self,
         context: RunContext,
@@ -308,11 +595,8 @@ pub(crate) fn parse_backend_continue_from(value: Option<&Value>) -> Result<Optio
     parse_optional_string_field(value, "backend_continue_from")
 }
 
-/// Sandbox an external backend runs a fresh task in. The wire values are the
-/// TraeCLI `-s/--sandbox` spellings and reach the CLI verbatim. The set is a
-/// deliberate subset of the CLI modes: [`FORBIDDEN_BACKEND_SANDBOX`] is a
-/// valid CLI spelling that no subagent may be given, so it has no variant
-/// here and cannot reach a backend spec.
+/// Explicit sandbox restrictions a caller can set for a fresh TraeCLI task.
+/// The runtime selects the default for the current mode when this is omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BackendSandbox {
     ReadOnly,
@@ -339,15 +623,11 @@ impl BackendSandbox {
     }
 }
 
-/// TraeCLI sandbox mode that `task_spawn` refuses by policy: it removes the
-/// sandbox instead of scoping it. Named here so the rejection and the
-/// unknown-value error both identify it.
-const FORBIDDEN_BACKEND_SANDBOX: &str = "danger-full-access";
+/// TraeCLI sandbox setting that uses the host user's filesystem access.
+pub(crate) const TRAECLI_HOST_SANDBOX: &str = "danger-full-access";
 
 /// Parse the optional per-call `backend_sandbox` field: missing, null, and
-/// blank mean "unset" (the backend derives its default sandbox); any other
-/// value must be one of the exact sandbox names. The forbidden mode gets its
-/// own error so the caller sees a policy prohibition, not a typo.
+/// blank use the runtime default. An explicit value must narrow the sandbox.
 pub(crate) fn parse_backend_sandbox(
     value: Option<&Value>,
 ) -> Result<Option<BackendSandbox>, String> {
@@ -362,10 +642,10 @@ pub(crate) fn parse_backend_sandbox(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed == FORBIDDEN_BACKEND_SANDBOX {
+    if trimmed == TRAECLI_HOST_SANDBOX {
         return Err(format!(
-            "'{FORBIDDEN_BACKEND_SANDBOX}' is not permitted for subagents; use 'workspace-write' \
-             (writes under the workspace) or 'read-only'"
+            "'{TRAECLI_HOST_SANDBOX}' is selected by agent-team mode. For 'backend_sandbox', \
+             choose 'read-only' or 'workspace-write', or omit the field for the mode default."
         ));
     }
     BackendSandbox::parse(trimmed).map(Some).ok_or_else(|| {
@@ -374,10 +654,7 @@ pub(crate) fn parse_backend_sandbox(
             .map(|sandbox| format!("'{}'", sandbox.as_str()))
             .collect::<Vec<_>>()
             .join(" or ");
-        format!(
-            "unknown backend_sandbox '{trimmed}' (expected {expected}; \
-             '{FORBIDDEN_BACKEND_SANDBOX}' is not permitted for subagents)"
-        )
+        format!("unknown backend_sandbox '{trimmed}' (expected {expected})")
     })
 }
 
@@ -409,13 +686,14 @@ fn parse_optional_string_field(
 pub(crate) struct ExternalSubagentSpec {
     pub(crate) prompt: String,
     pub(crate) cwd: PathBuf,
-    /// Whether the parent granted workspace access (`inherit` contains `cwd`).
-    /// Backends map this to their own isolation control (TraeCLI: sandbox).
+    /// Whether the caller shares its workspace (`inherit` contains `cwd`).
+    /// TraeCLI uses this for its default sandbox outside agent-team mode.
     pub(crate) workspace_allowed: bool,
-    /// Explicit per-task sandbox pick (`backend_sandbox`). `None` lets the
-    /// backend derive its isolation control from `workspace_allowed`. A fresh
-    /// run uses the pick verbatim; a resume run ignores it because the session
-    /// already recorded its sandbox.
+    pub(crate) agent_team_mode: bool,
+    /// The parent session owns the sandbox records for task continuations.
+    pub(crate) parent_history: Option<PathBuf>,
+    /// Explicit sandbox restriction for a fresh session. A resume uses its
+    /// recorded sandbox.
     pub(crate) backend_sandbox: Option<BackendSandbox>,
     /// Optional backend model override. Never fed from the parent model name:
     /// registries use different naming. `None` selects the backend default.
@@ -626,6 +904,152 @@ mod tests {
     use super::*;
 
     #[test]
+    fn outer_usage_flush_timeout_ignores_stalled_ordinary_settlement() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (finished, finished_rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let result = run_usage_flush_with_deadline(
+            started + Duration::from_millis(75),
+            move || {
+                blocked.recv().unwrap();
+                finished.send(()).unwrap();
+                Err("ordinary SQLite write stalled".into())
+            },
+            || false,
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        release.send(()).unwrap();
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(finish_usage_flush(Err("ordinary write failed".into()), || false).is_ok());
+    }
+
+    #[test]
+    fn outer_usage_flush_timeout_keeps_receipt_settlement_strict() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (finished, finished_rx) = std::sync::mpsc::channel();
+        let result = run_usage_flush_with_deadline(
+            Instant::now() + Duration::from_millis(75),
+            move || {
+                blocked.recv().unwrap();
+                finished.send(()).unwrap();
+                Ok(())
+            },
+            || true,
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("could not finish retrying usage persistence"), "{error}");
+        release.send(()).unwrap();
+        finished_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(finish_usage_flush(Err("receipt write failed".into()), || true).is_err());
+    }
+
+    #[tokio::test]
+    async fn exec_usage_can_forward_output_while_settlement_waits() {
+        static PENDING: PendingSettlements = PendingSettlements::new();
+        let runtime = Handle::current();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (output, received) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            PENDING.dispatch(&runtime, move || {
+                let _ = blocked.recv();
+            });
+            output
+                .send(r#"{"type":"error","message":"authentication failed"}"#)
+                .unwrap();
+        });
+        let line = received.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release.send(());
+        reader.join().unwrap();
+        assert!(line.unwrap().contains("authentication failed"));
+    }
+
+    #[tokio::test]
+    async fn exec_usage_flush_waits_for_all_reported_jobs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static PENDING: PendingSettlements = PendingSettlements::new();
+        let runtime = Handle::current();
+        let committed = Arc::new(AtomicUsize::new(0));
+        let releases: Vec<_> = (0..2)
+            .map(|_| {
+                let (release, blocked) = std::sync::mpsc::channel();
+                let committed = Arc::clone(&committed);
+                PENDING.dispatch(&runtime, move || {
+                    blocked.recv().unwrap();
+                    committed.fetch_add(1, Ordering::Relaxed);
+                });
+                release
+            })
+            .collect();
+
+        assert!(PENDING.flush(Instant::now(), false, |_| Ok(())).is_err());
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        PENDING
+            .flush(Instant::now() + Duration::from_secs(2), false, |_| Ok(()))
+            .unwrap();
+        assert_eq!(committed.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn exec_usage_shutdown_drains_reports_that_arrive_after_the_display() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        static PENDING: PendingSettlements = PendingSettlements::new();
+        let reader = PENDING.register_reader().unwrap();
+        PENDING.flush(Instant::now(), false, |_| Ok(())).unwrap();
+        assert!(PENDING.flush(Instant::now(), true, |_| Ok(())).is_err());
+        assert!(PENDING.register_reader().is_none());
+
+        let committed = Arc::new(AtomicBool::new(false));
+        let worker_committed = committed.clone();
+        let runtime = Handle::current();
+        let (release, blocked) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            PENDING.dispatch(&runtime, move || {
+                blocked.recv().unwrap();
+                worker_committed.store(true, Ordering::Relaxed);
+            });
+            drop(reader);
+        })
+        .join()
+        .unwrap();
+        assert!(PENDING.flush(Instant::now(), true, |_| Ok(())).is_err());
+        release.send(()).unwrap();
+        PENDING
+            .flush(Instant::now() + Duration::from_secs(2), true, |_| Ok(()))
+            .unwrap();
+        assert!(committed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn exec_usage_retries_persistence_while_a_reader_is_still_open() {
+        static PENDING: PendingSettlements = PendingSettlements::new();
+        let mut reader = PENDING.register_reader();
+        let mut attempts = 0;
+        PENDING
+            .flush(Instant::now() + Duration::from_secs(2), true, |_| {
+                attempts += 1;
+                if attempts == 1 {
+                    assert!(reader.is_some());
+                    return Err("database locked".into());
+                }
+                if attempts == 2 {
+                    assert!(reader.take().is_some());
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
     fn backend_parse_defaults_to_kernel() {
         assert_eq!(
             SubagentBackend::parse(None).unwrap(),
@@ -707,8 +1131,7 @@ mod tests {
         let error = parse_backend_sandbox(Some(&Value::from("yolo"))).unwrap_err();
         assert_eq!(
             error,
-            "unknown backend_sandbox 'yolo' (expected 'read-only' or 'workspace-write'; \
-             'danger-full-access' is not permitted for subagents)"
+            "unknown backend_sandbox 'yolo' (expected 'read-only' or 'workspace-write')"
         );
         assert_eq!(
             parse_backend_sandbox(Some(&Value::from(1))).unwrap_err(),
@@ -717,27 +1140,18 @@ mod tests {
     }
 
     #[test]
-    fn backend_sandbox_parse_forbids_danger_full_access_by_policy() {
-        // The forbidden mode is a policy prohibition, not a typo: exact and
-        // trimmed spellings get the dedicated error, and no accepted value can
-        // produce it.
-        let forbidden = "'danger-full-access' is not permitted for subagents; use \
-                         'workspace-write' (writes under the workspace) or 'read-only'";
+    fn backend_sandbox_parse_reserves_host_access_for_the_mode_default() {
+        let expected = "'danger-full-access' is selected by agent-team mode. For 'backend_sandbox', \
+                        choose 'read-only' or 'workspace-write', or omit the field for the mode default.";
         for value in [
             Value::from("danger-full-access"),
             Value::from(" danger-full-access "),
         ] {
-            assert_eq!(parse_backend_sandbox(Some(&value)).unwrap_err(), forbidden);
+            assert_eq!(parse_backend_sandbox(Some(&value)).unwrap_err(), expected);
         }
-        // A differently-cased spelling is unknown rather than accepted, and the
-        // unknown-value error still names the prohibition.
         let error = parse_backend_sandbox(Some(&Value::from("Danger-Full-Access"))).unwrap_err();
         assert!(
             error.starts_with("unknown backend_sandbox 'Danger-Full-Access'"),
-            "{error}"
-        );
-        assert!(
-            error.contains("'danger-full-access' is not permitted for subagents"),
             "{error}"
         );
         assert_eq!(BackendSandbox::parse("danger-full-access"), None);
@@ -753,6 +1167,8 @@ mod tests {
             prompt: "do work".to_string(),
             cwd: std::env::temp_dir(),
             workspace_allowed: false,
+            agent_team_mode: false,
+            parent_history: None,
             backend_sandbox: None,
             model: None,
             skills: Some(oversized),
@@ -777,6 +1193,8 @@ mod tests {
             prompt: "do work".to_string(),
             cwd: std::env::temp_dir(),
             workspace_allowed: false,
+            agent_team_mode: false,
+            parent_history: None,
             backend_sandbox: None,
             model: None,
             skills: Some("x".repeat(1024)),

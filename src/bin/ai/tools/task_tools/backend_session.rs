@@ -18,6 +18,15 @@ pub(super) enum SessionState {
 
 pub(super) type SessionIndex = Arc<Mutex<FastMap<String, SessionState>>>;
 
+fn matches_session(backend: BackendId, captured: Option<&str>, target: &str) -> bool {
+    captured.is_some_and(|captured| {
+        captured == target
+            || (backend == BackendId::TRAECLI
+                && super::traecli::looks_like_session_id(target)
+                && captured.eq_ignore_ascii_case(target))
+    })
+}
+
 static SESSIONS: LazyLock<Mutex<FastMap<BackendId, SessionIndex>>> =
     LazyLock::new(|| Mutex::new(FastMap::default()));
 static ACTIVE_RUNS: LazyLock<Mutex<FastMap<(BackendId, String), SessionSlot>>> =
@@ -48,7 +57,7 @@ impl BackendRunGuard {
             || resume_session.is_some_and(|session| {
                 active.iter().any(|((running_backend, _), slot)| {
                     *running_backend == backend
-                        && captured_session(slot).as_deref() == Some(session)
+                        && matches_session(backend, captured_session(slot).as_deref(), session)
                 })
             })
         {
@@ -162,14 +171,16 @@ pub(crate) fn resolve_continue_target(
         _ => return Err(error_template.replace("{value}", trimmed)),
     };
     let pending = sessions.values().any(|state| match state {
-        SessionState::Pending(slot) => captured_session(slot).as_deref() == Some(session.as_str()),
+        SessionState::Pending(slot) => {
+            matches_session(backend, captured_session(slot).as_deref(), &session)
+        }
         SessionState::Terminal(_) => false,
     });
     let active = lock_unpoisoned(&ACTIVE_RUNS)
         .iter()
         .any(|((running_backend, _), slot)| {
             *running_backend == backend
-                && captured_session(slot).as_deref() == Some(session.as_str())
+                && matches_session(backend, captured_session(slot).as_deref(), &session)
         });
     if pending || active {
         return Err(format!(
@@ -218,7 +229,9 @@ pub(crate) fn prepare_continuation(
             sessions
                 .iter()
                 .filter_map(|(task_id, state)| match state {
-                    SessionState::Terminal(recorded) if recorded == &session => {
+                    SessionState::Terminal(recorded)
+                        if matches_session(backend, Some(recorded), &session) =>
+                    {
                         Some(task_id.clone())
                     }
                     _ => None,
@@ -251,6 +264,7 @@ pub(crate) fn prepare_continuation(
                         content: line.to_string(),
                         ts: timestamp,
                         target: Some(task_id.clone()),
+                        delivery_id: None,
                     }),
             );
         }

@@ -165,6 +165,12 @@ pub(crate) const SERVE_COMMANDS: &[ServeCommand] = &[
         group: "session",
     },
     ServeCommand {
+        name: "proxy",
+        usage: "[off | traecli <model>]",
+        description: "Enter or exit the session's direct TraeCLI mode",
+        group: "session",
+    },
+    ServeCommand {
         name: "reset",
         usage: "",
         description: "Restore the default backend and clear overrides",
@@ -250,7 +256,7 @@ pub(crate) const SERVE_COMMANDS: &[ServeCommand] = &[
     },
     ServeCommand {
         name: "usage",
-        usage: "[models|today|7d|30d|all|daily]",
+        usage: "[models|sources|today|7d|30d|all|daily]",
         description: "Show token usage statistics",
         group: "info",
     },
@@ -393,6 +399,7 @@ mod tests {
             "add-dir",
             "title",
             "skills",
+            "proxy",
         ] {
             assert!(
                 SERVE_COMMANDS.iter().any(|command| command.name == name),

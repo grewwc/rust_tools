@@ -94,7 +94,7 @@ impl App {
             os: self.os.clone(),
             agent_reload_counter: self.agent_reload_counter,
             observers: Vec::new(),
-            // Process-local tool middleware does not propagate into app forks.
+            // Tool middleware is attached separately where the child uses it.
             tool_middlewares: Vec::new(),
             // LLM request middleware follows the same process-local policy.
             llm_middlewares: Vec::new(),
@@ -111,6 +111,7 @@ impl App {
             last_known_prompt_tokens: None,
             last_known_cached_prompt_tokens: None,
             goal_mode: self.goal_mode.clone(),
+            proxy_mode: None,
             last_turn_had_tool_calls: self.last_turn_had_tool_calls,
             last_turn_interrupted: self.last_turn_interrupted,
             prune_marks: self.prune_marks.clone(),
@@ -121,7 +122,19 @@ impl App {
     }
 
     pub(super) fn snapshot_for_driver_context(&self) -> Self {
-        self.fork_baseline()
+        let mut app = self.fork_baseline();
+        app.inherit_team_tool_permissions(self);
+        app
+    }
+
+    pub(super) fn inherit_team_tool_permissions(&mut self, parent: &Self) {
+        self.tool_middlewares.extend(
+            parent
+                .tool_middlewares
+                .iter()
+                .filter(|mw| mw.applies_to_team_workers())
+                .cloned(),
+        );
     }
 
     pub(super) fn fork_for_subagent(&self) -> Self {
@@ -304,6 +317,8 @@ pub(super) struct App {
     /// goal; `Some(goal)` = goal set, the agent keeps driving automatically until
     /// completion.
     pub(super) goal_mode: Option<String>,
+    /// Direct TraeCLI relay state, scoped to the local REPL.
+    pub(super) proxy_mode: Option<super::driver::proxy::ProxyMode>,
     /// Whether the previous turn called tools. In goal mode this decides whether
     /// the goal is complete: if a turn ends with no tool calls, the agent is
     /// considered to have delivered its final result.

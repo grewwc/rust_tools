@@ -79,6 +79,7 @@ pub(in crate::ai) fn cancel_current_process_reflection_daemons(app: &App) -> usi
 }
 
 pub(in crate::ai) fn clear_session_local_runtime_state(app: &mut App) {
+    crate::ai::driver::proxy::invalidate_thread(app);
     cancel_current_process_reflection_daemons(app);
     crate::ai::tools::enable_tools::clear_explicitly_enabled_tools(&app.session_id);
     if let Some(ctx) = app.agent_context.as_mut() {
@@ -2016,6 +2017,7 @@ mod tests {
             last_known_prompt_tokens: None,
             last_known_cached_prompt_tokens: None,
             goal_mode: None,
+            proxy_mode: None,
             last_turn_had_tool_calls: false,
             last_turn_interrupted: false,
             prune_marks: Default::default(),

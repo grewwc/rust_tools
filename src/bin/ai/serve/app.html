@@ -400,6 +400,9 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 /* Keep the merged rows on the shared card gutter: the same 16px inset on
    every side separates them from the group border and header. */
 .execution-group > details > .execution-items { padding:16px; }
+.traecli-activity-group { flex-shrink:0; }
+.traecli-activity-group > details > .traecli-activity-items { padding:16px; }
+.traecli-activity-group > details > summary:focus-visible { outline:2px solid var(--acc-focus); outline-offset:2px; }
 .turn .tool-activity summary { color:var(--fg); }
 .turn .tool-activity[data-running="true"] { border-color:var(--acc-line); }
 #jumpbottom {
@@ -706,6 +709,15 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 #modelpicklist .modelrowdefault { border-bottom:1px solid var(--line); border-radius:12px 12px 0 0; margin-bottom:4px; }
 @keyframes model-up { from { transform:translateY(24px); opacity:.7; } to { transform:translateY(0); opacity:1; } }
 @keyframes model-fade { from { opacity:0; } to { opacity:1; } }
+#proxybadge:not([hidden]) {
+  display:flex; align-items:baseline; gap:6px; flex:1 1 auto; min-inline-size:0;
+  white-space:normal; overflow-wrap:anywhere;
+  color:var(--acc-soft-2); font-size:12px; font-weight:600; line-height:1.35;
+}
+#proxybadge::before {
+  content:""; flex:0 0 auto; inline-size:5px; block-size:5px;
+  border-radius:50%; background:var(--acc);
+}
 /* The team entry is hosted by the layout: phones put it in the override
    summary, desktop closes the override row with it. The sheet is shared. */
 #teamcontrols { display:none; }
@@ -1486,13 +1498,13 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #jumpbottom:hover { background:var(--surface-2); }
   #jumpbottom.show { opacity:1; transform:translateY(0) scale(1); pointer-events:auto; }
   #ovrwrap {
-    display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:start;
+    display:grid; grid-template-columns:minmax(0,1fr) fit-content(40%); align-items:start;
     position:relative; flex-shrink:0; gap:4px 8px; padding:4px 24px 20px;
     border-top:1px solid var(--line); background:transparent; box-shadow:none;
   }
   /* A phone may have closed the disclosure before the viewport widened. */
   #ovrwrap::details-content { display:contents; content-visibility:visible; }
-  #ovrwrap > summary { display:flex; align-items:center; grid-column:2; grid-row:1; padding:0; list-style:none; }
+  #ovrwrap > summary { display:flex; align-items:center; gap:8px; grid-column:2; grid-row:1; min-width:0; padding:0; list-style:none; }
   #ovrwrap > summary::-webkit-details-marker { display:none; }
   #ovrsummary { display:none; }
   #ovr {
@@ -1548,7 +1560,9 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #ovrwrap { grid-template-columns:repeat(3,minmax(0,1fr)); }
   #ovr { display:contents; }
   #modelpickfield { grid-column:1 / 3; grid-row:1; }
-  #ovrwrap > summary { grid-column:3; grid-row:1; min-width:0; }
+  #ovrwrap > summary { grid-column:3; grid-row:1; }
+  #ovrwrap:has(> #ovrsummaryline > #proxybadge:not([hidden])) #modelpickfield { grid-column:1; }
+  #ovrsummaryline:has(> #proxybadge:not([hidden])) { grid-column:2 / -1; }
   #oagent { grid-column:1; grid-row:2; }
   #oeffort { grid-column:2; grid-row:2; }
   #skillfield { grid-column:3; grid-row:2; }
@@ -1623,6 +1637,8 @@ button:active:not(:disabled) { filter:brightness(.96); }
   #ovrwrap > summary { display:flex; align-items:center; gap:8px; min-height:48px; padding:2px 10px; font-size:12px; color:var(--dim); white-space:nowrap; }
   #teamtrigger { min-height:44px; padding:0 12px; gap:6px; background:var(--surface-2); }
   #ovrsummary { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; }
+  #ovrsummaryline:has(> #proxybadge:not([hidden])) > #ovrsummary { display:none; }
+  #ovrsummaryline:has(> #proxybadge:not([hidden])) #teamtrigger { gap:4px; padding-inline:8px; }
   #ovr { flex-direction:column; align-items:stretch; gap:10px; padding:4px 12px 12px; }
   #ovr select { flex:0 0 auto; width:100%; height:46px; padding:0 40px 0 12px; font-size:15px; }
   #modelpickfield { flex:0 0 auto; width:100%; }
@@ -1650,6 +1666,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
   .msg .task-output .task-goal { flex-basis:100%; }
   .msg details summary { min-height:30px; padding:6px 2px; }
   .execution-group > details > .execution-items { padding:8px; }
+  .traecli-activity-group > details > .traecli-activity-items { padding:8px; }
   .msg.md .p { margin:4px 0; }
   .msg.md .h { margin:8px 0 4px; }
   .message-time { font-size:12px; scroll-margin-block:8px; }
@@ -2223,6 +2240,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 <details id="ovrwrap" open>
 <summary id="ovrsummaryline">
 <span id="ovrsummary">model · agent · effort · skill</span>
+<span id="proxybadge" role="status" hidden></span>
 <span id="teamcontrols">
 <button id="teamtrigger" type="button" aria-haspopup="dialog" aria-controls="teampickpanel" aria-expanded="false">
 <span class="teamicon" aria-hidden="true"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6M18 14a5 5 0 0 1 3 4v2"/></svg></span>
@@ -2340,7 +2358,7 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 <div id="sidequeue" hidden>
 <div id="sidequeuehead"><span id="sidequeuecount" role="status" aria-live="polite"></span></div>
-<ul id="sidequeuelist" aria-label="等待发送的 side note"></ul>
+<ul id="sidequeuelist" aria-label="Side note 队列"></ul>
 </div>
 <div id="composer">
 <button id="img" aria-label="上传文件" title="上传文件"></button>
@@ -7383,6 +7401,18 @@ function wireSidebarResize() {
   window.matchMedia?.("(max-width:700px)").addEventListener?.("change", resized);
 }
 // END sidebar resize
+function wireOverrideSummary() {
+  const settings = $("ovrwrap");
+  const phone = window.matchMedia?.(PHONE_LAYOUT_QUERY);
+  settings.open = !phone?.matches;
+  // The desktop row hosts inline settings, so summary clicks keep it open.
+  $("ovrsummaryline").onclick = (event) => {
+    if (!phone?.matches) event.preventDefault();
+  };
+  phone?.addEventListener?.("change", ({ matches }) => {
+    if (!matches) settings.open = true;
+  });
+}
 // The override row is a collapsed <details> on phones, so its summary
 // mirrors the current picks; "default" means the server value is used.
 function syncOvrSummary() {
@@ -9255,7 +9285,8 @@ function recoverRejectedReplyInput(error, input, targetSession, targetBase, draf
 // Persisted runtime origin sidecar, shared with history/types.rs. Content may
 // repeat a real prompt (image rereads), so never infer origin from its text.
 function isRuntimeSyntheticUser(message) {
-  return message.role === "user" && message.reasoning_content === "runtime-origin:synthetic-user:v1";
+  return message.role === "user" && (message.reasoning_content === "runtime-origin:synthetic-user:v1"
+    || typeof message.proxy_side_note_from === "string");
 }
 // Match history::is_side_note_message: origin plus the first text-part envelope.
 function stripLeadingRuntimeReminders(text) {
@@ -9268,6 +9299,9 @@ function stripLeadingRuntimeReminders(text) {
   }
 }
 function sideNoteInfo(message) {
+  if (message.role === "user" && typeof message.proxy_side_note_from === "string") {
+    return { from: message.proxy_side_note_from };
+  }
   if (!isRuntimeSyntheticUser(message)) return null;
   // A leading runtime reminder can be its own text part, so every text part is
   // checked after stripping reminders, not just the first.
@@ -9281,6 +9315,7 @@ function sideNoteInfo(message) {
   return null;
 }
 function sideNoteText(message) {
+  if (typeof message.proxy_side_note_from === "string") return textOf(message.content, true);
   // An image part can precede the envelope as its own `[image: ...]`
   // placeholder line; keep the placeholder and strip only the envelope.
   return stripLeadingRuntimeReminders(textOf(message.content, true))
@@ -9305,6 +9340,7 @@ const PHONE_LAYOUT_QUERY = "(max-width:700px)";
 // one-notch scroll up on a trackpad stays inside a wide tolerance, so the next
 // paint would pull the view back down before the reader ever reaches old rows.
 const FOLLOW_BOTTOM_GAP = 4;
+const TRANSCRIPT_LANDING_FALLBACK_MS = 100;
 let jumpingToBottom = false;
 let outputFollowSuspended = false;
 let transcriptScrollGeneration = 0;
@@ -9327,6 +9363,8 @@ function ownedTranscriptScroll(root = $("msgs"), mounted = true) {
 function clearTranscriptScrollGoal(state = transcriptScrollState) {
   if (!state) return;
   state.following = false;
+  if (state.landingTimer !== null) clearTimeout(state.landingTimer);
+  state.landingTimer = null;
   state.resizeObserver?.disconnect();
   state.mutationObserver?.disconnect();
   state.resizeObserver = null;
@@ -9351,7 +9389,7 @@ function beginTranscriptScroll(id, root = $("msgs")) {
   resetTranscriptScroll();
   transcriptScrollState = {
     sessionId: id, generation: ++transcriptScrollGeneration, root,
-    following: true, children: new Set(), resizeObserver: null, mutationObserver: null,
+    following: true, children: new Set(), resizeObserver: null, mutationObserver: null, landingTimer: null,
   };
 }
 function isRemoteTurnNote(node) {
@@ -9395,6 +9433,22 @@ function watchTranscriptScroll(state) {
     state.mutationObserver.observe(state.root, { childList: true });
   }
 }
+function scheduleTranscriptLandingFallback(state) {
+  if (state.landingTimer !== null) return;
+  state.landingTimer = setTimeout(() => {
+    state.landingTimer = null;
+    const root = state.root;
+    if (ownedTranscriptScroll(root) !== state || !state.following || outputFollowSuspended || jumpingToBottom) return;
+    // A WebView can drop the landing animation frame without a later resize or
+    // lifecycle event. Clear its stale request so subsequent growth can follow.
+    cancelTranscriptFollowFrame();
+    if (!isNearBottom(root)) {
+      root.scrollTop = root.scrollHeight;
+      root._resetScrollTracking?.(false);
+    }
+    updateJumpButton();
+  }, TRANSCRIPT_LANDING_FALLBACK_MS);
+}
 function mountTranscriptScroll(id, follow, root = $("msgs")) {
   const landing = root._transcriptScrollLanding;
   const selected = landing?.sessionId === id && landing.base === executionBase();
@@ -9405,7 +9459,10 @@ function mountTranscriptScroll(id, follow, root = $("msgs")) {
   state.following = follow && !outputFollowSuspended;
   if (state.following) watchTranscriptScroll(state);
   else clearTranscriptScrollGoal(state);
-  if (selected) followOutput(follow, root);
+  if (selected) {
+    followOutput(follow, root);
+    if (state.following) scheduleTranscriptLandingFallback(state);
+  }
 }
 // Scroll position survives a reload per session. `atBottom` is stored instead
 // of a raw offset when the reader is at the live edge, so new output still
@@ -11015,6 +11072,12 @@ function rememberSessionFoldState() {
 }
 // History rows are rebuilt from canonical messages, so their open state is
 // keyed by message identity and kept across reloads.
+function rememberStoredFold(key, open) {
+  if (open) foldOpenState.set(key, true);
+  else foldOpenState.delete(key);
+  if (foldOpenState.size > 300) foldOpenState.delete(foldOpenState.keys().next().value);
+  saveFoldOpenState();
+}
 function bindStoredFold(det, key) {
   det.dataset.foldKey = key;
   if (foldOpenState.has(key)) det.open = foldOpenState.get(key);
@@ -11023,11 +11086,7 @@ function bindStoredFold(det, key) {
     if (det.dataset.autoOpen === "true") { delete det.dataset.autoOpen; return; }
     // Detached desktop folds no longer own the remembered state for their key.
     if (window.matchMedia && window.matchMedia("(min-width:701px)").matches && !det.isConnected) return;
-    if (det.open) foldOpenState.set(key, true);
-    else foldOpenState.delete(key);
-    const oldest = foldOpenState.keys().next();
-    if (foldOpenState.size > 300 && !oldest.done) foldOpenState.delete(oldest.value);
-    saveFoldOpenState();
+    rememberStoredFold(key, det.open);
     // A stored card held outside a group can join once the reader closes it.
     if (!det.open) for (let owner = det.parentNode; owner; owner = owner.parentNode) {
       if (owner._executionGroups) { owner._executionGroups.sync(); break; }
@@ -11810,7 +11869,17 @@ function createSubagentClock(fold, owner) {
   const clock = {
     box: fold.box,
     busy() { return report ? [...records.values()].some((row) => row.task.active) : null; },
-    paint(now) { render(now); },
+    paint(now) {
+      const root = $("msgs");
+      let mounted = fold.box;
+      while (mounted && mounted !== root) mounted = mounted.parentNode;
+      const follow = !!root && mounted === root && root.isConnected !== false
+        && typeof shouldFollowOutput === "function" && typeof followOutput === "function" && shouldFollowOutput(root);
+      render(now);
+      // Clock and reattachment paints bypass mutateTranscript, so they must
+      // carry the existing live-edge intent through the same follow path.
+      if (follow) followOutput(true, root);
+    },
     set(payload, after = null, decoded = null) {
       let event = payload;
       // Stream dispatch supplies its decode while retaining the wire text for
@@ -12191,7 +12260,8 @@ async function ensureTeamConfig(sid, base = store.base) {
   if (state.saving) return state.saving;
   if (!state.pending) return true;
   if (!sid || base !== store.base) return false;
-  const choice = { ...state.choice }, revision = state.revision;
+  const choice = { ...state.choice }, revision = state.revision, token = store.token;
+  const readEpoch = state.loadEpoch;
   state.error = "";
   state.errorSource = "";
   clearConfigRetry(state);
@@ -12207,8 +12277,16 @@ async function ensureTeamConfig(sid, base = store.base) {
       state.revision++;
       // A confirmed mode save can add or remove agent-team. Its response also
       // supersedes skill defaults from reads started before this save.
+      const readDuringSave = state.loadEpoch !== readEpoch;
       const epoch = ++state.loadEpoch;
-      if (key === teamPickKey()) hydrateSessionSkills(cfg, epoch);
+      if (key === teamPickKey()) {
+        hydrateSessionSkills(cfg, epoch);
+        if (token === store.token) {
+          // A config read during the save may already reflect a later change.
+          if (readDuringSave) void loadSessionConfig({ teamOnly: true });
+          else hydrateSessionProxy(cfg.proxy, epoch);
+        }
+      }
       return true;
     } catch (e) {
       state.error = "模式保存失败，选择与输入已保留：" + e.message;
@@ -12548,8 +12626,20 @@ function wireTeamMode() {
 // changes; a fetch that lost the session switch is dropped instead of painting
 // another session's picks onto this one.
 // BEGIN session config hydration
-let pickConfig = { pending: 0, retries: 0, timer: null };
+let pickConfig = { pending: 0, retries: 0, timer: null, proxyLoadEpoch: 0 };
 let pickOptionsPending = false; // connection reset invalidates retained options
+function hydrateSessionProxy(proxy, epoch = 0) {
+  if (epoch < pickConfig.proxyLoadEpoch) return;
+  pickConfig.proxyLoadEpoch = epoch;
+  const badge = $("proxybadge");
+  if (!badge) return;
+  const backend = typeof proxy?.backend === "string" ? proxy.backend.trim() : "";
+  const model = typeof proxy?.model === "string" ? proxy.model.trim() : "";
+  const label = backend ? ["proxy 模式", backend, model].filter(Boolean).join(" · ") : "";
+  if (badge.textContent === label) return;
+  badge.textContent = badge.title = label;
+  badge.hidden = !label;
+}
 function setPickConfigWaiting(waiting) {
   for (const id of ["omodel", "oagent", "oeffort"]) $(id).disabled = waiting;
   syncModelTrigger();
@@ -12562,7 +12652,8 @@ function clearPickConfigRetry() {
 }
 function resetPickConfig(connection = false) {
   clearPickConfigRetry();
-  pickConfig = { pending: 0, retries: 0, timer: null };
+  pickConfig = { pending: 0, retries: 0, timer: null, proxyLoadEpoch: 0 };
+  hydrateSessionProxy(null);
   if (connection) pickOptionsPending = true;
   setPickConfigWaiting(!!sessionId);
 }
@@ -12604,6 +12695,7 @@ async function loadSessionConfig({ teamOnly = false, timeoutMs = 0 } = {}) {
     const timeout = timeoutMs || (!teamOnly && $("omodel")?.disabled ? NETWORK_READ_TIMEOUT_MS : 0);
     const cfg = timeout ? await readJsonWithDeadline(path, timeout) : await (await api(path)).json();
     if (!current()) return;
+    if (state === pickConfig) hydrateSessionProxy(cfg.proxy, epoch);
     // A successful read answers the failure the chip shows, even when the
     // value is discarded below because a newer local intent owns this state.
     clearConfigRetry(team);
@@ -13616,7 +13708,7 @@ function desktopSnapshotCurrent(snapshot) {
   const prompt = $("prompt"), owner = desktopCompletionOwner();
   const editor = $("promptedit");
   const active = document.activeElement;
-  return isDesktopCommandCompletion() && (active === prompt || (!!editor && active === editor)) && owner.base === snapshot.base && owner.sid === snapshot.sid
+  return isDesktopCommandCompletion() === !snapshot.mobile && (active === prompt || (!!editor && active === editor)) && owner.base === snapshot.base && owner.sid === snapshot.sid
     && prompt.value === snapshot.expectedValue && prompt.selectionStart === snapshot.caret && prompt.selectionEnd === snapshot.selectionEnd;
 }
 function desktopCommandSnapshot(context, candidates) {
@@ -13645,14 +13737,15 @@ function desktopRemoteCommandSource(context) {
   const name = context.command?.name.toLowerCase();
   if (name === "plugin" && context.index === 1
       && DESKTOP_PLUGIN_NAME_COMMANDS.includes(context.args[0]?.toLowerCase())) return "/plugins";
-  return (name === "use" || name === "subagent") && /\bbackend\b/.test(context.command.usage)
+  const selectsTraeCli = name === "proxy" || ((name === "use" || name === "subagent") && /\bbackend\b/.test(context.command.usage));
+  return selectsTraeCli
     && context.index === 1 && context.args[0] === "traecli" ? "/subagent-models" : null;
 }
-function desktopRemoteCommandCandidates(context, url) {
+function desktopRemoteCommandCandidates(context, url, mobile = false) {
   const prompt = $("prompt"), owner = desktopCompletionOwner();
-  const key = JSON.stringify([owner.base, owner.sid, url, prompt.value, prompt.selectionStart, prompt.selectionEnd]);
+  const key = JSON.stringify([owner.base, owner.sid, url, prompt.value, prompt.selectionStart, prompt.selectionEnd, mobile]);
   if (desktopCompletion.request?.key === key) return desktopCompletion.request.candidates;
-  const request = { ...desktopCommandSnapshot(context, []), key, candidates: [], epoch: ++desktopCompletion.epoch };
+  const request = { ...desktopCommandSnapshot(context, []), key, mobile, candidates: [], epoch: ++desktopCompletion.epoch };
   desktopCompletion.request = request;
   request.promise = (async () => {
     try {
@@ -13669,7 +13762,8 @@ function desktopRemoteCommandCandidates(context, url) {
         if (argumentNameMatchRank(context.query, value) < 0) return false;
         seen.add(value); return true;
       }).map((value) => ({ display: value, replacement: value }));
-      showDesktopCommandMenu(context, request.candidates);
+      if (mobile) refreshCommandMenu();
+      else showDesktopCommandMenu(context, request.candidates);
     } catch (_) {
       // Keep the empty result until an edit; a failed optional catalog must not
       // cause a request loop or block ordinary composer input.
@@ -13840,7 +13934,8 @@ function commandContext(value, caret, selectionEnd = caret) {
   const stop = rest.search(/\s/);
   const tokenEnd = stop < 0 ? value.length : first + 1 + stop;
   if (end > tokenEnd) {
-    if (value.slice(0, end).includes("\n") || value.slice(first + 1, tokenEnd).toLowerCase() !== "skills") return null;
+    const name = value.slice(first + 1, tokenEnd).toLowerCase();
+    if (value.slice(0, end).includes("\n") || (name !== "skills" && name !== "proxy")) return null;
     const context = desktopCommandContext(value, end, Number.isInteger(selectionEnd) ? selectionEnd : end, commandCatalog);
     return context?.kind === "argument" ? context : null;
   }
@@ -13943,7 +14038,9 @@ function refreshCommandMenu() {
   if (isDesktopCommandCompletion()) { refreshDesktopCommandMenu(); return; }
   const context = commandContext(prompt.value, prompt.selectionStart, prompt.selectionEnd);
   if (!context) { closeCommandMenu(); return; }
-  commandMatches = context.kind === "argument" ? desktopCommandCandidates(context, commandCatalog, desktopCommandSources())
+  const remote = context.command?.name.toLowerCase() === "proxy" && desktopRemoteCommandSource(context);
+  commandMatches = remote ? desktopRemoteCommandCandidates(context, remote, true)
+    : context.kind === "argument" ? desktopCommandCandidates(context, commandCatalog, desktopCommandSources())
     : rankCommandMatches(commandCatalog, context.query);
   commandActive = commandMatches.length ? 0 : -1;
   renderCommandMenu(context.prefix);
@@ -13973,7 +14070,7 @@ function commandReplacementPlan(value, context, command) {
 function acceptCommand(target) {
   if (promptComposing) return false;
   if (isDesktopCommandCompletion()) return acceptDesktopCommand(target);
-  if (desktopCompletion.menu || desktopCompletion.session || desktopCompletion.request) { closeCommandMenu(); return false; }
+  if (desktopCompletion.menu || desktopCompletion.session || (desktopCompletion.request && !desktopCompletion.request.mobile)) { closeCommandMenu(); return false; }
   const command = typeof target === "number" ? commandMatches[target] : target;
   if (!command) return false;
   const prompt = $("prompt");
@@ -13990,7 +14087,7 @@ function acceptCommand(target) {
 function commandKeydown(e) {
   if (promptComposing || e.isComposing || e.keyCode === 229) return false;
   if (isDesktopCommandCompletion()) return desktopCommandKeydown(e);
-  if (desktopCompletion.menu || desktopCompletion.session || desktopCompletion.request) closeCommandMenu();
+  if (desktopCompletion.menu || desktopCompletion.session || (desktopCompletion.request && !desktopCompletion.request.mobile)) closeCommandMenu();
   if ($("cmdmenu").hidden) return false;
   if (e.key === "Escape") { e.preventDefault(); closeCommandMenu(); return true; }
   if (!commandMatches.length) return false;
@@ -16262,7 +16359,7 @@ function histKey(msgs, total) {
 }
 function histEndsTurn(msgs) {
   const tail = msgs[msgs.length - 1];
-  return !!tail && tail.role === "assistant" && !!textOf(tail.content).trim();
+  return !!tail && tail.role === "assistant" && (!!textOf(tail.content).trim() || !!tail.proxy_activity?.length);
 }
 // The prompt rail outlives individual transcript nodes: a history refresh
 // replaces every row before the next animation frame rebuilds the ticks.
@@ -16848,9 +16945,14 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     if (i < firstShown || (isRuntimeSyntheticUser(message) && !sideNoteInfo(message))) continue;
     const text = textOf(message.content, message.role === "user").trim();
     const reasoning = reasoningText(message.reasoning_content);
+    const proxyActivity = message.role === "assistant" && Array.isArray(message.proxy_activity)
+      ? message.proxy_activity : [];
+    const proxyInputId = proxyActivity.length && msgs[i - 1]?.role === "user"
+      ? msgs[i - 1].message_id : null;
     const hasSkillRef = message.role === "user" && Array.isArray(message.content)
       && message.content.some((part) => part?.type === "reference" && part.kind === "skill");
-    if (!text && !reasoning && !hasSkillRef && !(message.task_report && taskReportOf(message.task_report))) continue;
+    if (!text && !reasoning && !proxyActivity.length && !hasSkillRef
+      && !(message.task_report && taskReportOf(message.task_report))) continue;
     const call = calls.get(message.tool_call_id) || null;
     const identity = [message.role || "", text, reasoning, message.tool_call_id || "", call];
     if (message.task_report) identity.push(message.task_report);
@@ -16864,6 +16966,8 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
       message,
       text,
       reasoning,
+      proxyActivity,
+      proxyInputId,
       historyIndex,
       call,
       roundIndex,
@@ -16941,12 +17045,17 @@ function renderHistoryRow(row, parent) {
         messageId: m.message_id, historyIndex: snapshot.historyIndex,
         toolCallIds: (m.tool_calls || []).map((call) => call.id),
         text: snapshot.text, reasoning: snapshot.reasoning, sessionId, base: executionBase(),
+        hasProxyActivity: !!snapshot.proxyActivity?.length,
+        proxyActivity: snapshot.proxyActivity, proxyInputId: snapshot.proxyInputId,
       };
       // A persisted assistant message without tool calls is the terminal answer
       // for the preceding task sequence. Old or truncated running task cards
       // before it must not keep the composer in stop mode after a reload.
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) group.dataset.taskReset = "true";
       parent.appendChild(group);
+      if (snapshot.proxyActivity?.length) {
+        renderStoredTraecliActivity(group, null, snapshot.proxyActivity, sessionId, executionBase(), m.message_id);
+      }
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) observe(group, "answer",
         { taskStates: [], busy: null, resetTasks: true });
       const rateSession = sessionId;
@@ -17054,6 +17163,9 @@ function renderHistoryRow(row, parent) {
     }
     if (row.message.role === "user" && !sideNoteInfo(row.message)) {
       node._historyUserMessageId = row.message.message_id ?? null;
+    }
+    if (typeof row.message.proxy_side_note_from === "string") {
+      node._historyProxySideNoteId = row.message.message_id;
     }
     // A final answer can settle the same subagent panel in place.
     node._aserveRefreshExecution = (next) => {
@@ -17980,11 +18092,13 @@ function addUserBubble(text, index, parent, timeSource = null) {
   if (typeof userBubbleImageRefs === "function" && typeof applyUserBubbleImages === "function") {
     const refs = userBubbleImageRefs(timeSource, null);
     if (refs.length) {
-      applyUserBubbleImages(d, refs, typeof historySession === "string" && historySession ? historySession : sessionId);
+      const sourceSession = timeSource?.source_session_id
+        || (typeof historySession === "string" && historySession ? historySession : sessionId);
+      applyUserBubbleImages(d, refs, sourceSession);
     }
   }
   if (!sideNote && typeof decorateAndLoad === "function") decorateAndLoad(d);
-  d.dataset.historyIndex = String(index);
+  if (index != null) d.dataset.historyIndex = String(index);
   if (!sideNote) return attachUserRewind(d, text, () => rewindTo(index, text));
   d.dataset.sideNote = "true";
   const badge = document.createElement("span");
@@ -18606,13 +18720,15 @@ function ensureConfirmPoll() {
     if (confirmPollBusy()) resetConfirmPollBackoff();
     else if (confirmIdleWait > 0) { confirmIdleWait -= 1; return; }
     const skipBefore = confirmIdleSkip;
-    await pollConfirm({ idleTick: true });
+    const running = await pollConfirm({ idleTick: true });
     if (sid !== sessionId || epoch !== runEpoch) return;
     if (!sessionId) { stopConfirmPoll(); return; }
     // A running turn or a waiting question keeps the two-second cadence; an
     // idle page backs off so weak links are not sampled on every tick.
     if (confirmPollBusy()) resetConfirmPollBackoff();
     else {
+      // A control command in another client can complete between samples.
+      if (running === false) void loadSessionConfig({ teamOnly: true, timeoutMs: NETWORK_READ_TIMEOUT_MS });
       confirmIdleSkip = Math.min(CONFIRM_POLL_IDLE_MAX_SKIP, skipBefore + 1);
       confirmIdleWait = confirmIdleSkip;
     }
@@ -18701,6 +18817,8 @@ function recoveredProgressView(sid = sessionId) {
   let thinking = "";
   let mayStartMidThinking = true;
   let answer = "";
+  let traecliReply = null;
+  let reconnecting = false;
   let answerToolSource = null;
   let replayUserId = null;
   let followingAnswer = null;
@@ -18936,6 +19054,100 @@ function recoveredProgressView(sid = sessionId) {
     return { matchedTools, matchedRounds, owners: scopedOwners, subagentReports, ownsCalls, finalAnswer };
   };
   const historyOwned = new Set();
+  const liftedTraecliOutput = new Map();
+  const proxyActivityOwners = new Map();
+  const proxyNoteBoundary = (id, before) => {
+    const marker = document.createElement("div");
+    marker.hidden = true;
+    marker._proxySideNoteId = id;
+    box.insertBefore(marker, before);
+    return marker;
+  };
+  const positionTraecliOutput = () => {
+    const root = box.parentNode;
+    proxyActivityOwners.clear();
+    if (!root) return;
+    const canonical = new Map();
+    for (const row of root.children) {
+      const id = row._historyProxySideNoteId ?? row._historyAssistant?.messageId;
+      if (id != null) canonical.set(id, row);
+      const inputId = row._historyAssistant?.proxyInputId;
+      if (inputId != null) proxyActivityOwners.set(inputId, row);
+    }
+    const firstOutput = new Map();
+    const retiredActivity = new Map();
+    const isGroup = (node) => node.classList.contains("traecli-activity-group");
+    let anchor = null;
+    let adjacentGroup = null;
+    // Keep slots in wire order when their visible rows move beside canonical
+    // history. Incremental history can mount a later anchor on its next read.
+    for (const row of [...box.children].reverse()) {
+      const id = row._proxySideNoteId ?? row._replayAnswerSource?.messageId;
+      if (canonical.has(id)) {
+        anchor = canonical.get(id);
+        if (row._proxySideNoteId != null && !row.hidden) {
+          proxyNoteBoundary(id, row);
+          row.remove();
+        }
+      }
+      const output = row._replayTraecliOutput || (row._traecliPreview || isGroup(row) ? row : null);
+      if (!output) {
+        // A delivered note stays a boundary even while its canonical row
+        // is outside the mounted history window.
+        if (row._proxySideNoteId != null || !row.hidden) adjacentGroup = null;
+        continue;
+      }
+      if (output._proxyActivityReplyId != null || output._proxyActivityInputId != null) {
+        const owner = output._proxyActivityReplyId != null
+          ? canonical.get(output._proxyActivityReplyId) : proxyActivityOwners.get(output._proxyActivityInputId);
+        if (owner?._historyAssistant?.hasProxyActivity) {
+          if (!retiredActivity.has(owner)) retiredActivity.set(owner, []);
+          retiredActivity.get(owner).push(output);
+          output.remove();
+          if (row !== output) row.remove();
+        } else if (row !== output) {
+          box.insertBefore(output, row);
+          row.remove();
+        }
+        liftedTraecliOutput.delete(output);
+        adjacentGroup = null;
+        continue;
+      }
+      if (anchor) {
+        if (row === output) {
+          const slot = document.createElement("div");
+          slot.hidden = true;
+          slot._replayTraecliOutput = output;
+          box.insertBefore(slot, row);
+          liftedTraecliOutput.set(output, slot);
+        }
+        const before = firstOutput.get(anchor) || anchor;
+        if (output.parentNode !== root || output.nextElementSibling !== before) root.insertBefore(output, before);
+        if (isGroup(output) && before === adjacentGroup) {
+          mergeTraecliActivity(output, before);
+          liftedTraecliOutput.get(before).remove();
+          liftedTraecliOutput.delete(before);
+        }
+        firstOutput.set(anchor, output);
+        adjacentGroup = isGroup(output) ? output : null;
+      } else {
+        if (row !== output) {
+          box.insertBefore(output, row);
+          row.remove();
+          liftedTraecliOutput.delete(output);
+        }
+        adjacentGroup = null;
+      }
+    }
+    for (const [owner, rows] of retiredActivity) {
+      const stored = owner._historyAssistant;
+      rememberTraecliActivityFolds(rows.reverse(), stored.proxyActivity, sid, base, stored.messageId);
+      for (const group of owner.querySelectorAll(".traecli-activity-group")) {
+        const det = group.querySelector("details");
+        if (foldOpenState.has(det.dataset.foldKey)) det.open = true;
+      }
+    }
+  };
   const historyHidesAnswer = (node) => node._replayHistoryOwned || node._replayHistoryPending;
   const renderSealedAnswer = (node, text) => {
     node.hidden = false;
@@ -18952,6 +19164,7 @@ function recoveredProgressView(sid = sessionId) {
     const { owners, ownsCalls, matchedTools } = scope || historyForTurn();
     const lastOwner = owners.findLast((owner) => owner.text);
     const claimed = new Set(historyOwned);
+    let retiredAnswer = false;
     // A committed reply may have no message ID yet and its final assistant row
     // carries no tool calls. Compare its body within the scoped history.
     for (const candidate of unowned) {
@@ -18972,7 +19185,10 @@ function recoveredProgressView(sid = sessionId) {
         claimed.add(match);
         candidate._replayHistoryOwned = source?.messageId != null || (ownsCalls && (!match.toolCallIds.length || completedTool));
         candidate._replayHistoryPending = !candidate._replayHistoryOwned;
-        if (candidate._replayHistoryOwned) historyOwned.add(match);
+        if (candidate._replayHistoryOwned) {
+          historyOwned.add(match);
+          retiredAnswer = true;
+        }
         candidate.hidden = true;
         candidate.innerHTML = "";
       } else if (candidate._replayHistoryPending) {
@@ -18985,6 +19201,7 @@ function recoveredProgressView(sid = sessionId) {
         }
       }
     }
+    if (retiredAnswer && !scope) positionTraecliOutput();
   };
   const deferTool = (tool, before = phaseBubble) => {
     if (deferredTools.has(tool.key)) return;
@@ -19075,6 +19292,7 @@ function recoveredProgressView(sid = sessionId) {
     if (followingAnswer && box.nextElementSibling !== followingAnswer) moveBefore(root, followingAnswer);
     reconcileAnswerHistory(true, scope);
     reconcileExecutionHistory(scope);
+    positionTraecliOutput();
   };
   const userMessage = (source) => {
     const id = source?.message_id;
@@ -19112,7 +19330,7 @@ function recoveredProgressView(sid = sessionId) {
         bubble.dataset.segmentSealed = "1";
         if (!bubble._replayHistoryPending) renderSealedAnswer(bubble, answer);
       } else {
-        bubble.remove();
+        if (!traecliReply) bubble.remove();
         answerBubbles.pop();
       }
     } else {
@@ -19151,7 +19369,8 @@ function recoveredProgressView(sid = sessionId) {
     const rate = tokenRate || (measured ? "output " + measured : "") || lastOutputRate;
     const counts = statusRateText((isPhoneLayout() && think && thinkRate ? "reasoning " + thinkRate : rate)
       || (outputRate.counts() ? "output " + outputRate.counts() : ""));
-    phaseBubble.textContent = activity.label() + (counts ? " · " + counts : "") + " · " + formatElapsed(Date.now() - turnStartedAt());
+    const label = reconnecting ? "Reconnecting…" : activity.label();
+    phaseBubble.textContent = label + (counts ? " · " + counts : "") + " · " + formatElapsed(Date.now() - turnStartedAt());
   };
   // The retained tail arrives as a burst, and a markdown paint per delta would
   // render the whole answer once per event. State still updates per event in
@@ -19173,7 +19392,7 @@ function recoveredProgressView(sid = sessionId) {
     answerPaintTimer = null;
     if (closed || !bubble) return;
     const stored = historyHidesAnswer(bubble);
-    bubble.hidden = !answer || Boolean(stored);
+    bubble.hidden = !(traecliReply ? answer.trim() : answer) || Boolean(stored);
     if (!stored) bubble.innerHTML = renderMarkdown(answer, false);
     if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
       bubble.parentNode._executionGroups.sync();
@@ -19225,6 +19444,8 @@ function recoveredProgressView(sid = sessionId) {
   };
   const phaseTimer = setInterval(paintPhase, 1000);
   paintPhase();
+  positionTraecliOutput();
+  let clearSideNoteReply;
   return {
     box,
     get userMessageId() { return replayUserId; },
@@ -19264,7 +19485,26 @@ function recoveredProgressView(sid = sessionId) {
       answer += text; outputRate.observe(text); paintAnswer(timeSource);
     },
     replace(text, timeSource = null) {
-      endThinking(); ensureAnswerBubble(timeSource);
+      endThinking();
+      const commit = traecliReply?.commit(text, answer, timeSource, (node) => {
+        node._replayAnswerSource = { messageId: timeSource.message_id };
+      });
+      const owner = proxyActivityOwners.get(timeSource?.proxy_input_message_id);
+      const alreadyStored = owner && owner._historyAssistant.messageId === timeSource.message_id && owner.parentNode === box.parentNode;
+      if (!alreadyStored && commitTraecliActivity(box, phaseBubble, timeSource, sid, base, liftedTraecliOutput)) positionTraecliOutput();
+      if (commit) {
+        text = commit.tail;
+        if (!text.trim()) {
+          cancelAnswerPaint();
+          answer = "";
+          sealAnswerSegment();
+          commit.last._messageTimeSource = { ...timeSource, source_session_id: sid };
+          if (!commit.last.hidden) setMessageTimestamp(commit.last, commit.last._messageTimeSource);
+          reconcileAnswerHistory(true);
+          return;
+        }
+      }
+      ensureAnswerBubble(timeSource);
       // Tool-round narration is committed after its tools finish. The matched
       // call round can identify the assistant row when replace has no message ID.
       bubble._replayHistoryOwned = false;
@@ -19307,17 +19547,42 @@ function recoveredProgressView(sid = sessionId) {
       }
     },
     requestError(text) {
+      clearSideNoteReply?.();
       if (box.querySelector(".live-request-error")) return;
       const row = addMsg("err", text, "asst err live-request-error", box);
       box.insertBefore(row, phaseBubble);
     },
-    commandOutput(text) {
-      const row = addMsg("command", text, "asst command-output live-command-output", box);
-      box.insertBefore(row, phaseBubble);
+    commandOutput(text, source) {
+      if (text.startsWith("[traecli] ")) {
+        (traecliReply ||= createTraecliReply(box, answerBubbles)).record(bubble, answer);
+        cancelAnswerPaint();
+        sealAnswerSegment();
+      }
+      const owner = proxyActivityOwners.get(source?.proxy_input_message_id);
+      if (owner && owner.parentNode === box.parentNode) return;
+      appendCommandOutput(box, phaseBubble, text, null, source);
+    },
+    proxySideNoteStarted(deliveryId) {
+      clearSideNoteReply = showProxySideNoteReply(sid, base, deliveryId);
+    },
+    proxySideNote(message) {
+      if (!Number.isSafeInteger(bubble?._replayAnswerSource?.messageId)) answer = "";
+      sealAnswerSegment();
+      traecliReply = null;
+      if (storedProxySideNoteIds(box.parentNode).has(message.message_id)) {
+        proxyNoteBoundary(message.message_id, phaseBubble);
+        positionTraecliOutput();
+      } else {
+        appendProxySideNote(box, phaseBubble, message, sid);
+      }
+      if (sid === sessionId && base === executionBase()) void refreshSideNotes();
     },
     phase(text, waiting) { activity.setPhase(text, waiting); paintPhase(); },
+    setReconnecting(value) { reconnecting = value; paintPhase(); },
     finish(reason = "ended", source = null) {
+      clearSideNoteReply?.();
       flushAnswerPaint();
+      if (traecliReply && bubble && !answer.trim()) sealAnswerSegment();
       if (bubble && source) bubble._messageTimeSource = { ...source, source_session_id: sid };
       if (bubble && Number.isSafeInteger(source?.message_id) && source.message_id > 0) {
         bubble._replayAnswerSource = { messageId: source.message_id };
@@ -19345,6 +19610,7 @@ function recoveredProgressView(sid = sessionId) {
       phaseBubble.remove();
     },
     remove() {
+      clearSideNoteReply?.();
       cancelAnswerPaint();
       closed = true;
       clearInterval(phaseTimer);
@@ -19354,6 +19620,8 @@ function recoveredProgressView(sid = sessionId) {
       // The replay box can anchor the last folded history card. Restore the
       // slots while that box still has its original sibling position.
       transcript?._executionGroups?.restore();
+      for (const row of liftedTraecliOutput.keys()) removeDisplayedNode(row);
+      liftedTraecliOutput.clear();
       removeDisplayedNode(box);
       transcript?._executionGroups?.sync();
     },
@@ -19366,6 +19634,220 @@ function handleReplayEvent(sid, kind, payload, view) {
 }
 
 // BEGIN execution event dispatcher
+function storedProxySideNoteIds(root) {
+  return new Set(Array.from(root?.children || [], (row) => row._historyProxySideNoteId));
+}
+
+function appendProxySideNote(parent, before, message, sid) {
+  const bubble = addUserBubble(message.content, null, parent, { ...message, source_session_id: sid });
+  const row = bubble.parentNode;
+  row._proxySideNoteId = message.message_id;
+  parent.insertBefore(row, before);
+}
+
+function updateTraecliActivityCount(group, body) {
+  group.querySelector("summary").textContent = "TraeCLI activity · " + body.children.length;
+}
+
+function mergeTraecliActivity(group, following) {
+  const body = group.querySelector(".traecli-activity-items");
+  for (const line of [...following.querySelector(".traecli-activity-items").children]) body.appendChild(line);
+  group.querySelector("details").open ||= following.querySelector("details").open;
+  updateTraecliActivityCount(group, body);
+  following.remove();
+}
+
+function mergeAdjacentTraecliActivity(parent) {
+  let group = null;
+  for (const row of [...parent.children]) {
+    if (!row.classList.contains("traecli-activity-group")) {
+      group = null;
+    } else if (!group || group._proxyActivityInputId !== row._proxyActivityInputId
+      || group._proxyActivityReplyId !== row._proxyActivityReplyId) {
+      group = row;
+    } else {
+      mergeTraecliActivity(group, row);
+    }
+  }
+}
+
+function isTraecliActivityPreview(text) {
+  return text.startsWith("[traecli] command: ") || text === "[traecli] command started"
+    || text.startsWith("[traecli] tool ");
+}
+
+function appendCommandOutput(parent, before, text, storedKey = null, source = null) {
+  const rowClass = "asst command-output live-command-output";
+  const inputId = source?.proxy_input_message_id;
+  if (!isTraecliActivityPreview(text)) {
+    const row = addMsg("command", text, rowClass, parent);
+    if (text.startsWith("[traecli] ")) row._traecliPreview = text;
+    row._proxyActivityInputId = inputId;
+    row._proxyActivityIndex = source?.proxy_activity_index;
+    parent.insertBefore(row, before);
+    return row;
+  }
+  // Canonical rows can take over visible content while its replay slot still
+  // marks a boundary. A blank, provisional answer has already been removed.
+  const previous = before ? before.previousElementSibling : parent.lastElementChild;
+  let group = previous?._replayTraecliOutput || previous;
+  if (!group?.classList.contains("traecli-activity-group") || group._proxyActivityReplyId != null
+    || group._proxyActivityInputId !== inputId) {
+    // Replaying the same turn and run sequence restores the reader's choice.
+    // The first row guards against shifted ordinals in a clipped replay.
+    let key;
+    if (!storedKey) {
+      const ordinal = (parent._traecliActivityOrdinal = (parent._traecliActivityOrdinal || 0) + 1);
+      key = executionFoldKey(parent, "traecli-activity:" + JSON.stringify([ordinal, text]));
+    }
+    const fold = addFold("", "", parent, key);
+    group = fold.box;
+    group.classList.add("traecli-activity-group");
+    group._proxyActivityInputId = inputId;
+    fold.body.className = "turn traecli-activity-items";
+    parent.insertBefore(group, before);
+    if (storedKey) bindStoredFold(group.querySelector("details"), storedKey);
+  }
+  const body = group.querySelector(".traecli-activity-items");
+  const row = addMsg("command", text, rowClass, body);
+  row._traecliPreview = text;
+  row._proxyActivityIndex = source?.proxy_activity_index;
+  updateTraecliActivityCount(group, body);
+  return group;
+}
+
+function proxyActivityFoldKey(sid, base, messageId, index) {
+  return "traecli-activity:" + JSON.stringify([base, sid, messageId, index]);
+}
+
+function renderStoredTraecliActivity(parent, before, steps, sid, base, messageId) {
+  const rows = new Set();
+  for (const [index, text] of steps.entries()) {
+    rows.add(appendCommandOutput(parent, before, text, proxyActivityFoldKey(sid, base, messageId, index)));
+  }
+  return rows;
+}
+
+function rememberTraecliActivityFolds(rows, steps, sid, base, id, watch = false) {
+  const seen = Array.from(rows).flatMap((row) => {
+    const group = row.querySelector(".traecli-activity-items");
+    const fold = group ? row.querySelector("details") : null;
+    return Array.from(group?.children || [row], (line) => ({ text: line._traecliPreview, index: line._proxyActivityIndex, fold }));
+  });
+  const complete = seen.length === steps.length && seen.every((line, index) => line.text === steps[index]
+    && (line.index == null || line.index === index));
+  // History groups consecutive previews around failures. A live reply can also
+  // split a group with prose, and a retained stream can start partway through it.
+  let start = 0;
+  const starts = steps.map((step, index) => isTraecliActivityPreview(step) ? start : (start = index + 1));
+  const folds = new Map();
+  let next = 0;
+  for (const { text, index: observedIndex, fold } of seen) {
+    // Scoped frames retain their exact slot through a clipped replay. Match
+    // older previews from left to right, consuming each stored occurrence once.
+    const index = observedIndex ?? steps.indexOf(text, next);
+    if (index < next || steps[index] !== text) continue;
+    next = index + 1;
+    if (!fold) continue;
+    const key = proxyActivityFoldKey(sid, base, id, starts[index]);
+    if (!folds.has(key)) folds.set(key, new Set());
+    folds.get(key).add(fold);
+  }
+  for (const [key, details] of folds) {
+    const group = [...details];
+    const open = () => group.some((det) => det.open);
+    if (open()) rememberStoredFold(key, true);
+    if (watch && complete) {
+      if (!open() && foldOpenState.has(key)) group[0].open = true;
+      for (const det of group) det.addEventListener("toggle", () => {
+        if (det.isConnected) rememberStoredFold(key, open());
+      });
+    }
+  }
+  return complete;
+}
+
+function commitTraecliActivity(parent, before, source, sid, base, lifted = null) {
+  const steps = Array.isArray(source?.proxy_activity) ? source.proxy_activity : [];
+  const id = source?.message_id;
+  const inHistory = source?.proxy_activity_in_history === true;
+  if ((!steps.length && !inHistory) || !Number.isSafeInteger(id) || id <= 0) return false;
+  const slots = new Map();
+  for (const slot of parent.children) {
+    const row = slot._replayTraecliOutput || slot;
+    if (row._proxyActivityReplyId === id) return true;
+    if (source.proxy_input_message_id != null && row._proxyActivityInputId != null
+      && row._proxyActivityInputId !== source.proxy_input_message_id) continue;
+    if (row._proxyActivityReplyId == null && (row._traecliPreview || row.classList.contains("traecli-activity-group"))) {
+      slots.set(row, slot);
+    }
+  }
+  if (inHistory) {
+    const marker = appendCommandOutput(parent, before, "[traecli] Full activity is available in history.", null, source);
+    for (const row of slots.keys()) row._proxyActivityReplyId = id;
+    marker._proxyActivityReplyId = id;
+    return true;
+  }
+  const complete = rememberTraecliActivityFolds(slots.keys(), steps, sid, base, id, true);
+  let rows = slots.keys();
+  if (!complete) {
+    // The committed reply covers a lost FIFO or clipped replay without waiting
+    // for the next history request. Replace only this reply's transient steps.
+    const first = slots.values().next().value;
+    rows = renderStoredTraecliActivity(parent, first || before, steps, sid, base, id);
+    for (const [row, slot] of slots) {
+      row.remove();
+      if (slot !== row) slot.remove();
+      lifted?.delete(row);
+    }
+  }
+  for (const row of rows) row._proxyActivityReplyId = id;
+  return true;
+}
+
+function createTraecliReply(parent, answerBubbles) {
+  let sealedText = "";
+  const segments = [];
+  return {
+    record(node, text) {
+      sealedText += text;
+      if (node && text.trim() && !node._replayHistoryOwned) segments.push({ node, text });
+    },
+    commit(text, pending, source, bindSegment) {
+      if (!segments.length || !Number.isSafeInteger(source?.message_id) || source.message_id <= 0) return null;
+      // Proxy persists one answer per submission. Keep the already placed
+      // segments and apply the rest to the current bubble. A clipped replay
+      // can start at a suffix of the full body.
+      const observed = sealedText + pending;
+      const start = text.endsWith(observed) ? text.length - observed.length : 0;
+      if (!text.startsWith(sealedText, start)) {
+        for (const { node } of segments) {
+          node.remove();
+          answerBubbles.splice(answerBubbles.indexOf(node), 1);
+        }
+        segments.length = 0;
+        sealedText = "";
+        mergeAdjacentTraecliActivity(parent);
+        return null;
+      }
+      const tail = text.slice(start + sealedText.length);
+      if (start) {
+        const prefix = text.slice(0, start), first = segments[0];
+        sealedText = prefix + sealedText;
+        first.text = prefix + first.text;
+        if (first.node._replayAnswerText !== undefined) first.node._replayAnswerText = first.text;
+        if (!first.node.hidden) {
+          first.node.innerHTML = renderMarkdown(first.text, false);
+          decorateAndLoad(first.node);
+          addAnswerCopy(first.node, first.text);
+        }
+      }
+      for (const { node } of segments) bindSegment?.(node);
+      return { tail, last: segments.at(-1).node };
+    },
+  };
+}
+
 function decodeExecutionEvent(kind, payload) {
   try { return { kind, payload, value: JSON.parse(payload), parsed: true }; }
   catch (_) { return { kind, payload, value: null, parsed: false }; }
@@ -19424,11 +19906,22 @@ function dispatchRequestDone(event, view, policy) {
   if (!policy.phaseBeforeRequestDone) view.phase("Processing…");
 }
 
+function executionWaitLabel(view) {
+  return view.proxyBackend === "traecli" ? "Waiting for TraeCLI…" : "Waiting for model…";
+}
+
+function setExecutionProxyBackend(view, backend) {
+  if (backend !== "traecli") return;
+  view.proxyBackend = backend;
+  if (!view.receivedProgress) view.phase(executionWaitLabel(view));
+}
+
 const EXECUTION_EVENT_HANDLERS = Object.freeze({
+  proxy_backend(event, view) { setExecutionProxyBackend(view, event.value?.backend); },
   thinking_start(event, view) {
     view.endThinking(true);
     view.sealAnswerSegment();
-    view.phase("Waiting for model…");
+    view.phase(executionWaitLabel(view));
   },
   thinking(event, view) {
     withParsedExecutionEvent(event, (value) => {
@@ -19462,11 +19955,25 @@ const EXECUTION_EVENT_HANDLERS = Object.freeze({
   },
   command_output(event, view) {
     withParsedExecutionEvent(event, (value) => {
-      if (typeof value.text === "string" && value.text) view.commandOutput(value.text);
+      if (typeof value.text !== "string" || !value.text) return;
+      if (Number.isSafeInteger(value.proxy_input_message_id)) view.commandOutput(value.text, value);
+      else view.commandOutput(value.text);
     });
   },
   delta(event, view, policy) { dispatchAnswerEvent(event, view, policy, "delta", "delta"); },
   replace(event, view, policy) { dispatchAnswerEvent(event, view, policy, "text", "replace"); },
+  proxy_side_note_started(event, view) {
+    const id = event.value?.delivery_id;
+    if (typeof id === "string" && id) view.proxySideNoteStarted(id);
+  },
+  proxy_side_note(event, view) {
+    withParsedExecutionEvent(event, (message) => {
+      if (message.role !== "user" || typeof message.content !== "string"
+        || typeof message.proxy_side_note_from !== "string" || !Number.isSafeInteger(message.message_id)) return;
+      view.proxySideNote(message);
+      view.phase(executionWaitLabel(view));
+    });
+  },
   answer_pending(event, view) {
     // Buffered prose may precede more tool calls; it is not a final reply.
     view.answerPending?.();
@@ -19534,6 +20041,7 @@ function dispatchExecutionEvent(kind, payload, view, source) {
   if (!Object.hasOwn(EXECUTION_EVENT_HANDLERS, kind)) return;
   const event = decodeExecutionEvent(kind, payload);
   if (event.value?.user_message) view.userMessage?.(event.value.user_message);
+  if (kind !== "proxy_backend" && kind !== "thinking_start") view.receivedProgress = true;
   // Semantics run synchronously in wire order; only the source view decides
   // when to paint. Terminal frames and transport recovery stay with callers.
   dispatchExecutionProjection(EXECUTION_EVENT_HANDLERS, kind, event, view, source);
@@ -19660,6 +20168,9 @@ async function attachEvents({ replaceOverdue = false } = {}) {
       }
       view.userMessage({ message_id: Number(promptId) });
     }
+    const proxyBackend = res.headers?.get("x-replay-proxy-backend");
+    if (proxyBackend) setExecutionProxyBackend(view, proxyBackend);
+    if (resumed) view.setReconnecting(false);
     eventFailures = 0;
     clearEventWarnings(sid, epoch);
     armSilence();
@@ -19739,13 +20250,14 @@ async function attachEvents({ replaceOverdue = false } = {}) {
       // Keep the progress card mounted across the short gap so the reattach
       // resumes after the last seen sequence instead of replaying the tail.
       replayResume = { sid, base, epoch, view, seq: replaySeq };
-      view.phase("Reconnecting…");
+      view.setReconnecting(true);
     } else {
       view.remove();
       if (recoveredView === view) recoveredView = null;
       if (replayResume && replayResume.view === view) replayResume = null;
     }
     if (!owned) return;
+    if (finished) void loadSessionConfig({ teamOnly: true });
     if (retry) {
       ensureConfirmPoll(); // fallback while the event stream is down
       setTimeout(() => {
@@ -20066,6 +20578,27 @@ async function sendSideNote() {
   }
 }
 let sideNotesSeq = 0;
+let displayedSideNotes = null;
+const proxySideNoteReplies = new Map();
+
+function showProxySideNoteReply(sid, base, deliveryId) {
+  const key = JSON.stringify([base, sid]);
+  const reply = { deliveryId };
+  const update = () => {
+    if (sid !== sessionId || base !== executionBase()) return;
+    if (displayedSideNotes?.sid === sid && displayedSideNotes.base === base) {
+      renderSideNotes(displayedSideNotes.notes);
+    }
+    void refreshSideNotes();
+  };
+  proxySideNoteReplies.set(key, reply);
+  update();
+  return () => {
+    if (proxySideNoteReplies.get(key) !== reply) return;
+    proxySideNoteReplies.delete(key);
+    update();
+  };
+}
 // A queued note is drained by the turn child at its next request, which can land
 // after the turn's own polling stopped. Keep a slow re-check while the queue is
 // non-empty so the bar cannot stay on a stale waiting state.
@@ -20088,10 +20621,14 @@ function watchSideNotes(active) {
 function renderSideNotes(notes) {
   const box = $("sidequeue");
   if (!box) return;
+  const sid = sessionId, base = executionBase();
+  displayedSideNotes = { sid, base, notes };
+  const replying = proxySideNoteReplies.get(JSON.stringify([base, sid]))?.deliveryId;
   const list = $("sidequeuelist");
   box.hidden = notes.length === 0;
-  $("sidequeuecount").textContent = notes.length
-    ? notes.length + " 条 side note 等待发送"
+  const waiting = notes.filter((note) => !replying || note.delivery_id !== replying).length;
+  $("sidequeuecount").textContent = waiting
+    ? waiting + " 条 side note 等待发送"
     : "";
   list.textContent = "";
   for (const item of notes) {
@@ -20099,6 +20636,7 @@ function renderSideNotes(notes) {
     const from = document.createElement("span");
     from.className = "from";
     from.textContent = item.from === "user" ? "你" : (item.from || "agent");
+    if (replying && item.delivery_id === replying) from.textContent += " · 已发送 · 回复中";
     const text = document.createElement("span");
     text.className = "text";
     const content = document.createElement("span");
@@ -20409,6 +20947,7 @@ async function runCdCommand(text) {
     if (!sameConnection()) return true;
     out = [data.stdout || "", data.stderr || ""].filter(Boolean).join("\n").trim();
     applySessionCwd(sid, data.cwd);
+    if (sid === sessionId) void loadSessionConfig({ teamOnly: true });
   } catch (e) {
     if (sameConnection()) addMsg("err", "cd failed: " + e.message, "asst err");
     return true;
@@ -20895,6 +21434,7 @@ async function send() {
   // live bubble instead of being concatenated into the first one.
   const answerBubbles = [bubble];
   const phaseBubble = addMsgMd("", box);
+  let clearSideNoteReply;
   phaseBubble.classList.add("pending");
   // Mount the first visible turn state before following once; scrolling the
   // user row and then the status row produces the visible two-step jump.
@@ -20977,6 +21517,7 @@ async function send() {
   // Markdown still renders from the complete reply because an unfinished fence
   // can change how all following lines are interpreted.
   let raw = "";
+  let traecliReply = null;
   let paintTimer = null;
   const paint = () => {
     paintTimer = null;
@@ -20999,7 +21540,7 @@ async function send() {
       thinkingDirty = false;
     }
     if (answerDirty) {
-      bubble.hidden = !raw;
+      bubble.hidden = !(traecliReply ? raw.trim() : raw);
       bubble.classList.remove("pending");
       bubble.innerHTML = renderMarkdown(raw, false);
       // The formulas are not typeset while the reply is still arriving: the
@@ -21155,6 +21696,18 @@ async function send() {
     },
     replace(text, timeSource = null) {
       closeThinkingPhase();
+      const commit = traecliReply?.commit(text, raw, timeSource);
+      commitTraecliActivity(box, phaseBubble, timeSource, sid, sendBase);
+      if (commit) {
+        text = commit.tail;
+        if (!text.trim()) {
+          raw = "";
+          sealAnswerSegment();
+          commit.last._messageTimeSource = timeSource;
+          setMessageTimestamp(commit.last, timeSource);
+          return;
+        }
+      }
       ensureAnswerBubble();
       if (timeSource) bubble._messageTimeSource = timeSource;
       raw = text;
@@ -21218,6 +21771,7 @@ async function send() {
       schedulePaint();
     },
     requestError(text) {
+      clearSideNoteReply?.();
       if (box.querySelector(".live-request-error")) return;
       mutateTranscript(() => {
         const row = addMsg("err", text, "asst err live-request-error", box);
@@ -21225,12 +21779,27 @@ async function send() {
       });
       schedulePaint();
     },
-    commandOutput(text) {
+    commandOutput(text, source) {
       mutateTranscript(() => {
-        const row = addMsg("command", text, "asst command-output live-command-output", box);
-        box.insertBefore(row, phaseBubble);
+        if (text.startsWith("[traecli] ")) {
+          (traecliReply ||= createTraecliReply(box, answerBubbles)).record(bubble, raw);
+          sealAnswerSegment();
+        }
+        appendCommandOutput(box, phaseBubble, text, null, source);
       });
       schedulePaint();
+    },
+    proxySideNoteStarted(deliveryId) {
+      clearSideNoteReply = showProxySideNoteReply(sid, sendBase, deliveryId);
+    },
+    proxySideNote(message) {
+      const previous = bubble;
+      if (!Number.isSafeInteger(previous?._messageTimeSource?.message_id)) raw = "";
+      sealAnswerSegment();
+      traecliReply = null;
+      if (previous?.dataset.segmentSealed) setMessageTimestamp(previous, previous._messageTimeSource);
+      mutateTranscript(() => appendProxySideNote(box, phaseBubble, message, sid));
+      if (sid === sessionId && sendBase === executionBase()) void refreshSideNotes();
     },
   };
   // END live event view
@@ -21305,6 +21874,7 @@ async function send() {
         const { kind, payload } = parseBlock(rawBlock);
         if (kind !== "" || payload) armProgress();
         if (kind === "done") {
+          clearSideNoteReply?.();
           if (payload) {
             try {
               const source = JSON.parse(payload);
@@ -21390,6 +21960,7 @@ async function send() {
   // whether or not the box stays on screen.
   clearInterval(phaseTimer);
   thinkingRates.stop();
+  clearSideNoteReply?.();
   updateExecutionModel({ kind: "live", entry: null }, sid, sendBase);
   if (wentStale || sid !== sessionId || sendBase !== executionBase()) activity.remove?.();
   // The server persisted this input before it ran the turn, so history keeps
@@ -21424,8 +21995,8 @@ async function send() {
   else followOutput(finishFollow);
   loadInfo();
   loadSessions();
-  // Commands such as /skills pin, /use and /reset persist defaults in the
-  // child. Restore them from config after the command finishes.
+  // Commands such as /proxy, /skills pin and /use persist session state in
+  // the child. Read it back after the command finishes.
   if (sid === sessionId && sendBase === store.base) void loadSessionConfig({ teamOnly: true });
 }
 // END composer send
@@ -21657,7 +22228,7 @@ function wire() {
     $("info").title = "The browser reports no network connection";
   });
   // END history resume events
-  if (window.matchMedia && matchMedia("(max-width: 700px)").matches) $("ovrwrap").open = false;
+  wireOverrideSummary();
   $("scrim").onclick = () => setDrawer(false);
   $("omodel").onchange = () => savePick();
   $("oagent").onchange = () => { syncPickTrigger("agent"); savePick(); };

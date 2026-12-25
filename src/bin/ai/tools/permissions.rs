@@ -2,6 +2,7 @@ use std::future::Future;
 use std::io::IsTerminal;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use rust_tools::cw::SkipMap;
 
@@ -229,6 +230,10 @@ impl ToolMiddleware for PermissionMiddleware {
             permissions: Arc::clone(&self.permissions),
         })
     }
+
+    fn applies_to_team_workers(&self) -> bool {
+        true
+    }
 }
 
 struct PermissionExecutor {
@@ -245,26 +250,32 @@ enum CallDecision {
 }
 
 impl PermissionExecutor {
-    /// Resolve each call's decision. `Ask` prompts synchronously on the local
-    /// terminal, or through the serve client when this process has no terminal
-    /// of its own; an unreachable prompt or a declined/interrupted answer
-    /// fails closed to `Deny`.
-    fn decide(&self, tool_calls: &[ToolCall]) -> Vec<CallDecision> {
-        tool_calls
-            .iter()
-            .map(|call| match self.permissions.check(&call.function.name) {
+    /// Resolve decisions in call order. Serve prompts observe the task's
+    /// cancellation flags while the client answers.
+    fn decide(
+        &self,
+        tool_calls: &[ToolCall],
+        cancel: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> Vec<CallDecision> {
+        let worker = crate::ai::driver::runtime_ctx::current_subagent_depth() > 0;
+        let remote = crate::ai::serve_confirm::active();
+        let mut decisions = Vec::with_capacity(tool_calls.len());
+        for call in tool_calls {
+            let decision = match self.permissions.check(&call.function.name) {
                 ToolPermission::Allow => CallDecision::Allow,
                 ToolPermission::Deny => CallDecision::Deny("policy=deny".to_string()),
+                ToolPermission::Ask if !remote && (worker || !std::io::stdin().is_terminal()) => {
+                    CallDecision::Deny(
+                        "policy=ask but no interactive terminal; failing closed".to_string(),
+                    )
+                }
                 ToolPermission::Ask => {
                     let question = format!("Allow tool '{}' to run? (y/n): ", call.function.name);
-                    let answer = if crate::ai::serve_confirm::active() {
-                        // Serve turn children have no terminal; the question travels
-                        // to the web client and the answer comes back on stdin.
-                        crate::ai::serve_confirm::confirm(&question)
-                    } else if !std::io::stdin().is_terminal() {
-                        return CallDecision::Deny(
-                            "policy=ask but no interactive terminal; failing closed".to_string(),
-                        );
+                    let answer = if remote {
+                        crate::ai::serve_confirm::confirm_with_cancellation(
+                            &question, cancel, shutdown, worker,
+                        )
                     } else {
                         crate::commonw::prompt::prompt_yes_or_no_interruptible(&question)
                     };
@@ -274,8 +285,10 @@ impl PermissionExecutor {
                         None => CallDecision::Deny("prompt interrupted".to_string()),
                     }
                 }
-            })
-            .collect()
+            };
+            decisions.push(decision);
+        }
+        decisions
     }
 }
 
@@ -292,7 +305,7 @@ impl ToolExecutor for PermissionExecutor {
         >,
     > {
         Box::pin(async move {
-            let decisions = self.decide(&tool_calls);
+            let decisions = self.decide(&tool_calls, &app.cancel_stream, &app.shutdown);
 
             // Fast path: everything allowed → single inner dispatch, zero reassembly.
             if decisions.iter().all(|d| matches!(d, CallDecision::Allow)) {
@@ -589,6 +602,47 @@ mod tests {
         let mut perms = ToolPermissions::new();
         perms.set_tool(tool, ToolPermission::Deny);
         PermissionMiddleware::new(perms)
+    }
+
+    #[tokio::test]
+    async fn agent_team_kernel_worker_enforces_the_parent_permission_rules() {
+        use crate::ai::middleware::tool::build_tool_executor_chain;
+
+        let mut parent = test_app();
+        let mut permissions = ToolPermissions::new();
+        permissions.set_tool("write_file", ToolPermission::Deny);
+        permissions.set_tool("execute_command", ToolPermission::Ask);
+        parent
+            .tool_middlewares
+            .push(Arc::new(PermissionMiddleware::new(permissions)));
+
+        let driver_snapshot = parent.snapshot_for_driver_context();
+        let mut worker = driver_snapshot.fork_for_subagent();
+        assert!(worker.tool_middlewares.is_empty());
+        worker.inherit_team_tool_permissions(&driver_snapshot);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let executor = build_tool_executor_chain(
+            worker.tool_middlewares.clone(),
+            Box::new(EchoExecutor { seen: seen.clone() }),
+        );
+        let output = crate::ai::driver::runtime_ctx::SUBAGENT_DEPTH
+            .scope(
+                1,
+                executor.execute(
+                    &mut worker,
+                    vec![
+                        call("read", "read_file"),
+                        call("write", "write_file"),
+                        call("cmd", "execute_command"),
+                    ],
+                ),
+            )
+            .await
+            .unwrap();
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        assert_eq!(output.tool_results[0].content, "ok:read_file");
+        assert!(output.tool_results[1].content.contains("policy=deny"));
+        assert!(output.tool_results[2].content.contains("policy=ask"));
     }
 
     #[tokio::test]

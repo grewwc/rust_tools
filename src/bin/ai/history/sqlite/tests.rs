@@ -173,6 +173,116 @@ fn stored_message_missing_timestamps_stay_absent() {
 }
 
 #[test]
+fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
+    let dir = std::env::temp_dir().join(format!("proxy-activity-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    append_history_sqlite(
+        &path,
+        vec![msg("user", "old prompt"), msg("assistant", "old reply")],
+    )
+    .unwrap();
+    open_history_db(&path)
+        .unwrap()
+        .execute_batch("ALTER TABLE messages DROP COLUMN proxy_activity; PRAGMA user_version = 9;")
+        .unwrap();
+
+    let old = read_stored_messages_sqlite(&path, 0).unwrap();
+    assert_eq!(old.len(), 2);
+    assert!(old.iter().all(|row| row.proxy_activity.is_empty()));
+    assert!(
+        read_stored_messages_tail_sqlite(&path, 1).unwrap().1[0]
+            .proxy_activity
+            .is_empty()
+    );
+
+    let mut activity: Vec<String> = (0..1_024)
+        .map(|i| format!("[traecli] tool read: \"文件 {i}\""))
+        .collect();
+    activity.insert(4, "[traecli] Failed — command: sample".into());
+    append_proxy_reply_sqlite(&path, None, String::new(), &activity).unwrap();
+
+    let rows = read_stored_messages_sqlite(&path, 0).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].message, old[1].message);
+    assert!(rows[1].proxy_activity.is_empty());
+    assert_eq!(rows[2].message.content, "");
+    assert!(super::super::is_proxy_transcript_message(&rows[2].message));
+    assert_eq!(rows[2].proxy_activity, activity);
+    assert!(
+        serde_json::to_value(&rows[2].message)
+            .unwrap()
+            .get("proxy_activity")
+            .is_none()
+    );
+    let (total, tail) = read_stored_messages_tail_sqlite(&path, 1).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(tail[0].message_id, rows[2].message_id);
+    assert_eq!(tail[0].proxy_activity, activity);
+    assert_eq!(
+        read_context_history_sqlite(&path, "proxy-activity")
+            .unwrap()
+            .messages,
+        [old[0].message.clone(), old[1].message.clone()]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn proxy_side_note_activity_is_atomic_with_delivery() {
+    use super::super::proxy_side_note_delivery_message;
+
+    let dir =
+        std::env::temp_dir().join(format!("proxy-activity-delivery-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    append_history_sqlite(&path, vec![msg("user", "initial prompt")]).unwrap();
+    let conn = open_history_db(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_activity BEFORE INSERT ON messages
+         WHEN NEW.proxy_activity IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'test interrupted proxy reply'); END;",
+    )
+    .unwrap();
+    drop(conn);
+    let activity = ["[traecli] command started".into()];
+    let append = || {
+        append_proxy_reply_sqlite(
+            &path,
+            Some(proxy_side_note_delivery_message(
+                "follow-up".into(),
+                "user",
+                "delivery-1",
+            )),
+            "reply".into(),
+            &activity,
+        )
+    };
+    assert!(append().is_err());
+    assert_eq!(
+        proxy_side_note_message_id(&path, "delivery-1", "user").unwrap(),
+        None
+    );
+    assert_eq!(read_stored_messages_sqlite(&path, 0).unwrap().len(), 1);
+
+    open_history_db(&path)
+        .unwrap()
+        .execute_batch("DROP TRIGGER reject_activity")
+        .unwrap();
+    append().unwrap();
+    let (total, rows) = read_stored_messages_tail_sqlite(&path, 2).unwrap();
+    assert_eq!(total, 3);
+    assert_eq!(
+        proxy_side_note_message_id(&path, "delivery-1", "user").unwrap(),
+        Some(rows[0].message_id)
+    );
+    assert!(rows[0].proxy_activity.is_empty());
+    assert_eq!(rows[1].message.content, "reply");
+    assert_eq!(rows[1].proxy_activity, activity);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn build_message_arr_returns_canonical_tail_in_order() {
     let dir = std::env::temp_dir().join(format!("build-message-tail-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1219,6 +1329,117 @@ fn canonical_messages_are_unchanged_by_context_snapshots() {
     expected_canonical.push(tail);
     assert_eq!(read_all_messages_sqlite(&path).unwrap(), expected_canonical);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compaction_preflight_excludes_hidden_proxy_rows() {
+    use super::super::compress::{COMPRESSED_TOOL_EVIDENCE_MARKER, INCREMENTAL_SUMMARY_PREFIX};
+    use super::super::{proxy_side_note_message, proxy_transcript_message};
+
+    const POLICY: &str = "proxy-preflight";
+    let dir = std::env::temp_dir().join(format!("proxy-preflight-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    let native = vec![
+        msg("user", "native question"),
+        msg("assistant", "native answer"),
+    ];
+    append_history_sqlite(&path, native.clone()).unwrap();
+    append_history_sqlite(
+        &path,
+        vec![
+            proxy_transcript_message("user", "hidden proxy text\n".repeat(1_024)),
+            proxy_transcript_message(
+                "assistant",
+                r#"{"image_url":"data:image/png;base64,hidden"}"#.to_string(),
+            ),
+            proxy_transcript_message(
+                ROLE_INTERNAL_NOTE,
+                format!("{INCREMENTAL_SUMMARY_PREFIX}\n{COMPRESSED_TOOL_EVIDENCE_MARKER}\nhidden"),
+            ),
+            proxy_side_note_message("hidden side note".to_string(), "agent"),
+        ],
+    )
+    .unwrap();
+
+    assert!(
+        context_projection_within_compaction_limits_sqlite(&path, POLICY, 256, 1, 0).unwrap(),
+        "hidden proxy text, users, images, and special rows must not trip preflight limits"
+    );
+    assert!(
+        !context_projection_within_compaction_limits_sqlite(&path, POLICY, 256, 0, 0).unwrap(),
+        "the visible native user still counts toward the user-turn limit"
+    );
+    assert!(
+        !context_projection_within_compaction_limits_sqlite(&path, POLICY, 1, 1, 0).unwrap(),
+        "the visible native messages still count toward the character limit"
+    );
+    assert_eq!(
+        read_context_history_sqlite(&path, POLICY).unwrap().messages,
+        native
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hidden_proxy_tail_keeps_snapshot_current_without_hiding_later_rows() {
+    use super::super::{proxy_side_note_message, proxy_transcript_message};
+
+    const POLICY: &str = "proxy-snapshot-current";
+    let dir = std::env::temp_dir().join(format!("proxy-snapshot-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    append_history_sqlite(
+        &path,
+        vec![
+            msg("user", "native question"),
+            msg("assistant", "native answer"),
+        ],
+    )
+    .unwrap();
+    let basis = read_context_history_sqlite(&path, POLICY).unwrap();
+    let snapshot = basis.messages.clone();
+    write_context_snapshot_sqlite(
+        &path,
+        &snapshot,
+        basis.source_message_id,
+        basis.canonical_generation,
+        POLICY,
+    )
+    .unwrap();
+
+    append_history_sqlite(
+        &path,
+        vec![
+            proxy_transcript_message("assistant", "hidden relayed answer".to_string()),
+            proxy_side_note_message("hidden side note".to_string(), "agent"),
+        ],
+    )
+    .unwrap();
+    let hidden_only = read_context_history_sqlite(&path, POLICY).unwrap();
+    assert!(hidden_only.snapshot_is_current);
+    assert_eq!(hidden_only.messages, snapshot);
+    assert!(hidden_only.source_message_id > basis.source_message_id);
+    assert_eq!(
+        hidden_only.snapshot_meta.unwrap().source_message_id,
+        basis.source_message_id
+    );
+
+    let visible = msg("user", "visible request after hidden rows");
+    append_history_sqlite(
+        &path,
+        vec![
+            visible.clone(),
+            proxy_transcript_message("assistant", "later hidden answer".to_string()),
+        ],
+    )
+    .unwrap();
+    let with_visible_tail = read_context_history_sqlite(&path, POLICY).unwrap();
+    assert!(!with_visible_tail.snapshot_is_current);
+    let mut expected = snapshot;
+    expected.push(visible);
+    assert_eq!(with_visible_tail.messages, expected);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

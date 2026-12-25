@@ -19,30 +19,31 @@
 //!   (it cannot ask the user for approvals), and `auto`/`bypass_permissions`
 //!   would weaken safety. The headless default resolves approvals itself.
 //!   Approval policy is not selectable from `task_spawn`.
-//! - `-s/--sandbox` is the isolation control. By default workspace tasks
-//!   (`inherit` contains `cwd`) get `workspace-write` and pure analysis tasks
-//!   stay `read-only` (observed to block both writes and network). An explicit
-//!   per-item `backend_sandbox` (`read-only` or `workspace-write`) overrides
-//!   that derivation for a NEW session; it is an explicit opt-in, never implied
-//!   by `inherit`. A resumed session keeps the sandbox recorded at creation,
-//!   so resume argv omits `-s` and `backend_sandbox` is rejected together
-//!   with `backend_continue_from`.
-//! - `workspace-write` is NOT a jail: the agent can write outside `-C` and
-//!   reach the network, same as a shell owned by the user. Only `read-only`
-//!   is strongly isolated. `danger-full-access` is a valid TraeCLI mode that
-//!   subagents are never granted: `task_spawn` rejects it by policy, so this
-//!   runner has no value that could emit it.
+//! - Agent-team tasks default to host filesystem access. Outside agent-team,
+//!   workspace tasks (`inherit` contains `cwd`) use `workspace-write` and
+//!   scratch tasks use `read-only`. An explicit `backend_sandbox` selects a
+//!   restriction for a fresh session. Team continuations require a compatible
+//!   team launch record. Ordinary continuations explicitly select a restricted
+//!   sandbox and reject recorded host-access threads.
 //! - `exec` never prompts the user. Blocked actions surface as tool errors
 //!   the agent sees and self-reports in its final message, which flows back
 //!   as the subagent result. CLI-level failures print `Error: ...` to stderr
 //!   with a non-zero exit, surfaced via the stderr-head fallback below.
+//! - TraeCLI approval settings apply to its own tool catalog. The global
+//!   `approval_policy` and name-based `--disallowed-tool` cannot reproduce
+//!   native `ai.tools.permissions` exact/prefix rules with per-tool asks.
+//!   Created proxy/team threads forward native additional write roots through
+//!   `--add-dir` when writes are enabled. It adds directories to workspace-write;
+//!   host access covers every path the host user can access.
 //! - Main-agent side-notes are retained in the parent task queue after
 //!   completion/cancellation and prepended when a continuation is dispatched.
 //!   The runner sends each prompt once through stdin.
 
-use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(not(unix))]
+use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ChildStdout, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -54,11 +55,20 @@ use rust_tools::commonw::{FastMap, FastSet};
 
 #[cfg(test)]
 use super::backend::SubagentBackend;
-use super::backend::{BackendId, BackendSandbox, ContinueContext, ExternalSubagentSpec};
+use super::backend::{
+    BackendId, BackendSandbox, BackendUsageAccounting, ContinueContext, ExternalSubagentSpec,
+    TRAECLI_HOST_SANDBOX, UsageSettlement,
+};
 #[cfg(test)]
 use super::backend_session::SessionState as TraeCliSessionState;
 use super::backend_session::{self, SessionSlot as TraeCliSessionSlot};
 use super::registry::lock_unpoisoned;
+
+pub(crate) use proxy::{ProxyOutputMode, run_traecli_proxy_turn};
+mod proxy;
+mod usage;
+use crate::ai::request::LlmUsageAccount;
+pub(super) use usage::TraeCliUsage;
 
 /// Parsed outcome of a TraeCLI `exec --json` run.
 #[derive(Debug, Clone, Default)]
@@ -163,70 +173,157 @@ pub(crate) fn resolve_traecli_model(
     TRAECLI_BUILTIN_DEFAULT_MODEL.to_string()
 }
 
-/// Sandbox a fresh run is launched with: an explicit per-item
-/// `backend_sandbox` wins in both directions; otherwise workspace tasks
-/// (`inherit` contains `cwd`) get `workspace-write` and the rest stay
-/// `read-only`.
-fn effective_sandbox(spec: &ExternalSubagentSpec) -> BackendSandbox {
-    spec.backend_sandbox.unwrap_or(if spec.workspace_allowed {
-        BackendSandbox::WorkspaceWrite
+/// Resolve the sandbox passed to a new TraeCLI thread.
+fn effective_sandbox(spec: &ExternalSubagentSpec) -> &'static str {
+    if let Some(sandbox) = spec.backend_sandbox {
+        sandbox.as_str()
+    } else if spec.agent_team_mode {
+        TRAECLI_HOST_SANDBOX
     } else {
-        BackendSandbox::ReadOnly
-    })
+        ordinary_sandbox(spec)
+    }
+}
+
+fn ordinary_sandbox(spec: &ExternalSubagentSpec) -> &'static str {
+    if spec.workspace_allowed {
+        BackendSandbox::WorkspaceWrite.as_str()
+    } else {
+        BackendSandbox::ReadOnly.as_str()
+    }
+}
+
+fn attempt_sandbox(spec: &ExternalSubagentSpec) -> Result<&'static str, String> {
+    let Some(thread_id) = spec.resume_session.as_deref() else {
+        return Ok(effective_sandbox(spec));
+    };
+    let recorded = spec.parent_history.as_deref().map(|history| {
+        crate::ai::history::read_traecli_task_sandbox(history, thread_id, spec.agent_team_mode)
+    });
+    let recorded = recorded
+        .transpose()
+        .map_err(|error| format!("Could not read the TraeCLI thread sandbox record: {error}"))?
+        .flatten();
+    if let Some(policy) = recorded.as_deref().and_then(BackendSandbox::parse) {
+        return Ok(policy.as_str());
+    }
+    match recorded.as_deref() {
+        Some(TRAECLI_HOST_SANDBOX) if spec.agent_team_mode => Ok(TRAECLI_HOST_SANDBOX),
+        Some(TRAECLI_HOST_SANDBOX) => Err(
+            "This TraeCLI thread was started with host filesystem access in agent-team mode. \
+             Continue it in agent-team mode or start a new task without 'backend_continue_from'."
+                .to_string(),
+        ),
+        None if !spec.agent_team_mode => Ok(ordinary_sandbox(spec)),
+        _ => Err(format!(
+            "The TraeCLI thread has no compatible sandbox record in this {} session. \
+             Start a new task without 'backend_continue_from'.",
+            if spec.agent_team_mode {
+                "agent-team"
+            } else {
+                "task"
+            }
+        )),
+    }
 }
 
 /// Build the headless TraeCLI command for a subagent run.
 ///
 /// Fresh runs are `exec --json` with `--skip-git-repo-check`, an explicit
 /// `-C` working root, and `-s <effective_sandbox>`: the caller's explicit
-/// `backend_sandbox` when set, otherwise the sandbox derived from workspace
-/// access. Runs are deliberately not `--ephemeral` so follow-up tasks can
+/// `backend_sandbox` when set, otherwise the mode default. Runs persist so follow-up tasks can
 /// resume them via `backend_continue_from`. Resume runs are `exec resume
-/// --json --skip-git-repo-check --all <session>`: resume inherits the
-/// recorded working root and sandbox, so `-C`/`-s` are omitted, and skills
-/// are not re-prepended (the session already has them). `--permission-mode`
-/// and `--yolo` stay omitted (see module docs): the only way to relax
-/// isolation is the explicit `backend_sandbox` opt-in.
+/// --json --skip-git-repo-check --all <session>`: TraeCLI retains the working
+/// root and skills. Ordinary resumes pin a restricted sandbox via config,
+/// including legacy and raw IDs with no local launch record.
+#[cfg(test)]
 pub(crate) fn build_traecli_args(spec: &ExternalSubagentSpec) -> Vec<String> {
-    let args = if let Some(session) = spec
+    build_subagent_exec_args(
+        spec,
+        traecli_model(spec),
+        attempt_sandbox(spec).unwrap(),
+        &[],
+    )
+}
+
+fn build_subagent_exec_args(
+    spec: &ExternalSubagentSpec,
+    model: String,
+    sandbox: &str,
+    writable_roots: &[PathBuf],
+) -> Vec<String> {
+    let resume_session = spec
         .resume_session
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty());
+    let mut args = build_exec_args(
+        &spec.cwd,
+        resume_session,
+        model,
+        spec.reasoning_effort.as_deref(),
+        sandbox,
+        writable_roots,
+    );
+    if resume_session.is_none() {
+        push_image_args(&mut args, spec);
+    }
+    if let Some(override_value) = session_mcp_config_override(spec) {
+        args.push("-c".to_string());
+        args.push(override_value);
+    }
+    if resume_session.is_some() && !spec.agent_team_mode {
+        args.extend(["-c".to_string(), format!("sandbox_mode={sandbox}")]);
+    }
+    args
+}
+
+fn push_add_dir_args(args: &mut Vec<String>, cwd: &Path, roots: &[PathBuf]) {
+    let cwd = normalize_cwd(cwd);
+    for root in roots
+        .iter()
+        .filter(|path| path.is_absolute() && !path.starts_with(&cwd))
     {
-        let mut args = vec![
+        if let Some(root) = root.to_str() {
+            args.extend(["--add-dir".to_string(), root.to_string()]);
+        }
+    }
+}
+
+fn build_exec_args(
+    cwd: &Path,
+    resume_session: Option<&str>,
+    model: String,
+    reasoning_effort: Option<&str>,
+    sandbox: &str,
+    writable_roots: &[PathBuf],
+) -> Vec<String> {
+    let mut args = if let Some(session) = resume_session {
+        vec![
             "exec".to_string(),
             "resume".to_string(),
             "--json".to_string(),
             "--skip-git-repo-check".to_string(),
             "--all".to_string(),
             session.to_string(),
-            "-m".to_string(),
-            traecli_model(spec),
-        ];
-        push_effort_arg(&mut args, spec);
-        args
+        ]
     } else {
-        let cwd = normalize_cwd(&spec.cwd);
-        let mut args = vec![
+        vec![
             "exec".to_string(),
             "--json".to_string(),
             "--skip-git-repo-check".to_string(),
             "-C".to_string(),
-            cwd.to_string_lossy().into_owned(),
+            normalize_cwd(cwd).to_string_lossy().into_owned(),
             "-s".to_string(),
-            effective_sandbox(spec).as_str().to_string(),
-        ];
-        args.push("-m".to_string());
-        args.push(traecli_model(spec));
-        push_effort_arg(&mut args, spec);
-        push_image_args(&mut args, spec);
-        args
+            sandbox.to_string(),
+        ]
     };
-    let mut args = args;
-    if let Some(override_value) = session_mcp_config_override(spec) {
+    if resume_session.is_none() && sandbox != BackendSandbox::ReadOnly.as_str() {
+        push_add_dir_args(&mut args, cwd, writable_roots);
+    }
+    args.extend(["-m".to_string(), model]);
+    if let Some(effort) = reasoning_effort.and_then(normalize_traecli_reasoning_effort) {
         args.push("-c".to_string());
-        args.push(override_value);
+        args.push(format!("model_reasoning_effort={effort}"));
     }
     args
 }
@@ -313,18 +410,6 @@ pub(crate) fn normalize_traecli_reasoning_effort(effort: &str) -> Option<&str> {
     }
 }
 
-fn push_effort_arg(args: &mut Vec<String>, spec: &ExternalSubagentSpec) {
-    let Some(mapped) = spec
-        .reasoning_effort
-        .as_deref()
-        .and_then(normalize_traecli_reasoning_effort)
-    else {
-        return;
-    };
-    args.push("-c".to_string());
-    args.push(format!("model_reasoning_effort={mapped}"));
-}
-
 /// Attach the parent turn's original images to the child's first request.
 /// TraeCLI's `exec` accepts one `-i/--image <FILE>` per image; resume runs
 /// already carry them in the persisted session, so only the path hint is
@@ -381,12 +466,23 @@ fn full_prompt(spec: &ExternalSubagentSpec) -> String {
     sections.join("\n\n")
 }
 
-/// Scan full `exec --json` stdout: every non-empty `agent_message` is kept in
-/// emission order (`messages`, last one in `result`), `thread_id` comes from
-/// `thread.started`, turns/usage accumulate from `turn.completed`. `reasoning`
-/// and `command_execution` items are ignored. Returns `None` when no turn,
-/// message, or error event exists.
+#[cfg(test)]
 pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
+    parse_traecli_output(output).outcome
+}
+
+#[derive(Default)]
+struct ParsedTraeCliOutput<'a> {
+    outcome: Option<TraeCliOutcome>,
+    terminal_error: Option<&'a str>,
+    auth_error: Option<&'a str>,
+}
+
+/// Fold assistant messages, usage, and session discovery into the outcome.
+/// Track terminal diagnostics independently so a partial answer or generic
+/// wrapper message cannot hide an authentication failure.
+fn parse_traecli_output(output: &str) -> ParsedTraeCliOutput<'_> {
+    let mut parsed = ParsedTraeCliOutput::default();
     let mut outcome = TraeCliOutcome::default();
     let mut turns: u64 = 0;
     let mut input_tokens: u64 = 0;
@@ -408,23 +504,14 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
         match event_type {
             "thread.started" => {
                 if outcome.session_id.is_none() {
-                    outcome.session_id = value
-                        .get("thread_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
+                    outcome.session_id = thread_started_id(&value).map(str::to_string);
                 }
             }
             "item.completed" => {
-                let item = value.get("item");
-                let item_type = item.and_then(|i| i.get("type")).and_then(Value::as_str);
-                if item_type == Some("agent_message") {
-                    if let Some(text) = item.and_then(|i| i.get("text")).and_then(Value::as_str) {
-                        if !text.trim().is_empty() {
-                            let text = traecli_message_text(text, |_, _| {});
-                            if !text.trim().is_empty() {
-                                messages.push(text);
-                            }
-                        }
+                if let Some(text) = completed_agent_message(&value) {
+                    let text = traecli_message_text(text, |_, _| {});
+                    if !text.trim().is_empty() {
+                        messages.push(text);
                     }
                 }
             }
@@ -441,8 +528,27 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
                     }
                 }
             }
-            "error" => {
-                if error_text.is_none() {
+            "error" | "turn.failed" => {
+                let nested = value.get("error");
+                if parsed.auth_error.is_none()
+                    && (is_traecli_auth_error_value(&value)
+                        || nested.is_some_and(is_traecli_auth_error_value))
+                {
+                    parsed.auth_error = Some(trimmed);
+                }
+                if parsed.terminal_error.is_none()
+                    && (event_type == "turn.failed"
+                        || nested.is_some_and(|error| {
+                            error.is_object() || value.get("message").is_some()
+                        })
+                        || ERROR_CODE_FIELDS
+                            .iter()
+                            .any(|field| value.get(field).is_some()))
+                {
+                    parsed.terminal_error = Some(trimmed);
+                }
+                // Keep the existing result and retry inputs for non-auth failures.
+                if event_type == "error" && error_text.is_none() {
                     error_text = value
                         .get("message")
                         .and_then(Value::as_str)
@@ -461,7 +567,7 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
     }
 
     if turns == 0 && messages.is_empty() && error_text.is_none() {
-        return None;
+        return parsed;
     }
     if turns > 0 {
         outcome.num_turns = Some(turns);
@@ -478,7 +584,27 @@ pub(crate) fn parse_stream_json_output(output: &str) -> Option<TraeCliOutcome> {
             outcome.is_error = true;
         }
     }
-    Some(outcome)
+    parsed.outcome = Some(outcome);
+    parsed
+}
+
+fn thread_started_id(event: &Value) -> Option<&str> {
+    if event.get("type").and_then(Value::as_str) != Some("thread.started") {
+        return None;
+    }
+    event.get("thread_id").and_then(Value::as_str)
+}
+
+fn completed_agent_message(event: &Value) -> Option<&str> {
+    let item = event.get("item")?;
+    if event.get("type").and_then(Value::as_str) != Some("item.completed")
+        || item.get("type").and_then(Value::as_str) != Some("agent_message")
+    {
+        return None;
+    }
+    item.get("text")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
 }
 
 async fn run_traecli_subagent_with(
@@ -493,6 +619,7 @@ async fn run_traecli_subagent_with(
         binary,
         startup_timeout,
         TRAECLI_IDLE_TIMEOUT,
+        None,
         None,
         None,
     )
@@ -515,6 +642,7 @@ async fn run_traecli_subagent_with_timeouts(
         idle_timeout,
         None,
         None,
+        None,
     )
     .await
 }
@@ -526,6 +654,7 @@ pub(super) async fn run_traecli_subagent_with_events(
     cancel: Arc<AtomicBool>,
     session_slot: TraeCliSessionSlot,
     evidence_slot: TraeCliEvidenceSlot,
+    usage_account: Option<LlmUsageAccount>,
 ) -> Result<TraeCliOutcome, String> {
     run_traecli_subagent_with_session(
         spec,
@@ -535,6 +664,7 @@ pub(super) async fn run_traecli_subagent_with_events(
         TRAECLI_IDLE_TIMEOUT,
         Some(session_slot),
         Some(evidence_slot),
+        usage_account,
     )
     .await
 }
@@ -547,10 +677,20 @@ async fn run_traecli_subagent_with_session(
     idle_timeout: Duration,
     supplied_session_slot: Option<TraeCliSessionSlot>,
     evidence_slot: Option<TraeCliEvidenceSlot>,
+    usage_account: Option<LlmUsageAccount>,
 ) -> Result<TraeCliOutcome, String> {
     if spec.prompt.trim().is_empty() {
         return Err("traecli subagent prompt is empty".to_string());
     }
+    // The async invocation owns the registration across retry delays. Each
+    // stdout reader holds a clone so aborting the waiter cannot end it early.
+    let requested_model = traecli_model(spec);
+    let settlement = usage_account
+        .map(|account| {
+            UsageSettlement::new(account, requested_model.clone(), "subagent:traecli")
+                .ok_or_else(|| "traecli subagent cancelled during shutdown".to_owned())
+        })
+        .transpose()?;
     let original_resume_session = spec.resume_session.clone();
     let mut attempt_spec = spec.clone();
     let session_slot = match supplied_session_slot {
@@ -569,6 +709,7 @@ async fn run_traecli_subagent_with_session(
         if cancel.load(Ordering::Acquire) {
             return Err("traecli subagent cancelled".to_string());
         }
+        let sandbox = attempt_sandbox(&attempt_spec)?;
         // Each process stays on the blocking pool; retry waits use async sleep.
         // Retry routing prefers this attempt's session, then the latest session
         // captured by any attempt for the task, and finally the caller's
@@ -579,6 +720,11 @@ async fn run_traecli_subagent_with_session(
         let worker_slot = session_slot.clone();
         let worker_attempt_slot = attempt_session_slot.clone();
         let worker_evidence_slot = evidence_slot.clone();
+        let usage = settlement.clone().and_then(|settlement| {
+            BackendId::TRAECLI
+                .resolve()
+                .usage_accounting(settlement, owned.resume_session.as_deref())
+        });
         let worker_task_id = crate::ai::driver::runtime_ctx::try_subagent_task_id();
         let worker_context = crate::ai::driver::runtime_ctx::try_current();
         let run_id = worker_task_id
@@ -591,19 +737,23 @@ async fn run_traecli_subagent_with_session(
             owned.resume_session.as_deref(),
         )?;
         let binary = binary.to_string();
+        let model = requested_model.clone();
         let result = tokio::task::spawn_blocking(move || {
             let _run_guard = run_guard;
             // Blocking workers do not inherit Tokio task locals. Carry the task and session
             // scopes so checkpoint events use the same persistence/notification path.
             let run = || {
-                run_traecli_blocking_with_timeouts(
+                run_traecli_blocking_attempt(
                     &owned,
+                    model,
+                    sandbox,
                     worker_cancel,
                     &binary,
                     startup_timeout,
                     idle_timeout,
                     vec![worker_slot, worker_attempt_slot],
                     worker_evidence_slot,
+                    usage,
                 )
             };
             let run = || match worker_context {
@@ -621,24 +771,15 @@ async fn run_traecli_subagent_with_session(
         })
         .await
         .map_err(|err| format!("traecli join failed: {err}"))?;
-        let error = match result {
+        let failure = match result {
             Ok(outcome) => return Ok(outcome),
-            Err(error) => error,
+            Err(failure) => failure,
         };
+        let error = failure.message;
         if cancel.load(Ordering::Acquire) || error == "traecli subagent cancelled" {
             return Err("traecli subagent cancelled".to_string());
         }
-        // Missing final output or a watchdog-detected stall does not prove the
-        // run failed: tools may already have mutated state. Return the
-        // incomplete result without replaying it; the captured session remains
-        // available for backend_continue_from.
-        if error.starts_with("traecli produced no result event")
-            || error == "traecli produced an empty result"
-            || error.starts_with(TRAECLI_IDLE_TIMEOUT_ERROR)
-        {
-            return Err(error);
-        }
-        if is_permanent_traecli_error(&error) {
+        if !failure.retryable {
             return Err(error);
         }
         if attempt == total_attempts {
@@ -693,6 +834,35 @@ const TRAECLI_MAX_RETRIES: usize = 2;
 const TRAECLI_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const TRAECLI_RETRY_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+struct TraeCliAttemptFailure {
+    message: String,
+    retryable: bool,
+}
+
+impl From<String> for TraeCliAttemptFailure {
+    fn from(message: String) -> Self {
+        // Incomplete output or an idle stall can follow tools that already
+        // mutated state. Preserve the captured session without replaying it.
+        let retryable = !(message.starts_with("traecli produced no result event")
+            || message == "traecli produced an empty result"
+            || message.starts_with(TRAECLI_IDLE_TIMEOUT_ERROR)
+            || is_permanent_traecli_error(&message));
+        Self { message, retryable }
+    }
+}
+
+const LEGACY_AUTH_MARKERS: &[&str] = &[
+    "unauthorized",
+    "authentication failed",
+    "authentication error",
+    "not logged in",
+    "login required",
+    "please log in",
+    "please login",
+    "invalid api key",
+    "missing api key",
+];
+
 /// Failures that cannot be fixed by replaying the same request.
 ///
 /// The classifier stays conservative. Spawn errors mean the executable,
@@ -705,16 +875,7 @@ fn is_permanent_traecli_error(error: &str) -> bool {
         return true;
     }
     let lower = error.to_ascii_lowercase();
-    const PERMANENT_MARKERS: &[&str] = &[
-        "unauthorized",
-        "authentication failed",
-        "authentication error",
-        "not logged in",
-        "login required",
-        "please log in",
-        "please login",
-        "invalid api key",
-        "missing api key",
+    const CONFIG_MARKERS: &[&str] = &[
         "invalid configuration",
         "configuration error",
         "config error",
@@ -722,9 +883,157 @@ fn is_permanent_traecli_error(error: &str) -> bool {
         "invalid argument",
         "invalid value",
     ];
-    PERMANENT_MARKERS
+    LEGACY_AUTH_MARKERS
         .iter()
+        .chain(CONFIG_MARKERS)
         .any(|marker| lower.contains(marker))
+}
+
+const ERROR_CODE_FIELDS: &[&str] = &["code", "status", "status_code", "statusCode"];
+
+fn is_traecli_auth_error_value(value: &Value) -> bool {
+    value
+        .as_str()
+        .or_else(|| value.get("message").and_then(Value::as_str))
+        .is_some_and(is_traecli_auth_message)
+        || ERROR_CODE_FIELDS
+            .iter()
+            .filter_map(|field| value.get(field))
+            .chain(value.get("type"))
+            .any(|code| {
+                matches!(code.as_u64(), Some(401 | 403))
+                    || code.as_str().is_some_and(|code| {
+                        let code = code.trim().to_ascii_lowercase().replace(['_', '-'], " ");
+                        matches!(code.as_str(), "forbidden" | "unauthenticated")
+                            || is_traecli_auth_message(&code)
+                    })
+            })
+}
+
+fn is_traecli_auth_message(message: &str) -> bool {
+    static HTTP_AUTH_STATUS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?x)
+            ^\s*(?:401|403)(?:\s*$|\s*:|\s+(?:client\s+error|unauthorized|forbidden)\b)
+            | \b(?:http(?:/\d+(?:\.\d+)?)?(?:\s+(?:status|error))?|status|response|error|returned|failed\s+with)
+              (?:\s+code)?\s*[:=]?\s*(?:401|403)\b",
+        )
+        .expect("valid HTTP authentication status regex")
+    });
+    let message = message.to_ascii_lowercase();
+    LEGACY_AUTH_MARKERS
+        .iter()
+        .chain(&[
+            "access denied",
+            "cannot obtain login state",
+            "failed to get login state",
+            "无法获取登陆态",
+            "无法获取登录态",
+            "无法获取登陆状态",
+            "无法获取登录状态",
+        ])
+        .any(|marker| message.contains(marker))
+        || HTTP_AUTH_STATUS.is_match(&message)
+}
+
+fn traecli_auth_text<'a>(stdout: &'a str, stderr: &'a str) -> Option<&'a str> {
+    stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .filter(|line| !line.starts_with('{'))
+        .find(|line| is_traecli_auth_message(line))
+}
+
+fn traecli_auth_context(binary: &str, cwd: &Path) -> String {
+    let cwd = std::path::absolute(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let program = Path::new(binary);
+    let binary_path = if program.components().count() > 1 || program.is_absolute() {
+        Some(cwd.join(program))
+    } else {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| cwd.join(dir).join(program))
+                .find(|path| {
+                    #[cfg(unix)]
+                    if check_effective_access(path, libc::X_OK).is_err() {
+                        return false;
+                    }
+                    path.is_file()
+                })
+        })
+    };
+    let binary = binary_path.map_or_else(
+        || format!("{binary:?} (PATH lookup unresolved)"),
+        |path| format!("{path:?}"),
+    );
+
+    // The child inherits the environment. Relative roots resolve from its cwd.
+    let (origin, root) = ["TRAECLI_HOME", "TRAE_HOME"]
+        .into_iter()
+        .find_map(|var| {
+            std::env::var_os(var)
+                .filter(|value| !value.is_empty())
+                .map(|value| (var, Some(cwd.join(value))))
+        })
+        .unwrap_or_else(|| {
+            (
+                "default ~/.trae/cli",
+                dirs::home_dir().map(|home| cwd.join(home).join(".trae/cli")),
+            )
+        });
+    let root = root.map_or_else(
+        || format!("{origin} (home directory unavailable, exists=unknown, readable=unknown)"),
+        |path| format!("{path:?} ({origin}, {})", credential_root_metadata(&path)),
+    );
+    #[cfg(unix)]
+    // SAFETY: geteuid takes no arguments and has no memory safety preconditions.
+    let uid = unsafe { libc::geteuid() }.to_string();
+    #[cfg(not(unix))]
+    let uid = "unavailable";
+    format!(
+        "TraeCLI runtime\n  binary={binary}\n  effective UID={uid}\n  cwd={cwd:?}\n  credential root={root}"
+    )
+}
+
+fn credential_root_metadata(path: &Path) -> String {
+    use std::io::ErrorKind;
+
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            #[cfg(unix)]
+            let readable = match check_effective_access(path, libc::R_OK) {
+                Ok(()) => "yes",
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => "no",
+                Err(_) => "unknown",
+            };
+            #[cfg(not(unix))]
+            let readable = "unknown";
+            format!("exists=yes, readable={readable}")
+        }
+        Ok(_) => "exists=yes, readable=no (expected a directory)".to_string(),
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            "exists=no, readable=no".to_string()
+        }
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            "exists=unknown, readable=no (permission denied)".to_string()
+        }
+        Err(error) => format!("exists=unknown, readable=unknown ({error})"),
+    }
+}
+
+#[cfg(unix)]
+fn check_effective_access(path: &Path, mode: libc::c_int) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: path is a live NUL-terminated string. The call only checks permissions.
+    let result = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// The two retries wait 1s then 2s; retry numbers are one-based.
@@ -757,28 +1066,131 @@ pub(super) fn run_traecli_blocking_with(
 }
 
 /// Ensure early errors or panics cannot leave the owned CLI running after its run guard ends.
-struct TraeCliChildGuard(std::process::Child);
+struct TraeCliChildGuard {
+    child: std::process::Child,
+    own_process_group: bool,
+}
+
+impl TraeCliChildGuard {
+    fn spawn(command: &mut std::process::Command, own_process_group: bool) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        if own_process_group {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let child = crate::fork_guard::spawn(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        Ok(Self {
+            child,
+            own_process_group,
+        })
+    }
+
+    fn stop(&mut self) {
+        #[cfg(unix)]
+        if self.own_process_group {
+            // This child is the leader of the process group created at spawn.
+            unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 impl std::ops::Deref for TraeCliChildGuard {
     type Target = std::process::Child;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.child
     }
 }
 
 impl std::ops::DerefMut for TraeCliChildGuard {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+        &mut self.child
     }
 }
 
 impl Drop for TraeCliChildGuard {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            self.stop();
         }
     }
+}
+
+const EXEC_STDOUT_DRAIN_GRACE: Duration = Duration::from_millis(250);
+
+/// Signals the stdout reader when the direct child has been reaped.
+struct ExecStdoutDrain(Arc<AtomicBool>);
+
+impl Drop for ExecStdoutDrain {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+fn spawn_exec_stdout(
+    stdout: ChildStdout,
+    mut consume: impl FnMut(String) + Send + 'static,
+) -> ExecStdoutDrain {
+    let child_done = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let reader_done = Arc::clone(&child_done);
+    std::thread::spawn(move || {
+        #[cfg(unix)]
+        {
+            let mut pending = Vec::new();
+            let mut emit = |line: &[u8]| {
+                consume(
+                    String::from_utf8_lossy(line)
+                        .trim_end_matches(['\r', '\n'])
+                        .to_owned(),
+                );
+            };
+            let result = crate::ai::stream::child_pipe::drain_turn_pipe(
+                stdout,
+                &reader_done,
+                EXEC_STDOUT_DRAIN_GRACE,
+                false,
+                |bytes| {
+                    for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+                        pending.extend_from_slice(part);
+                        if part.last() == Some(&b'\n') {
+                            emit(&pending);
+                            pending.clear();
+                        }
+                    }
+                },
+            );
+            if !pending.is_empty() {
+                emit(&pending);
+            }
+            if let Err(error) = result {
+                eprintln!("[traecli] could not read stdout: {error}");
+            }
+        }
+        #[cfg(not(unix))]
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            consume(line);
+        }
+    });
+    ExecStdoutDrain(child_done)
+}
+
+fn write_exec_prompt(
+    child: &mut TraeCliChildGuard,
+    prompt: String,
+) -> Option<std::thread::JoinHandle<()>> {
+    child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(prompt.as_bytes());
+            // Dropping stdin closes the pipe so traecli starts the turn.
+        })
+    })
 }
 
 fn run_traecli_blocking_with_evidence(
@@ -809,6 +1221,33 @@ fn run_traecli_blocking_with_timeouts(
     session_slots: Vec<TraeCliSessionSlot>,
     evidence_slot: Option<TraeCliEvidenceSlot>,
 ) -> Result<TraeCliOutcome, String> {
+    run_traecli_blocking_attempt(
+        spec,
+        traecli_model(spec),
+        attempt_sandbox(spec)?,
+        cancel,
+        binary,
+        startup_timeout,
+        idle_timeout,
+        session_slots,
+        evidence_slot,
+        None,
+    )
+    .map_err(|failure| failure.message)
+}
+
+fn run_traecli_blocking_attempt(
+    spec: &ExternalSubagentSpec,
+    model: String,
+    sandbox: &'static str,
+    cancel: Arc<AtomicBool>,
+    binary: &str,
+    startup_timeout: Duration,
+    idle_timeout: Duration,
+    session_slots: Vec<TraeCliSessionSlot>,
+    evidence_slot: Option<TraeCliEvidenceSlot>,
+    mut usage: Option<Box<dyn BackendUsageAccounting>>,
+) -> Result<TraeCliOutcome, TraeCliAttemptFailure> {
     let with_sandbox_hint = |mut error: String, stderr: &str| {
         if let Some(hint) = read_only_sandbox_hint(spec, true, &[error.as_str(), stderr]) {
             error.push_str(hint);
@@ -817,16 +1256,24 @@ fn run_traecli_blocking_with_timeouts(
     };
     let cwd = normalize_cwd(&spec.cwd);
     publish_traecli_activity(spec, "starting traecli", "launching traecli");
-    let mut child = TraeCliChildGuard(
-        std::process::Command::new(binary)
-            .args(build_traecli_args(spec))
-            .current_dir(&cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| format!("failed to spawn traecli: {err}"))?,
-    );
+    let mut command = std::process::Command::new(binary);
+    let roots = if spec.agent_team_mode
+        && spec.resume_session.is_none()
+        && sandbox != BackendSandbox::ReadOnly.as_str()
+    {
+        crate::ai::tools::storage::file_store::configured_write_roots(&cwd)
+    } else {
+        Vec::new()
+    };
+    command
+        .args(build_subagent_exec_args(spec, model, sandbox, &roots))
+        .current_dir(&cwd);
+    if spec.agent_team_mode {
+        // Keep the host environment and apply the native user-only grant guard.
+        command.env(crate::ai::write_roots::AGENT_COMMAND_ENV, "1");
+    }
+    let mut child = TraeCliChildGuard::spawn(&mut command, false)
+        .map_err(|err| format!("failed to spawn traecli: {binary:?} (cwd {cwd:?}): {err}"))?;
 
     backend_session::DeferredNotes::consume_after_spawn(&spec.side_note_files);
 
@@ -840,20 +1287,12 @@ fn run_traecli_blocking_with_timeouts(
     // startup handshake and live progress while the child is still running;
     // reading to EOF would hide both until the final result arrives.
     let (stdout_tx, stdout_rx) = mpsc::channel::<String>();
-    let stdout_handle = child.stdout.take().map(|stdout| {
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                // Capture before forwarding: the async waiter can be aborted
-                // while the blocking runner is between cancellation polls.
-                for slot in &session_slots {
-                    capture_traecli_session(slot, &line);
-                }
-                if stdout_tx.send(line).is_err() {
-                    break;
-                }
-            }
-        })
+    let stdout = spawn_exec_stdout(child.stdout.take().expect("piped stdout"), move |line| {
+        if let Some(accounting) = usage.as_mut() {
+            accounting.record_event(&line);
+        }
+        // Finish parsing the buffered usage even if display has ended.
+        let _ = stdout_tx.send(line);
     });
     let stderr_shared = Arc::new(Mutex::new(String::new()));
     let stderr_sink = stderr_shared.clone();
@@ -870,170 +1309,239 @@ fn run_traecli_blocking_with_timeouts(
     // The prompt travels over stdin: scoped instructions can exceed the OS
     // argv limit (E2BIG). Write it on its own thread: a child that is slow to
     // read stdin must not block the startup watchdog or cancellation checks.
-    let stdin_handle = child.stdin.take().map(|mut stdin| {
-        let payload = prompt_payload(spec);
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(payload.as_bytes());
-            // Dropping stdin closes the pipe so traecli starts the turn.
-        })
-    });
+    let stdin_handle = write_exec_prompt(&mut child, prompt_payload(spec));
 
     let started_at = Instant::now();
     let mut last_event_at = started_at;
     let mut stdout_text = String::new();
     let mut active_items = TraeCliActiveItems::default();
     let mut saw_event = false;
-    let status = loop {
+    let fresh_history = spec
+        .parent_history
+        .as_ref()
+        .filter(|_| spec.resume_session.is_none());
+    let mut sandbox_record = None;
+    let mut observe_stdout = |line: &str, stdout_text: &mut String, active_items: &mut _| {
+        if let Some(thread_id) = started_traecli_session(line) {
+            if let Some(history) = fresh_history {
+                // Let the stdout reader and event processing continue while the
+                // history writer waits for the lock. The first handshake owns
+                // the new thread, and its slots require a durable policy.
+                sandbox_record.get_or_insert_with(|| {
+                    let history = history.clone();
+                    let slots = session_slots.clone();
+                    let team = spec.agent_team_mode;
+                    std::thread::Builder::new()
+                        .name("traecli-sandbox-record".into())
+                        .spawn(move || {
+                            crate::ai::history::write_traecli_task_sandbox(
+                                &history, &thread_id, sandbox, team,
+                            )?;
+                            publish_traecli_session(&slots, &thread_id);
+                            Ok(())
+                        })
+                });
+            } else {
+                publish_traecli_session(&session_slots, &thread_id);
+            }
+        }
+        record_traecli_event(spec, line, stdout_text, active_items);
+    };
+    let (status, run_error) = loop {
         while let Ok(line) = stdout_rx.try_recv() {
             if line.trim().is_empty() {
                 continue;
             }
             saw_event = true;
             last_event_at = Instant::now();
-            record_traecli_event(spec, &line, &mut stdout_text, &mut active_items);
+            observe_stdout(&line, &mut stdout_text, &mut active_items);
         }
         if cancel.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            // The reader can have queued events that the loop has not parsed yet. Drain them before
-            // releasing BackendRunGuard so the parent's terminal snapshot includes this evidence.
-            drain_stdout_events(
-                stdout_handle,
-                &stdout_rx,
-                spec,
-                &mut stdout_text,
-                &mut active_items,
-            );
-            return Err("traecli subagent cancelled".to_string());
+            break (None, Some("traecli subagent cancelled".to_string()));
         }
-        match child
-            .try_wait()
-            .map_err(|err| format!("failed to wait for traecli: {err}"))?
-        {
-            Some(exit) => break exit,
-            None if !saw_event && started_at.elapsed() >= startup_timeout => {
+        match child.try_wait() {
+            Ok(Some(exit)) => break (Some(exit), None),
+            Err(error) => {
+                child.stop();
+                break (None, Some(format!("failed to wait for traecli: {error}")));
+            }
+            Ok(None) if !saw_event && started_at.elapsed() >= startup_timeout => {
                 let _ = child.kill();
-                let _ = child.wait();
-                drain_stdout_events(
-                    stdout_handle,
-                    &stdout_rx,
-                    spec,
-                    &mut stdout_text,
-                    &mut active_items,
-                );
-                let stderr_text = take_stderr_snapshot(stderr_handle, &stderr_shared);
-                let detail = truncate_head(stderr_text.trim(), 1_000);
-                let error = if detail.is_empty() {
-                    format!(
+                break (
+                    child.wait().ok(),
+                    Some(format!(
                         "traecli did not emit a startup event within {}s",
                         startup_timeout.as_secs()
-                    )
-                } else {
-                    format!(
-                        "traecli did not emit a startup event within {}s: {detail}",
-                        startup_timeout.as_secs()
-                    )
-                };
-                return Err(with_sandbox_hint(error, &stderr_text));
+                    )),
+                );
             }
-            None if saw_event
+            Ok(None) if saw_event
                 && active_items.phase().is_none()
                 && last_event_at.elapsed() >= idle_timeout =>
             {
                 let _ = child.kill();
-                let _ = child.wait();
-                drain_stdout_events(
-                    stdout_handle,
-                    &stdout_rx,
-                    spec,
-                    &mut stdout_text,
-                    &mut active_items,
-                );
-                let stderr_text = take_stderr_snapshot(stderr_handle, &stderr_shared);
-                let detail = truncate_head(stderr_text.trim(), 1_000);
-                let error = if detail.is_empty() {
-                    format!(
+                break (
+                    child.wait().ok(),
+                    Some(format!(
                         "{TRAECLI_IDLE_TIMEOUT_ERROR}{}s while awaiting a backend response",
                         idle_timeout.as_secs()
-                    )
-                } else {
-                    format!(
-                        "{TRAECLI_IDLE_TIMEOUT_ERROR}{}s while awaiting a backend response: {detail}",
-                        idle_timeout.as_secs()
-                    )
-                };
-                return Err(with_sandbox_hint(error, &stderr_text));
+                    )),
+                );
             }
-            None => std::thread::sleep(TRAECLI_POLL_INTERVAL),
+            Ok(None) => std::thread::sleep(TRAECLI_POLL_INTERVAL),
         }
     };
 
-    drain_stdout_events(
-        stdout_handle,
-        &stdout_rx,
-        spec,
-        &mut stdout_text,
-        &mut active_items,
-    );
+    drop(stdout);
+    // Settle all queued events and the launch record before releasing the
+    // backend run guard, including when the async waiter has been cancelled.
+    drain_stdout_events(&stdout_rx, |line| {
+        observe_stdout(line, &mut stdout_text, &mut active_items);
+    });
     // A descendant can inherit the child's stdio and keep a pipe open after
     // the direct child exits. Joining a reader/writer thread blocked on that
     // pipe would hang the task, so unfinished threads are detached instead.
     drop(stdin_handle);
     let stderr_text = take_stderr_snapshot(stderr_handle, &stderr_shared);
-    if let Some(outcome) = parse_stream_json_output(&stdout_text) {
-        if let Some(slot) = evidence_slot {
-            *lock_unpoisoned(&slot) = Some(outcome.clone());
+    let parsed = parse_traecli_output(&stdout_text);
+    let exited = run_error.is_none();
+    let cancelled = run_error.as_deref() == Some("traecli subagent cancelled");
+    let exit_error = match run_error {
+        Some(mut error) => {
+            let detail = truncate_head(stderr_text.trim(), 1_000);
+            if !detail.is_empty() {
+                error.push_str(": ");
+                error.push_str(&detail);
+            }
+            Some(error)
         }
+        None => traecli_exit_error(
+            parsed.outcome.as_ref(),
+            status.expect("a completed child has an exit status"),
+            &stdout_text,
+            &stderr_text,
+        ),
+    };
+    let auth_error = parsed.auth_error.or_else(|| {
+        exit_error.as_ref()?;
+        traecli_auth_text(&stdout_text, &stderr_text)
+    });
+    if (exited || auth_error.is_some())
+        && let (Some(slot), Some(outcome)) = (evidence_slot, parsed.outcome.as_ref())
+    {
+        *lock_unpoisoned(&slot) = Some(outcome.clone());
+    }
+    if let Some(record) = sandbox_record
+        && let Err(error) = record.and_then(|writer| {
+            writer.join().unwrap_or_else(|_| {
+                Err(std::io::Error::other("sandbox record writer panicked"))
+            })
+        })
+    {
+        let mut message = format!("Could not save the TraeCLI thread sandbox record: {error}");
+        if let Some(detail) = exit_error {
+            message.push_str(&format!("\n{detail}"));
+        }
+        if let Some(event) = parsed.terminal_error
+            && !message.contains(event)
+        {
+            message.push_str("\nTraeCLI terminal event: ");
+            message.push_str(event);
+        }
+        return Err(TraeCliAttemptFailure {
+            message,
+            retryable: false,
+        });
+    }
+    if cancelled {
+        return Err(TraeCliAttemptFailure {
+            message: "traecli subagent cancelled".to_string(),
+            retryable: false,
+        });
+    }
+    if let Some(detail) = auth_error {
+        let status =
+            status.map_or_else(|| "exit status unavailable".to_string(), |s| s.to_string());
+        let context = traecli_auth_context(binary, &cwd);
+        return Err(TraeCliAttemptFailure {
+            message: format!(
+                "traecli authentication blocked ({status}): {detail}\n\n{context}\n\n\
+                 Check TraeCLI sign-in and account access for this user and credential root before rerunning."
+            ),
+            retryable: false,
+        });
+    }
+    let Some(error) = exit_error else {
+        return Ok(parsed
+            .outcome
+            .expect("a successful run has a parsed result"));
+    };
+    let mut failure = TraeCliAttemptFailure::from(with_sandbox_hint(error, &stderr_text));
+    if let Some(event) = parsed.terminal_error {
+        if !failure.message.contains(event) {
+            failure.message.push_str("\nTraeCLI terminal event: ");
+            failure.message.push_str(event);
+        }
+        if let Some(status) = status
+            && !failure.message.starts_with("traecli exited with status")
+        {
+            failure
+                .message
+                .push_str(&format!("\nTraeCLI process {status}"));
+        }
+    }
+    Err(failure)
+}
+
+fn traecli_exit_error(
+    outcome: Option<&TraeCliOutcome>,
+    status: ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    if let Some(outcome) = outcome {
         if outcome.result.trim().is_empty() {
-            return Err(with_sandbox_hint(
-                "traecli produced an empty result".to_string(),
-                &stderr_text,
-            ));
+            return Some("traecli produced an empty result".to_string());
         }
         if outcome.is_error {
-            return Err(with_sandbox_hint(
-                format!("traecli subagent failed: {}", outcome.result.trim()),
-                &stderr_text,
+            return Some(format!(
+                "traecli subagent failed: {}",
+                outcome.result.trim()
             ));
         }
         if !status.success() {
-            let stderr_tail = truncate_head(stderr_text.trim(), 2000);
+            let stderr_tail = truncate_head(stderr.trim(), 2000);
             let detail = if stderr_tail.is_empty() {
                 outcome.result.trim()
             } else {
                 &stderr_tail
             };
-            return Err(with_sandbox_hint(
-                format!("traecli exited with status {status}: {detail}"),
-                &stderr_text,
-            ));
+            return Some(format!("traecli exited with status {status}: {detail}"));
         }
-        return Ok(outcome);
+        return None;
     }
 
     // No result-bearing events: surface whatever the CLI printed. Errors normally
     // land on stderr (`Error: ...`, non-zero exit), but keep the first
     // stdout line without an object prefix as a hint if the event shape changes.
-    let stderr_tail = truncate_head(stderr_text.trim(), 2000);
-    let hint = stdout_hint(&stdout_text);
-    let result = if status.success() {
+    let stderr_tail = truncate_head(stderr.trim(), 2000);
+    let hint = stdout_hint(stdout);
+    let error = if status.success() {
         match hint {
-            Some(hint) => Err(format!("traecli produced no result event: {hint}")),
-            None => Err("traecli produced no result event".to_string()),
+            Some(hint) => format!("traecli produced no result event: {hint}"),
+            None => "traecli produced no result event".to_string(),
         }
     } else if stderr_tail.is_empty() {
         match hint {
-            Some(hint) => Err(format!("traecli exited with status {status}: {hint}")),
-            None => Err(format!(
-                "traecli exited with status {status} and no result event"
-            )),
+            Some(hint) => format!("traecli exited with status {status}: {hint}"),
+            None => format!("traecli exited with status {status} and no result event"),
         }
     } else {
-        Err(format!(
-            "traecli exited with status {status}: {stderr_tail}"
-        ))
+        format!("traecli exited with status {status}: {stderr_tail}")
     };
-    result.map_err(|error| with_sandbox_hint(error, &stderr_text))
+    Some(error)
 }
 
 const TRAECLI_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: This task ran read-only (no network; no writes outside temp). \
@@ -1043,6 +1551,12 @@ const TRAECLI_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: This task ran re
 const TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: If this failure is due to the read-only sandbox \
      (no network; no writes outside temp), respawn with inherit: \"cwd,skills\" for workspace-write in \
      the current workspace; backend_sandbox changes only the sandbox mode, not the working root.";
+
+const TRAECLI_TEAM_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: This task ran read-only. For a fresh \
+     agent-team task, set backend_sandbox to \"workspace-write\" or omit it for host filesystem access.";
+const TRAECLI_TEAM_POSSIBLE_READ_ONLY_SANDBOX_HINT: &str = "\n\nSandbox hint: If this failure is due to the \
+     read-only sandbox, start a fresh agent-team task with backend_sandbox set to \"workspace-write\" \
+     or omit it for host filesystem access.";
 
 /// Select advice according to the strength of the failure evidence.
 /// Permission denials must identify an operation, rather than a word in a path.
@@ -1056,7 +1570,7 @@ fn read_only_sandbox_hint(
     evidence: &[&str],
 ) -> Option<&'static str> {
     if !failed
-        || effective_sandbox(spec) != BackendSandbox::ReadOnly
+        || effective_sandbox(spec) != BackendSandbox::ReadOnly.as_str()
         || spec
             .resume_session
             .as_deref()
@@ -1090,6 +1604,17 @@ fn read_only_sandbox_hint(
         .expect("valid sandbox operation diagnostic regex")
     });
 
+    let (read_only_hint, possible_read_only_hint) = if spec.agent_team_mode {
+        (
+            TRAECLI_TEAM_READ_ONLY_SANDBOX_HINT,
+            TRAECLI_TEAM_POSSIBLE_READ_ONLY_SANDBOX_HINT,
+        )
+    } else {
+        (
+            TRAECLI_READ_ONLY_SANDBOX_HINT,
+            TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT,
+        )
+    };
     let mut connectivity_failure = false;
     for text in evidence {
         let text = text.to_ascii_lowercase();
@@ -1098,7 +1623,7 @@ fn read_only_sandbox_hint(
                 || line.contains("read-only filesystem")
                 || DENIED_OPERATION.is_match(line)
             {
-                return Some(TRAECLI_READ_ONLY_SANDBOX_HINT);
+                return Some(read_only_hint);
             }
             connectivity_failure |= [
                 "network is unreachable",
@@ -1115,7 +1640,7 @@ fn read_only_sandbox_hint(
             .any(|signal| line.contains(*signal));
         }
     }
-    connectivity_failure.then_some(TRAECLI_POSSIBLE_READ_ONLY_SANDBOX_HINT)
+    connectivity_failure.then_some(possible_read_only_hint)
 }
 
 fn publish_traecli_activity(spec: &ExternalSubagentSpec, phase: &str, activity: &str) {
@@ -1209,10 +1734,7 @@ fn record_traecli_event(
         if let Some(kind) = value.get("type").and_then(Value::as_str) {
             let (phase, activity) = traecli_event_progress(kind, &value, active_items);
             let mut checkpoints = Vec::new();
-            if kind == "item.completed"
-                && let Some(item) = value.get("item")
-                && item.get("type").and_then(Value::as_str) == Some("agent_message")
-                && let Some(text) = item.get("text").and_then(Value::as_str)
+            if let Some(text) = completed_agent_message(&value)
                 && let Some(slot) = spec.phase_slot.as_ref()
             {
                 let remaining = traecli_message_text(text, |summary, body| {
@@ -1353,11 +1875,13 @@ fn traecli_item_activity(item: &Value) -> String {
             .map(|command| format!("command: {}", truncate_head(command, 80)))
             .unwrap_or_else(|| "command started".to_string()),
         "tool_call" | "tool_use" => {
-            let name = item
-                .get("name")
-                .or_else(|| item.get("tool_name"))
-                .and_then(Value::as_str)
-                .unwrap_or("tool");
+            let name = truncate_head(
+                item.get("name")
+                    .or_else(|| item.get("tool_name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool"),
+                80,
+            );
             match traecli_item_input(item) {
                 Some(input) if !input.is_empty() => {
                     format!("tool {name}: {}", truncate_head(&input, 70))
@@ -1464,32 +1988,17 @@ fn take_stderr_snapshot(
 /// finishes immediately, but a descendant can keep the pipe open; wait only a
 /// bounded grace period so the task cannot hang on inherited stdio.
 fn drain_stdout_events(
-    mut handle: Option<std::thread::JoinHandle<()>>,
     receiver: &std::sync::mpsc::Receiver<String>,
-    spec: &ExternalSubagentSpec,
-    stdout_text: &mut String,
-    active_items: &mut TraeCliActiveItems,
+    mut consume: impl FnMut(&str),
 ) {
-    let deadline = Instant::now() + Duration::from_millis(250);
-    loop {
-        while let Ok(line) = receiver.try_recv() {
-            if !line.trim().is_empty() {
-                record_traecli_event(spec, &line, stdout_text, active_items);
-            }
-        }
-        if handle.as_ref().is_some_and(|h| h.is_finished()) {
-            let _ = handle.take().expect("checked").join();
-            while let Ok(line) = receiver.try_recv() {
-                if !line.trim().is_empty() {
-                    record_traecli_event(spec, &line, stdout_text, active_items);
-                }
-            }
+    let deadline = Instant::now() + EXEC_STDOUT_DRAIN_GRACE;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let Ok(line) = receiver.recv_timeout(remaining) else {
             break;
+        };
+        if !line.trim().is_empty() {
+            consume(&line);
         }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1503,14 +2012,15 @@ pub(super) fn track_traecli_session(task_id: &str) -> TraeCliSessionSlot {
     backend_session::track_session(BackendId::TRAECLI, task_id)
 }
 
-fn capture_traecli_session(slot: &TraeCliSessionSlot, line: &str) {
-    let Ok(value) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
-    if value.get("type").and_then(Value::as_str) == Some("thread.started")
-        && let Some(session) = value.get("thread_id").and_then(Value::as_str)
-        && !session.trim().is_empty()
-    {
+fn started_traecli_session(line: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(line).ok()?;
+    thread_started_id(&value)
+        .filter(|session| !session.trim().is_empty())
+        .map(str::to_owned)
+}
+
+fn publish_traecli_session(slots: &[TraeCliSessionSlot], session: &str) {
+    for slot in slots {
         *lock_unpoisoned(slot) = Some(session.to_string());
     }
 }
@@ -1663,11 +2173,7 @@ mod tests {
         if backend == Some(SubagentBackend::TraeCli) {
             let slot = track_traecli_session(&task_id);
             if let Some(session) = captured_session {
-                capture_traecli_session(
-                    &slot,
-                    &serde_json::json!({"type": "thread.started", "thread_id": session})
-                        .to_string(),
-                );
+                publish_traecli_session(std::slice::from_ref(&slot), session);
             }
             assert!(resolve_continue_target(&task_id).is_err());
         }
@@ -1800,11 +2306,7 @@ mod tests {
             let task_id = format!("task_{}", uuid::Uuid::new_v4().simple());
             let slot = track_traecli_session(&task_id);
             if known_session {
-                capture_traecli_session(
-                    &slot,
-                    &serde_json::json!({"type": "thread.started", "thread_id": session})
-                        .to_string(),
-                );
+                publish_traecli_session(std::slice::from_ref(&slot), session);
             }
             if terminal {
                 assert_eq!(
@@ -1876,6 +2378,8 @@ mod tests {
             prompt: "do work".to_string(),
             cwd: PathBuf::from("/tmp"),
             workspace_allowed: true,
+            agent_team_mode: false,
+            parent_history: None,
             backend_sandbox: None,
             model: None,
             skills: None,
@@ -2156,6 +2660,275 @@ printf '%s\n' "$@" >> "${{0%.sh}}.args"
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn traecli_team_requires_a_record_and_resumes_the_launched_sandbox() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        const THREAD: &str = "9432e1cb-02ec-42cf-8798-009388fbe1ff";
+        let script = retry_test_script(&format!(
+            r#"test "${{AI_AGENT_COMMAND-}}" = 1 || exit 2
+printf '%s' "${{HOME-}}" > "${{0%.sh}}.home"
+printf '%s\n' '{{"type":"thread.started","thread_id":"{THREAD}"}}'
+if [ "$attempt" = 1 ]; then
+    printf '%s\n' '{{"type":"error","message":"test transient failure"}}'
+    exit 1
+fi
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}}'"#
+        ));
+        let root = script.with_extension("session");
+        std::fs::create_dir(&root).unwrap();
+        let history = root.join("parent.sqlite");
+        let mut spec = test_spec();
+        spec.agent_team_mode = true;
+        spec.parent_history = Some(history.clone());
+        spec.resume_session = Some(THREAD.into());
+        let binary = script.to_str().unwrap();
+
+        for incompatible in [None, Some("retired-policy")] {
+            if let Some(policy) = incompatible {
+                crate::ai::history::write_traecli_task_sandbox(&history, THREAD, policy, true)
+                    .unwrap();
+            }
+            let error = run_traecli_subagent_with(
+                &spec,
+                Arc::new(AtomicBool::new(false)),
+                binary,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("no compatible sandbox record"), "{error}");
+            assert!(!script.with_extension("count").exists());
+        }
+
+        spec.resume_session = None;
+        spec.backend_sandbox = Some(BackendSandbox::ReadOnly);
+        run_traecli_subagent_with(
+            &spec,
+            Arc::new(AtomicBool::new(false)),
+            binary,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            crate::ai::history::read_traecli_task_sandbox(&history, THREAD, true)
+                .unwrap()
+                .as_deref(),
+            Some("read-only")
+        );
+        let args = std::fs::read_to_string(script.with_extension("args")).unwrap();
+        assert!(args.contains("\n-s\nread-only\n"), "{args}");
+        assert!(args.contains("\nattempt\nexec\nresume\n"), "{args}");
+        assert_eq!(args.matches("\n-s\n").count(), 1, "{args}");
+        assert!(args.contains(&format!("\n--all\n{THREAD}\n")), "{args}");
+        let parent_home = std::env::var_os("HOME").unwrap_or_default();
+        assert!(
+            std::fs::read(script.with_extension("home")).unwrap() == parent_home.as_encoded_bytes()
+        );
+        std::fs::remove_file(script.with_extension("home")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        remove_retry_test_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traecli_ordinary_resume_rejects_team_host_access_and_preserves_restricted_threads() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        const ID: &str = "9432E1CB-02EC-42CF-8798-009388FBE1FF";
+        let script = retry_test_script(&format!(
+            r#"printf '%s\n' '{{"type":"thread.started","thread_id":"{ID}"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"ok"}}}}'"#
+        ));
+        let root = script.with_extension("session");
+        std::fs::create_dir(&root).unwrap();
+        let history = root.join("parent.sqlite");
+        let mut spec = test_spec();
+        spec.parent_history = Some(history.clone());
+        spec.resume_session = Some(ID.to_ascii_lowercase());
+        let binary = script.to_str().unwrap();
+        let run = |spec: ExternalSubagentSpec| async move {
+            run_traecli_subagent_with(
+                &spec,
+                Arc::new(AtomicBool::new(false)),
+                binary,
+                Duration::from_secs(2),
+            )
+            .await
+        };
+
+        crate::ai::history::write_traecli_task_sandbox(&history, ID, TRAECLI_HOST_SANDBOX, true)
+            .unwrap();
+        let error = run(spec.clone()).await.unwrap_err();
+        assert!(
+            error.contains("started with host filesystem access"),
+            "{error}"
+        );
+        assert!(
+            !script.with_extension("count").exists(),
+            "must reject before spawning"
+        );
+
+        let other_history = root.join("other.sqlite");
+        spec.parent_history = Some(other_history.clone());
+        spec.resume_session = None;
+        spec.backend_sandbox = Some(BackendSandbox::ReadOnly);
+        run(spec.clone()).await.unwrap();
+        spec.resume_session = Some(ID.to_ascii_lowercase());
+        spec.backend_sandbox = None;
+        run(spec).await.unwrap();
+        assert_eq!(
+            crate::ai::history::read_traecli_task_sandbox(&other_history, ID, false)
+                .unwrap()
+                .as_deref(),
+            Some("read-only")
+        );
+        let args = std::fs::read_to_string(script.with_extension("args")).unwrap();
+        assert!(args.contains("\nattempt\nexec\nresume\n"), "{args}");
+        assert!(args.contains("\n-c\nsandbox_mode=read-only\n"), "{args}");
+        assert!(!args.contains("danger-full-access"), "{args}");
+        std::fs::remove_dir_all(root).unwrap();
+        remove_retry_test_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traecli_sandbox_record_write_failure_keeps_evidence_without_a_resume_hint() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        let script = retry_test_script(
+            r#"printf '%s\n' '{"type":"thread.started","thread_id":"9432e1cb-02ec-42cf-8798-009388fbe1ff"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"partial evidence"}}'"#,
+        );
+        let mut spec = test_spec();
+        spec.agent_team_mode = true;
+        // The writer cannot create a database under an ordinary file.
+        spec.parent_history = Some(script.join("parent.sqlite"));
+        let session_slot = Arc::new(Mutex::new(None));
+        let evidence_slot = Arc::new(Mutex::new(None));
+        let error = run_traecli_subagent_with_session(
+            &spec,
+            Arc::new(AtomicBool::new(false)),
+            script.to_str().unwrap(),
+            Duration::from_secs(2),
+            TRAECLI_IDLE_TIMEOUT,
+            Some(session_slot.clone()),
+            Some(evidence_slot.clone()),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            error.contains("Could not save the TraeCLI thread sandbox record"),
+            "{error}"
+        );
+        assert!(backend_session::captured_session(&session_slot).is_none());
+        assert_eq!(
+            lock_unpoisoned(&evidence_slot).as_ref().unwrap().result,
+            "partial evidence"
+        );
+        assert_eq!(
+            std::fs::read_to_string(script.with_extension("count")).unwrap(),
+            "1\n"
+        );
+        remove_retry_test_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traecli_sandbox_record_contention_preserves_stdout_and_settles_before_retry() {
+        use aios_kernel::flock::{FlockGuard, FlockMode, session_state_lock_path};
+
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        const THREAD: &str = "9432e1cb-02ec-42cf-8798-009388fbe1ff";
+        for terminal_error in [false, true] {
+            let tail = if terminal_error {
+                r#"printf '%s\n' '{"type":"turn.failed","error":{"message":"fixture transport failure"}}'
+exit 1"#
+            } else {
+                r#"printf '%s\n' '{"type":"turn.completed"}'"#
+            };
+            let script = retry_test_script(&format!(
+                r#"printf '%s\n' '{{"type":"thread.started","thread_id":"{THREAD}"}}'
+printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"complete evidence"}}}}'
+{tail}"#
+            ));
+            let root = script.with_extension("session");
+            std::fs::create_dir(&root).unwrap();
+            let history = root.join("parent.sqlite");
+            let lock = FlockGuard::acquire(
+                &session_state_lock_path(&history),
+                FlockMode::Exclusive,
+            )
+            .unwrap();
+            let mut spec = test_spec();
+            spec.agent_team_mode = true;
+            spec.parent_history = Some(history.clone());
+            let session_slot = Arc::new(Mutex::new(None));
+            let evidence_slot = Arc::new(Mutex::new(None));
+            let run = run_traecli_subagent_with_session(
+                &spec,
+                Arc::new(AtomicBool::new(false)),
+                script.to_str().unwrap(),
+                Duration::from_secs(2),
+                TRAECLI_IDLE_TIMEOUT,
+                Some(session_slot.clone()),
+                Some(evidence_slot.clone()),
+                None,
+            );
+            let result = if terminal_error {
+                // Keep the lock past the writer's deadline, including settlement.
+                let result = tokio::time::timeout(Duration::from_secs(8), run).await.unwrap();
+                drop(lock);
+                result
+            } else {
+                let release = async {
+                    tokio::time::sleep(EXEC_STDOUT_DRAIN_GRACE + Duration::from_millis(50)).await;
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        while lock_unpoisoned(&evidence_slot).is_none() {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .expect("the result is read while the sandbox writer is still blocked");
+                    assert!(backend_session::captured_session(&session_slot).is_none());
+                    drop(lock);
+                };
+                tokio::join!(run, release).0
+            };
+            let saved =
+                crate::ai::history::read_traecli_task_sandbox(&history, THREAD, true).unwrap();
+            if terminal_error {
+                let error = result.unwrap_err();
+                assert!(error.contains("Could not save the TraeCLI thread sandbox record"), "{error}");
+                assert!(error.contains("timed out acquiring history state lock"), "{error}");
+                assert!(error.contains("fixture transport failure"), "{error}");
+                assert!(saved.is_none());
+                assert!(backend_session::captured_session(&session_slot).is_none());
+                spec.agent_team_mode = false;
+                spec.resume_session = Some(THREAD.to_owned());
+                assert_eq!(attempt_sandbox(&spec).unwrap(), ordinary_sandbox(&spec));
+            } else {
+                assert_eq!(result.unwrap().result, "complete evidence");
+                assert_eq!(saved.as_deref(), Some(TRAECLI_HOST_SANDBOX));
+                assert_eq!(
+                    backend_session::captured_session(&session_slot).as_deref(),
+                    Some(THREAD)
+                );
+            }
+            assert_eq!(
+                lock_unpoisoned(&evidence_slot).as_ref().unwrap().result,
+                "complete evidence"
+            );
+            assert_eq!(
+                std::fs::read_to_string(script.with_extension("count")).unwrap(),
+                "1\n"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            remove_retry_test_script(&script);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn traecli_retry_resumes_latest_session_and_stops_after_three_attempts() {
         let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
         let script = retry_test_script(
@@ -2215,6 +2988,106 @@ exit 1"#,
         );
         assert_eq!(resolve_continue_target(&task_id).unwrap(), "session-3");
         forget_traecli_session(&task_id);
+        remove_retry_test_script(&script);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traecli_auth_block_keeps_partial_output_and_stops_before_resume() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        let terminal = r#"{"type":"turn.failed","message":"turn failed","error":{"code":"unauthorized","message":"sign-in token expired"}}"#;
+        for code in [0, 19] {
+            let script = retry_test_script(&format!(
+                r#"/bin/cat <<'JSONL'
+{{"type":"thread.started","thread_id":"captured-session"}}
+{{"type":"item.completed","item":{{"id":"msg","type":"agent_message","text":"partial assistant output"}}}}
+{{"type":"error","message":"request failed"}}
+{terminal}
+JSONL
+exit {code}"#,
+            ));
+            let spec = test_spec();
+            let session_slot = Arc::new(Mutex::new(None));
+            let evidence_slot = Arc::new(Mutex::new(None));
+            let error = run_traecli_subagent_with_session(
+                &spec,
+                Arc::new(AtomicBool::new(false)),
+                script.to_str().unwrap(),
+                Duration::from_secs(2),
+                TRAECLI_IDLE_TIMEOUT,
+                Some(session_slot.clone()),
+                Some(evidence_slot.clone()),
+                None,
+            )
+            .await
+            .unwrap_err();
+
+            assert!(
+                error.starts_with(&format!(
+                    "traecli authentication blocked (exit status: {code})"
+                )),
+                "{error}"
+            );
+            assert!(error.contains(terminal), "{error}");
+            assert!(error.contains(&format!("binary={script:?}")), "{error}");
+            assert!(error.contains(&format!("cwd={:?}", spec.cwd)), "{error}");
+            for field in ["effective UID=", "credential root=", "exists=", "readable="] {
+                assert!(error.contains(field), "{error}");
+            }
+            assert!(error.contains("Check TraeCLI sign-in"), "{error}");
+            assert_eq!(
+                lock_unpoisoned(&session_slot).as_deref(),
+                Some("captured-session")
+            );
+            let evidence = lock_unpoisoned(&evidence_slot);
+            assert_eq!(
+                evidence.as_ref().unwrap().parent_payload(),
+                "partial assistant output"
+            );
+            assert_eq!(
+                std::fs::read_to_string(script.with_extension("count")).unwrap(),
+                "1\n"
+            );
+            assert!(!script.with_extension("prompt2").exists());
+            remove_retry_test_script(&script);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn traecli_retry_keeps_non_auth_turn_failure_retryable() {
+        let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
+        let terminal = r#"{"type":"turn.failed","message":"turn failed","error":{"code":"rate_limit_exceeded","message":"model overloaded","status":429,"request_id":403}}"#;
+        let script = retry_test_script(&format!(
+            r#"/bin/echo '{{"type":"thread.started","thread_id":"captured-session"}}'
+/bin/echo '{terminal}'
+exit 1"#,
+        ));
+        let error = run_traecli_subagent_with(
+            &test_spec(),
+            Arc::new(AtomicBool::new(false)),
+            script.to_str().unwrap(),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.starts_with("traecli subagent failed after 3 attempts:"),
+            "{error}"
+        );
+        assert!(error.contains("exit status: 1"), "{error}");
+        assert!(error.contains(terminal), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(script.with_extension("count")).unwrap(),
+            "3\n"
+        );
+        let args = std::fs::read_to_string(script.with_extension("args")).unwrap();
+        assert_eq!(
+            args.lines().filter(|arg| *arg == "resume").count(),
+            2,
+            "{args}"
+        );
         remove_retry_test_script(&script);
     }
 
@@ -2486,9 +3359,10 @@ exit 1"#,
         )
         .await
         .unwrap_err();
-        assert_eq!(
-            error,
-            "traecli subagent failed: authentication failed: invalid api key"
+        assert!(
+            error.starts_with("traecli authentication blocked (exit status: 1)")
+                && error.contains("authentication failed: invalid api key"),
+            "{error}"
         );
         assert_eq!(
             std::fs::read_to_string(script.with_extension("count")).unwrap(),
@@ -3331,6 +4205,24 @@ exec sleep 30"#,
         let _process_guard = lock_unpoisoned(&PROCESS_TEST_LOCK);
         use std::os::unix::fs::PermissionsExt;
 
+        struct UsageObserver(mpsc::Sender<Option<u64>>);
+
+        impl BackendUsageAccounting for UsageObserver {
+            fn record_event(&mut self, line: &str) {
+                if let Ok(event) = serde_json::from_str::<Value>(line)
+                    && event["type"] == "turn.completed"
+                {
+                    let _ = self.0.send(event["usage"]["input_tokens"].as_u64());
+                }
+            }
+        }
+
+        impl Drop for UsageObserver {
+            fn drop(&mut self) {
+                let _ = self.0.send(None);
+            }
+        }
+
         let dir = std::env::temp_dir().join(format!(
             "traecli-inherited-{}-{}",
             std::process::id(),
@@ -3343,7 +4235,9 @@ exec sleep 30"#,
             r#"#!/bin/sh
 /bin/echo '{"type":"thread.started","thread_id":"t1"}'
 (sleep 2) &
+/bin/echo '{"type":"turn.started","turn_id":"turn-1"}'
 /bin/echo '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}'
+/bin/echo '{"type":"turn.completed","turn_id":"turn-1","usage":{"input_tokens":25}}'
 "#,
         )
         .unwrap();
@@ -3352,15 +4246,31 @@ exec sleep 30"#,
         std::fs::set_permissions(&script, permissions).unwrap();
 
         let started = Instant::now();
-        let outcome = run_traecli_blocking_with(
-            &test_spec(),
+        let (usage, reports) = mpsc::channel();
+        let spec = test_spec();
+        let outcome = run_traecli_blocking_attempt(
+            &spec,
+            traecli_model(&spec),
+            effective_sandbox(&spec),
             Arc::new(AtomicBool::new(false)),
             script.to_str().unwrap(),
             Duration::from_secs(1),
+            TRAECLI_IDLE_TIMEOUT,
             Vec::new(),
+            None,
+            Some(Box::new(UsageObserver(usage))),
         )
+        .map_err(|failure| failure.message)
         .unwrap();
         assert_eq!(outcome.result, "ok");
+        assert_eq!(
+            reports.recv_timeout(Duration::from_millis(500)).unwrap(),
+            Some(25)
+        );
+        assert_eq!(
+            reports.recv_timeout(Duration::from_millis(500)).unwrap(),
+            None
+        );
         assert!(
             started.elapsed() < Duration::from_millis(1_500),
             "runner waited for a descendant holding inherited stdio"
@@ -3416,45 +4326,80 @@ exec sleep 30"#,
     }
 
     #[test]
-    fn build_args_never_emit_the_forbidden_sandbox() {
-        // `danger-full-access` is rejected at preparation and has no enum
-        // variant, so no spec the runner can be handed emits it.
-        assert_eq!(BackendSandbox::parse("danger-full-access"), None);
-        for sandbox in BackendSandbox::ALL
-            .into_iter()
-            .map(Some)
-            .chain(std::iter::once(None))
-        {
+    fn build_args_agent_team_defaults_to_host_sandbox_and_honors_restrictions() {
+        let mut spec = test_spec();
+        spec.agent_team_mode = true;
+        for (restriction, expected) in [
+            (None, "danger-full-access"),
+            (Some(BackendSandbox::ReadOnly), "read-only"),
+            (Some(BackendSandbox::WorkspaceWrite), "workspace-write"),
+        ] {
+            spec.backend_sandbox = restriction;
             for workspace_allowed in [true, false] {
-                for resume_session in [None, Some("recorded-session")] {
-                    let mut spec = test_spec();
-                    spec.backend_sandbox = sandbox;
-                    spec.workspace_allowed = workspace_allowed;
-                    spec.resume_session = resume_session.map(str::to_string);
-                    let args = build_traecli_args(&spec);
-                    assert!(
-                        !args.iter().any(|arg| arg == "danger-full-access"),
-                        "{args:?}"
-                    );
-                    if resume_session.is_some() {
-                        assert!(!args.iter().any(|arg| arg == "-s"), "{args:?}");
-                    }
-                }
+                spec.workspace_allowed = workspace_allowed;
+                let args = build_traecli_args(&spec);
+                assert!(
+                    args.windows(2).any(|args| args == ["-s", expected]),
+                    "{args:?}"
+                );
+                assert!(
+                    args.windows(2).any(|args| args == ["-C", "/tmp"]),
+                    "{args:?}"
+                );
+                assert!(!args.iter().any(|arg| matches!(
+                    arg.as_str(),
+                    "-y" | "--yolo"
+                        | "--dangerously-bypass-approvals-and-sandbox"
+                        | "--permission-mode"
+                )));
             }
         }
     }
 
     #[test]
-    fn build_args_resume_omits_explicit_sandbox() {
-        // Preparation rejects this combination; the runner must still never
-        // forward a sandbox on resume, because the session keeps its recorded one.
+    fn build_args_forward_native_roots_for_a_workspace_write_launch() {
         let mut spec = test_spec();
-        spec.backend_sandbox = Some(BackendSandbox::WorkspaceWrite);
+        spec.agent_team_mode = true;
+        spec.cwd = normalize_cwd(&std::env::temp_dir().join("working"));
+        let outside = spec.cwd.with_file_name("additional root");
+        let roots = [
+            spec.cwd.join("implicit"),
+            outside.clone(),
+            PathBuf::from("relative"),
+        ];
+        let args = |sandbox| build_subagent_exec_args(&spec, "model".into(), sandbox, &roots);
+        let writable = args(BackendSandbox::WorkspaceWrite.as_str());
+        let grants: Vec<_> = writable
+            .windows(2)
+            .filter(|pair| pair[0] == "--add-dir")
+            .collect();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0][1], outside.to_str().unwrap());
+        assert!(
+            !args(BackendSandbox::ReadOnly.as_str())
+                .iter()
+                .any(|arg| arg == "--add-dir")
+        );
+    }
+
+    #[test]
+    fn build_args_resume_pins_a_safe_sandbox_without_a_launch_record() {
+        let mut spec = test_spec();
+        spec.workspace_allowed = false;
         spec.resume_session = Some("01a1a036-538a-7003-8c48-7c0d1bef8fdd".to_string());
         let args = build_traecli_args(&spec);
         assert_eq!(&args[0..2], &["exec", "resume"]);
         assert!(!args.iter().any(|arg| arg == "-C" || arg == "-s"));
-        assert!(!args.iter().any(|arg| arg == "workspace-write"));
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["-c", "sandbox_mode=read-only"])
+        );
+        spec.workspace_allowed = true;
+        assert!(
+            build_traecli_args(&spec)
+                .windows(2)
+                .any(|args| args == ["-c", "sandbox_mode=workspace-write"])
+        );
     }
 
     #[test]
@@ -3837,11 +4782,12 @@ exec sleep 30"#,
     #[test]
     fn continue_target_resolves_recorded_task_or_uuid_shape() {
         let slot = track_traecli_session("test-task-continue");
-        capture_traecli_session(
-            &slot,
-            r#"{"type":"thread.started","thread_id":"aaaaaaaa-1111-2222-3333-444444444444"}"#,
+        publish_traecli_session(
+            std::slice::from_ref(&slot),
+            "aaaaaaaa-1111-2222-3333-444444444444",
         );
         assert!(resolve_continue_target("test-task-continue").is_err());
+        assert!(resolve_continue_target("AAAAAAAA-1111-2222-3333-444444444444").is_err());
         assert_eq!(
             record_traecli_session("test-task-continue", None).as_deref(),
             Some("aaaaaaaa-1111-2222-3333-444444444444")
@@ -4102,5 +5048,43 @@ exec sleep 30"#,
         let outcome = parse_stream_json_output(output).expect("outcome");
         assert!(outcome.is_error);
         assert_eq!(outcome.result, "boom");
+    }
+
+    #[test]
+    fn parse_exec_json_keeps_nested_error_for_retry_classification() {
+        let output = r#"{"type":"error","error":{"code":"unauthorized","message":"request failed"}}"#;
+        let outcome = parse_stream_json_output(output).expect("outcome");
+        assert!(outcome.is_error);
+        assert_eq!(outcome.result, output);
+        assert!(is_permanent_traecli_error(&outcome.result));
+    }
+
+    #[test]
+    fn parse_exec_json_classifies_explicit_auth_failures() {
+        for line in [
+            r#"{"type":"error","message":"request failed","error":{"code":"access_denied"}}"#,
+            r#"{"type":"turn.failed","error":"Access denied"}"#,
+            r#"{"type":"error","error":{"code":401,"message":"request failed"}}"#,
+            r#"{"type":"turn.failed","error":{"statusCode":"403"}}"#,
+            r#"{"type":"turn.failed","message":"request failed","error":{"message":"HTTP status 401"}}"#,
+            r#"{"type":"error","message":"403"}"#,
+            r#"{"type":"turn.failed","error":{"message":"无法获取登陆态"}}"#,
+        ] {
+            assert_eq!(parse_traecli_output(line).auth_error, Some(line));
+        }
+
+        for line in [
+            r#"{"type":"error","error":{"code":4010,"message":"request 403 failed"}}"#,
+            r#"{"type":"turn.failed","error":{"message":"403 tokens exceeded the limit"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Access denied"}}"#,
+        ] {
+            assert_eq!(parse_traecli_output(line).auth_error, None, "{line}");
+        }
+
+        assert_eq!(traecli_auth_text("", "Error: 403"), Some("Error: 403"));
+        assert_eq!(
+            traecli_auth_text("401", "network disconnected"),
+            Some("401")
+        );
     }
 }

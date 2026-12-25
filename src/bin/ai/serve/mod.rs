@@ -32,11 +32,15 @@ use tokio::sync::{Mutex, mpsc};
 use crate::ai::background;
 #[cfg(feature = "serve")]
 use crate::ai::exe_path::runtime_exe;
+#[cfg(all(feature = "serve", unix))]
+use crate::ai::stream::child_pipe::drain_turn_pipe;
+#[cfg(feature = "serve")]
+use crate::ai::tools::task_tools::BackendId;
 #[cfg(feature = "serve")]
 use crate::commonw::configw;
 
 #[cfg(feature = "serve")]
-use super::driver::side_note::{list_pending_side_notes, push_side_note};
+use super::driver::side_note::{list_pending_web_side_notes, push_web_side_note};
 #[cfg(feature = "serve")]
 use super::driver::turn_runtime::{
     SERVE_TITLE_SEED_ENV, SERVE_TITLE_SESSION_ENV, SessionTitleSeed,
@@ -160,6 +164,26 @@ fn apply_session_history_env(cmd: &mut std::process::Command, history_file: &std
 }
 
 #[cfg(feature = "serve")]
+fn prepare_child_prompt(
+    prompt: String,
+    overrides: &mut TurnOverrides,
+    proxy_active: bool,
+    title_seed: SessionTitleSeed,
+) -> (String, SessionTitleSeed) {
+    use super::driver::proxy;
+
+    overrides.native_skill_prefix = false;
+    if proxy::is_command(&prompt) || (proxy_active && proxy::should_relay(&prompt)) {
+        return (prompt, SessionTitleSeed::Disabled);
+    }
+    overrides.native_skill_prefix = !overrides.skills.is_empty();
+    (
+        apply_turn_skills_prefix(&prompt, &overrides.skills),
+        title_seed,
+    )
+}
+
+#[cfg(feature = "serve")]
 fn run_one_shot_turn(
     session_id: &str,
     history_file: &std::path::Path,
@@ -241,14 +265,13 @@ async fn post_turn(
     let write_roots::TurnWriteContext {
         cwd: session_cwd,
         warnings,
+        proxy_active,
     } = match write_roots::prepare_turn_write_context(&state, &id, &mut overrides) {
         Ok(context) => context,
         Err(error) => return bad_request(error).into_response(),
     };
-    // Forced skills ride in the prompt, not argv: the child has no `--skill`
-    // flag, but its input pipeline extracts `@skills:` tokens into forced
-    // skills exactly like the local REPL.
-    let prompt = apply_turn_skills_prefix(&prompt, &overrides.skills);
+    let (prompt, title_seed) =
+        prepare_child_prompt(prompt, &mut overrides, proxy_active, title_seed);
     let title_model = overrides.model.clone();
     // Kick off the model title request in parallel with the turn child: the
     // title task never takes the session lock, and the pending prompt seeds it
@@ -388,7 +411,7 @@ async fn post_side_note(
             }
         }
     }
-    if let Err(err) = push_side_note(&session_file, &text, "user", None) {
+    if let Err(err) = push_web_side_note(&session_file, &text) {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": err.to_string()})),
@@ -403,9 +426,8 @@ async fn post_side_note(
 }
 
 /// `GET /sessions/{id}/side-notes` (authed): the pending queue in append
-/// order. A missing queue file is an empty list; notes disappear only after
-/// the turn child commits them to canonical input, so this is the set a UI
-/// should present as waiting to send.
+/// order. A missing queue file is an empty list. Each new Web note carries
+/// its delivery ID while it waits for a canonical input commit.
 #[cfg(feature = "serve")]
 async fn get_side_notes(
     State(state): State<ServeState>,
@@ -420,7 +442,7 @@ async fn get_side_notes(
     }
     let store = SessionStore::new(state.history_file.as_path());
     let session_file = store.session_history_file(&id);
-    match list_pending_side_notes(&session_file, None) {
+    match list_pending_web_side_notes(&session_file) {
         Ok(notes) => (
             StatusCode::OK,
             Json(serde_json::json!({"session_id": id, "notes": notes})),
@@ -461,6 +483,19 @@ async fn post_turn_sse(
     if let Some(response) = write_roots::dirs_command_response(&state, &id, &prompt, true).await {
         return response;
     }
+    // An adopted child has no local session-lock guard. Reserve its active
+    // PID for Stop until the reaper reconciles it, including between leases.
+    if state
+        .adopted_turns
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&id)
+    {
+        return conflict(format!(
+            "session '{id}' still has a turn from the previous daemon"
+        ))
+        .into_response();
+    }
     let title_seed = turn_title_seed(&req);
     if let Err(err) = stage_turn_images(
         &SessionStore::new(&state.history_file).session_assets_dir(&id),
@@ -475,9 +510,6 @@ async fn post_turn_sse(
     // Display width the client reports for this turn: the child lays its rows
     // out for the screen the client draws on, not for its own piped stdout.
     let term_cols = turn_term_cols(&req);
-    // Same `@skills:` prompt splice as the one-shot route above: the stream
-    // child parses it through the local inline-reference path.
-    let prompt = apply_turn_skills_prefix(&prompt, &overrides.skills);
     let lock = session_lock(&state, &id).await;
     // Chunk-level streaming: the child publishes framed live events
     // (assistant-text deltas, thinking lifecycle, output-complete marker)
@@ -520,6 +552,7 @@ async fn post_turn_sse(
         let write_roots::TurnWriteContext {
             cwd: session_cwd,
             warnings,
+            proxy_active,
         } = match write_roots::prepare_turn_write_context(&state, &title_session_id, &mut overrides)
         {
             Ok(context) => context,
@@ -531,6 +564,8 @@ async fn post_turn_sse(
                 return;
             }
         };
+        let (prompt, title_seed) =
+            prepare_child_prompt(prompt, &mut overrides, proxy_active, title_seed);
         let title_model = overrides.model.clone();
         // The title seed stays separate from the skill-prefixed child input.
         spawn_session_title_task(
@@ -618,6 +653,24 @@ impl TurnEventSink {
         }))
     }
 
+    fn send_proxy_backend(
+        &self,
+        backend: BackendId,
+        metadata: Option<&mut history::ServeTurnMetadata>,
+    ) {
+        if !self.0.log.record_proxy_backend(backend) {
+            return;
+        }
+        let mut event = ServeSse::new(
+            "proxy_backend",
+            serde_json::json!({"backend": backend.as_str()}).to_string(),
+        );
+        if let Some(metadata) = metadata {
+            metadata.decorate_input_event(&mut event);
+        }
+        self.send(event);
+    }
+
     fn send(&self, event: ServeSse) {
         let mut client = self.0.client.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(id) = event.user_message_id {
@@ -668,7 +721,7 @@ fn stream_child_turn(
     session_cwd: std::path::PathBuf,
     term_cols: Option<u16>,
     title_seed: SessionTitleSeed,
-    turn_metadata: history::ServeTurnMetadata,
+    mut turn_metadata: history::ServeTurnMetadata,
 ) {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -696,6 +749,7 @@ fn stream_child_turn(
             return;
         }
     };
+    let proxy_backend_prefix = format!("\x1easerve-proxy:{}:", uuid::Uuid::new_v4());
     let mut cmd = std::process::Command::new(&exe);
     push_turn_args(&mut cmd, &session_id, &prompt, &overrides);
     apply_title_seed_env(&mut cmd, &session_id, &title_seed);
@@ -707,7 +761,14 @@ fn stream_child_turn(
         .stderr(Stdio::piped())
         // Marks the child as serve-spawned even when no FIFO is set up
         // (fallback line pump): the title skip must not depend on streaming.
-        .env(background::SERVE_CHILD_ENV, "1");
+        .env(
+            background::SERVE_CHILD_ENV,
+            background::SERVE_SSE_CHILD_VALUE,
+        )
+        .env(
+            background::SERVE_PROXY_BACKEND_PREFIX_ENV,
+            &proxy_backend_prefix,
+        );
     if native_client {
         cmd.env(background::SERVE_NATIVE_ENV, "1");
     }
@@ -772,6 +833,7 @@ fn stream_child_turn(
         timing.clone(),
         t0,
         TURN_PIPE_DRAIN_GRACE,
+        Some((proxy_backend_prefix, turn_metadata.clone())),
     );
     // The FIFO pump runs on its own thread: it owns the read end and stops
     // once the child is reaped and the pipe is drained (joined below).
@@ -785,6 +847,7 @@ fn stream_child_turn(
             let child_done = Arc::clone(&child_done);
             let turn_done = Arc::clone(&turn_done);
             let pump_confirm = confirm_guard.as_ref().map(|g| Arc::clone(g.slot()));
+            let metadata = turn_metadata.clone();
             std::thread::spawn(move || {
                 pump_live_fifo(
                     reader,
@@ -794,19 +857,21 @@ fn stream_child_turn(
                     pump_timing,
                     t0,
                     pump_confirm,
-                    Some(turn_metadata),
+                    Some(metadata),
                 )
             })
         });
     #[cfg(not(unix))]
-    let fifo_handle: Option<std::thread::JoinHandle<()>> = None;
+    let fifo_handle: Option<std::thread::JoinHandle<Option<history::ServeTurnMetadata>>> = None;
     let (status, stderr_tail) = reap_and_drain_turn_child(&mut child, &mut active_turn, || {
         child_done.store(true, Ordering::SeqCst);
         // Nonblocking readers observe the reap signal even without a newline
         // or EOF. Join them: no detached worker may retain a producer or fd.
         let stderr_tail = pipe_workers.join();
-        if let Some(handle) = fifo_handle {
-            let _ = handle.join();
+        if let Some(handle) = fifo_handle
+            && let Ok(Some(metadata)) = handle.join()
+        {
+            turn_metadata = metadata;
         }
         stderr_tail
     });
@@ -814,22 +879,24 @@ fn stream_child_turn(
     // first `done` wins. A late failure still surfaces its detail as an
     // error event (harmless if the client already left on `done`).
     let already_done = turn_done.swap(true, Ordering::SeqCst);
-    match status {
-        Ok(status) if status.success() => {
-            if !already_done {
-                send_done();
-            }
+    let proxy_done = if already_done {
+        None
+    } else {
+        for event in turn_metadata.proxy_transcript_events(None) {
+            send(event);
         }
-        _ => {
-            let mut detail = last_chars(&stderr_tail, MAX_TURN_ERROR_CHARS);
-            if detail.trim().is_empty() {
-                detail = "turn process failed".to_string();
-            }
-            send(error_event(detail));
-            if !already_done {
-                send_done();
-            }
+        turn_metadata.proxy_done_event()
+    };
+    if !status.is_ok_and(|status| status.success()) {
+        let mut detail = last_chars(&stderr_tail, MAX_TURN_ERROR_CHARS);
+        if detail.trim().is_empty() {
+            detail = "turn process failed".to_string();
         }
+        send(error_event(detail));
+    }
+    if !already_done {
+        timing.stamp_done(t0);
+        send(proxy_done.unwrap_or_else(done_event));
     }
     // `live_fifo` drops here, removing the per-turn inode whatever happened.
     eprintln!(
@@ -854,71 +921,6 @@ fn reap_and_drain_turn_child<T>(
     (status, drained)
 }
 
-/// Pipe read ends are exclusively owned by their workers. Nonblocking reads
-/// and bounded polls make the reap signal observable without EOF; a deadline
-/// also bounds draining a descendant that continuously writes.
-#[cfg(all(feature = "serve", unix))]
-pub(super) fn drain_turn_pipe(
-    mut reader: impl std::io::Read + std::os::fd::AsRawFd,
-    child_done: &std::sync::atomic::AtomicBool,
-    grace: std::time::Duration,
-    transient_eof: bool,
-    mut consume: impl FnMut(&[u8]),
-) -> std::io::Result<()> {
-    let fd = reader.as_raw_fd();
-    // SAFETY: the owned reader keeps fd valid for both fcntl calls. Only this
-    // worker reads the descriptor; O_NONBLOCK does not affect its write end.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let mut deadline = None;
-    let mut buf = [0u8; 8192];
-    loop {
-        let reaping = child_done.load(std::sync::atomic::Ordering::SeqCst);
-        if reaping {
-            let end = deadline.get_or_insert_with(|| std::time::Instant::now() + grace);
-            if std::time::Instant::now() >= *end {
-                return Ok(());
-            }
-        }
-        match reader.read(&mut buf) {
-            Ok(0) if !transient_eof || reaping => return Ok(()),
-            Ok(0) => {
-                // A FIFO writer opens lazily; a pipe EOF is never transient.
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                continue;
-            }
-            Ok(n) => {
-                consume(&buf[..n]);
-                continue;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                if reaping {
-                    // All currently buffered bytes are drained. Do not wait
-                    // for a descendant to close its retained write end.
-                    return Ok(());
-                }
-            }
-            Err(err) => return Err(err),
-        }
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: polls one valid owned descriptor, with a bounded wait.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(err);
-            }
-        }
-    }
-}
-
 #[cfg(all(feature = "serve", unix))]
 struct TurnPipeWorkers {
     stdout: Option<std::thread::JoinHandle<()>>,
@@ -934,17 +936,27 @@ impl TurnPipeWorkers {
         timing: TurnSendTiming,
         t0: std::time::Instant,
         grace: std::time::Duration,
+        mut proxy: Option<(String, history::ServeTurnMetadata)>,
     ) -> Self {
         let stdout = child.stdout.take().map(|reader| {
             let tx = tx.clone();
             let done = Arc::clone(child_done);
             std::thread::spawn(move || {
-                let emit = |line: &[u8]| {
+                let mut emit = |line: &[u8]| {
                     timing.stamp_first(t0);
-                    tx.send(ServeSse::new(
-                        "",
-                        clean_sse_line(&String::from_utf8_lossy(line)),
-                    ));
+                    let line = String::from_utf8_lossy(line);
+                    if let Some((prefix, metadata)) = proxy.as_mut()
+                        && let Some((stdout, backend)) = line.split_once(prefix.as_str())
+                    {
+                        if !stdout.is_empty() {
+                            tx.send(ServeSse::new("", clean_sse_line(stdout)));
+                        }
+                        if let Some(backend) = BackendId::canonical_stored(Some(backend)) {
+                            tx.send_proxy_backend(backend, Some(metadata));
+                        }
+                        return;
+                    }
+                    tx.send(ServeSse::new("", clean_sse_line(&line)));
                 };
                 let mut pending = Vec::new();
                 let result = drain_turn_pipe(reader, &done, grace, false, |bytes| {
@@ -1101,6 +1113,13 @@ pub(super) enum ServeLiveEvent {
     RequestError(String),
     /// Display-only text emitted by an explicitly handled local command.
     CommandOutput(String),
+    /// A proxy activity preview carrying its input ID and step index.
+    ProxyActivity(String),
+    /// Canonical row marking a new proxy side-note round.
+    ProxySideNote(i64),
+    /// Delivery ID of an accepted proxy side note awaiting commit.
+    ProxySideNoteStarted(String),
+    ProxyBackend(BackendId),
 }
 
 /// Incremental parser for serve-live frames (`[kind: u8][len: u32 BE][payload]`):
@@ -1326,7 +1345,11 @@ impl ServeFrameDecoder {
                 || kind == background::ServeLiveKind::CompressionStart as u8
                 || kind == background::ServeLiveKind::CompressionDone as u8
                 || kind == background::ServeLiveKind::RequestError as u8
-                || kind == background::ServeLiveKind::CommandOutput as u8;
+                || kind == background::ServeLiveKind::CommandOutput as u8
+                || kind == background::ServeLiveKind::ProxyActivity as u8
+                || kind == background::ServeLiveKind::ProxySideNote as u8
+                || kind == background::ServeLiveKind::ProxySideNoteStarted as u8
+                || kind == background::ServeLiveKind::ProxyBackend as u8;
             let known = known
                 || kind == background::ServeLiveKind::JsonStart as u8
                 || kind == background::ServeLiveKind::JsonChunk as u8
@@ -1486,6 +1509,18 @@ impl ServeFrameDecoder {
                 k if k == background::ServeLiveKind::CommandOutput as u8 => {
                     Some(ServeLiveEvent::CommandOutput(payload))
                 }
+                k if k == background::ServeLiveKind::ProxyActivity as u8 => {
+                    Some(ServeLiveEvent::ProxyActivity(payload))
+                }
+                k if k == background::ServeLiveKind::ProxySideNote as u8 => {
+                    payload.parse().ok().map(ServeLiveEvent::ProxySideNote)
+                }
+                k if k == background::ServeLiveKind::ProxySideNoteStarted as u8 => {
+                    (!payload.is_empty()).then_some(ServeLiveEvent::ProxySideNoteStarted(payload))
+                }
+                k if k == background::ServeLiveKind::ProxyBackend as u8 => {
+                    BackendId::canonical_stored(Some(&payload)).map(ServeLiveEvent::ProxyBackend)
+                }
                 k if k == background::ServeLiveKind::CompressionStart as u8 => {
                     Some(ServeLiveEvent::CompressionStart)
                 }
@@ -1579,10 +1614,7 @@ fn live_event(event: ServeLiveEvent) -> Option<ServeSse> {
             serde_json::to_string(&done).ok()?,
         )),
         ServeLiveEvent::AssistantBodyPending => Some(ServeSse::new("answer_pending", "")),
-        ServeLiveEvent::Replace(text) => Some(ServeSse::new(
-            "replace",
-            serde_json::json!({"text": text}).to_string(),
-        )),
+        ServeLiveEvent::Replace(text) => Some(replace_event(&text)),
         // Confirmation and input frames are built by `forward_live_event`,
         // which holds the pending state and adds the answer token; they never
         // get here.
@@ -1605,7 +1637,14 @@ fn live_event(event: ServeLiveEvent) -> Option<ServeSse> {
             "command_output",
             serde_json::json!({"text": text}).to_string(),
         )),
-        ServeLiveEvent::OutputComplete => None,
+        ServeLiveEvent::ProxyActivity(payload) => Some(ServeSse::new("command_output", payload)),
+        ServeLiveEvent::ProxySideNoteStarted(delivery_id) => Some(ServeSse::new(
+            "proxy_side_note_started",
+            serde_json::json!({"delivery_id": delivery_id}).to_string(),
+        )),
+        ServeLiveEvent::OutputComplete
+        | ServeLiveEvent::ProxySideNote(_)
+        | ServeLiveEvent::ProxyBackend(_) => None,
     }
 }
 
@@ -1630,6 +1669,18 @@ fn forward_live_event(
             let done = metadata.map_or_else(done_event, |metadata| metadata.done_event());
             tx.send(done);
         }
+        return;
+    }
+    if let ServeLiveEvent::ProxySideNote(message_id) = event {
+        if let Some(metadata) = metadata {
+            for event in metadata.proxy_transcript_events(Some(message_id)) {
+                tx.send(event);
+            }
+        }
+        return;
+    }
+    if let ServeLiveEvent::ProxyBackend(backend) = event {
+        tx.send_proxy_backend(backend, metadata);
         return;
     }
     // Confirmation frames carry live state (the pending question) as well as a
@@ -1736,7 +1787,7 @@ fn pump_live_fifo(
     t0: std::time::Instant,
     confirm: Option<Arc<std::sync::Mutex<ConfirmSlot>>>,
     mut metadata: Option<history::ServeTurnMetadata>,
-) {
+) -> Option<history::ServeTurnMetadata> {
     let mut decoder = ServeFrameDecoder::default();
     let result = drain_turn_pipe(reader, child_done, TURN_PIPE_DRAIN_GRACE, true, |bytes| {
         for event in decoder.push(bytes) {
@@ -1766,6 +1817,7 @@ fn pump_live_fifo(
             metadata.as_mut(),
         );
     }
+    metadata
 }
 
 #[cfg(feature = "serve")]
@@ -1894,6 +1946,11 @@ fn error_event(detail: String) -> ServeSse {
 }
 
 #[cfg(feature = "serve")]
+fn replace_event(text: &str) -> ServeSse {
+    ServeSse::new("replace", serde_json::json!({"text": text}).to_string())
+}
+
+#[cfg(feature = "serve")]
 fn done_event() -> ServeSse {
     ServeSse::new("done", "")
 }
@@ -1958,6 +2015,13 @@ async fn post_session_cd(
     if req.command.trim().is_empty() || req.command.len() > MAX_CD_COMMAND_CHARS {
         return bad_request("empty or oversized cd command".to_string()).into_response();
     }
+    use super::driver::commands::cwd::{CwdCommand, parse_cwd_command};
+    let _guard = match parse_cwd_command(&req.command) {
+        Some(CwdCommand::GoBack | CwdCommand::Switch(_)) => {
+            Some(session_lock(&state, &id).await.lock_owned().await)
+        }
+        _ => None,
+    };
     match run_session_cd(&state, &id, &req.command) {
         Some(outcome) => {
             // `cwd` lets the web UI update the session bar immediately; the

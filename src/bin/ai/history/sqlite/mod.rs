@@ -65,10 +65,12 @@ pub(in crate::ai) use metadata::{
     read_first_user_prompt_sqlite, read_session_archived_sqlite, read_session_cwd_sqlite,
     read_session_list_metadata_sqlite, read_session_mark_message_sqlite,
     read_session_marked_sqlite, read_session_origin_sqlite, read_session_serve_config_sqlite,
+    read_session_serve_proxy_sqlite,
     read_session_title_origin_sqlite, read_session_title_sqlite, remove_session_write_root_sqlite,
     write_session_archived_sqlite, write_session_cwd_sqlite, write_session_mark_sqlite,
-    write_session_serve_config_sqlite, write_session_title_sqlite,
+    write_session_serve_config_sqlite, write_session_serve_proxy_sqlite, write_session_title_sqlite,
 };
+pub(in crate::ai) use metadata::{read_traecli_task_sandbox, write_traecli_task_sandbox};
 pub(in crate::ai) use outcomes::{
     ENCRYPTED_REASONING_REPLAY_REJECTIONS_MAX_ENTRIES, append_interrupted_stream_diagnostic_sqlite,
     append_skill_activation_event_sqlite, append_tool_execution_outcomes_sqlite,
@@ -94,8 +96,9 @@ pub(in crate::ai) use rollback::{
 };
 pub(in crate::ai) use store::{
     ContextHistory, SessionListMetadata, SnapshotReadMeta, SnapshotStamp, append_history_sqlite,
-    append_history_sqlite_for_model, coalesce_repeated_wait_wake_notes_sqlite,
-    count_user_turns_sqlite, message_count_sqlite_read_only, read_all_messages_sqlite,
+    append_history_sqlite_for_model, append_proxy_input_sqlite, append_proxy_reply_sqlite,
+    coalesce_repeated_wait_wake_notes_sqlite, count_user_turns_sqlite,
+    message_count_sqlite_read_only, proxy_side_note_message_id, read_all_messages_sqlite,
     read_all_messages_sqlite_read_only, read_all_messages_with_models_sqlite,
     read_assistant_reply_sqlite, read_history_with_ids_sqlite, read_last_source_model_sqlite,
     read_message_watermark_sqlite, read_previous_turn_messages_sqlite,

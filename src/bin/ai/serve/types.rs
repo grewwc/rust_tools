@@ -194,6 +194,8 @@ pub(crate) struct SessionEventLog {
     events: std::sync::Mutex<VecDeque<EventRecord>>,
     /// The original prompt stays bound to this turn when its event is evicted.
     user_message_id: std::sync::OnceLock<i64>,
+    /// The proxy backend stays available even if its initial event is evicted.
+    proxy_backend: std::sync::OnceLock<BackendId>,
     /// Task metadata survives byte-budget eviction; bodies use explicit replay previews.
     task_reports: std::sync::Mutex<VecDeque<EventRecord>>,
     bytes: AtomicUsize,
@@ -211,6 +213,7 @@ impl Default for SessionEventLog {
             next_seq: AtomicU64::new(0),
             events: std::sync::Mutex::new(VecDeque::new()),
             user_message_id: std::sync::OnceLock::new(),
+            proxy_backend: std::sync::OnceLock::new(),
             task_reports: std::sync::Mutex::new(VecDeque::new()),
             bytes: AtomicUsize::new(0),
             running: AtomicBool::new(true),
@@ -376,6 +379,14 @@ impl SessionEventLog {
 
     pub(super) fn user_message_id(&self) -> Option<i64> {
         self.user_message_id.get().copied()
+    }
+
+    pub(super) fn record_proxy_backend(&self, backend: BackendId) -> bool {
+        self.proxy_backend.set(backend).is_ok()
+    }
+
+    pub(super) fn proxy_backend(&self) -> Option<BackendId> {
+        self.proxy_backend.get().copied()
     }
 
     /// Append one event to this log. A turn's forwarder holds the log returned
@@ -778,6 +789,8 @@ pub(crate) struct TurnOverrides {
     pub(crate) agent: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     pub(crate) skills: Vec<String>,
+    /// The daemon classified the submission before adding an inline prefix.
+    pub(crate) native_skill_prefix: bool,
     pub(crate) add_dirs: Vec<PathBuf>,
 }
 
@@ -913,6 +926,7 @@ pub(crate) fn turn_overrides(req: &TurnReq) -> Result<TurnOverrides, String> {
         agent: sanitize_turn_name_override(req.agent.clone(), "agent")?,
         reasoning_effort: sanitize_turn_effort_override(req.reasoning_effort.clone())?,
         skills: sanitize_turn_skills(req.skills.clone())?,
+        native_skill_prefix: false,
         add_dirs: Vec::new(),
     })
 }
@@ -981,6 +995,9 @@ pub(crate) fn push_turn_args(
     push_turn_override_args(cmd, overrides);
     for root in &overrides.add_dirs {
         cmd.arg("--add-dir").arg(root);
+    }
+    if overrides.native_skill_prefix {
+        cmd.env(crate::ai::background::SERVE_NATIVE_SKILL_PREFIX_ENV, "1");
     }
     cmd.arg("--").arg(prompt);
 }

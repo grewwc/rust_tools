@@ -74,8 +74,8 @@ pub(in crate::ai) use sessions::generate_session_summary;
 pub(in crate::ai) use sessions::strip_think_tags;
 #[allow(unused_imports)]
 pub(in crate::ai) use sessions::{
-    PruneSessionDeleteResult, SessionInfo, SessionServeConfig, SessionStore, SessionTitle,
-    SessionTitleOrigin, with_sessions_lifecycle_lock,
+    PruneSessionDeleteResult, SessionInfo, SessionProxyTarget, SessionServeConfig, SessionServeProxy,
+    SessionStore, SessionTitle, SessionTitleOrigin, with_sessions_lifecycle_lock,
 };
 pub(in crate::ai) use sessions::{
     extract_first_sentence, is_question_session_title, is_session_locator_only,
@@ -87,11 +87,13 @@ pub(in crate::ai) use sqlite::MarkMessageUpdate;
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::fork_history_for_subagent;
 pub(in crate::ai) use sqlite::read_previous_turn_messages_sqlite;
+pub(in crate::ai) use sqlite::{read_traecli_task_sandbox, write_traecli_task_sandbox};
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::{
     read_all_messages_sqlite, read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,
 };
 pub(in crate::ai) use sqlite::{
+    append_proxy_input_sqlite as append_proxy_input, append_proxy_reply_sqlite as append_proxy_reply,
     read_rewind_ledger_messages_sqlite, with_rewind_user_messages_sqlite,
 };
 
@@ -322,6 +324,7 @@ pub(in crate::ai) use sqlite::{
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::{
     append_interrupted_stream_diagnostic_sqlite, append_skill_activation_event_sqlite,
+    proxy_side_note_message_id,
     append_tool_execution_outcomes_sqlite, read_llm_prune_marks_sqlite,
     read_recent_messages_sqlite, read_session_origin_sqlite, read_skill_activation_events_sqlite,
     read_stale_patch_targets_sqlite, read_tool_execution_outcomes_cached,
@@ -356,12 +359,14 @@ pub(in crate::ai) use types::{
     MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage, ToolExecutionOutcome,
     attach_request_reminder, clear_runtime_message_metadata, escape_embedded_message_markers,
     escape_projected_source_markers, has_runtime_message_metadata, is_code_inspection_memory_text,
-    is_query_memory_index_note, is_request_checkpoint_marker, is_retired_change_set_metadata,
-    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message, is_side_note_message,
-    is_user_input_message, last_real_user_index, prepend_request_reminder,
+    is_proxy_transcript_message, is_query_memory_index_note, is_request_checkpoint_marker,
+    is_retired_change_set_metadata, is_runtime_derived_assistant_message,
+    is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
+    last_real_user_index, prepend_request_reminder, proxy_side_note_author,
+    proxy_side_note_delivery_message, proxy_side_note_message, proxy_transcript_message,
     redact_inline_image_data, request_error_detail, request_error_message, request_reminder,
-    runtime_derived_assistant_message, runtime_synthetic_user_message, user_input_turn_count,
-    wrap_current_user_input,
+    rewrite_request_reminder, rewrite_scheduler_notice_reminder, runtime_derived_assistant_message,
+    runtime_synthetic_user_message, user_input_turn_count, wrap_current_user_input,
 };
 
 pub(in crate::ai) const ROLE_SYSTEM: &str = types::ROLE_SYSTEM;
@@ -899,7 +904,8 @@ fn context_projection_fingerprint(
     // v53: keep recorded routes independent of registry policy and defer tool reasoning billing.
     // v54: history-budget compression and preservation exclude persisted reasoning replay.
     // v55: folded projections use clearer no-archive recovery wording and source-bound summary metadata.
-    const PROJECTION_VERSION: u8 = 55;
+    // v56: keep proxy transcripts out of the native context projection.
+    const PROJECTION_VERSION: u8 = 56;
     projection_policy_cache_key(
         PROJECTION_VERSION,
         history_count,

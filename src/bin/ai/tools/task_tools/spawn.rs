@@ -172,9 +172,8 @@ pub(crate) struct PreparedSubagentTask {
     /// side-notes are prepended to the follow-up prompt. Ignored by kernel.
     pub(crate) backend_continue_from: Option<String>,
     /// Explicit sandbox for a fresh external-backend session
-    /// (`backend_sandbox`). `None` keeps the backend's own derivation from
-    /// `inherit`; rejected for backends without sandbox support and together
-    /// with `backend_continue_from`.
+    /// (`backend_sandbox`). `None` selects the backend's default for the mode.
+    /// Explicit restrictions require sandbox support and a fresh thread.
     pub(crate) backend_sandbox: Option<BackendSandbox>,
     /// Original images attached to the parent turn. The kernel path attaches
     /// them to the child's first message; external backends receive them as

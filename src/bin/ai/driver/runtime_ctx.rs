@@ -988,18 +988,18 @@ pub(crate) fn try_current() -> Option<Arc<DriverContext>> {
 /// Native children inherit them with the App; raw tool threads use `try_current`'s fallback.
 pub(crate) fn additional_write_roots() -> Vec<PathBuf> {
     try_current()
-        .map(|context| {
-            let mut roots = context.app_proto.cli.add_dirs.clone();
-            for root in
-                crate::ai::write_roots::available_roots(&context.app_proto.cli.session_add_dirs).0
-            {
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
-            }
-            crate::ai::write_roots::bounded_roots(&roots).0
-        })
+        .map(|context| app_additional_write_roots(&context.app_proto))
         .unwrap_or_default()
+}
+
+pub(in crate::ai) fn app_additional_write_roots(app: &App) -> Vec<PathBuf> {
+    let mut roots = app.cli.add_dirs.clone();
+    for root in crate::ai::write_roots::available_roots(&app.cli.session_add_dirs).0 {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    crate::ai::write_roots::bounded_roots(&roots).0
 }
 
 pub(crate) fn auto_model_fallback_spec() -> Option<AutoModelFallbackSpec> {
@@ -1128,13 +1128,7 @@ pub(crate) fn temp_dir() -> std::io::Result<PathBuf> {
     // Use SessionStore's assets root so temp files stay beside this session's
     // overflow archives.
     if let Some(ctx) = try_current() {
-        let history_file = ctx.app_proto.config.history_file.clone();
-        let session_id = ctx.app_proto.session_id.clone();
-        let store = crate::ai::history::SessionStore::new(&history_file);
-        store.ensure_root_dir()?;
-        let dir = store.session_assets_dir(&session_id).join("tmp");
-        std::fs::create_dir_all(&dir)?;
-        return Ok(dir);
+        return app_temp_dir(&ctx.app_proto);
     }
 
     // Fallback: without DRIVER_CTX (tests / one-shot calls), use the system temp dir,
@@ -1147,6 +1141,14 @@ pub(crate) fn temp_dir() -> std::io::Result<PathBuf> {
         session
     };
     let dir = base.join(".agent_tmp").join(session_part);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+pub(in crate::ai) fn app_temp_dir(app: &App) -> std::io::Result<PathBuf> {
+    let store = crate::ai::history::SessionStore::new(&app.config.history_file);
+    store.ensure_root_dir()?;
+    let dir = store.session_assets_dir(&app.session_id).join("tmp");
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }

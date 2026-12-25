@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct TurnWriteContext {
     pub(super) cwd: std::path::PathBuf,
     pub(super) warnings: Vec<String>,
+    pub(super) proxy_active: bool,
 }
 
 /// The caller holds this session's async lock, including while reading cwd and grants.
@@ -11,7 +12,8 @@ pub(super) fn prepare_turn_write_context(
     session_id: &str,
     overrides: &mut TurnOverrides,
 ) -> Result<TurnWriteContext, String> {
-    let stored = SessionStore::new(&state.history_file)
+    let store = SessionStore::new(&state.history_file);
+    let stored = store
         .read_session_serve_config(session_id)
         .map_err(|error| format!("cannot read session writable directories: {error}"))?;
     merge_session_config(overrides, &stored);
@@ -21,11 +23,17 @@ pub(super) fn prepare_turn_write_context(
             .iter()
             .chain(&stored.additional_write_roots),
     );
-    warnings.extend(stored.additional_write_root_warnings);
     overrides.add_dirs = roots;
+    let cwd = session_cwd(state, session_id);
+    let proxy_active = store
+        .read_session_serve_proxy(session_id)
+        .map_err(|error| format!("cannot read session proxy mode: {error}"))?
+        .is_some_and(|proxy| sessions::active_proxy_backend(&proxy, &cwd, &stored).is_some());
+    warnings.extend(stored.additional_write_root_warnings);
     Ok(TurnWriteContext {
-        cwd: session_cwd(state, session_id),
+        cwd,
         warnings,
+        proxy_active,
     })
 }
 

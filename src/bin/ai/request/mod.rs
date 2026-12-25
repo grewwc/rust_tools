@@ -28,8 +28,9 @@ mod wire_parse;
 pub(in crate::ai) use transport::model_http_client_builder;
 
 pub(crate) use aux::{
-    AuxRequestContext, charge_llm_usage_to_kernel, generate_session_title_via_model,
-    generate_session_title_with_context,
+    AuxRequestContext, LlmUsageAccount, charge_llm_usage_to_kernel,
+    generate_session_title_via_model, generate_session_title_with_context,
+    receipt_settlement_pending, retry_pending_usage_once,
 };
 #[cfg(test)]
 use aux::{SESSION_TITLE_BODY_TIMEOUT_SECS, SESSION_TITLE_REQUEST_TIMEOUT_SECS};

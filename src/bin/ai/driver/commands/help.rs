@@ -54,7 +54,7 @@ fn print_commands_help() {
     println!(
         "    /distill-session [id|zip] [--dry-run] [--limit N]  distill into the knowledge base (default: current session)"
     );
-    println!("    /usage [models|today|7d|30d|all|daily]   show LLM token usage statistics");
+    println!("    /usage [models|sources|today|7d|30d|all|daily]   show LLM token usage statistics");
     println!(
         "    /history [full|user|assistant|tool|system] [N]     show session messages (role filters: up to 2000)"
     );
@@ -82,6 +82,13 @@ fn print_commands_help() {
     println!("    /share [output.md]        export current session as shareable markdown");
     println!("    /close                    close and delete current session, then exit");
     println!("    /proc                     show running sessions (interactive + background)");
+    if crate::ai::background::is_serve_child()
+        || crate::ai::prompt::completion::CommandCompleter::has_extra_command_word("/proxy")
+    {
+        println!("    /proxy                   enter direct TraeCLI mode using the session's subagent settings");
+        println!("    /proxy traecli <model>   enter direct TraeCLI mode with a model and the main session's reasoning effort");
+        println!("    /proxy off               exit direct TraeCLI mode");
+    }
     println!(
         "    /memo [text]              save last assistant conclusion (or given text) as memo to knowledge base"
     );

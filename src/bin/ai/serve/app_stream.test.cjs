@@ -280,7 +280,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
     };
   }
   vm.runInContext(script.slice(script.indexOf("function replyPaintDelay("), script.indexOf("function sessionTitle(")), context);
-  vm.runInContext(script.slice(script.indexOf("const RATE_STORAGE ="), script.indexOf("function addFold(")), context);
+  vm.runInContext(script.slice(script.indexOf("const foldOpenState ="), script.indexOf("function addFold(")), context);
   // Phase-only fixtures leave unspecified reasoning rates blank. Rate tests
   // execute the real estimator, storage and output counter from the page.
   if (!realThinking) {
@@ -505,7 +505,7 @@ function attachmentHarness(headersOnly = false, options) {
       row.className = "msg " + cls; row.dataset.role = role; row.textContent = text;
       return (parent || h.msgs).appendChild(row);
     },
-    loadHistory() { loads++; },
+    loadHistory() { loads++; }, loadSessionConfig() {},
     setTimeout(fn, ms) { const id = ++timerId; timers.set(id, { fn, ms, at: c.Date.now() + ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     async fetch(url, { signal }) {
@@ -515,6 +515,7 @@ function attachmentHarness(headersOnly = false, options) {
       });
       return { ok: true, body: { getReader: () => ({ read: () => new Promise((resolve, reject) => {
         request.frame = (frame) => resolve({ value: new TextEncoder().encode(structuredFixtureFrame(frame)), done: false });
+        request.end = () => resolve({ done: true });
         signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
       }) }) } };
     },
@@ -680,6 +681,7 @@ function coldHistoryHarness(savedRates, { phone = true } = {}) {
 function retainedHistoryHarness(messages, options = {}) {
   const h = attachmentHarness(false, { realThinking: true, ...options }), c = h.c;
   const root = c.$("msgs"), historyCalls = [];
+  const addMsg = c.addMsg;
   Object.assign(c, {
     $: (id) => id === "msgs" ? root : null,
     navigator: { onLine: true },
@@ -700,7 +702,10 @@ function retainedHistoryHarness(messages, options = {}) {
       bubble.className = "msg asst md"; bubble.textContent = text;
       return parent.appendChild(bubble);
     },
-    addMsg(role, text) { assert.fail(text); },
+    addMsg(role, text, ...args) {
+      if (role === "command") return addMsg(role, text, ...args);
+      assert.fail(text);
+    },
     note() {},
     async api(url) {
       assert.match(url, /^\/sessions\/s\/history\?limit=/);
@@ -896,6 +901,514 @@ test("replay command output renders escaped multiline text and ignores kindless 
   assert.equal(rows[0].textContent, text);
   assert.equal(rows[0].innerHTML, "");
   assert.doesNotMatch(h.view.box.textContent, /arbitrary child diagnostic/);
+});
+
+for (const replay of [false, true]) {
+  test(`${replay ? "replay" : "live"} marks an accepted proxy side note while its reply is buffered`, async () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box;
+    const c = h.context;
+    const start = script.indexOf("function isRuntimeSyntheticUser(");
+    vm.runInContext(script.slice(start, script.indexOf("// History is the only durable trace", start)), c);
+    vm.runInContext(script.slice(script.indexOf("function addUserBubble("), script.indexOf("function userBubbleSkills(")), c);
+    c.textOf = (text) => String(text);
+    c.setMessageTimestamp = (node, source) => { if (source) node.dataset.messageId = String(source.message_id); };
+    const queue = { sidequeue: c.document.createElement("div"), sidequeuelist: c.document.createElement("ul"),
+      sidequeuecount: c.document.createElement("span") };
+    const lookup = c.$;
+    c.$ = (id) => queue[id] ?? lookup(id);
+    const queueStart = script.indexOf("let sideNotesSeq = 0;");
+    vm.runInContext(script.slice(queueStart, script.indexOf("async function stopTurn(", queueStart)), c);
+    const noteText = "@skills:raw\n<b>原样</b>";
+    const notes = [
+      { content: noteText, from: "user", delivery_id: "first-delivery" },
+      { content: noteText, from: "user", delivery_id: "second-delivery" },
+    ];
+    let queued = notes;
+    c.api = async () => ({ json: async () => ({ notes: queued }) });
+    let queueRefreshes = 0;
+    const refreshSideNotes = c.refreshSideNotes;
+    let refreshed;
+    c.refreshSideNotes = () => { queueRefreshes++; return refreshed = refreshSideNotes(); };
+    const addMsg = c.addMsg;
+    c.addMsg = (...args) => {
+      const row = addMsg(...args);
+      if (args[4]) c.setMessageTimestamp(row, args[4]);
+      row.prepend = (badge) => row.insertBefore(badge, row.children[0] || null);
+      return row;
+    };
+    box.replaceChild = (row, old) => { box.insertBefore(row, old); old.remove(); };
+
+    await c.refreshSideNotes();
+    assert.match(queue.sidequeuecount.textContent, /^2 .*等待发送/);
+    h.emit("delta", { delta: "first provisional reply" });
+    h.emit("replace", { text: "first reply", message_id: 11 });
+    h.emit("proxy_side_note_started", { delivery_id: "first-delivery" });
+    assert.match(queue.sidequeuecount.textContent, /^1 .*等待发送/);
+    assert.match(queue.sidequeuelist.children[0].textContent, /已发送 · 回复中/);
+    assert.doesNotMatch(queue.sidequeuelist.children[1].textContent, /已发送/);
+    assert.equal(box.querySelector(".side-note"), null, "start is status only while the reply is buffered");
+    await refreshed;
+
+    queued = [notes[1]];
+    const beforeCommit = queueRefreshes;
+    h.emit("proxy_side_note", {
+      role: "user", content: noteText, message_id: 12, proxy_side_note_from: "user",
+    });
+    h.emit("delta", { delta: "second reply" });
+    h.emit("replace", { text: "second reply", message_id: 13 });
+    const note = box.querySelector(".side-note");
+    assert.match(note.textContent, /@skills:raw\n<b>原样<\/b>/);
+    assert.equal(note.innerHTML, "");
+    assert.equal(note.dataset.messageId, "12");
+    assert.equal(queueRefreshes, beforeCommit + 1);
+    await refreshed;
+    assert.equal(queue.sidequeuelist.children.length, 1);
+    assert.doesNotMatch(queue.sidequeuelist.textContent, /已发送/);
+    assert.equal(box.querySelectorAll(".side-note").length, 1);
+    const messages = box.children.filter((row) => row === note.parentNode
+      || row.matches(".msg.asst.md") && !row.hidden && !row.classList.contains("pending"));
+    assert.deepEqual(messages.map((row) => row === note.parentNode ? "note" : row.innerHTML), ["first reply", "note", "second reply"]);
+
+    h.emit("proxy_side_note_started", { delivery_id: "second-delivery" });
+    assert.match(queue.sidequeuelist.textContent, /已发送 · 回复中/);
+    h.emit("request_error", { error: "TraeCLI lost its connection" });
+    await refreshed;
+    assert.match(queue.sidequeuecount.textContent, /^1 .*等待发送/);
+    assert.doesNotMatch(queue.sidequeuelist.textContent, /已发送/);
+    assert.equal(box.querySelectorAll(".side-note").length, 1, "the failed delivery stays in the queue");
+
+    if (replay) {
+      const saved = c.document.createElement("div");
+      saved._historyProxySideNoteId = 12;
+      h.msgs.insertBefore(saved, box);
+      h.view.reconcileHistory();
+      assert.equal(box.querySelector(".side-note"), null);
+    }
+  });
+}
+
+for (const replay of [false, true]) {
+  const source = replay ? "replay" : "live";
+  test(`${source} folds consecutive TraeCLI activities while keeping other output visible`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box;
+    const emit = (text) => h.emit("command_output", { text });
+    const groups = () => Array.from(box.querySelectorAll(".traecli-activity-group"));
+    const read = "[traecli] command: Read";
+    const glob = "[traecli] command: Glob";
+    const tool = "[traecli] tool Search: <b>literal</b>\nsecond line";
+    emit(read);
+    const [group] = groups();
+    const details = group.querySelector("details"), summary = group.querySelector("summary");
+    assert.equal(details.open, false);
+    assert.equal(summary.textContent, "TraeCLI activity · 1");
+
+    h.emit("rate", { phase: "generation", tokens: 4, elapsed_ms: 1000 });
+    emit(glob);
+    assert.deepEqual(groups(), [group], "rate updates do not split consecutive rows");
+    assert.equal(details.open, false);
+    assert.equal(summary.textContent, "TraeCLI activity · 2");
+    details.open = true;
+    emit(tool);
+    assert.equal(group.querySelector("details"), details);
+    assert.equal(group.querySelector("summary"), summary);
+    assert.equal(details.open, true);
+    assert.equal(summary.textContent, "TraeCLI activity · 3");
+    assert.deepEqual(group.querySelectorAll(".live-command-output").map((row) => row.textContent), [read, glob, tool]);
+    assert.equal(group.querySelectorAll(".live-command-output")[2].innerHTML, "");
+
+    const separators = ["[traecli] Failed — command: Read", "Skills selected: example", "[traecli] retrying"];
+    for (const text of separators) {
+      emit(text);
+      emit("[traecli] command started");
+    }
+    assert.deepEqual(groups().map((card) => card.querySelector("summary").textContent),
+      ["TraeCLI activity · 3", "TraeCLI activity · 1", "TraeCLI activity · 1", "TraeCLI activity · 1"]);
+    assert.deepEqual(box.children.filter((row) => row.classList.contains("live-command-output")).map((row) => row.textContent),
+      separators, "failure, slash-command output, and other TraeCLI messages stay at the transcript level");
+    assert.equal(groups()[1].querySelector("details").open, false);
+    assert.equal(box.querySelector(".execution-group"), null);
+  });
+
+  test(`${source} starts new TraeCLI runs at assistant, tool, and thinking events`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box;
+    const emit = (text) => h.emit("command_output", { text: "[traecli] command: " + text });
+    emit("Read");
+    h.emit("delta", { delta: "Partial answer" });
+    assert.match(replay ? h.status() : h.pending(), /Responding…/);
+    assert.equal(h.reply(), "Partial answer");
+    emit("Glob");
+    h.emit("tool", { id: "native", name: "read_file", phase: "started" });
+    h.emit("tool", { id: "native", name: "read_file", phase: "finished", ok: true, output: "Native result" });
+    emit("Find");
+    h.emit("thinking", { text: "Thinking between activity runs" });
+    emit("Search");
+    assert.deepEqual(Array.from(box.querySelectorAll(".traecli-activity-group"), (card) => card.querySelector("summary").textContent),
+      Array(4).fill("TraeCLI activity · 1"));
+    assert.match(box.querySelector(".tool-activity").textContent, /Native result/);
+    assert.ok(executionRecords(box).some((card) => card.body.textContent === "Thinking between activity runs"));
+  });
+
+  for (const phone of [false, true]) test(`${source} interleaves TraeCLI runs and prose through the committed answer (phone=${phone})`, () => {
+    const h = replay ? replayHarness({ phone }) : streamHarness({ phone });
+    const box = replay ? h.view.box : h.box;
+    const phase = box.children.at(-1);
+    const output = (text) => h.emit("command_output", { text: "[traecli] " + text });
+    const transcript = () => box.children.filter((row) => row !== phase).map((row) =>
+      row.classList.contains("traecli-activity-group") ? row.querySelector("summary").textContent : row.innerHTML);
+
+    h.emit("delta", { delta: "First reply" }, { paint: false });
+    output("command: Read");
+    h.emit("delta", { delta: " \n" });
+    assert.equal(box.children.at(-2).hidden, true, "whitespace stays invisible while its paint is pending or complete");
+    output("tool Glob");
+    assert.deepEqual(transcript(), ["First reply", "TraeCLI activity · 2"],
+      "sealing whitespace removes the blank bubble and keeps the same run");
+    h.emit("delta", { delta: "\n\nSecond reply" });
+    output("command started");
+    assert.deepEqual(transcript(), ["First reply", "TraeCLI activity · 2", "\n\nSecond reply", "TraeCLI activity · 1"]);
+    assert.ok(Array.from(box.querySelectorAll(".traecli-activity-group")).every((row) => !row.querySelector("details").open));
+
+    h.emit("delta", { delta: "\n\nFinal reply" }, { paint: false });
+    h.emit("replace", { text: "First reply \n\n\nSecond reply\n\nFinal reply", message_id: 71 });
+    assert.equal(box.children.at(-1), phase);
+    assert.match(phase.textContent, /Responding…/);
+    assert.deepEqual(transcript(), [
+      "First reply", "TraeCLI activity · 2", "\n\nSecond reply", "TraeCLI activity · 1", "\n\nFinal reply",
+    ], "the committed full answer updates only the tail");
+  });
+
+  test(`${source} seals prose before a TraeCLI failure and keeps ordinary output inline`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box, phase = box.children.at(-1);
+    const failure = "[traecli] Failed — command: Read", notice = "[proxy] TraeCLI interrupted.";
+    const output = (text) => h.emit("command_output", { text });
+    h.emit("delta", { delta: "Before" });
+    output("Ordinary command output");
+    output(notice);
+    h.emit("delta", { delta: " failure" });
+    output(failure);
+    h.emit("delta", { delta: "After failure" });
+    assert.deepEqual(box.children.filter((row) => row !== phase).map((row) => row.textContent), [
+      "Before failure", "Ordinary command output", notice, failure, "After failure",
+    ]);
+  });
+
+  test(`${source} reuses the last sealed bubble when the commit ends before the final activity`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box;
+    const meta = { message_id: 45 };
+    h.context.setMessageTimestamp = (row, meta) => { row.dataset.messageId = String(meta.message_id); };
+    h.emit("delta", { delta: "Already sealed" });
+    h.emit("command_output", { text: "[traecli] command: Read" });
+    h.emit("replace", { ...meta, text: "Already sealed" });
+    if (replay) h.view.finish("ended", meta);
+    else { h.emit("done", meta); h.finishEmpty(); }
+
+    assert.equal(box.children.length, 2, "the commit does not add a trailing placeholder or duplicate reply");
+    assert.equal(box.children[0].innerHTML, "Already sealed");
+    assert.equal(box.children[0].dataset.messageId, "45");
+    assert.equal(box.children[1].querySelector("summary").textContent, "TraeCLI activity · 1");
+  });
+
+  test(`${source} shows the confirmed proxy backend before any activity or answer`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const status = () => replay ? h.status() : h.pending();
+    const expectPhase = (label) => assert.ok(status().startsWith((replay ? "" : "◌ ") + label + " · "), status());
+    h.emit("thinking_start");
+    expectPhase("Waiting for model…");
+    h.emit("proxy_backend", { backend: "unknown" });
+    expectPhase("Waiting for model…");
+    h.emit("proxy_backend", { backend: "traecli" });
+    expectPhase("Waiting for TraeCLI…");
+    h.emit("thinking_start");
+    expectPhase("Waiting for TraeCLI…");
+    h.emit("delta", { delta: "answer without activity" });
+    expectPhase("Responding…");
+  });
+
+  test(`${source} starts a new TraeCLI reply at a delivered proxy side note`, () => {
+    const h = replay ? replayHarness() : streamHarness();
+    const box = replay ? h.view.box : h.box, phase = box.children.at(-1), c = h.context;
+    c.setMessageTimestamp = () => {};
+    c.refreshSideNotes = () => {};
+    c.addUserBubble = (text, _, parent) => {
+      const row = c.document.createElement("div");
+      const bubble = c.addMsg("user", text, "user", row);
+      parent.appendChild(row);
+      return bubble;
+    };
+
+    h.emit("proxy_backend", { backend: "traecli" });
+    h.emit("delta", { delta: "first" });
+    h.emit("command_output", { text: "[traecli] command: Read" });
+    h.emit("replace", { text: "first", message_id: 71 });
+    h.emit("proxy_side_note", { role: "user", content: "follow up", message_id: 72, proxy_side_note_from: "user" });
+    assert.equal(phase.textContent, (replay ? "" : "◌ ") + "Waiting for TraeCLI… · 0:00");
+    h.emit("delta", { delta: "second" });
+    h.emit("command_output", { text: "[traecli] command: Glob" });
+    h.emit("replace", { text: "second", message_id: 73 });
+
+    const records = box.children.filter((row) => row !== phase);
+    assert.deepEqual(records.map((row) => row.querySelector("summary")?.textContent || row.textContent), [
+      "first", "TraeCLI activity · 1", "follow up", "second", "TraeCLI activity · 1",
+    ]);
+  });
+}
+
+test("clipped TraeCLI replay restores the omitted prefix and cancels the sealed bubble's pending paint", () => {
+  const h = deferredReplayPaintHarness(), box = h.view.box;
+  h.context.setMessageTimestamp = () => {};
+  h.emit("delta", { delta: "retained reply" });
+  assert.equal(h.timers.size, 1);
+  h.emit("command_output", { text: "[traecli] tool Glob" });
+  assert.equal(h.timers.size, 0);
+  assert.equal(box.children[0].innerHTML, "retained reply");
+  h.emit("delta", { delta: "\n\nfinal reply" });
+  h.emit("replace", { text: "omitted reply\n\nretained reply\n\nfinal reply", message_id: 51 });
+  h.view.finish("ended", { message_id: 51 });
+  assert.equal(box.children.length, 3);
+  assert.equal(box.children[0].innerHTML, "omitted reply\n\nretained reply");
+  assert.equal(box.children[1].querySelector("summary").textContent, "TraeCLI activity · 1");
+  assert.equal(box.children[2].innerHTML, "\n\nfinal reply");
+});
+
+test("replay merges adjacent TraeCLI folds when stored history takes over the split reply", async () => {
+  const messages = [{ role: "user", message_id: 70, content: "question" }];
+  const h = retainedHistoryHarness(messages), c = h.c;
+  c.setMessageTimestamp ??= () => {};
+  c.addMsg = (role, text, cls, parent) => {
+    assert.equal(role, "command");
+    const row = c.document.createElement("div");
+    row.className = "msg " + cls;
+    row.textContent = text;
+    return parent.appendChild(row);
+  };
+  await c.loadHistory();
+  const pending = c.attachEvents();
+  await h.settle();
+  const frame = (kind, data) => "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
+  const body = "one reply\n\nlast reply";
+  await h.frame(frame("command_output", { text: "[traecli] command: Read" })
+    + frame("delta", { delta: "one reply", user_message: { message_id: 70 } })
+    + frame("command_output", { text: "[traecli] command: Glob" })
+    + frame("delta", { delta: "\n\nlast reply" })
+    + frame("replace", { text: body, message_id: 71 }));
+  const box = c.recoveredView.box;
+  const groups = () => Array.from(box.querySelectorAll(".traecli-activity-group"));
+  const [first, second] = groups();
+  assert.deepEqual(visibleAssistantAnswers(box).map((row) => row.textContent), ["one reply", "\n\nlast reply"]);
+  second.querySelector("details").open = true;
+
+  messages.push({ role: "assistant", message_id: 71, content: body });
+  await c.loadHistory();
+  assert.deepEqual(visibleAssistantAnswers(h.root).map((row) => row.textContent), [body]);
+  assert.deepEqual(Array.from(h.root.querySelectorAll(".traecli-activity-group")), [first]);
+  assert.equal(first.nextElementSibling._historyAssistant.messageId, 71);
+  assert.equal(first.querySelector("details").open, true);
+  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 2");
+  assert.deepEqual(first.querySelectorAll(".live-command-output").map((row) => row.textContent),
+    ["[traecli] command: Read", "[traecli] command: Glob"]);
+  await c.loadHistory();
+  assert.deepEqual(Array.from(h.root.querySelectorAll(".traecli-activity-group")), [first]);
+  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 2");
+  await h.frame(frame("done", { message_id: 71 }));
+  await pending;
+});
+
+for (const failureText of ["", "[traecli] Failed — command: Read"]) test(
+  `replay keeps TraeCLI activity around a canonical proxy side note (failure=${!!failureText})`, async () => {
+  const messages = [{ role: "user", message_id: 70, content: "question" }];
+  const h = retainedHistoryHarness(messages), c = h.c;
+  c.setMessageTimestamp ??= () => {};
+  c.refreshSideNotes = () => {};
+  c.addUserBubble = (text, _index, parent, source) => {
+    const row = c.document.createElement("div");
+    const bubble = c.document.createElement("div");
+    bubble.className = "msg user" + (source?.proxy_side_note_from ? " side-note" : "");
+    bubble.textContent = text;
+    row.appendChild(bubble);
+    parent.appendChild(row);
+    return bubble;
+  };
+  c.addMsg = (role, text, cls, parent) => {
+    assert.equal(role, "command");
+    const row = c.document.createElement("div");
+    row.className = "msg " + cls;
+    row.textContent = text;
+    return parent.appendChild(row);
+  };
+  await c.loadHistory();
+  const pending = c.attachEvents();
+  await h.settle();
+  const frame = (kind, data) => "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
+  const note = { role: "user", message_id: 72, content: "follow up", proxy_side_note_from: "user" };
+  const firstReply = { role: "assistant", message_id: 71, content: "reply one" };
+  const secondReply = { role: "assistant", message_id: 73, content: "reply two" };
+  await h.frame(frame("delta", { delta: firstReply.content, user_message: { message_id: 70 } })
+    + frame("command_output", { text: "[traecli] command: Read" })
+    + (failureText ? frame("command_output", { text: failureText }) : "")
+    + frame("replace", { text: firstReply.content, message_id: 71 })
+    + frame("proxy_side_note", note)
+    + frame("command_output", { text: "[traecli] command: Glob" })
+    + frame("delta", { delta: secondReply.content })
+    + frame("replace", { text: secondReply.content, message_id: 73 }));
+  const box = c.recoveredView.box;
+  const [first, second] = box.querySelectorAll(".traecli-activity-group");
+  const beforeNote = failureText ? first.nextElementSibling : first;
+  if (failureText) assert.equal(beforeNote.textContent, failureText);
+  const label = (row) => row.querySelector(".live-command-output")?.textContent || row.textContent;
+  const names = ["reply one", "[traecli] command: Read", ...(failureText ? [failureText] : []),
+    "follow up", "[traecli] command: Glob", "reply two"];
+  assert.deepEqual(box.children.slice(0, -1).map(label), names);
+  second.querySelector("details").open = true;
+
+  messages.push(firstReply, note);
+  await c.loadHistory();
+  if (failureText) assert.equal(first.nextElementSibling, beforeNote);
+  assert.equal(beforeNote.nextElementSibling._historyProxySideNoteId, 72);
+  assert.equal(second.parentNode, box, "the uncommitted reply and its activity still belong to replay");
+  messages.push(secondReply);
+  await c.loadHistory();
+  assert.deepEqual(h.root.children.filter((row) => row !== box).slice(1).map(label), names);
+  assert.deepEqual(Array.from(h.root.querySelectorAll(".traecli-activity-group")), [first, second]);
+  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 1");
+  assert.equal(second.querySelector("summary").textContent, "TraeCLI activity · 1");
+  assert.equal(second.querySelector("details").open, true);
+  if (failureText) assert.equal(first.nextElementSibling, beforeNote);
+  await h.frame(frame("done", { message_id: 73 }));
+  await pending;
+});
+
+test("a live turn containing only folded TraeCLI activity suppresses the empty reply", () => {
+  const h = streamHarness();
+  h.emit("command_output", { text: "[traecli] command: Read" });
+  h.emit("command_output", { text: "[traecli] tool Glob" });
+  h.emit("done", "");
+  h.finishEmpty();
+
+  assert.deepEqual(h.box.children.map((row) => row.className), ["msg asst traecli-activity-group"]);
+  assert.equal(h.box.querySelector("summary").textContent, "TraeCLI activity · 2");
+  assert.equal(h.box.querySelector("details").open, false);
+});
+
+test("a live proxy commit restores steps when no activity frames reached the client", () => {
+  const h = streamHarness();
+  const steps = ["[traecli] command started", "[traecli] Failed — tool read", "[traecli] tool glob"];
+  h.emit("replace", { text: "", message_id: 41, proxy_activity: steps });
+  h.emit("done", { message_id: 41 });
+  h.finishEmpty();
+  assert.deepEqual(Array.from(h.box.querySelectorAll(".live-command-output"), (row) => row.textContent), steps);
+  assert.deepEqual(Array.from(h.box.querySelectorAll(".traecli-activity-group"), (group) => group._proxyActivityReplyId), [41, 41]);
+  assert.equal(visibleAssistantAnswers(h.box).length, 0);
+  const failure = h.box.querySelectorAll(".live-command-output").item(1);
+  assert.equal(failure.parentNode, h.box);
+});
+
+for (const phone of [false, true]) for (const historyFirst of [false, true]) {
+  test(`proxy activity hands off before replace during a side-note resume (phone=${phone}, historyFirst=${historyFirst})`, async () => {
+    const preview = "[traecli] command: read";
+    const messages = [{ role: "user", message_id: 70, content: "question" }];
+    const reply = { role: "assistant", message_id: 71, content: "first reply", proxy_activity: [preview] };
+    if (historyFirst) messages.push(reply);
+    const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+    c.setMessageTimestamp ??= () => {};
+    const frame = (kind, data) => "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
+    const groups = () => Array.from(h.root.querySelectorAll(".traecli-activity-group"));
+    await c.loadHistory();
+    const pending = c.attachEvents();
+    await h.settle();
+    await h.frame(frame("command_output", {
+      text: preview, proxy_input_message_id: 70, proxy_activity_index: 0, user_message: { message_id: 70 },
+    }));
+    assert.equal(groups().length, 1, "the replay of a mounted reply does not create a second fold");
+    groups()[0].querySelector("details").open = true;
+    if (!historyFirst) {
+      messages.push(reply);
+      await c.loadHistory();
+    }
+    const verify = () => {
+      const [group] = groups();
+      assert.equal(groups().length, 1);
+      assert.equal(group.parentNode._historyAssistant.messageId, 71);
+      assert.equal(group.querySelector("details").open, true);
+      assert.equal(group.querySelector(".traecli-activity-items").textContent, preview);
+    };
+    verify();
+    const proxyActivity = historyFirst ? { proxy_activity_in_history: true } : { proxy_activity: [preview] };
+    await h.frame(frame("replace", { text: reply.content, message_id: 71, proxy_input_message_id: 70, ...proxyActivity }));
+    verify();
+    await h.frame(frame("done", { message_id: 71 }));
+    await pending;
+    verify();
+  });
+}
+
+for (const phone of [false, true]) test(`incomplete activity maps repeated previews to their own folds (phone=${phone})`, () => {
+  const preview = "[traecli] tool read";
+  const steps = [preview, "[traecli] Failed — tool read", preview];
+  for (const index of [null, 0, 2]) {
+    const h = streamHarness({ phone });
+    h.emit("command_output", { text: preview, ...(index === null ? {} : { proxy_input_message_id: 17, proxy_activity_index: index }) });
+    h.box.querySelector(".traecli-activity-group").querySelector("details").open = true;
+    h.emit("replace", { text: "reply", message_id: 18, proxy_input_message_id: 17, proxy_activity: steps });
+    const groups = h.box.querySelectorAll(".traecli-activity-group");
+    assert.deepEqual(Array.from(groups, (group) => !!group.querySelector("details").open), [index !== 2, index === 2]);
+  }
+});
+
+for (const phone of [false, true]) test(`clipped proxy replay hands off activity by reply ID (phone=${phone})`, async () => {
+  const messages = [{ role: "user", message_id: 70, content: "question" }];
+  const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+  c.setMessageTimestamp ??= () => {};
+  c.refreshSideNotes = () => {};
+  c.addUserBubble = (text, _index, parent, source) => {
+    const row = c.document.createElement("div");
+    const bubble = c.document.createElement("div");
+    bubble.className = "msg user" + (source?.proxy_side_note_from ? " side-note" : "");
+    bubble.textContent = text;
+    row.appendChild(bubble);
+    parent.appendChild(row);
+    return bubble;
+  };
+  const frame = (kind, data) => "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
+  const failure = "[traecli] Failed — command: test";
+  const sharedStep = "[traecli] tool read";
+  const first = { role: "assistant", message_id: 71, content: "merged answer",
+    proxy_activity: ["[traecli] command: omitted", failure, sharedStep] };
+  const note = { role: "user", message_id: 72, content: "follow up", proxy_side_note_from: "user" };
+  const continuation = { role: "assistant", message_id: 73, content: "", proxy_activity: [sharedStep] };
+  await c.loadHistory();
+  const pending = c.attachEvents();
+  await h.settle();
+  await h.frame(frame("command_output", { text: sharedStep, user_message: { message_id: 70 } }));
+  const { box } = c.recoveredView;
+  box.querySelector(".traecli-activity-group").querySelector("details").open = true;
+  await h.frame(frame("replace", { ...first, text: first.content }) + frame("proxy_side_note", note)
+    + frame("command_output", { text: sharedStep }) + frame("replace", { ...continuation, text: "" }));
+  const steps = (root) => Array.from(root.querySelectorAll(".live-command-output"), (row) => row.textContent);
+  assert.deepEqual(steps(box), [...first.proxy_activity, ...continuation.proxy_activity]);
+
+  messages.push(first, note, continuation);
+  const verify = () => {
+    const stored = h.root.children.filter((row) => row._historyAssistant?.hasProxyActivity);
+    assert.deepEqual(stored.map((row) => row._historyAssistant.messageId), [71, 73]);
+    assert.deepEqual(steps(h.root), [...first.proxy_activity, ...continuation.proxy_activity]);
+    assert.deepEqual(Array.from(stored[0].querySelectorAll("details"), (fold) => !!fold.open), [false, true]);
+    assert.equal(!!stored[1].querySelector("details").open, false, "equal previews belong to different replies");
+    assert.ok(stored[0].children.some((row) => row.textContent === failure), "failure is a standalone row");
+    assert.deepEqual(visibleAssistantAnswers(h.root).map((row) => row.textContent), [first.content]);
+  };
+  if (!phone) {
+    await c.loadHistory();
+    assert.deepEqual(steps(box), [], "all matching transient rows have been retired");
+    verify();
+  }
+  await h.frame(frame("done", { message_id: 73 }));
+  await pending;
+  verify();
 });
 
 test("request error detail survives replay completion and history reload", async () => {
@@ -2404,6 +2917,53 @@ test("replayed phases paint visible status and separate thinking across tools", 
   assert.equal(h.reply(), "answer");
   assert.equal(h.status(), "Responding… · 0:00");
 });
+
+test("a trimmed proxy replay restores its waiting phase from attachment metadata", async () => {
+  const h = attachmentHarness(), fetch = h.c.fetch, loads = [];
+  h.c.fetch = async (...args) => ({
+    ...await fetch(...args), headers: new Headers({ "x-replay-proxy-backend": "traecli" }),
+  });
+  h.c.loadSessionConfig = (options) => loads.push(options.teamOnly);
+  const attaching = h.c.attachEvents();
+  await h.settle();
+  const phase = h.c.recoveredView.box.lastElementChild;
+  assert.match(phase.textContent, /^Waiting for TraeCLI…/);
+  await h.frame("id: 37\nevent: thinking_start\ndata: {}\n\n");
+  assert.match(phase.textContent, /^Waiting for TraeCLI…/);
+  await h.frame("id: 38\nevent: done\ndata: {}\n\n");
+  await attaching;
+  assert.deepEqual(loads, [true]);
+});
+
+for (const backendOnFirstAttach of [true, false]) {
+  test(`reattach preserves a proxy response phase before new events (initial backend=${backendOnFirstAttach})`, async () => {
+    const h = attachmentHarness(), fetch = h.c.fetch;
+    h.c.fetch = async (...args) => {
+      const response = await fetch(...args);
+      const headers = new Headers({ "x-replay-user-message-id": "12" });
+      if (backendOnFirstAttach || h.requests.length > 1) headers.set("x-replay-proxy-backend", "traecli");
+      return { ...response, headers };
+    };
+    const first = h.c.attachEvents();
+    await h.settle();
+    const view = h.c.recoveredView, phase = view.box.lastElementChild;
+    await h.frame('id: 41\nevent: delta\ndata: {"delta":"first part"}\n\n');
+    assert.match(phase.textContent, /^Responding…/);
+    h.requests[0].end();
+    await first;
+    assert.match(phase.textContent, /^Reconnecting…/);
+
+    const resumed = h.c.attachEvents();
+    await h.settle();
+    assert.equal(h.c.recoveredView, view);
+    assert.match(h.requests[1].url, /after=41&/);
+    assert.match(phase.textContent, /^Responding…/);
+    await h.frame('id: 42\nevent: proxy_backend\ndata: {"backend":"traecli"}\n\n');
+    assert.match(phase.textContent, /^Responding…/);
+    await h.frame("id: 43\nevent: done\ndata: {}\n\n");
+    await resumed;
+  });
+}
 
 test("a reattach resumes from the last seen event and keeps the progress card", async () => {
   const h = replayHarness();
@@ -4115,6 +4675,22 @@ test("subagent elapsed ticker pauses while hidden or detached and resumes one in
   h.remove(h.box.children[0]); assert.equal(h.intervals.size, 0); assert.deepEqual(h.bodies(), []);
 });
 
+test("subagent clock and reattachment paints preserve transcript following", () => {
+  const h = streamHarness({ activityOnly: true }), c = h.context, follows = [];
+  h.progress(structuredSubagents([structuredTask("worker", 42000)]));
+  c.shouldFollowOutput = () => true;
+  c.followOutput = (follow, root) => follows.push([follow, root]);
+  h.step();
+  assert.deepEqual(follows, [[true, h.box]], "a clock repaint follows an already-following transcript");
+  h.detach();
+  h.attach();
+  assert.equal(follows.length, 2, "reattaching a running card repaints through the same follow path");
+  assert.deepEqual(follows[1], [true, h.box]);
+  c.shouldFollowOutput = () => false;
+  h.step();
+  assert.equal(follows.length, 2, "clock paints never pull an intentional reader back down");
+});
+
 test("subagent resume repaints elapsed state before reconciling transcript follow", () => {
   const h = streamHarness({ activityOnly: true });
   const observed = [];
@@ -5319,6 +5895,32 @@ test("weak-network: a running turn samples confirm every tick while an idle page
   await h.confirmTick(); // next scheduled sample
   await h.settle();
   assert.equal(h.reads("/sessions/s/confirm").length, idleReads + 1, "the idle sample resumes after the skipped tick");
+  c.stopConfirmPoll();
+});
+
+test("idle confirm discovery refreshes the proxy badge when another client finishes between polls", async () => {
+  const h = weakNetworkHarness({ realConfig: true }), c = h.c;
+  const badge = { textContent: "", hidden: true }, lookup = c.$;
+  c.$ = (id) => id === "proxybadge" ? badge : lookup(id);
+  let cfg = { proxy: { backend: "traecli", model: "direct-model" } };
+  h.route("/sessions/s/config", () => h.reply(cfg));
+  h.route("/sessions/s/confirm", () => h.reply({ running: false }));
+  await c.loadSessionConfig({ teamOnly: true });
+  assert.equal(badge.textContent, "proxy 模式 · traecli · direct-model");
+  assert.equal(badge.hidden, false);
+
+  c.ensureConfirmPoll();
+  await h.confirmTick();
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/config").length, 2);
+  cfg = {};
+  await h.confirmTick();
+  assert.equal(h.reads("/sessions/s/config").length, 2, "the skipped idle tick sends no request");
+  await h.confirmTick();
+  await h.settle();
+  assert.equal(h.reads("/sessions/s/config").length, 3);
+  assert.equal(badge.textContent, "");
+  assert.ok(badge.hidden);
   c.stopConfirmPoll();
 });
 

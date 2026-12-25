@@ -65,6 +65,7 @@ pub mod observer;
 mod orphaned_task_tests;
 pub mod print;
 mod process_context;
+pub(super) mod proxy;
 pub mod reflection;
 pub mod runtime_ctx;
 mod scheduler;
@@ -294,6 +295,42 @@ fn can_flush_foreground_side_notes(
     has_subagent_target: bool,
 ) -> bool {
     !has_subagent_target && (!one_shot_mode || serve_child)
+}
+
+fn defer_queued_input(app: &App, serve_child: bool) -> bool {
+    // Serve proxy submissions have already returned through the fast path.
+    !serve_child && app.proxy_mode.is_some()
+}
+
+fn take_queued_talk_input(app: &mut App, auto_talk: bool) -> Option<String> {
+    let mut pending = talk::drain_talk(&app.session_history_file);
+    if pending.is_empty() {
+        return None;
+    }
+    let count = pending.len();
+    // Only host-rendered room cards can force skills. Strip their references
+    // from the delivered text just as the ordinary input path does.
+    let card_skills: Vec<_> = pending
+        .iter_mut()
+        .flat_map(|msg| talk::take_room_card_skills(&mut msg.body))
+        .collect();
+    if !card_skills.is_empty() {
+        app.forced_skills = card_skills;
+        app.forced_skill_source = Some(crate::ai::types::ForcedSkillSource::RoomCard);
+    }
+    let mut text = talk::format_talk_messages(&pending);
+    text.push_str(&format!("\n\n({count} peer message(s) delivered.)"));
+    if auto_talk {
+        text.push_str("\n\n");
+        text.push_str(auto_talk::AUTO_TALK_DIRECTIVE);
+    }
+    print::print_tool_note_line(
+        "talk",
+        &format!(
+            "model output ended before delivery; sending {count} pending talk message(s) as the next user input"
+        ),
+    );
+    Some(text)
 }
 
 /// Ctrl+C only sets a flag in the signal handler; the driver event loop then safely
@@ -552,10 +589,9 @@ pub(in crate::ai) async fn run_with_cli(
     crate::ai::tools::os_tools::init_os_tools_globals(os_arc.clone());
 
     // Build process-local tool permissions from config. Empty rules install no
-    // middleware. Re-executed background daemons pass through this setup;
-    // `App::fork_for_subagent` (`src/bin/ai/types.rs`) clears middleware vectors
-    // for in-process helpers. An `ask` rule fails closed when neither a terminal
-    // nor a serve confirmation channel is available.
+    // middleware. Re-executed background daemons pass through this setup.
+    // In-process agent-team kernel workers share these permissions. An `ask`
+    // rule fails closed when its confirmation channel is unavailable.
     let tool_middlewares = {
         let cfg = configw::get_all_config();
         let rules = cfg
@@ -630,6 +666,7 @@ pub(in crate::ai) async fn run_with_cli(
         last_known_prompt_tokens: None,
         last_known_cached_prompt_tokens: None,
         goal_mode: None,
+        proxy_mode: None,
         last_turn_had_tool_calls: false,
         last_turn_interrupted: false,
         prune_marks: Default::default(),
@@ -643,6 +680,24 @@ pub(in crate::ai) async fn run_with_cli(
     commands::session::restore_session_local_runtime_state(&mut app)?;
     if let Some(notice) = startup_notice {
         println!("{notice}");
+    }
+    if crate::ai::background::is_serve_child() && proxy::may_handle_serve_prompt(&app)? {
+        // Match the native lock order before restoring the saved proxy
+        // thread. A surviving child must own a lease that serve can adopt.
+        let mut work_lease = None;
+        ensure_session_work_lease(&mut work_lease, &app.session_history_file, &app.session_id)?;
+        let _turn_lease = aios_kernel::flock::TurnLease::acquire_for_history(
+            &app.session_history_file,
+            &app.session_id,
+        )?;
+        if let Some(prompt) = proxy::take_pending_serve_prompt(&mut app)? {
+            // The proxy child owns the submission and its side-note resumes.
+            // The next native turn can still deliver queued room mail.
+            if !proxy::try_handle_command(&mut app, &prompt)? {
+                proxy::submit(&mut app, &prompt).await?;
+            }
+            return Ok(());
+        }
     }
     // Handle --note-delete / -nd: find matching memos and let the user confirm
     // which entries to delete.
@@ -994,6 +1049,11 @@ async fn run_loop(
     agent_manifests: &mut Arc<Vec<AgentManifest>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let one_shot_mode = one_shot_cli_mode(&app.cli);
+    if !one_shot_mode && !crate::ai::background::is_serve_child() && proxy::has_local_terminal() {
+        crate::ai::prompt::completion::CommandCompleter::set_extra_command_words(
+            proxy::COMMANDS.into_iter().map(str::to_string).collect(),
+        );
+    }
     // `--auto-talk` keeps looping after every turn (poll/idle/max-turns decide
     // the exit); one-shot auto-quit would kill the bot after its first reply.
     let mut should_quit = one_shot_mode && !app.cli.auto_talk;
@@ -1291,6 +1351,8 @@ async fn run_loop(
         }
 
         {
+            let serve_child = crate::ai::background::is_serve_child();
+            let defer_queues = defer_queued_input(app, serve_child);
             // ── Pending side-note → next user input ──
             // A side-note sent from the composer (Ctrl+G) after the finished turn's
             // last iteration-top drain stays in the foreground queue and would
@@ -1301,11 +1363,12 @@ async fn run_loop(
             // flushes its own queue. A serve child is allowed to continue its
             // one-shot process so a note queued during the final model request is
             // still delivered before that request's SSE stream ends.
-            let pending_side_notes = if !can_flush_foreground_side_notes(
-                one_shot_mode,
-                crate::ai::background::is_serve_child(),
-                crate::ai::driver::side_note::current_target_id().is_some(),
-            ) {
+            let pending_side_notes = if defer_queues
+                || !can_flush_foreground_side_notes(
+                    one_shot_mode,
+                    serve_child,
+                    crate::ai::driver::side_note::current_target_id().is_some(),
+                ) {
                 crate::ai::driver::side_note::SideNoteInput::default()
             } else {
                 crate::ai::driver::side_note::drain_side_notes_to_archive(
@@ -1323,46 +1386,10 @@ async fn run_loop(
             // took the turn: the side-note branch wins and talk stays queued for
             // the following iteration-top drain. Draining here is lazy so mail is
             // never consumed without being delivered.
-            let mut card_skills: Vec<String> = Vec::new();
-            let pending_talk_input = if !has_pending_side_note {
-                let mut pending = crate::ai::driver::talk::drain_talk(&app.session_history_file);
-                if pending.is_empty() {
-                    String::new()
-                } else {
-                    let count = pending.len();
-                    // Room cards are host-rendered (`task_brief_for` /
-                    // `round_brief_for`); they may carry `@skills:<name>`
-                    // mentions assigned by the `/task`/`/discuss` command.
-                    // Force-activate them exactly like the CLI-args path, but
-                    // strip the mentions from the delivered text and only for
-                    // these card bodies, so arbitrary peer mail cannot force
-                    // skill activation and every delivery path shows the same
-                    // card text.
-                    for msg in &mut pending {
-                        card_skills.extend(crate::ai::driver::talk::take_room_card_skills(
-                            &mut msg.body,
-                        ));
-                    }
-                    // Single canonical framing shared with headless
-                    // `--auto-talk`: bot and human operator see byte-identical
-                    // peer mail. `format_talk_messages` is unit-tested; the
-                    // two lines below are the only call-site additions.
-                    let mut text = crate::ai::driver::talk::format_talk_messages(&pending);
-                    text.push_str(&format!("\n\n({count} peer message(s) delivered.)"));
-                    if auto_talk {
-                        text.push_str("\n\n");
-                        text.push_str(crate::ai::driver::auto_talk::AUTO_TALK_DIRECTIVE);
-                    }
-                    crate::ai::driver::print::print_tool_note_line(
-                        "talk",
-                        &format!(
-                            "model output ended before delivery; sending {count} pending talk message(s) as the next user input"
-                        ),
-                    );
-                    text
-                }
+            let pending_talk_input = if !defer_queues && !has_pending_side_note {
+                take_queued_talk_input(app, auto_talk)
             } else {
-                String::new()
+                None
             };
 
             // ── Goal mode auto-continuation ──
@@ -1371,7 +1398,9 @@ async fn run_loop(
             let goal_continuation = app
                 .goal_mode
                 .as_ref()
-                .filter(|g| !g.is_empty() && app.last_turn_had_tool_calls && !one_shot_mode)
+                .filter(|g| {
+                    !defer_queues && !g.is_empty() && app.last_turn_had_tool_calls && !one_shot_mode
+                })
                 .map(|g| commands::goal::build_goal_continuation_prompt(g));
 
             if has_pending_side_note {
@@ -1406,7 +1435,7 @@ async fn run_loop(
                 app.attached_image_files = pending_side_notes.image_files;
                 attachments_text = String::new();
                 history_count = 0;
-            } else if !pending_talk_input.is_empty() {
+            } else if let Some(pending_talk_input) = pending_talk_input {
                 // Matches the side-note branch above: release the preload waiter
                 // the same way since this path also skips the input box.
                 if let Some(notifier) = initial_skill_manifests
@@ -1414,10 +1443,6 @@ async fn run_loop(
                     .and_then(|loader| loader.take_prompt_ready_notifier())
                 {
                     let _ = notifier.send(());
-                }
-                if !card_skills.is_empty() {
-                    app.forced_skills = card_skills;
-                    app.forced_skill_source = Some(crate::ai::types::ForcedSkillSource::RoomCard);
                 }
                 question = pending_talk_input;
                 attachments_text = String::new();
@@ -1433,7 +1458,8 @@ async fn run_loop(
                 //   reporting "Goal achieved";
                 // - otherwise treat the goal as reached, print the notice, and exit
                 //   goal mode.
-                let goal_active = app.goal_mode.as_ref().map_or(false, |g| !g.is_empty());
+                let goal_active =
+                    !defer_queues && app.goal_mode.as_ref().is_some_and(|g| !g.is_empty());
                 if commands::goal::should_exit_goal_on_idle(
                     goal_active,
                     one_shot_mode,
@@ -1464,9 +1490,18 @@ async fn run_loop(
                     }
                 }
 
-                let Some(ctx) = input::next_question(app)? else {
+                let Some(submission) = input::next_question(app)? else {
                     cleanup_one_shot(app);
                     return Ok(());
+                };
+                let ctx = match submission {
+                    input::Submission::Proxy(prompt) => {
+                        // The local relay bypasses native turn assembly and task dispatch.
+                        proxy::submit(app, &prompt).await?;
+                        should_quit = false;
+                        continue;
+                    }
+                    input::Submission::Question(ctx) => ctx,
                 };
                 if ctx.question.trim().is_empty() {
                     should_quit = false;
@@ -1859,6 +1894,7 @@ async fn run_loop(
         // A serve child stays alive for another model iteration when either the
         // side-note queue or the talk inbox still holds foreground mail.
         let serve_follow_up_for_pending_queues = one_shot_mode
+            && !defer_queued_input(app, crate::ai::background::is_serve_child())
             && !crate::ai::background::serve_output_complete()
             && can_flush_foreground_side_notes(
                 one_shot_mode,

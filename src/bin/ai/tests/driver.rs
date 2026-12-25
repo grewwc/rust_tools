@@ -62,6 +62,7 @@ fn resolve_model_is_unicode_safe() {
         last_known_prompt_tokens: None,
         last_known_cached_prompt_tokens: None,
         goal_mode: None,
+        proxy_mode: None,
         last_turn_had_tool_calls: false,
         last_turn_interrupted: false,
         prune_marks: Default::default(),

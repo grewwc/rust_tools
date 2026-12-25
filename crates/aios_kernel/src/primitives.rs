@@ -479,6 +479,49 @@ pub struct LlmUsageReport {
     pub latency_ms: u64,
 }
 
+/// Token counts from a provider or backend that can omit individual fields.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LlmReportedTokens {
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+/// Origin of a usage report and, when available, its stable backend identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmUsageAttribution {
+    pub source: Option<&'static str>,
+    pub receipt: Option<LlmUsageReceipt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmUsageReceipt {
+    pub backend: &'static str,
+    pub thread_id: String,
+    pub turn_id: String,
+}
+
+impl LlmReportedTokens {
+    pub const PROMPT_UNREPORTED: u8 = 1;
+    pub const COMPLETION_UNREPORTED: u8 = 2;
+    pub const CACHE_UNREPORTED: u8 = 4;
+    pub const REASONING_UNREPORTED: u8 = 8;
+
+    pub fn unreported_fields(self) -> u8 {
+        let fields = [
+            (self.prompt_tokens, Self::PROMPT_UNREPORTED),
+            (self.completion_tokens, Self::COMPLETION_UNREPORTED),
+            (self.cached_prompt_tokens, Self::CACHE_UNREPORTED),
+            (self.reasoning_tokens, Self::REASONING_UNREPORTED),
+        ];
+        fields
+            .into_iter()
+            .filter_map(|(count, mask)| count.is_none().then_some(mask))
+            .fold(0, |mask, missing| mask | missing)
+    }
+}
+
 /// Return value of `llm_account`: reports this call's cost to the caller and passes
 /// through the rlimit verdict.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -512,6 +555,10 @@ pub struct LlmUsageRecord {
     pub latency_ms: u64,
     /// Cost converted for this call (micro-dollars).
     pub cost_micros: u64,
+    /// Missing fields contribute no numeric delta. This mask preserves their
+    /// absence separately from a reported zero, using `LlmReportedTokens` bits.
+    pub unreported_token_fields: u8,
+    pub attribution: LlmUsageAttribution,
 }
 
 /// LLM device interface. The in-kernel representation of `/dev/llm`.
@@ -527,7 +574,49 @@ pub trait LlmOps {
     ///   2) advance tokens_in/tokens_out/cost_micros through rusage_charge
     ///   3) write a name="llm.account" event into the trace ring
     ///   4) append a [`LlmUsageRecord`] to the bounded LLM usage ledger (for external drain / persistence)
-    fn llm_account(&mut self, pid: u64, report: LlmUsageReport) -> LlmAccountOutcome;
+    fn llm_account(&mut self, pid: u64, report: LlmUsageReport) -> LlmAccountOutcome {
+        self.llm_account_attributed(pid, report, LlmUsageAttribution::default())
+    }
+
+    fn llm_account_attributed(
+        &mut self,
+        pid: u64,
+        report: LlmUsageReport,
+        attribution: LlmUsageAttribution,
+    ) -> LlmAccountOutcome;
+
+    /// Settle known token counts from an external report and retain missing fields.
+    fn llm_account_reported(
+        &mut self,
+        pid: u64,
+        model: String,
+        tokens: LlmReportedTokens,
+    ) -> LlmAccountOutcome {
+        self.llm_account_reported_attributed(pid, model, tokens, LlmUsageAttribution::default())
+    }
+
+    fn llm_account_reported_attributed(
+        &mut self,
+        pid: u64,
+        model: String,
+        tokens: LlmReportedTokens,
+        attribution: LlmUsageAttribution,
+    ) -> LlmAccountOutcome {
+        let record = self.llm_prepare_reported_usage(pid, model, tokens, attribution);
+        self.llm_account_prepared_usage(record)
+    }
+
+    /// Price and normalize an external report before deciding whether to account it.
+    fn llm_prepare_reported_usage(
+        &self,
+        pid: u64,
+        model: String,
+        tokens: LlmReportedTokens,
+        attribution: LlmUsageAttribution,
+    ) -> LlmUsageRecord;
+
+    /// Apply a prepared report to rusage and append it to the live audit ledger.
+    fn llm_account_prepared_usage(&mut self, record: LlmUsageRecord) -> LlmAccountOutcome;
 
     /// All LLM usage records from `since_seq` onward (ascending). Used for external drain /
     /// persistence.

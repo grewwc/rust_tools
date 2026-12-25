@@ -328,9 +328,8 @@ fn task_spawn_requires_a_non_empty_tasks_array_and_preflights_every_item() {
 }
 
 #[test]
-fn task_spawn_rejects_forbidden_sandbox_before_spawn() {
-    // Every item is validated before any child is spawned, so one forbidden
-    // sandbox fails the whole call and leaves no task to wait on.
+fn task_spawn_rejects_explicit_host_sandbox_before_spawn() {
+    // Every item is validated before any child is spawned.
     let error = execute_task_spawn(&serde_json::json!({
         "tasks": [
             { "description": "first", "prompt": "must not run" },
@@ -346,8 +345,8 @@ fn task_spawn_rejects_forbidden_sandbox_before_spawn() {
 
     assert_eq!(
         error,
-        "task_spawn tasks[1]: 'danger-full-access' is not permitted for subagents; use \
-         'workspace-write' (writes under the workspace) or 'read-only'"
+        "task_spawn tasks[1]: 'danger-full-access' is selected by agent-team mode. For \
+         'backend_sandbox', choose 'read-only' or 'workspace-write', or omit the field for the mode default."
     );
 }
 
@@ -397,6 +396,7 @@ pub(super) fn test_app_with_model(current_model: String) -> App {
         last_known_prompt_tokens: None,
         last_known_cached_prompt_tokens: None,
         goal_mode: None,
+        proxy_mode: None,
         last_turn_had_tool_calls: false,
         last_turn_interrupted: false,
         prune_marks: Default::default(),
@@ -1174,21 +1174,20 @@ fn prepare_subagent_task_carries_explicit_sandbox_for_traecli() {
             .expect("unknown backend_sandbox must be rejected");
         assert_eq!(
             error,
-            "unknown backend_sandbox 'yolo' (expected 'read-only' or 'workspace-write'; \
-             'danger-full-access' is not permitted for subagents)"
+            "unknown backend_sandbox 'yolo' (expected 'read-only' or 'workspace-write')"
         );
         let error = prepare(Some(serde_json::json!(1)))
             .err()
             .expect("non-string backend_sandbox must be rejected");
         assert_eq!(error, "'backend_sandbox' must be a string");
-        // The forbidden mode is a policy prohibition, not an unknown value.
+        // Host access is selected through the mode default.
         let error = prepare(Some(serde_json::json!("danger-full-access")))
             .err()
             .expect("danger-full-access must be rejected");
         assert_eq!(
             error,
-            "'danger-full-access' is not permitted for subagents; use 'workspace-write' (writes \
-             under the workspace) or 'read-only'"
+            "'danger-full-access' is selected by agent-team mode. For 'backend_sandbox', \
+             choose 'read-only' or 'workspace-write', or omit the field for the mode default."
         );
     });
 }
@@ -4594,6 +4593,8 @@ fn side_note_target_queues_external_backend_for_continuation() {
                         prompt: prompt.clone(),
                         cwd: root.clone(),
                         workspace_allowed: true,
+                        agent_team_mode: false,
+                        parent_history: None,
                         backend_sandbox: None,
                         model: Some("test-model".into()),
                         skills: None,

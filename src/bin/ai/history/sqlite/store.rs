@@ -12,7 +12,7 @@ use crate::ai::types::ToolCall;
 use super::super::compress::value_to_string;
 use super::super::types::{
     Message, ROLE_INTERNAL_NOTE, StoredMessage, WAKE_NOTE_DEDUP_SCAN,
-    parse_still_waiting_wake_identity,
+    parse_still_waiting_wake_identity, proxy_transcript_message,
 };
 use super::{
     connection::open_history_db,
@@ -167,23 +167,60 @@ pub(in crate::ai) fn append_history_sqlite_for_model(
     entries: Vec<Message>,
     source_model: Option<&str>,
 ) -> io::Result<()> {
+    append_history_rows(
+        path,
+        entries.iter().map(|message| (message, None)),
+        source_model,
+    )
+    .map(|_| ())
+}
+
+pub(in crate::ai) fn append_proxy_input_sqlite(path: &Path, prompt: String) -> io::Result<i64> {
+    let message = proxy_transcript_message("user", prompt);
+    Ok(
+        append_history_rows(path, std::iter::once((&message, None)), None)?
+            .expect("proxy input append inserts one row"),
+    )
+}
+
+/// Append a proxy reply and its display metadata, with the input row when
+/// committing a side-note delivery. All rows become visible together.
+pub(in crate::ai) fn append_proxy_reply_sqlite(
+    path: &Path,
+    side_note: Option<Message>,
+    answer: String,
+    activity: &[String],
+) -> io::Result<()> {
+    let reply = proxy_transcript_message("assistant", answer);
+    let note = side_note.iter().map(|note| (note, None));
+    let reply = (&reply, (!activity.is_empty()).then_some(activity));
+    append_history_rows(path, note.chain(std::iter::once(reply)), None).map(|_| ())
+}
+
+fn append_history_rows<'a>(
+    path: &Path,
+    entries: impl Iterator<Item = (&'a Message, Option<&'a [String]>)> + Clone,
+    source_model: Option<&str>,
+) -> io::Result<Option<i64>> {
     with_session_state_lock(path, || {
-        append_history_sqlite_for_model_unlocked(path, entries, source_model)
+        append_history_rows_unlocked(path, entries, source_model)
     })
 }
 
-fn append_history_sqlite_for_model_unlocked(
+fn append_history_rows_unlocked<'a>(
     path: &Path,
-    entries: Vec<Message>,
+    entries: impl Iterator<Item = (&'a Message, Option<&'a [String]>)> + Clone,
     source_model: Option<&str>,
-) -> io::Result<()> {
+) -> io::Result<Option<i64>> {
     let mut conn = open_history_db(path)?;
     init_history_schema(&conn)?;
-    if entries.is_empty() {
-        return Ok(());
+    let mut entries = entries.peekable();
+    if entries.peek().is_none() {
+        return Ok(None);
     }
     let first_user_in_blob = entries
-        .iter()
+        .clone()
+        .map(|(message, _)| message)
         .find(|message| message.role == "user")
         .map(|message| value_to_string(&message.content));
     let tx = conn
@@ -217,8 +254,10 @@ fn append_history_sqlite_for_model_unlocked(
         }
         insert_messages(&tx, entries, source_model)?;
     }
+    let last_inserted = tx.last_insert_rowid();
     bump_history_revision(&tx)?;
-    tx.commit().map_err(|e| io::Error::other(e.to_string()))
+    tx.commit().map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(Some(last_inserted))
 }
 
 pub(in crate::ai) fn replace_all_messages_sqlite(
@@ -320,27 +359,27 @@ fn replace_all_messages_sqlite_unlocked(path: &Path, messages: &[Message]) -> io
     invalidate_context_snapshot(&tx)?;
     tx.execute("DELETE FROM meta WHERE key='first_user_prompt'", [])
         .map_err(|e| io::Error::other(e.to_string()))?;
-    insert_messages(&tx, messages.to_vec(), None)?;
+    insert_messages(&tx, messages.iter().map(|message| (message, None)), None)?;
     prune_orphan_tool_execution_outcomes(&tx)?;
     refresh_first_user_prompt_meta(&tx, messages)?;
     bump_history_revision(&tx)?;
     tx.commit().map_err(|e| io::Error::other(e.to_string()))
 }
 
-fn insert_messages(
+fn insert_messages<'a>(
     conn: &Connection,
-    messages: Vec<Message>,
+    messages: impl Iterator<Item = (&'a Message, Option<&'a [String]>)>,
     source_model: Option<&str>,
 ) -> io::Result<()> {
     let mut stmt = conn
         .prepare(
             "INSERT INTO messages
                 (role, content, tool_calls, tool_call_id, reasoning_content, source_model,
-                 reasoning_source_route)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 reasoning_source_route, proxy_activity)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .map_err(|e| io::Error::other(e.to_string()))?;
-    for message in messages {
+    for (message, activity) in messages {
         let reasoning = message.reasoning_content.as_deref();
         let recorded = if message.role == "assistant" && source_model.is_some() {
             reasoning.and_then(super::super::compress::decode_recorded_plaintext_reasoning)
@@ -363,6 +402,10 @@ fn insert_messages(
             .map(serde_json::to_string)
             .transpose()
             .map_err(|e| io::Error::other(e.to_string()))?;
+        let proxy_activity = activity
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(io::Error::other)?;
         stmt.execute(params![
             message.role,
             content,
@@ -371,6 +414,7 @@ fn insert_messages(
             reasoning,
             source_model,
             source_route,
+            proxy_activity,
         ])
         .map_err(|e| io::Error::other(e.to_string()))?;
     }
@@ -667,12 +711,18 @@ pub(in crate::ai) fn read_assistant_reply_sqlite(
         let mut stmt = conn
             .prepare(
                 "SELECT id FROM messages WHERE role = 'user' AND
-             COALESCE(reasoning_content, '') != ?1 ORDER BY id LIMIT 2 OFFSET ?2",
+             COALESCE(reasoning_content, '') != ?1 AND
+             substr(COALESCE(reasoning_content, ''), 1, length(?2)) != ?2
+             ORDER BY id LIMIT 2 OFFSET ?3",
             )
             .map_err(|e| io::Error::other(e.to_string()))?;
         let ids = stmt
             .query_map(
-                params![super::super::types::RUNTIME_SYNTHETIC_USER_ORIGIN, offset],
+                params![
+                    super::super::types::RUNTIME_SYNTHETIC_USER_ORIGIN,
+                    super::super::types::PROXY_SIDE_NOTE_ORIGIN,
+                    offset
+                ],
                 |row| row.get::<_, i64>(0),
             )
             .map_err(|e| io::Error::other(e.to_string()))?
@@ -728,20 +778,23 @@ fn read_stored_where_until(
     descending: bool,
     mut stop: impl FnMut(&StoredMessage) -> bool,
 ) -> io::Result<Vec<StoredMessage>> {
-    let timestamp_column = if conn
+    let schema = conn
         .prepare("SELECT * FROM messages LIMIT 0")
-        .map_err(|e| io::Error::other(e.to_string()))?
-        .column_names()
-        .any(|name| name == "created_at")
-    {
-        "created_at"
-    } else {
-        "NULL"
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let optional_column = |column| {
+        if schema.column_names().any(|name| name == column) {
+            column
+        } else {
+            "NULL"
+        }
     };
+    let timestamp_column = optional_column("created_at");
+    let activity_column = optional_column("proxy_activity");
+    drop(schema);
     let order = if descending { "DESC" } else { "ASC" };
     let mut stmt = conn
         .prepare(&format!(
-        "SELECT role, content, tool_calls, tool_call_id, reasoning_content, id, {timestamp_column}
+        "SELECT role, content, tool_calls, tool_call_id, reasoning_content, id, {timestamp_column}, {activity_column}
          FROM messages WHERE {predicate} ORDER BY id {order}"
     ))
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -762,6 +815,10 @@ fn read_stored_where_until(
                     rusqlite::types::ValueRef::Integer(value) => Some(value),
                     _ => None,
                 },
+                proxy_activity: row
+                    .get::<_, Option<String>>(7)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default(),
             })
         })
         .map_err(|e| io::Error::other(e.to_string()))?;
@@ -787,6 +844,26 @@ pub(in crate::ai) fn read_message_watermark_sqlite(path: &Path) -> io::Result<i6
         row.get(0)
     })
     .map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// The delivery ID is recorded in the same transaction as the note and its reply.
+pub(in crate::ai) fn proxy_side_note_message_id(
+    path: &Path,
+    delivery_id: &str,
+    author: &str,
+) -> io::Result<Option<i64>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = super::connection::open_history_db_read_only(path)?;
+    let origin = super::super::types::proxy_side_note_delivery_origin(delivery_id, author);
+    conn.query_row(
+        "SELECT id FROM messages WHERE role = 'user' AND reasoning_content = ?1 LIMIT 1",
+        [origin],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(io::Error::other)
 }
 
 /// Read a source session without creating it, migrating it, or changing its journal mode.

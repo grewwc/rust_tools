@@ -78,6 +78,57 @@ const REQUEST_REMINDER_ORIGIN: &str = "runtime-origin:request-reminder:v1:";
 /// Display-only request diagnostics travel with the canonical retry placeholder.
 const REQUEST_ERROR_ORIGIN: &str = "runtime-origin:request-error:v1:";
 
+/// The canonical transcript includes relayed turns. TraeCLI owns their model context.
+pub(super) const PROXY_TRANSCRIPT_ORIGIN: &str = "runtime-origin:proxy-transcript:v1";
+pub(super) const PROXY_SIDE_NOTE_ORIGIN: &str = "runtime-origin:proxy-transcript:v1:side-note:";
+
+pub(in crate::ai) fn proxy_transcript_message(role: &str, text: String) -> Message {
+    Message {
+        role: role.to_owned(),
+        content: Value::String(text),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: Some(PROXY_TRANSCRIPT_ORIGIN.to_owned()),
+    }
+}
+
+pub(in crate::ai) fn is_proxy_transcript_message(message: &Message) -> bool {
+    message.reasoning_content.as_deref() == Some(PROXY_TRANSCRIPT_ORIGIN)
+        || proxy_side_note_author(message).is_some()
+}
+
+pub(in crate::ai) fn proxy_side_note_message(text: String, from: &str) -> Message {
+    let mut message = runtime_synthetic_user_message(Value::String(text));
+    message.reasoning_content = Some(format!("{PROXY_SIDE_NOTE_ORIGIN}{from}"));
+    message
+}
+
+pub(in crate::ai) fn proxy_side_note_delivery_message(
+    text: String,
+    from: &str,
+    delivery_id: &str,
+) -> Message {
+    let mut message = proxy_side_note_message(text, from);
+    message.reasoning_content = Some(proxy_side_note_delivery_origin(delivery_id, from));
+    message
+}
+
+pub(super) fn proxy_side_note_delivery_origin(id: &str, from: &str) -> String {
+    format!("{PROXY_SIDE_NOTE_ORIGIN}delivery:{id}:{from}")
+}
+
+pub(in crate::ai) fn proxy_side_note_author(message: &Message) -> Option<&str> {
+    let metadata = (message.role == "user")
+        .then_some(message.reasoning_content.as_deref()?)
+        .and_then(|origin| origin.strip_prefix(PROXY_SIDE_NOTE_ORIGIN))?;
+    Some(
+        metadata
+            .strip_prefix("delivery:")
+            .and_then(|rest| rest.split_once(':'))
+            .map_or(metadata, |(_, author)| author),
+    )
+}
+
 pub(in crate::ai) fn request_error_message(placeholder: &str, detail: &str) -> Message {
     Message {
         role: "assistant".to_string(),
@@ -128,6 +179,37 @@ pub(in crate::ai) fn request_reminder(message: &Message) -> Option<&str> {
         .strip_prefix(REQUEST_REMINDER_ORIGIN)
 }
 
+/// Rewrites a persisted request reminder for request replay only. Returns
+/// without changing the message when the message carries no request reminder
+/// or when `rewrite` declines the change; canonical history is never touched.
+pub(in crate::ai) fn rewrite_request_reminder(
+    message: &mut Message,
+    rewrite: impl FnOnce(&str) -> Option<String>,
+) {
+    let Some(reminder) = request_reminder(message).map(str::to_string) else {
+        return;
+    };
+    let Some(updated) = rewrite(&reminder) else {
+        return;
+    };
+    message.reasoning_content =
+        (!updated.trim().is_empty()).then(|| format!("{REQUEST_REMINDER_ORIGIN}{updated}"));
+}
+
+/// Rewrites a persisted scheduler-notice reminder for request replay only.
+pub(in crate::ai) fn rewrite_scheduler_notice_reminder(
+    message: &mut Message,
+    rewrite: impl FnOnce(&str) -> Option<String>,
+) {
+    let Some(reminder) = message.scheduler_notice_reminder().map(str::to_string) else {
+        return;
+    };
+    let Some(updated) = rewrite(&reminder) else {
+        return;
+    };
+    message.reasoning_content = Some(format!("{SCHEDULER_NOTICE_ORIGIN}{updated}"));
+}
+
 /// Identify retired runtime metadata without loading or changing its assets.
 pub(in crate::ai) fn is_retired_change_set_metadata(message: &Message) -> bool {
     message
@@ -143,6 +225,7 @@ pub(in crate::ai) fn is_retired_change_set_metadata(message: &Message) -> bool {
 pub(in crate::ai) fn has_runtime_message_metadata(message: &Message) -> bool {
     is_runtime_synthetic_user_message(message)
         || is_runtime_derived_assistant_message(message)
+        || is_proxy_transcript_message(message)
         || message.scheduler_notice_reminder().is_some()
         || is_retired_change_set_metadata(message)
         || request_error_detail(message).is_some()
@@ -192,7 +275,8 @@ pub(in crate::ai) fn runtime_synthetic_user_message(content: Value) -> Message {
 /// user-input turn boundary).
 pub(in crate::ai) fn is_runtime_synthetic_user_message(message: &Message) -> bool {
     message.role == "user"
-        && message.reasoning_content.as_deref() == Some(RUNTIME_SYNTHETIC_USER_ORIGIN)
+        && (message.reasoning_content.as_deref() == Some(RUNTIME_SYNTHETIC_USER_ORIGIN)
+            || proxy_side_note_author(message).is_some())
 }
 
 /// Recognizes side-notes by their runtime origin and envelope. Compression gives
@@ -200,6 +284,9 @@ pub(in crate::ai) fn is_runtime_synthetic_user_message(message: &Message) -> boo
 /// author identity and existing turn boundaries. Image-bearing notes carry the
 /// envelope in a text part, not in an attachment's reference metadata.
 pub(in crate::ai) fn is_side_note_message(message: &Message) -> bool {
+    if proxy_side_note_author(message).is_some() {
+        return true;
+    }
     if !is_runtime_synthetic_user_message(message) {
         return false;
     }
@@ -560,6 +647,8 @@ pub(in crate::ai) struct StoredMessage {
     pub(in crate::ai) message_id: i64,
     /// Unix seconds recorded when the canonical message was persisted.
     pub(in crate::ai) created_at: Option<i64>,
+    /// Ordered display previews from the proxy execution that produced this reply.
+    pub(in crate::ai) proxy_activity: Vec<String>,
 }
 
 /// Replace the payload of inline `data:` image URLs inside a message content

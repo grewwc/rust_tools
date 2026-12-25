@@ -361,7 +361,7 @@ pub fn with_session_state_lock_until<T>(
 /// bypass the waiters.
 #[derive(Debug)]
 struct FileLease {
-    _file: fs::File,
+    _lock: FlockGuard,
 }
 
 impl FileLease {
@@ -380,11 +380,11 @@ impl FileLease {
         };
         fs::create_dir_all(parent)?;
         let path = history_file.with_extension(suffix);
-        let mut file = open_lock_file(&path)?;
-        match try_lock_exclusive(&file) {
-            Ok(()) => {
-                let _ = write_owner(&mut file);
-                Ok(Self { _file: file })
+        let file = open_lock_file(&path)?;
+        match try_lock_exclusive(file) {
+            Ok(mut lock) => {
+                let _ = write_owner(&mut lock.file);
+                Ok(Self { _lock: lock })
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 let owner = read_owner(&path).unwrap_or_else(|| "unknown".to_string());
@@ -567,18 +567,12 @@ fn open_lock_file(path: &Path) -> io::Result<fs::File> {
 }
 
 #[cfg(unix)]
-fn try_lock_exclusive(file: &fs::File) -> io::Result<()> {
-    // SAFETY: `flock` only manipulates the lock attached to this open file
-    // description; the descriptor is valid for the lifetime of `file`.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
+fn try_lock_exclusive(file: fs::File) -> io::Result<FlockGuard> {
+    FlockGuard::try_lock(file, FlockMode::Exclusive)
 }
 
 #[cfg(not(unix))]
-fn try_lock_exclusive(_file: &fs::File) -> io::Result<()> {
+fn try_lock_exclusive(_file: fs::File) -> io::Result<FlockGuard> {
     // Without an OS file lock there is no cross-process exclusion. Refuse the
     // lease instead of silently pretending this turn owns the session.
     Err(io::Error::new(
@@ -634,8 +628,8 @@ fn probe_lease(history_file: &Path, suffix: &str) -> TurnLeaseProbe {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return TurnLeaseProbe::Free,
         Err(_) => return TurnLeaseProbe::Unknown,
     };
-    match try_lock_exclusive(&file) {
-        Ok(()) => TurnLeaseProbe::Free,
+    match try_lock_exclusive(file) {
+        Ok(_) => TurnLeaseProbe::Free,
         // The flock proves ownership even before or without a successful PID write.
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => TurnLeaseProbe::Held,
         Err(_) => TurnLeaseProbe::Unknown,
@@ -647,7 +641,7 @@ fn probe_lease(history_file: &Path, suffix: &str) -> TurnLeaseProbe {
 /// The serve daemon uses this to notice a turn started by a terminal or a
 /// background `/bg` session, which never appears in its in-process turn table.
 /// The probe never creates the lock file and never writes the owner marker: a
-/// free lock is acquired and released immediately by closing this descriptor,
+/// free lock is acquired and explicitly unlocked on return,
 /// and a held lock only reports its owner. Non-Unix targets always report no
 /// owner because the lease itself is unsupported there.
 pub fn turn_lease_owner(history_file: &Path) -> Option<String> {
@@ -669,8 +663,8 @@ fn lease_owner(history_file: &Path, suffix: &str) -> Option<String> {
     }
     let path = history_file.with_extension(suffix);
     let file = open_existing_lock_file(&path).ok()?;
-    match try_lock_exclusive(&file) {
-        Ok(()) => None,
+    match try_lock_exclusive(file) {
+        Ok(_) => None,
         Err(err) if err.kind() == io::ErrorKind::WouldBlock => read_owner(&path),
         Err(_) => None,
     }
@@ -688,4 +682,24 @@ fn open_existing_lock_file(path: &Path) -> io::Result<fs::File> {
 #[cfg(not(unix))]
 fn open_existing_lock_file(path: &Path) -> io::Result<fs::File> {
     OpenOptions::new().read(true).write(true).open(path)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_lease_drop_unlocks_a_shared_open_file_description() {
+        let root = std::env::temp_dir().join(format!("turn-lease-drop-{}", std::process::id()));
+        let history = root.join("session.sqlite");
+        let lease = TurnLease::acquire(&history, "session").unwrap();
+        // A duplicate shares the lock just like a descriptor inherited by
+        // a child that has forked but has not yet executed.
+        let duplicate = lease._lease._lock.file.try_clone().unwrap();
+        assert_eq!(probe_turn_lease(&history), TurnLeaseProbe::Held);
+        drop(lease);
+        assert_eq!(probe_turn_lease(&history), TurnLeaseProbe::Free);
+        drop(duplicate);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

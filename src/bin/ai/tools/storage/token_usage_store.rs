@@ -7,13 +7,20 @@
 //! table, recording:
 //!   - `created_at`     : batch persistence time (Unix epoch seconds)
 //!   - `model`          : model name
+//!   - `source`         : main, subagent, or proxy origin
 //!   - `input_tokens`   : input tokens (prompt_tokens)
 //!   - `output_tokens`  : output tokens (completion_tokens)
 //!   - `total_tokens`   : total tokens (prompt + completion)
+//!   - `unreported_token_fields` : bitmask of missing token counts
+//!
+//! A row records one usage report. External backends that aggregate usage
+//! per turn contribute one row per reported turn.
 //!
 //! The database defaults to `~/.config/rust_tools/token_usage.db`, in the same directory as
-//! `agent_memory.db`. The connection lives in a global `LazyLock<Option<Mutex<Connection>>>` singleton to avoid
-//! contending with the `app.os` kernel lock. Writes are best-effort: failures log warnings and do not propagate to callers.
+//! `agent_memory.db`. The connection lives in a global mutex to avoid
+//! contending with the `app.os` kernel lock. Ordinary failed writes remain
+//! eligible for best-effort retry; stable receipted writes retain strict
+//! exactly-once settlement semantics.
 //!
 //! Follows the repo convention: no migrations framework; tables are created with `CREATE TABLE IF NOT EXISTS`.
 //! Supports purging data older than the retention window (`cleanup_old_locked`), auto-triggered periodically from the write path. New
@@ -21,11 +28,12 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use rusqlite::{Connection, params};
 
-use aios_kernel::primitives::LlmUsageRecord;
+use aios_kernel::primitives::{LlmReportedTokens, LlmUsageRecord};
 
 use crate::ai::{config_schema::AiConfig, unix_secs};
 use crate::commonw::configw;
@@ -42,14 +50,25 @@ static INSERT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Advances after a successful persist, an empty drain, or disabled accounting.
 static DRAIN_CURSOR: AtomicU64 = AtomicU64::new(0);
 
-/// Global connection singleton. `None` means initialization failed (e.g. path not writable); subsequent writes are skipped.
-static STORE: LazyLock<Option<Mutex<Connection>>> = LazyLock::new(|| match open_store() {
-    Ok(conn) => Some(Mutex::new(conn)),
-    Err(e) => {
-        eprintln!("[TokenUsage] init failed, usage stats disabled: {e}");
-        None
+static STORE: Mutex<Option<Connection>> = Mutex::new(None);
+
+fn lock_store() -> Option<MutexGuard<'static, Option<Connection>>> {
+    let mut store = STORE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if store.is_none() {
+        match open_store() {
+            Ok(conn) => *store = Some(conn),
+            Err(error) => {
+                // Keep initialization retryable. A writer holding the schema
+                // lock can prevent an otherwise valid additive migration.
+                eprintln!("[TokenUsage] init deferred: {error}");
+                return None;
+            }
+        }
     }
-});
+    Some(store)
+}
 
 /// Resolve the database file path: prefer the `ai.token_usage.db` config key, else the default path.
 fn db_path() -> PathBuf {
@@ -70,8 +89,14 @@ fn open_store() -> Result<Connection, String> {
     }
     let conn = Connection::open(&path)
         .map_err(|e| format!("open token_usage db at {}: {e}", path.display()))?;
+    conn.busy_timeout(Duration::from_millis(200)).map_err(|e| e.to_string())?;
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+    init_store_schema(&conn)?;
+    Ok(conn)
+}
+
+fn init_store_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         // Create the full schema for new databases; skip when an existing DB already has the table.
         r#"
@@ -84,29 +109,41 @@ fn open_store() -> Result<Connection, String> {
             reasoning_tokens INTEGER NOT NULL DEFAULT 0,
             total_tokens   INTEGER NOT NULL,
             cost_micros    INTEGER NOT NULL DEFAULT 0,
-            cached_input_tokens INTEGER NOT NULL DEFAULT 0
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            unreported_token_fields INTEGER NOT NULL DEFAULT 0,
+            source        TEXT NOT NULL DEFAULT 'unknown'
         );
         CREATE INDEX IF NOT EXISTS idx_token_usage_created_at ON token_usage(created_at);
+        CREATE TABLE IF NOT EXISTS token_usage_receipts (
+            backend   TEXT NOT NULL,
+            thread_id TEXT NOT NULL,
+            turn_id   TEXT NOT NULL,
+            PRIMARY KEY (backend, thread_id, turn_id)
+        ) WITHOUT ROWID;
         "#,
     )
     .map_err(|e| format!("init token_usage schema: {e}"))?;
+    migrate_token_usage_columns(conn)
+}
 
+fn migrate_token_usage_columns(conn: &Connection) -> Result<(), String> {
     // Incremental migration: add the new columns to existing databases (ignoring "duplicate column" errors).
     let migrations = [
         "ALTER TABLE token_usage ADD COLUMN cost_micros INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE token_usage ADD COLUMN reasoning_tokens INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE token_usage ADD COLUMN cached_input_tokens INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE token_usage ADD COLUMN unreported_token_fields INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE token_usage ADD COLUMN source TEXT NOT NULL DEFAULT 'unknown'",
     ];
     for sql in &migrations {
         if let Err(e) = conn.execute_batch(sql) {
             let msg = e.to_string();
             if !msg.to_lowercase().contains("duplicate column") {
-                eprintln!("[TokenUsage] migration warning: {e}");
+                return Err(format!("token_usage migration failed for {sql}: {e}"));
             }
         }
     }
-
-    Ok(conn)
+    Ok(())
 }
 
 /// Whether token accounting is enabled (on by default; set to false to turn it off).
@@ -134,75 +171,26 @@ pub(crate) fn drain_lock() -> std::sync::MutexGuard<'static, ()> {
     DRAIN_LOCK.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Batch-persist ledger records drained from the kernel. Best-effort: failures only log a warning and no error is returned.
-///
-/// `new_head` is the current head seq of the kernel ledger (`llm_usage_head_seq()`); after a successful
-/// persist the cursor advances to that value so the next drain only fetches new records. `records` should be
-/// the result of `drain_since(drain_cursor())` (ascending, with seq strictly greater than the old cursor).
-pub(crate) fn persist_drained(records: &[LlmUsageRecord], new_head: u64) {
-    if !enabled() {
-        // Advance the cursor even when accounting is disabled, so re-enabling it does not replay the historical ledger.
-        DRAIN_CURSOR.store(new_head, Ordering::Relaxed);
-        return;
+/// Advance past the drained snapshot only when it was committed or intentionally skipped.
+pub(crate) fn persist_drained(records: &[LlmUsageRecord], new_head: u64) -> Result<(), String> {
+    if enabled() && !records.is_empty() {
+        persist_records(records)?;
     }
-    let Some(store) = STORE.as_ref() else {
-        return;
-    };
-    if records.is_empty() {
-        DRAIN_CURSOR.store(new_head, Ordering::Relaxed);
-        return;
-    }
-    let mut conn = match store.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    let ts = unix_secs() as i64;
-    let tx = match conn.transaction() {
-        Ok(tx) => tx,
-        Err(e) => {
-            eprintln!("[TokenUsage] begin tx failed: {e}");
-            return;
-        }
-    };
-    let mut inserted = 0u64;
-    {
-        let mut stmt = match tx.prepare_cached(
-            "INSERT INTO token_usage (created_at, model, input_tokens, output_tokens, \
-             reasoning_tokens, total_tokens, cost_micros, cached_input_tokens) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("[TokenUsage] prepare failed: {e}");
-                return;
-            }
-        };
-        for r in records {
-            if let Err(e) = stmt.execute(params![
-                ts,
-                r.model,
-                r.prompt_tokens as i64,
-                r.completion_tokens as i64,
-                r.reasoning_tokens as i64,
-                r.total_tokens as i64,
-                r.cost_micros as i64,
-                r.cached_prompt_tokens as i64,
-            ]) {
-                eprintln!("[TokenUsage] insert failed: {e}");
-                // Roll back the whole batch and retain the cursor so a later drain can retry.
-                return;
-            } else {
-                inserted += 1;
-            }
-        }
-    }
-    if let Err(e) = tx.commit() {
-        eprintln!("[TokenUsage] commit failed: {e}");
-        return;
-    }
-    // Persist succeeded; advance the cursor.
     DRAIN_CURSOR.store(new_head, Ordering::Relaxed);
+    Ok(())
+}
 
+/// A stable receipt and its usage row are committed together before the kernel
+/// charges the owner. A concurrent or replayed report therefore returns false.
+pub(crate) fn persist_receipted(record: &LlmUsageRecord) -> Result<bool, String> {
+    debug_assert!(record.attribution.receipt.is_some());
+    persist_records(std::slice::from_ref(record)).map(|inserted| inserted == 1)
+}
+
+fn persist_records(records: &[LlmUsageRecord]) -> Result<u64, String> {
+    let mut store = lock_store().ok_or_else(|| "usage database unavailable".to_string())?;
+    let conn = store.as_mut().expect("initialized usage store");
+    let inserted = insert_records(conn, records, unix_secs() as i64).map_err(|e| e.to_string())?;
     // Trigger automatic cleanup at a fixed frequency to avoid a full-table scan on every write.
     let n = INSERT_COUNTER.fetch_add(inserted, Ordering::Relaxed) + inserted;
     if inserted > 0 && n % CLEANUP_EVERY_N_INSERTS < inserted {
@@ -211,8 +199,61 @@ pub(crate) fn persist_drained(records: &[LlmUsageRecord], new_head: u64) {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|d| *d > 0)
             .unwrap_or(DEFAULT_RETAIN_DAYS);
-        cleanup_old_locked(&mut conn, retain_days);
+        cleanup_old_locked(conn, retain_days);
     }
+    Ok(inserted)
+}
+
+fn insert_records(
+    conn: &mut Connection,
+    records: &[LlmUsageRecord],
+    ts: i64,
+) -> rusqlite::Result<u64> {
+    // Commit receipts and usage together. Receipts survive usage retention so
+    // a resumed backend cannot make an already-counted turn look new again.
+    let tx = conn.transaction()?;
+    let mut inserted = 0u64;
+    {
+        let mut receipt_stmt = tx.prepare_cached(
+            "INSERT INTO token_usage_receipts (backend, thread_id, turn_id) VALUES (?1, ?2, ?3) \
+             ON CONFLICT(backend, thread_id, turn_id) DO NOTHING",
+        )?;
+        let mut stmt = tx.prepare_cached(
+            "INSERT INTO token_usage (created_at, model, input_tokens, output_tokens, \
+             reasoning_tokens, total_tokens, cost_micros, cached_input_tokens, \
+             unreported_token_fields, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?;
+        for r in records {
+            if let Some(receipt) = &r.attribution.receipt
+                && receipt_stmt.execute(params![
+                    receipt.backend,
+                    receipt.thread_id,
+                    receipt.turn_id
+                ])? == 0
+            {
+                continue;
+            }
+            stmt.execute(params![
+                ts,
+                r.model,
+                sqlite_count(r.prompt_tokens),
+                sqlite_count(r.completion_tokens),
+                sqlite_count(r.reasoning_tokens),
+                sqlite_count(r.total_tokens),
+                sqlite_count(r.cost_micros),
+                sqlite_count(r.cached_prompt_tokens),
+                r.unreported_token_fields,
+                r.attribution.source.unwrap_or("unknown"),
+            ])?;
+            inserted += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(inserted)
+}
+
+fn sqlite_count(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
 }
 
 /// Delete records older than `retain_days` days (call while holding the connection lock).
@@ -235,12 +276,13 @@ pub(crate) struct UsageTotals {
     /// The subset of `output` spent on reasoning/thinking.
     pub reasoning: u64,
     pub total: u64,
+    pub incomplete: bool,
 }
 
-/// One usage row aggregated per model.
+/// One usage row aggregated by a model or source label.
 #[derive(Debug, Clone)]
-pub(crate) struct UsageByModel {
-    pub model: String,
+pub(crate) struct GroupedUsage {
+    pub label: String,
     pub calls: u64,
     pub input: u64,
     /// The subset of `input` the provider reported as served from its prompt
@@ -251,6 +293,8 @@ pub(crate) struct UsageByModel {
     /// The subset of `output` spent on reasoning/thinking.
     pub reasoning: u64,
     pub total: u64,
+    pub incomplete: bool,
+    pub cache_ratio_known: bool,
 }
 
 /// One usage row aggregated per day.
@@ -263,23 +307,24 @@ pub(crate) struct DailyUsage {
     /// The subset of `output` spent on reasoning/thinking.
     pub reasoning: u64,
     pub total: u64,
+    pub incomplete: bool,
 }
 
 /// Query total usage over a time window. `window_secs=None` means all history;
 /// otherwise only the last `window_secs` seconds are counted. A `None` return means storage is unavailable.
 pub(crate) fn query_totals(window_secs: Option<u64>) -> Option<UsageTotals> {
-    let store = STORE.as_ref()?;
-    let conn = match store.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let store = lock_store()?;
+    let conn = store.as_ref()?;
     let cutoff = window_secs.map(|w| unix_secs().saturating_sub(w) as i64);
+    // TOTAL avoids SQLite's integer SUM overflow. The cast clamps out-of-range
+    // totals and keeps ordinary token counts exact within REAL's integer range.
     let sql = "SELECT COUNT(*), \
-               COALESCE(SUM(input_tokens),0), \
-               COALESCE(SUM(output_tokens),0), \
-               COALESCE(SUM(reasoning_tokens),0), \
-               COALESCE(SUM(total_tokens),0), \
-               COALESCE(SUM(cost_micros),0) \
+               CAST(TOTAL(input_tokens) AS INTEGER), \
+               CAST(TOTAL(output_tokens) AS INTEGER), \
+               CAST(TOTAL(reasoning_tokens) AS INTEGER), \
+               CAST(TOTAL(total_tokens) AS INTEGER), \
+               CAST(TOTAL(cost_micros) AS INTEGER), \
+               COALESCE(MAX(unreported_token_fields != 0),0) \
                FROM token_usage WHERE (?1 IS NULL OR created_at >= ?1)";
     conn.query_row(sql, params![cutoff], |row| {
         Ok(UsageTotals {
@@ -288,39 +333,63 @@ pub(crate) fn query_totals(window_secs: Option<u64>) -> Option<UsageTotals> {
             output: row.get::<_, i64>(2)? as u64,
             reasoning: row.get::<_, i64>(3)? as u64,
             total: row.get::<_, i64>(4)? as u64,
+            incomplete: row.get(6)?,
         })
     })
     .ok()
 }
 
-/// Query per-model aggregated usage over a time window, ordered by total tokens descending.
-pub(crate) fn query_by_model(window_secs: Option<u64>) -> Option<Vec<UsageByModel>> {
-    let store = STORE.as_ref()?;
-    let conn = match store.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+#[derive(Clone, Copy)]
+pub(crate) enum UsageGroup {
+    Model,
+    Source,
+}
+
+impl UsageGroup {
+    pub(crate) fn column(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Source => "source",
+        }
+    }
+}
+
+/// Query grouped usage over a time window, ordered by total tokens descending.
+pub(crate) fn query_grouped(
+    window_secs: Option<u64>,
+    group: UsageGroup,
+) -> Option<Vec<GroupedUsage>> {
+    let store = lock_store()?;
+    let conn = store.as_ref()?;
     let cutoff = window_secs.map(|w| unix_secs().saturating_sub(w) as i64);
-    let sql = "SELECT model, COUNT(*), \
-               COALESCE(SUM(input_tokens),0), \
-               COALESCE(SUM(output_tokens),0), \
-               COALESCE(SUM(reasoning_tokens),0), \
-               COALESCE(SUM(total_tokens),0), \
-               COALESCE(SUM(cost_micros),0), \
-               COALESCE(SUM(cached_input_tokens),0) \
+    let column = group.column();
+    let sql = format!(
+        "SELECT {column}, COUNT(*), \
+               CAST(TOTAL(input_tokens) AS INTEGER), \
+               CAST(TOTAL(output_tokens) AS INTEGER), \
+               CAST(TOTAL(reasoning_tokens) AS INTEGER), \
+               CAST(TOTAL(total_tokens) AS INTEGER), \
+               CAST(TOTAL(cost_micros) AS INTEGER), \
+               CAST(TOTAL(cached_input_tokens) AS INTEGER), \
+               MAX(unreported_token_fields != 0), \
+               MAX((unreported_token_fields & ?2) != 0) = 0 \
                FROM token_usage WHERE (?1 IS NULL OR created_at >= ?1) \
-               GROUP BY model ORDER BY 6 DESC";
-    let mut stmt = conn.prepare(sql).ok()?;
+               GROUP BY {column} ORDER BY 6 DESC"
+    );
+    let mut stmt = conn.prepare(&sql).ok()?;
+    let cache_fields = LlmReportedTokens::PROMPT_UNREPORTED | LlmReportedTokens::CACHE_UNREPORTED;
     let rows = stmt
-        .query_map(params![cutoff], |row| {
-            Ok(UsageByModel {
-                model: row.get::<_, String>(0)?,
+        .query_map(params![cutoff, cache_fields], |row| {
+            Ok(GroupedUsage {
+                label: row.get::<_, String>(0)?,
                 calls: row.get::<_, i64>(1)? as u64,
                 input: row.get::<_, i64>(2)? as u64,
                 cached_input: row.get::<_, i64>(7)? as u64,
                 output: row.get::<_, i64>(3)? as u64,
                 reasoning: row.get::<_, i64>(4)? as u64,
                 total: row.get::<_, i64>(5)? as u64,
+                incomplete: row.get(8)?,
+                cache_ratio_known: row.get(9)?,
             })
         })
         .ok()?;
@@ -345,11 +414,8 @@ pub(crate) fn query_recent_days(limit: usize) -> Option<Vec<DailyUsage>> {
 /// - `days > 0`: count the last `days * 24` hours (`cutoff = now - days*86400`).
 /// - `limit > 0`: keep only the first `limit` days that have data (`ORDER BY day DESC LIMIT limit`).
 fn query_daily_impl(days: u64, limit: Option<i64>) -> Option<Vec<DailyUsage>> {
-    let store = STORE.as_ref()?;
-    let conn = match store.lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
+    let store = lock_store()?;
+    let conn = store.as_ref()?;
     // days=0 disables the cutoff; positive values count the last days*24 hours.
     let cutoff = if days == 0 {
         0i64
@@ -366,11 +432,12 @@ fn query_daily_impl(days: u64, limit: Option<i64>) -> Option<Vec<DailyUsage>> {
         "\
         SELECT DATE(created_at, 'unixepoch', 'localtime') AS day, \
                COUNT(*), \
-               COALESCE(SUM(input_tokens),0), \
-               COALESCE(SUM(output_tokens),0), \
-               COALESCE(SUM(reasoning_tokens),0), \
-               COALESCE(SUM(total_tokens),0), \
-               COALESCE(SUM(cost_micros),0) \
+               CAST(TOTAL(input_tokens) AS INTEGER), \
+               CAST(TOTAL(output_tokens) AS INTEGER), \
+               CAST(TOTAL(reasoning_tokens) AS INTEGER), \
+               CAST(TOTAL(total_tokens) AS INTEGER), \
+               CAST(TOTAL(cost_micros) AS INTEGER), \
+               MAX(unreported_token_fields != 0) \
         FROM token_usage \
         WHERE created_at >= ?1 \
         GROUP BY day \
@@ -391,6 +458,7 @@ fn query_daily_impl(days: u64, limit: Option<i64>) -> Option<Vec<DailyUsage>> {
             output: row.get::<_, i64>(3)? as u64,
             reasoning: row.get::<_, i64>(4)? as u64,
             total: row.get::<_, i64>(5)? as u64,
+            incomplete: row.get(7)?,
         })
     }) {
         Ok(r) => r,
@@ -442,6 +510,127 @@ pub(crate) fn format_cost(micros: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_migration_retries_after_a_write_lock() {
+        let uri = format!(
+            "file:usage-{}?mode=memory&cache=shared",
+            uuid::Uuid::new_v4()
+        );
+        let writer = Connection::open(&uri).unwrap();
+        let locker = Connection::open(&uri).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        locker
+            .execute_batch(
+                "CREATE TABLE token_usage (
+                input_tokens INTEGER NOT NULL,
+                cost_micros INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_input_tokens INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO token_usage (input_tokens) VALUES (25);
+            BEGIN IMMEDIATE;",
+            )
+            .unwrap();
+        let error = migrate_token_usage_columns(&writer).unwrap_err();
+        assert!(error.contains("locked"), "{error}");
+        locker.execute_batch("ROLLBACK;").unwrap();
+        migrate_token_usage_columns(&writer).unwrap();
+        writer
+            .execute(
+                "INSERT INTO token_usage (input_tokens, unreported_token_fields) VALUES (10, 8)",
+                [],
+            )
+            .unwrap();
+        let rows: Vec<(i64, i64, String)> = writer
+            .prepare("SELECT input_tokens, unreported_token_fields, source FROM token_usage ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [(25, 0, "unknown".to_owned()), (10, 8, "unknown".to_owned())]
+        );
+    }
+
+    #[test]
+    fn token_usage_attribution_and_receipts_survive_reopening_and_rollback() {
+        use aios_kernel::kernel::KernelInternal;
+        use aios_kernel::local::LocalOS;
+        use aios_kernel::primitives::{LlmOps, LlmUsageAttribution, LlmUsageReceipt};
+
+        let file = std::env::temp_dir().join(format!("a-usage-{}.sqlite", uuid::Uuid::new_v4()));
+        let mut kernel = LocalOS::new();
+        let pid = kernel.begin_foreground("fixture".to_owned(), String::new(), 10, 0, None);
+        for (source, turn) in [("subagent:traecli", "turn-a"), ("proxy:traecli", "turn-b")] {
+            kernel.llm_account_reported_attributed(
+                pid,
+                "actual-model".to_owned(),
+                LlmReportedTokens {
+                    prompt_tokens: Some(25),
+                    ..Default::default()
+                },
+                LlmUsageAttribution {
+                    source: Some(source),
+                    receipt: Some(LlmUsageReceipt {
+                        backend: "traecli",
+                        thread_id: "thread".to_owned(),
+                        turn_id: turn.to_owned(),
+                    }),
+                },
+            );
+        }
+        let records = kernel.llm_usage_drain_since(0);
+        let mut first = Connection::open(&file).unwrap();
+        init_store_schema(&first).unwrap();
+        assert_eq!(insert_records(&mut first, &records[..1], 10).unwrap(), 1);
+        drop(first);
+
+        let mut second = Connection::open(&file).unwrap();
+        second.execute_batch(
+            "CREATE TRIGGER fixture_reject BEFORE INSERT ON token_usage BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        ).unwrap();
+        assert!(insert_records(&mut second, &records, 20).is_err());
+        second
+            .execute_batch("DROP TRIGGER fixture_reject;")
+            .unwrap();
+        assert_eq!(insert_records(&mut second, &records, 20).unwrap(), 1);
+        let sources: Vec<(String, i64)> = second
+            .prepare("SELECT source, input_tokens FROM token_usage ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            sources,
+            [
+                ("subagent:traecli".to_owned(), 25),
+                ("proxy:traecli".to_owned(), 25)
+            ]
+        );
+        second.execute("DELETE FROM token_usage", []).unwrap();
+        assert_eq!(insert_records(&mut second, &records, 30).unwrap(), 0);
+        drop(second);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn token_usage_sqlite_counts_saturate_without_sum_failure() {
+        let conn = Connection::open_in_memory().unwrap();
+        let (single, combined): (i64, i64) = conn
+            .query_row(
+                "WITH usage(value) AS (VALUES (?1), (?2))
+             SELECT MAX(value), CAST(TOTAL(value) AS INTEGER) FROM usage",
+                params![sqlite_count(u64::MAX), 1000_i64],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(single, i64::MAX);
+        assert_eq!(combined, i64::MAX);
+    }
 
     #[test]
     fn test_format_cost() {

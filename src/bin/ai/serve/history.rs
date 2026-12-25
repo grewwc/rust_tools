@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::ai::history::{Message, StoredMessage};
+use crate::ai::history::{
+    Message, StoredMessage, is_proxy_transcript_message, proxy_side_note_author,
+};
 
 /// Server-side cap for history preview counts. The `questions` navigator
 /// view is exempt so it can request older committed questions.
@@ -14,6 +16,8 @@ pub(super) const SERVE_HISTORY_VIEW_COUNT_CAP: usize = 100;
 /// history; clamping keeps a mistyped or hostile request from reading and
 /// serializing the whole session payload in a single response.
 pub(super) const SERVE_HISTORY_TAIL_LIMIT_CAP: usize = 10_000;
+// Leave room for the decorated input ID and the terminal event in the replay log.
+const PROXY_REPLAY_COMMIT_BYTES: usize = types::MAX_EVENT_BYTES - 4 * 1024;
 
 fn bounded_history_tail_limit(limit: usize) -> usize {
     limit.min(SERVE_HISTORY_TAIL_LIMIT_CAP)
@@ -58,6 +62,10 @@ pub(crate) async fn rewind_history(
     }
     let store = SessionStore::new(state.history_file.as_path());
     let session_file = store.session_history_file(&id);
+    // Reject invalid anchors before interrupting a turn or claiming a lease.
+    if let Err(response) = read_rewind_messages(&store, &id, req.message_index) {
+        return response;
+    }
     // Serialize with turns (see `post_turn_sse`): the anchored index points
     // into the message prefix, which a running turn only appends to, so the
     // truncate below lands on a quiescent file. A running turn belongs to the
@@ -87,38 +95,26 @@ pub(crate) async fn rewind_history(
             }
         }
     };
-    let messages = match store.read_all_messages(&id) {
-        Ok(v) => v,
+    // A child adopted after a daemon restart may still own the durable
+    // lease without holding this daemon's in-process session lock.
+    let _turn_lease = match aios_kernel::flock::TurnLease::acquire_for_history(&session_file, &id) {
+        Ok(lease) => lease,
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            return conflict(err.to_string()).into_response();
+        }
         Err(err) => {
             return (
-                StatusCode::NOT_FOUND,
+                StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({"error": err.to_string()})),
             )
                 .into_response();
         }
     };
-    let Some(anchor) = messages.get(req.message_index) else {
-        return bad_request(format!(
-            "message_index {} out of range (session has {} messages)",
-            req.message_index,
-            messages.len()
-        ))
-        .into_response();
+    // The history may have advanced or changed while waiting for the locks.
+    let messages = match read_rewind_messages(&store, &id, req.message_index) {
+        Ok(messages) => messages,
+        Err(response) => return response,
     };
-    if anchor.role != "user" {
-        return bad_request(format!(
-            "message {} is '{}', not a user message: rewind anchors on a user input bubble",
-            req.message_index, anchor.role
-        ))
-        .into_response();
-    };
-    if is_runtime_synthetic_user_message(anchor) {
-        return bad_request(format!(
-            "message {} is runtime-injected, not a real user input: pick a user input bubble",
-            req.message_index
-        ))
-        .into_response();
-    }
     let removed = messages.len() - req.message_index;
     if let Err(err) = truncate_history_messages(&session_file, req.message_index) {
         return (
@@ -141,6 +137,44 @@ pub(crate) async fn rewind_history(
         Json(serde_json::json!({"removed": removed, "kept": req.message_index})),
     )
         .into_response()
+}
+
+fn read_rewind_messages(
+    store: &SessionStore,
+    id: &str,
+    message_index: usize,
+) -> Result<Vec<Message>, Response> {
+    let messages = match store.read_all_messages(id) {
+        Ok(messages) => messages,
+        Err(err) => {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": err.to_string()})),
+            )
+                .into_response());
+        }
+    };
+    let Some(anchor) = messages.get(message_index) else {
+        return Err(bad_request(format!(
+            "message_index {message_index} out of range (session has {} messages)",
+            messages.len()
+        ))
+        .into_response());
+    };
+    if anchor.role != "user" {
+        return Err(bad_request(format!(
+            "message {message_index} is '{}', not a user message: rewind anchors on a user input bubble",
+            anchor.role
+        ))
+        .into_response());
+    };
+    if is_runtime_synthetic_user_message(anchor) {
+        return Err(bad_request(format!(
+            "message {message_index} is runtime-injected, not a real user input: pick a user input bubble"
+        ))
+        .into_response());
+    }
+    Ok(messages)
 }
 
 pub(crate) async fn read_history(
@@ -463,13 +497,19 @@ pub(super) fn serve_stored_history_message(
     if let Some(created_at) = message.created_at {
         value["created_at"] = serde_json::json!(created_at);
     }
+    if !message.proxy_activity.is_empty() {
+        value["proxy_activity"] = serde_json::to_value(&message.proxy_activity)?;
+    }
     Ok(value)
 }
 
+#[derive(Clone)]
 pub(super) struct ServeTurnMetadata {
     store: SessionStore,
     session_id: String,
     watermark: Option<i64>,
+    proxy_replayed_through: Option<i64>,
+    proxy_input_message_id: Option<i64>,
     committed_answer: Option<String>,
     input_reported: bool,
 }
@@ -482,6 +522,8 @@ impl ServeTurnMetadata {
             store,
             session_id,
             watermark,
+            proxy_replayed_through: None,
+            proxy_input_message_id: None,
             committed_answer: None,
             input_reported: false,
         }
@@ -511,6 +553,8 @@ impl ServeTurnMetadata {
                 | "thinking_done"
                 | "delta"
                 | "replace"
+                | "proxy_backend"
+                | "proxy_side_note"
                 | "answer_pending"
         ) {
             return;
@@ -553,17 +597,89 @@ impl ServeTurnMetadata {
         let Ok(messages) = self.store.read_stored_messages(&self.session_id, watermark) else {
             return super::done_event();
         };
-        let metadata = serve_done_metadata(&messages, self.committed_answer.as_deref());
-        if metadata
-            .as_object()
-            .is_some_and(|object| !object.is_empty())
+        done_with_metadata(serve_done_metadata(
+            &messages,
+            self.committed_answer.as_deref(),
+        ))
+    }
+
+    /// Finish any streamed answer before announcing the next proxy side note.
+    /// At child exit, recover all remaining rows, including when the FIFO was lost.
+    pub(super) fn proxy_transcript_events(&mut self, through: Option<i64>) -> Vec<ServeSse> {
+        let Some(after) = self.proxy_replayed_through.or(self.watermark) else {
+            return Vec::new();
+        };
+        let Ok(messages) = self.store.read_stored_messages(&self.session_id, after) else {
+            return Vec::new();
+        };
+        let mut events = Vec::new();
+        for stored in messages
+            .iter()
+            .take_while(|stored| through.is_none_or(|id| stored.message_id <= id))
         {
-            let mut event = ServeSse::new("done", metadata.to_string());
-            event.user_message_id = metadata["user_message"]["message_id"].as_i64();
-            event
-        } else {
-            super::done_event()
+            let message = &stored.message;
+            if !is_proxy_transcript_message(message) {
+                continue;
+            }
+            self.proxy_replayed_through = Some(stored.message_id);
+            if message.role == "user" {
+                self.proxy_input_message_id = Some(stored.message_id);
+            }
+            let event = if message.role == "assistant" {
+                message.content.as_str().map(|text| {
+                    self.committed_answer = Some(text.to_string());
+                    let mut payload = serde_json::json!({
+                        "text": text,
+                        "message_id": stored.message_id,
+                        "created_at": stored.created_at,
+                    });
+                    if let Some(input_id) = self.proxy_input_message_id {
+                        payload["proxy_input_message_id"] = serde_json::json!(input_id);
+                    }
+                    if !stored.proxy_activity.is_empty() {
+                        payload["proxy_activity"] = serde_json::json!(stored.proxy_activity);
+                        let data = payload.to_string();
+                        if data.len() <= PROXY_REPLAY_COMMIT_BYTES {
+                            return ServeSse::new("replace", data);
+                        }
+                        // Keep a large activity list from evicting the reply
+                        // itself as soon as done lands. History still owns it.
+                        payload.as_object_mut().unwrap().remove("proxy_activity");
+                        payload["proxy_activity_in_history"] = serde_json::json!(true);
+                    }
+                    ServeSse::new("replace", payload.to_string())
+                })
+            } else if proxy_side_note_author(message).is_some() {
+                self.committed_answer = None;
+                serve_stored_history_message(stored)
+                    .ok()
+                    .map(|row| ServeSse::new("proxy_side_note", row.to_string()))
+            } else {
+                None
+            };
+            if let Some(mut event) = event {
+                self.decorate_input_event(&mut event);
+                events.push(event);
+            }
         }
+        events
+    }
+
+    pub(super) fn proxy_done_event(&self) -> Option<ServeSse> {
+        self.proxy_replayed_through.map(|_| self.done_event())
+    }
+}
+
+fn done_with_metadata(metadata: serde_json::Value) -> ServeSse {
+    if metadata
+        .as_object()
+        .is_some_and(|object| !object.is_empty())
+    {
+        let mut event = ServeSse::new("done", metadata.to_string());
+        event.user_message_id = metadata["user_message"]["message_id"].as_i64();
+        event
+    } else {
+        super::done_event()
     }
 }
 
@@ -589,21 +705,27 @@ pub(super) fn serve_done_metadata(
         .iter()
         .rev()
         .take_while(|stored| !real_user(stored))
-        .find(|stored| is_serve_assistant_conclusion(&stored.message));
+        .find(|stored| {
+            is_serve_assistant_conclusion(&stored.message) || !stored.proxy_activity.is_empty()
+        });
     if let (Some(message), Some(committed_answer)) = (conclusion, committed_answer)
         && let Some(content) = message.message.content.as_str()
     {
-        let base = content
-            .split_once("\n\n[Runtime warning]")
-            .map_or(content, |(body, _)| body);
-        let base = crate::ai::stream::project_visible_body(base.trim());
-        let base = base.trim();
-        if !base.is_empty()
-            && (committed_answer == base
-                || committed_answer
-                    .strip_prefix(&base)
-                    .is_some_and(|suffix| suffix.starts_with("\n\n")))
-        {
+        let matches = if is_proxy_transcript_message(&message.message) {
+            committed_answer == content
+        } else {
+            let base = content
+                .split_once("\n\n[Runtime warning]")
+                .map_or(content, |(body, _)| body);
+            let base = crate::ai::stream::project_visible_body(base.trim());
+            let base = base.trim();
+            !base.is_empty()
+                && (committed_answer == base
+                    || committed_answer
+                        .strip_prefix(base)
+                        .is_some_and(|suffix| suffix.starts_with("\n\n")))
+        };
+        if matches {
             value["message_id"] = serde_json::json!(message.message_id);
             if let Some(created_at) = message.created_at {
                 value["created_at"] = serde_json::json!(created_at);
@@ -618,6 +740,13 @@ pub(super) fn serve_history_message(
     message: &Message,
 ) -> Result<serde_json::Value, serde_json::Error> {
     let mut value = serde_json::to_value(message)?;
+    if is_proxy_transcript_message(message) {
+        value["reasoning_content"] = serde_json::Value::Null;
+        if let Some(author) = proxy_side_note_author(message) {
+            value["proxy_side_note_from"] = serde_json::json!(author);
+        }
+        return Ok(value);
+    }
     // The transcript is a display projection: image digests and a bare
     // `context_checkpoint` memo are model-owned content, and the live committed
     // body already strips them before the WebUI sees it. Replaying canonical

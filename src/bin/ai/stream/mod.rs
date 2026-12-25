@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub(in crate::ai) mod child_pipe;
 mod extract;
 mod framing;
 mod inline_recovery;

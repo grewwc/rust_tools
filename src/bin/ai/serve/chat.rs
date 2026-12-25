@@ -3040,6 +3040,10 @@ fn render_turn_stream_to_with_width(
             event_data.push_str(data);
             event_has_data = true;
         };
+        if event_kind == "proxy_backend" {
+            event_kind.clear();
+            continue;
+        }
         let payload = payload.as_str();
         if matches!(event_kind.as_str(), "" | "message") && is_metrics_footer(payload) {
             pending_metrics.push(payload.to_string());
@@ -3059,6 +3063,7 @@ fn render_turn_stream_to_with_width(
                 | "confirm_request"
                 | "replace"
                 | "command_output"
+                | "proxy_side_note"
                 | "subagent_progress"
                 | "compression_start"
                 | "compression_done"
@@ -3192,7 +3197,7 @@ fn render_turn_stream_to_with_width(
                     out,
                 );
             }
-            "command_output" => {
+            "command_output" | "proxy_side_note" => {
                 hide_answer_pending_status(&mut answer_pending_drawn, &mut line_open, tty, out);
                 if tty {
                     let _ = markdown.flush_pending_to(out);
@@ -3206,18 +3211,28 @@ fn render_turn_stream_to_with_width(
                     out,
                     &mut observer_rows,
                 );
+                let side_note = event_kind == "proxy_side_note";
+                let field = if side_note { "content" } else { "text" };
                 let text = serde_json::from_str::<serde_json::Value>(payload)
                     .ok()
                     .and_then(|value| {
                         value
-                            .get("text")?
+                            .get(field)?
                             .as_str()
                             .filter(|text| !text.is_empty())
                             .map(str::to_string)
                     });
                 if let Some(text) = text {
                     close_open_line(&mut line_open, out);
-                    let _ = write!(out, "{text}");
+                    if side_note {
+                        streamed_body.clear();
+                        turn_committed = false;
+                        markdown = MarkdownStreamRenderer::new_with_tty(tty);
+                        let text = crate::ai::driver::print::sanitize_for_terminal(&text);
+                        let _ = write!(out, "[side-note] {text}");
+                    } else {
+                        let _ = write!(out, "{text}");
+                    }
                     if !text.ends_with('\n') {
                         let _ = writeln!(out);
                     }
@@ -3374,11 +3389,21 @@ fn render_turn_stream_to_with_width(
                     out,
                     &mut observer_rows,
                 );
-                let text = serde_json::from_str::<serde_json::Value>(payload)
-                    .ok()
-                    .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+                let committed = serde_json::from_str::<serde_json::Value>(payload).ok();
+                let text = committed
+                    .as_ref()
+                    .and_then(|value| value["text"].as_str())
                     .unwrap_or_default();
-                if text.is_empty() {
+                let activity_only = text.trim().is_empty()
+                    && committed.as_ref().is_some_and(|value| {
+                        value["proxy_activity"]
+                            .as_array()
+                            .is_some_and(|steps| !steps.is_empty())
+                            || value["proxy_activity_in_history"].as_bool() == Some(true)
+                    });
+                if activity_only {
+                    observer_rows.last_thinking_summary = None;
+                } else if text.is_empty() {
                     observer_rows.last_thinking_summary = None;
                     // An empty accepted body means the turn produced no
                     // user-visible answer (or the final gate rejected it).
@@ -3423,14 +3448,14 @@ fn render_turn_stream_to_with_width(
                         "[serve-chat] final answer was revised; showing the accepted answer:"
                     );
                     if tty {
-                        let _ = markdown.write_chunk_to(out, &text, false);
+                        let _ = markdown.write_chunk_to(out, text, false);
                     } else {
                         let _ = write!(out, "{text}");
                     }
                     line_open = !text.ends_with('\n');
                     let _ = out.flush();
                 }
-                streamed_body = text;
+                streamed_body = text.to_owned();
                 turn_committed = true;
                 if tty && !pending_metrics.is_empty() {
                     let _ = markdown.flush_pending_to(out);
@@ -5858,6 +5883,51 @@ mod tests {
     }
 
     #[test]
+    fn sse_proxy_backend_metadata_is_invisible_to_terminal_and_pipe() {
+        let with_metadata = concat!(
+            "event: delta\ndata: {\"delta\":\"First \"}\n\n",
+            "event: proxy_backend\ndata: {\"backend\":\"traecli\",\"user_message\":{\"message_id\":3}}\n\n",
+            "event: delta\ndata: {\"delta\":\"reply\"}\n\n",
+            "event: replace\ndata: {\"text\":\"First reply\"}\n\n",
+            "event: done\ndata: \n\n",
+        );
+        let baseline = concat!(
+            "event: delta\ndata: {\"delta\":\"First \"}\n\n",
+            "event: delta\ndata: {\"delta\":\"reply\"}\n\n",
+            "event: replace\ndata: {\"text\":\"First reply\"}\n\n",
+            "event: done\ndata: \n\n",
+        );
+        for tty in [false, true] {
+            let render = |body: &'static str| {
+                let response = reqwest::blocking::get(serve_body_once(body)).unwrap();
+                let mut out = Vec::new();
+                render_turn_stream_to(response, &mut out, tty).unwrap();
+                out
+            };
+            assert_eq!(render(with_metadata), render(baseline));
+        }
+    }
+
+    #[test]
+    fn sse_proxy_side_note_separates_committed_replies() {
+        let body = concat!(
+            "event: delta\ndata: {\"delta\":\"First reply\"}\n\n",
+            "event: replace\ndata: {\"text\":\"First reply\"}\n\n",
+            "event: proxy_side_note\ndata: {\"content\":\"Continue with this note\"}\n\n",
+            "event: delta\ndata: {\"delta\":\"Second reply\"}\n\n",
+            "event: replace\ndata: {\"text\":\"Second reply\"}\n\n",
+            "event: done\ndata: \n\n",
+        );
+        let response = reqwest::blocking::get(serve_body_once(body)).unwrap();
+        let mut out = Vec::new();
+        render_turn_stream_to(response, &mut out, false).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "First reply\n[side-note] Continue with this note\nSecond reply\n"
+        );
+    }
+
+    #[test]
     fn confirm_answer_body_matches_server_shape() {
         // Wire shape of `turn::ConfirmAnswerReq`: the daemon matches on
         // (id, token) and relays `allow` as one yes/no line on stdin.
@@ -5983,6 +6053,24 @@ mod tests {
             "missing status: {out}"
         );
         assert!(!out.contains("/history last"), "misleading pointer: {out}");
+    }
+
+    #[test]
+    fn sse_proxy_activity_only_replace_commits_without_a_draft_warning() {
+        let body = concat!(
+            "event: command_output\ndata: {\"text\":\"[traecli] command started\",\"proxy_input_message_id\":5,\"proxy_activity_index\":0}\n\n",
+            "event: replace\ndata: {\"text\":\"\",\"message_id\":6,\"proxy_activity\":[\"[traecli] command started\"]}\n\n",
+            "event: done\ndata: \n\n",
+        );
+        for tty in [false, true] {
+            let resp = reqwest::blocking::get(serve_body_once(body)).expect("get canned SSE");
+            let mut buf = Vec::new();
+            render_turn_stream_to(resp, &mut buf, tty).expect("render");
+            assert_eq!(
+                String::from_utf8(buf).expect("utf8"),
+                "[traecli] command started\n"
+            );
+        }
     }
 
     #[test]

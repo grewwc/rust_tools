@@ -258,7 +258,9 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // elevation, and the more open shared prose rhythm are also pinned here.
   // Phone user bubbles now use the shared --surface-2 card + accent left rule.
   // Warm side-note metadata uses --acc-soft to stay readable on its tint.
-  assert.equal(Buffer.byteLength(css), 123577);
+  // TraeCLI activity follows the responsive execution-card insets.
+  // The proxy status shares the footer row and wraps beside the mode button.
+  assert.equal(Buffer.byteLength(css), 124633);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "7d9b8dbe82d4d65ca77ba7bf0b816c740b89cea01a38dc62cf0510789327edc0");
+    "8dd8d48a7a2373d3c4566bd780a429fb535132f893f471478eaa31cf23c91d00");
 });

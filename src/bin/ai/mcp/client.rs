@@ -722,7 +722,7 @@ done
         // so the first tools/call write fails with EPIPE.
         std::fs::write(&flag_path, b"").unwrap();
         let mut client = McpClient::new();
-        let mut conn = McpServerConnection::connect("fake", &config).unwrap();
+        let conn = McpServerConnection::connect("fake", &config).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !marker_path.exists() {
             assert!(

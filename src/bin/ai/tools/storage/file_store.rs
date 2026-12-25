@@ -1,10 +1,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::ai::driver::runtime_ctx;
 use crate::ai::errors::AiError;
 use crate::ai::history::compress::SESSION_ASSET_ALIAS_DIRS;
 use crate::ai::path_utils::normalize_lexical;
 use crate::ai::tools::storage::temp_registry;
+use crate::ai::types::App;
 use aios_kernel::local::{FILE_CHANGED_MSG, decode_range_utf8};
 use aios_kernel::primitives::{VfsError, VfsReadRange, VfsStat};
 
@@ -799,7 +801,28 @@ fn config_extra_sensitive_substrings() -> Vec<String> {
 /// (`ai.skills.dir`, default `~/.config/rust_tools/skills`), and the rust_tools user config dir
 /// (default `~/.config/rust_tools`) are always appended as writable roots.
 /// The result feeds both the write-permission check and the writable-path suggestions in "write denied" errors, keeping them from drifting apart.
-fn configured_write_roots(base: &Path) -> Vec<PathBuf> {
+pub(in crate::ai) fn configured_write_roots(base: &Path) -> Vec<PathBuf> {
+    resolve_write_roots(
+        base,
+        runtime_ctx::additional_write_roots(),
+        runtime_ctx::temp_dir().ok(),
+    )
+}
+
+/// Proxy mode launches outside the native driver context and owns the live App snapshot.
+pub(in crate::ai) fn app_configured_write_roots(base: &Path, app: &App) -> Vec<PathBuf> {
+    resolve_write_roots(
+        base,
+        runtime_ctx::app_additional_write_roots(app),
+        runtime_ctx::app_temp_dir(app).ok(),
+    )
+}
+
+fn resolve_write_roots(
+    base: &Path,
+    additional: Vec<PathBuf>,
+    temp: Option<PathBuf>,
+) -> Vec<PathBuf> {
     let raw = crate::commonw::configw::get_all_config().get(
         crate::ai::config_schema::AiConfig::SANDBOX_ALLOWED_ROOTS,
         "",
@@ -813,14 +836,14 @@ fn configured_write_roots(base: &Path) -> Vec<PathBuf> {
     if roots.is_empty() {
         roots.push(normalize_lexical(base));
     }
-    for directory in crate::ai::driver::runtime_ctx::additional_write_roots() {
+    for directory in additional {
         if !roots.iter().any(|root| directory.starts_with(root)) {
             roots.push(directory);
         }
     }
     // The session temp dir is always writable: the model may discover a temp path in earlier tool output and then
     // write to it by absolute path (without temp=true); that must not be blocked by the sandbox.
-    if let Ok(temp) = crate::ai::driver::runtime_ctx::temp_dir() {
+    if let Some(temp) = temp {
         let temp = normalize_lexical(&temp);
         if !roots.iter().any(|r| temp.starts_with(r)) {
             roots.push(temp);

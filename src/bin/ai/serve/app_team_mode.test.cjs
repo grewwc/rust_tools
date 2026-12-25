@@ -31,6 +31,7 @@ const NORMAL = { model: "", agent: "", reasoning_effort: "", default_skills: ["o
 // chosen", which the page reads as its TraeCLI default.
 const KERNEL = { ...NORMAL, default_skills: ["other-skill", "AGENT-TEAM"], subagent_backend: "kernel", output: "Sticky agent-team: off" };
 const TRAECLI = { ...KERNEL, subagent_backend: "traecli", subagent_model: "worker-model" };
+const PROXY = { ...NORMAL, proxy: { backend: "traecli", model: "direct-model" } };
 const response = (cfg) => ({ ok: true, json: async () => plain(cfg) });
 const turnResponse = (read = async () => ({ done: false, value: Buffer.from("event: done\n\n") })) => ({ ok: true, body: { getReader: () => ({ read }) } });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -91,7 +92,7 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
   }
   document.createElement = node;
   const elements = {};
-  for (const match of html.matchAll(/<(div|section|button|span|input|p|label)[^>]*id="(team[^"]*)"[^>]*>/g)) {
+  for (const match of html.matchAll(/<(div|section|button|span|input|p|label|details|summary)[^>]*id="(team[^"]*|proxybadge|ovrwrap|ovrsummaryline)"[^>]*>/g)) {
     const el = elements[match[2]] = node(match[1]);
     el.id = match[2];
     el.hidden = /\shidden(?:\s|>)/.test(match[0]);
@@ -216,6 +217,8 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
     vm.runInContext(existingFunction("function createSseFramer()", "// `/cd` changes"), context);
   }
   vm.runInContext(marked("composer send"), context);
+  vm.runInContext(existingFunction("function wireOverrideSummary()", "// The override row is"), context);
+  context.wireOverrideSummary();
   context.wireTeamMode();
   return {
     context, elements, requests, notes, messages, consumed, configs, media, history, listeners, stored,
@@ -406,6 +409,186 @@ test("an older full read cannot roll back the team state restored after /reset",
   assert.deepEqual([h.elements.omodel.value, h.elements.oagent.value, h.elements.oeffort.value], ["main-model", "build", "high"]);
   assert.deepEqual(plain(h.state().choice), plain(h.context.teamChoiceFromConfig(after)));
   assert.equal(h.elements.teamlabel.textContent, "普通对话");
+});
+
+for (const phone of [true, false]) test(`proxy badge hydrates and clears across sessions (phone=${phone})`, async () => {
+  const h = harness({ phone, cfg: PROXY });
+  const { proxybadge: badge, teamlabel } = h.elements;
+  assert.ok(badge.hidden);
+  assert.equal(badge.getAttribute("role"), "status");
+  await h.context.loadSessionConfig();
+  assert.equal(badge.textContent, "proxy 模式 · traecli · direct-model");
+  assert.equal(badge.title, badge.textContent);
+  assert.equal(badge.hidden, false);
+  assert.equal(teamlabel.textContent, "普通对话");
+
+  h.configs.set("beta", { ...NORMAL, proxy: { backend: "traecli", model: null } });
+  h.context.switchSession("beta");
+  assert.ok(badge.hidden);
+  await h.context.loadSessionConfig();
+  assert.equal(badge.textContent, "proxy 模式 · traecli");
+  assert.equal(badge.hidden, false);
+
+  const model = "Coze-2.2-Turbo-" + "revision".repeat(20);
+  h.configs.set("beta", { ...NORMAL, proxy: { backend: " traecli ", model: " " + model + " " } });
+  await h.context.loadSessionConfig({ teamOnly: true });
+  assert.equal(badge.textContent, "proxy 模式 · traecli · " + model);
+  assert.equal(badge.title, badge.textContent);
+  assert.equal(badge.hidden, false);
+
+  h.configs.set("beta", NORMAL);
+  await h.context.loadSessionConfig({ teamOnly: true });
+  assert.ok(badge.hidden);
+  assert.equal(badge.textContent, "");
+  assert.equal(badge.title, "");
+  h.context.switchSession("alpha");
+  await h.context.loadSessionConfig();
+  assert.equal(badge.textContent, "proxy 模式 · traecli · direct-model");
+});
+
+function clickProxyStatus({ ovrwrap, ovrsummaryline, proxybadge }) {
+  assert.equal(proxybadge.hidden, false);
+  const event = { target: proxybadge, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+  ovrsummaryline.onclick?.(event);
+  // A click bubbling from the status normally activates the native summary.
+  if (!event.defaultPrevented) ovrwrap.open = !ovrwrap.open;
+}
+
+test("clicking desktop proxy status leaves the settings open across session changes and proxy off", async () => {
+  const h = harness({ phone: false, cfg: PROXY });
+  const { ovrwrap, proxybadge } = h.elements;
+  await h.context.loadSessionConfig();
+  assert.equal(ovrwrap.open, true);
+  clickProxyStatus(h.elements);
+  assert.equal(ovrwrap.open, true, "a desktop summary click must leave the disclosure open");
+
+  h.context.switchSession("beta");
+  await h.context.loadSessionConfig();
+  assert.equal(proxybadge.hidden, true);
+  assert.equal(ovrwrap.open, true);
+
+  h.context.switchSession("alpha");
+  await h.context.loadSessionConfig();
+  h.configs.set("alpha", NORMAL);
+  await h.context.loadSessionConfig({ teamOnly: true });
+  assert.equal(proxybadge.hidden, true);
+  assert.equal(ovrwrap.open, true);
+});
+
+test("proxy status toggles the phone disclosure and widening opens the desktop settings", async () => {
+  const h = harness({ phone: true, cfg: PROXY });
+  await h.context.loadSessionConfig();
+  assert.equal(h.elements.ovrwrap.open, false);
+  clickProxyStatus(h.elements);
+  assert.equal(h.elements.ovrwrap.open, true);
+  clickProxyStatus(h.elements);
+  assert.equal(h.elements.ovrwrap.open, false);
+
+  h.media.matches = false;
+  h.media.change(h.media);
+  assert.equal(h.elements.ovrwrap.open, true);
+  clickProxyStatus(h.elements);
+  assert.equal(h.elements.ovrwrap.open, true);
+});
+
+test("a proxy config response from a previous visit cannot paint the same session again", async () => {
+  const old = deferred();
+  const h = harness({ configGet: () => old.promise });
+  const loading = h.context.loadSessionConfig();
+  await settle();
+  h.context.switchSession("beta");
+  h.context.switchSession("alpha");
+  old.resolve(response(PROXY));
+  await loading;
+  assert.ok(h.elements.proxybadge.hidden);
+  assert.equal(h.elements.proxybadge.textContent, "");
+});
+
+test("proxy controls refresh the badge and a late config read cannot undo proxy off", async () => {
+  const old = deferred();
+  let cfg = NORMAL, holdRead = false;
+  const h = harness({
+    configGet() {
+      if (!holdRead) return response(cfg);
+      holdRead = false;
+      return old.promise;
+    },
+    turnPost({ body }) {
+      cfg = body.prompt === "/proxy off" ? NORMAL : PROXY;
+      return turnResponse();
+    },
+  });
+  await h.context.loadSessionConfig();
+  h.elements.prompt.value = "/proxy traecli direct-model";
+  await h.context.send();
+  await settle();
+  assert.equal(h.elements.proxybadge.textContent, "proxy 模式 · traecli · direct-model");
+
+  holdRead = true;
+  const pending = h.context.loadSessionConfig();
+  await settle();
+  h.elements.prompt.value = "/proxy off";
+  await h.context.send();
+  await settle();
+  assert.deepEqual(h.turns().map((turn) => turn.body.prompt), ["/proxy traecli direct-model", "/proxy off"]);
+  assert.ok(h.elements.proxybadge.hidden);
+  old.resolve(response(PROXY));
+  await pending;
+  assert.ok(h.elements.proxybadge.hidden);
+});
+
+test("a confirmed subagent config supersedes older proxy reads", async () => {
+  const old = deferred();
+  const before = { ...TRAECLI, proxy: { backend: "traecli", model: "worker-model" } };
+  let reads = 0;
+  const h = harness({ configGet: () => ++reads === 1 ? response(before) : old.promise, configPost: () => response(KERNEL) });
+  await h.context.loadSessionConfig();
+  assert.match(h.elements.proxybadge.textContent, /worker-model/);
+  const pending = h.context.loadSessionConfig({ teamOnly: true });
+  await h.choose("team", "kernel");
+  assert.equal(h.state().choice.backend, "kernel");
+  assert.ok(h.elements.proxybadge.hidden);
+  old.resolve(response(before));
+  await pending;
+  assert.ok(h.elements.proxybadge.hidden);
+});
+
+test("a delayed config save cannot restore a proxy badge cleared by a newer read", async () => {
+  const save = deferred();
+  let reads = 0;
+  const h = harness({ configGet: () => response(++reads === 1 ? PROXY : KERNEL), configPost: () => save.promise });
+  await h.context.loadSessionConfig();
+  const saving = h.choose("team", "kernel");
+  await settle();
+  assert.equal(h.teamPosts().length, 1);
+
+  await h.context.loadSessionConfig({ teamOnly: true });
+  assert.ok(h.elements.proxybadge.hidden);
+  save.resolve(response({ ...KERNEL, proxy: PROXY.proxy }));
+  await saving;
+  assert.ok(h.elements.proxybadge.hidden);
+  await settle();
+  assert.equal(reads, 3);
+  assert.ok(h.elements.proxybadge.hidden);
+});
+
+test("the local cd command refreshes proxy state for the selected session", async () => {
+  const h = harness({ cfg: PROXY });
+  const fetch = h.context.fetch;
+  h.context.fetch = async (url, opts) => {
+    if (!url.endsWith("/cd")) return fetch(url, opts);
+    assert.equal(JSON.parse(opts.body).command, "/cd /other");
+    h.configs.set("alpha", NORMAL);
+    return response({ cwd: "/other", stdout: "/other" });
+  };
+  h.context.applySessionCwd = (sid, cwd) => assert.deepEqual([sid, cwd], ["alpha", "/other"]);
+  h.context.addFold = () => ({ box: { classList: { add() {} } } });
+  h.context.shortLine = (value, width) => value.slice(0, width);
+  await h.context.loadSessionConfig();
+  assert.equal(h.elements.proxybadge.hidden, false);
+  assert.equal(await h.context.runCdCommand("/cd /other"), true);
+  await settle();
+  assert.ok(h.elements.proxybadge.hidden);
 });
 
 test("a superseded full read cannot overwrite a newer full restore", async () => {
@@ -832,12 +1015,16 @@ test("worker list ignores child taps throughout the trigger card", async () => {
   assert.equal(h.teamPosts().length, 0);
 });
 
-test("the trigger sits in the metadata line without toggling it", () => {
-  const h = harness();
+test("the named mode button opens its dialog while proxy status is visible", async () => {
+  const h = harness({ cfg: PROXY });
+  await h.context.loadSessionConfig();
+  assert.equal(h.elements.proxybadge.hidden, false);
+  assert.equal(h.elements.teamtrigger.getAttribute("aria-label"), "普通对话，选择对话模式");
   let prevented = false;
   h.elements.teamtrigger.onclick({ preventDefault() { prevented = true; } });
   assert.equal(prevented, true, "the summary must not also collapse the override panel");
   assert.equal(h.elements.teampick.hidden, false);
+  assert.equal(h.elements.teamtrigger.getAttribute("aria-expanded"), "true");
 });
 
 test("a failed model-list fetch keeps the session-default row and offers a retry", async () => {
@@ -1235,8 +1422,8 @@ test("the layout hosts the team entry and the accessible sheet uses the existing
   assert.match(desktop, /#ovrsummaryline #teamcontrols \{ flex:0 0 auto; padding:0; margin-left:auto; \}/);
   const desktopRow = /@media \(min-width:701px\) \{([\s\S]*?)\n\}/.exec(desktop);
   assert.ok(desktopRow);
-  assert.match(desktopRow[1], /#ovrwrap \{[^}]*display:grid; grid-template-columns:minmax\(0,1fr\) auto;[^}]*gap:4px 8px; padding:4px 24px 20px;/);
-  assert.match(desktopRow[1], /#ovrwrap > summary \{ display:flex; align-items:center; grid-column:2; grid-row:1; padding:0; list-style:none; \}/);
+  assert.match(desktopRow[1], /#ovrwrap \{[^}]*display:grid; grid-template-columns:minmax\(0,1fr\) fit-content\(40%\);[^}]*gap:4px 8px; padding:4px 24px 20px;/);
+  assert.match(desktopRow[1], /#ovrwrap > summary \{ display:flex; align-items:center; gap:8px; grid-column:2; grid-row:1; min-width:0; padding:0; list-style:none; \}/);
   assert.match(desktopRow[1], /#ovrsummary \{ display:none; \}/);
   assert.match(desktopRow[1], /#ovr \{[^}]*display:grid;[^}]*grid-column:1; grid-row:1;[^}]*min-width:0;/);
   assert.match(desktopRow[1], /#teamcontrols \{ display:flex; \}/);
@@ -1267,10 +1454,11 @@ test("the layout hosts the team entry and the accessible sheet uses the existing
   assert.doesNotMatch(workerOptionsCss, /max-height:/);
   assert.match(css, /prefers-reduced-motion:reduce\) \{ #teampickpanel, #teampickscrim \{ animation:none; \}/);
   const metadata = /<summary id="ovrsummaryline">([\s\S]*?)<\/summary>/.exec(html)[1];
-  assert.match(metadata, /<span id="ovrsummary">[^<]*<\/span>/);
+  assert.match(metadata, /<span id="ovrsummary">[^<]*<\/span>\s*<span id="proxybadge" role="status" hidden><\/span>\s*<span id="teamcontrols">/);
   assert.match(metadata, /<span id="teamcontrols">\s*<button id="teamtrigger" type="button" aria-haspopup="dialog" aria-controls="teampickpanel" aria-expanded="false">/);
   assert.match(metadata, /<span id="teamlabel">/);
   assert.match(metadata, /<span id="teamstatus" role="status" aria-live="polite">/);
+  assert.equal((html.match(/id="proxybadge"/g) || []).length, 1);
   assert.equal((html.match(/id="teamcontrols"/g) || []).length, 1);
   assert.ok(html.indexOf('<summary id="ovrsummaryline">') < html.indexOf('<div id="composer">'));
 });

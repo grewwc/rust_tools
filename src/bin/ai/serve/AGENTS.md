@@ -34,6 +34,44 @@ HTTP/SSE surface lives in `mod.rs`.
    it, while the daemon survives; in unwind builds `run_tool_guarded`
    (`tools/registry/common.rs`) converts the panic into an ordinary tool error
    instead. Tool implementations must turn panics into ordinary tool errors.
+   Read-only cwd commands answer without waiting for a turn to exit. A proxy
+   child runs its explicit submission first, then resumes the same TraeCLI
+   thread for foreground side notes queued through serve. Terminal notes
+   stay with the local native turn, and room mail waits for a native turn.
+   Foreground proxy threads start with `-s danger-full-access` so commands can
+   use the host user's filesystem permissions, including the serve state
+   directory and additional workspace directories by path. The TraeCLI process
+   inherits the turn environment and uses the host user's existing login
+   configuration. It also receives the native user-only directory grant marker.
+   Fresh proxy launches forward additional native writable roots with `--add-dir`.
+   TraeCLI owns its tool approval policy and the host sandbox permits host-accessible paths.
+   `restore_serve_mode` (`driver/proxy.rs`) clears a saved resume ID whose
+   sandbox marker is missing or differs from the current launch policy. The
+   next relayed message starts a new TraeCLI thread and the displayed transcript
+   is preserved.
+   The driver holds the native work and turn leases during proxy routing and
+   transcript writes, so a restarted daemon can adopt a surviving child.
+   `post_turn_sse` (`mod.rs`) rejects new submissions while that session has
+   an adopted child. The reaper releases the entry, and Stop uses its original PID.
+   `submit` (`driver/proxy.rs`) commits the input and each assistant reply to
+   canonical history with ordered display previews on the reply row, including
+   activity-only replies. A successful side-note resume commits the user row,
+   stable delivery ID, reply and activity in one transaction before publishing
+   buffered output. Queue acknowledgement follows that commit, and a surviving
+   queue entry with a committed ID is removed without another resume.
+   Native context and auto-title inputs exclude these rows because TraeCLI owns
+   the thread. A rewind that removes a proxy row clears the resume ID in the
+   same history transaction. `proxy_transcript_events` (`history.rs`) sends
+   persisted answers, activity and side notes in order, including when the live
+   FIFO is absent. `renderHistoryRow` (`app.html`) places stored activity before
+   the merged reply and leaves failures visible between disclosure groups.
+   Proxy preview frames carry the canonical input ID and step index, so mounted
+   history owns matching activity as soon as the reply appears. `ExecTrace`
+   (`tools/task_tools/traecli/proxy.rs`) bounds previews by count and encoded
+   size and emits one omission marker. A reply that would exceed the replay
+   budget with its activity carries a history reference for the activity.
+   For SSE children that recovery is authoritative, so proxy transcript rows
+   are not also printed to stdout. Plain turn children use stdout.
 4. **Health follows the TLS setting.** `serve_url` (`ctl.rs`) prefixes `https://`
    when a certificate is configured and `http://` otherwise, and `--serve-status`
    prints that URL as `bind=`. Probe `<bind>/healthz` with the same scheme;

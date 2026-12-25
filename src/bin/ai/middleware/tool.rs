@@ -17,6 +17,11 @@ pub trait ToolMiddleware: Send + Sync {
     /// - Pre-checks (auth): return immediately on failure without calling inner;
     /// - Post-processing (audit/metrics): record after calling `inner.execute(app, calls)`.
     fn wrap(&self, inner: Box<dyn ToolExecutor>) -> Box<dyn ToolExecutor>;
+
+    /// Whether an in-process agent-team worker must share this middleware.
+    fn applies_to_team_workers(&self) -> bool {
+        false
+    }
 }
 
 /// Folds a `Vec<Arc<dyn ToolMiddleware>>` into a single `ToolExecutor`.

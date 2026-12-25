@@ -137,27 +137,28 @@ pub fn plugin_command_output(arguments: &str) -> PluginCommandOutput {
 /// the turn's forced question. Management commands such as `/plugin list` are
 /// handled by `try_handle_plugin_command` before this runs.
 pub fn try_handle_plugin_invocation(app: &mut App, input: &str) -> bool {
-    let trimmed = input.trim();
-    let Some(rest) = trimmed
-        .strip_prefix('/')
-        .or_else(|| trimmed.strip_prefix(':'))
-    else {
-        return false;
-    };
-    let (name, arguments) = match rest.find(char::is_whitespace) {
-        Some(index) => (&rest[..index], rest[index..].trim()),
-        None => (rest, ""),
-    };
-    if !name.contains(':') {
-        return false;
-    }
-    let Some(command) = plugins::find_command(name) else {
+    let Some((command, arguments)) = resolve_plugin_invocation(input) else {
         return false;
     };
     app.forced_question = Some(crate::ai::types::ForcedQuestion::user(
         command.render(arguments),
     ));
     true
+}
+
+pub(super) fn resolve_plugin_invocation(input: &str) -> Option<(plugins::PluginCommand, &str)> {
+    let trimmed = input.trim();
+    let rest = trimmed
+        .strip_prefix('/')
+        .or_else(|| trimmed.strip_prefix(':'))?;
+    let (name, arguments) = match rest.find(char::is_whitespace) {
+        Some(index) => (&rest[..index], rest[index..].trim()),
+        None => (rest, ""),
+    };
+    if !name.contains(':') {
+        return None;
+    }
+    Some((plugins::find_command(name)?, arguments))
 }
 
 /// Arguments after the command word, for `/plugin` (either prefix). `None`

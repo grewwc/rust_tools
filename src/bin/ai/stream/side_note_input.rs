@@ -35,7 +35,10 @@ use std::{
 };
 
 use crate::ai::{
-    driver::{runtime_ctx, side_note::push_side_note},
+    driver::{
+        runtime_ctx,
+        side_note::{push_side_note, push_tty_side_note},
+    },
     history::SuspendedSessionStore,
     theme::{self, RESET},
 };
@@ -1200,7 +1203,7 @@ fn persist_side_note_interruptibly(
         .spawn(move || {
             let persisted = match &sink {
                 SideNoteSink::Local(history_file) => {
-                    push_side_note(history_file, &content, "user", None).is_ok()
+                    push_tty_side_note(history_file, &content).is_ok()
                 }
                 SideNoteSink::Remote(post) => post(content),
             };

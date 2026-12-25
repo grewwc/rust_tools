@@ -588,6 +588,14 @@ pub(crate) fn looks_like_slash_command(input: &str) -> bool {
     crate::ai::history::is_slash_command_text(input)
 }
 
+/// The relay reserves registered REPL commands and installed plugin commands.
+/// Slash-shaped paths and replies belong to TraeCLI when no local name matches.
+pub(in crate::ai::driver) fn is_proxy_local_command(input: &str) -> bool {
+    is_local_command_start(input)
+        || matches!(local_command_word(input), "subagent")
+        || plugin::resolve_plugin_invocation(input).is_some()
+}
+
 /// True when the trimmed line starts with `prefix` on a word boundary, so
 /// `/tasks` never matches `/task` and `/discussion` never matches `/discuss`.
 fn command_line_matches(trimmed_line: &str, prefix: &str) -> bool {
@@ -794,6 +802,17 @@ mod tests {
     }
 
     use super::looks_like_slash_command;
+
+    #[test]
+    fn proxy_routing_preserves_repl_commands_and_forwards_literal_replies() {
+        for input in ["/help", ":usage", "/subagent kernel", "/reset", "/skills code"] {
+            assert!(super::is_proxy_local_command(input), "{input}");
+        }
+        for input in ["/tmp", "/tmp/example", ":)", "subagent", "@reply:last /help"] {
+            assert!(!super::is_proxy_local_command(input), "{input}");
+        }
+        assert!(looks_like_slash_command("/tmp"));
+    }
 
     #[test]
     fn serve_command_title_seed_uses_child_skill_extractor_everywhere() {

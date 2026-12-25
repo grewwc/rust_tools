@@ -5,7 +5,9 @@ use crate::ai::driver::commands::use_backend::{
     agent_team_sticky, apply_subagent_preference, apply_subagent_use, effective_subagent_backend,
     format_use_state, reset_subagent_config,
 };
-use crate::ai::history::{MarkMessageUpdate, with_sessions_lifecycle_lock};
+use crate::ai::history::{
+    MarkMessageUpdate, SessionProxyTarget, SessionServeProxy, with_sessions_lifecycle_lock,
+};
 use crate::ai::tools::task_tools::BackendId;
 
 pub(super) const MAX_SESSION_ACTIVITY_IDS: usize = 256;
@@ -167,6 +169,36 @@ fn session_config_response(config: &SessionServeConfig) -> serde_json::Value {
         "default_skills": config.default_skills,
         "output": format_use_state(config, &kernel_model),
     })
+}
+
+pub(super) fn active_proxy_backend(
+    proxy: &SessionServeProxy,
+    cwd: &std::path::Path,
+    config: &SessionServeConfig,
+) -> Option<BackendId> {
+    if proxy.cwd != cwd {
+        return None;
+    }
+    proxy.target.backend(effective_subagent_backend(config))
+}
+
+fn session_config_response_with_proxy(
+    state: &ServeState,
+    store: &SessionStore,
+    id: &str,
+    config: &SessionServeConfig,
+) -> serde_json::Value {
+    let mut body = session_config_response(config);
+    if let Ok(Some(proxy)) = store.read_session_serve_proxy(id)
+        && let Some(backend) = active_proxy_backend(&proxy, &session_cwd(state, id), config)
+    {
+        let model = match &proxy.target {
+            SessionProxyTarget::Subagent => config.subagent_model.as_deref(),
+            SessionProxyTarget::Global { model, .. } => Some(model.as_str()),
+        };
+        body["proxy"] = serde_json::json!({"backend": backend.as_str(), "model": model});
+    }
+    body
 }
 
 #[cfg(test)]
@@ -1013,7 +1045,8 @@ pub(crate) async fn set_session_title(
 /// session reads as defaults. `session_model` labels the model recorded by the
 /// session's newest message when no model override is stored, so a session
 /// started outside serve still shows the model it actually used.
-/// `output` mirrors the local `/use` state text.
+/// `output` mirrors the local `/use` state text. `proxy` reports a valid
+/// saved proxy backend and its explicit model, if any.
 pub(crate) async fn get_session_config(
     State(state): State<ServeState>,
     headers: HeaderMap,
@@ -1028,7 +1061,7 @@ pub(crate) async fn get_session_config(
     let store = SessionStore::new(state.history_file.as_path());
     match store.read_session_serve_config(&id) {
         Ok(config) => {
-            let mut body = session_config_response(&config);
+            let mut body = session_config_response_with_proxy(&state, &store, &id, &config);
             if config.model.is_none()
                 && let Some(model) = store.read_session_last_model(&id).unwrap_or_default()
             {
@@ -1134,7 +1167,13 @@ pub(crate) async fn set_session_config(
         }
     }
     match store.write_session_serve_config(&id, &config) {
-        Ok(()) => (StatusCode::OK, Json(session_config_response(&config))).into_response(),
+        Ok(()) => (
+            StatusCode::OK,
+            Json(session_config_response_with_proxy(
+                &state, &store, &id, &config,
+            )),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({"error": err.to_string()})),

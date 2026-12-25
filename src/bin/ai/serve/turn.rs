@@ -562,6 +562,9 @@ pub(crate) async fn stream_session_events(
     let replay_user_message_id = log
         .user_message_id()
         .filter(|_| running || !backlog.is_empty());
+    let replay_proxy_backend = log
+        .proxy_backend()
+        .filter(|_| running || !backlog.is_empty());
     let stream = stream::unfold(
         AttachState {
             log,
@@ -609,6 +612,12 @@ pub(crate) async fn stream_session_events(
         response
             .headers_mut()
             .insert("x-replay-user-message-id", HeaderValue::from(id));
+    }
+    if let Some(backend) = replay_proxy_backend {
+        response.headers_mut().insert(
+            "x-replay-proxy-backend",
+            HeaderValue::from_static(backend.as_str()),
+        );
     }
     response
 }
@@ -712,31 +721,25 @@ pub(crate) async fn post_confirm(
         // client to re-read instead of being decided by stale text.
         return conflict("no such confirmation is pending".to_string()).into_response();
     }
-    let line = match slot.pending.as_ref() {
-        // An input question is answered with the client's text; `allow:false`
-        // is the Cancel path and writes the marker the child maps to `None`.
+    let answer = match slot.pending.as_ref() {
         Some(p) if p.kind == ConfirmKind::Input && req.allow => {
             let text = req.text.as_deref().unwrap_or("").trim();
             if text.is_empty() {
                 return conflict("empty answer for an input question".to_string()).into_response();
             }
             if text.contains('\n') || text.contains('\r') {
-                // One answer is one stdin line: a multi-line paste would write
-                // several lines, and the leftovers would be consumed as the
-                // next question's answer, desyncing the protocol.
                 return conflict("answer must be a single line".to_string()).into_response();
             }
-            format!("{text}\n")
+            Some(text.to_string())
         }
-        Some(p) if p.kind == ConfirmKind::Input => "\u{1e}\n".to_string(),
-        _ => {
-            if req.allow {
-                "yes\n".to_string()
-            } else {
-                "no\n".to_string()
-            }
-        }
+        Some(p) if p.kind == ConfirmKind::Input => None,
+        _ => Some(if req.allow { "yes" } else { "no" }.to_string()),
     };
+    // A reply can race the child's timeout. Include the child request id so
+    // a line already in the pipe cannot decide a subsequent question.
+    let reply = crate::ai::serve_confirm::ServeAnswer { id: req.id, answer };
+    let mut line = serde_json::to_string(&reply).expect("serializable confirmation answer");
+    line.push('\n');
     let write = match slot.answers.as_mut() {
         Some(stdin) => {
             use std::io::Write;

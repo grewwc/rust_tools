@@ -1538,6 +1538,9 @@ pub(in crate::ai) fn restore_and_refresh_runtime(
 /// rollback so the next turn uses restored history. Attached images, forced
 /// skills, and enabled tools are intentionally left untouched.
 fn refresh_runtime_after_rollback(app: &mut App) -> std::io::Result<()> {
+    // The restored DB has already dropped the persisted resume id. Invalidate
+    // the process-local copy before any later refresh step can fail.
+    crate::ai::driver::proxy::invalidate_thread(app);
     crate::ai::history::invalidate_context_history_cache_for(&app.session_history_file);
     let session_store = SessionStore::new(app.config.history_file.as_path());
     if let Err(error) = super::session::refresh_session_write_roots(app) {

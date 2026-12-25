@@ -520,8 +520,8 @@ for (const phone of [false, true]) test(`live user timestamp is visible before t
 for (const phone of [false, true]) test(`queued side-note time comes from durable queue seconds (phone=${phone})`, () => {
   const h = harness({ phone });
   const elements = Object.fromEntries(["sidequeue", "sidequeuelist", "sidequeuecount"].map((id) => [id, h.document.createElement("div")]));
-  Object.assign(h.context, { $: (id) => elements[id], watchSideNotes() {} });
-  vm.runInContext(between("function renderSideNotes(", "// The queue is server-side"), h.context);
+  Object.assign(h.context, { $: (id) => elements[id], setInterval: () => 1, clearInterval() {} });
+  vm.runInContext(between("let sideNotesSeq = 0;", "// The queue is server-side"), h.context);
   h.context.renderSideNotes([{ from: "user", content: "steer left", ts: 1700000003 }, { from: "user", content: "legacy" }]);
   const first = elements.sidequeuelist.children[0];
   const time = first.querySelector(".message-time");
@@ -565,6 +565,7 @@ test("sealed answer rounds copy independently while the next round is still stre
 
 test("recovered partial answers do not expose a copy control", () => {
   const h = harness();
+  vm.runInContext(between("// BEGIN execution event dispatcher", "// END execution event dispatcher"), h.context);
   vm.runInContext(between("function recoveredProgressView(", "function handleReplayEvent("), h.context);
   const view = h.context.recoveredProgressView();
   view.delta("未完成的回答\n");
@@ -603,6 +604,7 @@ function replayHarness(options) {
     return render(text, previews);
   };
   h.context.decorateAndLoad = (node) => decorations.push(node);
+  vm.runInContext(between("// BEGIN execution event dispatcher", "// END execution event dispatcher"), h.context);
   vm.runInContext(between("function recoveredProgressView(", "function handleReplayEvent("), h.context);
   const view = h.context.recoveredProgressView();
   flushReplayPaintOn(view, h.context);

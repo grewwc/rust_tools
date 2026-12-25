@@ -819,6 +819,8 @@ test("a pending side note keeps re-checking the queue until it drains", () => {
       createElement: () => ({ className: "", textContent: "", title: "", appendChild() {} }),
     },
     $: (id) => nodes[id],
+    sessionId: "side-note-session",
+    executionBase: () => "",
     setInterval: (fn, ms) => { intervals.push({ fn, ms, cleared: false }); return intervals.length; },
     clearInterval: (id) => { if (intervals[id - 1]) intervals[id - 1].cleared = true; },
     refreshSideNotes: () => { context.refreshed = (context.refreshed || 0) + 1; },
@@ -1664,6 +1666,7 @@ test("a math slot cannot manufacture a link or inject markup into href", () => {
 
 function mountPaintFeed(context) {
   const liveEntry = {}, base = context.executionBase(), sid = context.sessionId;
+  context.traecliReply = null;
   context.owner = { base, sid, turn: context.executionState(sid, base).turn, liveEntry };
   context.updateExecutionModel({ kind: "live", entry: liveEntry }, sid, base);
   // The paint body updates thinking summaries; the harness evaluates only the

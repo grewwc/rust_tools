@@ -18,6 +18,7 @@ fn side_note(text: &str) -> Message {
             content: text.to_string(),
             ts: 42,
             target: None,
+            delivery_id: None,
         },
     ])
     .remove(0)

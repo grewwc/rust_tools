@@ -3,9 +3,10 @@
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
 use super::super::backend::{
-    Admission, Backend, BackendFuture, BackendId, BackendText, Continuation, ContinueContext,
-    Descriptor, Events, ExecutionIdentity, ModelContext, ModelDiscovery, Outcome, RunContext,
-    SideNoteMode, validate_external_skill_context,
+    Admission, Backend, BackendFuture, BackendId, BackendText, BackendUsageAccounting,
+    Continuation, ContinueContext, Descriptor, Events, ExecutionIdentity, ModelContext,
+    ModelDiscovery, Outcome, RunContext, SideNoteMode, UsageSettlement,
+    validate_external_skill_context,
 };
 use super::super::{backend_session, traecli as runner, traecli_models};
 
@@ -17,6 +18,8 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     supports_worker_model: true,
     supports_resume: true,
     supports_sandbox: true,
+    // Agent-team side notes are prepended from the task queue during
+    // backend_continue_from, outside the `traecli queue` flow.
     side_notes: SideNoteMode::DeferredContinuation,
     display_order: 1,
     use_order: 0,
@@ -40,10 +43,10 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
             "Model for backend 'traecli' (see `traecli models`); ignored otherwise. An explicit value overrides the /use session worker model, then TRAECLI_MODEL, ai.traecli.default_model, and built-in 'GPT-5.6-Sol' defaults.",
         ),
         continuation_schema: Some(
-            "Continue a previous traecli run: pass the earlier task's `task_id` to resume its traecli session, or a raw traecli session UUID. Only for backend 'traecli'; the referenced run must have completed.",
+            "Continue a previous traecli run by terminal task_id or traecli session UUID. Agent-team requires a recorded sandbox for the thread in the parent session. Start a fresh task for older threads without a sandbox record.",
         ),
         sandbox_schema: Some(
-            "Only for backend 'traecli'; rejected otherwise. Sandbox for a NEW traecli session: 'read-only' blocks writes and network; 'workspace-write' allows workspace writes (the default when `inherit` contains 'cwd'). Omit to derive it from `inherit`. Rejected with `backend_continue_from`, because a resumed session keeps its recorded sandbox.",
+            "Sandbox restriction for a new 'traecli' thread. 'read-only' blocks writes and network. 'workspace-write' allows workspace writes. Omit for host filesystem access in agent-team, or for the workspace-write/read-only default derived from inherit.cwd in ordinary mode. Ordinary continuations require a restricted sandbox. This field is incompatible with backend_continue_from.",
         ),
     },
 };
@@ -106,6 +109,14 @@ impl Backend for TraeCliBackend {
         traecli_models::traecli_model_names()
     }
 
+    fn usage_accounting(
+        &self,
+        settlement: UsageSettlement,
+        resume_session: Option<&str>,
+    ) -> Option<Box<dyn BackendUsageAccounting>> {
+        Some(Box::new(runner::TraeCliUsage::new(settlement, resume_session)))
+    }
+
     fn run<'a>(
         &'a self,
         context: RunContext,
@@ -138,6 +149,7 @@ impl Backend for TraeCliBackend {
                 cancel,
                 slot,
                 evidence_slot.clone(),
+                events.usage_account.clone(),
             )
             .await;
             let evidence = super::super::registry::lock_unpoisoned(&evidence_slot).clone();
@@ -190,7 +202,6 @@ fn execution_outcome(
             .num_turns
             .map(|turns| format!("traecli turns {turns}"))
             .unwrap_or_else(|| DESCRIPTOR.text.default_progress.to_string());
-        outcome.backend_session = final_body.session_id.or(outcome.backend_session);
     }
     outcome
 }
@@ -208,6 +219,7 @@ mod tests {
         let evidence = runner::TraeCliOutcome {
             result: "  final evidence\n".to_string(),
             is_error: true,
+            session_id: Some("unsaved-thread".to_string()),
             num_turns: Some(2),
             ..runner::TraeCliOutcome::default()
         };
@@ -218,6 +230,20 @@ mod tests {
         assert_eq!(outcome.validation_body, "  final evidence\n");
         assert_eq!(outcome.progress, "traecli turns 2");
         assert_eq!(outcome.backend_session.as_deref(), Some("streamed-session"));
+    }
+
+    #[test]
+    fn traecli_sandbox_record_failure_does_not_promote_a_parsed_thread() {
+        let evidence = runner::TraeCliOutcome {
+            session_id: Some("unsaved-thread".to_string()),
+            ..runner::TraeCliOutcome::default()
+        };
+        let outcome = execution_outcome(
+            Err("Could not save the TraeCLI thread sandbox record".to_string()),
+            Some(evidence),
+            &Events::default(),
+        );
+        assert!(outcome.backend_session.is_none());
     }
 
     #[test]
@@ -276,7 +302,11 @@ mod tests {
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"No new information; the report above stands unchanged."}}
 {"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":5}}"#;
         let final_body = runner::parse_stream_json_output(output).expect("outcome");
-        let outcome = execution_outcome(Ok(final_body), None, &Events::default());
+        let events = Events {
+            session_slot: Some(Arc::new(Mutex::new(Some("two-turn-session".to_string())))),
+            ..Events::default()
+        };
+        let outcome = execution_outcome(Ok(final_body), None, &events);
         assert_eq!(
             outcome.parent_payload,
             "[Subagent message 1/2]\nDISTINCTIVE_REPORT_MARKER: full verification report\n\n\

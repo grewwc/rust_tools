@@ -4,9 +4,9 @@ use crate::ai::{
     history::{
         Message, SessionTitle, SessionTitleOrigin, compact_session_history_at_boundary_with_app,
         compact_session_history_with_app, extract_first_sentence, is_low_quality_session_title,
-        is_question_session_title, is_runtime_synthetic_user_message, is_session_locator_only,
-        legacy_session_summary, normalize_generated_session_title, summarize_first_prompt,
-        value_to_string,
+        is_proxy_transcript_message, is_question_session_title, is_runtime_synthetic_user_message,
+        is_session_locator_only, legacy_session_summary, normalize_generated_session_title,
+        summarize_first_prompt, value_to_string,
     },
     types::App,
 };
@@ -691,9 +691,15 @@ fn session_title_messages(
     mut persisted_messages: Vec<Message>,
     pending_user_input: Option<&str>,
 ) -> Vec<Message> {
+    persisted_messages.retain(|message| !is_proxy_transcript_message(message));
     let Some(user_input) = pending_user_input
         .map(str::trim)
         .filter(|input| !input.is_empty())
+        .filter(|input| {
+            !persisted_messages.last().is_some_and(|message| {
+                message.role == "user" && value_to_string(&message.content).trim() == *input
+            })
+        })
     else {
         return persisted_messages;
     };
@@ -728,6 +734,7 @@ fn has_session_title_source(messages: &[Message]) -> bool {
             // Synthetic handoffs carry derived evidence rather than new user intent,
             // so they must not seed title generation.
             || is_runtime_synthetic_user_message(message)
+            || is_proxy_transcript_message(message)
         {
             return false;
         }
@@ -1303,16 +1310,7 @@ where
             }
             Err(_) => return None,
         };
-        // Avoid appending a pending prompt when it already matches the stored tail.
-        let pending = pending_user_input
-            .map(str::trim)
-            .filter(|input| !input.is_empty())
-            .filter(|input| {
-                !messages.last().is_some_and(|m| {
-                    m.role == "user" && value_to_string(&m.content).trim() == *input
-                })
-            });
-        Some(session_title_messages(messages, pending))
+        Some(session_title_messages(messages, pending_user_input))
     }) else {
         return false;
     };
@@ -2748,6 +2746,60 @@ mod tests {
             assert_eq!(title.origin, origin);
         }
         let _ = std::fs::remove_dir_all(history_file.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn serve_proxy_legacy_title_uses_first_native_message() {
+        use crate::ai::history::{append_history_messages, proxy_transcript_message};
+
+        let root = std::env::temp_dir().join(format!("proxy-title-{}", uuid::Uuid::new_v4()));
+        let history_file = root.join("history.sqlite");
+        let store = session_title_store(&history_file);
+        let id = "proxy-title";
+        let path = store.session_history_file(id);
+        append_history_messages(
+            &path,
+            &[
+                proxy_transcript_message("user", "Private relay request".into()),
+                proxy_transcript_message("assistant", "Private relay answer".into()),
+            ],
+        )
+        .unwrap();
+        let seed = SessionTitleSeed::Legacy(None);
+        assert!(
+            !generate_session_title_outside_turn_with_request(
+                &history_file,
+                id,
+                &seed,
+                |_| -> std::future::Ready<Option<String>> {
+                    panic!("proxy-only transcript seeded a title")
+                },
+            )
+            .await
+        );
+
+        append_history_messages(
+            &path,
+            &[title_dialogue_message("user", "Repair the login redirect.")],
+        )
+        .unwrap();
+        assert!(
+            generate_session_title_outside_turn_with_request(
+                &history_file,
+                id,
+                &seed,
+                |messages| {
+                    assert_eq!(messages.len(), 1);
+                    assert_eq!(messages[0].content, "Repair the login redirect.");
+                    std::future::ready(Some("Repair login redirect".into()))
+                },
+            )
+            .await
+        );
+        let title = store.read_session_title_with_origin(id).unwrap().unwrap();
+        assert_eq!(title.text, "Repair login redirect");
+        assert_eq!(title.origin, SessionTitleOrigin::Model);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

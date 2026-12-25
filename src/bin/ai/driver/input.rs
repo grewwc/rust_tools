@@ -100,7 +100,24 @@ fn clear_nonblocking_if_tty(fd: libc::c_int) {
     }
 }
 
-pub(crate) fn next_question(app: &mut App) -> Result<Option<QuestionContext>, Box<dyn Error>> {
+pub(super) enum Submission {
+    Question(QuestionContext),
+    Proxy(String),
+}
+
+pub(super) fn prepare_submission(
+    app: &mut App,
+    input: String,
+    allow_proxy: bool,
+) -> Result<Submission, Box<dyn Error>> {
+    if allow_proxy && app.proxy_mode.is_some() && super::proxy::should_relay(&input) {
+        // Relay the original text before native references or skills are resolved.
+        return Ok(Submission::Proxy(input));
+    }
+    Ok(Submission::Question(finalize_question(app, input, 0)?))
+}
+
+pub(super) fn next_question(app: &mut App) -> Result<Option<Submission>, Box<dyn Error>> {
     if !app.cli.args.is_empty() {
         let base_question = app.cli.args.join(" ");
         app.cli.args.clear();
@@ -108,8 +125,7 @@ pub(crate) fn next_question(app: &mut App) -> Result<Option<QuestionContext>, Bo
             crate::ai::driver::signal::request_shutdown(app.shutdown.as_ref());
             return Ok(None);
         }
-        let ctx = finalize_question(app, base_question, 0)?;
-        return Ok(Some(ctx));
+        return prepare_submission(app, base_question, false).map(Some);
     }
 
     // Serve-spawned turn children consume their prompt from the CLI args and
@@ -127,17 +143,20 @@ pub(crate) fn next_question(app: &mut App) -> Result<Option<QuestionContext>, Bo
     }
 
     let ctx = loop {
+        super::proxy::exit_if_backend_changed(app);
         match prompt_user(app) {
             Ok(v) => {
                 app.ignore_next_prompt_interrupt = false;
                 let Some(input) = v else {
                     break None;
                 };
-                if handle_local_command(app, &input)? {
+                if super::proxy::try_handle_command(app, &input)?
+                    || handle_local_command(app, &input)?
+                {
                     continue;
                 }
-                match finalize_question(app, input.clone(), 0) {
-                    Ok(ctx) => break Some(ctx),
+                match prepare_submission(app, input.clone(), true) {
+                    Ok(submission) => break Some(submission),
                     Err(err) => {
                         if let Some(editor) = app.prompt_editor.as_mut() {
                             editor.set_prefill(input);
@@ -2053,6 +2072,7 @@ mod tests {
             last_known_prompt_tokens: None,
             last_known_cached_prompt_tokens: None,
             goal_mode: None,
+            proxy_mode: None,
             last_turn_had_tool_calls: false,
             last_turn_interrupted: false,
             prune_marks: Default::default(),
@@ -3888,9 +3908,10 @@ mod tests {
         app.config.history_file = std::env::temp_dir().join("serve-guard-history.sqlite");
         let result = super::next_question(&mut app);
         crate::ai::background::set_serve_child_for_test(false);
-        let ctx = result
-            .expect("serve child first question")
-            .expect("question");
+        let Some(super::Submission::Question(ctx)) = result.expect("serve child first question")
+        else {
+            panic!("expected a question from CLI args");
+        };
         assert_eq!(ctx.question, "hello");
     }
 
@@ -4055,17 +4076,29 @@ fn prompt_user(app: &mut App) -> io::Result<Option<String>> {
     crate::ai::prompt::completion::CommandCompleter::set_reply_candidates(
         history::reply_reference::recent_previews(&active_history_path(app)).unwrap_or_default(),
     );
-    let model_label = crate::ai::models::model_display_label(&app.current_model);
-    let reasoning_effort_label =
-        crate::ai::request::reasoning_effort_display_label(app, &app.current_model);
-    let backend = app.session_default_subagent_backend;
-    let backend_label = if backend.resolve().execution_mode()
-        == crate::ai::tools::task_tools::ExecutionMode::External
-    {
-        format!("sub:{}", backend.as_str())
-    } else {
-        String::new()
-    };
+    let (model_label, agent_label, reasoning_effort_label, backend_label) =
+        if app.proxy_mode.is_some() {
+            let (model, effort) = super::proxy::identity(app)
+                .map(|identity| (identity.model, identity.reasoning_effort.unwrap_or_default()))
+                .unwrap_or_else(|| ("TraeCLI".to_string(), String::new()));
+            (model, "", effort, "proxy".to_string())
+        } else {
+            let backend = app.session_default_subagent_backend;
+            let backend_label = if backend.resolve().execution_mode()
+                == crate::ai::tools::task_tools::ExecutionMode::External
+            {
+                format!("sub:{}", backend.as_str())
+            } else {
+                String::new()
+            };
+            (
+                crate::ai::models::model_display_label(&app.current_model),
+                app.current_agent.as_str(),
+                crate::ai::request::reasoning_effort_display_label(app, &app.current_model)
+                    .to_string(),
+                backend_label,
+            )
+        };
     if let Some(editor) = app.prompt_editor.as_mut() {
         let checkpoint_store = crate::ai::history::CheckpointStore::new(
             app.config.history_file.as_path(),
@@ -4074,7 +4107,7 @@ fn prompt_user(app: &mut App) -> io::Result<Option<String>> {
         super::commands::publish_checkpoint_names(&checkpoint_store);
         crate::ai::prompt::completion::CommandCompleter::set_current_model_hint(&app.current_model);
         editor.set_current_model_label(&model_label);
-        editor.set_current_agent_label(&app.current_agent);
+        editor.set_current_agent_label(agent_label);
         editor.set_current_reasoning_effort_label(reasoning_effort_label);
         editor.set_current_backend_label(backend_label);
         editor.set_session_id(app.session_id.clone());

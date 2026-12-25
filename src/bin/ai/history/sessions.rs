@@ -12,6 +12,8 @@ use rust_tools::commonw::FastMap;
 use rust_tools::cw::SkipMap;
 use serde_json::json;
 
+use crate::ai::tools::task_tools::BackendId;
+
 use super::{
     blob::{delete_assets_dir, delete_history_artifacts},
     checkpoint::CheckpointStore,
@@ -22,11 +24,12 @@ use super::{
         message_count_sqlite_read_only, read_all_messages_sqlite, read_first_user_prompt_sqlite,
         read_last_source_model_sqlite, read_session_archived_sqlite, read_session_cwd_sqlite,
         read_session_list_metadata_sqlite, read_session_mark_message_sqlite,
-        read_session_marked_sqlite, read_session_serve_config_sqlite,
+        read_session_marked_sqlite, read_session_serve_config_sqlite, read_session_serve_proxy_sqlite,
         read_session_title_origin_sqlite, read_session_title_sqlite,
         remap_session_asset_paths_sqlite, remove_session_write_root_sqlite,
         with_session_state_lock, write_session_archived_sqlite, write_session_cwd_sqlite,
-        write_session_mark_sqlite, write_session_serve_config_sqlite, write_session_title_sqlite,
+        write_session_mark_sqlite, write_session_serve_config_sqlite, write_session_serve_proxy_sqlite,
+        write_session_title_sqlite,
     },
     types::{Message, StoredMessage},
 };
@@ -228,6 +231,37 @@ pub(in crate::ai) struct SessionServeConfig {
     pub additional_write_roots: Vec<PathBuf>,
     /// Read-time diagnostics are not persisted as session configuration.
     pub additional_write_root_warnings: Vec<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(in crate::ai) struct SessionServeProxy {
+    pub session_id: String,
+    pub cwd: PathBuf,
+    pub thread_id: Option<String>,
+    /// Sandbox passed when starting the saved TraeCLI thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_sandbox: Option<String>,
+    #[serde(default)]
+    pub target: SessionProxyTarget,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "effort_source", rename_all = "snake_case")]
+pub(in crate::ai) enum SessionProxyTarget {
+    #[default]
+    Subagent,
+    Global { backend: String, model: String },
+}
+
+impl SessionProxyTarget {
+    /// Resolve a backend with a direct proxy runner.
+    pub(in crate::ai) fn backend(&self, session_backend: BackendId) -> Option<BackendId> {
+        let backend = match self {
+            Self::Subagent => session_backend,
+            Self::Global { backend, .. } => BackendId::canonical_stored(Some(backend))?,
+        };
+        (backend == BackendId::TRAECLI).then_some(backend)
+    }
 }
 
 impl SessionStore {
@@ -1329,6 +1363,32 @@ impl SessionStore {
     ) -> io::Result<()> {
         Self::validate_session_id(session_id)?;
         write_session_serve_config_sqlite(&self.session_history_file(session_id), config)
+    }
+
+    pub(in crate::ai) fn read_session_serve_proxy(
+        &self,
+        session_id: &str,
+    ) -> io::Result<Option<SessionServeProxy>> {
+        Self::validate_session_id(session_id)?;
+        let path = self.session_history_file(session_id);
+        if !path.exists() {
+            return Ok(None);
+        }
+        // A copied database must not continue the external thread of its source session.
+        Ok(read_session_serve_proxy_sqlite(&path)?.filter(|proxy| proxy.session_id == session_id))
+    }
+
+    pub(in crate::ai) fn write_session_serve_proxy(
+        &self,
+        session_id: &str,
+        proxy: Option<&SessionServeProxy>,
+    ) -> io::Result<()> {
+        Self::validate_session_id(session_id)?;
+        let path = self.session_history_file(session_id);
+        if proxy.is_none() && !path.exists() {
+            return Ok(());
+        }
+        write_session_serve_proxy_sqlite(&path, proxy)
     }
 
     /// Read the directory a terminal session last ran in. Missing sessions and

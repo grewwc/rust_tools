@@ -18,6 +18,7 @@ const commands = [
   { name: "skills", usage: "[name]...", description: "Select skills" },
   { name: "agent", usage: "[name]", description: "Select agent" },
   { name: "use", usage: "[backend] [model]", description: "Select backend" },
+  { name: "proxy", usage: "[off | traecli <model>]", description: "Enter or exit direct TraeCLI mode" },
   { name: "cd", usage: "[dir]", description: "Change directory" },
   { name: "git", usage: "[commit|checkout|branch|help]", description: "Git checkpoints" },
   { name: "help", usage: "[commands|shortcuts]", description: "Help" },
@@ -348,6 +349,26 @@ test("use completes registered backends and remote worker models", async () => {
   assert.equal(h.prompt.value, "/use traecli worker-one ");
   h.key("Tab"); assert.equal(h.prompt.value, "/use traecli worker-two ");
   assert.equal(h.calls.filter(([url]) => url === "/subagent-models").length, 1);
+});
+test("desktop and mobile proxy menus complete off, TraeCLI, and its remote models", async () => {
+  for (const width of [701, 390]) {
+    const h = await ready({ width });
+    h.type("/prox");
+    h.elements.cmdoptions.children[0].onclick();
+    assert.equal(h.prompt.value, "/proxy ");
+    h.type("/proxy ");
+    assert.deepEqual(candidates(h), ["off", "traecli"]);
+    h.elements.cmdoptions.children[1].onclick();
+    assert.equal(h.prompt.value, "/proxy traecli ");
+    h.type("/proxy traecli worker-t"); await settle();
+    assert.deepEqual(candidates(h), ["worker-two"]);
+    h.elements.cmdoptions.children[0].onclick();
+    assert.equal(h.prompt.value, "/proxy traecli worker-two ");
+    assert.equal(h.calls.filter(([url]) => url === "/subagent-models").length, 1);
+    h.type(":proxy o");
+    h.elements.cmdoptions.children[0].onclick();
+    assert.equal(h.prompt.value, ":proxy off ");
+  }
 });
 test("use traecli model parameters fuzzy-match a middle substring", async () => {
   const h = await ready({ respond: () => ({ models: ["beam-free-opencode", "model-two"] }) });

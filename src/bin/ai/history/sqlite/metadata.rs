@@ -1,15 +1,18 @@
 use std::{
     io,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use rusqlite::{Connection, OptionalExtension};
 
 use super::super::compress::value_to_string;
-use super::super::sessions::SessionServeConfig;
+use super::super::sessions::{SessionServeConfig, SessionServeProxy};
 use super::super::sessions::is_preserved_content_message;
-use super::connection::{open_history_db, open_history_db_read_only};
-use aios_kernel::flock::with_session_state_lock;
+use super::connection::{
+    open_history_db, open_history_db_read_only, open_history_db_with_busy_timeout,
+};
+use aios_kernel::flock::{with_session_state_lock, with_session_state_lock_until};
 use super::migrations::init_history_schema;
 use super::revision::{
     bump_history_revision_without_activity, read_i64_meta_from_conn, touch_session_activity,
@@ -22,6 +25,11 @@ use super::{
     SESSION_SUBAGENT_BACKEND_META_KEY, SESSION_SUBAGENT_KERNEL_MODEL_META_KEY,
     SESSION_SUBAGENT_MODEL_META_KEY, SESSION_WRITE_ROOTS_META_KEY,
 };
+
+const SESSION_SERVE_PROXY_META_KEY: &str = "session_serve_proxy";
+const TEAM_TRAECLI_SANDBOX_META_PREFIX: &str = "agent_team_traecli_sandbox:";
+const TASK_TRAECLI_SANDBOX_META_PREFIX: &str = "task_traecli_sandbox:";
+const TRAECLI_SANDBOX_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(in crate::ai) fn read_first_user_prompt_sqlite(path: &Path) -> io::Result<Option<String>> {
     let conn = open_history_db(path)?;
@@ -238,6 +246,117 @@ pub(in crate::ai) fn write_session_archived_sqlite(path: &Path, archived: bool) 
         .map_err(|e| io::Error::other(e.to_string()))?;
         touch_session_activity(&tx)?;
         tx.commit().map_err(|e| io::Error::other(e.to_string()))
+    })
+}
+
+pub(in crate::ai) fn read_session_serve_proxy_sqlite(
+    path: &Path,
+) -> io::Result<Option<SessionServeProxy>> {
+    read_serve_proxy(&open_history_db_read_only(path)?)
+}
+
+fn read_serve_proxy(conn: &Connection) -> io::Result<Option<SessionServeProxy>> {
+    read_meta_optional(conn, SESSION_SERVE_PROXY_META_KEY)
+        .map(|value| serde_json::from_str(&value).map_err(io::Error::other))
+        .transpose()
+}
+
+fn delete_serve_proxy(conn: &Connection) -> io::Result<()> {
+    conn.execute("DELETE FROM meta WHERE key=?1", [SESSION_SERVE_PROXY_META_KEY])
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+pub(super) fn clear_serve_proxy_thread(conn: &Connection) -> io::Result<()> {
+    conn.execute(
+        "UPDATE meta SET value = json_remove(value, '$.thread_id', '$.thread_sandbox') WHERE key=?1",
+        [SESSION_SERVE_PROXY_META_KEY],
+    )
+    .map(|_| ())
+    .map_err(io::Error::other)
+}
+
+pub(in crate::ai) fn write_session_serve_proxy_sqlite(
+    path: &Path,
+    proxy: Option<&SessionServeProxy>,
+) -> io::Result<()> {
+    let value = proxy.map(serde_json::to_string).transpose().map_err(io::Error::other)?;
+    with_session_state_lock(path, || {
+        let conn = open_history_db(path)?;
+        init_history_schema(&conn)?;
+        let Some(value) = value else {
+            return delete_serve_proxy(&conn);
+        };
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+            rusqlite::params![SESSION_SERVE_PROXY_META_KEY, value],
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
+    })
+}
+
+pub(in crate::ai) fn read_traecli_task_sandbox(
+    path: &Path,
+    thread_id: &str,
+    team_only: bool,
+) -> io::Result<Option<String>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let id = thread_id.to_ascii_lowercase();
+    let conn = open_history_db_read_only(path)?;
+    // The team key takes precedence even in ordinary mode. Case-insensitive
+    // lookup also covers older team records written with mixed-case UUIDs.
+    for prefix in [
+        TEAM_TRAECLI_SANDBOX_META_PREFIX,
+        TASK_TRAECLI_SANDBOX_META_PREFIX,
+    ] {
+        let key = format!("{prefix}{id}");
+        let value = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key=?1 COLLATE NOCASE ORDER BY key=?1 DESC LIMIT 1",
+                [&key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(io::Error::other)?;
+        if value.is_some() || team_only {
+            return Ok(value);
+        }
+    }
+    Ok(None)
+}
+
+pub(in crate::ai) fn write_traecli_task_sandbox(
+    path: &Path,
+    thread_id: &str,
+    sandbox: &str,
+    team: bool,
+) -> io::Result<()> {
+    let prefix = if team {
+        TEAM_TRAECLI_SANDBOX_META_PREFIX
+    } else {
+        TASK_TRAECLI_SANDBOX_META_PREFIX
+    };
+    let key = format!("{prefix}{}", thread_id.to_ascii_lowercase());
+    let deadline = Instant::now() + TRAECLI_SANDBOX_RECORD_TIMEOUT;
+    let remaining = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "sandbox record write timed out"))
+    };
+    with_session_state_lock_until(path, deadline, || {
+        let conn = open_history_db_with_busy_timeout(path, remaining()?)?;
+        conn.busy_timeout(remaining()?).map_err(io::Error::other)?;
+        init_history_schema(&conn)?;
+        conn.busy_timeout(remaining()?).map_err(io::Error::other)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+            rusqlite::params![key, sandbox],
+        )
+        .map(|_| ())
+        .map_err(io::Error::other)
     })
 }
 
@@ -465,6 +584,14 @@ pub(in crate::ai) fn write_session_serve_config_sqlite(
                         .map_err(|e| io::Error::other(e.to_string()))?;
                 }
             }
+        }
+        let subagent_backend =
+            crate::ai::driver::commands::use_backend::effective_subagent_backend(config);
+        if subagent_backend != crate::ai::tools::task_tools::BackendId::TRAECLI
+            && read_serve_proxy(&tx)?
+                .is_some_and(|proxy| proxy.target.backend(subagent_backend).is_none())
+        {
+            delete_serve_proxy(&tx)?;
         }
         touch_session_activity(&tx)?;
         tx.commit().map_err(|e| io::Error::other(e.to_string()))

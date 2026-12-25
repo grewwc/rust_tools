@@ -271,6 +271,31 @@ fn llm_account_charges_cost_and_updates_rusage() {
 }
 
 #[test]
+fn llm_account_reported_charges_only_known_counts_to_the_supplied_pid() {
+    use crate::primitives::{LlmOps, LlmReportedTokens, RlimitOps};
+    let mut os = LocalOS::new();
+    let owner = os.begin_foreground("proxy".into(), String::new(), 10, 0, None);
+    let other = os.begin_foreground("other".into(), String::new(), 10, 0, None);
+    let tokens = LlmReportedTokens {
+        prompt_tokens: Some(25),
+        cached_prompt_tokens: Some(0),
+        ..LlmReportedTokens::default()
+    };
+    let _ = os.llm_account_reported(owner, "worker".into(), tokens);
+    assert_eq!(os.rusage_get(owner).unwrap().tokens_in, 25);
+    assert_eq!(os.rusage_get(other).unwrap().tokens_in, 0);
+    let rows = os.llm_usage_drain_since(0);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].pid, owner);
+    assert_eq!(rows[0].model, "worker");
+    assert_eq!(rows[0].total_tokens, 25);
+    assert_eq!(
+        rows[0].unreported_token_fields,
+        LlmReportedTokens::COMPLETION_UNREPORTED | LlmReportedTokens::REASONING_UNREPORTED
+    );
+}
+
+#[test]
 fn llm_account_with_unknown_model_is_free_but_still_charges_tokens() {
     use crate::primitives::RlimitOps;
     use crate::primitives::{LlmOps, LlmUsageReport};

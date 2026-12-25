@@ -1191,12 +1191,13 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The live composer editor adds shared and phone styles, and sent user bubbles
 // retain their skill chips in the shared surface. Static SVG chrome, tokenized
 // menu elevation, and the more open shared prose rhythm are pinned as well.
+// TraeCLI activity uses the execution card gutters and a visible summary focus.
+// The proxy status takes the phone summary's place and wraps beside the mode button.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    // Phone user bubbles now share the light --surface-2 card with the accent left rule.
-    "7d72e7baf0c5809ff9da16fc8384666d548fd7621439feb24a3eb5d545df4d3d",
+    "cf47c4a61b87767aa6cf897ef9eb99fe525f3404b3174ec7407a5ec18bd44ea1",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1206,7 +1207,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "7d72e7baf0c5809ff9da16fc8384666d548fd7621439feb24a3eb5d545df4d3d",
+    "cf47c4a61b87767aa6cf897ef9eb99fe525f3404b3174ec7407a5ec18bd44ea1",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1512,8 +1513,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    // Includes the phone user card surface, blockquote foreground and warm side-note metadata color.
-    "651ccd27dd881d8dd3e0dd01e3db1941576a64aa9e6cd1760324609e5e5d95d5",
+    // Includes the phone user card, warm side-note metadata, TraeCLI activity and the proxy footer.
+    "5d2bc9c018002351e16bc6409755e3a7b34d2c73a7118ff793737828e9f718c5",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

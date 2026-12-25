@@ -371,8 +371,8 @@ pub(crate) struct OsTaskGoal {
     /// recursive fan-out.
     #[serde(default)]
     pub(crate) spawn_depth: usize,
-    /// Parent-facing evidence policy captured before the child removes mode skills.
-    /// Old task goals retain the full evidence format.
+    /// Parent mode for evidence formatting and execution permissions, captured
+    /// before the child removes mode skills. Defaults to ordinary task mode.
     #[serde(default)]
     pub(crate) parent_agent_team_mode: bool,
     /// Optional JSON Schema for the subagent's final response; stays compatible with old task
@@ -406,8 +406,7 @@ pub(crate) struct OsTaskGoal {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) image_files: Vec<String>,
     /// Explicit sandbox for a fresh external-backend session, in the backend's
-    /// own wire spelling. Old payloads without this field decode to `None` and
-    /// keep the backend's `inherit`-derived sandbox.
+    /// own wire spelling. Omitted values use the recorded mode's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) backend_sandbox: Option<String>,
 }

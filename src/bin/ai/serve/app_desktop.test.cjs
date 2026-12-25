@@ -107,6 +107,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
       removeAttribute(key) { delete el.attrs[key]; },
       getAttribute(key) { return el.attrs[key] ?? null; },
       appendChild(child) { child.remove(); child.parentNode = el; el.children.push(child); return child; },
+      prepend(child) { el.insertBefore(child, el.children[0] || null); },
       insertBefore(child, before) {
         if (child === before) return child;
         child.remove();
@@ -1147,8 +1148,9 @@ for (const width of [390, 700]) test("phone Markdown answer cards gain no CSS ov
   assert.equal(responsiveRule(".msg.asst", true).background, "var(--panel)");
 });
 
-function sessionFoldHarness(width) {
+function sessionFoldHarness(width, savedFolds) {
   const h = harness({ phone: width <= 700 }), pendingToggles = new Set(), historyLoads = [];
+  if (savedFolds) h.stored.set("serve.foldopen", savedFolds);
   const createElement = h.document.createElement;
   h.document.createElement = (tag) => {
     const el = createElement(tag);
@@ -1291,6 +1293,59 @@ test("desktop light keeps the same composer order as dark and eye-care while pre
   }
 });
 
+test("proxy status shares the footer row and wraps without taking the mode button's space", () => {
+  assert.equal(shellPathTo("proxybadge").at(-2).id, "ovrsummaryline");
+  const activeRow = "#ovrsummaryline:has(> #proxybadge:not([hidden]))";
+  const activeModel = "#ovrwrap:has(> #ovrsummaryline > #proxybadge:not([hidden])) #modelpickfield";
+  const narrowCss = css.slice(css.indexOf("@media (min-width:701px) and (max-width:1100px)"), phoneStart);
+  const badge = cssRule(baseCss, "#proxybadge:not([hidden])");
+  assert.equal(badge.display, "flex");
+  assert.equal(badge["align-items"], "baseline", "the dot stays by the first line when the label wraps");
+  assert.equal(badge["min-inline-size"], "0");
+  assert.equal(badge["white-space"], "normal");
+  assert.equal(badge["overflow-wrap"], "anywhere");
+  assert.equal(badge.color, "var(--acc-soft-2)");
+  assert.equal(badge["font-size"], "12px");
+  assert.equal(badge["font-weight"], "600");
+  for (const property of ["border", "background", "text-overflow", "grid-row"]) {
+    assert.equal(badge[property], undefined);
+  }
+  const dot = cssRule(baseCss, "#proxybadge::before");
+  assert.equal(dot["inline-size"], "5px");
+  assert.equal(dot["block-size"], "5px");
+  assert.equal(dot["border-radius"], "50%");
+  assert.equal(dot.background, "var(--acc)");
+  const controls = cssRule(baseCss, "#ovrsummaryline #teamcontrols");
+  assert.equal(controls.flex, "0 0 auto");
+  assert.equal(controls["margin-left"], "auto");
+
+  for (const width of [390, 701, 1024, 1100, 1101, 1440]) {
+    const phone = width <= 700, narrow = !phone && width <= 1100;
+    const responsive = phone ? phoneCss : desktopCss + (narrow ? narrowCss : "");
+    const rule = (selector) => cssRule(responsive, selector);
+    const row = rule("#ovrwrap > summary");
+    assert.equal(row.display, "flex", `footer row at ${width}px`);
+    assert.equal(rule(activeRow + " > #ovrsummary").display, phone ? "none" : undefined,
+      `proxy replaces the phone settings text at ${width}px`);
+    if (phone) {
+      assert.equal(rule("#ovrsummary").display, undefined, "hiding the badge restores the summary");
+      assert.equal(rule("#teamtrigger")["min-height"], "44px");
+      const mode = rule(activeRow + " #teamtrigger");
+      assert.equal(mode["padding-inline"], "8px");
+      assert.equal(mode.gap, "4px");
+    } else {
+      assert.equal(row["grid-column"], narrow ? "3" : "2");
+      assert.equal(rule(activeRow)["grid-column"], narrow ? "2 / -1" : undefined);
+      assert.equal(rule("#modelpickfield")["grid-column"], narrow ? "1 / 3" : undefined);
+      assert.equal(rule(activeModel)["grid-column"], narrow ? "1" : undefined);
+      assert.equal(rule("#ovrwrap")["grid-template-columns"],
+        narrow ? "repeat(3,minmax(0,1fr))" : "minmax(0,1fr) fit-content(40%)");
+    }
+    assert.equal(rule("#composer")["grid-template-areas"], '"image prompt send"');
+    assert.equal(rule("#composer.side-note-ready")["grid-template-areas"], '"image prompt sidenote send"');
+  }
+});
+
 test("phone chrome and card spacing stay compact with readable text and full touch targets", () => {
   assert.equal(cssRule(phoneCss, "header").padding, "4px 8px");
   assert.equal(cssRule(phoneCss, "header")["padding-top"], "calc(4px + env(safe-area-inset-top))");
@@ -1331,6 +1386,92 @@ test("phone chrome and card spacing stay compact with readable text and full tou
 });
 
 for (const width of [390, 1280]) {
+  test(`TraeCLI activity uses a native disclosure and retains focus as rows arrive at ${width}px`, async () => {
+    const h = sessionFoldHarness(width), root = h.elements.msgs;
+    vm.runInContext(between("const esc =", "\n"), h.context);
+    const makeTurn = () => {
+      const parent = h.document.createElement("div"), status = h.document.createElement("div");
+      parent.className = "turn";
+      root.appendChild(parent);
+      parent.appendChild(status);
+      return { parent, status };
+    };
+    const { parent, status } = makeTurn();
+    const emit = (text) => h.context.appendCommandOutput(parent, status, text);
+    const line = "[traecli] command: Read";
+    emit(line);
+
+    const group = parent.querySelector(".traecli-activity-group");
+    const details = group.querySelector("details"), summary = details.querySelector("summary");
+    const items = details.querySelector(".traecli-activity-items");
+    assert.equal(details.children[0], summary, "the native summary is the first child");
+    assert.equal(details.open, false);
+    assert.equal(summary.textContent, "TraeCLI activity · 1");
+    assert.equal(responsiveRule(".traecli-activity-group > details > .traecli-activity-items", width <= 700).padding,
+      width <= 700 ? "8px" : "16px");
+
+    summary.focus();
+    await h.activateSummary(details, width <= 700 ? 1 : 0);
+    h.flushToggles();
+    assert.equal(details.open, true);
+    root.scrollTop = 137;
+    emit("[traecli] tool Search: <b>literal</b>");
+    assert.equal(parent.querySelector(".traecli-activity-group"), group);
+    assert.equal(details.open, true);
+    assert.equal(h.document.activeElement, summary);
+    assert.equal(root.scrollTop, 137);
+    assert.equal(summary.textContent, "TraeCLI activity · 2");
+    assert.equal(items.children[1].innerHTML, "[traecli] tool Search: &lt;b&gt;literal&lt;/b&gt;");
+
+    const replay = makeTurn();
+    h.context.appendCommandOutput(replay.parent, replay.status, line);
+    const replayDetails = replay.parent.querySelector("details");
+    assert.equal(replayDetails.dataset.foldKey, details.dataset.foldKey);
+    assert.equal(replayDetails.open, true, "rebuilding the same run restores its expansion");
+    await h.activateSummary(replayDetails, width <= 700 ? 1 : 0);
+    h.flushToggles();
+    assert.equal(replayDetails.open, false);
+    const rebuilt = makeTurn();
+    h.context.appendCommandOutput(rebuilt.parent, rebuilt.status, line);
+    assert.equal(rebuilt.parent.querySelector("details").open, false, "the collapse is remembered on rebuild");
+  });
+
+  test(`stored TraeCLI activity renders and restores its disclosure across reload at ${width}px`, async () => {
+    const failure = "[traecli] Failed — command: sample";
+    const messages = [
+      { role: "assistant", message_id: 50, content: "saved reply",
+        proxy_activity: ["[traecli] command started", "[traecli] tool Search: <b>literal</b>", failure] },
+      { role: "user", message_id: 51, content: "follow-up", proxy_side_note_from: "user" },
+      { role: "assistant", message_id: 52, content: "", proxy_activity: ["[traecli] command started"] },
+    ];
+    const mount = async (saved) => {
+      const h = sessionFoldHarness(width, saved);
+      vm.runInContext(between("const esc =", "\n"), h.context);
+      await h.context.loadHistory({ messages, histTotal: 3, showAll: true });
+      const groups = h.elements.msgs.querySelectorAll(".traecli-activity-group");
+      assert.deepEqual(groups.map((group) => group.parentNode._historyAssistant.messageId), [50, 52]);
+      assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent),
+        ["TraeCLI activity · 2", "TraeCLI activity · 1"]);
+      const first = groups[0].querySelector("details"), second = groups[1].querySelector("details");
+      assert.equal(groups[0].querySelector(".traecli-activity-items").children[1].innerHTML,
+        "[traecli] tool Search: &lt;b&gt;literal&lt;/b&gt;");
+      assert.equal(groups[0].nextElementSibling.innerHTML, failure);
+      assert.equal(h.elements.msgs.querySelectorAll(".md").filter((node) => node.classList.contains("asst")).length,
+        1, "activity-only reply has no empty bubble");
+      return { h, first, second };
+    };
+    const active = await mount();
+    assert.equal(active.first.open, false);
+    await active.h.activateSummary(active.first);
+    active.h.flushToggles();
+    const reloaded = await mount(active.h.stored.get("serve.foldopen"));
+    assert.equal(reloaded.first.open, true);
+    assert.equal(reloaded.second.open, false);
+    await reloaded.h.activateSummary(reloaded.first);
+    reloaded.h.flushToggles();
+    assert.equal((await mount(reloaded.h.stored.get("serve.foldopen"))).first.open, false);
+  });
+
   for (const stored of [false, true]) test(`completed execution groups collapse only on blank double clicks (${stored ? "history" : "live"}) at ${width}px`, async () => {
     const h = sessionFoldHarness(width), parent = h.document.createElement("div");
     parent.className = "turn"; h.elements.msgs.appendChild(parent);
@@ -1946,6 +2087,11 @@ function sessionScrollHarness(width, withTasks, globalPointerEvents = false) {
     ...h, root, histories, flushFrame, flushScroll,
     pendingFrames: () => frames.size,
     pendingFrameCallback: () => [...frames.values()][0],
+    dropPendingFrame() {
+      const [id, callback] = [...frames][0] || [];
+      if (id !== undefined) frames.delete(id);
+      return callback;
+    },
     fireLifecycle(type) { for (const listener of lifecycleListeners.get(type) || []) listener(); },
     userScrollUp(value) {
       h.dispatch(root, "wheel", { deltaY: -1 });
@@ -2085,7 +2231,8 @@ for (const width of [390, 700, 701, 1280]) {
     await h.selectHistory("target-session");
     h.dispatch(h.root, "wheel", { deltaY: -1 });
     h.flushFrame();
-    assert.equal(h.root.scrollTop, 0, "fresh upward reader intent still cancels the pending follow");
+    h.advance(100);
+    assert.equal(h.root.scrollTop, 0, "fresh upward reader intent cancels the frame and its timed fallback");
   });
   test("session-switch scroll cancels the outgoing desktop follow frame at " + width + "px", async () => {
     const h = sessionScrollHarness(width, true);
@@ -2101,9 +2248,52 @@ for (const width of [390, 700, 701, 1280]) {
     assert.equal(h.root.scrollTop, h.root.scrollHeight - h.root.clientHeight);
     assert.equal(h.pendingFrames(), 0, "no follow frame remains after the landing");
   });
+  test("session-switch scroll repairs a dropped landing frame at " + width + "px", async () => {
+    const h = sessionScrollHarness(width, true);
+    await h.openHistory();
+    await h.selectHistory("target-session");
+    assert.equal(h.pendingFrames(), 1);
+    h.dropPendingFrame();
+    assert.ok(h.root.scrollTop < h.root.scrollHeight - h.root.clientHeight,
+      "the reproduction drops the only callback that would open the live edge");
+    h.advance(100);
+    assert.equal(h.root.scrollTop, h.root.scrollHeight - h.root.clientHeight,
+      "a timer repairs the landing even when the WebView drops its animation callback");
+    assert.equal(h.context.shouldFollowOutput(), true);
+    h.growLayout(120); h.settleLayout();
+    assert.equal(h.root.scrollTop, h.root.scrollHeight - h.root.clientHeight,
+      "the repaired landing leaves persistent following enabled");
+  });
 }
 
 for (const width of [390, 1280]) {
+  test("session-switch running subagent repaints keep following at " + width + "px", async () => {
+    const h = sessionScrollHarness(width, false), c = h.context;
+    await h.openHistory();
+    vm.runInContext(between("const subagentClocks = new WeakMap();", "// The three override picks"), c);
+    vm.runInContext("subagentTickerWired = true", c);
+    c.sessionActivityReady = false;
+    const box = h.document.createElement("div"); box.className = "turn";
+    const pending = h.document.createElement("div"); pending.className = "msg asst pending"; box.appendChild(pending);
+    const activity = c.createLiveActivity(box, pending, "open-session", c.executionBase());
+    activity.subagents({ task_report: { schema: "ai.task-report", version: 1, operation: "subagent_progress", snapshot: true,
+      tasks: [{ task_id: "live-worker", agent: "build", status: "running", active: true, elapsed_ms: 4000,
+        progress: { latest_activity: "working" } }] } });
+    c.turns.set("open-session", { box });
+    await h.selectHistory("target-session"); h.settleLayout();
+    await h.selectHistory("open-session"); h.settleLayout();
+    assert.equal(box.parentNode, h.root, "the selected session remounts its live subagent turn");
+    assert.equal(h.root.scrollTop, h.root.scrollHeight - h.root.clientHeight);
+    const card = box.querySelectorAll(".task-output")[0].parentNode;
+    c.selectedSubagentCard = card;
+    h.growLayout(180, card);
+    vm.runInContext("subagentClocks.get(selectedSubagentCard).paint(performance.now())", c);
+    const follow = h.pendingFrameCallback();
+    assert.equal(typeof follow, "function", "the clock repaint explicitly requests a follow before resize delivery");
+    follow();
+    assert.equal(h.root.scrollTop, h.root.scrollHeight - h.root.clientHeight,
+      "the remounted subagent's later paint reaches the live edge");
+  });
   test("foreground resume repairs a dropped subagent follow frame at " + width + "px", async () => {
     const h = sessionScrollHarness(width, true);
     await h.openHistory();

@@ -51,8 +51,8 @@ static CHECKPOINT_BRANCH_CANDIDATES: LazyLock<RwLock<Vec<String>>> =
 
 /// Command words the running client adds on top of [`COMMANDS_TRIE`]: serve-chat
 /// registers commands of its own (`/resume`, `/bg`, ...), while the local REPL
-/// registers nothing. Kept apart from the trie so neither client is offered the
-/// other's commands.
+/// registers `/proxy`. Kept apart from the trie so neither client is offered
+/// the other's commands.
 static EXTRA_COMMAND_WORDS: LazyLock<RwLock<Vec<String>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
@@ -328,6 +328,12 @@ impl CommandCompleter {
             words.dedup();
             *guard = words;
         }
+    }
+
+    pub(in crate::ai) fn has_extra_command_word(word: &str) -> bool {
+        EXTRA_COMMAND_WORDS
+            .read()
+            .is_ok_and(|commands| commands.iter().any(|command| command == word))
     }
 
     /// Install or clear the serve-chat `/cd` completion provider (see
@@ -821,6 +827,26 @@ impl CommandCompleter {
         Self::plain_candidates(matched.into_iter().map(|(_, name)| name))
     }
 
+    fn complete_backend_with_model(
+        token: &str,
+        backend: crate::ai::tools::task_tools::BackendId,
+    ) -> Vec<CompletionCandidate> {
+        let models = Self::backend_model_candidates(backend, "");
+        if models.is_empty() {
+            return vec![CompletionCandidate {
+                display: token.to_string(),
+                replacement: format!("{token} "),
+            }];
+        }
+        models
+            .into_iter()
+            .map(|candidate| CompletionCandidate {
+                display: candidate.display,
+                replacement: format!("{token} {}", candidate.replacement),
+            })
+            .collect()
+    }
+
     fn session_subcommands() -> &'static [&'static str] {
         crate::ai::driver::commands::session::CANONICAL_SESSION_SUBCOMMANDS
     }
@@ -940,7 +966,7 @@ impl CommandCompleter {
     /// Subcommands of `/usage`.
     fn usage_subcommands() -> &'static [&'static str] {
         &[
-            "today", "7d", "30d", "all", "models", "daily", "trend", "days", "help",
+            "today", "7d", "30d", "all", "models", "sources", "daily", "trend", "days", "help",
         ]
     }
 
@@ -1458,6 +1484,26 @@ impl CommandCompleter {
                     }
                     _ => Vec::new(),
                 }
+            } else if matches!(first, "/proxy" | ":proxy") {
+                use crate::ai::tools::task_tools::BackendId;
+
+                let backend = BackendId::TRAECLI;
+                let traecli = backend.as_str();
+                match (Self::has_extra_command_word(first), words.next(), words.next()) {
+                    (true, None, None) if token == traecli => {
+                        Self::complete_backend_with_model(token, backend)
+                    }
+                    (true, None, None) => Self::plain_candidates(
+                        ["off", traecli]
+                            .into_iter()
+                            .filter(|candidate| candidate.starts_with(token))
+                            .map(str::to_string),
+                    ),
+                    (true, Some(name), None) if name == traecli => {
+                        Self::backend_model_candidates(backend, token)
+                    }
+                    _ => Vec::new(),
+                }
             } else if matches!(first, "/use" | ":use" | "/subagent" | ":subagent") {
                 let registry = crate::ai::tools::task_tools::backends::backend_registry();
                 match words.next() {
@@ -1465,22 +1511,7 @@ impl CommandCompleter {
                         backend.resolve().descriptor().supports_model_pick
                     }) =>
                     {
-                        let backend = registry.use_id(token).unwrap();
-                        let models = Self::backend_model_candidates(backend, "");
-                        if models.is_empty() {
-                            vec![CompletionCandidate {
-                                display: token.to_string(),
-                                replacement: format!("{token} "),
-                            }]
-                        } else {
-                            models
-                                .into_iter()
-                                .map(|candidate| CompletionCandidate {
-                                    display: candidate.display,
-                                    replacement: format!("{token} {}", candidate.replacement),
-                                })
-                                .collect()
-                        }
+                        Self::complete_backend_with_model(token, registry.use_id(token).unwrap())
                     }
                     // A backend without a model pick is a complete command word,
                     // so offer the trailing space. Re-offering the same token
@@ -3177,10 +3208,43 @@ mod tests {
         // A word the trie already carries is not duplicated by the extra list.
         let (_, help) = CommandCompleter::complete_for_line("/hel", 4);
         assert_eq!(help.iter().filter(|c| c.replacement == "/help").count(), 1);
-        // The local REPL registers nothing, so serve-chat commands stay hidden.
+        // Without client registration, serve-chat commands stay hidden.
         CommandCompleter::set_extra_command_words(Vec::new());
         let (_, local) = CommandCompleter::complete_for_line("/resu", 5);
         assert!(local.is_empty());
+    }
+
+    #[test]
+    fn proxy_completion_offers_the_command_actions_and_traecli_models() {
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        CommandCompleter::set_extra_command_words(vec!["/proxy".to_owned(), ":proxy".to_owned()]);
+        let replacements = |line: &str| {
+            CommandCompleter::complete_for_line(line, line.len())
+                .1
+                .into_iter()
+                .map(|candidate| candidate.replacement)
+                .collect::<Vec<_>>()
+        };
+        for prefix in ["/", ":"] {
+            assert_eq!(replacements(&format!("{prefix}prox")), [format!("{prefix}proxy")]);
+            assert_eq!(replacements(&format!("{prefix}proxy ")), ["off", "traecli"]);
+            assert_eq!(replacements(&format!("{prefix}proxy o")), ["off"]);
+            assert_eq!(replacements(&format!("{prefix}proxy tr")), ["traecli"]);
+            crate::ai::tools::task_tools::with_traecli_model_names_for_test(
+                vec!["model-one".to_string(), "model-two".to_string()],
+                || {
+                    assert_eq!(replacements(&format!("{prefix}proxy traecli")), ["traecli model-one", "traecli model-two"]);
+                    assert_eq!(replacements(&format!("{prefix}proxy traecli model-t")), ["model-two"]);
+                    assert!(replacements(&format!("{prefix}proxy traecli model-one ")).is_empty());
+                },
+            );
+            crate::ai::tools::task_tools::with_traecli_model_names_for_test(Vec::new(), || {
+                assert_eq!(replacements(&format!("{prefix}proxy traecli")), ["traecli "]);
+            });
+        }
+        CommandCompleter::set_extra_command_words(Vec::new());
     }
 
     #[test]

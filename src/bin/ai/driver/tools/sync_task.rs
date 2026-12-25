@@ -360,6 +360,9 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     let backend_id = prepared.backend.id();
     let backend = backend_id.resolve();
     let execution_mode = backend.execution_mode();
+    if parent_agent_team_mode && execution_mode == task_tools::ExecutionMode::KernelDriver {
+        task_app.inherit_team_tool_permissions(&ctx.app_proto);
+    }
     let default_progress = backend.descriptor().text.default_progress;
     let kernel_reasoning_effort =
         crate::ai::request::reasoning_effort_display_label(&task_app, &prepared.model);
@@ -449,6 +452,8 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     };
     let backend_cancel = subagent_cancel.clone();
     let backend_workspace_allowed = prepared.inherit.cwd;
+    let backend_parent_history =
+        crate::ai::session_mcp::absolute_history_file(&parent_history_path);
     let backend_sandbox = prepared.backend_sandbox;
     let backend_model = prepared.backend_model.clone();
     let backend_reasoning_effort = log_reasoning_effort.clone();
@@ -464,6 +469,12 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
         Arc::new(std::sync::Mutex::new(None));
     let backend_session_slot_for_run = backend_session_slot.clone();
     let task_id_for_run = task_id.clone();
+    // Freeze the billing owner before the task loses the caller's PID scope.
+    let usage_account = if execution_mode == task_tools::ExecutionMode::External {
+        crate::ai::request::LlmUsageAccount::capture_for_sync_external(&ctx.app_proto.os)
+    } else {
+        None
+    };
 
     let inner_fut = async move {
         let mut subagent_app = subagent_app;
@@ -471,6 +482,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
         let events = task_tools::Events {
             phase_slot: Some(phase_slot_for_backend),
             session_slot: Some(backend_session_slot_for_run.clone()),
+            usage_account,
         };
         let outcome = match continuation {
             Err(error) => task_tools::Outcome::failed(
@@ -493,6 +505,8 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
                             prompt,
                             cwd: backend_cwd,
                             workspace_allowed: backend_workspace_allowed,
+                            agent_team_mode: parent_agent_team_mode,
+                            parent_history: Some(backend_parent_history),
                             backend_sandbox,
                             model: backend_model,
                             skills: crate::ai::skills::render_external_skill_context(

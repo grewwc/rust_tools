@@ -14,7 +14,10 @@ use super::super::compress::{
     PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX, PERSISTED_REASONING_REPLAY_PREFIX,
 };
 use super::super::tool_guidance::ToolGuidanceFilter;
-use super::super::types::{Message, ROLE_INTERNAL_NOTE, RUNTIME_DERIVED_ASSISTANT_ORIGIN};
+use super::super::types::{
+    Message, PROXY_SIDE_NOTE_ORIGIN, PROXY_TRANSCRIPT_ORIGIN, ROLE_INTERNAL_NOTE,
+    RUNTIME_DERIVED_ASSISTANT_ORIGIN,
+};
 use super::connection::{
     open_history_db, open_history_db_with_busy_timeout, sqlite_error, with_cached_read_conn,
 };
@@ -29,37 +32,52 @@ use super::store::{
 use super::{ContextHistory, SnapshotReadMeta, SnapshotStamp};
 use aios_kernel::flock::with_session_state_lock_until;
 
+fn canonical_projection_visibility_sql(origin_param: &str, side_note_param: &str) -> String {
+    format!(
+        "(reasoning_content IS NULL OR (
+             reasoning_content <> {origin_param}
+             AND (role <> 'user'
+                  OR substr(reasoning_content, 1, length({side_note_param})) <> {side_note_param})
+         ))"
+    )
+}
+
 fn read_projected_canonical_messages_after_id(
     conn: &Connection,
     after_id: i64,
 ) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
-    let mut stmt = conn.prepare(
+    let visibility_sql = canonical_projection_visibility_sql("?2", "?3");
+    let sql = format!(
         "SELECT role, content, tool_calls, tool_call_id, reasoning_content, source_model,
                 reasoning_source_route
          FROM messages
-         WHERE id > ?1
-         ORDER BY id ASC",
+         WHERE id > ?1 AND {visibility_sql}
+         ORDER BY id ASC"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(
+        params![after_id, PROXY_TRANSCRIPT_ORIGIN, PROXY_SIDE_NOTE_ORIGIN],
+        |row| {
+            let role: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            let tool_calls: Option<String> = row.get(2)?;
+            let tool_call_id: Option<String> = row.get(3)?;
+            let reasoning_content: Option<String> = row.get(4)?;
+            let source_model: Option<String> = row.get(5)?;
+            let source_route: Option<String> = row.get(6)?;
+            Ok((
+                Message {
+                    role,
+                    content: decode_message_content(&content),
+                    tool_calls: decode_tool_calls(tool_calls.as_deref()),
+                    tool_call_id,
+                    reasoning_content,
+                },
+                source_model,
+                source_route,
+            ))
+        },
     )?;
-    let rows = stmt.query_map(params![after_id], |row| {
-        let role: String = row.get(0)?;
-        let content: String = row.get(1)?;
-        let tool_calls: Option<String> = row.get(2)?;
-        let tool_call_id: Option<String> = row.get(3)?;
-        let reasoning_content: Option<String> = row.get(4)?;
-        let source_model: Option<String> = row.get(5)?;
-        let source_route: Option<String> = row.get(6)?;
-        Ok((
-            Message {
-                role,
-                content: decode_message_content(&content),
-                tool_calls: decode_tool_calls(tool_calls.as_deref()),
-                tool_call_id,
-                reasoning_content,
-            },
-            source_model,
-            source_route,
-        ))
-    })?;
 
     // Task reports are canonical display metadata, never model context.
     let mut rows_out = Vec::new();
@@ -213,22 +231,24 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
         // Canonical assistant answers retain encrypted replay and runtime
         // provenance for request replay; the outer query excludes all persisted
         // reasoning replay from the history size budget.
-        let canonical_tail_sql = "
-            SELECT role, content, tool_calls,
-                   CASE WHEN role = 'assistant'
-                            AND (tool_calls IS NULL OR tool_calls = '[]')
-                            AND reasoning_content <> ?5
-                            AND substr(reasoning_content, 1, length(?6)) <> ?6
-                        THEN NULL ELSE reasoning_content END AS reasoning_content,
-                   1 AS is_canonical
-            FROM messages WHERE id > ?3";
+        let visibility_sql = canonical_projection_visibility_sql("?10", "?11");
+        let canonical_tail_sql = format!(
+            "SELECT role, content, tool_calls,
+                    CASE WHEN role = 'assistant'
+                             AND (tool_calls IS NULL OR tool_calls = '[]')
+                             AND reasoning_content <> ?5
+                             AND substr(reasoning_content, 1, length(?6)) <> ?6
+                         THEN NULL ELSE reasoning_content END AS reasoning_content,
+                    1 AS is_canonical
+             FROM messages WHERE id > ?3 AND {visibility_sql}"
+        );
         let projection_sql = if snapshot_source.is_some() {
             format!(
                 "SELECT role, content, tool_calls, reasoning_content, 0 AS is_canonical FROM context_messages
                  UNION ALL {canonical_tail_sql}"
             )
         } else {
-            canonical_tail_sql.to_owned()
+            canonical_tail_sql
         };
         let sql = format!(
             "SELECT
@@ -296,6 +316,8 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                     PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
                     PERSISTED_REASONING_REPLAY_PREFIX,
                     INCREMENTAL_SUMMARY_PREFIX,
+                    PROXY_TRANSCRIPT_ORIGIN,
+                    PROXY_SIDE_NOTE_ORIGIN,
                 ],
                 |row| {
                     Ok((
@@ -334,6 +356,8 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                     PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
                     PERSISTED_REASONING_REPLAY_PREFIX,
                     INCREMENTAL_SUMMARY_PREFIX,
+                    PROXY_TRANSCRIPT_ORIGIN,
+                    PROXY_SIDE_NOTE_ORIGIN,
                 ],
                 |row| {
                     let role: String = row.get(0)?;
@@ -466,10 +490,10 @@ fn read_context_history_on_conn(
         } else {
             (Vec::new(), 0, None)
         };
-    messages.extend(
-        read_projected_canonical_messages_after_id(&tx, after_id)
-            .map_err(|error| io::Error::other(error.to_string()))?,
-    );
+    let canonical_tail = read_projected_canonical_messages_after_id(&tx, after_id)
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let projected_tail_is_empty = canonical_tail.is_empty();
+    messages.extend(canonical_tail);
     tx.commit()
         .map_err(|error| io::Error::other(error.to_string()))?;
 
@@ -482,8 +506,11 @@ fn read_context_history_on_conn(
     if let Some(meta) = snapshot_meta.as_mut() {
         meta.guidance_unchanged = guidance_unchanged;
     }
+    // Hidden proxy rows advance the physical watermark without changing the
+    // projection. Any visible canonical row makes the tail non-empty and still
+    // invalidates the snapshot, including rows appended after hidden rows.
     let snapshot_is_current =
-        snapshot_meta.is_some() && after_id == latest_message_id && guidance_unchanged;
+        snapshot_meta.is_some() && projected_tail_is_empty && guidance_unchanged;
     Ok(ContextHistory {
         messages,
         source_message_id: latest_message_id,

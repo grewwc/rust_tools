@@ -54,7 +54,20 @@ Applies to `src/bin/ai/tools/**`. Layers: `registry/` (schema/metadata), `servic
     ties. For `ask`, missing input rejects the call only when neither a local TTY
     nor a serve confirmation channel is available (`PermissionExecutor::decide`
     in `permissions.rs`); declined or interrupted answers still deny. Re-executed
-    background processes install policy in the driver setup (`driver/mod.rs`),
-    while in-process subagents skip it: `App::fork_for_subagent`
-    (`src/bin/ai/types.rs`) clears the middleware vectors.
+    background processes install policy in the driver setup (`driver/mod.rs`).
+    In-process agent-team kernel workers share the parent's permissions via
+    `inherit_team_tool_permissions` (`src/bin/ai/types.rs`). Their `ask` rules
+    use the serve confirmation channel when available, with a bounded wait that
+    releases the question when the worker is cancelled. The worker's manifest and
+    depth still govern tool visibility. Native workers use the same write-root
+    resolver, parent session grants and session temp as the main agent.
+    `inherit.cwd` selects the parent's cwd or a private scratch directory.
+    New agent-team TraeCLI threads use host filesystem access by default and
+    inherit the turn environment. Explicit `backend_sandbox` restrictions set
+    the sandbox at creation. Team continuations and retries require a sandbox
+    record from a team launch in the parent session. Ordinary continuations
+    explicitly select a restricted sandbox and reject a recorded host-access
+    thread. `a` publishes the thread as resumable only after saving its launch
+    record. TraeCLI manages approval in its own tool catalog. Fresh writable
+    team launches forward native additional roots through `--add-dir` (`traecli.rs`).
 17. **Plan state is durable.** `plan` atomically creates/replaces active state so it survives compression. `plan_update` failures stay non-mutating; only the unknown-step failure path in `update_plan_steps` (`plan_state/store.rs`) reports the full plan, while parameter errors return plain errors. Inspect stored state with `plan_read`, which neither writes nor changes turn binding; `plan_update` is for status changes, never inspection.

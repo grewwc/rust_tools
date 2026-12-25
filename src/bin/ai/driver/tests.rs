@@ -22,6 +22,35 @@ use std::sync::{Arc, atomic::AtomicBool};
 use std::{fs, path::PathBuf, time::Duration};
 
 #[test]
+fn proxy_routing_native_serve_argv_still_activates_room_card_skills() {
+    let mut app = test_app("build");
+    let temp = std::env::temp_dir().join(format!("a-room-card-{}", uuid::Uuid::new_v4()));
+    app.session_history_file = temp.join("native.sqlite");
+    app.cli.args.push("native prompt".into());
+    super::talk::try_requeue_talk(
+        &app.session_history_file,
+        &[super::talk::TalkMessage {
+            from_session: "host".into(),
+            body: "[task room=review round=1/2 host=host]\n@skills:review\nGoal: review".into(),
+            ts: 1,
+            room: Some("review".into()),
+        }],
+    )
+    .unwrap();
+
+    assert!(!super::defer_queued_input(&app, true));
+    let question = super::take_queued_talk_input(&mut app, false).unwrap();
+    assert_eq!(app.forced_skills, ["review"]);
+    assert!(matches!(
+        app.forced_skill_source,
+        Some(crate::ai::types::ForcedSkillSource::RoomCard)
+    ));
+    assert!(question.contains("Goal: review"));
+    assert!(!question.contains("@skills:"));
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
 fn scheduler_clock_preserves_partial_ticks_across_notifications() {
     let mut clock = SchedulerClock::default();
     assert_eq!(clock.consume_elapsed(Duration::from_millis(9)), 0);
@@ -322,6 +351,7 @@ pub(super) fn test_app(current_agent: &str) -> App {
         last_known_prompt_tokens: None,
         last_known_cached_prompt_tokens: None,
         goal_mode: None,
+        proxy_mode: None,
         last_turn_had_tool_calls: false,
         last_turn_interrupted: false,
         prune_marks: Default::default(),

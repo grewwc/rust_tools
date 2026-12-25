@@ -2828,8 +2828,7 @@ fn prepare_background_task(
             .map(|goal| goal.image_files.clone())
             .unwrap_or_default(),
         // The goal stores a value validated at preparation. An unknown
-        // stored value keeps the inherit-derived sandbox rather than
-        // guessing one.
+        // stored value uses the default sandbox for the recorded mode.
         backend_sandbox: task_goal
             .as_ref()
             .and_then(|goal| goal.backend_sandbox.as_deref())
@@ -2954,6 +2953,9 @@ fn start_background_task(
         );
     }
     let mut task_app = app.fork_for_subagent();
+    if parent_agent_team_mode && execution_mode == task_tools::ExecutionMode::KernelDriver {
+        task_app.inherit_team_tool_permissions(app);
+    }
     // A resumed task keeps its original images in its first message; the
     // foreground may have moved on to a different image. Only the initial
     // dispatch attaches this task's own files, so a later wakeup cannot
@@ -3107,7 +3109,8 @@ fn start_background_task(
     let backend_cancel = task_app.cancel_stream.clone();
     let backend_workspace_allowed = inherit.cwd;
     // `backend_sandbox` is already an owned copy decoded from the task goal.
-    let backend_parent_history = original_history_file.to_path_buf();
+    let backend_parent_history =
+        crate::ai::session_mcp::absolute_history_file(original_history_file);
     let backend_session_history_file =
         crate::ai::session_mcp::absolute_history_file(&app.config.history_file);
 
@@ -3131,6 +3134,9 @@ fn start_background_task(
         let events = task_tools::Events {
             phase_slot: Some(phase_slot_for_backend),
             session_slot: Some(backend_session_slot.clone()),
+            usage_account: (execution_mode == task_tools::ExecutionMode::External).then(|| {
+                crate::ai::request::LlmUsageAccount::new(task_app.os.clone(), pid)
+            }),
         };
         let memory_merge_error_slot = Arc::new(std::sync::Mutex::new(None::<String>));
         let memory_merge_error_for_run = memory_merge_error_slot.clone();
@@ -3165,6 +3171,8 @@ fn start_background_task(
                             prompt,
                             cwd: backend_cwd,
                             workspace_allowed: backend_workspace_allowed,
+                            agent_team_mode: parent_agent_team_mode,
+                            parent_history: Some(backend_parent_history),
                             backend_sandbox,
                             model: backend_model,
                             skills: crate::ai::skills::render_external_skill_context(

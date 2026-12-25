@@ -9,12 +9,15 @@
 
 use serde_json::Value;
 
-use crate::ai::history::compress::render_incremental_summary_sources;
+use crate::ai::history::compress::{
+    INCREMENTAL_SUMMARY_PREFIX, render_incremental_summary_sources,
+};
 use crate::ai::history::{
     Message, ROLE_SYSTEM, clear_runtime_message_metadata, is_code_inspection_memory_text,
     is_internal_note_role, is_query_memory_index_note,
     is_request_checkpoint_marker as is_context_checkpoint_marker, is_summary_note_text,
-    is_system_like_role, runtime_derived_assistant_message,
+    is_system_like_role, rewrite_request_reminder, rewrite_scheduler_notice_reminder,
+    runtime_derived_assistant_message,
 };
 use crate::ai::models;
 use crate::ai::tools::storage::mutation_log;
@@ -307,6 +310,443 @@ fn checkpoint_freshness_note(marker: &str) -> Option<&'static str> {
 
 pub(super) fn normalize_messages_for_request(messages: &[Message]) -> Vec<Message> {
     normalize_with_decision_receipts(messages, None).0
+}
+
+const AGENT_TEAM_SKILL_NAME: &str = "agent-team";
+const DELEGATION_SKIP_PREFIX: &str = "Delegation skip:";
+const REMINDER_OPEN: &str = "<system-reminder>";
+const REMINDER_CLOSE: &str = "</system-reminder>";
+
+fn agent_team_mode_active_for_projection() -> bool {
+    crate::ai::driver::runtime_ctx::active_skill_names()
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(AGENT_TEAM_SKILL_NAME))
+}
+
+/// Removes agent-team-only artifacts from the request copy while agent-team
+/// is inactive. Canonical history stays untouched; active agent-team turns
+/// keep their historical lines and pointers unchanged. Returns true when the
+/// message became an empty assistant turn without tool calls and should be
+/// dropped from the projection.
+fn strip_inactive_agent_team_history_for_projection(message: &mut Message) -> bool {
+    if is_system_like_role(&message.role)
+        && message
+            .content
+            .as_str()
+            .is_some_and(is_summary_note_text)
+    {
+        strip_inactive_agent_team_summary_for_projection(message);
+        return false;
+    }
+    if message.role == crate::ai::history::ROLE_INTERNAL_NOTE
+        && message.scheduler_notice_reminder_for_request().is_some()
+    {
+        strip_agent_team_pointer_blocks_from_content(&mut message.content);
+        rewrite_scheduler_notice_reminder(message, strip_agent_team_pointer_blocks);
+        return false;
+    }
+    match message.role.as_str() {
+        "assistant" => {
+            let changed = strip_delegation_skip_lines_from_content(&mut message.content);
+            changed
+                && message
+                    .tool_calls
+                    .as_ref()
+                    .map_or(true, |calls| calls.is_empty())
+                && matches!(&message.content, Value::String(text) if text.trim().is_empty())
+        }
+        "user" => {
+            if crate::ai::history::is_runtime_synthetic_user_message(message) {
+                strip_leading_agent_team_pointer_blocks_from_content(&mut message.content);
+            } else {
+                rewrite_request_reminder(message, |reminder| {
+                    strip_agent_team_pointer_blocks(reminder)
+                });
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_delegation_skip_line(line: &str) -> bool {
+    line.trim()
+        .get(..DELEGATION_SKIP_PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(DELEGATION_SKIP_PREFIX))
+}
+
+fn leading_fence_run(line: &str) -> Option<(char, usize)> {
+    let trimmed = line.trim_start();
+    let fence = trimmed.chars().next()?;
+    if fence != '`' && fence != '~' {
+        return None;
+    }
+    let len = trimmed.chars().take_while(|c| *c == fence).count();
+    (len >= 3).then_some((fence, len))
+}
+
+fn strip_delegation_skip_lines(text: &str) -> Option<String> {
+    let mut changed = false;
+    let mut fence: Option<(char, usize)> = None;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if let Some((fence_char, fence_len)) = fence {
+            kept.push(line);
+            if let Some((char, len)) = leading_fence_run(line)
+                && char == fence_char
+                && len >= fence_len
+                && line.trim_start()[len..].trim().is_empty()
+            {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some((fence_char, fence_len)) = leading_fence_run(line) {
+            fence = Some((fence_char, fence_len));
+            kept.push(line);
+            continue;
+        }
+        if is_delegation_skip_line(line) {
+            changed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if !changed {
+        return None;
+    }
+    let start = kept.iter().position(|line| !line.trim().is_empty());
+    let end = kept.iter().rposition(|line| !line.trim().is_empty());
+    Some(match (start, end) {
+        (Some(start), Some(end)) => kept[start..=end].join("\n"),
+        _ => String::new(),
+    })
+}
+
+fn strip_delegation_skip_lines_from_content(content: &mut Value) -> bool {
+    match content {
+        Value::String(text) => {
+            if let Some(stripped) = strip_delegation_skip_lines(text) {
+                *text = stripped;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(parts) => {
+            let mut changed = false;
+            parts.retain_mut(|part| {
+                if part.get("type").and_then(Value::as_str) != Some("text") {
+                    return true;
+                }
+                let Some(text) = part.get("text").and_then(Value::as_str) else {
+                    return true;
+                };
+                let Some(stripped) = strip_delegation_skip_lines(text) else {
+                    return true;
+                };
+                changed = true;
+                if stripped.trim().is_empty() {
+                    return false;
+                }
+                part["text"] = Value::String(stripped);
+                true
+            });
+            if changed && parts.is_empty() {
+                *content = Value::String(String::new());
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn strip_summary_agent_team_artifacts(text: &str) -> Option<String> {
+    let mut stripped = text.to_string();
+    let mut changed = false;
+    if let Some(next) = strip_delegation_skip_lines(&stripped) {
+        stripped = next;
+        changed = true;
+    }
+    if let Some(next) = strip_agent_team_pointer_blocks(&stripped) {
+        stripped = next;
+        changed = true;
+    }
+    changed.then_some(stripped)
+}
+
+/// Summaries are assistant-derived context, so their entries must follow the
+/// same inactive agent-team projection policy as the original assistant turns.
+/// Incremental summaries store those entries inside JSON; clean the decoded
+/// fields rather than trying to match escaped JSON as ordinary lines.
+fn strip_summary_source_anchor(entry: &mut Value) -> bool {
+    let should_remove = entry
+        .get("source_ref")
+        .and_then(|source| source.get("anchor"))
+        .and_then(Value::as_str)
+        .is_some_and(|anchor| strip_summary_agent_team_artifacts(anchor).is_some());
+    if should_remove
+        && let Some(source) = entry.get_mut("source_ref").and_then(Value::as_object_mut)
+    {
+        // Keep the archive line locator and its conservative fragment warning,
+        // but do not replay an anchor containing inactive agent-team artifacts.
+        source.remove("anchor");
+    }
+    should_remove
+}
+
+fn strip_inactive_agent_team_summary_for_projection(message: &mut Message) {
+    let Some(original) = message.content.as_str().map(str::to_owned) else {
+        return;
+    };
+    let trimmed = original.trim_start();
+    if let Some(body) = trimmed.strip_prefix(INCREMENTAL_SUMMARY_PREFIX) {
+        if let Ok(mut record) = serde_json::from_str::<Value>(body) {
+            let mut changed = false;
+            if let Some(entries) = record.get_mut("entries").and_then(Value::as_array_mut) {
+                entries.retain_mut(|entry| {
+                    changed |= strip_summary_source_anchor(entry);
+                    let Some(text) = entry.get("text").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    let Some(stripped) = strip_summary_agent_team_artifacts(text) else {
+                        return true;
+                    };
+                    changed = true;
+                    if stripped.trim().is_empty() {
+                        return false;
+                    }
+                    entry["text"] = Value::String(stripped);
+                    true
+                });
+            }
+            if changed && let Ok(serialized) = serde_json::to_string(&record) {
+                message.content = Value::String(format!(
+                    "{INCREMENTAL_SUMMARY_PREFIX}\n{serialized}"
+                ));
+            }
+            return;
+        }
+    }
+    if let Some(stripped) = strip_summary_agent_team_artifacts(&original) {
+        message.content = Value::String(stripped);
+    }
+}
+
+fn strip_agent_team_pointer_blocks_from_content(content: &mut Value) {
+    match content {
+        Value::String(text) => {
+            if let Some(stripped) = strip_agent_team_pointer_blocks(text) {
+                *text = stripped;
+            }
+        }
+        Value::Array(parts) => {
+            let mut changed = false;
+            parts.retain_mut(|part| {
+                if part.get("type").and_then(Value::as_str) != Some("text") {
+                    return true;
+                }
+                let Some(text) = part.get("text").and_then(Value::as_str) else {
+                    return true;
+                };
+                let Some(stripped) = strip_agent_team_pointer_blocks(text) else {
+                    return true;
+                };
+                changed = true;
+                if stripped.trim().is_empty() {
+                    return false;
+                }
+                part["text"] = Value::String(stripped);
+                true
+            });
+            if changed && parts.is_empty() {
+                *content = Value::String(String::new());
+            }
+        }
+        _ => {}
+    }
+}
+
+fn strip_leading_agent_team_pointer_blocks(text: &str) -> Option<String> {
+    let mut cursor = 0usize;
+    let mut changed = false;
+    let mut output = String::new();
+    while text[cursor..].starts_with(REMINDER_OPEN) {
+        let rest = &text[cursor..];
+        let Some(close_rel) = rest[REMINDER_OPEN.len()..].find(REMINDER_CLOSE) else {
+            break;
+        };
+        let block_end = REMINDER_OPEN.len() + close_rel + REMINDER_CLOSE.len();
+        let Some(rewritten) = strip_agent_team_from_pointer_block(&rest[..block_end]) else {
+            break;
+        };
+        changed = true;
+        cursor += block_end;
+        if rewritten.is_empty() {
+            if text[cursor..].starts_with("\n\n") {
+                cursor += 2;
+            } else if text[cursor..].starts_with('\n') {
+                cursor += 1;
+            }
+            continue;
+        }
+        output.push_str(&rewritten);
+        break;
+    }
+    if !changed {
+        return None;
+    }
+    output.push_str(&text[cursor..]);
+    Some(output)
+}
+
+fn strip_leading_agent_team_pointer_blocks_from_content(content: &mut Value) {
+    match content {
+        Value::String(text) => {
+            if let Some(stripped) = strip_leading_agent_team_pointer_blocks(text) {
+                *text = stripped;
+            }
+        }
+        Value::Array(parts) => {
+            let stripped = parts
+                .first()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+                .and_then(|part| part.get("text").and_then(Value::as_str))
+                .and_then(strip_leading_agent_team_pointer_blocks);
+            if let Some(stripped) = stripped {
+                if stripped.trim().is_empty() {
+                    parts.remove(0);
+                } else if let Some(first) = parts.first_mut() {
+                    first["text"] = Value::String(stripped);
+                }
+                if parts.is_empty() {
+                    *content = Value::String(String::new());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Drops turn-start skill-pointer blocks that name only `agent-team`; a
+/// multi-skill block keeps its other entries (renumbered). Non-pointer
+/// reminder blocks are preserved verbatim.
+fn strip_agent_team_pointer_blocks(reminder: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cursor = 0;
+    let mut changed = false;
+    while let Some(rel_start) = reminder[cursor..].find(REMINDER_OPEN) {
+        let start = cursor + rel_start;
+        let after_open = start + REMINDER_OPEN.len();
+        let Some(rel_end) = reminder[after_open..].find(REMINDER_CLOSE) else {
+            break;
+        };
+        let end = after_open + rel_end + REMINDER_CLOSE.len();
+        let prefix = reminder[cursor..start].trim_matches('\n');
+        if !prefix.is_empty() {
+            parts.push(prefix.to_string());
+        }
+        let block = &reminder[start..end];
+        match strip_agent_team_from_pointer_block(block) {
+            Some(rewritten) => {
+                changed = true;
+                if !rewritten.trim().is_empty() {
+                    parts.push(rewritten);
+                }
+            }
+            None => parts.push(block.to_string()),
+        }
+        cursor = end;
+    }
+    let tail = reminder[cursor..].trim_matches('\n');
+    if !tail.is_empty() {
+        parts.push(tail.to_string());
+    }
+    changed.then(|| parts.join("\n\n"))
+}
+
+fn strip_agent_team_from_pointer_block(block: &str) -> Option<String> {
+    let inner = block
+        .strip_prefix(REMINDER_OPEN)?
+        .strip_suffix(REMINDER_CLOSE)?;
+    let header_idx = inner.lines().position(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("Active skill at turn start:")
+            || trimmed.starts_with("Active skills at turn start")
+    })?;
+    let header_line = inner.lines().nth(header_idx)?;
+    if let Some(rest) = header_line
+        .trim()
+        .strip_prefix("Active skill at turn start:")
+    {
+        let name = rest
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        return name
+            .eq_ignore_ascii_case(AGENT_TEAM_SKILL_NAME)
+            .then(String::new);
+    }
+    let mut saw_agent_team = false;
+    let mut kept_names: Vec<String> = Vec::new();
+    let mut trailing_lines: Vec<String> = Vec::new();
+    let mut in_entries = true;
+    for (index, line) in inner.lines().enumerate() {
+        if index <= header_idx {
+            continue;
+        }
+        if in_entries {
+            if let Some((_, name)) = parse_numbered_skill_entry(line.trim()) {
+                if name.eq_ignore_ascii_case(AGENT_TEAM_SKILL_NAME) {
+                    saw_agent_team = true;
+                    continue;
+                }
+                kept_names.push(name.to_string());
+                continue;
+            }
+        }
+        if !line.trim().is_empty() {
+            in_entries = false;
+            trailing_lines.push(line.to_string());
+        }
+    }
+    if !saw_agent_team {
+        return None;
+    }
+    if kept_names.is_empty() {
+        return Some(String::new());
+    }
+    let snapshot_header = header_line.contains("snapshot only");
+    let mut output: Vec<String> = Vec::new();
+    if kept_names.len() == 1 {
+        let name = &kept_names[0];
+        output.push(if snapshot_header {
+            format!("Active skill at turn start: {name} (snapshot only).")
+        } else {
+            format!("Active skill at turn start: {name}.")
+        });
+        for line in trailing_lines {
+            output.push(line.replace("their instructions", "its instructions"));
+        }
+    } else {
+        output.push(header_line.to_string());
+        for (index, name) in kept_names.iter().enumerate() {
+            output.push(format!("  {}. {name}", index + 1));
+        }
+        output.extend(trailing_lines);
+    }
+    Some(format!(
+        "{REMINDER_OPEN}\n{}\n{REMINDER_CLOSE}",
+        output.join("\n").trim_matches('\n')
+    ))
+}
+
+fn parse_numbered_skill_entry(trimmed: &str) -> Option<(usize, &str)> {
+    let (number, rest) = trimmed.split_once('.')?;
+    let number = number.trim().parse::<usize>().ok()?;
+    let name = rest.trim().trim_end_matches('.');
+    (!name.is_empty()).then_some((number, name))
 }
 
 fn normalize_with_decision_receipts(
@@ -979,13 +1419,20 @@ fn normalize_with_decision_receipts(
     // the wrap's escape pass covers attached-file and quoted-reply text as well
     // as the user's own text; the reminder replays last so runtime reminder text
     // lands ahead of the envelope instead of inside it.
+    let scrub_inactive_agent_team = !agent_team_mode_active_for_projection();
     for message in messages {
         if crate::ai::history::is_retired_change_set_metadata(message) {
             continue;
         }
         if let Some(reminder) = message.scheduler_notice_reminder_for_request() {
             let mut handoff = derived_context_handoff_message();
-            if !reminder.is_empty() {
+            let filtered_reminder = if scrub_inactive_agent_team {
+                strip_agent_team_pointer_blocks(reminder)
+            } else {
+                None
+            };
+            let reminder = filtered_reminder.as_deref().unwrap_or(reminder);
+            if !reminder.trim().is_empty() {
                 handoff.content = crate::ai::history::prepend_request_reminder(
                     std::mem::take(&mut handoff.content),
                     reminder,
@@ -994,7 +1441,10 @@ fn normalize_with_decision_receipts(
             // The stored body mixes mailbox, task results, and scheduler prose.
             // Give it an evidence role, and quote markup so it cannot name wire
             // control blocks. The handoff and return contain runtime text only.
-            let content = normalize_system_like_content_for_request(&message.content);
+            let mut content = normalize_system_like_content_for_request(&message.content);
+            if scrub_inactive_agent_team {
+                strip_agent_team_pointer_blocks_from_content(&mut content);
+            }
             let body = content
                 .as_str()
                 .unwrap_or_default()
@@ -1009,6 +1459,11 @@ fn normalize_with_decision_receipts(
             continue;
         }
         let mut message = message.clone();
+        if scrub_inactive_agent_team
+            && strip_inactive_agent_team_history_for_projection(&mut message)
+        {
+            continue;
+        }
         // Keep file and reply provenance in the driver's projection for auxiliary
         // summaries; previews and sends both materialize complete snapshots here.
         super::builder::materialize_text_references(&mut message.content);
@@ -2448,5 +2903,406 @@ mod checkpoint_freshness_tests {
             checkpoint_asset_path("[context_checkpoint path=/tmp/a.md] summary"),
             Some("/tmp/a.md")
         );
+    }
+}
+
+#[cfg(test)]
+mod agent_team_projection_tests {
+    use super::*;
+    use crate::ai::history::{ROLE_INTERNAL_NOTE, attach_request_reminder};
+    use std::sync::Arc;
+
+    fn message(role: &str, content: impl Into<Value>) -> Message {
+        Message {
+            role: role.to_string(),
+            content: content.into(),
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        }
+    }
+
+    fn with_driver_skill_names<R>(names: &[&str], f: impl FnOnce() -> R) -> R {
+        let app = crate::ai::middleware::test_util::test_app();
+        let context = crate::ai::driver::runtime_ctx::DriverContext::new(
+            app,
+            Arc::new(std::sync::Mutex::new(crate::ai::mcp::McpClient::new())),
+            Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+        );
+        *context.active_skill_names.write().unwrap() =
+            names.iter().map(|name| name.to_string()).collect();
+        crate::ai::driver::runtime_ctx::DRIVER_CTX.sync_scope(context, f)
+    }
+
+    fn with_active_agent_team<R>(f: impl FnOnce() -> R) -> R {
+        with_driver_skill_names(&["agent-team"], f)
+    }
+
+    const AGENT_TEAM_POINTER_REMINDER: &str = "<system-reminder>\nActive skill at turn start: agent-team (snapshot only).\n</system-reminder>\n\n<system-reminder>\n## Project Type\nRust project.\n</system-reminder>";
+
+    #[test]
+    fn inactive_agent_team_projection_strips_historical_delegation_skip_and_pointers() {
+        assert!(!agent_team_mode_active_for_projection());
+
+        let mut reminder_message = message("user", "next question");
+        attach_request_reminder(&mut reminder_message, AGENT_TEAM_POINTER_REMINDER);
+        let canonical_reminder = reminder_message.clone();
+        let intro_then_skip = message(
+            "assistant",
+            "intro line\n\nDelegation skip: parent-only auth",
+        );
+        let canonical_intro = intro_then_skip.clone();
+        let only_skip = message("assistant", "Delegation skip: parent-only auth");
+        let array_content = message(
+            "assistant",
+            serde_json::json!([
+                {"type": "text", "text": "kept part"},
+                {"type": "text", "text": "Delegation skip: skipped part"},
+                {"type": "text", "text": "also kept"},
+            ]),
+        );
+        let only_skip_array = message(
+            "assistant",
+            serde_json::json!([{"type": "text", "text": "Delegation skip: gone"}]),
+        );
+        let quoted_non_prefix = message("assistant", "Quoted Delegation skip: unsafe");
+        let missing_colon = message("assistant", "Delegation skip without a colon");
+        let canonical = vec![
+            reminder_message,
+            intro_then_skip,
+            only_skip,
+            array_content,
+            only_skip_array,
+            quoted_non_prefix,
+            missing_colon,
+        ];
+
+        let normalized = normalize_messages_for_request(&canonical);
+
+        assert_eq!(
+            canonical[0].reasoning_content.as_deref(),
+            Some(
+                format!("runtime-origin:request-reminder:v1:{AGENT_TEAM_POINTER_REMINDER}")
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            canonical_intro.content.as_str(),
+            Some("intro line\n\nDelegation skip: parent-only auth")
+        );
+        assert_eq!(
+            canonical_reminder.reasoning_content.as_deref(),
+            Some(
+                format!("runtime-origin:request-reminder:v1:{AGENT_TEAM_POINTER_REMINDER}")
+                    .as_str()
+            )
+        );
+
+        assert_eq!(normalized.len(), 5);
+        let reminder_content = normalized[0].content.as_str().expect("user text content");
+        assert!(reminder_content.contains("## Project Type"));
+        assert!(!reminder_content.contains("Active skill at turn start"));
+        assert!(!reminder_content.contains("agent-team"));
+        assert_eq!(normalized[0].reasoning_content, None);
+        assert_eq!(normalized[1].content.as_str(), Some("intro line"));
+        assert_eq!(
+            normalized[2].content,
+            serde_json::json!([
+                {"type": "text", "text": "kept part"},
+                {"type": "text", "text": "also kept"},
+            ])
+        );
+        assert_eq!(
+            normalized[3].content.as_str(),
+            Some("Quoted Delegation skip: unsafe")
+        );
+        assert_eq!(
+            normalized[4].content.as_str(),
+            Some("Delegation skip without a colon")
+        );
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_keeps_other_roles_and_other_skills_pointers() {
+        for (role, content) in [
+            ("user", "please keep Delegation skip: quoted"),
+            ("tool", "tool output Delegation skip: data"),
+            (
+                ROLE_INTERNAL_NOTE,
+                "assistant_checkpoint: Delegation skip: folded",
+            ),
+        ] {
+            let mut message = message(role, content);
+            assert!(
+                !strip_inactive_agent_team_history_for_projection(&mut message),
+                "role {role} should stay projected"
+            );
+            assert_eq!(message.content.as_str(), Some(content), "role {role}");
+        }
+
+        let mut user = message("user", "next");
+        attach_request_reminder(
+            &mut user,
+            "<system-reminder>\nActive skills at turn start (snapshot only; activation order):\n  1. agent-team\n  2. era-cli\n</system-reminder>\n\n<system-reminder>\n## Project Type\nRust project.\n</system-reminder>",
+        );
+        let normalized = normalize_messages_for_request(&[user]);
+        let content = normalized[0].content.as_str().expect("user text content");
+        assert!(content.contains("Active skill at turn start: era-cli (snapshot only)."));
+        assert!(!content.contains("Active skills at turn start"));
+        assert!(!content.contains("agent-team"));
+        assert!(content.contains("## Project Type"));
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_handles_synthetic_and_scheduler_reminders() {
+        let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(
+            format!("{AGENT_TEAM_POINTER_REMINDER}\n\nsynthetic body"),
+        ));
+        let mut notice = Message::scheduler_notice(Value::String(format!(
+            "{AGENT_TEAM_POINTER_REMINDER}\n\nscheduler body"
+        )));
+        attach_request_reminder(&mut notice, AGENT_TEAM_POINTER_REMINDER);
+        let canonical = vec![synthetic, notice];
+
+        let normalized = normalize_messages_for_request(&canonical);
+        let projected_text = normalized
+            .iter()
+            .filter_map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(!projected_text.contains("Active skill at turn start"));
+        assert!(!projected_text.contains("agent-team"));
+        assert!(projected_text.contains("synthetic body"));
+        assert!(projected_text.contains("scheduler body"));
+        assert!(projected_text.contains("## Project Type"));
+        assert!(
+            canonical[0]
+                .content
+                .as_str()
+                .is_some_and(|text| text.contains("Active skill at turn start: agent-team"))
+        );
+        assert!(
+            canonical[1]
+                .reasoning_content
+                .as_deref()
+                .is_some_and(|text| text.contains("Active skill at turn start: agent-team"))
+        );
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_preserves_user_quoted_pointer_in_synthetic_message() {
+        let quoted = "<system-reminder>\nActive skill at turn start: agent-team (snapshot only).\n</system-reminder>";
+        let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(
+            format!("{AGENT_TEAM_POINTER_REMINDER}\n\nuser guidance:\n\n{quoted}"),
+        ));
+        let normalized = normalize_messages_for_request(&[synthetic]);
+        let content = normalized
+            .iter()
+            .filter_map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(
+            content
+                .matches("Active skill at turn start: agent-team")
+                .count(),
+            1
+        );
+        assert!(content.contains("user guidance:"));
+        assert!(content.contains("## Project Type"));
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_drops_skip_only_assistant_without_tool_calls() {
+        let only_skip = message("assistant", "Delegation skip: parent-only auth");
+        let mut with_tool = message("assistant", "Delegation skip: parent-only auth");
+        with_tool.tool_calls = Some(vec![crate::ai::types::ToolCall {
+            id: "call_1".to_string(),
+            tool_type: "function".to_string(),
+            function: crate::ai::types::FunctionCall {
+                name: "read_file".to_string(),
+                arguments: "{}".to_string(),
+            },
+        }]);
+        let tool = Message {
+            role: "tool".to_string(),
+            content: Value::String("ok".to_string()),
+            tool_calls: None,
+            tool_call_id: Some("call_1".to_string()),
+            reasoning_content: None,
+        };
+        let canonical = vec![message("user", "q"), only_skip, with_tool, tool];
+
+        let normalized = normalize_messages_for_request(&canonical);
+        let assistant_messages: Vec<_> = normalized
+            .iter()
+            .filter(|message| message.role == "assistant")
+            .collect();
+        assert_eq!(assistant_messages.len(), 1);
+        assert_eq!(assistant_messages[0].content.as_str(), Some(""));
+        assert_eq!(assistant_messages[0].tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            canonical[1].content.as_str(),
+            Some("Delegation skip: parent-only auth")
+        );
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_preserves_fenced_code_examples() {
+        let assistant = message(
+            "assistant",
+            "example:\n```text\nDelegation skip: example in code\n```\nDelegation skip: real parent auth",
+        );
+        let normalized = normalize_messages_for_request(&[message("user", "q"), assistant]);
+        assert_eq!(
+            normalized[1].content.as_str(),
+            Some("example:\n```text\nDelegation skip: example in code\n```")
+        );
+
+        let nested = message(
+            "assistant",
+            "nested:\n````\n```\nDelegation skip: nested example\n```\n````\nDelegation skip: real nested",
+        );
+        let normalized = normalize_messages_for_request(&[message("user", "q"), nested]);
+        assert_eq!(
+            normalized[1].content.as_str(),
+            Some("nested:\n````\n```\nDelegation skip: nested example\n```\n````")
+        );
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_rewrites_legacy_multi_pointer_to_singular() {
+        let mut user = message("user", "next");
+        attach_request_reminder(
+            &mut user,
+            "<system-reminder>\nActive skills at turn start (in activation order):\n  1. agent-team\n  2. era-cli\nTreat their instructions in the system prompt's <skill_instructions> section as the primary behavior contract for this turn.\n</system-reminder>\n\n<system-reminder>\n## Project Type\nRust project.\n</system-reminder>",
+        );
+        let normalized = normalize_messages_for_request(&[user]);
+        let content = normalized[0].content.as_str().expect("user text content");
+        assert!(content.contains("Active skill at turn start: era-cli."));
+        assert!(content.contains("Treat its instructions"));
+        assert!(!content.contains("Active skills at turn start"));
+        assert!(!content.contains("agent-team"));
+    }
+
+    #[test]
+    fn active_agent_team_projection_preserves_historical_delegation_skip_and_pointers() {
+        with_active_agent_team(|| {
+            assert!(agent_team_mode_active_for_projection());
+            let mut user = message("user", "next");
+            attach_request_reminder(&mut user, AGENT_TEAM_POINTER_REMINDER);
+            let assistant = message("assistant", "Delegation skip: parent-only auth\nbody");
+            let synthetic = crate::ai::history::runtime_synthetic_user_message(Value::String(
+                format!("{AGENT_TEAM_POINTER_REMINDER}\n\nsynthetic body"),
+            ));
+            let mut notice = Message::scheduler_notice(Value::String("scheduler body".to_string()));
+            attach_request_reminder(&mut notice, AGENT_TEAM_POINTER_REMINDER);
+            let normalized =
+                normalize_messages_for_request(&[user, assistant, synthetic, notice]);
+            let reminder_content = normalized[0].content.as_str().expect("user text content");
+            assert!(reminder_content.contains("Active skill at turn start: agent-team"));
+            assert!(reminder_content.contains("## Project Type"));
+            assert_eq!(
+                normalized[1].content.as_str(),
+                Some("Delegation skip: parent-only auth\nbody")
+            );
+            let projected_text = normalized
+                .iter()
+                .filter_map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(
+                projected_text
+                    .matches("Active skill at turn start: agent-team")
+                    .count(),
+                3
+            );
+        });
+    }
+
+    fn incremental_summary(entries: &[&str]) -> Message {
+        let entries = entries
+            .iter()
+            .map(|text| {
+                serde_json::json!({
+                    "kind": "context",
+                    "status": "derived_unverified",
+                    "text": text,
+                    "coverage": "anchor_fragment",
+                    "source_ref": {
+                        "archive_file_path": "summary-sources/stale.jsonl",
+                        "line": 1,
+                        "anchor": text
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        let record = serde_json::json!({
+            "schema": 1,
+            "provenance": "assistant_derived_unverified",
+            "source_scope": "folded_projection_not_original",
+            "latest_user_input": Value::Null,
+            "entries": entries,
+            "omitted_entries": false,
+            "reuse_guard": "check_prerequisites_before_use"
+        });
+        message(
+            ROLE_INTERNAL_NOTE,
+            format!(
+                "[incremental-memory-v1]\n{}",
+                serde_json::to_string(&record).unwrap()
+            ),
+        )
+    }
+
+    fn stale_summary_messages() -> Vec<Message> {
+        vec![
+            message("system", "base prompt"),
+            incremental_summary(&[
+                "Prior decision\nDelegation skip: parent-only auth\nKeep this decision",
+                "<system-reminder>\nActive skill at turn start: agent-team (snapshot only).\n</system-reminder>\nKeep pointer-free context",
+            ]),
+            message(
+                ROLE_INTERNAL_NOTE,
+                "历史摘要（自动压缩）:\nDelegation skip: legacy parent-only auth\nKeep legacy context",
+            ),
+            message("user", "next question"),
+        ]
+    }
+
+    #[test]
+    fn inactive_agent_team_projection_cleans_stale_compaction_summaries() {
+        let canonical = stale_summary_messages();
+        let original = canonical.clone();
+        let normalized = normalize_messages_for_request(&canonical);
+        let projected_text = normalized
+            .iter()
+            .filter_map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(!projected_text.contains("Delegation skip:"));
+        assert!(!projected_text.contains("Active skill at turn start: agent-team"));
+        assert!(projected_text.contains("Prior decision"));
+        assert!(projected_text.contains("Keep this decision"));
+        assert!(projected_text.contains("Keep pointer-free context"));
+        assert!(projected_text.contains("Keep legacy context"));
+        assert_eq!(canonical, original, "projection must not mutate summaries");
+    }
+
+    #[test]
+    fn active_agent_team_projection_preserves_stale_compaction_summaries() {
+        with_active_agent_team(|| {
+            let normalized = normalize_messages_for_request(&stale_summary_messages());
+            let projected_text = normalized
+                .iter()
+                .filter_map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(projected_text.contains("Delegation skip: parent-only auth"));
+            assert!(projected_text.contains("Delegation skip: legacy parent-only auth"));
+            assert!(projected_text.contains("Active skill at turn start: agent-team"));
+        });
     }
 }

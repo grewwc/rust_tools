@@ -246,10 +246,34 @@ pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let one_shot = background::is_serve_child() || cli.one_shot_prompt_mode();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let result = runtime.block_on(driver::run_with_cli(cli));
+    // A reader may outlive the display drain when a descendant holds its
+    // pipe. One-shot exit gives the reader and persistence a shared deadline.
+    // Ordinary usage telemetry is best-effort; only receipted usage can fail
+    // the process when its exactly-once settlement remains incomplete.
+    let deadline = std::time::Instant::now() + tools::task_tools::USAGE_SETTLEMENT_TIMEOUT;
+    let settlement = tools::task_tools::flush_pending_usage_settlements(deadline, one_shot)
+        .map_err(|error| {
+            std::io::Error::other(format!(
+                "[TokenUsage] shutdown left usage unsettled: {error}"
+            ))
+        });
+    if one_shot {
+        // Share the flush deadline with runtime shutdown. Work that exceeds
+        // it can no longer hold the one-shot process open.
+        runtime.shutdown_timeout(deadline.saturating_duration_since(std::time::Instant::now()));
+    }
     background::cleanup_live_background_pid_file();
+    if let Err(error) = settlement {
+        if one_shot && result.is_ok() {
+            shutdown_command_sessions_best_effort();
+            return Err(error.into());
+        }
+        eprintln!("{error}");
+    }
     result
 }

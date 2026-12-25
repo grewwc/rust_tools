@@ -221,38 +221,21 @@ fn prepare_usage_settlement(
 ) -> Result<UsageSettlement, CriticalReviewError> {
     let (report, received) = std::sync::mpsc::channel();
     let (completed, done) = tokio::sync::oneshot::channel();
+    let attribution = super::aux::current_usage_attribution();
     // A dedicated thread outlives the request's Tokio runtime, including its
     // shutdown. If no complete nonzero usage arrives, sender drop ends it.
     std::thread::Builder::new()
         .name("critical-review-accounting".into())
         .spawn(move || {
             if let Ok(report) = received.recv() {
-                settle_usage(os, pid, report);
+                super::aux::settle_kernel_usage(&os, Some(pid), |kernel, pid| {
+                    kernel.llm_account_attributed(pid, report, attribution)
+                });
                 let _ = completed.send(());
             }
         })
         .map_err(|_| CriticalReviewError::Request)?;
     Ok(UsageSettlement { report, done })
-}
-
-fn settle_usage(
-    os: aios_kernel::kernel::SharedKernel,
-    pid: u64,
-    report: aios_kernel::primitives::LlmUsageReport,
-) {
-    // Keep the shared drain -> commit -> cursor sequence serialized, including
-    // SQLite I/O, but never hold the kernel lock during persistence. The pid
-    // belongs to the preflight request, not whichever process is current now.
-    let _drain_guard = crate::ai::tools::storage::token_usage_store::drain_lock();
-    let (drained, head) = {
-        let mut guard = os.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = guard.llm_account(pid, report);
-        let cursor = crate::ai::tools::storage::token_usage_store::drain_cursor();
-        let drained = guard.llm_usage_drain_since(cursor);
-        let head = guard.llm_usage_head_seq();
-        (drained, head)
-    };
-    crate::ai::tools::storage::token_usage_store::persist_drained(&drained, head);
 }
 
 fn check_kernel_budget(

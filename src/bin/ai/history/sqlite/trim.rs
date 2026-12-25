@@ -6,9 +6,9 @@ use std::{
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
-use super::super::types::ROLE_INTERNAL_NOTE;
+use super::super::types::{PROXY_SIDE_NOTE_ORIGIN, PROXY_TRANSCRIPT_ORIGIN, ROLE_INTERNAL_NOTE};
 use super::connection::open_history_db;
-use aios_kernel::flock::with_session_state_lock;
+use super::metadata::clear_serve_proxy_thread;
 use super::migrations::init_history_schema;
 use super::outcomes::{
     clear_llm_prune_marks_meta, clear_prompt_residency_meta,
@@ -25,6 +25,7 @@ use super::{
     SESSION_SUBAGENT_KERNEL_MODEL_META_KEY, SESSION_SUBAGENT_MODEL_META_KEY,
     SESSION_WRITE_ROOTS_META_KEY,
 };
+use aios_kernel::flock::with_session_state_lock;
 
 /// Relocate the asset paths recorded in the history to a new session.
 /// On fork, the source assets directory is passed in for an exact prefix replacement; on archive import the source path is unknown, so only
@@ -247,6 +248,24 @@ pub(in crate::ai) fn truncate_messages_sqlite(path: &Path, keep: usize) -> io::R
     with_session_state_lock(path, || truncate_messages_sqlite_unlocked(path, keep))
 }
 
+fn invalidate_truncated_proxy_thread(conn: &rusqlite::Connection, cutoff: i64) -> io::Result<()> {
+    let removes_proxy = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id > ?1 AND (
+                reasoning_content = ?2 OR
+                (role = 'user' AND substr(reasoning_content, 1, length(?3)) = ?3)))",
+            params![cutoff, PROXY_TRANSCRIPT_ORIGIN, PROXY_SIDE_NOTE_ORIGIN],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(io::Error::other)?;
+    if removes_proxy {
+        // The remote thread may still contain the deleted text. Invalidate
+        // its resume id in the same transaction as the history truncation.
+        clear_serve_proxy_thread(conn)?;
+    }
+    Ok(())
+}
+
 fn truncate_messages_sqlite_unlocked(path: &Path, keep: usize) -> io::Result<()> {
     let mut conn = match open_history_db(path) {
         Ok(c) => c,
@@ -261,6 +280,7 @@ fn truncate_messages_sqlite_unlocked(path: &Path, keep: usize) -> io::Result<()>
         .map_err(|e| io::Error::other(e.to_string()))?;
     drop_ambiguous_tool_execution_outcomes(&tx)?;
     if keep == 0 {
+        invalidate_truncated_proxy_thread(&tx, 0)?;
         tx.execute("DELETE FROM messages", [])
             .map_err(|e| io::Error::other(e.to_string()))?;
         invalidate_context_snapshot(&tx)?;
@@ -285,6 +305,7 @@ fn truncate_messages_sqlite_unlocked(path: &Path, keep: usize) -> io::Result<()>
         .optional()
         .map_err(|e| io::Error::other(e.to_string()))?;
     if let Some(cutoff_id) = cutoff {
+        invalidate_truncated_proxy_thread(&tx, cutoff_id)?;
         let removed = tx
             .execute("DELETE FROM messages WHERE id > ?1", params![cutoff_id])
             .map_err(|e| io::Error::other(e.to_string()))?;
@@ -340,6 +361,7 @@ fn truncate_messages_to_user_turns_sqlite_unlocked(
         .optional()
         .map_err(|error| io::Error::other(error.to_string()))?;
     if let Some(next_turn_start) = next_turn_start {
+        invalidate_truncated_proxy_thread(&tx, next_turn_start.saturating_sub(1))?;
         tx.execute(
             "DELETE FROM messages WHERE id >= ?1",
             params![next_turn_start],
