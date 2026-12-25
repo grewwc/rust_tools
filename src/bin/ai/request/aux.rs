@@ -23,6 +23,7 @@ use crate::ai::{
     history::{
         HistoryMessageSummarizer, Message, compress::is_preserved_user_or_image_stub,
         is_proxy_transcript_message, is_runtime_synthetic_user_message,
+        normalize_generated_session_title, strip_session_title_image_placeholders,
     },
     models,
     provider::adapter_for,
@@ -481,6 +482,7 @@ fn session_title_text_content(content: &Value) -> String {
     // The terminal's startup-resume selection prompt can be echoed into the
     // first user message; strip that UI noise so the title model summarizes
     // the real request instead of the prompt itself.
+    let (text, _) = strip_session_title_image_placeholders(&text);
     crate::ai::history::strip_terminal_prompt_echo(&text)
 }
 
@@ -812,18 +814,52 @@ mod session_title_tests {
 
     #[test]
     fn title_transcript_skips_image_only_messages() {
-        let messages = vec![Message {
-            role: "user".to_string(),
-            content: serde_json::json!([{
-                "type": "image_url",
-                "image_url": { "url": "data:image/png;base64,abc" }
-            }]),
-            tool_calls: None,
-            tool_call_id: None,
-            reasoning_content: None,
-        }];
+        let messages = [
+            title_user_message("[[image:one.png]]\n [[image:two.png]]"),
+            Message {
+                role: "user".to_string(),
+                content: serde_json::json!([{
+                    "type": "image_url",
+                    "image_url": { "url": "data:image/png;base64,abc" }
+                }]),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+        ];
 
         assert!(session_title_first_user_lines(&messages).is_empty());
+    }
+
+    #[test]
+    fn title_transcript_strips_inline_image_placeholders() {
+        let messages = [title_user_message(
+            "[[image:lead.png]]\nFix[[image:inline.png]]  the title\nKeep [[image:unfinished",
+        )];
+
+        assert_eq!(
+            session_title_first_user_lines(&messages),
+            ["user: Fix the title\nKeep [[image:unfinished"]
+        );
+    }
+
+    #[test]
+    fn title_response_rejects_placeholder_only_echoes() {
+        for output in [
+            "[[image:image.png]]",
+            "「[[image:one.png]]\n[[image:two.png]]」",
+            "`[[image:image.png]]`",
+        ] {
+            assert!(
+                normalize_session_title_response(output).is_empty(),
+                "{output}"
+            );
+            assert!(crate::ai::history::is_low_quality_session_title(output));
+        }
+        assert_eq!(
+            normalize_session_title_response("[[image:image.png]]\nFix proxy titles"),
+            "Fix proxy titles"
+        );
     }
 
     #[test]
@@ -1226,31 +1262,13 @@ pub(crate) async fn generate_session_title_with_context(
             return None;
         }
     };
-    // Strip the `<think>...</think>` chain of thought before line splitting and
-    // cleaning. A thinking-mode model returns the chain together with the
-    // answer, so without stripping first the `.lines().next()` below would cut
-    // at the `<think>` first line and persist a reasoning fragment as a valid
-    // title. This has to happen before the line split.
+    // Strip reasoning before removing wrapping quotes and before logging failures.
     let content = crate::ai::history::strip_think_tags(&content);
-    let trimmed = content.trim().to_string();
-
-    // Clean: drop quotes, keep the first line, then cap the length below.
-    let cleaned = trimmed
-        .trim_matches(|c: char| {
-            c == '"' || c == '「' || c == '」' || c == '\'' || c.is_whitespace()
-        })
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
-
-    if cleaned.is_empty() {
-        record_title_failure(ctx, "empty_title_after_cleanup", &trimmed);
+    let result = normalize_session_title_response(&content);
+    if result.is_empty() {
+        record_title_failure(ctx, "empty_title_after_cleanup", &content);
         return None;
     }
-
-    // Share the Unicode character cap and ellipsis with persisted title previews.
-    let result = crate::ai::history::normalize_generated_session_title(&cleaned);
 
     if let Some(user_script) = user_script.as_ref()
         && title_script_mismatch(&result, user_script)
@@ -1264,6 +1282,13 @@ pub(crate) async fn generate_session_title_with_context(
     }
 
     Some(result)
+}
+
+fn normalize_session_title_response(content: &str) -> String {
+    normalize_generated_session_title(
+        content
+            .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '「' | '」' | '\'')),
+    )
 }
 
 /// Submit parsed `StreamUsage` and model/latency information to the kernel's

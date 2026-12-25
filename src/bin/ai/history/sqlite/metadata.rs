@@ -9,6 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use super::super::compress::value_to_string;
 use super::super::sessions::{SessionServeConfig, SessionServeProxy};
 use super::super::sessions::is_preserved_content_message;
+use super::super::types::PROXY_SIDE_NOTE_ORIGIN;
 use super::connection::{
     open_history_db, open_history_db_read_only, open_history_db_with_busy_timeout,
 };
@@ -37,10 +38,14 @@ pub(in crate::ai) fn read_first_user_prompt_sqlite(path: &Path) -> io::Result<Op
 }
 
 fn read_first_user_prompt_from_conn(conn: &Connection) -> io::Result<Option<String>> {
+    // Older caches could record a side note if it was the first user row.
     let meta: Option<String> = conn
         .query_row(
-            "SELECT value FROM meta WHERE key='first_user_prompt' LIMIT 1",
-            [],
+            "SELECT value FROM meta WHERE key='first_user_prompt' AND (
+                SELECT substr(COALESCE(reasoning_content, ''), 1, length(?1))
+                FROM messages WHERE role='user' ORDER BY id ASC LIMIT 1
+             ) <> ?1 LIMIT 1",
+            [PROXY_SIDE_NOTE_ORIGIN],
             |row| row.get(0),
         )
         .optional()
@@ -55,10 +60,14 @@ fn read_first_user_prompt_from_conn(conn: &Connection) -> io::Result<Option<Stri
     // The cached first message may be an image/text archival protocol message. Collect opening user text beyond those pointers,
     // so an existing session is not wrongly shown as `new session` after the internal protocol messages are filtered out.
     let mut stmt = conn
-        .prepare("SELECT content FROM messages WHERE role='user' ORDER BY id ASC")
+        .prepare(
+            "SELECT content FROM messages WHERE role='user'
+             AND substr(COALESCE(reasoning_content, ''), 1, length(?1)) <> ?1
+             ORDER BY id ASC",
+        )
         .map_err(|e| io::Error::other(e.to_string()))?;
     let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))
+        .query_map([PROXY_SIDE_NOTE_ORIGIN], |row| row.get::<_, String>(0))
         .map_err(|e| io::Error::other(e.to_string()))?;
     let mut prompts = Vec::with_capacity(3);
     for raw in rows {

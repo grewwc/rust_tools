@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs::File,
     fs::{self},
     io::{self, Write},
@@ -2069,6 +2070,39 @@ pub(in crate::ai) fn is_command_only_user_text(text: &str) -> bool {
     is_slash_command_text(&text) || is_slash_command_text(strip_agent_prefix(&text))
 }
 
+/// Remove complete inline image placeholders while keeping the text on either
+/// side separate. The image flag lets display callers handle image-only input.
+pub(in crate::ai) fn strip_session_title_image_placeholders(text: &str) -> (Cow<'_, str>, bool) {
+    use crate::ai::driver::input::{IMAGE_PLACEHOLDER_PREFIX, IMAGE_PLACEHOLDER_SUFFIX};
+
+    let mut rest = text;
+    let mut cleaned = String::new();
+    while let Some((before, marker)) = rest.split_once(IMAGE_PLACEHOLDER_PREFIX) {
+        let Some((name, after)) = marker.split_once(IMAGE_PLACEHOLDER_SUFFIX) else {
+            break;
+        };
+        cleaned.push_str(before);
+        // A second opener before the closer leaves the earlier marker incomplete.
+        if let Some((incomplete, _)) = name.rsplit_once(IMAGE_PLACEHOLDER_PREFIX) {
+            cleaned.push_str(IMAGE_PLACEHOLDER_PREFIX);
+            cleaned.push_str(incomplete);
+        }
+        cleaned.push(' ');
+        rest = after;
+    }
+    if cleaned.is_empty() {
+        return (Cow::Borrowed(text), false);
+    }
+    cleaned.push_str(rest);
+    let cleaned = cleaned
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (Cow::Owned(cleaned), true)
+}
+
 /// A first prompt reduced to fallback title material.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::ai) struct PromptSummary {
@@ -2144,60 +2178,37 @@ fn summarize_first_prompt_with_locator_policy(
             continue;
         }
 
-        // Try parsing as a JSON array (multimodal messages)
-        if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(msg) {
-            let (parts, has_image) = extract_from_json_array(&arr);
+        // Multimodal input may be a list of parts or a single part.
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(msg) {
+            let items = match &value {
+                serde_json::Value::Array(items) => items.as_slice(),
+                item => std::slice::from_ref(item),
+            };
+            let (parts, has_image) = extract_summary_content_parts(items);
+            has_any_image |= has_image;
             for part in parts {
+                let (part, has_image) = strip_session_title_image_placeholders(&part);
+                has_any_image |= has_image;
                 let part = if skip_locator_lines {
                     strip_leading_session_locator_lines(&part)
                 } else {
                     &part
                 };
-                if part.trim().is_empty() {
-                    continue;
-                }
-                if is_command_only_user_text(&part) {
+                if part.trim().is_empty() || is_command_only_user_text(part) {
                     continue;
                 }
                 has_non_command_text = true;
                 first_terminator.get_or_insert(None);
                 all_text_parts.push(part.to_string());
             }
-            if has_image {
-                has_any_image = true;
-            }
-        }
-        // Try parsing as a single JSON object
-        else if let Ok(obj) = serde_json::from_str::<serde_json::Value>(msg) {
-            if let Some(obj) = obj.as_object() {
-                let item_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                match item_type {
-                    "text" => {
-                        if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
-                            let t = if skip_locator_lines {
-                                strip_leading_session_locator_lines(t)
-                            } else {
-                                t
-                            };
-                            let cleaned = t.trim();
-                            if !cleaned.is_empty() && !is_command_only_user_text(cleaned) {
-                                has_non_command_text = true;
-                                first_terminator.get_or_insert(None);
-                                all_text_parts.push(cleaned.to_string());
-                            }
-                        }
-                    }
-                    "image_url" => has_any_image = true,
-                    _ => {}
-                }
-            }
-        }
-        // Plain text
-        else {
+        } else {
+            let (msg, has_image) = strip_session_title_image_placeholders(msg);
+            has_any_image |= has_image;
+            let msg = msg.trim();
             // Slash/colon command lines are runtime actions, not conversation
             // intent: `/skills pin code` must not degrade into the title
             // "pin code".
-            if is_command_only_user_text(msg) {
+            if msg.is_empty() || is_command_only_user_text(msg) {
                 continue;
             }
             // Strip the agent prefix (e.g. "a ", "a:").
@@ -2292,11 +2303,11 @@ fn strip_leading_session_locator_lines(mut text: &str) -> &str {
     }
 }
 
-/// Extract text parts and the image flag from a JSON array.
-fn extract_from_json_array(arr: &[serde_json::Value]) -> (Vec<String>, bool) {
+/// Extract text parts and the image flag from structured message content.
+fn extract_summary_content_parts(items: &[serde_json::Value]) -> (Vec<String>, bool) {
     let mut parts = Vec::new();
     let mut has_image = false;
-    for item in arr {
+    for item in items {
         if let Some(obj) = item.as_object() {
             let item_type = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
             match item_type {
@@ -2433,6 +2444,16 @@ pub(in crate::ai) fn normalize_generated_session_title(title: &str) -> String {
     // Strip the chain of thought first as defense in depth, covering paths
     // where finalize hands over the raw LLM text directly.
     let title = strip_think_tags(title);
+    let (title, has_image) = strip_session_title_image_placeholders(&title);
+    if has_image
+        && title
+            .trim_matches(|ch: char| {
+                ch.is_whitespace() || matches!(ch, '"' | '\'' | '`' | '「' | '」')
+            })
+            .is_empty()
+    {
+        return String::new();
+    }
     let first_line = title.lines().next().unwrap_or("").trim();
     if is_preserved_content_message(first_line) {
         return String::new();
@@ -2500,6 +2521,7 @@ pub(in crate::ai) fn is_low_quality_session_title(title: &str) -> bool {
         || is_preserved_content_message(trimmed)
         || is_question_session_title(trimmed)
         || is_session_locator_only(trimmed)
+        || strip_session_title_image_placeholders(trimmed).1
     {
         return true;
     }
@@ -2732,6 +2754,34 @@ mod tests {
             generate_session_summary("/skills pin code\n---\n修复渲染问题"),
             "修复渲染问题"
         );
+    }
+
+    #[test]
+    fn session_title_summary_uses_text_around_image_placeholders() {
+        for (prompt, expected) in [
+            (
+                "[[image:image.png]]\nproxy模式生成title摘要还有一些问题",
+                "proxy模式生成title摘要还有一些问题",
+            ),
+            (
+                "Compare[[image:first.png]]  the logs \t[[image:second.png]] today.\nLater details",
+                "Compare the logs today",
+            ),
+            ("[[image:first.png]]\n [[image:second.png]]", "[图片]"),
+            ("Keep [[image:unfinished", "Keep [[image:unfinished"),
+            (
+                "Keep [[image:unfinished [[image:valid.png]]",
+                "Keep [[image:unfinished",
+            ),
+            (
+                r#"[{"type":"text","text":"[[image:a.png]] Explain the screenshot"}]"#,
+                "Explain the screenshot",
+            ),
+            (r#"{"type":"text","text":"[[image:a.png]]"}"#, "[图片]"),
+            ("   \n", "(空会话)"),
+        ] {
+            assert_eq!(generate_session_summary(prompt), expected, "{prompt:?}");
+        }
     }
 
     #[test]

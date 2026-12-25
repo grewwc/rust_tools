@@ -9237,17 +9237,18 @@ function replyQuestionText(text) {
   }
   return changed ? out.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") : out;
 }
-// Image markers become reference parts in canonical history, or OCR appends an
-// attached-text section to the question. Live bubbles and history reconciliation
-// must use the same match so an interrupted turn's optimistic row can rewind.
+// Proxy history keeps the submitted text. Native history can replace image
+// markers with reference parts or append OCR text to the question. Rewind and
+// history reconciliation use the same match for an optimistic row.
 function historyUserPromptMatcher(prompt, commandText = "") {
   const source = String(prompt || "");
+  const raw = source.trim();
   const expected = replyQuestionText(source.replace(/\[\[image:[\s\S]*?\]\]/g, "")).trim();
-  const hadImages = expected !== source.trim();
+  const hadImages = expected !== raw;
   return (message) => {
     if (message.role !== "user" || isRuntimeSyntheticUser(message)) return false;
     const actual = textOf(message.content).trim();
-    if (actual === expected) return true;
+    if (actual === raw || actual === expected) return true;
     if (hadImages && actual.startsWith(expected)
       && /^\s*\[Attached Image Content via [^\]\r\n]+\]\n/.test(actual.slice(expected.length))) return true;
     // The question after a skill command is the stored message; a command line
@@ -9962,6 +9963,22 @@ function setMessageTimestamp(root, source) {
   label.setAttribute("datetime", new Date(ms).toISOString());
   label.textContent = formatMessageTime(ms);
   label.title = new Date(ms).toLocaleString();
+}
+function reconcileLoadedUserInput(input, sid, base, messageId) {
+  if (sid !== sessionId || base !== executionBase()) return;
+  const root = $("msgs"), messages = root._histSnapshot;
+  if (root._transcriptOwner?.base !== base || root._histWinSession !== sid
+      || !messages?.length || historySession !== sid || !pendingUserInputs.get(sid)?.includes(input)) return;
+  if (messageId && !messages.some((message) => message.message_id === messageId && message.role === "user")) return;
+  void loadHistory({ sessionId: sid, messages, histTotal: canonicalHistoryTotal, appendOnly: true, reconcilePending: true });
+}
+function confirmPendingUserMessage(input, source, sid, base) {
+  const bubble = input.row.matches?.(".user") ? input.row : input.row.querySelector(".user");
+  if (!bubble) return;
+  const known = bubble.dataset.messageId;
+  if (known && source?.message_id != null && Number(known) !== source.message_id) return;
+  setMessageTimestamp(bubble, { ...source, source_session_id: sid });
+  if (!known && bubble.dataset.messageId) reconcileLoadedUserInput(input, sid, base, source.message_id);
 }
 // The turn's elapsed clock ends with its answer: the footer keeps the final
 // figure after the live phase strip is removed. Only a completed answer that
@@ -17315,26 +17332,28 @@ function pendingHistoryFloor(input, history, msgs, baseIndex, total) {
     && message.role === "user" && !isRuntimeSyntheticUser(message));
   return next < 0 ? total : baseIndex + next;
 }
-function pendingSubmissionFloor(input, history, total) {
-  // Runtime commands can finish without persisting a user row. Their display
-  // boundary is the submission point, not the end of the preceding turn used
-  // to avoid acknowledging an older identical prompt.
+function pendingSubmissionBoundary(input, history, total) {
   const anchors = [
     [input.afterHistoryKey, input.afterHistoryIndex],
     [input.afterInput?.historyIdentity, input.afterInput?.historyIndex],
   ];
-  const boundaries = [];
+  let display = null, match = null;
   for (const [identity, index] of anchors) {
     if (!identity) continue;
-    const row = history.rows.find((row) => row.identity === identity && row.historyIndex === index)
-      || history.rows.findLast((row) => row.identity === identity);
-    if (row) boundaries.push(row.historyIndex + 1);
+    const atIndex = history.rows.find((row) => row.identity === identity && row.historyIndex === index);
+    if (atIndex) match = Math.max(match ?? 0, index + 1);
+    // A surviving row can still position a finished local command after a
+    // rewind, even if its old index can no longer establish an append.
+    const row = atIndex || (input.settled && history.rows.findLast((row) => row.identity === identity));
+    if (row) display = Math.max(display ?? 0, row.historyIndex + 1);
   }
-  // Older pending entries can have neither identity nor submission index.
-  // Leave that boundary unknown rather than treating the match floor as one.
-  // A shorter history with no surviving anchor also invalidates the old index.
-  return boundaries.length ? Math.max(...boundaries)
-    : input.submittedIndex == null || input.submittedIndex > total ? null : input.submittedIndex;
+  const submitted = input.submittedIndex;
+  // Only a session created for this send has a known empty prefix.
+  if (match === null && input.newSession && !anchors.some(([identity]) => identity)) match = 0;
+  return {
+    display: display ?? (submitted != null && submitted <= total ? submitted : null),
+    match: match === null ? null : Math.max(match, submitted ?? 0),
+  };
 }
 // A turn the user has left whose feed is gone: its box is retired here, and
 // that session picks the turn up from history when it is opened again.
@@ -17471,7 +17490,9 @@ async function loadHistory(prefetched, canCommit = () => true) {
   ensureTranscriptOwner(forSession, base);
   if (typeof beginTranscriptScroll === "function"
       && (!transcriptScrollState || transcriptScrollState.sessionId !== forSession)) beginTranscriptScroll(forSession);
-  const loadId = ++historyLoadSeq;
+  // Reapplying the mounted snapshot must leave any newer history fetch in flight.
+  const reconcilePending = prefetched?.reconcilePending === true;
+  const loadId = reconcilePending ? historyLoadSeq : ++historyLoadSeq;
   const current = () => forSession === sessionId && base === executionBase() && loadId === historyLoadSeq && canCommit();
   if (!sessionId) {
     updateExecutionModel({ kind: "history", summaries: [] });
@@ -17487,8 +17508,10 @@ async function loadHistory(prefetched, canCommit = () => true) {
     return;
   }
   const state = historyLoadState(forSession), loadKey = state.key;
-  stopHistoryRetry(state);
-  state.loading = loadId;
+  if (!reconcilePending) {
+    stopHistoryRetry(state);
+    state.loading = loadId;
+  }
   try {
     if (historySession && historySession !== forSession) {
       abortEvents();
@@ -17590,18 +17613,24 @@ async function loadHistory(prefetched, canCommit = () => true) {
       let acknowledgedThrough = 0;
       for (const input of pendingUserInputs.get(forSession) || []) {
         const floor = Math.max(pendingHistoryFloor(input, history, msgs, baseIndex, canonicalHistoryTotal), acknowledgedThrough);
-        const commandText = skillCommandText(input.prompt);
-        const matches = historyUserPromptMatcher(input.prompt, commandText);
-        const submissionFloor = input.settled ? pendingSubmissionFloor(input, history, canonicalHistoryTotal) : null;
-        let found = msgs.findIndex((message, index) => baseIndex + index >= floor && matches(message));
-        if (found < 0 && input.settled) {
-          // Rewinds can invalidate a numeric match floor. Recover the newest
-          // matching row, but never cross a known submission boundary or reuse
-          // an already acknowledged row: completion alone does not prove that
-          // this input was persisted.
-          const recoveryFloor = Math.max(acknowledgedThrough, submissionFloor ?? 0);
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            if (baseIndex + i >= recoveryFloor && matches(msgs[i])) { found = i; break; }
+        const boundary = pendingSubmissionBoundary(input, history, canonicalHistoryTotal);
+        const bubble = input.row.matches?.(".user") ? input.row : input.row.querySelector?.(".user");
+        const messageId = bubble && (bubble.dataset.messageSession == null || bubble.dataset.messageSession === forSession)
+          ? Number(bubble.dataset.messageId) : null;
+        let found = messageId ? msgs.findIndex((message) => message.message_id === messageId
+          && message.role === "user" && !isRuntimeSyntheticUser(message)) : -1;
+        if (found < 0 && boundary.match !== null) {
+          const matchesPrompt = historyUserPromptMatcher(input.prompt, skillCommandText(input.prompt));
+          const matchFloor = Math.max(boundary.match, acknowledgedThrough);
+          for (let i = Math.max(0, matchFloor - baseIndex); i < msgs.length; i++) {
+            const message = msgs[i];
+            const id = message.message_id;
+            // An ID-less stream can use a new history ID after its own done.
+            // The submission prefix and unique prompt must both agree.
+            if (id != null && (messageId || id <= input.afterMessageId)) continue;
+            if (!matchesPrompt(message)) continue;
+            if (found >= 0 || (id != null && !input.completed)) { found = -1; break; }
+            found = i;
           }
         }
         if (found >= 0) {
@@ -17612,7 +17641,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
           revokePreviews(input.row);
         } else {
           input.minIndex = floor;
-          input.displayIndex = submissionFloor ?? floor;
+          input.displayIndex = (input.settled ? boundary.display : null) ?? floor;
           input.beforeKey = history.rows.find((row) => row.historyIndex >= input.displayIndex)?.key || null;
           pending.push(input);
         }
@@ -17775,11 +17804,12 @@ async function loadHistory(prefetched, canCommit = () => true) {
         else root._resetScrollTracking?.();
       }
       followOutput(follow, root);
-      // A partial render below may not rebuild the transcript, so drop the
-      // failure row explicitly instead of relying on reconciliation.
-      if (state.failure?.row) state.failure.row.remove();
-      state.key = staleKey;
-      state.failure = null;
+      if (!reconcilePending) {
+        // A partial render can retain the failure row until the fetch succeeds.
+        if (state.failure?.row) state.failure.row.remove();
+        state.key = staleKey;
+        state.failure = null;
+      }
     } catch (e) {
       console.error("history render failed for session " + forSession, e);
       const clearedTranscript = historySession !== forSession;
@@ -17797,7 +17827,7 @@ async function loadHistory(prefetched, canCommit = () => true) {
       syncStopButton();
     }
   } finally {
-    if (state.loading === loadId) {
+    if (!reconcilePending && state.loading === loadId) {
       state.loading = 0;
       scheduleHistoryRetry(forSession, state);
     }
@@ -18174,7 +18204,7 @@ function applyUserBubbleSkills(bubble, names) {
   bubble.insertBefore(list, bubble.firstChild || null);
 }
 function findUserHistoryIndex(messages, histTotal, prompt, minIndex) {
-  const matches = historyUserPromptMatcher(prompt);
+  const matches = historyUserPromptMatcher(prompt, skillCommandText(prompt));
   const base = Math.max(0, (histTotal || messages.length) - messages.length);
   for (let i = messages.length - 1; i >= 0; i--) {
     const index = base + i;
@@ -18778,7 +18808,7 @@ function pollSwitchRunningState() {
 // Rebuild a compact progress card from replayed turn events. It is not the
 // original live DOM, but it restores thinking, tool cards, the partial answer
 // and any pending question after a page reload.
-function recoveredProgressView(sid = sessionId) {
+function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   const base = executionBase();
   const box = document.createElement("div");
   box.className = "turn recovered";
@@ -19299,6 +19329,9 @@ function recoveredProgressView(sid = sessionId) {
     // Each attachment follows one turn, so its first confirmed ID is stable.
     if (!Number.isSafeInteger(id) || id <= 0 || replayUserId !== null) return false;
     replayUserId = id;
+    if (recoveringInput && pendingUserInputs.get(sid)?.at(-1) === recoveringInput && id > recoveringInput.afterMessageId) {
+      confirmPendingUserMessage(recoveringInput, source, sid, base);
+    }
     reconcileHistory();
     box.parentNode?._executionGroups?.sync();
     executionGroupsFor(box).sync();
@@ -20095,7 +20128,8 @@ async function attachEvents({ replaceOverdue = false } = {}) {
     && replayResume.epoch === epoch && replayResume.view && replayResume.view.box?.parentNode
     ? replayResume : null;
   replayResume = null;
-  let view = resumed ? resumed.view : recoveredProgressView(sid);
+  const pendingInput = pendingUserInputs.get(sid)?.at(-1);
+  let view = resumed ? resumed.view : recoveredProgressView(sid, pendingInput?.awaitingReplay ? pendingInput : null);
   let replaySeq = resumed ? resumed.seq : 0;
   recoveredView = view;
   // recoveredProgressView mounts only after the transcript owner is selected.
@@ -21308,7 +21342,11 @@ function pendingInputAnchor(root) {
     if (node.dataset?.canonicalIdentity && index >= previousIndex) { previous = node; previousIndex = index; }
   }
   if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).sync();
-  return { afterHistoryKey: previous?.dataset.canonicalIdentity || "", afterHistoryIndex: previous ? previousIndex : NaN };
+  const lastStored = root._histSnapshot?.findLast((message) => Number.isSafeInteger(message.message_id));
+  return {
+    afterHistoryKey: previous?.dataset.canonicalIdentity || "", afterHistoryIndex: previous ? previousIndex : NaN,
+    afterMessageId: lastStored?.message_id ?? 0,
+  };
 }
 async function send() {
   if (!canSend()) { syncStopButton(); return; }
@@ -21384,6 +21422,7 @@ async function send() {
   const userInput = {
     row: userBubble.parentNode, prompt, minIndex: rewindFloor, settled: false,
     submittedIndex: rewindFloor, ...pendingInputAnchor($("msgs")), afterInput: pendingInputs.at(-1) || null,
+    newSession: !draftSession,
   };
   pendingInputs.push(userInput);
   pendingUserInputs.set(sid, pendingInputs);
@@ -21401,7 +21440,7 @@ async function send() {
   // One controller covers both the header wait and the response body. A
   // foreground resume can expire the same deadline if timers were suspended.
   const controller = new AbortController();
-  let turnStarted = false, recoverReason = "";
+  let turnStarted = false, finished = false, recoverReason = "";
   const headerWaitMs = 10000;
   const stallDelay = () => turnStarted ? LIVE_STALL_MS : headerWaitMs;
   const stallReason = () => turnStarted ? "stream stalled (no bytes received)" : "turn response timed out before headers";
@@ -21678,8 +21717,7 @@ async function send() {
   // the turn. Replay uses the same interface with immediate recovery paints.
   const liveView = {
     userMessage(source) {
-      const input = liveEntry.userInput?.row?.querySelector(".msg.user");
-      if (input) setMessageTimestamp(input, source);
+      if (liveEntry.userInput) confirmPendingUserMessage(liveEntry.userInput, source, sid, sendBase);
     },
     endThinking(newRound, outcome) { closeThinkingPhase(newRound, outcome); },
     sealAnswerSegment() { sealAnswerSegment(); },
@@ -21823,6 +21861,7 @@ async function send() {
   };
   let wentStale = false;
   const goStale = (reason, suffix = " — checking server history") => {
+    userInput.awaitingReplay = turnStarted;
     if (sid !== sessionId || sendBase !== executionBase()) { dropBackgroundTurn(box, reason); return; }
     staleSession = sid;
     staleBox = box;
@@ -21861,7 +21900,6 @@ async function send() {
     armProgress();
     const reader = res.body.getReader();
     const framer = createSseFramer();
-    let finished = false;
     setPhase("Waiting for model…");
     for (;;) {
       const { done, value } = await reader.read();
@@ -21879,8 +21917,7 @@ async function send() {
             try {
               const source = JSON.parse(payload);
               if (bubble && source && typeof source === "object") bubble._messageTimeSource = { ...source, source_session_id: sid };
-              const input = liveEntry.userInput?.row?.querySelector(".msg.user");
-              if (input && source?.user_message) setMessageTimestamp(input, source.user_message);
+              if (source?.user_message) liveView.userMessage(source.user_message);
             } catch (_) {}
           }
           closeThinkingPhase();
@@ -21961,11 +21998,13 @@ async function send() {
   clearInterval(phaseTimer);
   thinkingRates.stop();
   clearSideNoteReply?.();
+  if (turnStarted && !userInput.referenceRejected) userInput.settled = true;
+  if (finished) {
+    userInput.completed = true;
+    if (!userBubble.dataset.messageId && $("msgs")._histSnapshot?.length) reconcileLoadedUserInput(userInput, sid, sendBase);
+  }
   updateExecutionModel({ kind: "live", entry: null }, sid, sendBase);
   if (wentStale || sid !== sessionId || sendBase !== executionBase()) activity.remove?.();
-  // The server persisted this input before it ran the turn, so history keeps
-  // it even if the page's message count drifted.
-  if (turnStarted && !userInput.referenceRejected) userInput.settled = true;
   // The feed that just ended owns the truth about the turn it carried, same
   // as at stream start: the live-stream leg drops with the map entry above,
   // and a `turnRunning` sample taken mid-turn (screen locked, app switched)

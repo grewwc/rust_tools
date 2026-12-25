@@ -170,11 +170,37 @@ fn prepare_child_prompt(
     proxy_active: bool,
     title_seed: SessionTitleSeed,
 ) -> (String, SessionTitleSeed) {
-    use super::driver::proxy;
+    use super::{
+        driver::proxy,
+        history::{
+            is_command_only_user_text, strip_session_title_image_placeholders,
+            strip_terminal_prompt_echo,
+        },
+    };
 
     overrides.native_skill_prefix = false;
-    if proxy::is_command(&prompt) || (proxy_active && proxy::should_relay(&prompt)) {
+    if proxy::is_command(&prompt) {
         return (prompt, SessionTitleSeed::Disabled);
+    }
+    let title_seed = if proxy_active && is_command_only_user_text(&prompt) {
+        SessionTitleSeed::Disabled
+    } else {
+        title_seed
+    };
+    if proxy_active && proxy::should_relay(&prompt) {
+        let question = match &title_seed {
+            SessionTitleSeed::Legacy(_) => prompt.as_str(),
+            SessionTitleSeed::Explicit(question) => question,
+            SessionTitleSeed::Disabled => return (prompt, SessionTitleSeed::Disabled),
+        };
+        let (question, _) = strip_session_title_image_placeholders(question);
+        let question = strip_terminal_prompt_echo(&question);
+        let title_seed = if is_command_only_user_text(&question) {
+            SessionTitleSeed::Disabled
+        } else {
+            SessionTitleSeed::from_optional(Some(&question), None)
+        };
+        return (prompt, title_seed);
     }
     overrides.native_skill_prefix = !overrides.skills.is_empty();
     (

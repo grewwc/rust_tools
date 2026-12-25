@@ -79,7 +79,7 @@ pub(in crate::ai) use sessions::{
 };
 pub(in crate::ai) use sessions::{
     extract_first_sentence, is_question_session_title, is_session_locator_only,
-    legacy_session_summary, summarize_first_prompt,
+    legacy_session_summary, strip_session_title_image_placeholders, summarize_first_prompt,
 };
 pub(in crate::ai) use sessions::{is_command_only_user_text, is_slash_command_text};
 #[allow(unused_imports)]

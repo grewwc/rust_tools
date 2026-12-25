@@ -53,6 +53,7 @@ vm.createContext = (sandbox = {}) => {
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 const historyRetrySrc = script.slice(script.indexOf("// BEGIN history retry"), script.indexOf("// END history retry"));
 const userOriginHelpers = script.slice(script.indexOf("function isRuntimeSyntheticUser("), script.indexOf("const PHONE_LAYOUT_QUERY"));
+const skillCommandHelpers = script.slice(script.indexOf("const SKILL_COMMAND_HEAD_RE"), script.indexOf("function pendingHistoryFloor("));
 // The layout-hold helpers are shared by the composer and the turn state; the
 // slices below run on their own, so they carry the helpers with them.
 const layoutHoldSrc = script.slice(
@@ -754,6 +755,7 @@ test("a live user bubble resolves the canonical index before rewinding", async (
   });
   vm.runInContext(script.slice(start, end), context);
   vm.runInContext(userOriginHelpers, context);
+  vm.runInContext(skillCommandHelpers, context);
   context.addLiveUserBubble("repeat", "repeat", "session-1", 10);
   assert.equal(actions.length, 1);
   assert.deepEqual(host.child.children, [actions[0], bubble]);
@@ -761,6 +763,37 @@ test("a live user bubble resolves the canonical index before rewinding", async (
   assert.deepEqual(rewinds, [[10, "repeat", "session-1"]]);
   assert.deepEqual(notes, []);
   assert.match(script, /addLiveUserBubble\(text\.trim\(\) \? text : "\(images only\)", prompt, sid, rewindFloor, images, skillSelection\.skills\);/);
+});
+
+test("a live skill-command bubble resolves its canonical rewind anchor after interruption", async () => {
+  const start = script.indexOf("function attachUserRewind(");
+  const end = script.indexOf("async function rewindTo(", start);
+  assert.ok(start >= 0 && end > start);
+  const { actions, bubble, createElement } = rewindDomFixture();
+  const rewinds = [];
+  const notes = [];
+  const question = "show this dashboard";
+  const prompt = "/skills era-cli\n" + question;
+  const context = vm.createContext({
+    document: { createElement },
+    addMsg: () => bubble,
+    api: async () => ({
+      headers: { get: () => "8" },
+      json: async () => [
+        { role: "user", content: question },
+        { role: "assistant", content: "request canceled by user while waiting for response headers" },
+      ],
+    }),
+    note: (message) => notes.push(message),
+    rewindTo: (...args) => rewinds.push(args),
+  });
+  vm.runInContext(script.slice(start, end), context);
+  vm.runInContext(userOriginHelpers, context);
+  vm.runInContext(skillCommandHelpers, context);
+  context.addLiveUserBubble(prompt, prompt, "session-1", 4);
+  await actions[0].onclick({ stopPropagation() {} });
+  assert.deepEqual(rewinds, [[6, prompt, "session-1"]]);
+  assert.deepEqual(notes, []);
 });
 
 test("a live image bubble resolves its canonical rewind anchor after interruption", async () => {
@@ -790,6 +823,7 @@ test("a live image bubble resolves its canonical rewind anchor after interruptio
     });
     vm.runInContext(script.slice(start, end), context);
     vm.runInContext(userOriginHelpers, context);
+    vm.runInContext(skillCommandHelpers, context);
     context.addLiveUserBubble("look", "look\n[[image:p.png]]", "session-1", 0);
     await actions[0].onclick({ stopPropagation() {} });
     assert.deepEqual(rewinds, [[0, "look", "session-1"]]);
@@ -2111,14 +2145,11 @@ test("stale history appends canonical progress without replacing its prefix", as
   assert.deepEqual(renderedKeys(h.root), ["mounted-old", "new", "newer"]);
 });
 
-test("a settled input whose recorded floor drifted is reconciled, not duplicated", async () => {
-  // The page can believe the session is longer than the store (another client
-  // rewound it), so the floor captured at send time sits past the message.
-  // A settled input is certainly persisted: leaving its local row in the
-  // transcript showed the same question twice, with the copy pinned to the end.
-  const row = { key: "pending-user", remove() {} };
+test("a confirmed input reconciles when its recorded floor drifted", async () => {
+  // The stream ID remains authoritative when a rewind invalidates the floor.
+  const row = { key: "pending-user", querySelector: () => ({ dataset: { messageId: "70" } }), remove() {} };
   const h = historyHarness({ messages: [
-    { role: "user", content: "定一个中午11点的闹钟" },
+    { role: "user", content: "定一个中午11点的闹钟", message_id: 70 },
     { role: "assistant", content: "reply" },
   ] });
   h.context.pendingUserInputs.set("s", [
@@ -2142,6 +2173,7 @@ test("a /skills command's question acknowledges the command-prefixed input", asy
     row,
     prompt: "/skills mr-review-verdict bytedcli\n仔细review这个MR： https://example.test/mr/79",
     minIndex: 0,
+    newSession: true,
     settled: true,
   }]);
   await h.context.loadHistory();
@@ -2231,7 +2263,11 @@ for (const prefix of ["old", "different"]) test(`unacknowledged user input survi
   const old = { key: "old", classList: { contains: (name) => name === "user-msg-row" } };
   const user = { key: "pending-user" }, live = { key: "running" };
   const h = historyHarness({ existingKeys: [prefix], existingNodes: [old, user, live] });
-  h.context.pendingUserInputs.set("s", [{ row: user, prompt: "prompt", minIndex: 2 }]);
+  h.rows[1].identity = "prior reply";
+  h.context.pendingUserInputs.set("s", [{
+    row: user, prompt: "prompt", minIndex: 2, submittedIndex: 2,
+    afterHistoryKey: "prior reply", afterHistoryIndex: 1,
+  }]);
   h.context.turns.set("s", { box: live });
   const older = [{ role: "user", content: "prompt" }, { role: "assistant", content: "reply" }];
   await h.context.loadHistory({ messages: older, histTotal: 2 });
@@ -2250,7 +2286,7 @@ for (const caption of ["caption", ""]) for (const ocr of [false, true]) test(`pe
   const user = { key: "pending-user" };
   const h = historyHarness({ existingNodes: [user] });
   vm.runInContext(script.slice(script.indexOf("function textOf("), script.indexOf("// Persisted runtime origin sidecar")), h.context);
-  h.context.pendingUserInputs.set("s", [{ row: user, prompt: caption + "\n[[image:p.png]]", minIndex: 0 }]);
+  h.context.pendingUserInputs.set("s", [{ row: user, prompt: caption + "\n[[image:p.png]]", minIndex: 0, newSession: true }]);
   const content = ocr ? caption + "\n\n[Attached Image Content via ocr]\nrecognized text" : [
     { type: "reference", kind: "image", name: "p.png", asset: "attachments/p.png" },
     { type: "text", text: caption },
@@ -2360,6 +2396,7 @@ test("image reread followups stay internal without losing real prompts or canoni
     ["function textOf(", "const PHONE_LAYOUT_QUERY"],
     ["function historyRowsOf(", "function attachLiveBox("],
     ["function questionRowsOf(", "async function openQuestionPanel("],
+    ["const SKILL_COMMAND_HEAD_RE", "function pendingHistoryFloor("],
     ["function findUserHistoryIndex(", "function addLiveUserBubble("],
     ["function taskResultHasException(", "const SUBAGENT_SNAPSHOT_STALE_MS"],
   ];
@@ -2609,7 +2646,7 @@ test("/task and /discuss render the real command once and hide the synthetic hos
 
     const optimistic = h.context.addUserBubble(command, undefined, h.root);
     h.context.pendingUserInputs.set("s", [{
-      row: optimistic, prompt: command, minIndex: 0, settled: true, submittedIndex: 0,
+      row: optimistic, prompt: command, minIndex: 0, settled: true, submittedIndex: 0, newSession: true,
     }]);
     await h.context.loadHistory();
     assert.deepEqual(h.rendered, [command, "working"]);
@@ -2850,12 +2887,15 @@ test("a settled real prompt canonicalizes after a delayed history snapshot", asy
   assert.deepEqual(h.root.children, mounted);
 });
 
-test("a settled submission index invalidated by a full rewind still reconciles", async () => {
+test("a confirmed submission invalidated by a full rewind still reconciles by ID", async () => {
   const h = indexedHistoryHarness({ messages: [
-    { role: "user", content: "restored prompt" }, { role: "assistant", content: "reply" },
+    { role: "user", content: "restored prompt", message_id: 70 }, { role: "assistant", content: "reply" },
   ] });
+  const row = h.context.addUserBubble("restored prompt", undefined, h.root);
+  row.matches = (selector) => selector === ".user";
+  row.dataset.messageId = "70";
   const input = {
-    row: h.context.addUserBubble("restored prompt", undefined, h.root), prompt: "restored prompt", minIndex: 9,
+    row, prompt: "restored prompt", minIndex: 9,
     afterHistoryKey: "removed-anchor", afterHistoryIndex: 8, settled: true, submittedIndex: 9,
   };
   h.context.pendingUserInputs.set("s", [input]);
@@ -2896,6 +2936,7 @@ for (const acknowledged of [false, true]) test(`two pending prompts keep their h
   const first = {
     row: firstRow, prompt: "first prompt", minIndex: 1,
     afterHistoryKey: h.root.lastElementChild.dataset.canonicalIdentity,
+    afterHistoryIndex: Number(h.root.lastElementChild.dataset.canonicalIndex),
   };
   const second = { row: secondRow, prompt: "second prompt", minIndex: 1, afterInput: first };
   h.context.pendingUserInputs.set("s", [first, second]);

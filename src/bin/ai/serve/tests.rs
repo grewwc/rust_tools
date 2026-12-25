@@ -7146,15 +7146,10 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
     let prompt = "  unknown /path\n[[image:a.png]]  \n";
     let title = SessionTitleSeed::Explicit("fixture".to_owned());
     for (text, active, native_prefix, expected) in [
-        (prompt, true, false, SessionTitleSeed::Disabled),
-        (
-            "@skills:literal /help",
-            true,
-            false,
-            SessionTitleSeed::Disabled,
-        ),
-        ("/help", true, true, title.clone()),
-        ("/task review", true, true, title.clone()),
+        (prompt, true, false, title.clone()),
+        ("@skills:literal /help", true, false, title.clone()),
+        ("/help", true, true, SessionTitleSeed::Disabled),
+        ("/task review", true, true, SessionTitleSeed::Disabled),
         ("/proxy off", false, false, SessionTitleSeed::Disabled),
         (
             "/proxy traecli explicit-model",
@@ -7216,7 +7211,7 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
             context.proxy_active,
             title.clone()
         ),
-        (prompt.to_owned(), SessionTitleSeed::Disabled)
+        (prompt.to_owned(), title.clone())
     );
     assert!(
         super::run_session_cd(&state, id, "/cd ..")
@@ -7237,6 +7232,38 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
         (format!("@skills:code-review {prompt}"), title)
     );
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn serve_proxy_session_title_seed_uses_only_clean_submitted_text() {
+    let mut overrides = TurnOverrides {
+        skills: vec!["code-review".into()],
+        ..Default::default()
+    };
+    let prompt = "  [[image:image.png]]\nRestore [[image:other.png]]  login\n  after timeout";
+    for (prompt, supplied, expected) in [
+        (prompt, None, Some("Restore login\nafter timeout")),
+        (
+            prompt,
+            Some("[[image:seed.png]] Login recovery"),
+            Some("Login recovery"),
+        ),
+        (prompt, Some(""), None),
+        (prompt, Some("[[image:seed.png]]"), None),
+        ("[[image:image.png]]", None, None),
+        ("[[image:image.png]]\n/audit review", None, None),
+        ("/unknown review", Some("Ignore this seed"), None),
+    ] {
+        let seed = SessionTitleSeed::from_optional(supplied, Some(prompt));
+        let (prepared, seed) =
+            super::prepare_child_prompt(prompt.to_owned(), &mut overrides, true, seed);
+        assert_eq!(prepared, prompt);
+        assert!(!overrides.native_skill_prefix);
+        assert_eq!(
+            seed,
+            SessionTitleSeed::from_optional(Some(expected.unwrap_or("")), None)
+        );
+    }
 }
 
 fn upload(name: &str, bytes: &[u8]) -> ServeImageUpload {

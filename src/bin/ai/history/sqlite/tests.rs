@@ -927,7 +927,9 @@ fn stale_patch_targets_survive_history_replacement_and_clear_with_session() {
 }
 
 #[test]
-fn first_user_prompt_skips_preserved_content_notices() {
+fn first_user_prompt_skips_preserved_content_notices_and_proxy_side_notes() {
+    use super::super::proxy_side_note_message;
+
     let dir = std::env::temp_dir().join(format!(
         "first_prompt_test_{}_{}",
         std::process::id(),
@@ -947,6 +949,7 @@ fn first_user_prompt_skips_preserved_content_notices() {
             msg("user", "较早的用户图片内容已归档，归档文件: /tmp/2"),
             msg("user", "较早的用户图片内容已归档，归档文件: /tmp/3"),
             msg("user", "较早的用户图片内容已归档，归档文件: /tmp/4"),
+            proxy_side_note_message("Private side note".into(), "agent"),
             msg("user", "这是实际用户请求"),
             msg("user", "这是后续用户请求"),
         ],
@@ -959,6 +962,38 @@ fn first_user_prompt_skips_preserved_content_notices() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn first_user_prompt_skips_cached_proxy_side_note() {
+    use super::super::proxy_side_note_delivery_message;
+
+    let dir = std::env::temp_dir().join(format!("first-prompt-proxy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("history.db");
+    append_proxy_reply_sqlite(
+        &path,
+        Some(proxy_side_note_delivery_message(
+            "Private side note".into(),
+            "agent",
+            "delivery-1",
+        )),
+        "Private proxy answer".into(),
+        &["Private activity".into()],
+    )
+    .unwrap();
+    assert_eq!(read_first_user_prompt_sqlite(&path).unwrap(), None);
+
+    let prompt = "[[image:image.png]]\nTroubleshoot proxy title generation";
+    append_proxy_input_sqlite(&path, prompt.into()).unwrap();
+    assert_eq!(
+        read_session_list_metadata_sqlite(&path)
+            .unwrap()
+            .first_user_prompt
+            .as_deref(),
+        Some(prompt)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

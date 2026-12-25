@@ -2765,13 +2765,18 @@ for (const retire of ["completed", "stale"]) test("owned live turn reconciles hi
     { role: "tool", content: "current tool result" },
   ];
   const h = retainedHistoryHarness(messages), c = h.c;
+  await c.loadHistory({ messages: messages.slice(0, 2), histTotal: 2 });
+  const anchor = h.root.lastElementChild.dataset;
   const optimistic = c.document.createElement("div");
   optimistic.className = "msg user"; optimistic.textContent = "question";
   h.root.appendChild(optimistic);
   const box = c.document.createElement("div"); box.className = "turn";
   h.root.appendChild(box);
   fixtureFold(() => c.document.createElement("div"), "tool", "current tool result", box);
-  const input = { row: optimistic, prompt: "question", minIndex: 2, settled: false };
+  const input = {
+    row: optimistic, prompt: "question", minIndex: 2, submittedIndex: 2, settled: false,
+    afterHistoryKey: anchor.canonicalIdentity, afterHistoryIndex: Number(anchor.canonicalIndex),
+  };
   c.pendingUserInputs.set("s", [input]);
   c.turns.set("s", { box, userInput: input });
   const assertOwned = () => {
@@ -2825,7 +2830,7 @@ test("phone history window keeps an owned live turn from rendering its tools twi
   const box = c.document.createElement("div"); box.className = "turn";
   h.root.appendChild(box);
   fixtureFold(() => c.document.createElement("div"), "show_changes", "current tool result", box);
-  const input = { row: optimistic, prompt: "long turn", minIndex: 0, settled: false };
+  const input = { row: optimistic, prompt: "long turn", minIndex: 0, newSession: true, settled: false };
   c.pendingUserInputs.set("s", [input]);
   c.turns.set("s", { box, userInput: input });
   const count = () => executionRecords(h.root).filter((row) => row.body.textContent === "current tool result").length;
@@ -5422,6 +5427,200 @@ function realSendHarness(options) {
   });
   return sendHarness(options);
 }
+
+function optimisticHistoryHarness() {
+  const h = realSendHarness(), { c } = h, root = h.elements.msgs, sid = c.sessionId;
+  let rows = [];
+  Object.assign(c, {
+    Date: class extends Date { static now() { return 1000; } },
+    historySession: "", historyKeys: [], navigator: { onLine: true }, staleKey: "", revokePreviews() {},
+    console: { error(...args) { assert.fail(args.map(String).join(" ")); } },
+    readHistorySnapshot: async () => ({ messages: rows, histTotal: rows.length }),
+  });
+  for (const [from, to] of [
+    ["function histKey(", "// The prompt rail outlives individual transcript nodes:"],
+    ["function armHistoryFollow()", "function attachLiveBox("],
+    ["async function loadHistory(", "// Scrolling to the top of the transcript"],
+  ]) vm.runInContext(script.slice(script.indexOf(from), script.indexOf(to, script.indexOf(from))), c);
+  return {
+    ...h, root, sid,
+    users: () => Array.from(root.querySelectorAll(".user")),
+    load(messages) {
+      rows = messages;
+      return c.loadHistory({ sessionId: sid, messages, histTotal: messages.length });
+    },
+  };
+}
+
+test("proxy image prompt replaces its optimistic row when history arrives", async (t) => {
+  const caption = "Review this image";
+  const prompt = caption + "\n[[image:image.png]]";
+  for (const { name, historyFirst, changedText, noStreamId, noHistoryId, repeated, sameSecondOlder } of [
+    { name: "SSE first with a different stored body", changedText: true },
+    { name: "history first", historyFirst: true },
+    { name: "SSE without a message ID", noStreamId: true },
+    { name: "history without a message ID", noHistoryId: true },
+    { name: "legacy SSE and history without message IDs", noStreamId: true, noHistoryId: true },
+    { name: "identical prompts with distinct IDs", repeated: true },
+    { name: "SSE without an ID after an identical older prompt", noStreamId: true, repeated: true },
+    { name: "same-second older identical ID-bearing row cannot claim the optimistic prompt",
+      noStreamId: true, repeated: true, sameSecondOlder: true },
+  ]) await t.test(name, async () => {
+    const h = optimisticHistoryHarness(), { c, root, sid, users, load } = h;
+    const createdAt = 1700000000;
+    const user = { role: "user", content: changedText ? caption + " (stored)" : prompt, created_at: createdAt };
+    if (!noHistoryId) user.message_id = 70;
+    const metadata = { created_at: createdAt };
+    if (!noStreamId) metadata.message_id = 70;
+    const sse = () => h.frame("proxy_backend", { backend: "traecli", user_message: metadata });
+    const earlier = { role: "user", content: prompt, message_id: 69 };
+    if (sameSecondOlder) earlier.created_at = createdAt;
+    const baseline = noHistoryId ? [{ role: "assistant", content: "Previous reply" }] : [];
+    const rows = repeated ? [earlier, user] : [...baseline, user];
+    const expectedIds = rows.filter((row) => row.role === "user")
+      .map((row) => row.message_id == null ? undefined : String(row.message_id));
+
+    await load(baseline);
+    c.pendingImages = [{ filename: "image.png", data_base64: "AA==" }];
+    const { userInput } = await h.start(caption);
+    await h.accept();
+    try {
+      const optimistic = userInput.row.querySelector(".user");
+      assert.deepEqual(users(), [optimistic]);
+      assert.equal(h.requests[0].body.prompt, prompt);
+      if (changedText) c.sessionId = "target-session";
+      if (!historyFirst) await sse();
+      c.sessionId = sid;
+      if (repeated) {
+        // This snapshot was captured before the current prompt reached history.
+        await load([earlier]);
+        assert.equal(users().length, 2, "the older ID cannot acknowledge the local prompt");
+        assert.equal(userInput.row.parentNode, root);
+        assert.equal(userInput.historyIndex, undefined);
+        assert.equal(userInput.historyIdentity, undefined);
+      }
+      if (historyFirst) {
+        await load(rows);
+        assert.equal(users().length, rows.length + 1, "an ID-bearing row waits for stream identity evidence");
+        assert.equal(userInput.row.parentNode, root);
+        await sse();
+      } else if (noStreamId && !noHistoryId) {
+        assert.equal(optimistic.dataset.messageId, undefined);
+        assert.equal(optimistic.querySelector(".message-time").getAttribute("datetime"), new Date(createdAt * 1000).toISOString());
+        await h.frame("answer_pending", { user_message: { message_id: 70 } });
+      }
+      await load(rows);
+      assert.equal(users().length, expectedIds.length, "history replaces the optimistic bubble during the live turn");
+      assert.equal(userInput.row.parentNode, null);
+      assert.equal(userInput.historyIndex, rows.length - 1);
+      const legacy = noStreamId && noHistoryId;
+      assert.equal(optimistic.dataset.messageId, legacy ? undefined : "70");
+      assert.equal(optimistic.dataset.messageSession, legacy ? undefined : sid);
+      assert.equal(optimistic.querySelector(".message-time").getAttribute("datetime"), new Date(createdAt * 1000).toISOString());
+
+      const assertCanonicalUsers = () => assert.deepEqual(users().map((bubble) => bubble.dataset.messageId), expectedIds);
+      assertCanonicalUsers();
+      await h.finish(() => h.reader.frame("event: done\n\n"));
+      await load(rows);
+      assertCanonicalUsers();
+    } finally {
+      if (h.reader.pending()) await h.finish(() => h.reader.frame("event: done\n\n"));
+      c.stopConfirmPoll();
+      c.stopStaleFollow();
+    }
+  });
+});
+
+for (const idSource of ["header", "done"]) test(`replay ${idSource} confirms the disconnected POST's prompt`, async () => {
+  const h = optimisticHistoryHarness(), { c, root, sid, users, load } = h;
+  const earlier = { role: "user", content: "Earlier question", message_id: 69 };
+  const user = { role: "user", content: "Canonical prompt body", message_id: 70 };
+  const fetch = c.fetch;
+  c.fetch = async (url, options) => {
+    const response = await fetch(url, options);
+    if (idSource !== "header" || !new URL(url).pathname.endsWith("/events")) return response;
+    return { ...response, headers: new Headers({ "x-replay-user-message-id": "70" }) };
+  };
+  await load([earlier]);
+  const { userInput } = await h.start("Optimistic prompt body");
+  await h.accept();
+  await h.finish(() => h.reader.reject("POST disconnected"));
+  try {
+    const replay = h.replays[0];
+    assert.ok(replay?.pending(), "the accepted POST hands off to replay");
+    await load([earlier, user]);
+    if (idSource === "done") {
+      assert.equal(userInput.row.parentNode, root);
+      replay.frame(replaySeamFrame("done", { user_message: { message_id: 70 } }));
+      await new Promise(setImmediate);
+    }
+    const bubble = userInput.row.querySelector(".user");
+    assert.equal(bubble.dataset.messageId, "70");
+    assert.equal(bubble.dataset.messageSession, sid);
+    assert.equal(userInput.historyIndex, 1);
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["69", "70"]);
+  } finally {
+    await h.dispose();
+  }
+});
+
+for (const refreshPending of [false, true]) test(`POST done confirms its already-mounted history prompt (refresh pending=${refreshPending})`, async () => {
+  const h = optimisticHistoryHarness(), { c, users, load } = h;
+  const prompt = "History first";
+  const user = { role: "user", content: prompt, message_id: 70 };
+  await load([]);
+  const { userInput } = await h.start(prompt);
+  await h.accept();
+  await load([user]);
+  assert.equal(users().length, 2, "history arrived before the POST supplied the ID");
+  let refresh, release;
+  if (refreshPending) {
+    c.readHistorySnapshot = () => new Promise((resolve) => { release = resolve; });
+    refresh = c.loadHistory();
+  }
+  await h.finish(() => h.reader.frame(replaySeamFrame("done", { user_message: { message_id: 70 } })));
+  assert.equal(userInput.historyIndex, 0);
+  assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
+  if (refresh) {
+    release({ messages: [user, { role: "user", content: "Later prompt", message_id: 71 }], histTotal: 2 });
+    await refresh;
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["70", "71"], "the in-flight refresh still commits");
+  }
+  await h.dispose();
+});
+
+test("a completed POST without an SSE ID matches the new ID after its submission boundary", async () => {
+  const h = optimisticHistoryHarness(), { users, load } = h;
+  const prompt = "Repeated question";
+  const earlier = { role: "user", content: prompt, message_id: 69, created_at: 1700000000 };
+  const current = { ...earlier, message_id: 70 };
+  await load([earlier]);
+  const { userInput } = await h.start(prompt);
+  await h.accept();
+  await h.frame("proxy_backend", { backend: "traecli", user_message: { created_at: 1700000000 } });
+  await load([earlier]);
+  assert.equal(userInput.historyIndex, undefined, "a known pre-submission ID cannot confirm the prompt");
+  await load([earlier, current]);
+  await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+  assert.equal(userInput.historyIndex, 1);
+  assert.deepEqual(users().map((node) => node.dataset.messageId), ["69", "70"]);
+  await h.dispose();
+});
+
+for (const rewound of [false, true]) test(`legacy text cannot claim an old prompt (${rewound ? "rewound anchor" : "unseen history"})`, async () => {
+  const h = optimisticHistoryHarness(), { root, users, load } = h;
+  const old = { role: "user", content: "Repeated legacy prompt" };
+  await load(rewound ? [old, { role: "assistant", content: "Removed anchor" }] : []);
+  const { userInput } = await h.start(old.content);
+  await h.accept();
+  await load([old]);
+  assert.equal(userInput.row.parentNode, root, "the old history row cannot retire the in-flight prompt");
+  await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+  await load([old]);
+  assert.equal(userInput.historyIndex, undefined);
+  assert.equal(users().length, 2, "the settled input still needs a valid boundary");
+  await h.dispose();
+});
 
 function originatingPostHarness(running) {
   const h = realSendHarness({ phone: true }), c = h.c;

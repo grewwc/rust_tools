@@ -2750,7 +2750,9 @@ mod tests {
 
     #[tokio::test]
     async fn serve_proxy_legacy_title_uses_first_native_message() {
-        use crate::ai::history::{append_history_messages, proxy_transcript_message};
+        use crate::ai::history::{
+            append_history_messages, proxy_side_note_message, proxy_transcript_message,
+        };
 
         let root = std::env::temp_dir().join(format!("proxy-title-{}", uuid::Uuid::new_v4()));
         let history_file = root.join("history.sqlite");
@@ -2762,6 +2764,7 @@ mod tests {
             &[
                 proxy_transcript_message("user", "Private relay request".into()),
                 proxy_transcript_message("assistant", "Private relay answer".into()),
+                proxy_side_note_message("Private side note".into(), "agent"),
             ],
         )
         .unwrap();
@@ -2799,6 +2802,50 @@ mod tests {
         let title = store.read_session_title_with_origin(id).unwrap().unwrap();
         assert_eq!(title.text, "Repair login redirect");
         assert_eq!(title.origin, SessionTitleOrigin::Model);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn serve_proxy_session_title_uses_only_explicit_seed() {
+        use crate::ai::history::{append_proxy_input, append_proxy_reply, proxy_side_note_message};
+
+        let root = std::env::temp_dir().join(format!("proxy-title-{}", uuid::Uuid::new_v4()));
+        let history_file = root.join("history.sqlite");
+        let store = session_title_store(&history_file);
+        let id = "proxy-title";
+        let path = store.session_history_file(id);
+        let prompt = "[[image:image.png]]\nRestore login after timeout";
+        append_proxy_input(&path, prompt.into()).unwrap();
+        append_proxy_reply(
+            &path,
+            Some(proxy_side_note_message("Private side note".into(), "agent")),
+            "Private relay answer".into(),
+            &["Private activity".into()],
+        )
+        .unwrap();
+
+        let seed = SessionTitleSeed::Explicit("Restore login after timeout".into());
+        let request = |messages: Vec<Message>| {
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].role, "user");
+            assert_eq!(messages[0].content, "Restore login after timeout");
+            std::future::ready(Some("Login timeout recovery".into()))
+        };
+        assert!(
+            generate_session_title_outside_turn_with_request(&history_file, id, &seed, request)
+                .await
+        );
+        store
+            .write_session_title_with_origin(id, "[[image:old.png]]", SessionTitleOrigin::Model)
+            .unwrap();
+        assert!(
+            generate_session_title_outside_turn_with_request(&history_file, id, &seed, request)
+                .await
+        );
+        let title = store.read_session_title_with_origin(id).unwrap().unwrap();
+        assert_eq!(title.text, "Login timeout recovery");
+        assert_eq!(title.origin, SessionTitleOrigin::Model);
+        assert_eq!(store.read_all_messages(id).unwrap()[0].content, prompt);
         std::fs::remove_dir_all(root).unwrap();
     }
 
