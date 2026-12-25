@@ -36,6 +36,7 @@ const SESSION_SERVE_AGENT_META_KEY: &str = "serve_agent";
 const SESSION_SERVE_EFFORT_META_KEY: &str = "serve_reasoning_effort";
 const SESSION_SUBAGENT_BACKEND_META_KEY: &str = "session_subagent_backend";
 const SESSION_SUBAGENT_MODEL_META_KEY: &str = "session_subagent_model";
+const SESSION_SUBAGENT_WORKER_MODELS_META_KEY: &str = "session_subagent_worker_models";
 const SESSION_SUBAGENT_KERNEL_MODEL_META_KEY: &str = "session_subagent_kernel_model";
 const SESSION_DEFAULT_SKILLS_META_KEY: &str = "session_default_skills";
 const SESSION_WRITE_ROOTS_META_KEY: &str = "session_write_roots";
@@ -70,7 +71,10 @@ pub(in crate::ai) use metadata::{
     write_session_archived_sqlite, write_session_cwd_sqlite, write_session_mark_sqlite,
     write_session_serve_config_sqlite, write_session_serve_proxy_sqlite, write_session_title_sqlite,
 };
-pub(in crate::ai) use metadata::{read_traecli_task_sandbox, write_traecli_task_sandbox};
+pub(in crate::ai) use metadata::{
+    CodexTaskLaunch, read_codex_task_launch, read_traecli_task_sandbox, write_codex_task_launch,
+    write_traecli_task_sandbox,
+};
 pub(in crate::ai) use outcomes::{
     ENCRYPTED_REASONING_REPLAY_REJECTIONS_MAX_ENTRIES, append_interrupted_stream_diagnostic_sqlite,
     append_skill_activation_event_sqlite, append_tool_execution_outcomes_sqlite,

@@ -25,8 +25,8 @@ mod git;
 mod lexer;
 mod osascript;
 mod policy;
+mod subagent;
 mod substitute;
-mod traecli;
 mod wrapper;
 
 // Re-export names that sibling modules, the inline tests, and external callers
@@ -848,7 +848,7 @@ mod tests {
         assert!(validate("printf '%s' stash").is_ok());
     }
 
-    // ---- direct TraeCLI execution ----
+    // ---- direct subagent CLI execution ----
 
     #[test]
     fn blocks_direct_traecli_programs_and_paths() {
@@ -866,19 +866,45 @@ mod tests {
         ] {
             let err = validate(command).unwrap_err();
             assert!(
-                err.contains("task_spawn"),
+                err.contains("task_spawn") && err.contains("backend: \"traecli\""),
                 "expected task_spawn hint for {command}, got: {err}"
             );
         }
     }
 
     #[test]
-    fn allows_task_payloads_and_literal_text_mentioning_traecli() {
+    fn blocks_direct_codex_programs_and_wrappers() {
+        for command in [
+            "codex",
+            "codex exec --json",
+            "/usr/local/bin/codex exec --json",
+            "./codex exec --json",
+            "env VAR=1 codex exec --json",
+            "timeout 30 /usr/local/bin/codex exec --json",
+            "nohup env codex exec --json",
+            "command codex exec --json",
+            "echo ok && codex exec --json",
+        ] {
+            let err = validate(command).unwrap_err();
+            assert!(
+                err.contains("task_spawn") && err.contains("backend: \"codex\""),
+                "expected codex task_spawn hint for {command}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_task_payloads_and_literal_text_mentioning_subagent_clis() {
         assert!(
             validate(r#"echo '{"tool":"task_spawn","arguments":{"backend":"traecli"}}'"#).is_ok()
         );
         assert!(validate("printf '%s' traecli").is_ok());
         assert!(validate("grep -rn traecli src/bin/ai/tools/task_tools").is_ok());
+        assert!(
+            validate(r#"echo '{"tool":"task_spawn","arguments":{"backend":"codex"}}'"#).is_ok()
+        );
+        assert!(validate("printf '%s' codex").is_ok());
+        assert!(validate("grep -rn codex src/bin/ai/tools/task_tools").is_ok());
     }
 
     // ---- workspace-wide formatting ----

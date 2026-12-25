@@ -2046,7 +2046,7 @@ mod tests {
             current_model: any_model_name(),
             current_agent: "build".to_string(),
             session_default_subagent_backend: Default::default(),
-            session_default_subagent_model: None,
+            session_default_subagent_worker_models: Default::default(),
             session_default_kernel_subagent_model: None,
             session_default_skills: Vec::new(),
             current_agent_manifest: None,
@@ -4079,7 +4079,12 @@ fn prompt_user(app: &mut App) -> io::Result<Option<String>> {
     let (model_label, agent_label, reasoning_effort_label, backend_label) =
         if app.proxy_mode.is_some() {
             let (model, effort) = super::proxy::identity(app)
-                .map(|identity| (identity.model, identity.reasoning_effort.unwrap_or_default()))
+                .map(|identity| {
+                    (
+                        identity.model,
+                        identity.reasoning_effort.unwrap_or_default(),
+                    )
+                })
                 .unwrap_or_else(|| ("TraeCLI".to_string(), String::new()));
             (model, "", effort, "proxy".to_string())
         } else {
@@ -4106,6 +4111,9 @@ fn prompt_user(app: &mut App) -> io::Result<Option<String>> {
         );
         super::commands::publish_checkpoint_names(&checkpoint_store);
         crate::ai::prompt::completion::CommandCompleter::set_current_model_hint(&app.current_model);
+        crate::ai::prompt::completion::CommandCompleter::set_current_subagent_backend(
+            app.session_default_subagent_backend,
+        );
         editor.set_current_model_label(&model_label);
         editor.set_current_agent_label(agent_label);
         editor.set_current_reasoning_effort_label(reasoning_effort_label);

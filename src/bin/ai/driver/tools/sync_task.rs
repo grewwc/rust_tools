@@ -210,6 +210,8 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
         ));
     }
     let prepared = task_tools::prepare_subagent_task(args)?;
+    let backend_id = prepared.backend;
+    let backend = backend_id.resolve();
     let ctx = runtime_ctx::try_current().ok_or_else(|| {
         "foreground subagent dispatch requires an active driver turn (DRIVER_CTX is not set)"
             .to_string()
@@ -293,7 +295,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
         true,
     )
     .map_err(|err| format!("failed to prepare subagent history: {err}"))?;
-    let private_cwd_dir = if prepared.inherit.cwd {
+    let private_cwd_dir = if prepared.inherit.cwd || backend.descriptor().manages_private_cwd {
         None
     } else {
         runtime_ctx::make_subagent_cwd(&scratch_base, &task_id)
@@ -357,8 +359,6 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     let task_agent_manifests = ctx.agent_manifests.clone();
     let log_description = prepared.description.clone();
     let log_agent_name = prepared.agent_name.clone();
-    let backend_id = prepared.backend.id();
-    let backend = backend_id.resolve();
     let execution_mode = backend.execution_mode();
     if parent_agent_team_mode && execution_mode == task_tools::ExecutionMode::KernelDriver {
         task_app.inherit_team_tool_permissions(&ctx.app_proto);
@@ -371,8 +371,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
             .map(|effort| effort.as_str().to_string());
     let identity = backend.attribution(&task_tools::ModelContext {
         kernel_model: &prepared.model,
-        backend_model: prepared.backend_model.as_deref(),
-        session_worker_model: ctx.app_proto.session_default_subagent_model.as_deref(),
+        worker_model: task_tools::WorkerModelInput::Resolved(prepared.backend_model.as_deref()),
         kernel_reasoning_effort: Some(kernel_reasoning_effort),
         backend_reasoning_effort: backend_reasoning_effort.as_deref(),
         selection_explanation: &prepared.selection_explanation,
@@ -455,7 +454,7 @@ pub(super) fn execute_sync_task_with_pre_timeout_wrap_up(
     let backend_parent_history =
         crate::ai::session_mcp::absolute_history_file(&parent_history_path);
     let backend_sandbox = prepared.backend_sandbox;
-    let backend_model = prepared.backend_model.clone();
+    let backend_model = identity.worker_model_override;
     let backend_reasoning_effort = log_reasoning_effort.clone();
     let subagent_image_files = prepared.image_files.clone();
     let continuation = backend.continuation(&task_tools::ContinueContext {

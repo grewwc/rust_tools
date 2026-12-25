@@ -16,6 +16,8 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     supports_worker_model: false,
     supports_resume: false,
     supports_sandbox: false,
+    supports_proxy: false,
+    manages_private_cwd: false,
     side_notes: SideNoteMode::Live,
     display_order: 0,
     use_order: 1,
@@ -53,6 +55,7 @@ impl Backend for KernelBackend {
         ExecutionIdentity {
             backend: DESCRIPTOR.id,
             model: context.kernel_model.to_string(),
+            worker_model_override: None,
             reasoning_effort: context.kernel_reasoning_effort.map(str::to_string),
             selection_explanation: context.selection_explanation.to_string(),
         }

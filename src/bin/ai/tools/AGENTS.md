@@ -37,7 +37,16 @@ Applies to `src/bin/ai/tools/**`. Layers: `registry/` (schema/metadata), `servic
     **History is truth** contract. `task_evidence_read` defaults to progress; exact
     delivered reads neither collect nor mutate state. The bounded ledger points
     to `task_audit`; plan ID mentions affect detail priority only, and lone-spawn
-    hints are one-shot display state.
+    hints are one-shot display state. `task_spawn` exposes backend capabilities
+    from `BackendRegistry::expand_tool_schema` (`task_tools/backends/mod.rs`).
+    Select `codex` with `/subagent`, `/use`, or the task's `backend` field.
+    `a` launches the `codex` executable on `PATH` or the executable at
+    `CODEX_BIN` directly. For a shell alias, use an executable wrapper or symlink
+    on `PATH`, or point `CODEX_BIN` at the executable.
+    `backend_model` overrides the selected CLI's session preference. The Codex
+    fallback is `CODEX_MODEL`, then `ai.codex.default_model`, then the CLI default.
+    `blocked_direct_subagent` (`service/audit/subagent.rs`) routes recognized
+    shell launches to `task_spawn` for task cancellation, evidence, and validation.
 11. **Wall-clock net.** Both `task_wait` and the driver loop reap past
     `SUBAGENT_WALL_CLOCK_TIMEOUT`; both paths signal `cancel_stream` and request
     the Tokio abort first, then publish the terminal timeout status
@@ -62,12 +71,15 @@ Applies to `src/bin/ai/tools/**`. Layers: `registry/` (schema/metadata), `servic
     depth still govern tool visibility. Native workers use the same write-root
     resolver, parent session grants and session temp as the main agent.
     `inherit.cwd` selects the parent's cwd or a private scratch directory.
-    New agent-team TraeCLI threads use host filesystem access by default and
+    New agent-team TraeCLI and Codex threads use host filesystem access by default and
     inherit the turn environment. Explicit `backend_sandbox` restrictions set
-    the sandbox at creation. Team continuations and retries require a sandbox
-    record from a team launch in the parent session. Ordinary continuations
+    `read-only` or `workspace-write` at creation. Ordinary fresh tasks default
+    to `workspace-write` with `inherit.cwd` and `read-only` without it. Team
+    `backend_continue_from` and retries require a launch record for the same
+    backend in the parent session. Ordinary continuations
     explicitly select a restricted sandbox and reject a recorded host-access
     thread. `a` publishes the thread as resumable only after saving its launch
-    record. TraeCLI manages approval in its own tool catalog. Fresh writable
-    team launches forward native additional roots through `--add-dir` (`traecli.rs`).
+    record. External CLIs manage approval in their own tool catalogs. Fresh
+    writable team launches forward native additional roots through `--add-dir`
+    (`task_tools/exec/args.rs`).
 17. **Plan state is durable.** `plan` atomically creates/replaces active state so it survives compression. `plan_update` failures stay non-mutating; only the unknown-step failure path in `update_plan_steps` (`plan_state/store.rs`) reports the full plan, while parameter errors return plain errors. Inspect stored state with `plan_read`, which neither writes nor changes turn binding; `plan_update` is for status changes, never inspection.

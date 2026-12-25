@@ -32,6 +32,22 @@ const NORMAL = { model: "", agent: "", reasoning_effort: "", default_skills: ["o
 const KERNEL = { ...NORMAL, default_skills: ["other-skill", "AGENT-TEAM"], subagent_backend: "kernel", output: "Sticky agent-team: off" };
 const TRAECLI = { ...KERNEL, subagent_backend: "traecli", subagent_model: "worker-model" };
 const PROXY = { ...NORMAL, proxy: { backend: "traecli", model: "direct-model" } };
+const BACKENDS = [
+  { id: "kernel", label: "Kernel", supports_model_pick: true },
+  { id: "traecli", label: "TraeCLI", supports_model_pick: true, supports_worker_model: true,
+    supports_proxy: true, model_discovery: true },
+  { id: "codex", label: "codex", supports_model_pick: true, supports_worker_model: true,
+    supports_proxy: true, model_discovery: true },
+  { id: "other", label: "Other" },
+];
+const CODEX = { ...TRAECLI, subagent_backends: BACKENDS, subagent_backend: "codex",
+  subagent_worker_models: { traecli: "worker-model", codex: "codex-saved" } };
+function backendConfig(cfg, backend, model) {
+  const models = { ...(cfg.subagent_model ? { traecli: cfg.subagent_model } : {}), ...cfg.subagent_worker_models };
+  if (model && backend !== "kernel") models[backend] = model;
+  return { ...cfg, subagent_backend: backend, subagent_worker_models: models,
+    subagent_model: models.traecli || "" };
+}
 const response = (cfg) => ({ ok: true, json: async () => plain(cfg) });
 const turnResponse = (read = async () => ({ done: false, value: Buffer.from("event: done\n\n") })) => ({ ok: true, body: { getReader: () => ({ read }) } });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -45,7 +61,8 @@ function nodeList(nodes = []) {
   return list;
 }
 
-function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, configGet, createSession, skills = [], subagentModels, turnPost, realSkills = false } = {}) {
+function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, configGet, createSession,
+  skills = [], subagentModels, commands = [], turnPost, realSkills = false } = {}) {
   const document = {
     activeElement: null, querySelectorAll: () => nodeList(),
     addEventListener(type, listener) { this["on" + type] = listener; },
@@ -105,8 +122,8 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
   attach("teambody", "teammodes", "teamadvanced", "teamerror");
   attach("teammodes", "teamnormal", "teamcollab");
   attach("teamadvanced", "teambackends", "teamworkerwrap");
-  attach("teambackends", "teamkernel", "teamtraecli");
   attach("teamworkerwrap", "teamworkerlabel", "teamworkerbtn", "teamworkerlist", "teamworkerhint");
+  attach("teamworkerlabel", "teamworkerbackend");
   attach("teamworkerbtn", "teamworkervalue");
   elements.teamworkerbtn.appendChild(node("span"));
   attach("teamworkerlist", "teamworkersearch", "teamworkeroptions", "teamworkerstatus", "teamworkerretry");
@@ -114,7 +131,6 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
   attach("teamcontrols", "teamtrigger");
   attach("teamtrigger", "teamlabel", "teamstatus");
   for (const [id, value] of [["teamnormal", "normal"], ["teamcollab", "team"]]) elements[id].dataset.mode = value;
-  for (const [id, value] of [["teamkernel", "kernel"], ["teamtraecli", "traecli"]]) elements[id].dataset.backend = value;
   for (const [id, values] of [["omodel", ["", "main-model"]], ["oagent", ["", "build"]], ["oeffort", ["", "high"]]]) {
     const el = elements[id] = node("select");
     el.options = values.map((value) => ({ value }));
@@ -167,9 +183,10 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
     fetch: async (url, opts = {}) => {
       const request = { url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : undefined };
       requests.push(request);
-      const pathname = new URL(url).pathname;
+      const { pathname } = new URL(url);
       if (pathname === "/sessions") return createSession ? createSession(request) : response({ id: "fresh" });
       if (pathname === "/subagent-models") return subagentModels ? subagentModels(request) : response({ models: ["worker-model", "other-model"] });
+      if (pathname === "/commands") return response(commands);
       if (pathname.endsWith("/config")) {
         const id = pathname.split("/")[2], current = configs.get(id) || plain(NORMAL);
         if (request.method === "GET") return configGet ? configGet(request) : response(current);
@@ -177,10 +194,9 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
         let next = { ...current, ...request.body };
         if (request.body.subagents) {
           const sub = request.body.subagents;
-          // The server stores the chosen backend explicitly (kernel included)
-          // and reports TraeCLI for a session that never chose one.
-          next = sub.action === "reset" ? { ...current, default_skills: NORMAL.default_skills, subagent_backend: "traecli", subagent_model: "" }
-            : { ...current, default_skills: KERNEL.default_skills, subagent_backend: sub.backend, subagent_model: sub.model || current.subagent_model };
+          next = sub.action === "reset"
+            ? { ...current, default_skills: NORMAL.default_skills, subagent_backend: "", subagent_model: "", subagent_worker_models: {} }
+            : { ...backendConfig(current, sub.backend, sub.model), default_skills: KERNEL.default_skills };
         }
         configs.set(id, next);
         return response(next);
@@ -223,6 +239,7 @@ function harness({ sid = "alpha", phone = true, cfg = NORMAL, configPost, config
   return {
     context, elements, requests, notes, messages, consumed, configs, media, history, listeners, stored,
     state: (id = context.sessionId, base = context.store.base) => context.teamPickState(id, base),
+    backend: (id) => elements.teambackends.children.find((row) => row.dataset.backend === id),
     teamPosts: () => requests.filter((r) => r.method === "POST" && r.body?.subagents),
     turns: () => requests.filter((r) => r.url.endsWith("/turns/stream")),
     async choose(mode, backend = "kernel", model = "") {
@@ -250,6 +267,98 @@ test("normal, Kernel and TraeCLI apply only the supported subagent payloads", as
     assert.deepEqual(h.teamPosts().map((r) => r.body), [expected]);
     assert.equal(h.state().pending, false);
   }
+});
+
+for (const phone of [true, false]) test(`Team selects codex by backend and model ID (phone=${phone})`, async () => {
+  const h = harness({ phone, cfg: { ...NORMAL, subagent_backends: BACKENDS }, subagentModels: (request) => {
+    const backend = new URL(request.url).searchParams.get("backend");
+    return response({ models: backend === "codex" ? [{ id: "codex-model", label: "Display only" }] : ["worker-model"] });
+  } });
+  await h.context.loadSessionConfig();
+  h.context.openTeamSheet();
+  assert.deepEqual(h.elements.teambackends.children.map((row) => row.dataset.backend), BACKENDS.map(({ id }) => id));
+  h.elements.teamcollab.click();
+  h.backend("codex").click();
+  await settle();
+  assert.equal(h.backend("codex").getAttribute("aria-checked"), "true");
+  assert.equal(h.elements.teamworkerbackend.textContent, "codex");
+  assert.equal(h.elements.teamworkervalue.textContent, "CLI default");
+  h.elements.teamworkerbtn.click();
+  const [fallback, choice] = h.elements.teamworkeroptions.children;
+  assert.equal(fallback.dataset.model, "");
+  assert.equal(fallback.children[0].children[0].textContent, "CLI default");
+  assert.equal(choice.dataset.model, "codex-model");
+  assert.equal(choice.children[0].children[0].textContent, "codex-model");
+  choice.click();
+  assert.equal(await h.context.applyTeamDraft(), true);
+  assert.deepEqual(h.teamPosts().map((request) => request.body), [
+    { subagents: { action: "use", backend: "codex", model: "codex-model" } },
+  ]);
+  assert.equal(h.state().choice.model, "codex-model");
+});
+
+test("switching backends restores only their own saved models and sends only a changed model", async () => {
+  const h = harness({ cfg: CODEX });
+  await h.context.loadSessionConfig();
+  assert.deepEqual(plain(h.state().choice), { mode: "team", backend: "codex", model: "codex-saved" });
+  h.context.openTeamSheet();
+  h.backend("other").click();
+  assert.equal(h.elements.teamworkerwrap.hidden, true);
+  h.backend("traecli").click();
+  assert.equal(h.elements.teamworkervalue.textContent, "worker-model");
+  h.backend("codex").click();
+  assert.equal(h.elements.teamworkervalue.textContent, "codex-saved");
+  h.backend("traecli").click();
+  assert.equal(await h.context.applyTeamDraft(), true);
+  assert.deepEqual(h.teamPosts()[0].body, { subagents: { action: "use", backend: "traecli" } });
+  assert.deepEqual(h.configs.get("alpha").subagent_worker_models, { traecli: "worker-model", codex: "codex-saved" });
+  h.configs.set("beta", TRAECLI);
+  h.context.switchSession("beta");
+  await h.context.loadSessionConfig();
+  assert.deepEqual(plain(h.state().choice), { mode: "team", backend: "traecli", model: "worker-model" });
+});
+
+test("an in-flight TraeCLI catalog never replaces codex rows, including after switching back", async () => {
+  const traecli = deferred();
+  const h = harness({ cfg: { ...TRAECLI, subagent_backends: BACKENDS }, subagentModels: (request) => {
+    return new URL(request.url).searchParams.get("backend") === "codex"
+      ? response({ models: ["codex-model"] }) : traecli.promise;
+  } });
+  await h.context.loadSessionConfig();
+  h.context.openTeamSheet();
+  h.backend("codex").click();
+  await settle();
+  const rows = () => h.elements.teamworkeroptions.children.map((row) => row.dataset.model);
+  assert.deepEqual(rows(), ["", "codex-model"]);
+  traecli.resolve(response({ models: ["traecli-model"] }));
+  await settle();
+  assert.deepEqual(rows(), ["", "codex-model"]);
+  h.backend("traecli").click();
+  assert.deepEqual(rows(), ["", "traecli-model", "worker-model"]);
+  h.backend("codex").click();
+  assert.deepEqual(rows(), ["", "codex-model"]);
+  assert.equal(h.requests.filter((request) => request.url.includes("/subagent-models?backend=")).length, 2);
+});
+
+for (const unavailable of ["empty", "error"]) test(`codex accepts a free model ID when discovery is ${unavailable}`, async () => {
+  const h = harness({ cfg: { ...NORMAL, subagent_backends: BACKENDS },
+    subagentModels: () => unavailable === "empty" ? response({ models: [] })
+      : { ok: false, status: 503, json: async () => ({ error: "catalog unavailable" }) } });
+  await h.context.loadSessionConfig();
+  h.context.openTeamSheet();
+  h.elements.teamcollab.click();
+  h.backend("codex").click();
+  await settle();
+  h.elements.teamworkerbtn.click();
+  await settle();
+  const input = h.elements.teamworkersearch;
+  assert.equal(input.type, "text");
+  assert.equal(input.hidden, false);
+  assert.match(h.elements.teamworkerstatus.textContent, unavailable === "empty" ? /codex 未返回模型列表/ : /503 catalog unavailable/);
+  input.value = "  codex-manual  ";
+  input.oninput();
+  assert.equal(await h.context.applyTeamDraft(), true);
+  assert.deepEqual(h.teamPosts()[0].body, { subagents: { action: "use", backend: "codex", model: "codex-manual" } });
 });
 
 test("GET config restores sticky team state independently of backend and output text", async () => {
@@ -701,7 +810,7 @@ test("failed config blocks the first turn, retains selection, text, images and s
   assert.equal(h.turns().length, 0);
   assert.equal(h.state().pending, true);
   assert.equal(h.state().choice.backend, "kernel");
-  assert.equal(h.state().choice.model, "never-send-to-kernel");
+  assert.equal(h.state().choice.model, "", "unsupported model input cannot contaminate the pending choice");
   assert.equal(h.elements.prompt.value, "一起完成这个任务");
   assert.equal(h.context.pendingImages, images);
   assert.equal(h.consumed.length, 0);
@@ -709,7 +818,7 @@ test("failed config blocks the first turn, retains selection, text, images and s
   assert.equal(h.elements.teamtrigger.dataset.state, "error");
   assert.ok(h.notes.some((text) => /503 temporarily offline/.test(text)));
   h.context.openTeamSheet();
-  assert.equal(h.elements["team" + h.state().choice.backend].attrs["aria-checked"], "true");
+  assert.equal(h.backend(h.state().choice.backend).attrs["aria-checked"], "true");
   h.context.closeTeamSheet();
   fail = false;
   h.configs.set("fresh", KERNEL);
@@ -882,9 +991,9 @@ test("keyboard navigation uses real backend radios, traps focus and respects sea
   h.context.openTeamSheet();
   h.context.teamSheetKeydown({ key: "ArrowDown", preventDefault() {} });
   assert.equal(h.elements.teamcollab.attrs["aria-checked"], "true");
-  h.elements.teamkernel.focus();
+  h.backend("kernel").focus();
   h.context.teamSheetKeydown({ key: "ArrowRight", preventDefault() {} });
-  assert.equal(h.elements.teamtraecli.attrs["aria-checked"], "true");
+  assert.equal(h.backend("traecli").attrs["aria-checked"], "true");
   assert.equal(h.elements.teamworkerwrap.hidden, false);
   h.elements.teamapply.focus();
   h.context.teamSheetKeydown({ key: "Tab", preventDefault() {} });
@@ -939,10 +1048,10 @@ test("the subagent model is a list picker fed by /subagent-models and filtered b
   await h.context.loadSessionConfig();
   h.context.openTeamSheet();
   h.elements.teamcollab.click();
-  h.elements.teamtraecli.click();
+  h.backend("traecli").click();
   await settle();
-  assert.ok(h.requests.some((request) => request.url.endsWith("/subagent-models") && request.method === "GET"), "the picker must ask the server for the model list");
-  assert.equal(h.elements.teamworkervalue.textContent, "会话默认");
+  assert.ok(h.requests.some((request) => request.url.endsWith("/subagent-models?backend=traecli") && request.method === "GET"), "the picker must ask the server for the model list");
+  assert.equal(h.elements.teamworkervalue.textContent, "CLI default");
   h.elements.teamworkerbtn.click();
   assert.equal(h.elements.teamworkerlist.hidden, false);
   assert.deepEqual(h.elements.teamworkeroptions.children.map((row) => row.dataset.model), ["", "alpha-model", "beta-model"]);
@@ -962,7 +1071,7 @@ test("the open list floats over the sheet and closes without changing the draft"
   await h.context.loadSessionConfig();
   h.context.openTeamSheet();
   h.elements.teamcollab.click();
-  h.elements.teamtraecli.click();
+  h.backend("traecli").click();
   await settle();
   // Layout boxes are stub data: the trigger sits in the lower half, so the list
   // may grow past the sheet panel top and is bounded by the viewport only.
@@ -988,7 +1097,7 @@ test("the open list floats over the sheet and closes without changing the draft"
   h.elements.teamworkerbtn.click();
   h.elements.teampickpanel.onclick({ target: { closest: () => null } });
   assert.equal(h.elements.teamworkerlist.hidden, true);
-  assert.equal(h.elements.teamworkervalue.textContent, "会话默认", "dismissing the list must not pick a model");
+  assert.equal(h.elements.teamworkervalue.textContent, "CLI default", "dismissing the list must not pick a model");
   assert.equal(h.elements.teamcollab.attrs["aria-checked"], "true");
   assert.equal(h.teamPosts().length, 0);
 });
@@ -1036,7 +1145,7 @@ test("a failed model-list fetch keeps the session-default row and offers a retry
   await h.context.loadSessionConfig();
   h.context.openTeamSheet();
   h.elements.teamcollab.click();
-  h.elements.teamtraecli.click();
+  h.backend("traecli").click();
   await settle();
   h.elements.teamworkerbtn.click();
   await settle();
@@ -1094,7 +1203,7 @@ test("worker discovery cannot publish an old server's result over a newer reques
   old.resolve(response({ models: ["old-model"] })); await first;
   h.context.setWorkerListOpen(true);
   assert.deepEqual(h.elements.teamworkeroptions.children.map((row) => row.dataset.model), ["", "new-model", "worker-model"]);
-  assert.equal(h.requests.filter((request) => request.url.endsWith("/subagent-models")).length, 2);
+  assert.equal(h.requests.filter((request) => request.url.endsWith("/subagent-models?backend=traecli")).length, 2);
 });
 
 test("send captures a transcript anchor and links successive pending inputs despite a stale count", async () => {
@@ -1187,6 +1296,172 @@ test("mobile /use and /reset preserve the complete input and restore authoritati
     assert.deepEqual(plain(h.state().choice), plain(h.context.teamChoiceFromConfig(after)));
     assert.equal(h.elements.teamlabel.textContent, h.context.teamChoiceLabel(h.state().choice));
   }
+});
+
+for (const phone of [true, false]) test("Codex settings use the session turn stream on " + (phone ? "mobile" : "desktop"), async () => {
+  const steps = [
+    ["/subagent codex", "normal", "", undefined],
+    ["/subagent codex --model 1", "normal", "1", "1"],
+    ["/subagent --model codex-new", "normal", "codex-new", "codex-new"],
+    ["/use codex --model 1", "team", "1", "1"],
+  ];
+  const initial = { ...NORMAL, subagent_backends: BACKENDS, subagent_model: "worker-model" };
+  let index = 0;
+  const h = harness({ cfg: initial, phone, turnPost: ({ body }) => {
+    const [command, mode, , model] = steps[index++];
+    assert.equal(body.prompt, command);
+    const cfg = backendConfig(h.configs.get("alpha"), "codex", model);
+    if (mode === "team") cfg.default_skills = KERNEL.default_skills;
+    h.configs.set("alpha", cfg);
+    return turnResponse();
+  } });
+  await h.context.loadSessionConfig();
+  for (const [command, mode, model] of steps) {
+    h.requests.length = 0;
+    h.elements.prompt.value = command;
+    await h.context.send();
+    await settle();
+    assert.deepEqual(h.requests.map(({ method, url }) => [method, new URL(url).pathname]), [
+      ["POST", "/sessions/alpha/turns/stream"], ["GET", "/sessions/alpha/config"],
+    ]);
+    assert.equal(h.turns()[0].body.prompt, command);
+    assert.deepEqual(plain(h.state().choice), { mode, backend: "codex", model });
+    assert.equal(h.configs.get("alpha").subagent_model, "worker-model");
+  }
+});
+
+test("an explicit TraeCLI model-only setting preserves a pending skill", async () => {
+  const cfg = { ...TRAECLI, subagent_backends: BACKENDS };
+  const prompt = " :subagent --model another-worker  ";
+  const h = harness({ cfg, skills: ["review"], realSkills: true, turnPost: ({ body }) => {
+    if (body.prompt === prompt) h.configs.set("alpha", backendConfig(cfg, "traecli", "another-worker"));
+    return turnResponse();
+  } });
+  await h.context.loadSessionConfig();
+  h.elements.prompt.value = prompt;
+  await h.context.send();
+  await settle();
+  assert.deepEqual(h.turns().map(({ body }) => body), [{ prompt, confirm: true }]);
+  assert.deepEqual(plain(h.state().choice), { mode: "team", backend: "traecli", model: "another-worker" });
+  assert.deepEqual(Array.from(h.context.captureSkillPick().skills), ["review"]);
+});
+
+test("a bare backend typo keeps the saved Codex model and only --model overrides it", async () => {
+  const commands = [{ name: "subagent", usage: "[traecli|kernel|codex] [model|--model <id>]" }];
+  const h = harness({ cfg: CODEX, commands, skills: ["review"], realSkills: true, turnPost: ({ body }) => {
+    const model = /^[/:]subagent --model (\S+)$/.exec(body.prompt.trim())?.[1];
+    if (model) h.configs.set("alpha", backendConfig(CODEX, "codex", model));
+    return turnResponse();
+  } });
+  await h.context.loadSessionConfig();
+  await h.context.loadCommands();
+  for (const [prompt, model] of [["/subagent cdoex", "codex-saved"], [" :subagent --model 1  ", "1"]]) {
+    h.requests.length = 0;
+    h.elements.prompt.value = prompt;
+    await h.context.send();
+    await settle();
+    assert.deepEqual(h.turns().map(({ body }) => body), [{ prompt, confirm: true }]);
+    assert.equal(h.configs.get("alpha").subagent_worker_models.codex, model);
+    assert.deepEqual(plain(h.state().choice), { mode: "team", backend: "codex", model });
+    assert.deepEqual(Array.from(h.context.captureSkillPick().skills), ["review"]);
+  }
+});
+
+test("a bare subagent query leaves the one-shot skill for the next task", async () => {
+  const h = harness({ cfg: CODEX, skills: ["review"], realSkills: true });
+  await h.context.loadSessionConfig();
+  for (const prompt of ["/subagent", " :subagent \r\n  "]) {
+    h.elements.prompt.value = prompt;
+    await h.context.send();
+    await settle();
+    assert.deepEqual(h.turns().at(-1).body, { prompt, confirm: true });
+    assert.deepEqual(Array.from(h.context.captureSkillPick().skills), ["review"]);
+  }
+  h.elements.prompt.value = "Inspect runtime";
+  await h.context.send();
+  assert.deepEqual(h.turns().at(-1).body.skills, ["review"]);
+  assert.deepEqual(Array.from(h.context.captureSkillPick().skills), []);
+});
+
+test("a standalone subagent preference waits for the pending Team save", async () => {
+  const save = deferred();
+  const command = "/subagent codex codex-model";
+  const h = harness({ sid: "", configPost: () => save.promise, turnPost: ({ body }) => {
+    assert.equal(body.prompt, command);
+    h.configs.set("fresh", backendConfig(h.configs.get("fresh"), "codex", "codex-model"));
+    return turnResponse();
+  } });
+  await h.choose("team", "traecli", "worker-model");
+  h.elements.prompt.value = command;
+  const sending = h.context.send();
+  await settle();
+  assert.equal(h.teamPosts().length, 1);
+  assert.equal(h.turns().length, 0);
+  assert.equal(h.elements.prompt.value, command);
+  h.configs.set("fresh", plain(TRAECLI));
+  save.resolve(response(TRAECLI));
+  await sending;
+  await settle();
+  const changes = h.requests.filter(({ url, method, body }) => body?.subagents
+    || url.endsWith("/turns/stream") || (method === "GET" && url.endsWith("/config")));
+  assert.deepEqual(changes.map(({ method, url }) => [method, new URL(url).pathname]), [
+    ["POST", "/sessions/fresh/config"], ["POST", "/sessions/fresh/turns/stream"], ["GET", "/sessions/fresh/config"],
+  ]);
+  assert.deepEqual(changes[0].body, { subagents: { action: "use", backend: "traecli", model: "worker-model" } });
+  assert.deepEqual(plain(h.state().choice), { mode: "team", backend: "codex", model: "codex-model" });
+});
+
+for (const phone of [true, false]) test("backend commands preserve follow-up text and skill picks on " + (phone ? "mobile" : "desktop"), async () => {
+  const commands = ["/subagent", "/subagent codex codex-model", "/subagent codex --model 1", "/use codex --model 1"]
+    .map((line) => " " + line + "\r\n  Follow-up task\r\n");
+  const h = harness({ cfg: CODEX, phone, skills: ["review"], realSkills: true });
+  await h.context.loadSessionConfig();
+  for (const prompt of commands) {
+    h.context.setSkillPick(h.context.skillPickKey(), ["review"], "");
+    h.requests.length = 0;
+    h.elements.prompt.value = prompt;
+    await h.context.send();
+    await settle();
+    assert.deepEqual(h.turns().map(({ body }) => [body.prompt, body.skills]), [[prompt, ["review"]]]);
+    assert.ok(h.requests.some(({ method, url }) => method === "GET" && url.endsWith("/config")));
+    assert.deepEqual(Array.from(h.context.captureSkillPick().skills), []);
+  }
+});
+
+test("an attached image keeps the selected skill in a subagent turn", async () => {
+  const h = harness({ cfg: CODEX, skills: ["review"] });
+  await h.context.loadSessionConfig();
+  h.context.pendingImages = [{ filename: "context.png" }];
+  h.elements.prompt.value = "/subagent codex";
+  await h.context.send();
+  assert.deepEqual(h.turns()[0].body, {
+    prompt: "/subagent codex\n[[image:context.png]]", confirm: true, skills: ["review"],
+    images: [{ filename: "context.png" }],
+  });
+  assert.equal(h.consumed.length, 1);
+});
+
+test("a bare Codex selection leaves the old daemon's TraeCLI model intact", async () => {
+  const command = "/subagent codex";
+  const commands = [{ name: "subagent", usage: "[backend] [model]" }];
+  const h = harness({ cfg: TRAECLI, commands, turnPost: ({ body }) => {
+    // The legacy parser writes the second argument only for a recognized backend.
+    const [, backend, model, extra] = body.prompt.trim().split(/\s+/);
+    if (backend === "traecli" && model && !extra) h.configs.get("alpha").subagent_model = model;
+    return turnResponse();
+  } });
+  await h.context.loadSessionConfig();
+  await h.context.loadCommands();
+  h.requests.length = 0;
+  h.elements.prompt.value = command;
+  await h.context.send();
+  await settle();
+  assert.deepEqual(h.requests.map(({ method, url }) => [method, new URL(url).pathname]), [
+    ["POST", "/sessions/alpha/turns/stream"], ["GET", "/sessions/alpha/config"],
+  ]);
+  assert.deepEqual(h.turns().map((request) => request.body.prompt), [command]);
+  assert.equal(h.configs.get("alpha").subagent_model, TRAECLI.subagent_model);
+  assert.deepEqual(plain(h.state().choice), { mode: "team", backend: "traecli", model: TRAECLI.subagent_model });
 });
 
 test("commands wait for an earlier UI save, then win without a later replay of the old selection", async () => {
@@ -1437,6 +1712,8 @@ test("the layout hosts the team entry and the accessible sheet uses the existing
   assert.match(desktop, /#teampickpanel \{[^}]*max-height:calc\(var\(--app-height, 100vh\) \* \.88\);[^}]*env\(safe-area-inset-bottom\)[^}]*background:var\(--panel\)/);
   assert.match(desktop, /#teambody \{[^}]*min-height:0; overflow-y:auto; overscroll-behavior:contain; touch-action:pan-y;/);
   assert.match(html, /id="teampickpanel" role="dialog" aria-modal="true" aria-labelledby="teamtitle" aria-describedby="teamnote"/);
+  assert.match(html, /<div id="teamadvanced" hidden>/, "backend controls start hidden until Team is chosen");
+  assert.match(html, /<div id="teambackends" role="radiogroup" aria-labelledby="teambackendlabel"><\/div>/);
   assert.match(html, /id="teamworkerbtn"[^>]*aria-describedby="teamworkerhint"/);
   assert.match(html, /id="teamworkeroptions" role="radiogroup"/);
   assert.match(desktop, /#teamworkeroptions \.teamchoice \{[^}]*min-height:44px;/);

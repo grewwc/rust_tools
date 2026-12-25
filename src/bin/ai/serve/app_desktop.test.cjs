@@ -278,6 +278,7 @@ function harness({ phone = false, sid = "open-session", marked: isMarked = false
     resetChangesCapability() {},
   });
   loadReplyReferenceHelpers(context, script);
+  if (script.includes("// BEGIN subagent backend catalog")) vm.runInContext(marked("subagent backend catalog"), context);
   if (script.includes("// BEGIN session lifecycle")) vm.runInContext(marked("session lifecycle"), context);
   vm.runInContext(marked("execution model"), context);
   vm.runInContext(between("function headers(", "const esc ="), context);
@@ -1386,7 +1387,7 @@ test("phone chrome and card spacing stay compact with readable text and full tou
 });
 
 for (const width of [390, 1280]) {
-  test(`TraeCLI activity uses a native disclosure and retains focus as rows arrive at ${width}px`, async () => {
+  for (const [backend, label] of [["traecli", "TraeCLI"], ["codex", "codex"]]) test(`${label} activity uses a native disclosure and retains focus as rows arrive at ${width}px`, async () => {
     const h = sessionFoldHarness(width), root = h.elements.msgs;
     vm.runInContext(between("const esc =", "\n"), h.context);
     const makeTurn = () => {
@@ -1397,8 +1398,10 @@ for (const width of [390, 1280]) {
       return { parent, status };
     };
     const { parent, status } = makeTurn();
-    const emit = (text) => h.context.appendCommandOutput(parent, status, text);
-    const line = "[traecli] command: Read";
+    const source = { proxy_input_message_id: 49 };
+    const emit = (text) => h.context.appendCommandOutput(parent, status, text, null, source);
+    const tag = "[" + backend + "] ";
+    const line = tag + "command: Read";
     emit(line);
 
     const group = parent.querySelector(".traecli-activity-group");
@@ -1406,7 +1409,7 @@ for (const width of [390, 1280]) {
     const items = details.querySelector(".traecli-activity-items");
     assert.equal(details.children[0], summary, "the native summary is the first child");
     assert.equal(details.open, false);
-    assert.equal(summary.textContent, "TraeCLI activity · 1");
+    assert.equal(summary.textContent, label + " activity · 1");
     assert.equal(responsiveRule(".traecli-activity-group > details > .traecli-activity-items", width <= 700).padding,
       width <= 700 ? "8px" : "16px");
 
@@ -1415,16 +1418,16 @@ for (const width of [390, 1280]) {
     h.flushToggles();
     assert.equal(details.open, true);
     root.scrollTop = 137;
-    emit("[traecli] tool Search: <b>literal</b>");
+    emit(tag + "tool Search: <b>literal</b>");
     assert.equal(parent.querySelector(".traecli-activity-group"), group);
     assert.equal(details.open, true);
     assert.equal(h.document.activeElement, summary);
     assert.equal(root.scrollTop, 137);
-    assert.equal(summary.textContent, "TraeCLI activity · 2");
-    assert.equal(items.children[1].innerHTML, "[traecli] tool Search: &lt;b&gt;literal&lt;/b&gt;");
+    assert.equal(summary.textContent, label + " activity · 2");
+    assert.equal(items.children[1].innerHTML, tag + "tool Search: &lt;b&gt;literal&lt;/b&gt;");
 
     const replay = makeTurn();
-    h.context.appendCommandOutput(replay.parent, replay.status, line);
+    h.context.appendCommandOutput(replay.parent, replay.status, line, null, source);
     const replayDetails = replay.parent.querySelector("details");
     assert.equal(replayDetails.dataset.foldKey, details.dataset.foldKey);
     assert.equal(replayDetails.open, true, "rebuilding the same run restores its expansion");
@@ -1432,17 +1435,17 @@ for (const width of [390, 1280]) {
     h.flushToggles();
     assert.equal(replayDetails.open, false);
     const rebuilt = makeTurn();
-    h.context.appendCommandOutput(rebuilt.parent, rebuilt.status, line);
+    h.context.appendCommandOutput(rebuilt.parent, rebuilt.status, line, null, source);
     assert.equal(rebuilt.parent.querySelector("details").open, false, "the collapse is remembered on rebuild");
   });
 
-  test(`stored TraeCLI activity renders and restores its disclosure across reload at ${width}px`, async () => {
-    const failure = "[traecli] Failed — command: sample";
+  for (const [backend, label] of [["traecli", "TraeCLI"], ["codex", "codex"]]) test(`stored ${label} activity renders and restores its disclosure across reload at ${width}px`, async () => {
+    const tag = "[" + backend + "] ", failure = tag + "Failed — command: sample";
     const messages = [
       { role: "assistant", message_id: 50, content: "saved reply",
-        proxy_activity: ["[traecli] command started", "[traecli] tool Search: <b>literal</b>", failure] },
+        proxy_activity: [tag + "command started", tag + "tool Search: <b>literal</b>", failure] },
       { role: "user", message_id: 51, content: "follow-up", proxy_side_note_from: "user" },
-      { role: "assistant", message_id: 52, content: "", proxy_activity: ["[traecli] command started"] },
+      { role: "assistant", message_id: 52, content: "", proxy_activity: [tag + "command started"] },
     ];
     const mount = async (saved) => {
       const h = sessionFoldHarness(width, saved);
@@ -1451,25 +1454,52 @@ for (const width of [390, 1280]) {
       const groups = h.elements.msgs.querySelectorAll(".traecli-activity-group");
       assert.deepEqual(groups.map((group) => group.parentNode._historyAssistant.messageId), [50, 52]);
       assert.deepEqual(groups.map((group) => group.querySelector("summary").textContent),
-        ["TraeCLI activity · 2", "TraeCLI activity · 1"]);
+        [label + " activity · 3 · 1 failed", label + " activity · 1"]);
       const first = groups[0].querySelector("details"), second = groups[1].querySelector("details");
       assert.equal(groups[0].querySelector(".traecli-activity-items").children[1].innerHTML,
-        "[traecli] tool Search: &lt;b&gt;literal&lt;/b&gt;");
-      assert.equal(groups[0].nextElementSibling.innerHTML, failure);
+        tag + "tool Search: &lt;b&gt;literal&lt;/b&gt;");
+      assert.equal(groups[0].parentNode.querySelectorAll(".live-command-output").length, 3);
       assert.equal(h.elements.msgs.querySelectorAll(".md").filter((node) => node.classList.contains("asst")).length,
         1, "activity-only reply has no empty bubble");
       return { h, first, second };
     };
     const active = await mount();
     assert.equal(active.first.open, false);
-    await active.h.activateSummary(active.first);
+    await active.h.activateSummary(active.first, width <= 700 ? 1 : 0);
     active.h.flushToggles();
+    assert.equal(active.first.open, true);
+    assert.equal(active.first.querySelector(".err").innerHTML, failure);
     const reloaded = await mount(active.h.stored.get("serve.foldopen"));
     assert.equal(reloaded.first.open, true);
     assert.equal(reloaded.second.open, false);
     await reloaded.h.activateSummary(reloaded.first);
     reloaded.h.flushToggles();
     assert.equal((await mount(reloaded.h.stored.get("serve.foldopen"))).first.open, false);
+  });
+
+  test(`merged Codex history activity restores an open legacy group at ${width}px`, async () => {
+    const steps = ["[codex] command: sample", "[codex] Failed — command: sample", "[codex] command: retry"];
+    const messages = [{ role: "assistant", message_id: 50, content: "saved reply", proxy_activity: steps }];
+    const legacyKey = 'traecli-activity:["https://serve.test","open-session",50,2]';
+    const mergedKey = 'traecli-activity:["https://serve.test","open-session",50,0]';
+    const mount = async (saved) => {
+      const h = sessionFoldHarness(width, saved);
+      await h.context.loadHistory({ messages, histTotal: 1, showAll: true });
+      const groups = h.elements.msgs.querySelectorAll(".traecli-activity-group");
+      assert.equal(groups.length, 1);
+      const details = groups[0].querySelector("details");
+      assert.equal(details.querySelector("summary").textContent, "codex activity · 3 · 1 failed");
+      assert.deepEqual(details.querySelectorAll(".live-command-output").map((row) => row.textContent), steps);
+      return { h, details };
+    };
+
+    const { h, details } = await mount(JSON.stringify([legacyKey]));
+    assert.equal(details.open, true, "the old second group's preference opens the merged group");
+    assert.deepEqual(JSON.parse(h.stored.get("serve.foldopen")), [mergedKey]);
+    h.flushToggles();
+    await h.activateSummary(details, width <= 700 ? 1 : 0);
+    h.flushToggles();
+    assert.equal((await mount(h.stored.get("serve.foldopen"))).details.open, false);
   });
 
   for (const stored of [false, true]) test(`completed execution groups collapse only on blank double clicks (${stored ? "history" : "live"}) at ${width}px`, async () => {

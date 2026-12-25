@@ -10,22 +10,25 @@ use tokio::io::AsyncReadExt;
 use super::*;
 use crate::ai::tools::task_tools::{self, BackendId, InheritOptions, PreparedSubagentTask};
 
-struct TraeCliFixture {
+struct ExternalCliFixture {
     app: App,
+    backend: BackendId,
+    binary_env: &'static str,
     root: PathBuf,
     listener: tokio::net::UnixListener,
     original_binary: Option<std::ffi::OsString>,
 }
 
-impl TraeCliFixture {
-    fn new() -> Self {
+impl ExternalCliFixture {
+    fn new(backend: BackendId) -> Self {
         let root = PathBuf::from("/tmp").join(format!(
-            "orphaned-traecli-{}",
+            "orphaned-{}-{}",
+            backend.as_str(),
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let script = root.join("traecli.py");
-        let listener = tokio::net::UnixListener::bind(root.join("traecli.py.control")).unwrap();
+        let script = root.join("worker.py");
+        let listener = tokio::net::UnixListener::bind(root.join("worker.py.control")).unwrap();
         std::fs::write(
             &script,
             r#"#!/usr/bin/env python3
@@ -45,8 +48,14 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let original_binary = std::env::var_os("TRAECLI_BIN");
-        unsafe { std::env::set_var("TRAECLI_BIN", script) };
+        let binary_env = backend
+            .resolve()
+            .descriptor()
+            .model_discovery
+            .unwrap()
+            .binary_env;
+        let original_binary = std::env::var_os(binary_env);
+        unsafe { std::env::set_var(binary_env, script) };
         let mut app = crate::ai::middleware::test_util::test_app();
         app.current_agent = "build".to_string();
         app.current_model.clear();
@@ -57,6 +66,8 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
         app.session_default_skills = vec!["agent-team".to_string()];
         Self {
             app,
+            backend,
+            binary_env,
             root,
             listener,
             original_binary,
@@ -91,7 +102,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
             auto_model_fallback: None,
             selection_explanation: "fixture backend".to_string(),
             inherit: InheritOptions::from_value(&serde_json::json!("none")).unwrap(),
-            backend: BackendId::new("traecli"),
+            backend: self.backend,
             show_backend_launch_tag: true,
             backend_model: Some("fixture-model".to_string()),
             backend_continue_from: None,
@@ -190,15 +201,15 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output
     }
 }
 
-impl Drop for TraeCliFixture {
+impl Drop for ExternalCliFixture {
     fn drop(&mut self) {
         runtime_ctx::DRIVER_CTX.sync_scope(self.context(), || {
             task_tools::discard_tasks_for_session(&self.app.session_id);
         });
         unsafe {
             match &self.original_binary {
-                Some(binary) => std::env::set_var("TRAECLI_BIN", binary),
-                None => std::env::remove_var("TRAECLI_BIN"),
+                Some(binary) => std::env::set_var(self.binary_env, binary),
+                None => std::env::remove_var(self.binary_env),
             }
         }
         let _ = std::fs::remove_dir_all(&self.root);
@@ -210,7 +221,7 @@ async fn foreground_failure_destroys_running_subagent_and_its_resources() {
     let _env_guard = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let mut fixture = TraeCliFixture::new();
+    let mut fixture = ExternalCliFixture::new(BackendId::TRAECLI);
     let (owner, spawned) = fixture.start();
     let _control = fixture.started().await;
     fixture.fail_foreground(owner, spawned.pid);
@@ -235,7 +246,7 @@ async fn foreground_failure_prevents_adoption_and_wait() {
     let _env_guard = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let mut fixture = TraeCliFixture::new();
+    let mut fixture = ExternalCliFixture::new(BackendId::TRAECLI);
     let (owner, spawned) = fixture.start();
     let _control = fixture.started().await;
     fixture.fail_foreground(owner, spawned.pid);
@@ -259,10 +270,19 @@ async fn foreground_failure_prevents_adoption_and_wait() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn foreground_failure_kills_external_backend_process() {
+    assert_foreground_failure_reaps_external_worker(BackendId::TRAECLI).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_foreground_failure_reaps_external_worker() {
+    assert_foreground_failure_reaps_external_worker(BackendId::CODEX).await;
+}
+
+async fn assert_foreground_failure_reaps_external_worker(backend: BackendId) {
     let _env_guard = crate::ai::test_support::ENV_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
-    let mut fixture = TraeCliFixture::new();
+    let mut fixture = ExternalCliFixture::new(backend);
     let (owner, spawned) = fixture.start();
     let mut control = fixture.started().await;
     fixture.fail_foreground(owner, spawned.pid);
@@ -277,10 +297,7 @@ async fn foreground_failure_kills_external_backend_process() {
         .await;
     fixture
         .wait_until(|| {
-            !task_tools::backend_session::task_backend_run_is_active(
-                BackendId::TRAECLI,
-                &spawned.task_id,
-            )
+            !task_tools::backend_session::task_backend_run_is_active(backend, &spawned.task_id)
         })
         .await;
 }

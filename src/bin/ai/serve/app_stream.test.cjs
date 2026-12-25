@@ -9,6 +9,13 @@ const { loadReplyReferenceHelpers } = require("./app_reply_reference_fixture.cjs
 const html = fs.readFileSync(process.env.ASERVE_TEST_APP_HTML || path.join(__dirname, "app.html"), "utf8");
 const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
 
+function loadProxyBackendCatalog(context) {
+  const start = script.indexOf("// BEGIN subagent backend catalog");
+  if (start < 0) return;
+  context.store ??= { base: "" };
+  vm.runInContext(script.slice(start, script.indexOf("// END subagent backend catalog", start)), context);
+}
+
 function rateNodes(root) {
   const found = [];
   const visit = (parent) => {
@@ -253,6 +260,7 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
     return parent.appendChild(item);
   };
   loadReplyReferenceHelpers(context, script);
+  loadProxyBackendCatalog(context);
   vm.runInContext(script.slice(script.indexOf("// BEGIN execution model"), script.indexOf("// END execution model")), context);
   context.turns.set("s", context.liveEntry);
   vm.runInContext(script.slice(script.indexOf("function toolArgsOf("), script.indexOf("const FOLD_ROLE_LABELS")), context);
@@ -650,6 +658,7 @@ function coldHistoryHarness(savedRates, { phone = true } = {}) {
     renderMarkdown: (text) => text, decorateAndLoad() {}, addAnswerCopy() {}, attachUserRewind: (bubble) => bubble,
   });
   loadReplyReferenceHelpers(context, script);
+  loadProxyBackendCatalog(context);
   for (const [start, end] of [
     ["// BEGIN execution model", "function bindExecutionModel()"],
     ["const RATE_STORAGE =", "function addFold("],
@@ -1018,17 +1027,59 @@ for (const replay of [false, true]) {
     assert.deepEqual(group.querySelectorAll(".live-command-output").map((row) => row.textContent), [read, glob, tool]);
     assert.equal(group.querySelectorAll(".live-command-output")[2].innerHTML, "");
 
-    const separators = ["[traecli] Failed — command: Read", "Skills selected: example", "[traecli] retrying"];
+    const failure = "[traecli] Failed — command: Read";
+    const started = "[traecli] command started";
+    emit(failure);
+    emit(started);
+    const separators = ["Skills selected: example", "[traecli] retrying"];
     for (const text of separators) {
       emit(text);
-      emit("[traecli] command started");
+      emit(started);
     }
     assert.deepEqual(groups().map((card) => card.querySelector("summary").textContent),
-      ["TraeCLI activity · 3", "TraeCLI activity · 1", "TraeCLI activity · 1", "TraeCLI activity · 1"]);
+      ["TraeCLI activity · 5 · 1 failed", "TraeCLI activity · 1", "TraeCLI activity · 1"]);
+    assert.deepEqual(group.querySelectorAll(".live-command-output").map((row) => row.textContent), [read, glob, tool, failure, started]);
     assert.deepEqual(box.children.filter((row) => row.classList.contains("live-command-output")).map((row) => row.textContent),
-      separators, "failure, slash-command output, and other TraeCLI messages stay at the transcript level");
+      separators, "slash-command output and other TraeCLI messages stay at the transcript level");
     assert.equal(groups()[1].querySelector("details").open, false);
     assert.equal(box.querySelector(".execution-group"), null);
+  });
+
+  for (const phone of [false, true]) test(`${source} folds a Codex failed command and preserves the committed output (phone=${phone})`, () => {
+    const h = replay ? replayHarness({ phone }) : streamHarness({ phone });
+    const box = replay ? h.view.box : h.box;
+    h.context.setMessageTimestamp ??= () => {};
+    const command = "/usr/bin/zsh -lc 'cargo test --bin a token_usage_test_store_is_in_memory -- --nocapture'";
+    const preview = command.slice(0, 80) + "...";
+    const steps = ["[codex] command: " + preview, "[codex] Failed — command: " + preview];
+    const inputId = 17;
+    for (const [index, text] of steps.entries()) {
+      h.emit("command_output", { text, proxy_input_message_id: inputId, proxy_activity_index: index });
+    }
+
+    const group = box.querySelector(".traecli-activity-group");
+    const details = group.querySelector("details");
+    assert.equal(details.open, false);
+    assert.equal(details.querySelector("summary").textContent, "codex activity · 2 · 1 failed");
+    details.open = true;
+    const verifyActivity = () => {
+      const rows = [...details.querySelectorAll(".live-command-output")];
+      assert.deepEqual(rows.map((row) => row.textContent), steps);
+      assert.equal(rows[1].classList.contains("err"), true);
+      assert.deepEqual([...box.querySelectorAll(".live-command-output")], rows);
+    };
+    verifyActivity();
+
+    const reply = "The command failed. I reran the check.";
+    const meta = { message_id: 18 };
+    h.emit("delta", { delta: reply });
+    h.emit("replace", { ...meta, text: reply, proxy_input_message_id: inputId, proxy_activity: steps });
+    if (replay) h.view.finish("ended", meta);
+    else { h.emit("done", meta); h.finishEmpty(); }
+    assert.equal(box.querySelector(".traecli-activity-group"), group);
+    assert.equal(details.open, true);
+    assert.deepEqual(visibleAssistantAnswers(box).map((row) => row.textContent), [reply]);
+    verifyActivity();
   });
 
   test(`${source} starts new TraeCLI runs at assistant, tool, and thinking events`, () => {
@@ -1091,9 +1142,11 @@ for (const replay of [false, true]) {
     h.emit("delta", { delta: " failure" });
     output(failure);
     h.emit("delta", { delta: "After failure" });
-    assert.deepEqual(box.children.filter((row) => row !== phase).map((row) => row.textContent), [
-      "Before failure", "Ordinary command output", notice, failure, "After failure",
+    const rows = box.children.filter((row) => row !== phase);
+    assert.deepEqual(rows.map((row) => row.querySelector("summary")?.textContent ?? row.textContent), [
+      "Before failure", "Ordinary command output", notice, "TraeCLI activity · 1 · 1 failed", "After failure",
     ]);
+    assert.equal(rows[3].querySelector(".live-command-output").textContent, failure);
   });
 
   test(`${source} reuses the last sealed bubble when the commit ends before the final activity`, () => {
@@ -1113,18 +1166,25 @@ for (const replay of [false, true]) {
     assert.equal(box.children[1].querySelector("summary").textContent, "TraeCLI activity · 1");
   });
 
-  test(`${source} shows the confirmed proxy backend before any activity or answer`, () => {
+  for (const [backend, label] of [["traecli", "TraeCLI"], ["codex", "codex"]]) test(`${source} shows ${label} proxy before any activity or answer`, () => {
     const h = replay ? replayHarness() : streamHarness();
+    h.context.syncTeamTrigger = () => {};
+    h.context.teamDraft = null;
+    const lookup = h.context.$;
+    h.context.$ = (id) => id === "cmdmenu" ? null : lookup(id);
+    h.context.hydrateSubagentBackends([{ id: backend, label, supports_proxy: true }, { id: "other", label: "Other" }]);
     const status = () => replay ? h.status() : h.pending();
     const expectPhase = (label) => assert.ok(status().startsWith((replay ? "" : "◌ ") + label + " · "), status());
     h.emit("thinking_start");
     expectPhase("Waiting for model…");
     h.emit("proxy_backend", { backend: "unknown" });
     expectPhase("Waiting for model…");
-    h.emit("proxy_backend", { backend: "traecli" });
-    expectPhase("Waiting for TraeCLI…");
+    h.emit("proxy_backend", { backend: "other" });
+    expectPhase("Waiting for model…");
+    h.emit("proxy_backend", { backend });
+    expectPhase("Waiting for " + label + "…");
     h.emit("thinking_start");
-    expectPhase("Waiting for TraeCLI…");
+    expectPhase("Waiting for " + label + "…");
     h.emit("delta", { delta: "answer without activity" });
     expectPhase("Responding…");
   });
@@ -1191,9 +1251,10 @@ test("replay merges adjacent TraeCLI folds when stored history takes over the sp
   await h.settle();
   const frame = (kind, data) => "event: " + kind + "\ndata: " + JSON.stringify(data) + "\n\n";
   const body = "one reply\n\nlast reply";
-  await h.frame(frame("command_output", { text: "[traecli] command: Read" })
+  const steps = ["[traecli] command: Read", "[traecli] Failed — command: Read"];
+  await h.frame(frame("command_output", { text: steps[0] })
     + frame("delta", { delta: "one reply", user_message: { message_id: 70 } })
-    + frame("command_output", { text: "[traecli] command: Glob" })
+    + frame("command_output", { text: steps[1] })
     + frame("delta", { delta: "\n\nlast reply" })
     + frame("replace", { text: body, message_id: 71 }));
   const box = c.recoveredView.box;
@@ -1208,18 +1269,17 @@ test("replay merges adjacent TraeCLI folds when stored history takes over the sp
   assert.deepEqual(Array.from(h.root.querySelectorAll(".traecli-activity-group")), [first]);
   assert.equal(first.nextElementSibling._historyAssistant.messageId, 71);
   assert.equal(first.querySelector("details").open, true);
-  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 2");
-  assert.deepEqual(first.querySelectorAll(".live-command-output").map((row) => row.textContent),
-    ["[traecli] command: Read", "[traecli] command: Glob"]);
+  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 2 · 1 failed");
+  assert.deepEqual(first.querySelectorAll(".live-command-output").map((row) => row.textContent), steps);
   await c.loadHistory();
   assert.deepEqual(Array.from(h.root.querySelectorAll(".traecli-activity-group")), [first]);
-  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 2");
+  assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 2 · 1 failed");
   await h.frame(frame("done", { message_id: 71 }));
   await pending;
 });
 
-for (const failureText of ["", "[traecli] Failed — command: Read"]) test(
-  `replay keeps TraeCLI activity around a canonical proxy side note (failure=${!!failureText})`, async () => {
+for (const notice of ["", "[traecli] Waiting to compact context."]) test(
+  `replay keeps TraeCLI activity around a canonical proxy side note (notice=${!!notice})`, async () => {
   const messages = [{ role: "user", message_id: 70, content: "question" }];
   const h = retainedHistoryHarness(messages), c = h.c;
   c.setMessageTimestamp ??= () => {};
@@ -1249,7 +1309,7 @@ for (const failureText of ["", "[traecli] Failed — command: Read"]) test(
   const secondReply = { role: "assistant", message_id: 73, content: "reply two" };
   await h.frame(frame("delta", { delta: firstReply.content, user_message: { message_id: 70 } })
     + frame("command_output", { text: "[traecli] command: Read" })
-    + (failureText ? frame("command_output", { text: failureText }) : "")
+    + (notice ? frame("command_output", { text: notice }) : "")
     + frame("replace", { text: firstReply.content, message_id: 71 })
     + frame("proxy_side_note", note)
     + frame("command_output", { text: "[traecli] command: Glob" })
@@ -1257,17 +1317,17 @@ for (const failureText of ["", "[traecli] Failed — command: Read"]) test(
     + frame("replace", { text: secondReply.content, message_id: 73 }));
   const box = c.recoveredView.box;
   const [first, second] = box.querySelectorAll(".traecli-activity-group");
-  const beforeNote = failureText ? first.nextElementSibling : first;
-  if (failureText) assert.equal(beforeNote.textContent, failureText);
+  const beforeNote = notice ? first.nextElementSibling : first;
+  if (notice) assert.equal(beforeNote.textContent, notice);
   const label = (row) => row.querySelector(".live-command-output")?.textContent || row.textContent;
-  const names = ["reply one", "[traecli] command: Read", ...(failureText ? [failureText] : []),
+  const names = ["reply one", "[traecli] command: Read", ...(notice ? [notice] : []),
     "follow up", "[traecli] command: Glob", "reply two"];
   assert.deepEqual(box.children.slice(0, -1).map(label), names);
   second.querySelector("details").open = true;
 
   messages.push(firstReply, note);
   await c.loadHistory();
-  if (failureText) assert.equal(first.nextElementSibling, beforeNote);
+  if (notice) assert.equal(first.nextElementSibling, beforeNote);
   assert.equal(beforeNote.nextElementSibling._historyProxySideNoteId, 72);
   assert.equal(second.parentNode, box, "the uncommitted reply and its activity still belong to replay");
   messages.push(secondReply);
@@ -1277,7 +1337,7 @@ for (const failureText of ["", "[traecli] Failed — command: Read"]) test(
   assert.equal(first.querySelector("summary").textContent, "TraeCLI activity · 1");
   assert.equal(second.querySelector("summary").textContent, "TraeCLI activity · 1");
   assert.equal(second.querySelector("details").open, true);
-  if (failureText) assert.equal(first.nextElementSibling, beforeNote);
+  if (notice) assert.equal(first.nextElementSibling, beforeNote);
   await h.frame(frame("done", { message_id: 73 }));
   await pending;
 });
@@ -1301,10 +1361,32 @@ test("a live proxy commit restores steps when no activity frames reached the cli
   h.emit("done", { message_id: 41 });
   h.finishEmpty();
   assert.deepEqual(Array.from(h.box.querySelectorAll(".live-command-output"), (row) => row.textContent), steps);
-  assert.deepEqual(Array.from(h.box.querySelectorAll(".traecli-activity-group"), (group) => group._proxyActivityReplyId), [41, 41]);
+  const groups = h.box.querySelectorAll(".traecli-activity-group");
+  assert.deepEqual(Array.from(groups, (group) => group._proxyActivityReplyId), [41]);
   assert.equal(visibleAssistantAnswers(h.box).length, 0);
-  const failure = h.box.querySelectorAll(".live-command-output").item(1);
-  assert.equal(failure.parentNode, h.box);
+  const details = groups[0].querySelector("details");
+  assert.equal(details.open, false);
+  assert.equal(details.querySelector("summary").textContent, "TraeCLI activity · 3 · 1 failed");
+  assert.equal(details.querySelector(".live-command-output.err").textContent, steps[1]);
+});
+
+test("a complete Codex activity commit restores an open legacy group", () => {
+  const legacyKey = 'traecli-activity:["","s",41,2]';
+  const mergedKey = 'traecli-activity:["","s",41,0]';
+  const storage = new Map([["serve.foldopen", JSON.stringify([legacyKey])]]);
+  const h = streamHarness({ storage });
+  const steps = ["[codex] command: sample", "[codex] Failed — command: sample", "[codex] command: retry"];
+  for (const [index, text] of steps.entries()) {
+    h.emit("command_output", { text, proxy_input_message_id: 40, proxy_activity_index: index });
+  }
+  const group = h.box.querySelector(".traecli-activity-group");
+  const details = group.querySelector("details");
+  assert.equal(details.open, false);
+
+  h.emit("replace", { text: "", message_id: 41, proxy_input_message_id: 40, proxy_activity: steps });
+  assert.equal(h.box.querySelector(".traecli-activity-group"), group);
+  assert.equal(details.open, true);
+  assert.deepEqual(JSON.parse(storage.get("serve.foldopen")), [mergedKey]);
 });
 
 for (const phone of [false, true]) for (const historyFirst of [false, true]) {
@@ -1348,7 +1430,7 @@ for (const phone of [false, true]) for (const historyFirst of [false, true]) {
 
 for (const phone of [false, true]) test(`incomplete activity maps repeated previews to their own folds (phone=${phone})`, () => {
   const preview = "[traecli] tool read";
-  const steps = [preview, "[traecli] Failed — tool read", preview];
+  const steps = [preview, "[traecli] Waiting to compact context.", preview];
   for (const index of [null, 0, 2]) {
     const h = streamHarness({ phone });
     h.emit("command_output", { text: preview, ...(index === null ? {} : { proxy_input_message_id: 17, proxy_activity_index: index }) });
@@ -1396,9 +1478,10 @@ for (const phone of [false, true]) test(`clipped proxy replay hands off activity
     const stored = h.root.children.filter((row) => row._historyAssistant?.hasProxyActivity);
     assert.deepEqual(stored.map((row) => row._historyAssistant.messageId), [71, 73]);
     assert.deepEqual(steps(h.root), [...first.proxy_activity, ...continuation.proxy_activity]);
-    assert.deepEqual(Array.from(stored[0].querySelectorAll("details"), (fold) => !!fold.open), [false, true]);
+    assert.deepEqual(Array.from(stored[0].querySelectorAll("details"), (fold) => !!fold.open), [true]);
     assert.equal(!!stored[1].querySelector("details").open, false, "equal previews belong to different replies");
-    assert.ok(stored[0].children.some((row) => row.textContent === failure), "failure is a standalone row");
+    assert.equal(stored[0].querySelector("summary").textContent, "TraeCLI activity · 3 · 1 failed");
+    assert.equal(stored[0].querySelector("details").querySelector(".err").textContent, failure);
     assert.deepEqual(visibleAssistantAnswers(h.root).map((row) => row.textContent), [first.content]);
   };
   if (!phone) {
@@ -2923,18 +3006,18 @@ test("replayed phases paint visible status and separate thinking across tools", 
   assert.equal(h.status(), "Responding… · 0:00");
 });
 
-test("a trimmed proxy replay restores its waiting phase from attachment metadata", async () => {
+for (const [backend, label] of [["traecli", "TraeCLI"], ["codex", "codex"]]) test(`a trimmed ${label} replay restores its waiting phase from attachment metadata`, async () => {
   const h = attachmentHarness(), fetch = h.c.fetch, loads = [];
   h.c.fetch = async (...args) => ({
-    ...await fetch(...args), headers: new Headers({ "x-replay-proxy-backend": "traecli" }),
+    ...await fetch(...args), headers: new Headers({ "x-replay-proxy-backend": backend }),
   });
   h.c.loadSessionConfig = (options) => loads.push(options.teamOnly);
   const attaching = h.c.attachEvents();
   await h.settle();
   const phase = h.c.recoveredView.box.lastElementChild;
-  assert.match(phase.textContent, /^Waiting for TraeCLI…/);
+  assert.ok(phase.textContent.startsWith("Waiting for " + label + "…"));
   await h.frame("id: 37\nevent: thinking_start\ndata: {}\n\n");
-  assert.match(phase.textContent, /^Waiting for TraeCLI…/);
+  assert.ok(phase.textContent.startsWith("Waiting for " + label + "…"));
   await h.frame("id: 38\nevent: done\ndata: {}\n\n");
   await attaching;
   assert.deepEqual(loads, [true]);
@@ -5428,8 +5511,8 @@ function realSendHarness(options) {
   return sendHarness(options);
 }
 
-function optimisticHistoryHarness() {
-  const h = realSendHarness(), { c } = h, root = h.elements.msgs, sid = c.sessionId;
+function optimisticHistoryHarness(options) {
+  const h = realSendHarness(options), { c } = h, root = h.elements.msgs, sid = c.sessionId;
   let rows = [];
   Object.assign(c, {
     Date: class extends Date { static now() { return 1000; } },
@@ -5451,6 +5534,63 @@ function optimisticHistoryHarness() {
     },
   };
 }
+
+for (const width of [390, 700, 701, 1280]) test(`history-first acknowledgment keeps live thinking after its prompt (${width}px)`, async () => {
+  const open = () => {
+    const h = optimisticHistoryHarness({ phone: width <= 700 });
+    const matchMedia = h.c.window.matchMedia;
+    h.c.window.matchMedia = (query) => query === "(min-width:701px)" ? { matches: width >= 701 } : matchMedia(query);
+    return h;
+  };
+  const h = open(), { root, users, load } = h;
+  const prior = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const user = { role: "user", content: "Audit the result", message_id: 70, created_at: 1700000000 };
+  const reasoning = "Checking the result against the task requirements.";
+  const reply = { role: "assistant", content: "The audit is complete.", reasoning_content: reasoning, message_id: 71 };
+  const userMessage = { message_id: user.message_id, created_at: user.created_at };
+  const order = (transcript) => Array.from(descendants(transcript)).flatMap((node) => {
+    if (node.classList.contains("user")) return ["prompt"];
+    if (node.tagName === "summary" && /^thinking/.test(node.textContent)) return ["thinking"];
+    if (node.classList.contains("pending") && /Thinking…/.test(node.textContent)) return ["status"];
+    if (node.classList.contains("md") && !node.hidden && node.textContent === reply.content) return ["reply"];
+    return [];
+  });
+
+  await load([prior]);
+  const { box, userInput } = await h.start(user.content);
+  await h.accept();
+  try {
+    await h.frame("thinking_start", {});
+    await h.frame("thinking", { text: reasoning, rate: { phase: "reasoning", tokens: 598, elapsed_ms: 3378 } });
+    const summary = box.querySelector("summary"), status = box.querySelector(".pending");
+    assert.match(summary.textContent, /^thinking….*tok\/s$/);
+    assert.match(status.textContent, /Thinking…/);
+    assert.deepEqual(order(root), ["prompt", "thinking", "status"]);
+
+    await load([prior, user]);
+    assert.equal(users().length, 2, "the stored row arrived before the stream identified the submission");
+    await h.frame("thinking", { text: " ", user_message: userMessage });
+    assert.equal(userInput.row.parentNode, null);
+    assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
+    assert.deepEqual(order(root), ["prompt", "thinking", "status"]);
+    assert.equal(box.querySelector("summary"), summary);
+    assert.equal(box.querySelector(".pending"), status);
+
+    await h.frame("thinking_done", { status: "completed" });
+    await h.frame("replace", { text: reply.content, message_id: reply.message_id });
+    await h.finish(() => h.reader.frame(replaySeamFrame("done", { user_message: userMessage })));
+    assert.deepEqual(order(root), ["prompt", "thinking", "reply"]);
+
+    const reopened = open();
+    await reopened.load([prior, user, reply]);
+    assert.deepEqual(order(reopened.root), order(root));
+    assert.deepEqual(reopened.users().map((node) => node.dataset.messageId), ["70"]);
+    await reopened.dispose();
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame(replaySeamFrame("done")));
+    await h.dispose();
+  }
+});
 
 test("proxy image prompt replaces its optimistic row when history arrives", async (t) => {
   const caption = "Review this image";
@@ -5798,7 +5938,7 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
   if (!realHistory) loadHistoryReader(c);
   for (const [start, end] of [
     ["// BEGIN session lifecycle", "// END session lifecycle"],
-    ["// BEGIN mobile team mode", "async function ensureTeamConfig("],
+    ["// END subagent backend catalog", "async function ensureTeamConfig("],
     ["// BEGIN session config hydration", "// END session config hydration"],
     ["async function persistPicks()", "function fillSelect("],
     ["async function api(", script.includes("const NETWORK_READ_TIMEOUT_MS") ? "const NETWORK_READ_TIMEOUT_MS" : "const esc ="],

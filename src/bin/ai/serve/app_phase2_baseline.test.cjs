@@ -1190,11 +1190,12 @@ for (const teamOnly of [false, true]) {
     assert.notEqual(JSON.stringify(h.state()), before);
     assert.deepEqual(JSON.parse(JSON.stringify(h.state())), {
       choice: { mode: "team", backend: "traecli", model: "worker-model" },
-      confirmed: { mode: "team", backend: "traecli", model: "worker-model" },
-      pending: false, saving: null, error: "", errorSource: "", revision: 0,
+      confirmed: { mode: "team", backend: "traecli", model: "worker-model", activeBackend: "traecli" },
+      models: {}, pending: false, pendingModel: "", saving: null, error: "", errorSource: "", revision: 0,
       configRetryTimer: null, configRetries: 0, loadEpoch: 1,
       fullLoadEpoch: teamOnly ? 0 : 1, appliedTeamLoadEpoch: 1,
     });
+    assert.equal(h.state().models.get("traecli"), "worker-model");
     assert.equal(h.elements.teamlabel.textContent, "subagent");
   });
 }

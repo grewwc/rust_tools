@@ -85,6 +85,11 @@ mod test_support {
 /// `background::spawn_daemon_child`), avoiding fork carrying the parent's
 /// half-initialized CF/os_log/objc state into the child.
 pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args: Vec<String> = std::env::args().collect();
+    if cli::try_complete_subagent_models(&args, std::io::stdout().lock()) {
+        return Ok(());
+    }
+
     // Serve-mode chunk streaming handoff: no-op unless this process was
     // spawned by the serve SSE endpoint with `A_SERVE_LIVE_FIFO` set.
     background::open_serve_live_fifo_from_env();
@@ -95,7 +100,6 @@ pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
     // Internal helper used only by a live side-note `/bg` handoff. It is a fresh
     // process so it can safely resume the still-running parent without inheriting
     // the parent's runtime state; it must not parse normal CLI arguments.
-    let mut args: Vec<String> = std::env::args().collect();
     if let Some(code) = terminal_session::prepare_entry(&mut args)? {
         std::process::exit(code);
     }
@@ -107,7 +111,7 @@ pub fn entry() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Internal stdio MCP server exposing the read-only session tools to
-    // external subagent backends (TraeCLI). It must not parse normal CLI args.
+    // external subagent backends. It must not parse normal CLI args.
     if args.get(1).map(String::as_str) == Some("--session-mcp-server") {
         if args.len() != 3 {
             return Err(

@@ -13,7 +13,7 @@ use rust_tools::commonw::FastMap;
 use rust_tools::cw::SkipMap;
 use serde_json::json;
 
-use crate::ai::tools::task_tools::BackendId;
+use crate::ai::tools::task_tools::{BackendId, HOST_SANDBOX};
 
 use super::{
     blob::{delete_assets_dir, delete_history_artifacts},
@@ -25,12 +25,12 @@ use super::{
         message_count_sqlite_read_only, read_all_messages_sqlite, read_first_user_prompt_sqlite,
         read_last_source_model_sqlite, read_session_archived_sqlite, read_session_cwd_sqlite,
         read_session_list_metadata_sqlite, read_session_mark_message_sqlite,
-        read_session_marked_sqlite, read_session_serve_config_sqlite, read_session_serve_proxy_sqlite,
-        read_session_title_origin_sqlite, read_session_title_sqlite,
-        remap_session_asset_paths_sqlite, remove_session_write_root_sqlite,
-        with_session_state_lock, write_session_archived_sqlite, write_session_cwd_sqlite,
-        write_session_mark_sqlite, write_session_serve_config_sqlite, write_session_serve_proxy_sqlite,
-        write_session_title_sqlite,
+        read_session_marked_sqlite, read_session_serve_config_sqlite,
+        read_session_serve_proxy_sqlite, read_session_title_origin_sqlite,
+        read_session_title_sqlite, remap_session_asset_paths_sqlite,
+        remove_session_write_root_sqlite, with_session_state_lock, write_session_archived_sqlite,
+        write_session_cwd_sqlite, write_session_mark_sqlite, write_session_serve_config_sqlite,
+        write_session_serve_proxy_sqlite, write_session_title_sqlite,
     },
     types::{Message, StoredMessage},
 };
@@ -224,7 +224,7 @@ pub(in crate::ai) struct SessionServeConfig {
     pub agent: Option<String>,
     pub reasoning_effort: Option<String>,
     pub subagent_backend: Option<String>,
-    pub subagent_model: Option<String>,
+    pub subagent_worker_models: FastMap<String, String>,
     /// Kernel model `/subagent kernel <model>` selects for kernel subagents.
     pub subagent_kernel_model: Option<String>,
     pub default_skills: Vec<String>,
@@ -234,16 +234,51 @@ pub(in crate::ai) struct SessionServeConfig {
     pub additional_write_root_warnings: Vec<String>,
 }
 
+impl SessionServeConfig {
+    pub(in crate::ai) fn worker_model(&self, backend: BackendId) -> Option<&str> {
+        self.subagent_worker_models
+            .get(backend.as_str())
+            .map(String::as_str)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub(in crate::ai) struct SessionServeProxy {
     pub session_id: String,
     pub cwd: PathBuf,
+    /// Qualified as `backend:thread` on new writes. Legacy TraeCLI rows use bare IDs.
     pub thread_id: Option<String>,
-    /// Sandbox passed when starting the saved TraeCLI thread.
+    /// Sandbox passed when starting the saved thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_sandbox: Option<String>,
     #[serde(default)]
     pub target: SessionProxyTarget,
+}
+
+impl SessionServeProxy {
+    pub(in crate::ai) fn active_backend(
+        &self,
+        cwd: &Path,
+        session_backend: BackendId,
+    ) -> Option<BackendId> {
+        (self.cwd == cwd)
+            .then(|| self.target.backend(session_backend))
+            .flatten()
+    }
+
+    pub(in crate::ai) fn thread_backend_binding(&self) -> Option<(BackendId, String)> {
+        if self.thread_sandbox.as_deref() != Some(HOST_SANDBOX) {
+            return None;
+        }
+        let backend = self.target.stored_backend()?;
+        let stored = self.thread_id.as_deref()?;
+        let id = match stored.split_once(':') {
+            Some((prefix, id)) if prefix == backend.as_str() => id,
+            None if self.target.is_legacy() && backend == BackendId::TRAECLI => stored,
+            _ => return None,
+        };
+        Some((backend, backend.resolve().normalize_proxy_thread_id(id)?))
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -251,17 +286,62 @@ pub(in crate::ai) struct SessionServeProxy {
 pub(in crate::ai) enum SessionProxyTarget {
     #[default]
     Subagent,
-    Global { backend: String, model: String },
+    Global {
+        backend: String,
+        model: String,
+    },
+    Selected {
+        backend: String,
+        model: Option<String>,
+        inherit_session_backend: bool,
+    },
 }
 
 impl SessionProxyTarget {
     /// Resolve a backend with a direct proxy runner.
     pub(in crate::ai) fn backend(&self, session_backend: BackendId) -> Option<BackendId> {
+        let backend = self.stored_backend()?;
+        (!self.follows_session_backend() || backend == session_backend).then_some(backend)
+    }
+
+    fn stored_backend(&self) -> Option<BackendId> {
         let backend = match self {
-            Self::Subagent => session_backend,
-            Self::Global { backend, .. } => BackendId::canonical_stored(Some(backend))?,
+            Self::Subagent => BackendId::TRAECLI,
+            Self::Global { backend, .. } | Self::Selected { backend, .. } => {
+                BackendId::canonical_stored(Some(backend))?
+            }
         };
-        (backend == BackendId::TRAECLI).then_some(backend)
+        backend
+            .resolve()
+            .descriptor()
+            .supports_proxy
+            .then_some(backend)
+    }
+
+    pub(in crate::ai) fn follows_session_backend(&self) -> bool {
+        matches!(
+            self,
+            Self::Subagent
+                | Self::Selected {
+                    inherit_session_backend: true,
+                    ..
+                }
+        )
+    }
+
+    pub(in crate::ai) fn is_legacy(&self) -> bool {
+        !matches!(self, Self::Selected { .. })
+    }
+
+    pub(in crate::ai) fn worker_model<'a>(
+        &'a self,
+        session_worker_model: Option<&'a str>,
+    ) -> Option<&'a str> {
+        match self {
+            Self::Subagent => session_worker_model,
+            Self::Global { model, .. } => Some(model),
+            Self::Selected { model, .. } => model.as_deref(),
+        }
     }
 }
 
@@ -295,6 +375,16 @@ impl SessionStore {
             ));
         }
         Ok(())
+    }
+
+    pub(in crate::ai) fn normalize_thread_id(id: &str) -> Option<String> {
+        Self::validate_session_id(id).ok()?;
+        if id.len() == 36
+            && let Ok(uuid) = uuid::Uuid::try_parse(id)
+        {
+            return Some(uuid.to_string());
+        }
+        Some(id.to_owned())
     }
 
     /// Check for a regular session database, preserving unexpected metadata errors.

@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp::Ordering,
     fs,
     path::PathBuf,
@@ -16,7 +16,11 @@ use rustyline::{
 };
 
 use crate::{
-    ai::driver::commands::session::is_top_level_export_output_path, commonw::utils::expanduser,
+    ai::{
+        driver::commands::session::is_top_level_export_output_path,
+        tools::task_tools::{BackendId, backend_model_names},
+    },
+    commonw::utils::expanduser,
     cw::Trie,
 };
 
@@ -56,7 +60,16 @@ static CHECKPOINT_BRANCH_CANDIDATES: LazyLock<RwLock<Vec<String>>> =
 static EXTRA_COMMAND_WORDS: LazyLock<RwLock<Vec<String>>> =
     LazyLock::new(|| RwLock::new(Vec::new()));
 
+pub(in crate::ai) struct RemoteSubagentCompletion {
+    pub(in crate::ai) backends: Vec<BackendId>,
+    pub(in crate::ai) model_names: Box<dyn Fn(BackendId) -> Vec<String>>,
+}
+
 thread_local! {
+    static CURRENT_SUBAGENT_BACKEND: Cell<BackendId> = const { Cell::new(BackendId::KERNEL) };
+    static REMOTE_SUBAGENT_COMPLETION: RefCell<Option<RemoteSubagentCompletion>> =
+        const { RefCell::new(None) };
+
     /// Serve-chat `/cd` completion hook. When set, Tab after `/cd` asks this
     /// provider instead of listing the client's local disk: the serve-chat
     /// client installs a closure that fetches directory candidates from the
@@ -344,6 +357,15 @@ impl CommandCompleter {
         provider: Option<Box<dyn Fn(&str) -> Vec<String>>>,
     ) {
         REMOTE_CD_CANDIDATES.with(|slot| *slot.borrow_mut() = provider);
+    }
+
+    pub(in crate::ai) fn set_current_subagent_backend(backend: BackendId) {
+        CURRENT_SUBAGENT_BACKEND.set(backend);
+    }
+
+    #[cfg(feature = "serve-client")]
+    pub(in crate::ai) fn set_remote_subagent_completion(remote: Option<RemoteSubagentCompletion>) {
+        REMOTE_SUBAGENT_COMPLETION.with(|slot| *slot.borrow_mut() = remote);
     }
 
     /// Client-registered command words matching `token` (empty when none).
@@ -808,29 +830,43 @@ impl CommandCompleter {
         ]
     }
 
-    fn use_backends() -> Vec<&'static str> {
-        crate::ai::tools::task_tools::backends::backend_registry().use_names()
+    fn subagent_backend_available(backend: BackendId) -> bool {
+        REMOTE_SUBAGENT_COMPLETION.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_none_or(|remote| remote.backends.contains(&backend))
+        })
     }
 
-    fn backend_model_candidates(
-        backend: crate::ai::tools::task_tools::BackendId,
-        token: &str,
-    ) -> Vec<CompletionCandidate> {
-        let mut matched: Vec<(u8, String)> =
-            crate::ai::tools::task_tools::backend_model_names(backend)
-                .into_iter()
-                .filter_map(|name| {
-                    Self::name_token_match_rank(token, &name).map(|rank| (rank, name))
-                })
-                .collect();
+    fn backend_model_candidates(backend: BackendId, token: &str) -> Vec<CompletionCandidate> {
+        let models = REMOTE_SUBAGENT_COMPLETION.with(|slot| {
+            slot.borrow().as_ref().map(|remote| {
+                if remote.backends.contains(&backend) {
+                    (remote.model_names)(backend)
+                } else {
+                    Vec::new()
+                }
+            })
+        });
+        let mut matched: Vec<(u8, String)> = models
+            .unwrap_or_else(|| backend_model_names(backend))
+            .into_iter()
+            .filter_map(|name| Self::name_token_match_rank(token, &name).map(|rank| (rank, name)))
+            .collect();
         matched.sort_by_key(|(rank, _)| *rank);
         Self::plain_candidates(matched.into_iter().map(|(_, name)| name))
     }
 
-    fn complete_backend_with_model(
-        token: &str,
-        backend: crate::ai::tools::task_tools::BackendId,
-    ) -> Vec<CompletionCandidate> {
+    fn subagent_model_flag_candidates(token: &str) -> Vec<CompletionCandidate> {
+        Self::plain_candidates(
+            ["--model"]
+                .into_iter()
+                .filter(|flag| flag.starts_with(token))
+                .map(str::to_owned),
+        )
+    }
+
+    fn complete_backend_with_model(token: &str, backend: BackendId) -> Vec<CompletionCandidate> {
         let models = Self::backend_model_candidates(backend, "");
         if models.is_empty() {
             return vec![CompletionCandidate {
@@ -925,8 +961,7 @@ impl CommandCompleter {
     /// parser also accepts `uninstall` for `remove`).
     fn plugin_subcommands() -> &'static [&'static str] {
         &[
-            "list", "install", "remove", "enable", "disable", "info", "update", "commands",
-            "help",
+            "list", "install", "remove", "enable", "disable", "info", "update", "commands", "help",
         ]
     }
 
@@ -1361,7 +1396,10 @@ impl CommandCompleter {
         Self::skill_candidates_from_manifests(&crate::ai::skills::load_all_skills())
     }
 
-    pub(super) fn complete_for_line(line: &str, pos: usize) -> (usize, Vec<CompletionCandidate>) {
+    pub(in crate::ai) fn complete_for_line(
+        line: &str,
+        pos: usize,
+    ) -> (usize, Vec<CompletionCandidate>) {
         // `pos` is a byte-offset cursor position that may land inside a multi-byte UTF-8 character (e.g. Chinese),
         // where a direct `&line[..pos]` slice panics. Align down to the nearest character boundary.
         let mut pos = pos.min(line.len());
@@ -1485,55 +1523,92 @@ impl CommandCompleter {
                     _ => Vec::new(),
                 }
             } else if matches!(first, "/proxy" | ":proxy") {
-                use crate::ai::tools::task_tools::BackendId;
-
-                let backend = BackendId::TRAECLI;
-                let traecli = backend.as_str();
-                match (Self::has_extra_command_word(first), words.next(), words.next()) {
-                    (true, None, None) if token == traecli => {
-                        Self::complete_backend_with_model(token, backend)
+                let registry = crate::ai::tools::task_tools::backends::backend_registry();
+                let proxy_backend = |name| {
+                    registry
+                        .canonical_id(name)
+                        .filter(|backend| Self::subagent_backend_available(*backend))
+                        .filter(|backend| backend.resolve().descriptor().supports_proxy)
+                };
+                match (
+                    Self::has_extra_command_word(first),
+                    words.next(),
+                    words.next(),
+                ) {
+                    (true, None, None) => {
+                        if let Some(backend) = proxy_backend(token) {
+                            Self::complete_backend_with_model(token, backend)
+                        } else {
+                            let names = registry
+                                .descriptors()
+                                .filter(|descriptor| {
+                                    descriptor.supports_proxy
+                                        && Self::subagent_backend_available(descriptor.id)
+                                })
+                                .map(|descriptor| descriptor.id.as_str());
+                            Self::plain_candidates(
+                                std::iter::once("off")
+                                    .chain(names)
+                                    .filter(|candidate| candidate.starts_with(token))
+                                    .map(str::to_string),
+                            )
+                        }
                     }
-                    (true, None, None) => Self::plain_candidates(
-                        ["off", traecli]
-                            .into_iter()
-                            .filter(|candidate| candidate.starts_with(token))
-                            .map(str::to_string),
-                    ),
-                    (true, Some(name), None) if name == traecli => {
-                        Self::backend_model_candidates(backend, token)
-                    }
+                    (true, Some(name), None) => proxy_backend(name)
+                        .map(|backend| Self::backend_model_candidates(backend, token))
+                        .unwrap_or_default(),
                     _ => Vec::new(),
                 }
             } else if matches!(first, "/use" | ":use" | "/subagent" | ":subagent") {
                 let registry = crate::ai::tools::task_tools::backends::backend_registry();
+                let use_backend = |name| {
+                    registry
+                        .use_id(name)
+                        .filter(|backend| Self::subagent_backend_available(*backend))
+                };
+                let model_only = matches!(first, "/subagent" | ":subagent");
                 match words.next() {
-                    None if registry.use_id(token).is_some_and(|backend| {
+                    None if model_only && token.starts_with('-') => {
+                        Self::subagent_model_flag_candidates(token)
+                    }
+                    Some("--model") if model_only && words.next().is_none() => {
+                        Self::backend_model_candidates(CURRENT_SUBAGENT_BACKEND.get(), token)
+                    }
+                    None if use_backend(token).is_some_and(|backend| {
                         backend.resolve().descriptor().supports_model_pick
                     }) =>
                     {
-                        Self::complete_backend_with_model(token, registry.use_id(token).unwrap())
+                        Self::complete_backend_with_model(token, use_backend(token).unwrap())
                     }
                     // A backend without a model pick is a complete command word,
                     // so offer the trailing space. Re-offering the same token
                     // would make Tab look unresponsive.
-                    None if registry.use_id(token).is_some() => {
+                    None if use_backend(token).is_some() => {
                         vec![CompletionCandidate {
                             display: token.to_string(),
                             replacement: format!("{token} "),
                         }]
                     }
                     None => Self::plain_candidates(
-                        Self::use_backends()
-                            .iter()
-                            .filter(|backend| backend.starts_with(token))
-                            .map(|backend| (*backend).to_string()),
+                        registry
+                            .use_names()
+                            .into_iter()
+                            .filter(|name| name.starts_with(token) && use_backend(name).is_some())
+                            .map(str::to_owned),
                     ),
-                    Some(name) if words.next().is_none() => registry
-                        .use_id(name)
-                        .filter(|backend| backend.resolve().descriptor().supports_model_pick)
-                        .map(|backend| Self::backend_model_candidates(backend, token))
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
+                    Some(name) => {
+                        let backend = use_backend(name)
+                            .filter(|backend| backend.resolve().descriptor().supports_model_pick);
+                        match (backend, words.next(), words.next()) {
+                            (Some(_), None, None) if token.starts_with('-') => {
+                                Self::subagent_model_flag_candidates(token)
+                            }
+                            (Some(backend), None | Some("--model"), None) => {
+                                Self::backend_model_candidates(backend, token)
+                            }
+                            _ => Vec::new(),
+                        }
+                    }
                 }
             } else if matches!(first, "/agent" | ":agent" | "/agents" | ":agents") {
                 match words.next() {
@@ -3215,7 +3290,7 @@ mod tests {
     }
 
     #[test]
-    fn proxy_completion_offers_the_command_actions_and_traecli_models() {
+    fn proxy_completion_offers_supported_backends_and_traecli_models() {
         let _guard = crate::ai::test_support::ENV_LOCK
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
@@ -3228,20 +3303,36 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for prefix in ["/", ":"] {
-            assert_eq!(replacements(&format!("{prefix}prox")), [format!("{prefix}proxy")]);
-            assert_eq!(replacements(&format!("{prefix}proxy ")), ["off", "traecli"]);
+            assert_eq!(
+                replacements(&format!("{prefix}prox")),
+                [format!("{prefix}proxy")]
+            );
+            assert_eq!(
+                replacements(&format!("{prefix}proxy ")),
+                ["off", "traecli", "codex"]
+            );
             assert_eq!(replacements(&format!("{prefix}proxy o")), ["off"]);
             assert_eq!(replacements(&format!("{prefix}proxy tr")), ["traecli"]);
+            assert_eq!(replacements(&format!("{prefix}proxy co")), ["codex"]);
             crate::ai::tools::task_tools::with_traecli_model_names_for_test(
                 vec!["model-one".to_string(), "model-two".to_string()],
                 || {
-                    assert_eq!(replacements(&format!("{prefix}proxy traecli")), ["traecli model-one", "traecli model-two"]);
-                    assert_eq!(replacements(&format!("{prefix}proxy traecli model-t")), ["model-two"]);
+                    assert_eq!(
+                        replacements(&format!("{prefix}proxy traecli")),
+                        ["traecli model-one", "traecli model-two"]
+                    );
+                    assert_eq!(
+                        replacements(&format!("{prefix}proxy traecli model-t")),
+                        ["model-two"]
+                    );
                     assert!(replacements(&format!("{prefix}proxy traecli model-one ")).is_empty());
                 },
             );
             crate::ai::tools::task_tools::with_traecli_model_names_for_test(Vec::new(), || {
-                assert_eq!(replacements(&format!("{prefix}proxy traecli")), ["traecli "]);
+                assert_eq!(
+                    replacements(&format!("{prefix}proxy traecli")),
+                    ["traecli "]
+                );
             });
         }
         CommandCompleter::set_extra_command_words(Vec::new());
@@ -3556,8 +3647,7 @@ mod tests {
         assert_eq!(start, 8);
         let replacements: Vec<&str> = pairs.iter().map(|pair| pair.replacement.as_str()).collect();
         for sub in [
-            "list", "install", "remove", "enable", "disable", "info", "update", "commands",
-            "help",
+            "list", "install", "remove", "enable", "disable", "info", "update", "commands", "help",
         ] {
             assert!(
                 replacements.contains(&sub),
@@ -4798,34 +4888,27 @@ mod tests {
 
     #[test]
     fn use_command_completion_lists_backends_and_filters_prefix() {
-        for line in ["/use ", ":use "] {
+        for line in ["/use ", ":use ", "/subagent ", ":subagent "] {
             let (start, candidates) = CommandCompleter::complete_for_line(line, line.len());
             assert_eq!(start, line.len());
             let labels: Vec<_> = candidates
                 .iter()
                 .map(|candidate| candidate.replacement.as_str())
                 .collect();
-            assert_eq!(labels, ["traecli", "kernel"]);
+            assert_eq!(labels, ["traecli", "kernel", "codex"]);
         }
-        for line in ["/use t", ":use t"] {
-            let (_, candidates) = CommandCompleter::complete_for_line(line, line.len());
+        for command in ["/use", ":use", "/subagent", ":subagent"] {
+            for (prefix, backend) in [("t", "traecli"), ("co", "codex")] {
+                let line = format!("{command} {prefix}");
+                let (_, candidates) = CommandCompleter::complete_for_line(&line, line.len());
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].replacement, backend);
+            }
+            let line = format!("{command} codex --mo");
+            let (start, candidates) = CommandCompleter::complete_for_line(&line, line.len());
+            assert_eq!(start, line.find("--mo").unwrap());
             assert_eq!(candidates.len(), 1);
-            assert_eq!(candidates[0].replacement, "traecli");
-        }
-        // `/subagent` shares the backend/worker-model grammar with `/use`.
-        for line in ["/subagent ", ":subagent "] {
-            let (start, candidates) = CommandCompleter::complete_for_line(line, line.len());
-            assert_eq!(start, line.len());
-            let labels: Vec<_> = candidates
-                .iter()
-                .map(|candidate| candidate.replacement.as_str())
-                .collect();
-            assert_eq!(labels, ["traecli", "kernel"]);
-        }
-        for line in ["/subagent t", ":subagent t"] {
-            let (_, candidates) = CommandCompleter::complete_for_line(line, line.len());
-            assert_eq!(candidates.len(), 1);
-            assert_eq!(candidates[0].replacement, "traecli");
+            assert_eq!(candidates[0].replacement, "--model");
         }
     }
 
@@ -4940,6 +5023,29 @@ mod tests {
     }
 
     #[test]
+    fn use_command_completion_uses_active_backend_for_model_only_pick() {
+        CommandCompleter::set_current_subagent_backend(BackendId::TRAECLI);
+        crate::ai::tools::task_tools::with_traecli_model_names_for_test(
+            vec!["worker-model".to_owned()],
+            || {
+                for line in ["/subagent --model worker", ":subagent --model worker"] {
+                    let (start, candidates) = CommandCompleter::complete_for_line(line, line.len());
+                    assert_eq!(start, line.find("worker").unwrap());
+                    assert_eq!(candidates.len(), 1);
+                    assert_eq!(candidates[0].replacement, "worker-model");
+                }
+                let line = "/use --model worker";
+                assert!(
+                    CommandCompleter::complete_for_line(line, line.len())
+                        .1
+                        .is_empty()
+                );
+            },
+        );
+        CommandCompleter::set_current_subagent_backend(BackendId::KERNEL);
+    }
+
+    #[test]
     fn kernel_backend_completion_lists_registry_models() {
         let first_handle = crate::ai::model_names::all()
             .first()
@@ -4969,6 +5075,8 @@ mod tests {
             ":use kernel ",
             "/subagent kernel ",
             ":subagent kernel ",
+            "/use kernel --model ",
+            "/subagent kernel --model ",
         ] {
             let (start, candidates) = CommandCompleter::complete_for_line(line, line.len());
             assert_eq!(start, line.len());

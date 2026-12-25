@@ -443,6 +443,55 @@ mod tests {
     }
 
     #[test]
+    fn task_spawn_backend_schema_matches_registry() {
+        use crate::ai::tools::task_tools::backends::backend_registry;
+
+        let metadata = load_builtin_metadata();
+        let properties =
+            &metadata["task_spawn"].parameters["properties"]["tasks"]["items"]["properties"];
+        let descriptors: Vec<_> = backend_registry().descriptors().collect();
+        let canonical_names: Vec<_> = descriptors.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(canonical_names, ["kernel", "traecli", "codex"]);
+        assert_eq!(
+            properties["backend"]["enum"],
+            serde_json::json!(canonical_names)
+        );
+
+        let selection = properties["backend"]["description"].as_str().unwrap();
+        assert!(selection.contains("/subagent or /use"));
+        for name in canonical_names {
+            assert!(selection.contains(&format!("'{name}'")));
+        }
+        let model = properties["model"]["description"].as_str().unwrap();
+        let worker_model = properties["backend_model"]["description"].as_str().unwrap();
+        assert!(
+            !worker_model.contains("ignored otherwise"),
+            "{worker_model}"
+        );
+        for descriptor in descriptors {
+            let name = format!("'{}'", descriptor.id.as_str());
+            assert_eq!(model.contains(&name), descriptor.supports_worker_model);
+            if let Some(hint) = descriptor.text.worker_model_schema {
+                assert!(hint.starts_with(&format!("For {name},")), "{worker_model}");
+            }
+            for (field, text) in [
+                ("backend_model", descriptor.text.worker_model_schema),
+                ("backend_continue_from", descriptor.text.continuation_schema),
+                ("backend_sandbox", descriptor.text.sandbox_schema),
+            ] {
+                let description = properties[field]["description"].as_str().unwrap();
+                assert!(!description.contains("{subagent."));
+                if let Some(text) = text {
+                    assert!(text.contains(descriptor.id.as_str()));
+                    assert!(description.contains(text));
+                } else {
+                    assert!(!description.contains(&name));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn resolve_description_falls_back_when_absent() {
         let resolved = tool_description("__definitely_missing_tool__", "fallback text");
         assert_eq!(resolved, "fallback text");

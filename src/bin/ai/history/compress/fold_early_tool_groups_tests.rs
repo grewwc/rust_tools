@@ -1621,8 +1621,24 @@ fn keeps_only_recent_tool_call_reasoning_across_turns() {
     );
 }
 
+fn exact_replay_test_model() -> String {
+    crate::ai::model_names::all()
+        .into_iter()
+        .filter(|model| model.reasoning_content_replay)
+        .map(crate::ai::model_names::model_handle)
+        .find(|model| {
+            let endpoint = crate::ai::models::endpoint_for_model(model, "");
+            crate::ai::models::reasoning_replay_policy(model, &endpoint)
+                .tool_call_replay
+                .enabled(true)
+                && plaintext_reasoning_route_for_test(model).is_some()
+        })
+        .expect("registered model with exact plaintext tool reasoning replay")
+}
+
 #[test]
 fn exact_replay_reasoning_survives_recent_reasoning_window() {
+    let model = exact_replay_test_model();
     let mut messages = Vec::new();
     for i in 0..5 {
         let original = assistant_call_with_reasoning(
@@ -1631,8 +1647,7 @@ fn exact_replay_reasoning_survives_recent_reasoning_window() {
             &format!("glm-reasoning-{i}"),
         );
         messages.push(sanitize_message_for_persisted_history_for_model(
-            "glm-5.3-flash",
-            &original,
+            &model, &original,
         ));
     }
 
@@ -1768,10 +1783,10 @@ fn runtime_metadata_reasoning_is_never_truncated_or_billed() {
 
 #[test]
 fn path_c_preserves_exact_replay_reasoning_verbatim() {
-    let model = "glm-5.3-flash";
+    let model = exact_replay_test_model();
     let raw_reasoning = "reasoning-state-".repeat(64);
     let assistant = sanitize_message_for_persisted_history_for_model(
-        model,
+        &model,
         &assistant_call_with_reasoning("glm-call", "read_file", &raw_reasoning),
     );
     let encoded = assistant
@@ -1809,8 +1824,8 @@ fn path_c_preserves_exact_replay_reasoning_verbatim() {
 
     // A live tool round still bills exact replay and cannot fit by truncating it.
     let mut live_assistant = assistant;
-    let route = plaintext_reasoning_route_for_test(model).unwrap();
-    let encoded = encode_route_bound_reasoning(model, &route, true, &raw_reasoning);
+    let route = plaintext_reasoning_route_for_test(&model).unwrap();
+    let encoded = encode_route_bound_reasoning(&model, &route, true, &raw_reasoning);
     live_assistant.reasoning_content = Some(encoded.clone());
     let mut aggregate_capped = vec![live_assistant, tool_result("glm-call", "ok")];
     assert!(!emergency_cap_messages_to_fit(
@@ -1826,7 +1841,7 @@ fn path_c_preserves_exact_replay_reasoning_verbatim() {
     );
     assert_eq!(
         decode_reasoning_replay_for_model(
-            model,
+            &model,
             aggregate_capped[0]
                 .reasoning_content
                 .as_deref()

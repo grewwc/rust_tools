@@ -1,7 +1,13 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use crate::ai::provider::ReasoningEffort;
 use crate::ai::shell_quote::shell_single_quote;
+use crate::ai::tools::task_tools::{
+    Descriptor, ModelDiscoveryKind, backend_model_names, backends::backend_registry,
+};
 use crate::commonw::utils::expanduser;
 use crate::terminalw::parser::Parser as TermParser;
 use rust_tools::commonw::FastMap;
@@ -189,7 +195,8 @@ const FILES_USAGE: &str = "input file names (repeat -f or use comma-separated li
 const ADD_DIR_USAGE: &str = "append an existing directory to writable roots for this run (serve: daemon default); repeat --add-dir DIR for multiple projects (cwd unchanged)";
 const NOTE_SEARCH_USAGE: &str = "search knowledge base (memo category); with a positional query answer once, without it enter interactive memo search";
 const GENERATE_COMPLETIONS_USAGE: &str =
-    "generate shell completion script (bash/zsh/fish) and exit";
+    "generate shell completions for bash, zsh, or fish (includes subagent backends and models)";
+const COMPLETE_SUBAGENT_MODELS_FLAG: &str = "--complete-subagent-models";
 const REASONING_EFFORT_USAGE: &str = "reasoning effort: minimal | low | medium | high | xhigh | max | off (clears default; support depends on the selected model)";
 
 fn build_cli_parser() -> TermParser {
@@ -1115,6 +1122,43 @@ pub(super) fn parse_cli_args(args: impl Iterator<Item = String>) -> ParsedCli {
     try_parse_cli_args(args).expect("valid CLI arguments")
 }
 
+/// Handle the standalone shell completion query before loading a session.
+pub(super) fn try_complete_subagent_models(args: &[String], mut output: impl Write) -> bool {
+    if args.get(1).map(String::as_str) != Some(COMPLETE_SUBAGENT_MODELS_FLAG) {
+        return false;
+    }
+    if let [_, _, name] = args
+        && let Some(backend) = backend_registry().task_id(name)
+    {
+        for model in backend_model_names(backend) {
+            if writeln!(output, "{model}").is_err() {
+                break;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn subagent_command_help() -> [String; 3] {
+    let registry = backend_registry();
+    let use_usage = registry.use_usage();
+    let subagent_usage = use_usage.replacen("/use", "/subagent", 1);
+    let task_names = registry
+        .descriptors()
+        .flat_map(|descriptor| descriptor.task_names.iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    [
+        format!(
+            "{subagent_usage} [\\n<task>]  choose the session's subagent backend and optional model"
+        ),
+        format!("{use_usage} [\\n<task>]  also enable agent-team and optionally start a task"),
+        format!(
+            "/subagent --model <id> uses the active backend. Run either command without arguments to show session settings. Task backend names are {task_names}."
+        ),
+    ]
+}
+
 /// Print help information.
 pub(super) fn print_help() {
     let parser = build_cli_parser();
@@ -1145,6 +1189,18 @@ pub(super) fn print_help() {
     println!("  Launching `a` interactively resumes the sole suspended session, or");
     println!("  lets you choose when multiple are available.");
     println!("  Use --resume / --new-session / --session to control this.\n");
+    for line in subagent_command_help() {
+        println!("  {line}");
+    }
+    println!("  Run `/subagent codex` in a session to choose Codex workers.");
+
+    println!("\nSHELL COMPLETION:");
+    println!("  Run `make install-completions` from the project or load a script in your shell.");
+    println!("  source <(a --generate-completions bash)  (Bash)");
+    println!(
+        "  autoload -Uz compinit && compinit && source <(a --generate-completions zsh)  (Zsh)"
+    );
+    println!("  a --generate-completions fish | source  (Fish)\n");
 
     // ── REPL ─────────────────────────────────────────────────────
     println!("REPL COMMANDS:");
@@ -1249,34 +1305,24 @@ kill "$a_models_watchdog" 2>/dev/null
 wait "$a_models_watchdog" 2>/dev/null
 exit "$a_models_status""#;
 
-fn backend_model_completion_descriptors() -> Vec<&'static crate::ai::tools::task_tools::Descriptor>
-{
-    crate::ai::tools::task_tools::backends::backend_registry()
-        .use_descriptors()
-        .into_iter()
-        .filter(|descriptor| {
-            descriptor.supports_worker_model && descriptor.model_discovery.is_some()
-        })
+fn backend_model_completion_descriptors() -> Vec<&'static Descriptor> {
+    subagent_shell_model_backends()
+        .filter(|descriptor| descriptor.model_discovery.is_some())
         .collect()
 }
 
-/// Backends whose model list needs no discovery probe because it lives in the
-/// in-process registry, so the generated script can embed the names directly.
-fn static_model_completion_descriptors() -> Vec<&'static crate::ai::tools::task_tools::Descriptor> {
-    crate::ai::tools::task_tools::backends::backend_registry()
+fn subagent_shell_model_backends() -> impl Iterator<Item = &'static Descriptor> {
+    backend_registry()
         .use_descriptors()
         .into_iter()
-        .filter(|descriptor| descriptor.supports_model_pick && descriptor.model_discovery.is_none())
-        .collect()
+        .filter(|descriptor| descriptor.supports_model_pick)
 }
 
-fn static_model_completion_candidates(
-    descriptor: &crate::ai::tools::task_tools::Descriptor,
-) -> String {
-    crate::ai::tools::task_tools::backend_model_names(descriptor.id).join(" ")
+fn static_model_completion_candidates(descriptor: &Descriptor) -> String {
+    backend_model_names(descriptor.id).join(" ")
 }
 
-fn backend_completion_key(descriptor: &crate::ai::tools::task_tools::Descriptor) -> String {
+fn backend_completion_key(descriptor: &Descriptor) -> String {
     descriptor
         .id
         .as_str()
@@ -1285,23 +1331,29 @@ fn backend_completion_key(descriptor: &crate::ai::tools::task_tools::Descriptor)
         .collect()
 }
 
-fn backend_model_completion_template(
-    descriptor: &crate::ai::tools::task_tools::Descriptor,
-    template: &str,
-) -> String {
+const SUBAGENT_SHELL_COMMANDS: &str = "/use|:use|/subagent|:subagent";
+
+fn backend_model_completion_template(descriptor: &Descriptor, template: &str) -> String {
     let discovery = descriptor.model_discovery.unwrap();
     template
         .replace("{backend}", &backend_completion_key(descriptor))
         .replace("{binary}", discovery.binary)
         .replace("{binary_env}", discovery.binary_env)
         .replace("{cache_key}", discovery.cache_key)
+        .replace("{query}", &backend_models_shell_query(descriptor))
 }
 
-fn backend_models_shell_query(descriptor: &crate::ai::tools::task_tools::Descriptor) -> String {
-    let arguments = descriptor
-        .model_discovery
-        .unwrap()
-        .arguments
+fn backend_models_shell_query(descriptor: &Descriptor) -> String {
+    let discovery = descriptor.model_discovery.unwrap();
+    let ModelDiscoveryKind::Command(arguments) = discovery.kind else {
+        // Runtime discovery sets its own probe deadline.
+        return format!(
+            "command env {}=\"$_a_bin\" a {COMPLETE_SUBAGENT_MODELS_FLAG} {} 2>/dev/null",
+            discovery.binary_env,
+            shell_single_quote(descriptor.id.as_str()),
+        );
+    };
+    let arguments = arguments
         .iter()
         .map(|argument| {
             if !argument.is_empty()
@@ -1316,16 +1368,14 @@ fn backend_models_shell_query(descriptor: &crate::ai::tools::task_tools::Descrip
         })
         .collect::<Vec<_>>()
         .join(" ");
-    BACKEND_MODELS_SHELL_QUERY.replace("{arguments}", &arguments)
+    let query = BACKEND_MODELS_SHELL_QUERY.replace("{arguments}", &arguments);
+    format!("sh -c {} sh \"$_a_bin\"", shell_single_quote(&query))
 }
 
-fn print_backend_model_completion_sh() {
-    for descriptor in backend_model_completion_descriptors() {
-        print!(
-            "{}",
-            backend_model_completion_template(
-                descriptor,
-                r#"_a_refresh_{backend}_models() {
+fn backend_model_completion_sh(descriptor: &Descriptor) -> String {
+    backend_model_completion_template(
+        descriptor,
+        r#"_a_refresh_{backend}_models() {
   local _a_bin="${{binary_env}:-{binary}}" _a_now="$SECONDS" _a_output _a_name
   if [[ "${_a_{cache_key}_loaded:-0}" == 1 && "${_a_{cache_key}_binary:-}" == "$_a_bin" ]] && (( _a_now - ${_a_{cache_key}_time:-0} < 60 )); then
     return 0
@@ -1334,18 +1384,8 @@ fn print_backend_model_completion_sh() {
   _a_{cache_key}_binary="$_a_bin"
   _a_{cache_key}_time="$_a_now"
   _a_{backend}_models_cache=()
-"#
-            )
-        );
-        println!(
-            "  if _a_output=$(sh -c {} sh \"$_a_bin\"); then",
-            shell_single_quote(&backend_models_shell_query(descriptor))
-        );
-        print!(
-            "{}",
-            backend_model_completion_template(
-                descriptor,
-                r#"    while IFS= read -r _a_name; do
+  if _a_output=$({query}); then
+    while IFS= read -r _a_name; do
       _a_name="${_a_name%$'\r'}"
       case "$_a_name" in
         ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._:/-]*) continue ;;
@@ -1355,9 +1395,13 @@ fn print_backend_model_completion_sh() {
   fi
   return 0
 }
-"#
-            )
-        );
+"#,
+    )
+}
+
+fn print_backend_model_completion_sh() {
+    for descriptor in backend_model_completion_descriptors() {
+        print!("{}", backend_model_completion_sh(descriptor));
     }
 }
 
@@ -1420,12 +1464,40 @@ fn generate_bash(
     println!("  local -a _a_agent_meta=({})", agent_meta_words());
     println!("  local effort_levels='minimal low medium high xhigh max auto off'");
     println!();
-    // Values of `--model`/`-m`: smart-match model names.
-    println!("  if [[ \"$prev\" == \"--model\" || \"$prev\" == \"-m\" ]]; then");
+    // Readline splits on colons, which also appear in command aliases and model IDs.
+    println!(
+        r#"  local -a _a_subagent_words=("${{COMP_WORDS[@]}}")
+  local _a_subagent_pos=$COMP_CWORD _a_line="${{COMP_LINE:0:COMP_POINT}}"
+  if [[ "$COMP_WORDBREAKS" == *:* && "$_a_line" == *:* ]]; then
+    local -a _a_line_words
+    IFS=$' \t\n' read -r -a _a_line_words <<< "$_a_line"
+    if (( ${{#_a_line_words[@]}} == 2 )) && [[ "${{_a_line_words[1]}}" == :* && "$_a_line" != *[[:space:]] ]]; then
+      COMPREPLY=($(compgen -W 'use subagent' -- "${{_a_line_words[1]#:}}"))
+      return 0
+    fi
+    case "${{_a_line_words[1]:-}}" in
+      {SUBAGENT_SHELL_COMMANDS})
+        if [[ "$_a_line" == *[[:space:]] ]]; then _a_line_words+=(""); fi
+        _a_subagent_words=("${{_a_line_words[@]}}")
+        _a_subagent_pos=$(( ${{#_a_subagent_words[@]}} - 1 ))
+        ;;
+    esac
+  fi"#
+    );
+    println!("  local _a_subagent_command=0");
+    println!(
+        "  case \"${{_a_subagent_words[1]:-}}\" in {SUBAGENT_SHELL_COMMANDS}) _a_subagent_command=1 ;; esac"
+    );
+    // Only /use and /subagent own the long model flag after the command word.
+    println!(
+        "  if [[ \"$prev\" == -m || ( \"$prev\" == --model && $_a_subagent_command == 0 ) ]]; then"
+    );
     println!("    COMPREPLY=($(_a_name_matches \"$cur\" \"${{_a_model_meta[@]}}\"))");
     println!("    return 0");
     println!("  fi");
-    println!("  if [[ \"$cur\" == --model=* || \"$cur\" == -m=* ]]; then");
+    println!(
+        "  if [[ \"$cur\" == -m=* || ( \"$cur\" == --model=* && $_a_subagent_command == 0 ) ]]; then"
+    );
     println!("    local _mdl_ip='--model='");
     println!("    [[ \"$cur\" == -m=* ]] && _mdl_ip='-m='");
     println!("    local -a _vals");
@@ -1434,45 +1506,51 @@ fn generate_bash(
     println!("    return 0");
     println!("  fi");
     // COMP_WORDS[0] is the command name a; internal commands live in COMP_WORDS[1].
-    println!("  if [ \"$COMP_CWORD\" -ge 2 ]; then");
-    println!("    case \"${{COMP_WORDS[1]}}\" in");
+    println!("  if [ \"$_a_subagent_pos\" -ge 2 ]; then");
+    println!("    case \"${{_a_subagent_words[1]}}\" in");
     // `/subagent` shares the backend/worker-model grammar with `/use`, but it
     // never changes sticky skills, so both share one completion block.
-    println!("      /use|:use|/subagent|:subagent)");
-    println!("        if [ \"$COMP_CWORD\" -eq 2 ]; then");
-    let use_backends = crate::ai::tools::task_tools::backends::backend_registry()
-        .use_names()
-        .join(" ");
+    println!("      {SUBAGENT_SHELL_COMMANDS})");
+    println!("        cur=\"${{_a_subagent_words[_a_subagent_pos]}}\"");
+    println!("        prev=\"${{_a_subagent_words[_a_subagent_pos-1]}}\"");
+    println!("        if [ \"$_a_subagent_pos\" -eq 2 ]; then");
+    let use_backends = backend_registry().use_names().join(" ");
     println!("          COMPREPLY=($(compgen -W '{use_backends}' -- \"$cur\"))");
-    for descriptor in backend_model_completion_descriptors() {
-        let backend = backend_completion_key(descriptor);
-        for name in descriptor.use_names {
-            println!(
-                "        elif [ \"$COMP_CWORD\" -eq 3 ] && [ \"${{COMP_WORDS[2]}}\" = {name} ]; then"
-            );
-            println!("          _a_refresh_{backend}_models");
-            println!("          COMPREPLY=()");
-            println!("          if (( ${{#_a_{backend}_models_cache[@]}} )); then");
-            println!(
-                "            COMPREPLY=($(compgen -W \"${{_a_{backend}_models_cache[*]}}\" -- \"$cur\"))"
-            );
-            println!("          fi");
-        }
-    }
-    for descriptor in static_model_completion_descriptors() {
-        let models = static_model_completion_candidates(descriptor);
-        if models.is_empty() {
-            continue;
-        }
-        for name in descriptor.use_names {
-            println!(
-                "        elif [ \"$COMP_CWORD\" -eq 3 ] && [ \"${{COMP_WORDS[2]}}\" = {name} ]; then"
-            );
-            println!("          COMPREPLY=($(compgen -W '{models}' -- \"$cur\"))");
-        }
-    }
+    println!(
+        "          if [[ \"${{_a_subagent_words[1]}}\" == [/:]subagent && \"$cur\" == -* ]]; then"
+    );
+    println!("            COMPREPLY=($(compgen -W '--model' -- \"$cur\"))");
+    println!("          fi");
     println!("        else");
     println!("          COMPREPLY=()");
+    println!(
+        "          if (( _a_subagent_pos == 3 )) || {{ (( _a_subagent_pos == 4 )) && [[ \"$prev\" == --model ]]; }}; then"
+    );
+    println!("            case \"${{_a_subagent_words[2]}}\" in");
+    for descriptor in subagent_shell_model_backends() {
+        println!("              {})", descriptor.use_names.join("|"));
+        println!("                if (( _a_subagent_pos == 3 )) && [[ \"$cur\" == -* ]]; then");
+        println!("                  COMPREPLY=($(compgen -W '--model' -- \"$cur\"))");
+        println!("                elif [[ \"$cur\" != -* ]]; then");
+        if descriptor.model_discovery.is_some() {
+            let backend = backend_completion_key(descriptor);
+            println!("                  _a_refresh_{backend}_models");
+            println!(
+                "                  COMPREPLY=($(compgen -W \"${{_a_{backend}_models_cache[*]}}\" -- \"$cur\"))"
+            );
+        } else {
+            let models = static_model_completion_candidates(descriptor);
+            println!("                  COMPREPLY=($(compgen -W '{models}' -- \"$cur\"))");
+        }
+        println!("                fi");
+        println!("                ;;");
+    }
+    println!("            esac");
+    println!("          fi");
+    println!("        fi");
+    println!("        if [[ \"$cur\" == *:* && \"$COMP_WORDBREAKS\" == *:* ]]; then");
+    println!("          local _a_colon_prefix=\"${{cur%:*}}:\"");
+    println!("          COMPREPLY=(\"${{COMPREPLY[@]#\"$_a_colon_prefix\"}}\")");
     println!("        fi");
     println!("        return 0 ;;");
     println!("      /usage|:usage)");
@@ -1649,9 +1727,7 @@ fn generate_zsh(
         "  local -a _a_persona_subcmds=(help list ls current cur create new use select switch delete del rm)"
     );
     println!("  local -a _a_model_subcmds=(current list help effort)");
-    let use_backends = crate::ai::tools::task_tools::backends::backend_registry()
-        .use_names()
-        .join(" ");
+    let use_backends = backend_registry().use_names().join(" ");
     println!("  local -a _a_use_backends=({use_backends})");
     println!("  local -a _a_skill_subcmds=(help list current use)");
     println!("  local -a _a_model_meta=({})", model_meta_words());
@@ -1721,15 +1797,21 @@ fn generate_zsh(
   }
 "#
     );
-    // Values of `--model`/`-m`: smart-match model names.
-    println!("  if [[ \"$words[CURRENT-1]\" == --model* || \"$words[CURRENT-1]\" == -m* ]]; then");
+    println!("  local _a_subagent_command=0");
+    println!("  case \"$words[2]\" in {SUBAGENT_SHELL_COMMANDS}) _a_subagent_command=1 ;; esac");
+    // Only /use and /subagent own the long model flag after the command word.
+    println!(
+        "  if [[ \"$words[CURRENT-1]\" == -m || ( \"$words[CURRENT-1]\" == --model && $_a_subagent_command == 0 ) ]]; then"
+    );
     println!("    _a_name_candidates _a_model_meta");
     println!("    return");
     println!("  fi");
     // `--model=VALUE` / `-m=VALUE` (equals form): set `--model=` as IPREFIX so
     // only the part after the equals sign is matched, keeping the prefix on
     // candidate insertion.
-    println!("  if [[ \"$words[CURRENT]\" == --model=* || \"$words[CURRENT]\" == -m=* ]]; then");
+    println!(
+        "  if [[ \"$words[CURRENT]\" == -m=* || ( \"$words[CURRENT]\" == --model=* && $_a_subagent_command == 0 ) ]]; then"
+    );
     println!("    local _mdl_ip='--model='");
     println!("    [[ \"$words[CURRENT]\" == -m=* ]] && _mdl_ip='-m='");
     println!("    PREFIX=\"${{PREFIX#$_mdl_ip}}\"");
@@ -1759,27 +1841,34 @@ fn generate_zsh(
     println!("  case \"$_a_subcmd_owner\" in");
     // `/subagent` shares the backend/worker-model grammar with `/use`, but it
     // never changes sticky skills, so both share one completion block.
-    println!("      /use|:use|/subagent|:subagent)");
+    println!("      {SUBAGENT_SHELL_COMMANDS})");
     println!("        if (( CURRENT <= 3 )); then");
-    println!("          compadd -S ' ' -- \"${{_a_use_backends[@]}}\"");
-    for descriptor in backend_model_completion_descriptors() {
-        let backend = backend_completion_key(descriptor);
-        for name in descriptor.use_names {
-            println!("        elif (( CURRENT == 4 )) && [[ \"$words[3]\" == {name} ]]; then");
-            println!("          _a_refresh_{backend}_models");
-            println!("          _a_name_candidates _a_{backend}_models_cache");
+    println!("          if [[ \"$_a_subcmd_owner\" == [/:]subagent && \"$PREFIX\" == -* ]]; then");
+    println!("            compadd -S ' ' -- --model");
+    println!("          else");
+    println!("            compadd -S ' ' -- \"${{_a_use_backends[@]}}\"");
+    println!("          fi");
+    println!(
+        "        elif (( CURRENT == 4 )) || {{ (( CURRENT == 5 )) && [[ \"$words[4]\" == --model ]]; }}; then"
+    );
+    println!("          case \"$words[3]\" in");
+    for descriptor in subagent_shell_model_backends() {
+        println!("            {})", descriptor.use_names.join("|"));
+        println!("              if (( CURRENT == 4 )) && [[ \"$PREFIX\" == -* ]]; then");
+        println!("                compadd -S ' ' -- --model");
+        println!("              elif [[ \"$PREFIX\" != -* ]]; then");
+        if descriptor.model_discovery.is_some() {
+            let backend = backend_completion_key(descriptor);
+            println!("                _a_refresh_{backend}_models");
+            println!("                _a_name_candidates _a_{backend}_models_cache");
+        } else {
+            let models = static_model_completion_candidates(descriptor);
+            println!("                compadd -S ' ' -- {models}");
         }
+        println!("              fi");
+        println!("              ;;");
     }
-    for descriptor in static_model_completion_descriptors() {
-        let models = static_model_completion_candidates(descriptor);
-        if models.is_empty() {
-            continue;
-        }
-        for name in descriptor.use_names {
-            println!("        elif (( CURRENT == 4 )) && [[ \"$words[3]\" == {name} ]]; then");
-            println!("          compadd -S ' ' -- {models}");
-        }
-    }
+    println!("          esac");
     println!("        fi");
     println!("        return ;;");
     println!("      /usage|:usage)");
@@ -1848,20 +1937,18 @@ fn generate_zsh(
     println!("  _arguments $_a_args ':first command:(($_a_internal_cmds))'");
     println!("}}");
     println!();
-    println!("compdef _a a");
+    // fpath autoloads this file as _a when completion is first requested.
+    println!("if [[ \"$funcstack[1]\" == _a ]]; then");
+    println!("  _a \"$@\"");
+    println!("else");
+    println!("  compdef _a a");
+    println!("fi");
 }
 
-fn generate_fish(
-    info: &[(String, String, String, Vec<String>)],
-    is_bool: fn(&str) -> bool,
-    _has_value: fn(&str) -> bool,
-) {
-    for descriptor in backend_model_completion_descriptors() {
-        print!(
-            "{}",
-            backend_model_completion_template(
-                descriptor,
-                r#"function __a_{backend}_models
+fn backend_model_completion_fish(descriptor: &Descriptor) -> String {
+    backend_model_completion_template(
+        descriptor,
+        r#"function __a_{backend}_models
   set -l _a_now (date +%s)
   set -l _a_bin {binary}
   if set -q {binary_env}; and test -n "${binary_env}"
@@ -1871,18 +1958,8 @@ fn generate_fish(
     set -g __a_{cache_key}_time $_a_now
     set -g __a_{cache_key}_binary "$_a_bin"
     set -g __a_{backend}_models_cache
-"#
-            )
-        );
-        println!(
-            "    set -l _a_output (sh -c {} sh \"$_a_bin\")",
-            shell_single_quote(&backend_models_shell_query(descriptor))
-        );
-        print!(
-            "{}",
-            backend_model_completion_template(
-                descriptor,
-                r#"    if test $status -eq 0
+    set -l _a_output ({query})
+    if test $status -eq 0
       set -g __a_{backend}_models_cache (string match -r '^[A-Za-z0-9][A-Za-z0-9._:/-]*$' -- $_a_output)
     end
   end
@@ -1890,44 +1967,62 @@ fn generate_fish(
     printf '%s\n' $__a_{backend}_models_cache
   end
 end
-"#
-            )
-        );
-    }
-    let use_backends = crate::ai::tools::task_tools::backends::backend_registry()
-        .use_names()
-        .join(" ");
-    println!(
-        "complete -c a -n '__fish_seen_subcommand_from /use :use /subagent :subagent; and test (count (commandline -opc)) -eq 2' -f -a '{use_backends}' -d 'subagent backend'"
-    );
+"#,
+    )
+}
+
+fn generate_fish(
+    info: &[(String, String, String, Vec<String>)],
+    is_bool: fn(&str) -> bool,
+    _has_value: fn(&str) -> bool,
+) {
     for descriptor in backend_model_completion_descriptors() {
-        let backend = backend_completion_key(descriptor);
+        print!("{}", backend_model_completion_fish(descriptor));
+    }
+    println!(
+        r#"function __a_subagent_command
+  set -l words (commandline -opc)
+  contains -- "$words[2]" /use :use /subagent :subagent; or return 1
+  not set -q argv[1]; or contains -- "$words[3]" $argv
+end
+function __a_subagent_model_option
+  set -l words (commandline -opc)
+  test (count $words) -eq 3; or begin
+    test (count $words) -eq 4; and test "$words[4]" = --model
+  end
+end"#
+    );
+    let use_backends = backend_registry().use_names().join(" ");
+    println!(
+        "complete -c a -n '__a_subagent_command; and test (count (commandline -opc)) -eq 2' -f -a '{use_backends}' -d 'subagent backend'"
+    );
+    println!(
+        "complete -c a -n '__fish_seen_subcommand_from /subagent :subagent; and test (count (commandline -opc)) -eq 2' -l model -x -d 'active subagent model'"
+    );
+    for descriptor in subagent_shell_model_backends() {
+        let models = if descriptor.model_discovery.is_some() {
+            format!("(__a_{}_models)", backend_completion_key(descriptor))
+        } else {
+            static_model_completion_candidates(descriptor)
+        };
         let names = descriptor.use_names.join(" ");
+        let condition = format!("__a_subagent_command {names}");
         let label = descriptor
             .text
             .worker_model_label
             .unwrap_or(descriptor.text.display_name)
             .replace('\'', "'\\''");
-        for command in ["/use", ":use", "/subagent", ":subagent"] {
-            println!(
-                "complete -c a -n '__fish_seen_subcommand_from {command}; and __fish_seen_subcommand_from {names}; and test (count (commandline -opc)) -eq 3' -f -a '(__a_{backend}_models)' -d '{label}'"
-            );
-        }
-    }
-    for descriptor in static_model_completion_descriptors() {
-        let models = static_model_completion_candidates(descriptor);
-        if models.is_empty() {
-            continue;
-        }
-        let names = descriptor.use_names.join(" ");
-        let label = descriptor.text.display_name.replace('\'', "'\\''");
-        for command in ["/use", ":use", "/subagent", ":subagent"] {
-            println!(
-                "complete -c a -n '__fish_seen_subcommand_from {command}; and __fish_seen_subcommand_from {names}; and test (count (commandline -opc)) -eq 3' -f -a '{models}' -d '{label}'"
-            );
-        }
+        println!(
+            "complete -c a -n '{condition}; and test (count (commandline -opc)) -eq 3' -f -a '{models}' -d '{label}'"
+        );
+        println!(
+            "complete -c a -n '{condition}; and __a_subagent_model_option; and not commandline -ct | string match -q -- \"--model=*\"' -l model -x -a '{models}' -d '{label}'"
+        );
     }
     for (name, ty, usage, aliases) in info {
+        if name == "model" {
+            continue;
+        }
         let escaped = usage.replace('\'', "'\\''");
         if is_bool(ty) {
             println!("complete -c a -l '{name}' -d '{escaped}'");
@@ -1954,7 +2049,7 @@ end
         model_selector_words().replace('\'', "\\'")
     );
     println!(
-        "complete -c a -l model -r -a '{}' -d 'model selector'",
+        "complete -c a -n 'not __a_subagent_command' -l model -r -a '{}' -d 'model selector'",
         model_selector_words().replace('\'', "\\'")
     );
     println!(

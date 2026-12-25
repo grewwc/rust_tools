@@ -1,6 +1,5 @@
 use std::{
     io::{self, BufRead, BufReader, Read},
-    path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc,
@@ -21,31 +20,33 @@ use crate::ai::request::LlmUsageAccount;
 use crate::ai::stream::side_note_input::print_output_stderr_line;
 
 use super::super::backend::{
-    BackendId, BackendUsageAccounting, ExecutionIdentity, TRAECLI_HOST_SANDBOX, UsageSettlement,
+    Admission, Backend, BackendUsageAccounting, ProxyLaunch, UsageSettlement,
 };
-use super::{
-    EXEC_STDOUT_DRAIN_GRACE, TRAECLI_POLL_INTERVAL, TraeCliChildGuard, build_exec_args,
-    completed_agent_message, spawn_exec_stdout, thread_started_id, traecli_binary,
-    traecli_item_activity, write_exec_prompt,
+use super::super::exec::{
+    EXEC_POLL_INTERVAL,
+    diagnostics::{is_auth_error_value, is_auth_message},
+    events::{completed_agent_message, item_activity, thread_started_id},
+    process::{EXEC_STDOUT_DRAIN_GRACE, ExecChildGuard, spawn_exec_stdout, write_exec_prompt},
 };
 
 const OUTPUT_QUEUE_SIZE: usize = 64;
 const MAX_ACTIVITY_ITEMS: usize = 2_048;
 const MAX_ACTIVITY_JSON_BYTES: usize = 128 * 1024;
-const ACTIVITY_LIMIT_MARKER: &str =
-    "[traecli] Additional activity omitted (preview limit reached).";
 
 #[derive(Default)]
 pub(crate) enum ProxyOutputMode {
     #[default]
     Terminal,
     Streaming(i64),
-    Buffered { delivery_id: String },
+    Buffered {
+        delivery_id: String,
+    },
 }
 
 #[derive(Default)]
-pub(crate) struct TraeCliProxyOutcome {
+pub(crate) struct ProxyOutcome {
     pub(crate) session_id: Option<String>,
+    pub(crate) thread_confirmed: bool,
     pub(crate) turn_started: bool,
     pub(crate) resume_rejected: bool,
     pub(crate) answer: String,
@@ -54,7 +55,7 @@ pub(crate) struct TraeCliProxyOutcome {
     buffered_output: Vec<ProxyOutput>,
 }
 
-impl TraeCliProxyOutcome {
+impl ProxyOutcome {
     pub(crate) fn publish_buffered_output(self, input_message_id: Option<i64>) {
         for event in self.buffered_output {
             event.publish(input_message_id);
@@ -117,69 +118,77 @@ impl ProxyOutput {
     }
 }
 
-pub(crate) async fn run_traecli_proxy_turn(
-    cwd: &Path,
-    writable_roots: &[PathBuf],
-    session_id: Option<&str>,
-    identity: &ExecutionIdentity,
+pub(crate) async fn run_proxy_turn(
+    launch: ProxyLaunch<'_>,
     prompt: &str,
     cancel: Arc<AtomicBool>,
     usage_account: LlmUsageAccount,
     output_mode: ProxyOutputMode,
-) -> io::Result<TraeCliProxyOutcome> {
-    let mut command = Command::new(traecli_binary());
+) -> io::Result<ProxyOutcome> {
+    let identity = launch.identity;
+    let backend = identity.backend.resolve();
+    if launch.session_id.is_none() {
+        backend
+            .preflight(&Admission {
+                external_spec: None,
+            })
+            .map_err(io::Error::other)?;
+    }
+    let mut command = backend.proxy_command(&launch)?;
     command
-        .args(build_exec_args(
-            cwd,
-            session_id,
-            identity.model.clone(),
-            identity.reasoning_effort.as_deref(),
-            TRAECLI_HOST_SANDBOX,
-            writable_roots,
-        ))
-        // Exec reads the prompt through EOF and has no user-input or approval
-        // request/reply channel. Display assistant questions as text and send
-        // the user's next reply in a resume turn.
-        .arg("-")
-        .current_dir(cwd)
+        .current_dir(launch.cwd)
         // Inherit the host environment and apply the native user-only grant guard.
         .env(crate::ai::write_roots::AGENT_COMMAND_ENV, "1");
     let prompt = prompt.to_string();
-    let resuming = session_id.is_some();
-    let settlement = UsageSettlement::new(usage_account, identity.model.clone(), "proxy:traecli")
+    let usage_source = backend.proxy_usage_source();
+    let settlement = UsageSettlement::new(usage_account, identity.model.clone(), usage_source)
         .ok_or_else(|| io::Error::other("proxy turn cancelled during shutdown"))?;
-    let usage = BackendId::TRAECLI
-        .resolve()
-        .usage_accounting(settlement, session_id);
+    let usage = backend.usage_accounting(settlement, launch.session_id);
+    let session_id = launch.session_id.map(str::to_owned);
     tokio::task::spawn_blocking(move || {
-        run_proxy_exec(command, prompt, resuming, &cancel, usage, output_mode)
+        run_proxy_exec(
+            backend.as_ref(),
+            command,
+            prompt,
+            session_id.as_deref(),
+            &cancel,
+            usage,
+            output_mode,
+        )
     })
     .await
     .map_err(io::Error::other)?
 }
 
 fn run_proxy_exec(
+    backend: &dyn Backend,
     mut command: Command,
     prompt: String,
-    resuming: bool,
+    resume_id: Option<&str>,
     cancel: &AtomicBool,
     mut usage: Option<Box<dyn BackendUsageAccounting>>,
     output_mode: ProxyOutputMode,
-) -> io::Result<TraeCliProxyOutcome> {
+) -> io::Result<ProxyOutcome> {
     if cancel.load(Ordering::Acquire) {
-        return Ok(TraeCliProxyOutcome::default());
+        return Ok(ProxyOutcome::default());
     }
-    let mut child = TraeCliChildGuard::spawn(&mut command, true)?;
+    let descriptor = backend.descriptor();
+    let name = descriptor.text.display_name;
+    let mut child = ExecChildGuard::spawn(&mut command, true)?;
     let (send, receive) = mpsc::sync_channel(OUTPUT_QUEUE_SIZE);
     let stdout_send = send.clone();
-    let stdout = spawn_exec_stdout(child.stdout.take().expect("piped stdout"), move |line| {
-        if let Some(accounting) = usage.as_mut() {
-            accounting.record_event(&line);
-        }
-        // The display can finish before the reader reaches EOF. Settle
-        // any remaining usage even if there is no display consumer.
-        let _ = stdout_send.send(OutputLine::Stdout(line));
-    });
+    let stdout = spawn_exec_stdout(
+        child.stdout.take().expect("piped stdout"),
+        descriptor.id.as_str(),
+        move |line| {
+            if let Some(accounting) = usage.as_mut() {
+                accounting.record_event(&line);
+            }
+            // The display can finish before the reader reaches EOF. Settle
+            // any remaining usage even if there is no display consumer.
+            let _ = stdout_send.send(OutputLine::Stdout(line));
+        },
+    );
     read_lines(child.stderr.take().expect("piped stderr"), move |line| {
         send.send(OutputLine::Stderr(line)).is_ok()
     });
@@ -190,18 +199,21 @@ fn run_proxy_exec(
         ..Default::default()
     };
     let status = loop {
+        if trace.wrong_thread {
+            break Some(child.stop()?);
+        }
         if cancel.load(Ordering::Acquire) {
-            child.stop();
+            let _ = child.stop();
             break None;
         }
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
-        match receive.recv_timeout(TRAECLI_POLL_INTERVAL) {
-            Ok(line) => trace.render(line),
+        match receive.recv_timeout(EXEC_POLL_INTERVAL) {
+            Ok(line) => trace.render(line, backend, resume_id),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                std::thread::sleep(TRAECLI_POLL_INTERVAL);
+                std::thread::sleep(EXEC_POLL_INTERVAL);
             }
         }
     };
@@ -214,14 +226,20 @@ fn run_proxy_exec(
         let Ok(line) = receive.recv_timeout(remaining) else {
             break;
         };
-        trace.render(line);
+        trace.render(line, backend, resume_id);
     }
     for line in receive.try_iter().take(OUTPUT_QUEUE_SIZE) {
-        trace.render(line);
+        trace.render(line, backend, resume_id);
     }
 
-    let resume_rejected = resuming
+    if trace.wrong_thread {
+        return Err(io::Error::other(format!(
+            "{name} returned an unexpected thread ID"
+        )));
+    }
+    let resume_rejected = resume_id.is_some()
         && status.is_some()
+        && !trace.auth_error
         && !trace.turn_started
         && trace.session_lookup_failed
         && (trace.error.is_some() || status.is_some_and(|status| !status.success()));
@@ -229,7 +247,7 @@ fn run_proxy_exec(
     if let Some(status) = status {
         if !resume_rejected {
             if !status.success() {
-                let message = format!("[proxy] TraeCLI exited with {status}.");
+                let message = format!("[proxy] {name} exited with {status}.");
                 if !background::serve_live_streaming() {
                     print_output_stderr_line(&message);
                 }
@@ -241,21 +259,23 @@ fn run_proxy_exec(
                 failure = if !trace.turn_completed && trace.error.is_some() {
                     trace.error
                 } else if trace.answer.trim().is_empty()
-                    && (!trace.turn_completed || trace.activity.is_empty())
+                    && (!trace.turn_completed || !trace.saw_tool_activity)
                 {
-                    Some("[proxy] TraeCLI exited without an assistant reply.".to_owned())
+                    Some(format!("[proxy] {name} exited without an assistant reply."))
                 } else {
                     None
                 };
             }
         }
     } else if background::serve_live_streaming() {
-        print_command_output("[proxy] TraeCLI interrupted.");
+        print_command_output(&format!("[proxy] {name} interrupted."));
     } else {
-        print_output_stderr_line("[proxy] TraeCLI interrupted.");
+        print_output_stderr_line(&format!("[proxy] {name} interrupted."));
     }
-    Ok(TraeCliProxyOutcome {
+    Ok(ProxyOutcome {
         session_id: trace.session_id,
+        thread_confirmed: !trace.auth_error
+            && (trace.turn_completed || !trace.answer.trim().is_empty() || trace.saw_tool_activity),
         turn_started: trace.turn_started,
         resume_rejected,
         answer: trace.answer,
@@ -296,8 +316,12 @@ struct ExecTrace {
     activity: Vec<String>,
     activity_json_bytes: usize,
     activity_limit_reached: bool,
+    saw_tool_activity: bool,
+    waiting_for_compaction: bool,
     error: Option<String>,
     session_lookup_failed: bool,
+    auth_error: bool,
+    wrong_thread: bool,
     output_mode: ProxyOutputMode,
     buffered_output: Vec<ProxyOutput>,
 }
@@ -311,7 +335,7 @@ impl ExecTrace {
         }
     }
 
-    fn record_activity(&mut self, text: String, failed: bool) {
+    fn record_activity(&mut self, backend: &str, text: String, failed: bool) {
         if self.activity_limit_reached {
             return;
         }
@@ -321,11 +345,12 @@ impl ExecTrace {
             .expect("a string serializes to JSON")
             .len()
             + 1;
-        let marker_bytes = ACTIVITY_LIMIT_MARKER.len() + 3;
+        let marker = format!("[{backend}] Additional activity omitted (preview limit reached).");
+        let marker_bytes = marker.len() + 3;
         self.activity_limit_reached = self.activity.len() + 1 >= MAX_ACTIVITY_ITEMS
             || self.activity_json_bytes + bytes + marker_bytes + 2 > MAX_ACTIVITY_JSON_BYTES;
         let (text, failed) = if self.activity_limit_reached {
-            (ACTIVITY_LIMIT_MARKER.to_owned(), false)
+            (marker, false)
         } else {
             self.activity_json_bytes += bytes;
             (text, failed)
@@ -339,10 +364,15 @@ impl ExecTrace {
         });
     }
 
-    fn render(&mut self, line: OutputLine) {
+    fn render(&mut self, line: OutputLine, backend: &dyn Backend, resume_id: Option<&str>) {
+        if self.wrong_thread {
+            return;
+        }
+        let tag = backend.descriptor().id.as_str();
         let line = match line {
             OutputLine::Stderr(line) => {
                 self.session_lookup_failed |= is_session_lookup_failure(&line);
+                self.auth_error |= is_auth_message(&line);
                 print_output_stderr_line(&sanitize_for_terminal(&line));
                 return;
             }
@@ -350,25 +380,38 @@ impl ExecTrace {
         };
         let Ok(event) = serde_json::from_str::<Value>(&line) else {
             self.session_lookup_failed |= is_session_lookup_failure(&line);
+            self.auth_error |= is_auth_message(&line);
             print_line(&sanitize_for_terminal(&line));
             return;
         };
         let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
-        if let Some(id) = thread_started_id(&event)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
-            self.session_id = Some(id.to_string());
+        if let Some(id) = thread_started_id(&event) {
+            let id = backend.normalize_proxy_thread_id(id.trim());
+            if id.is_none()
+                || resume_id.is_some_and(|expected| id.as_deref() != Some(expected))
+                || self
+                    .session_id
+                    .as_ref()
+                    .is_some_and(|started| id.as_ref() != Some(started))
+            {
+                self.wrong_thread = true;
+                return;
+            }
+            self.session_id = id;
         }
         let started =
             matches!(kind, "turn.started" | "turn.completed") || kind.starts_with("item.");
-        if started && !self.turn_started
+        if started
+            && !self.turn_started
             && let ProxyOutputMode::Buffered { delivery_id } = &self.output_mode
         {
             background::publish_serve_frame(ServeLiveKind::ProxySideNoteStarted, delivery_id);
         }
         self.turn_started |= started;
         self.turn_completed |= kind == "turn.completed";
+        if kind == "turn.started" {
+            self.waiting_for_compaction = false;
+        }
         if let Some(text) = completed_agent_message(&event) {
             let text = sanitize_for_terminal(text);
             let separator = if self.answer.is_empty() { "" } else { "\n\n" };
@@ -376,24 +419,39 @@ impl ExecTrace {
             self.answer.push_str(&text);
             self.output(ProxyOutput::Answer { separator, text });
         } else if matches!(kind, "error" | "turn.failed") {
-            let message = exec_error_message(&event).unwrap_or("TraeCLI reported an error.");
+            let message = exec_error_message(&event).unwrap_or("The backend reported an error.");
+            self.auth_error |= is_auth_error_value(&event) || is_auth_error_value(&event["error"]);
             self.session_lookup_failed |= is_session_lookup_failure(message);
-            let message = format!("[traecli] {}", sanitize_for_terminal(message));
+            let message = format!("[{tag}] {}", sanitize_for_terminal(message));
             if !background::serve_live_streaming() {
                 print_output_stderr_line(&message);
             }
             self.error = Some(message);
-        } else if matches!(kind, "item.started" | "item.failed")
-            && let Some(item) = event.get("item")
-            && matches!(
-                item.get("type").and_then(Value::as_str),
-                Some("command_execution" | "tool_call" | "tool_use")
-            )
+        } else if kind == "queue.status" && event["operation"] == "context_compaction" {
+            match event["state"].as_str() {
+                Some("queued" | "waiting") if !self.waiting_for_compaction => {
+                    self.waiting_for_compaction = true;
+                    let text = format!("[{tag}] Waiting to compact context.");
+                    self.record_activity(tag, text, false);
+                }
+                Some("ready") => self.waiting_for_compaction = false,
+                _ => {}
+            }
+        } else if let Some(item) = event.get("item")
+            && let Some(
+                item_type @ ("command_execution" | "tool_call" | "tool_use" | "mcp_tool_call"),
+            ) = item["type"].as_str()
         {
-            let failed = kind == "item.failed";
-            let status = if failed { "Failed — " } else { "" };
-            let text = sanitize_for_terminal(&traecli_item_activity(item));
-            self.record_activity(format!("[traecli] {status}{text}"), failed);
+            let failed = kind == "item.failed"
+                || (kind == "item.completed"
+                    && (item["exit_code"].as_i64().is_some_and(|code| code != 0)
+                        || (item_type == "mcp_tool_call" && item["status"] == "failed")));
+            if kind == "item.started" || failed {
+                self.saw_tool_activity = true;
+                let status = if failed { "Failed — " } else { "" };
+                let text = sanitize_for_terminal(&item_activity(item));
+                self.record_activity(tag, format!("[{tag}] {status}{text}"), failed);
+            }
         }
     }
 }
@@ -429,11 +487,12 @@ fn exec_error_message(event: &Value) -> Option<&str> {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use super::super::super::backend::BackendId;
     use super::*;
-    use std::time::Duration;
     use crate::ai::background::{
         ServeLiveKind, capture_serve_frames, with_serve_live_streaming_for_test,
     };
+    use std::time::Duration;
 
     #[test]
     fn serve_proxy_exec_passes_raw_text_and_emits_assistant_and_failure() {
@@ -455,9 +514,10 @@ exit 7"#,
         let (outcome, frames) = capture_serve_frames(|| {
             with_serve_live_streaming_for_test(true, || {
                 run_proxy_exec(
+                    BackendId::TRAECLI.resolve().as_ref(),
                     command,
                     prompt.to_owned(),
-                    false,
+                    None,
                     &AtomicBool::new(false),
                     None,
                     ProxyOutputMode::Terminal,
@@ -484,21 +544,35 @@ exit 7"#,
 
     #[test]
     fn serve_proxy_exec_distinguishes_rejected_resume_from_started_turn_failure() {
-        for (started, resume_rejected) in [("", true), (r#"{"type":"turn.started"}"#, false)] {
+        for (started, error, resume_rejected) in [
+            ("", r#"{"type":"error","message":"thread not found"}"#, true),
+            (
+                r#"{"type":"turn.started"}"#,
+                r#"{"type":"error","message":"thread not found"}"#,
+                false,
+            ),
+            (
+                r#"{"type":"thread.started","thread_id":"thread-1"}"#,
+                r#"{"type":"error","code":401,"message":"thread not found"}"#,
+                false,
+            ),
+        ] {
             let mut command = Command::new("sh");
             command.args([
                 "-c",
                 r#"cat >/dev/null
-printf '%s\n' "$1" '{"type":"error","message":"thread not found"}'
+printf '%s\n' "$1" "$2"
 exit 1"#,
                 "proxy-fixture",
                 started,
+                error,
             ]);
             let outcome = with_serve_live_streaming_for_test(true, || {
                 run_proxy_exec(
+                    BackendId::TRAECLI.resolve().as_ref(),
                     command,
                     "test".to_owned(),
-                    true,
+                    Some("thread-1"),
                     &AtomicBool::new(false),
                     None,
                     ProxyOutputMode::Terminal,
@@ -507,7 +581,41 @@ exit 1"#,
             .unwrap();
             assert_eq!(outcome.resume_rejected, resume_rejected);
             assert_eq!(outcome.failure.is_none(), resume_rejected);
+            assert!(!outcome.thread_confirmed);
         }
+    }
+
+    #[test]
+    fn codex_proxy_rejects_a_different_thread_before_publishing_the_reply() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"thread.started","thread_id":"12131cdd-3911-44e0-9bef-578000000013"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"wrong thread reply"}}'
+printf '%s\n' '{"type":"turn.completed"}'"#,
+        ]);
+        let (outcome, frames) = capture_serve_frames(|| {
+            with_serve_live_streaming_for_test(true, || {
+                run_proxy_exec(
+                    BackendId::CODEX.resolve().as_ref(),
+                    command,
+                    "test".to_owned(),
+                    Some("12131cdd-3911-44e0-9bef-578000000014"),
+                    &AtomicBool::new(false),
+                    None,
+                    ProxyOutputMode::Streaming(1),
+                )
+            })
+        });
+        assert!(
+            outcome
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unexpected thread ID")
+        );
+        assert!(frames.is_empty());
     }
 
     #[test]
@@ -537,9 +645,10 @@ sleep 30"#,
                 capture_serve_frames(|| {
                     with_serve_live_streaming_for_test(true, || {
                         run_proxy_exec(
+                            BackendId::TRAECLI.resolve().as_ref(),
                             command,
                             "test".to_owned(),
-                            false,
+                            None,
                             cancel,
                             Some(Box::new(SignalStarted(started))),
                             ProxyOutputMode::Terminal,
@@ -574,9 +683,10 @@ printf '%s\n' '{"type":"turn.completed"}'"#,
         let (outcome, frames) = capture_serve_frames(|| {
             with_serve_live_streaming_for_test(true, || {
                 run_proxy_exec(
+                    BackendId::TRAECLI.resolve().as_ref(),
                     command,
                     "test".into(),
-                    true,
+                    Some("thread-1"),
                     &AtomicBool::new(false),
                     None,
                     ProxyOutputMode::Buffered {
@@ -628,9 +738,10 @@ printf '%s\n' '{"type":"item.started","item":{"type":"command_execution"}}' '{"t
         let (outcome, frames) = capture_serve_frames(|| {
             with_serve_live_streaming_for_test(true, || {
                 run_proxy_exec(
+                    BackendId::TRAECLI.resolve().as_ref(),
                     command,
                     "test".into(),
-                    false,
+                    None,
                     &AtomicBool::new(false),
                     None,
                     ProxyOutputMode::Streaming(41),
@@ -650,6 +761,137 @@ printf '%s\n' '{"type":"item.started","item":{"type":"command_execution"}}' '{"t
     }
 
     #[test]
+    fn serve_proxy_traecli_shows_one_hint_per_compaction_queue() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"cat >/dev/null
+cat <<'JSONL'
+{"type":"thread.started","thread_id":"thread-1"}
+{"type":"turn.started"}
+{"type":"queue.status","state":"queued","position":7}
+{"type":"queue.status","state":"queued","operation":"context_compaction","position":4}
+{"type":"queue.status","state":"waiting","operation":"context_compaction","position":2}
+{"type":"queue.status","state":"ready","operation":null}
+{"type":"queue.status","state":"waiting","operation":"context_compaction","position":1}
+{"type":"queue.status","state":"ready","operation":"context_compaction"}
+{"type":"queue.status","state":"waiting","operation":"context_compaction"}
+{"type":"item.completed","item":{"type":"agent_message","text":"fixture reply"}}
+{"type":"turn.completed"}
+JSONL"#,
+        ]);
+        let (outcome, frames) = capture_serve_frames(|| {
+            with_serve_live_streaming_for_test(true, || {
+                run_proxy_exec(
+                    BackendId::TRAECLI.resolve().as_ref(),
+                    command,
+                    "prompt".to_owned(),
+                    Some("thread-1"),
+                    &AtomicBool::new(false),
+                    None,
+                    ProxyOutputMode::Streaming(41),
+                )
+            })
+        });
+        let outcome = outcome.unwrap();
+        let hint = "[traecli] Waiting to compact context.";
+        assert_eq!(outcome.activity, [hint, hint]);
+        assert_eq!(outcome.answer, "fixture reply");
+        assert!(outcome.failure.is_none());
+        assert_eq!(frames.len(), 3);
+        for (index, (kind, payload)) in frames[..2].iter().enumerate() {
+            assert_eq!(*kind, ServeLiveKind::ProxyActivity);
+            let event: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(event["text"], hint);
+            assert_eq!(event["proxy_input_message_id"], 41);
+            assert_eq!(event["proxy_activity_index"], index);
+        }
+        assert_eq!(
+            frames[2],
+            (ServeLiveKind::Delta, "fixture reply".to_owned())
+        );
+    }
+
+    #[test]
+    fn serve_proxy_compaction_queue_hint_is_not_an_assistant_reply() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"cat >/dev/null
+printf '%s\n' '{"type":"turn.started"}'
+printf '%s\n' '{"type":"queue.status","state":"queued","operation":"context_compaction"}'
+printf '%s\n' '{"type":"turn.completed"}'"#,
+        ]);
+        let outcome = with_serve_live_streaming_for_test(true, || {
+            run_proxy_exec(
+                BackendId::TRAECLI.resolve().as_ref(),
+                command,
+                "test".to_owned(),
+                None,
+                &AtomicBool::new(false),
+                None,
+                ProxyOutputMode::Streaming(1),
+            )
+        })
+        .unwrap();
+        assert_eq!(outcome.activity, ["[traecli] Waiting to compact context."]);
+        assert!(outcome.answer.is_empty());
+        assert!(
+            outcome
+                .failure
+                .unwrap()
+                .contains("without an assistant reply")
+        );
+    }
+
+    #[test]
+    fn serve_proxy_codex_mcp_jsonl_reaches_activity_frames_and_history() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            r#"cat >/dev/null
+cat <<'JSONL'
+{"type":"item.started","item":{"id":"item_0","type":"mcp_tool_call","server":"workspace","tool":"lookup","arguments":{"query":"fixture"},"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"mcp_tool_call","server":"workspace","tool":"lookup","status":"completed"}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"workspace","tool":"read","status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_1","type":"mcp_tool_call","server":"workspace","tool":"read","status":"failed","error":{"message":"fixture error"}}}
+{"type":"turn.completed"}
+JSONL"#,
+        ]);
+        let (outcome, frames) = capture_serve_frames(|| {
+            with_serve_live_streaming_for_test(true, || {
+                run_proxy_exec(
+                    BackendId::CODEX.resolve().as_ref(),
+                    command,
+                    "prompt".to_owned(),
+                    None,
+                    &AtomicBool::new(false),
+                    None,
+                    ProxyOutputMode::Streaming(41),
+                )
+            })
+        });
+        let outcome = outcome.unwrap();
+        assert!(outcome.failure.is_none());
+        assert_eq!(
+            outcome.activity,
+            [
+                "[codex] tool workspace.lookup",
+                "[codex] tool workspace.read",
+                "[codex] Failed — tool workspace.read",
+            ]
+        );
+        assert_eq!(frames.len(), outcome.activity.len());
+        for (index, ((kind, payload), text)) in frames.iter().zip(&outcome.activity).enumerate() {
+            assert_eq!(*kind, ServeLiveKind::ProxyActivity);
+            let value: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(value["text"].as_str(), Some(text.as_str()));
+            assert_eq!(value["proxy_input_message_id"], 41);
+            assert_eq!(value["proxy_activity_index"], index);
+        }
+    }
+
+    #[test]
     fn serve_proxy_activity_previews_are_bounded_and_report_omissions() {
         for (name, count_bound) in [("read".to_owned(), true), ("界".repeat(4_000), false)] {
             let event = serde_json::json!({"type":"item.started", "item":{"type":"tool_use", "name": name}});
@@ -661,9 +903,16 @@ printf '%s\n' '{"type":"item.started","item":{"type":"command_execution"}}' '{"t
                 ..Default::default()
             };
             for _ in 0..MAX_ACTIVITY_ITEMS + 2 {
-                trace.render(OutputLine::Stdout(line.clone()));
+                trace.render(
+                    OutputLine::Stdout(line.clone()),
+                    BackendId::TRAECLI.resolve().as_ref(),
+                    None,
+                );
             }
-            assert_eq!(trace.activity.last().unwrap(), ACTIVITY_LIMIT_MARKER);
+            assert_eq!(
+                trace.activity.last().unwrap(),
+                "[traecli] Additional activity omitted (preview limit reached)."
+            );
             assert_eq!(trace.activity.len() == MAX_ACTIVITY_ITEMS, count_bound);
             assert_eq!(trace.buffered_output.len(), trace.activity.len());
             assert!(serde_json::to_vec(&trace.activity).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
@@ -694,13 +943,15 @@ printf '%s\n' '{"type":"item.started","item":{"type":"command_execution"}}' '{"t
             command.args([
                 "-c",
                 r#"cat >/dev/null
+printf '%s\n' '{"type":"queue.status","state":"queued","operation":"context_compaction"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"fixture reply"}}'
 printf '%s\n' '{"type":"turn.completed"}'"#,
             ]);
             let outcome = run_proxy_exec(
+                BackendId::TRAECLI.resolve().as_ref(),
                 command,
                 "test".into(),
-                false,
+                None,
                 &AtomicBool::new(false),
                 None,
                 ProxyOutputMode::Terminal,
@@ -731,6 +982,12 @@ printf '%s\n' '{"type":"turn.completed"}'"#,
                 reply_on_stdout,
                 "{stdout}"
             );
+            if reply_on_stdout {
+                assert!(
+                    stdout.contains("[traecli] Waiting to compact context."),
+                    "{stdout}"
+                );
+            }
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::ai::{
     history::SessionServeConfig,
-    tools::task_tools::{BackendId, ModelContext, backends::backend_registry},
+    tools::task_tools::{BackendId, ModelContext, WorkerModelInput, backends::backend_registry},
     types::App,
 };
 
@@ -43,17 +43,34 @@ pub(crate) fn effective_subagent_backend(config: &SessionServeConfig) -> Backend
     })
 }
 
-pub(crate) fn parse_use_arguments(args: &str) -> Result<(Option<&str>, Option<&str>), String> {
-    let mut parts = args.split_whitespace();
-    let backend = parts.next();
-    let model = parts.next();
-    if parts.next().is_some() {
-        return Err(format!(
-            "Too many arguments. Usage: {}",
-            backend_registry().use_usage()
-        ));
+pub(crate) fn parse_backend_arguments<'a>(
+    args: &'a str,
+    command: &str,
+) -> Result<(Option<&'a str>, Option<&'a str>), String> {
+    let parts: Vec<_> = args.split_whitespace().collect();
+    let is_value = |word: &str| !word.starts_with("--");
+    match parts.as_slice() {
+        [] => Ok((None, None)),
+        [backend] if is_value(backend) => Ok((Some(backend), None)),
+        ["--model", model] if command == "/subagent" && is_value(model) => Ok((None, Some(model))),
+        [backend, model] | [backend, "--model", model] if is_value(backend) && is_value(model) => {
+            Ok((Some(backend), Some(model)))
+        }
+        _ => {
+            let reason = if parts.len() > 3 || (parts.len() == 3 && parts[1] != "--model") {
+                "Too many arguments"
+            } else {
+                "Invalid arguments"
+            };
+            let usage = backend_registry().use_usage().replacen("/use", command, 1);
+            let model_only = if command == "/subagent" {
+                " or /subagent --model <id>"
+            } else {
+                ""
+            };
+            Err(format!("{reason}. Usage: {usage}{model_only}"))
+        }
     }
-    Ok((backend, model))
 }
 
 /// True when `backend` accepts a model pick: an external backend takes its own
@@ -89,9 +106,7 @@ fn validate_subagent_pick(
     Ok(())
 }
 
-/// Store one backend/model pick. The kernel and worker model slots stay
-/// independent, so a kernel pick never overwrites the TraeCLI worker model
-/// (or the reverse).
+/// Store one backend/model pick without changing other backends' preferences.
 fn store_subagent_pick(config: &mut SessionServeConfig, backend: BackendId, model: Option<&str>) {
     config.subagent_backend = Some(backend.as_str().to_string());
     let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
@@ -100,7 +115,9 @@ fn store_subagent_pick(config: &mut SessionServeConfig, backend: BackendId, mode
     if backend == BackendId::KERNEL {
         config.subagent_kernel_model = Some(model.to_string());
     } else {
-        config.subagent_model = Some(model.to_string());
+        config
+            .subagent_worker_models
+            .insert(backend.as_str().to_owned(), model.to_owned());
     }
 }
 
@@ -125,7 +142,7 @@ pub(crate) fn apply_subagent_use(
 
 pub(crate) fn reset_subagent_config(config: &mut SessionServeConfig) {
     config.subagent_backend = None;
-    config.subagent_model = None;
+    config.subagent_worker_models.clear();
     config.subagent_kernel_model = None;
     config
         .default_skills
@@ -169,8 +186,10 @@ pub(crate) fn format_use_state(config: &SessionServeConfig, kernel_model: &str) 
         if let Some(label) = implementation.descriptor().text.worker_model_label {
             let identity = implementation.attribution(&ModelContext {
                 kernel_model,
-                backend_model: config.subagent_model.as_deref(),
-                session_worker_model: None,
+                worker_model: WorkerModelInput::Select {
+                    explicit: None,
+                    session: config.worker_model(worker_backend),
+                },
                 kernel_reasoning_effort: None,
                 backend_reasoning_effort: None,
                 selection_explanation: "",
@@ -192,7 +211,7 @@ pub(crate) fn format_use_state(config: &SessionServeConfig, kernel_model: &str) 
 fn app_subagent_config(app: &App) -> SessionServeConfig {
     SessionServeConfig {
         subagent_backend: app.session_default_subagent_backend.stored_value(),
-        subagent_model: app.session_default_subagent_model.clone(),
+        subagent_worker_models: app.session_default_subagent_worker_models.clone(),
         subagent_kernel_model: app.session_default_kernel_subagent_model.clone(),
         default_skills: app.session_default_skills.clone(),
         ..SessionServeConfig::default()
@@ -201,7 +220,7 @@ fn app_subagent_config(app: &App) -> SessionServeConfig {
 
 fn apply_app_subagent_config(app: &mut App, config: SessionServeConfig) {
     app.session_default_subagent_backend = effective_subagent_backend(&config);
-    app.session_default_subagent_model = config.subagent_model;
+    app.session_default_subagent_worker_models = config.subagent_worker_models;
     app.session_default_kernel_subagent_model = config.subagent_kernel_model;
     app.session_default_skills = config.default_skills;
 }
@@ -238,13 +257,14 @@ pub(crate) fn try_handle_use_command(
     if parts.next() != Some("use") {
         return Ok(false);
     }
-    let (arg, model) = match parse_use_arguments(&normalized.trim_start()["use".len()..]) {
-        Ok(args) => args,
-        Err(usage) => {
-            println!("{usage}");
-            return Ok(true);
-        }
-    };
+    let (arg, model) =
+        match parse_backend_arguments(&normalized.trim_start()["use".len()..], "/use") {
+            Ok(args) => args,
+            Err(usage) => {
+                println!("{usage}");
+                return Ok(true);
+            }
+        };
     let Some(arg) = arg else {
         print_use_state(app);
         if prompt.is_some_and(|prompt| !prompt.is_empty()) {
@@ -280,7 +300,7 @@ fn parse_reset_command(input: &str) -> Option<Result<(), &'static str>> {
     ))
 }
 
-/// `/subagent <backend> [model]`: a subagent-only preference. It parses like
+/// `/subagent <backend> [model|--model <id>]` sets a subagent preference. It parses like
 /// `/use` but applies through [`apply_subagent_preference`], so it never adds or
 /// removes sticky skills and never changes the runtime mode.
 pub(crate) fn try_handle_subagent_command(
@@ -307,22 +327,24 @@ pub(crate) fn try_handle_subagent_command(
     if parts.next() != Some("subagent") {
         return Ok(false);
     }
-    let (arg, model) = match parse_use_arguments(&normalized.trim_start()["subagent".len()..]) {
-        Ok(args) => args,
-        Err(usage) => {
-            println!("{usage}");
-            return Ok(true);
-        }
-    };
-    let Some(arg) = arg else {
+    let (arg, model) =
+        match parse_backend_arguments(&normalized.trim_start()["subagent".len()..], "/subagent") {
+            Ok(args) => args,
+            Err(usage) => {
+                println!("{usage}");
+                return Ok(true);
+            }
+        };
+    if arg.is_none() && model.is_none() {
         print_use_state(app);
         if prompt.is_some_and(|prompt| !prompt.is_empty()) {
             app.forced_question = prompt.map(crate::ai::types::ForcedQuestion::user);
         }
         return Ok(true);
-    };
+    }
+    let backend = arg.unwrap_or(app.session_default_subagent_backend.as_str());
     let mut config = app_subagent_config(app);
-    if let Err(usage) = apply_subagent_preference(&mut config, arg, model) {
+    if let Err(usage) = apply_subagent_preference(&mut config, backend, model) {
         println!("{usage}");
         return Ok(true);
     }
@@ -408,7 +430,7 @@ mod tests {
             current_model: String::new(),
             current_agent: "build".to_string(),
             session_default_subagent_backend: BackendId::KERNEL,
-            session_default_subagent_model: None,
+            session_default_subagent_worker_models: Default::default(),
             session_default_kernel_subagent_model: None,
             session_default_skills: Vec::new(),
             current_agent_manifest: None,
@@ -482,17 +504,11 @@ mod tests {
         app.current_model = "parent-model".to_string();
         assert!(try_handle_use_command(&mut app, " /use traecli GPT-5.5 ").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::TRAECLI);
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("GPT-5.5")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("GPT-5.5"));
         assert_eq!(app.session_default_skills, ["agent-team"]);
         assert_eq!(app.current_model, "parent-model");
         assert!(try_handle_use_command(&mut app, ":use traecli").unwrap());
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("GPT-5.5")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("GPT-5.5"));
         assert_eq!(app.session_default_skills, ["agent-team"]);
         app.pending_skill_continuation = Some(crate::ai::types::PendingSkillContinuation {
             skill_names: vec!["agent-team".to_string()],
@@ -504,10 +520,7 @@ mod tests {
             app.pending_skill_continuation.as_ref().unwrap().skill_names,
             ["agent-team"]
         );
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("GPT-5.5")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("GPT-5.5"));
         assert_eq!(app.current_model, "parent-model");
     }
 
@@ -517,7 +530,7 @@ mod tests {
         assert!(try_handle_use_command(&mut app, "/use kernel").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
         assert_eq!(app.session_default_skills, ["agent-team"]);
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
         assert!(app.pending_skill_continuation.is_none());
     }
 
@@ -529,13 +542,26 @@ mod tests {
             skill_names: vec!["agent-team".to_string()],
         });
         app.current_model = "parent-model".to_string();
-        for command in ["/subagent traecli GPT-5.5", ":subagent traecli"] {
+        for (command, backend, model) in [
+            ("/subagent traecli GPT-5.5", BackendId::TRAECLI, "GPT-5.5"),
+            (":subagent traecli", BackendId::TRAECLI, "GPT-5.5"),
+            (
+                "/subagent codex worker-model",
+                BackendId::CODEX,
+                "worker-model",
+            ),
+            (":subagent codex", BackendId::CODEX, "worker-model"),
+            ("/subagent codex --model 1", BackendId::CODEX, "1"),
+            (
+                ":subagent --model another-model",
+                BackendId::CODEX,
+                "another-model",
+            ),
+        ] {
             assert!(try_handle_subagent_command(&mut app, command).unwrap());
-            assert_eq!(app.session_default_subagent_backend, BackendId::TRAECLI);
-            assert_eq!(
-                app.session_default_subagent_model.as_deref(),
-                Some("GPT-5.5")
-            );
+            assert_eq!(app.session_default_subagent_backend, backend);
+            assert_eq!(app.worker_model(backend), Some(model));
+            assert_eq!(app.worker_model(BackendId::TRAECLI), Some("GPT-5.5"));
             // Unlike `/use`, this command never touches sticky skills, the
             // continuation, or the turn model.
             assert_eq!(app.session_default_skills, ["first-skill"]);
@@ -548,46 +574,50 @@ mod tests {
         assert!(try_handle_subagent_command(&mut app, "/subagent kernel").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
         assert_eq!(app.session_default_skills, ["first-skill"]);
+        assert!(try_handle_reset_command(&mut app, "/reset").unwrap());
+        assert!(app.session_default_subagent_worker_models.is_empty());
     }
 
     #[test]
     fn subagent_command_accepts_a_kernel_model_without_touching_skills() {
         let mut app = test_app();
         app.session_default_skills = vec!["first-skill".to_string()];
-        app.session_default_subagent_model = Some("worker-model".to_string());
-        assert!(try_handle_subagent_command(&mut app, "/subagent kernel glm-5.3").unwrap());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "worker-model".to_string());
+        let kernel_model = crate::ai::tools::task_tools::backend_model_names(BackendId::KERNEL)
+            .into_iter()
+            .next()
+            .expect("kernel model registry is populated");
+        assert!(
+            try_handle_subagent_command(&mut app, &format!("/subagent kernel {kernel_model}"))
+                .unwrap()
+        );
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
         assert_eq!(
             app.session_default_kernel_subagent_model.as_deref(),
-            Some("glm-5.3")
+            Some(kernel_model.as_str())
         );
         // The TraeCLI worker slot is independent of the kernel slot.
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("worker-model")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("worker-model"));
         assert_eq!(app.session_default_skills, ["first-skill"]);
         // Re-selecting the same backend without a model keeps the pick.
         assert!(try_handle_subagent_command(&mut app, "/subagent kernel").unwrap());
         assert_eq!(
             app.session_default_kernel_subagent_model.as_deref(),
-            Some("glm-5.3")
+            Some(kernel_model.as_str())
         );
         // Switching backends keeps the kernel pick; the worker slot is untouched.
         assert!(try_handle_subagent_command(&mut app, "/subagent traecli").unwrap());
         assert_eq!(
             app.session_default_kernel_subagent_model.as_deref(),
-            Some("glm-5.3")
+            Some(kernel_model.as_str())
         );
         // The kernel pick stays visible while another backend is active.
         assert!(
             format_use_state(&app_subagent_config(&app), "parent-model")
                 .contains("Kernel subagent model: ")
         );
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("worker-model")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("worker-model"));
         assert_eq!(app.session_default_skills, ["first-skill"]);
     }
 
@@ -605,7 +635,17 @@ mod tests {
         // Extra arguments are rejected before any state changes.
         assert!(try_handle_subagent_command(&mut app, "/subagent kernel GPT-5.5 extra").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
+        for input in [
+            "/subagent codex --model\ninspect runtime",
+            "/subagent codex --model --continue\ninspect runtime",
+            "/subagent codex --model 1 extra\ninspect runtime",
+        ] {
+            assert!(try_handle_subagent_command(&mut app, input).unwrap());
+            assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
+            assert!(app.worker_model(BackendId::CODEX).is_none());
+            assert!(app.forced_question.is_none());
+        }
         // Bare `/subagent` is read-only state, and other input is not ours.
         assert!(try_handle_subagent_command(&mut app, "/subagent").unwrap());
         assert!(!try_handle_subagent_command(&mut app, "/subagents traecli").unwrap());
@@ -618,6 +658,58 @@ mod tests {
         assert!(try_handle_subagent_command(&mut app, "/subagent\ninspect runtime").unwrap());
         assert_eq!(app.forced_question.as_deref(), Some("inspect runtime"));
         assert!(app.forced_question.unwrap().user_request().is_none());
+    }
+
+    #[test]
+    fn subagent_command_flagged_model_applies_before_the_follow_up() {
+        let mut app = test_app();
+        let input = "/subagent codex --model 1\n  inspect runtime\n";
+        assert!(try_handle_subagent_command(&mut app, input).unwrap());
+        assert_eq!(app.session_default_subagent_backend, BackendId::CODEX);
+        assert_eq!(app.worker_model(BackendId::CODEX), Some("1"));
+        assert!(app.session_default_skills.is_empty());
+        assert_eq!(app.forced_question.as_deref(), Some("inspect runtime"));
+    }
+
+    #[test]
+    fn backend_arguments_match_use_and_subagent_grammar() {
+        for command in ["/use", "/subagent"] {
+            for (args, expected) in [
+                ("", (None, None)),
+                ("codex", (Some("codex"), None)),
+                ("codex 1", (Some("codex"), Some("1"))),
+                ("codex --model 1", (Some("codex"), Some("1"))),
+            ] {
+                assert_eq!(
+                    parse_backend_arguments(args, command).unwrap(),
+                    expected,
+                    "{command} {args}"
+                );
+            }
+        }
+        assert!(parse_backend_arguments("--model 1", "/use").is_err());
+        assert_eq!(
+            parse_backend_arguments("--model 1", "/subagent").unwrap(),
+            (None, Some("1"))
+        );
+    }
+
+    #[test]
+    fn use_command_flagged_model_applies_before_the_follow_up() {
+        for (input, prompt) in [
+            ("/use codex --model 1", None),
+            (
+                "/use codex --model 1\n  inspect runtime\n",
+                Some("inspect runtime"),
+            ),
+        ] {
+            let mut app = test_app();
+            assert!(try_handle_use_command(&mut app, input).unwrap());
+            assert_eq!(app.session_default_subagent_backend, BackendId::CODEX);
+            assert_eq!(app.worker_model(BackendId::CODEX), Some("1"));
+            assert_eq!(app.session_default_skills, ["agent-team"]);
+            assert_eq!(app.forced_question.as_deref(), prompt);
+        }
     }
 
     #[test]
@@ -661,7 +753,8 @@ mod tests {
         app.session_history_file =
             SessionStore::new(&history_file).session_history_file(&app.session_id);
         app.session_default_subagent_backend = BackendId::TRAECLI;
-        app.session_default_subagent_model = Some("saved-worker-model".to_string());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "saved-worker-model".to_string());
         app.session_default_skills = vec![
             "first-skill".to_string(),
             "AGENT-TEAM".to_string(),
@@ -694,7 +787,7 @@ mod tests {
         assert!(super::super::try_handle_local_command(&mut app, "/reset").unwrap());
 
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
         assert_eq!(app.session_default_skills, ["first-skill", "last-skill"]);
         assert_eq!(
             app.pending_skill_continuation.as_ref().unwrap().skill_names,
@@ -718,7 +811,7 @@ mod tests {
             .read_session_serve_config(&app.session_id)
             .unwrap();
         assert_eq!(stored.subagent_backend, None);
-        assert!(stored.subagent_model.is_none());
+        assert!(stored.worker_model(BackendId::TRAECLI).is_none());
         assert_eq!(stored.default_skills, ["first-skill", "last-skill"]);
         assert_eq!(stored.model.as_deref(), Some("parent-model"));
         assert_eq!(stored.agent.as_deref(), Some("parent-agent"));
@@ -804,14 +897,15 @@ mod tests {
         for command in ["/reset", " \r\n :reset \t\r\n "] {
             let mut app = test_app();
             app.session_default_subagent_backend = BackendId::TRAECLI;
-            app.session_default_subagent_model = Some("saved-worker-model".to_string());
+            app.session_default_subagent_worker_models
+                .insert("traecli".to_string(), "saved-worker-model".to_string());
             app.session_default_skills = vec!["AGENT-TEAM".to_string()];
             app.pending_skill_continuation = Some(crate::ai::types::PendingSkillContinuation {
                 skill_names: vec!["Agent-Team".to_string()],
             });
             assert!(try_handle_reset_command(&mut app, command).unwrap());
             assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-            assert!(app.session_default_subagent_model.is_none());
+            assert!(app.worker_model(BackendId::TRAECLI).is_none());
             assert!(app.session_default_skills.is_empty());
             assert!(app.pending_skill_continuation.is_none());
         }
@@ -821,7 +915,8 @@ mod tests {
     fn reset_command_rejects_arguments_and_trailing_prompt_without_changing_state() {
         let mut app = test_app();
         app.session_default_subagent_backend = BackendId::TRAECLI;
-        app.session_default_subagent_model = Some("saved-worker-model".to_string());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "saved-worker-model".to_string());
         app.session_default_skills = vec!["AGENT-TEAM".to_string(), "other-skill".to_string()];
         app.pending_skill_continuation = Some(crate::ai::types::PendingSkillContinuation {
             skill_names: vec!["agent-team".to_string(), "continuation-skill".to_string()],
@@ -844,7 +939,7 @@ mod tests {
             assert!(try_handle_reset_command(&mut app, input).unwrap());
             assert_eq!(app.session_default_subagent_backend, BackendId::TRAECLI);
             assert_eq!(
-                app.session_default_subagent_model.as_deref(),
+                app.worker_model(BackendId::TRAECLI),
                 Some("saved-worker-model")
             );
             assert_eq!(app.session_default_skills, ["AGENT-TEAM", "other-skill"]);
@@ -897,7 +992,7 @@ mod tests {
         for input in ["/use other\n任务", "/use traecli M extra\n任务"] {
             assert!(try_handle_use_command(&mut app, input).unwrap());
             assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-            assert!(app.session_default_subagent_model.is_none());
+            assert!(app.worker_model(BackendId::TRAECLI).is_none());
             assert!(app.session_default_skills.is_empty());
             assert!(app.forced_question.is_none());
         }
@@ -907,10 +1002,10 @@ mod tests {
     fn use_command_without_model_uses_defaults_and_bare_use_is_read_only() {
         let mut app = test_app();
         assert!(try_handle_use_command(&mut app, "/use").unwrap());
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
         assert!(app.session_default_skills.is_empty());
         assert!(try_handle_use_command(&mut app, "/use traecli").unwrap());
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
         assert_eq!(app.session_default_skills, ["agent-team"]);
         assert!(try_handle_use_command(&mut app, ":use").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::TRAECLI);
@@ -931,10 +1026,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(app.session_default_subagent_backend, BackendId::TRAECLI);
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("GPT-6.1-Sol")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("GPT-6.1-Sol"));
         assert_eq!(app.session_default_skills, ["agent-team"]);
         assert_eq!(app.forced_question.as_deref(), Some("帮我做一个xxx任务"));
         assert!(
@@ -948,15 +1040,12 @@ mod tests {
             .read_session_serve_config(&app.session_id)
             .unwrap();
         assert_eq!(stored.subagent_backend.as_deref(), Some("traecli"));
-        assert_eq!(stored.subagent_model.as_deref(), Some("GPT-6.1-Sol"));
+        assert_eq!(stored.worker_model(BackendId::TRAECLI), Some("GPT-6.1-Sol"));
         assert_eq!(stored.default_skills, ["agent-team"]);
 
         app.forced_question = None;
         assert!(try_handle_use_command(&mut app, "/use traecli\n任务").unwrap());
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("GPT-6.1-Sol")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("GPT-6.1-Sol"));
         assert_eq!(app.forced_question.as_deref(), Some("任务"));
         let _ = fs::remove_dir_all(root);
     }
@@ -965,15 +1054,13 @@ mod tests {
     fn use_command_bare_and_kernel_forms_start_trailing_prompt() {
         let mut app = test_app();
         app.session_default_subagent_backend = BackendId::TRAECLI;
-        app.session_default_subagent_model = Some("saved-model".to_string());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "saved-model".to_string());
         app.session_default_skills = vec!["agent-team".to_string()];
 
         assert!(try_handle_use_command(&mut app, "/use\n任务").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::TRAECLI);
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("saved-model")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("saved-model"));
         assert_eq!(app.session_default_skills, ["agent-team"]);
         assert_eq!(app.forced_question.as_deref(), Some("任务"));
 
@@ -983,10 +1070,7 @@ mod tests {
         });
         assert!(try_handle_use_command(&mut app, "/use kernel\n任务").unwrap());
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-        assert_eq!(
-            app.session_default_subagent_model.as_deref(),
-            Some("saved-model")
-        );
+        assert_eq!(app.worker_model(BackendId::TRAECLI), Some("saved-model"));
         assert_eq!(app.session_default_skills, ["agent-team"]);
         assert_eq!(
             app.pending_skill_continuation.as_ref().unwrap().skill_names,
@@ -1012,7 +1096,8 @@ mod tests {
     fn use_command_runtime_snapshots_preserve_settings_and_children_skip_team() {
         let mut app = test_app();
         app.session_default_subagent_backend = BackendId::TRAECLI;
-        app.session_default_subagent_model = Some("GPT-6.1-Sol".to_string());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "GPT-6.1-Sol".to_string());
         app.session_default_skills = vec!["agent-team".to_string(), "other-skill".to_string()];
         for snapshot in [
             app.snapshot_for_driver_context(),
@@ -1023,16 +1108,16 @@ mod tests {
                 BackendId::TRAECLI
             );
             assert_eq!(
-                snapshot.session_default_subagent_model,
-                app.session_default_subagent_model
+                snapshot.session_default_subagent_worker_models,
+                app.session_default_subagent_worker_models
             );
             assert_eq!(snapshot.session_default_skills, app.session_default_skills);
         }
         let child = app.fork_for_subagent();
         assert_eq!(child.session_default_subagent_backend, BackendId::TRAECLI);
         assert_eq!(
-            child.session_default_subagent_model,
-            app.session_default_subagent_model
+            child.session_default_subagent_worker_models,
+            app.session_default_subagent_worker_models
         );
         assert_eq!(child.session_default_skills, ["other-skill"]);
         assert_eq!(app.session_default_skills, ["agent-team", "other-skill"]);

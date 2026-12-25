@@ -31,7 +31,7 @@ use super::super::{
     driver::{
         commands::{
             ServeInputRoute, classify_serve_input, serve_command_title_seed,
-            use_backend::{parse_use_arguments, validate_reset_arguments},
+            use_backend::{parse_backend_arguments, validate_reset_arguments},
         },
         history_rewind::{
             HistoryRewindTarget, count_real_users, parse_history_rewind_target, real_user_index,
@@ -41,8 +41,12 @@ use super::super::{
     },
     history::{SessionStore, current_terminal_key},
     model_names, models,
-    prompt::{PromptEditor, completion::CommandCompleter},
+    prompt::{
+        PromptEditor,
+        completion::{CommandCompleter, RemoteSubagentCompletion},
+    },
     stream::{MarkdownStreamRenderer, side_note_input::SideNoteInputGuard},
+    tools::task_tools::{BackendId, backends::backend_registry},
 };
 
 #[derive(Debug, Deserialize)]
@@ -301,6 +305,14 @@ struct ServerInfo {
     reasoning_effort: String,
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    models: Vec<ServerOptionId>,
+    subagent_backends: Option<Vec<ServerOptionId>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ServerOptionId {
+    id: String,
 }
 
 /// Parse a `GET /info` body. Pure helper so tests stay offline.
@@ -430,6 +442,9 @@ impl ServeTurnSelection {
         }
         editor.set_current_reasoning_effort_label(self.effective_effort_label());
         editor.set_current_backend_label(self.effective_backend_label());
+        CommandCompleter::set_current_subagent_backend(BackendId::from_stored(Some(
+            &self.subagent_backend,
+        )));
     }
 }
 
@@ -545,7 +560,7 @@ fn merge_restored_session_config(
 }
 
 /// Fetch and apply the server-stored session picks (`GET /sessions/{id}/config`).
-/// Best-effort: an unreachable or unknown session keeps the `/info` defaults.
+/// Best-effort: an unreachable or unknown session keeps the current picks.
 fn restore_serve_session_picks(
     client: &reqwest::blocking::Client,
     base: &str,
@@ -557,6 +572,7 @@ fn restore_serve_session_picks(
         client.get(format!("{base}/sessions/{session_id}/config")),
         token,
     )
+    .timeout(Duration::from_secs(5))
     .send()
     .ok()
     .filter(|resp| resp.status().is_success())
@@ -2050,7 +2066,7 @@ fn run_serve_use_command(
     arg: &str,
 ) -> Result<ServeSessionConfig, String> {
     let command_line = arg.split_once('\n').map_or(arg, |(head, _)| head);
-    let (backend, model) = parse_use_arguments(command_line)?;
+    let (backend, model) = parse_backend_arguments(command_line, "/use")?;
     let url = format!("{base}/sessions/{session_id}/config");
     let request = match backend {
         Some(backend) => client.post(url).json(&serde_json::json!({
@@ -2061,9 +2077,8 @@ fn run_serve_use_command(
     run_serve_subagent_config_request(auth(request, token))
 }
 
-/// `/subagent <backend> [model]`: the same config channel as `/use`, but the
-/// subagent-only action validates and writes the backend/worker-model picks
-/// without the agent-team sticky rule, so the runtime mode is untouched.
+/// Apply `/subagent <backend> [model|--model <id>]` over the config channel.
+/// The subagent action updates the backend and worker model preferences.
 fn run_serve_subagent_command(
     client: &reqwest::blocking::Client,
     base: &str,
@@ -2072,7 +2087,7 @@ fn run_serve_subagent_command(
     arg: &str,
 ) -> Result<ServeSessionConfig, String> {
     let command_line = arg.split_once('\n').map_or(arg, |(head, _)| head);
-    let (backend, model) = parse_use_arguments(command_line)?;
+    let (backend, model) = parse_backend_arguments(command_line, "/subagent")?;
     let Some(backend) = backend.filter(|name| !name.is_empty()) else {
         let url = format!("{base}/sessions/{session_id}/config");
         return run_serve_subagent_config_request(auth(client.get(url), token));
@@ -2169,6 +2184,60 @@ fn install_serve_cd_completion(
             }
         }
     })));
+}
+
+fn install_serve_subagent_completion(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    token: &str,
+    info: &ServerInfo,
+) {
+    #[derive(Deserialize)]
+    struct Catalog {
+        models: Vec<String>,
+    }
+
+    let (backends, legacy_kernel_models) = match &info.subagent_backends {
+        Some(entries) => (
+            entries
+                .iter()
+                .filter_map(|entry| backend_registry().canonical_id(&entry.id))
+                .collect(),
+            None,
+        ),
+        // Older servers return TraeCLI's list for every query on this route.
+        None => (
+            vec![BackendId::TRAECLI, BackendId::KERNEL],
+            Some(
+                info.models
+                    .iter()
+                    .map(|entry| entry.id.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        ),
+    };
+    let client = client.clone();
+    let url = format!("{base}/subagent-models");
+    let token = token.to_owned();
+    CommandCompleter::set_remote_subagent_completion(Some(RemoteSubagentCompletion {
+        backends,
+        model_names: Box::new(move |backend| {
+            if backend == BackendId::KERNEL
+                && let Some(models) = &legacy_kernel_models
+            {
+                return models.clone();
+            }
+            auth(client.get(&url), &token)
+                .query(&[("backend", backend.as_str())])
+                .timeout(Duration::from_secs(5))
+                .send()
+                .ok()
+                .and_then(|response| response.error_for_status().ok())
+                .and_then(|response| response.json::<Catalog>().ok())
+                .map(|catalog| catalog.models)
+                .unwrap_or_default()
+        }),
+    }));
 }
 
 fn parse_history_user_reply_selector(args: &[&str]) -> Result<Option<usize>, String> {
@@ -2850,6 +2919,7 @@ mod serve_history_tests {
             ":use",
             "/use traecli",
             "/use traecli GPT-5.5",
+            "/use codex worker",
             "/use kernel",
             "/use\nfix login",
             "/use traecli\nfix login",
@@ -2862,6 +2932,17 @@ mod serve_history_tests {
                 classify_serve_input(input),
                 ServeInputRoute::ServerCommand,
                 "{input}"
+            );
+        }
+        for input in [
+            "/proxy codex",
+            ":proxy traecli model",
+            "/proxy off",
+            "/proxy codex:12131cdd-3911-44e0-9bef-578000000013",
+        ] {
+            assert_eq!(
+                classify_serve_chat_input(input),
+                ServeInputRoute::ServerCommand
             );
         }
         // Unknown command shapes are rejected locally, never forwarded.
@@ -4848,6 +4929,48 @@ fn routed_prompt_text<'a>(route: &ServeInputRoute, typed: &'a str, trimmed: &'a 
     }
 }
 
+fn classify_serve_chat_input(input: &str) -> ServeInputRoute {
+    if crate::ai::driver::proxy::is_command(input) {
+        ServeInputRoute::ServerCommand
+    } else {
+        classify_serve_input(input)
+    }
+}
+
+fn post_routed_turn_stream(
+    client: &reqwest::blocking::Client,
+    base: &str,
+    token: &str,
+    session_id: &str,
+    input: &str,
+    history_file: &Path,
+    selection: &mut ServeTurnSelection,
+    editor: &mut PromptEditor,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let trimmed = input.trim();
+    let route = classify_serve_chat_input(trimmed);
+    let command = trimmed.split_whitespace().next().unwrap_or(trimmed);
+    match route {
+        ServeInputRoute::Unsupported => Err(format!(
+            "{command} is a local command and is not supported over serve-chat; it was not sent. Supported here: /dirs (/add-dir), /cd, /pwd, /git, /plugin, /history, /export-md, /model, /effort, /agent, /use, /subagent, /reset, /skills, /sessions, /resume, /fork, /close, /bg, /new, /audit, /distill-session, /mark, /unmark, /archive, /title (see /help)."
+        ).into()),
+        ServeInputRoute::UnknownCommand => Err(format!(
+            "unknown command: {command}; it was not sent. Run /help to list commands supported over serve-chat."
+        ).into()),
+        ServeInputRoute::ServerCommand | ServeInputRoute::Prompt => {
+            let prompt = routed_prompt_text(&route, input, trimmed);
+            let title_seed = if route == ServeInputRoute::ServerCommand {
+                serve_command_title_seed(trimmed)
+            } else {
+                None
+            };
+            post_turn_stream(
+                client, base, token, session_id, prompt, title_seed.as_deref(), history_file, selection, editor,
+            )
+        }
+    }
+}
+
 fn post_turn_stream(
     client: &reqwest::blocking::Client,
     base: &str,
@@ -4857,9 +4980,20 @@ fn post_turn_stream(
     title_seed: Option<&str>,
     history_file: &Path,
     selection: &mut ServeTurnSelection,
+    editor: &mut PromptEditor,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // From here until the stream returns, Ctrl+C belongs to the remote turn.
-    let _turn_scope = RemoteTurnScope::enter();
+    let turn_scope = RemoteTurnScope::enter();
+    let trimmed = prompt.trim();
+    let subagent_command = matches!(
+        trimmed.split_whitespace().next(),
+        Some("/subagent" | ":subagent")
+    );
+    let skills = if subagent_command && !trimmed.contains('\n') {
+        &[]
+    } else {
+        selection.skills.as_slice()
+    };
     let images = collect_image_uploads(prompt, history_file, session_id);
     {
         // An absent upload can come from an image pasted under a previous
@@ -4915,7 +5049,7 @@ fn post_turn_stream(
             Some(effort) => serde_json::Value::String(effort.to_string()),
             None => serde_json::Value::Null,
         },
-        "skills": selection.skills.clone(),
+        "skills": skills,
         "confirm": confirm_channel.is_some(),
         // The width this terminal draws at. The turn child renders the rows
         // the client displays, but its own stdout is a pipe and cannot know
@@ -4928,15 +5062,15 @@ fn post_turn_stream(
         let text = resp.text().unwrap_or_default();
         return Err(server_error_message(status, &text).into());
     }
-    // Next-turn-only parity with the local `/skills use`: once the server
-    // accepted the turn, the pin is consumed by this turn. A refused send
-    // keeps the selection so a retry still carries it.
-    selection.skills.clear();
+    // Consume one-shot skills only after the server accepts a turn carrying them.
+    if !skills.is_empty() {
+        selection.skills.clear();
+    }
     // Same Ctrl+G side-note composer as the local REPL: stdin is idle while
     // the stream renders, so the listener owns it until the turn ends. Drafts
     // are POSTed to the serve session; the server-side turn child drains them
     // like local notes. Degrades to a no-op on non-tty stdin.
-    let _side_note_guard = if super::super::stream::side_note_input::side_note_input_enabled() {
+    let side_note_guard = if super::super::stream::side_note_input::side_note_input_enabled() {
         Some(SideNoteInputGuard::spawn_remote(remote_side_note_sink(
             client, base, token, session_id,
         )))
@@ -4944,10 +5078,16 @@ fn post_turn_stream(
         None
     };
     let outcome = render_turn_stream_with_confirm(resp, confirm_channel.as_ref());
+    drop(side_note_guard);
     if REMOTE_TURN_INTERRUPT_SENT.swap(false, Ordering::SeqCst) {
         // Leading newline: `delta` events print without a trailing newline, so
         // the note would otherwise land mid-line.
         println!("\n[serve-chat] interrupt sent; remote turn stopped.");
+    }
+    drop(turn_scope);
+    // The child can save its preference before a follow-up task returns or fails.
+    if subagent_command && restore_serve_session_picks(client, base, token, session_id, selection) {
+        selection.apply_header(editor);
     }
     outcome
 }
@@ -5202,6 +5342,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
     )?;
     println!("Connected to {base}, session {session_id}.");
     let use_usage = crate::ai::tools::task_tools::backends::backend_registry().use_usage();
+    let subagent_usage = use_usage.replacen("/use", "/subagent", 1);
     println!(
         "Enter inserts a newline, Esc or Alt+Enter submits; Ctrl+C interrupts the running remote turn (a second Ctrl+C exits); /quit exits, /bg backgrounds the current session and exits, /new starts a new session, /sessions (or /ss, same as the local REPL) lists remote sessions (/sessions current|id shows the current one), /fork branches the current session, /close deletes it and exits. /cd switches the remote working directory (Tab completes remote paths; /pwd prints it). /model, /effort, /agent switch the remote turn like the local REPL. {use_usage} shows or switches the remote session's default subagent backend; /reset restores the default subagent backend and clears sticky agent-team. /task and /discuss run multi-worker rooms on the server (/task help, /discuss help)."
     );
@@ -5210,7 +5351,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
     // commands plus shared ones missing from the trie. Registered per client
     // process, so the local REPL never suggests them.
     CommandCompleter::set_extra_command_words(
-        ["/bg", "/new", "/quit", "/resume"]
+        ["/bg", "/new", "/quit", "/resume", "/proxy", ":proxy"]
             .iter()
             .map(|word| (*word).to_string())
             .collect(),
@@ -5241,6 +5382,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
     // `(remote)` marker. An unreachable `/info` keeps blank labels; chat
     // still works.
     let info = fetch_server_info(&client, &base, &token).unwrap_or_default();
+    install_serve_subagent_completion(&client, &base, &token, &info);
     apply_remote_header(&mut editor, &info, None);
     let mut selection = ServeTurnSelection::from_info(&info);
     // A reconnect resumes the session's stored picks (`/model`/`/effort`/
@@ -5302,6 +5444,13 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
             "/help" | "/h" => {
                 println!(
                     "Enter inserts a newline, Esc or Alt+Enter submits (same as the local REPL).\n/quit - exit\n/new - start a new session\n/sessions (/ss, same as the local REPL) - list remote sessions (newest first, archived hidden); /sessions all - include archived; /sessions archive - list archived; /sessions current|cur|curr - show the current session; /sessions id - print its id\n/resume <number|id-prefix|id> - continue a listed session (Tab completes after /sessions)\n/fork - branch the current session and switch to it\n/close - delete the current remote session and exit\n/git [commit|checkout|branch|switch|tree|list|show|delete|clear|help] - operate on the remote session checkpoints and branches\n/history [N|full|user|assistant|tool|system|u<N>|grep <kw>|last [N]|replay|rewind <uN|last|grep <kw>>|help] - remote history over HTTP (never a turn)\n/export, /import - session ZIP commands available in the local REPL (same as /ss export/import)\n/export-md [path] - export the latest server-side assistant conclusion to a markdown file on the server (relative to the remote cwd; default: _summary.md)\n/cd [dir] - switch the remote working directory (Tab completes remote paths; `-` goes back)\n/pwd - print the remote working directory (same as bare /cd)\n/plugin [list|install <source>|remove|enable|disable|info <name>|commands|help] - manage plugins on the server (Tab completes installed names)\n/model <selector> [question] - switch remote model (/model list|current|help; question sends immediately)\n/effort <level> - switch remote reasoning effort (minimal|low|medium|high|xhigh|max|off|auto)\n/agent <name> - switch remote agent (/agent list|current|help)\n{use_usage} - show or switch the remote session's default subagent backend (also :use); a task on a new line runs immediately\n/reset - restore the default subagent backend and clear sticky agent-team\n/audit [-f|--fast] [instruction] - run the audit subagent on the server, then verify and fix findings\n/task [N] <goal> - run a multi-worker task room on the server (/task status [room] shows progress; /task help for details)\n/discuss [N] <topic> - run a multi-member discussion on the server (/discuss status [room] shows progress; /discuss help for details)\n/distill-session [session-id|archive.zip] [--dry-run] [--limit N] - distill a session into knowledge on the server (paths resolve on the server)\n/title [text] - set or show the current server-side session title (bare /title shows it)\n/mark [<id>|current|last] [message] - mark a server-side session as important (default: current; leading `--` makes the rest a literal message for current)\n/unmark [<id>|current|last|--] - remove a server-side important mark (default: current; `--` forces current)\n/archive [<id>|current|last] - toggle the server-side formal archive flag (default: current)\n/bg - exit and bind this terminal to the current remote session\nCtrl+C - interrupt the running remote turn (a second Ctrl+C exits the client)"
+                );
+                println!(
+                    "/proxy {} - start or end a direct connection on the server",
+                    crate::ai::driver::proxy::proxy_usage()
+                );
+                println!(
+                    "{subagent_usage} - show or set subagent preferences. /subagent --model <id> sets the active backend's model. A task on a new line runs immediately."
                 );
                 println!("{SERVE_REPLY_REFERENCE_HELP}");
                 continue;
@@ -5488,6 +5637,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                         None,
                         &app_config.history_file,
                         &mut selection,
+                        &mut editor,
                     ) {
                         eprintln!("[serve-chat] {err}");
                     }
@@ -5518,6 +5668,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                         None,
                         &app_config.history_file,
                         &mut selection,
+                        &mut editor,
                     ) {
                         eprintln!("[serve-chat] {err}");
                     }
@@ -5581,6 +5732,7 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                                 Some(&title_seed),
                                 &app_config.history_file,
                                 &mut selection,
+                                &mut editor,
                             ) {
                                 eprintln!("[serve-chat] {err}");
                             }
@@ -5589,9 +5741,10 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                     Err(err) => eprintln!("[serve-chat] {err}"),
                 }
             }
-            "/subagent" | ":subagent" => {
-                // Same shape as `/use`, but the subagent-only action never
-                // touches sticky skills, so the runtime mode is unchanged.
+            // Model-only picks and commands with a task run in the turn child.
+            "/subagent" | ":subagent"
+                if !trimmed.contains('\n') && arg.split_whitespace().next() != Some("--model") =>
+            {
                 let arg = &trimmed[cmd.len()..];
                 match run_serve_subagent_command(&client, &base, &token, &session_id, arg) {
                     Ok(config) => {
@@ -5611,60 +5764,24 @@ pub(in crate::ai) fn run_serve_chat(cli: ParsedCli) -> Result<(), Box<dyn std::e
                 }
             }
             _ => {
-                let route = classify_serve_input(&trimmed);
-                let prompt = routed_prompt_text(&route, &input, &trimmed);
-                match route {
-                    // A local slash command is never a prompt: the local REPL
-                    // would swallow it, so forwarding it as a turn only burns a
-                    // model round-trip at best and hangs the session at worst
-                    // (`/history rewind` used to block a turn child on stdin).
-                    // Anything already handled above never reaches this arm.
-                    ServeInputRoute::Unsupported => {
-                        let command = trimmed.split_whitespace().next().unwrap_or(&trimmed);
-                        eprintln!(
-                            "[serve-chat] {command} is a local command and is not supported over serve-chat; it was not sent. Supported here: /dirs (/add-dir), /cd, /pwd, /git, /plugin, /history, /export-md, /model, /effort, /agent, /use, /reset, /skills, /sessions, /resume, /fork, /close, /bg, /new, /audit, /distill-session, /mark, /unmark, /archive, /title (see /help)."
-                        );
-                    }
-                    // Unknown command shapes must not fall through to the
-                    // model, which would answer a command the user meant to
-                    // execute.
-                    ServeInputRoute::UnknownCommand => {
-                        let command = trimmed.split_whitespace().next().unwrap_or(&trimmed);
-                        eprintln!(
-                            "[serve-chat] unknown command: {command}; it was not sent. Run /help to list commands supported over serve-chat."
-                        );
-                    }
-                    // `/memo`, `/task`, `/discuss`, `/goal`, `/audit`,
-                    // `/distill-session`, `/mark`, `/unmark`, `/archive`,
-                    // `/title`, `/export-md` execute in the server turn child; everything
-                    // else is ordinary prompt text. State commands have their
-                    // own HTTP branches above.
-                    ServeInputRoute::ServerCommand | ServeInputRoute::Prompt => {
-                        let title_seed = if route == ServeInputRoute::ServerCommand {
-                            serve_command_title_seed(&trimmed)
-                        } else {
-                            None
-                        };
-                        if let Err(err) = post_turn_stream(
-                            &client,
-                            &base,
-                            &token,
-                            &session_id,
-                            prompt,
-                            title_seed.as_deref(),
-                            &app_config.history_file,
-                            &mut selection,
-                        ) {
-                            eprintln!("[serve-chat] {err}");
-                        }
-                    }
+                if let Err(err) = post_routed_turn_stream(
+                    &client,
+                    &base,
+                    &token,
+                    &session_id,
+                    &input,
+                    &app_config.history_file,
+                    &mut selection,
+                    &mut editor,
+                ) {
+                    eprintln!("[serve-chat] {err}");
                 }
             }
         }
     }
-    // A later local REPL in the same process must never complete `/cd`
-    // against the (now disconnected) remote server.
     CommandCompleter::set_remote_cd_candidates_provider(None);
+    CommandCompleter::set_remote_subagent_completion(None);
+    CommandCompleter::set_current_subagent_backend(BackendId::KERNEL);
     Ok(())
 }
 
@@ -8134,7 +8251,7 @@ mod tests {
 
         // Empty preferences restore the kernel default without clearing turn picks.
         let default_backend = crate::ai::tools::task_tools::BackendId::from_stored(None);
-        for previous in ["kernel", "traecli"] {
+        for previous in ["kernel", "traecli", "codex"] {
             selection.subagent_backend = previous.to_string();
             assert_eq!(
                 merge_restored_session_config(&ServeSessionConfig::default(), &mut selection),
@@ -8476,6 +8593,18 @@ mod tests {
             body,
             serde_json::json!({"subagents": {"action": "subagent", "backend": "traecli", "model": "GPT-5.5"}})
         );
+        let (base, captured) =
+            serve_capture_once(r#"{"subagent_backend":"codex","output":"subagent state\n"}"#);
+        let config = run_serve_subagent_command(&client, &base, "tk", "s1", " codex --model 1")
+            .expect("subagent config");
+        assert_eq!(config.subagent_backend, "codex");
+        let request = captured.lock().unwrap().clone();
+        let body: serde_json::Value =
+            serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"subagents": {"action": "subagent", "backend": "codex", "model": "1"}})
+        );
         assert!(
             run_serve_subagent_command(&client, &base, "tk", "s1", "traecli model extra")
                 .unwrap_err()
@@ -8487,6 +8616,172 @@ mod tests {
         );
         let error = run_serve_use_command(&client, &base, "tk", "s1", "unknown").unwrap_err();
         assert!(error.contains("unknown backend from server"), "{error}");
+    }
+
+    #[cfg(feature = "serve")]
+    #[tokio::test]
+    async fn serve_chat_subagent_commands_reach_turn_route_and_apply_preferences() {
+        use crate::ai::{
+            driver::commands::{try_handle_local_command, use_backend::effective_subagent_backend},
+            middleware::test_util::test_app,
+            serve::types::TurnReq,
+            tools::task_tools::BackendId,
+        };
+        use axum::{
+            Json, Router,
+            extract::{Path, RawQuery},
+            http::header::CONTENT_TYPE,
+            routing::{get, post},
+        };
+
+        let root =
+            std::env::temp_dir().join(format!("a-serve-chat-subagent-{}", uuid::Uuid::new_v4()));
+        let history_file = root.join("history.sqlite");
+        let store = SessionStore::new(&history_file);
+        let id = "subagent-chat";
+        let (observed, outcomes) = std::sync::mpsc::channel();
+        let (catalog_requested, catalog_requests) = std::sync::mpsc::channel();
+        let server_history_file = history_file.clone();
+        let config_history_file = history_file.clone();
+        let app = Router::new().route(
+            "/sessions/{id}/turns/stream",
+            post(move |Path(id): Path<String>, Json(req): Json<TurnReq>| {
+                let history_file = server_history_file.clone();
+                let observed = observed.clone();
+                async move {
+                    // Run the same local command dispatcher as the turn child,
+                    // stopping when it hands a question to the model turn.
+                    let store = SessionStore::new(&history_file);
+                    let saved = store.read_session_serve_config(&id).unwrap();
+                    let mut app = test_app();
+                    app.session_id = id;
+                    app.config.history_file = history_file;
+                    app.session_default_subagent_backend = effective_subagent_backend(&saved);
+                    app.session_default_subagent_worker_models = saved.subagent_worker_models;
+                    assert!(try_handle_local_command(&mut app, &req.prompt).unwrap());
+                    let follow_up = app.forced_question.as_deref().map(str::to_owned);
+                    observed.send((req.prompt, follow_up, req.skills)).unwrap();
+                    (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "event: done\ndata: \n\n",
+                    )
+                }
+            }),
+        ).route(
+            "/sessions/{id}/config",
+            get(move |Path(id): Path<String>| {
+                let history_file = config_history_file.clone();
+                async move {
+                    let saved = SessionStore::new(&history_file).read_session_serve_config(&id).unwrap();
+                    Json(serde_json::json!({
+                        "subagent_backend": saved.subagent_backend.as_deref().unwrap_or_default(),
+                        "subagent_worker_models": saved.subagent_worker_models,
+                    }))
+                }
+            }),
+        ).route(
+            "/subagent-models",
+            get(move |RawQuery(query): RawQuery| {
+                let catalog_requested = catalog_requested.clone();
+                async move {
+                    let model = match query.as_deref() {
+                        Some("backend=kernel") => "remote-kernel",
+                        Some("backend=codex") => "remote-codex",
+                        _ => "unexpected-backend",
+                    };
+                    catalog_requested.send(query).unwrap();
+                    Json(serde_json::json!({"models": [model]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        tokio::task::spawn_blocking(move || {
+            let client = reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let info =
+                parse_server_info(r#"{"subagent_backends":[{"id":"kernel"},{"id":"codex"}]}"#)
+                    .unwrap();
+            install_serve_subagent_completion(&client, &base, "", &info);
+            let mut selection = ServeTurnSelection::from_info(&info);
+            let mut editor = PromptEditor::new(id, &history_file);
+            selection.apply_header(&mut editor);
+            let assert_completion = |backend: &str, model: &str| {
+                let line = "/subagent --model ";
+                let (_, candidates) = CommandCompleter::complete_for_line(line, line.len());
+                let replacements: Vec<_> = candidates
+                    .iter()
+                    .map(|item| item.replacement.as_str())
+                    .collect();
+                assert_eq!(
+                    catalog_requests.try_recv().unwrap(),
+                    Some(format!("backend={backend}"))
+                );
+                assert_eq!(replacements, [model]);
+            };
+            assert_completion("kernel", "remote-kernel");
+            let one_shot = ["code-review".to_owned()];
+            for (input, follow_up, model, queue_skill) in [
+                (
+                    "/subagent codex --model 1\n  Start task",
+                    Some("Start task"),
+                    "1",
+                    true,
+                ),
+                (
+                    "/subagent\n  Inspect runtime",
+                    Some("Inspect runtime"),
+                    "1",
+                    true,
+                ),
+                ("/subagent --model worker-model", None, "worker-model", true),
+                (
+                    ":subagent --model 2\n  Continue task",
+                    Some("Continue task"),
+                    "2",
+                    false,
+                ),
+            ] {
+                if queue_skill {
+                    selection.skills = one_shot.to_vec();
+                }
+                post_routed_turn_stream(
+                    &client,
+                    &base,
+                    "",
+                    id,
+                    input,
+                    &history_file,
+                    &mut selection,
+                    &mut editor,
+                )
+                .unwrap_or_else(|err| panic!("{input:?}: {err}"));
+                let (sent_prompt, dispatched_task, sent_skills) = outcomes.try_recv().unwrap();
+                assert_eq!(sent_prompt, input);
+                assert_eq!(dispatched_task.as_deref(), follow_up);
+                if follow_up.is_some() {
+                    assert_eq!(sent_skills, one_shot, "{input:?}");
+                    assert!(selection.skills.is_empty(), "{input:?}");
+                } else {
+                    assert!(sent_skills.is_empty(), "{input:?}");
+                    assert_eq!(selection.skills, one_shot, "{input:?}");
+                }
+                let saved = store.read_session_serve_config(id).unwrap();
+                assert_eq!(effective_subagent_backend(&saved), BackendId::CODEX);
+                assert_eq!(saved.worker_model(BackendId::CODEX), Some(model));
+                assert!(saved.default_skills.is_empty());
+                assert_completion("codex", "remote-codex");
+            }
+            CommandCompleter::set_remote_subagent_completion(None);
+            CommandCompleter::set_current_subagent_backend(BackendId::KERNEL);
+            std::fs::remove_dir_all(root).unwrap();
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[test]
@@ -8529,6 +8824,7 @@ mod tests {
             "a-serve-title-wire-{}.sqlite",
             uuid::Uuid::new_v4()
         ));
+        let mut editor = PromptEditor::new("s1", &history_file);
         for (prompt, title_seed) in [
             ("/task 3 fix login", Some("fix login")),
             ("/title t", Some("")),
@@ -8559,6 +8855,7 @@ mod tests {
                 extracted.as_deref(),
                 &history_file,
                 &mut selection,
+                &mut editor,
             )
             .expect("turn stream");
             let request = captured.lock().unwrap().clone();
@@ -8587,6 +8884,98 @@ mod tests {
             head.contains("authorization: bearer tk"),
             "request head: {head}"
         );
+    }
+
+    #[test]
+    fn serve_chat_subagent_completion_uses_remote_models_for_each_backend() {
+        let client = reqwest::blocking::Client::new();
+        let info = parse_server_info(
+            r#"{"subagent_backends":[{"id":"traecli"},{"id":"codex"},{"id":"kernel"}]}"#,
+        )
+        .unwrap();
+        let _guard = crate::ai::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        CommandCompleter::set_extra_command_words(vec!["/proxy".to_string()]);
+        CommandCompleter::set_current_subagent_backend(BackendId::CODEX);
+        for (line, backend, status, catalog, expected) in [
+            (
+                "/use codex --model rem",
+                "codex",
+                "200 OK",
+                r#"{"models":["remote-codex","other"]}"#,
+                Some("remote-codex"),
+            ),
+            (
+                "/subagent traecli ",
+                "traecli",
+                "200 OK",
+                r#"{"models":["remote-traecli"]}"#,
+                Some("remote-traecli"),
+            ),
+            (
+                "/proxy codex ",
+                "codex",
+                "200 OK",
+                r#"{"models":["remote-proxy"]}"#,
+                Some("remote-proxy"),
+            ),
+            (
+                "/subagent --model rem",
+                "codex",
+                "200 OK",
+                r#"{"models":["remote-active"]}"#,
+                Some("remote-active"),
+            ),
+            (
+                "/subagent traecli ",
+                "traecli",
+                "503 Service Unavailable",
+                "{}",
+                None,
+            ),
+        ] {
+            let (base, captured) = serve_capture_status_once(status, catalog);
+            install_serve_subagent_completion(&client, &base, "tk", &info);
+            let candidates = crate::ai::tools::task_tools::with_traecli_model_names_for_test(
+                vec!["local-traecli".to_string()],
+                || CommandCompleter::complete_for_line(line, line.len()).1,
+            );
+            let names: Vec<_> = candidates
+                .iter()
+                .map(|item| item.replacement.as_str())
+                .collect();
+            assert_eq!(names, expected.as_slice(), "{line}");
+            let request = captured.lock().unwrap().to_lowercase();
+            assert!(
+                request.starts_with(&format!("get /subagent-models?backend={backend} http/1.1"))
+            );
+            assert!(request.contains("authorization: bearer tk"));
+        }
+        CommandCompleter::set_remote_subagent_completion(None);
+        CommandCompleter::set_current_subagent_backend(BackendId::KERNEL);
+        CommandCompleter::set_extra_command_words(Vec::new());
+    }
+
+    #[test]
+    fn serve_chat_subagent_completion_uses_legacy_backend_catalog_safely() {
+        let client = reqwest::blocking::Client::new();
+        let info = parse_server_info(r#"{"models":[{"id":"remote-kernel"}]}"#).unwrap();
+        let (base, captured) = serve_capture_once(r#"{"models":["remote-traecli"]}"#);
+        install_serve_subagent_completion(&client, &base, "", &info);
+        let complete = |line: &str| CommandCompleter::complete_for_line(line, line.len()).1;
+        assert!(complete("/use co").is_empty());
+        assert!(complete("/subagent codex ").is_empty());
+        assert_eq!(complete("/use kernel ")[0].replacement, "remote-kernel");
+        assert!(captured.lock().unwrap().is_empty());
+        assert_eq!(complete("/use traecli ")[0].replacement, "remote-traecli");
+        assert!(
+            captured
+                .lock()
+                .unwrap()
+                .starts_with("GET /subagent-models?backend=traecli ")
+        );
+        CommandCompleter::set_remote_subagent_completion(None);
     }
 
     /// The prompt the server stores must be the one the user typed. Only

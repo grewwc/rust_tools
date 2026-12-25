@@ -1,5 +1,9 @@
-use crate::ai::agents::{self, AgentManifest};
+use crate::ai::{
+    agents::{self, AgentManifest},
+    cli::subagent_command_help,
+};
 
+use super::super::proxy::proxy_usage;
 use super::discuss::print_discuss_help;
 use super::task::print_task_help;
 
@@ -13,17 +17,9 @@ fn print_commands_help() {
     println!(
         "    /effort [level]           show or set reasoning effort (shortcut for /model effort)"
     );
-    println!(
-        "    {} [\\n<task>]  set backend and sticky agent-team; optionally start <task>; bare /use shows state",
-        crate::ai::tools::task_tools::backends::backend_registry().use_usage()
-    );
-    let subagent_grammar = crate::ai::tools::task_tools::backends::backend_registry()
-        .use_usage()
-        .trim_start_matches("/use ")
-        .to_string();
-    println!(
-        "    /subagent {subagent_grammar}  set the subagent backend and its model only (kernel or worker; never sticky skills or runtime mode); bare /subagent shows state"
-    );
+    for line in subagent_command_help() {
+        println!("    {line}");
+    }
     println!(
         "    /reset                    return to the default backend; clear subagent model overrides and sticky agent-team (no arguments)"
     );
@@ -85,9 +81,8 @@ fn print_commands_help() {
     if crate::ai::background::is_serve_child()
         || crate::ai::prompt::completion::CommandCompleter::has_extra_command_word("/proxy")
     {
-        println!("    /proxy                   enter direct TraeCLI mode using the session's subagent settings");
-        println!("    /proxy traecli <model>   enter direct TraeCLI mode with a model and the main session's reasoning effort");
-        println!("    /proxy off               exit direct TraeCLI mode");
+        println!("    /proxy {}  start or exit direct mode", proxy_usage());
+        println!("    /proxy                   use the session's subagent settings");
     }
     println!(
         "    /memo [text]              save last assistant conclusion (or given text) as memo to knowledge base"

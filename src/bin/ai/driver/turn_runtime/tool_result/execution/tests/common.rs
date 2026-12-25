@@ -54,7 +54,7 @@ pub(super) fn test_app_with_tools(tool_names: &[&str]) -> App {
         current_model: String::new(),
         current_agent: "build".to_string(),
         session_default_subagent_backend: Default::default(),
-        session_default_subagent_model: None,
+        session_default_subagent_worker_models: Default::default(),
         session_default_kernel_subagent_model: None,
         session_default_skills: Vec::new(),
         current_agent_manifest: None,

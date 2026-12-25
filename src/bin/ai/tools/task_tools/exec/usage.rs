@@ -5,23 +5,26 @@ use rust_tools::commonw::{FastMap, FastSet};
 use serde_json::Value;
 
 use super::super::backend::{BackendId, BackendUsageAccounting, UsageSettlement};
-use super::thread_started_id;
+use super::events::thread_started_id;
 
-type SettledTurns = FastMap<String, FastSet<String>>;
+type SettledTurns = FastMap<(BackendId, String), FastSet<String>>;
 static SETTLED_TURNS: LazyLock<Mutex<SettledTurns>> = LazyLock::new(Mutex::default);
 
-pub(in crate::ai::tools::task_tools) struct TraeCliUsage {
+pub(in crate::ai::tools::task_tools) struct ExecUsage {
+    backend: BackendId,
     settlement: UsageSettlement,
     thread_id: Option<String>,
     turn: TurnUsage,
 }
 
-impl TraeCliUsage {
+impl ExecUsage {
     pub(in crate::ai::tools::task_tools) fn new(
+        backend: BackendId,
         settlement: UsageSettlement,
         resume_thread: Option<&str>,
     ) -> Self {
         Self {
+            backend,
             settlement,
             thread_id: resume_thread
                 .map(str::trim)
@@ -32,7 +35,7 @@ impl TraeCliUsage {
     }
 }
 
-impl BackendUsageAccounting for TraeCliUsage {
+impl BackendUsageAccounting for ExecUsage {
     fn record_event(&mut self, line: &str) {
         let Ok(event) = serde_json::from_str(line) else {
             return;
@@ -46,13 +49,18 @@ impl BackendUsageAccounting for TraeCliUsage {
         let Some((model, tokens, turn_id)) = self.turn.observe(&event) else {
             return;
         };
-        if claim_turn(&SETTLED_TURNS, self.thread_id.as_deref(), turn_id.clone()) {
+        if claim_turn(
+            &SETTLED_TURNS,
+            self.backend,
+            self.thread_id.as_deref(),
+            turn_id.as_deref(),
+        ) {
             let receipt = self
                 .thread_id
                 .as_ref()
                 .zip(turn_id)
                 .map(|(thread_id, turn_id)| LlmUsageReceipt {
-                    backend: BackendId::TRAECLI.as_str(),
+                    backend: self.backend.as_str(),
                     thread_id: thread_id.clone(),
                     turn_id,
                 });
@@ -63,8 +71,9 @@ impl BackendUsageAccounting for TraeCliUsage {
 
 fn claim_turn(
     settled: &Mutex<SettledTurns>,
+    backend: BackendId,
     thread: Option<&str>,
-    turn_id: Option<String>,
+    turn_id: Option<&str>,
 ) -> bool {
     let (Some(thread), Some(turn_id)) = (thread, turn_id) else {
         // The exec resume guide leaves replay behavior unspecified. Identical
@@ -76,9 +85,9 @@ fn claim_turn(
     settled
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .entry(thread.to_owned())
+        .entry((backend, thread.to_owned()))
         .or_default()
-        .insert(turn_id)
+        .insert(turn_id.to_owned())
 }
 
 struct ActiveTurn {
@@ -267,10 +276,36 @@ mod tests {
                 .2
         };
         let settled = Mutex::default();
-        assert!(claim_turn(&settled, Some("thread-a"), key("turn-1")));
-        assert!(!claim_turn(&settled, Some("thread-a"), key("turn-1")));
-        assert!(claim_turn(&settled, Some("thread-a"), key("turn-2")));
-        assert!(claim_turn(&settled, Some("thread-b"), key("turn-1")));
+        assert!(claim_turn(
+            &settled,
+            BackendId::TRAECLI,
+            Some("thread-a"),
+            key("turn-1").as_deref()
+        ));
+        assert!(!claim_turn(
+            &settled,
+            BackendId::TRAECLI,
+            Some("thread-a"),
+            key("turn-1").as_deref()
+        ));
+        assert!(claim_turn(
+            &settled,
+            BackendId::CODEX,
+            Some("thread-a"),
+            key("turn-1").as_deref()
+        ));
+        assert!(claim_turn(
+            &settled,
+            BackendId::TRAECLI,
+            Some("thread-a"),
+            key("turn-2").as_deref()
+        ));
+        assert!(claim_turn(
+            &settled,
+            BackendId::TRAECLI,
+            Some("thread-b"),
+            key("turn-1").as_deref()
+        ));
     }
 
     #[test]
@@ -284,7 +319,15 @@ mod tests {
                     r#"{"type":"turn.completed","turn_id":"stable","usage":{"input_tokens":10}}"#,
                 ))
                 .unwrap();
-            assert_eq!(claim_turn(&settled, Some("thread"), turn_id), expected);
+            assert_eq!(
+                claim_turn(
+                    &settled,
+                    BackendId::TRAECLI,
+                    Some("thread"),
+                    turn_id.as_deref()
+                ),
+                expected
+            );
         }
     }
 
@@ -306,7 +349,12 @@ mod tests {
             invocation.observe(&started);
             invocation.observe(&item);
             let (model, tokens, turn_id) = invocation.observe(&completed).unwrap();
-            assert!(claim_turn(&settled, Some("same-thread"), turn_id));
+            assert!(claim_turn(
+                &settled,
+                BackendId::TRAECLI,
+                Some("same-thread"),
+                turn_id.as_deref()
+            ));
             kernel.llm_account_reported(pid, model.unwrap_or("worker").to_owned(), tokens);
         }
         let rows = kernel.llm_usage_drain_since(0);

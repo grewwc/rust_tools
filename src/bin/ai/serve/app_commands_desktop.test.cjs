@@ -17,13 +17,22 @@ const commands = [
   { name: "archive", usage: "[<id>|current|last]", description: "Archive a session" },
   { name: "skills", usage: "[name]...", description: "Select skills" },
   { name: "agent", usage: "[name]", description: "Select agent" },
-  { name: "use", usage: "[backend] [model]", description: "Select backend" },
-  { name: "proxy", usage: "[off | traecli <model>]", description: "Enter or exit direct TraeCLI mode" },
+  { name: "use", usage: "[traecli|kernel|codex] [model|--model <id>]", description: "Select backend" },
+  { name: "subagent", usage: "[traecli|kernel|codex] [model|--model <id>]", description: "Select a subagent backend" },
+  { name: "proxy", usage: "[off|traecli|codex] [model]", description: "Enter or exit direct proxy mode" },
   { name: "cd", usage: "[dir]", description: "Change directory" },
   { name: "git", usage: "[commit|checkout|branch|help]", description: "Git checkpoints" },
   { name: "help", usage: "[commands|shortcuts]", description: "Help" },
   { name: "proc", usage: "[list|kill <id>]", description: "Processes" },
   { name: "task", usage: "[N] <goal> | status", description: "Tasks" },
+];
+const backendCatalog = [
+  { id: "kernel", label: "Kernel", supports_model_pick: true },
+  { id: "traecli", label: "TraeCLI", supports_model_pick: true, supports_worker_model: true,
+    supports_proxy: true, model_discovery: true },
+  { id: "codex", label: "codex", supports_model_pick: true, supports_worker_model: true,
+    supports_proxy: true, model_discovery: true },
+  { id: "other", label: "Other" },
 ];
 function node(tag = "div") {
   const handlers = new Map();
@@ -99,12 +108,14 @@ function harness({ width = 701, catalog = commands, media = "known", respond, pl
     store: { base: "http://server-one", token: "" },
     skillCatalog: skills, skillLoadRequest: null, skillLoadEpoch: 0,
     lastItems: [{ id: "s-one" }, { id: "s-two" }],
-    TEAM_FIELDS: { backend: { kernel: "teamkernel", traecli: "teamtraecli" } },
-    workerModels: null, workerModelsBase: "", workerModelsState: "idle",
+    teamDraft: null, syncTeamTrigger() {},
     api: async (url, opts) => {
       calls.push([url, opts]);
       const body = url === "/commands" ? catalog : respond ? await respond(url) :
-        url === "/skills" ? skills : url === "/plugins" ? { plugins } : url === "/subagent-models" ? { models: ["worker-one", "worker-two"] } : { candidates: ["src/", "scripts/"] };
+        url === "/skills" ? skills : url === "/plugins" ? { plugins } :
+        url === "/subagent-models?backend=traecli" ? { models: ["worker-one", "worker-two"] } :
+        url === "/subagent-models?backend=codex" ? { models: [{ id: "codex-model", label: "Display name" }] } :
+        { candidates: ["src/", "scripts/"] };
       return { json: async () => body };
     },
     setPromptValue(value) { if (context.promptComposing) return false; effects.push(["value", value]); prompt.value = value; return true; },
@@ -129,7 +140,9 @@ function harness({ width = 701, catalog = commands, media = "known", respond, pl
   vm.runInContext(between("let modelSheetReturnFocus", "// Skills are pending next-turn choices"), context);
   vm.runInContext(between("function skillCharBoundary(", "function rankSkillMatches("), context);
   vm.runInContext(between("function loadSkills()", "// Slash-command completion."), context);
+  vm.runInContext(between("// BEGIN subagent backend catalog", "// END subagent backend catalog"), context);
   vm.runInContext(between("// Slash-command completion.", "async function loadInfo()"), context);
+  context.hydrateSubagentBackends(backendCatalog);
   if (typeof context.wireDesktopCommandCompletion === "function") context.wireDesktopCommandCompletion();
   vm.runInContext(between("function insertPromptText(", "// --- native phone actions"), context);
   vm.runInContext(between("const IMAGE_EXTENSION_MIMES =", "function renderComposerAttachments("), context);
@@ -348,27 +361,86 @@ test("use completes registered backends and remote worker models", async () => {
   h.type("/use traecli worker-"); await settle(); h.key("Tab");
   assert.equal(h.prompt.value, "/use traecli worker-one ");
   h.key("Tab"); assert.equal(h.prompt.value, "/use traecli worker-two ");
-  assert.equal(h.calls.filter(([url]) => url === "/subagent-models").length, 1);
+  assert.equal(h.calls.filter(([url]) => url === "/subagent-models?backend=traecli").length, 1);
 });
-test("desktop and mobile proxy menus complete off, TraeCLI, and its remote models", async () => {
+test("desktop and mobile proxy menus complete off and supported backends with their own models", async () => {
   for (const width of [701, 390]) {
     const h = await ready({ width });
     h.type("/prox");
     h.elements.cmdoptions.children[0].onclick();
     assert.equal(h.prompt.value, "/proxy ");
     h.type("/proxy ");
-    assert.deepEqual(candidates(h), ["off", "traecli"]);
+    assert.deepEqual(candidates(h), ["off", "traecli", "codex"]);
     h.elements.cmdoptions.children[1].onclick();
     assert.equal(h.prompt.value, "/proxy traecli ");
     h.type("/proxy traecli worker-t"); await settle();
     assert.deepEqual(candidates(h), ["worker-two"]);
     h.elements.cmdoptions.children[0].onclick();
     assert.equal(h.prompt.value, "/proxy traecli worker-two ");
-    assert.equal(h.calls.filter(([url]) => url === "/subagent-models").length, 1);
+    assert.equal(h.calls.filter(([url]) => url === "/subagent-models?backend=traecli").length, 1);
+    h.type("/proxy codex ");
+    await settle();
+    assert.deepEqual(candidates(h), ["codex-model"]);
+    assert.deepEqual(values(h), ["codex-model"]);
+    h.elements.cmdoptions.children[0].onclick();
+    assert.equal(h.prompt.value, "/proxy codex codex-model ");
+    assert.equal(h.calls.filter(([url]) => url === "/subagent-models?backend=codex").length, 1);
     h.type(":proxy o");
     h.elements.cmdoptions.children[0].onclick();
     assert.equal(h.prompt.value, ":proxy off ");
   }
+});
+for (const width of [390, 701]) test(`${width}px backend commands offer models by capability`, async () => {
+  const h = await ready({ width });
+  h.type("/use cod");
+  assert.deepEqual(candidates(h), ["codex"]);
+  h.key("Tab");
+  assert.equal(h.prompt.value, "/use codex ");
+  h.type("/use codex "); await settle();
+  assert.deepEqual(candidates(h), ["codex-model"]);
+  h.type("/use codex --");
+  assert.deepEqual(candidates(h), ["--model"]);
+  h.type("/use codex --model "); await settle();
+  h.key("Tab");
+  assert.equal(h.prompt.value, "/use codex --model codex-model ");
+  h.type("/subagent codex --");
+  assert.deepEqual(candidates(h), ["--model"]);
+  h.type("/subagent codex --model "); await settle();
+  h.key("Tab");
+  assert.equal(h.prompt.value, "/subagent codex --model codex-model ");
+  h.type("/subagent kernel --");
+  assert.deepEqual(candidates(h), ["--model"]);
+  h.type("/subagent kernel model-");
+  assert.deepEqual(candidates(h), ["model-one", "model-two"]);
+  h.type("/subagent other --");
+  assert.deepEqual(candidates(h), []);
+  h.type("/proxy other ");
+  assert.deepEqual(candidates(h), []);
+  assert.equal(h.calls.filter(([url]) => url.startsWith("/subagent-models")).length, 3);
+  assert.ok(h.calls.filter(([url]) => url.startsWith("/subagent-models")).every(([url]) => url.endsWith("backend=codex")));
+});
+for (const width of [390, 701]) test(`${width}px subagent model-only completion tracks the confirmed backend`, async () => {
+  let resolveCodex;
+  const h = await ready({ width, respond: (url) => url.endsWith("backend=codex")
+    ? new Promise((resolve) => { resolveCodex = resolve; })
+    : { models: ["traecli-model"] } });
+  vm.runInContext(between("function confirmTeamChoice(", "function teamConfigPayload("), h.context);
+  const state = { confirmed: null };
+  h.context.teamPickState = () => state;
+  const confirm = (backend) => h.context.confirmTeamChoice(state, { subagent_backend: backend }, { mode: "normal" });
+  confirm("codex");
+  h.type(":subagent --model ");
+  assert.ok(resolveCodex, "request the confirmed session backend");
+  confirm("traecli");
+  await settle();
+  resolveCodex({ models: ["codex-model"] });
+  await settle();
+  assert.deepEqual(candidates(h), ["traecli-model"]);
+  h.key("Tab");
+  assert.equal(h.prompt.value, ":subagent --model traecli-model ");
+  assert.deepEqual(h.calls.filter(([url]) => url.startsWith("/subagent-models")).map(([url]) => url), [
+    "/subagent-models?backend=codex", "/subagent-models?backend=traecli",
+  ]);
 });
 test("use traecli model parameters fuzzy-match a middle substring", async () => {
   const h = await ready({ respond: () => ({ models: ["beam-free-opencode", "model-two"] }) });
@@ -376,9 +448,34 @@ test("use traecli model parameters fuzzy-match a middle substring", async () => 
   assert.deepEqual(values(h), ["beam-free-opencode"]);
   h.key("Tab"); assert.equal(h.prompt.value, "/use traecli beam-free-opencode ");
 });
+for (const width of [390, 701]) test(`${width}px successive Codex queries share model discovery`, async () => {
+  let resolveModels, requests = 0;
+  const h = await ready({ width, respond: () => {
+    if (++requests > 1) return { models: [] };
+    return new Promise((resolve) => { resolveModels = resolve; });
+  } });
+  h.type("/use codex ");
+  h.type("/use codex worker-t");
+  resolveModels({ models: ["worker-one", "worker-two"] });
+  await settle();
+  assert.deepEqual(candidates(h), ["worker-two"]);
+  assert.equal(requests, 1);
+});
+test("a legacy /use catalog offers positional models", async () => {
+  const catalog = [{ name: "use", usage: "[backend] [model]" }];
+  const h = await ready({ catalog, respond: () => ({ models: ["worker-model"] }) });
+  h.type("/use traecli --");
+  assert.equal(values(h).includes("--model"), false);
+  h.type("/use traecli worker"); await settle();
+  assert.deepEqual(values(h), ["worker-model"]);
+});
 test("subagent traecli model parameters fuzzy-match a middle substring", async () => {
   const catalog = [{ name: "subagent", usage: "[backend] [model]", description: "Set the subagent backend and model" }];
   const h = await ready({ catalog, respond: () => ({ models: ["beam-free-opencode", "model-two"] }) });
+  h.type("/subagent --");
+  assert.deepEqual(candidates(h), []);
+  h.type("/subagent traecli --");
+  assert.deepEqual(candidates(h), []);
   h.type("/subagent traecli fre"); await settle();
   assert.deepEqual(values(h), ["beam-free-opencode"]);
   h.key("Tab"); assert.equal(h.prompt.value, "/subagent traecli beam-free-opencode ");

@@ -82,14 +82,20 @@ fn db_path() -> PathBuf {
 
 /// Open and initialize the database connection.
 fn open_store() -> Result<Connection, String> {
-    let path = db_path();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create token_usage db parent dir failed: {e}"))?;
-    }
-    let conn = Connection::open(&path)
-        .map_err(|e| format!("open token_usage db at {}: {e}", path.display()))?;
-    conn.busy_timeout(Duration::from_millis(200)).map_err(|e| e.to_string())?;
+    let conn = if cfg!(test) {
+        // Keep test usage available across calls and settlement threads.
+        Connection::open_in_memory().map_err(|e| format!("open in-memory token_usage db: {e}"))?
+    } else {
+        let path = db_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create token_usage db parent dir failed: {e}"))?;
+        }
+        Connection::open(&path)
+            .map_err(|e| format!("open token_usage db at {}: {e}", path.display()))?
+    };
+    conn.busy_timeout(Duration::from_millis(200))
+        .map_err(|e| e.to_string())?;
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
     let _ = conn.pragma_update(None, "synchronous", "NORMAL");
     init_store_schema(&conn)?;
@@ -510,6 +516,12 @@ pub(crate) fn format_cost(micros: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_usage_test_store_is_in_memory() {
+        let store = lock_store().expect("test usage store should initialize");
+        assert_eq!(store.as_ref().unwrap().path(), Some(""));
+    }
 
     #[test]
     fn token_usage_migration_retries_after_a_write_lock() {

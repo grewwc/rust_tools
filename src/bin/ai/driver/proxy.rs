@@ -14,8 +14,8 @@ use crate::ai::{
     stream::side_note_input::{SideNoteInputGuard, side_note_input_enabled},
     tools::storage::file_store::app_configured_write_roots,
     tools::task_tools::{
-        BackendId, ExecutionIdentity, ModelContext, ProxyOutputMode, TRAECLI_HOST_SANDBOX,
-        run_traecli_proxy_turn,
+        BackendId, ExecutionIdentity, HOST_SANDBOX, ModelContext, ProxyLaunch, ProxyOutputMode,
+        WorkerModelInput, backends::backend_registry, run_proxy_turn,
     },
     types::{App, clear_stream_cancel, take_stream_cancelled},
 };
@@ -28,8 +28,6 @@ use super::{
     signal::ForegroundTurnGuard,
 };
 
-const BACKEND_GUIDANCE: &str =
-    "[proxy] Select a TraeCLI subagent or enter /proxy traecli <model> for a direct connection.";
 pub(super) const COMMANDS: [&str; 2] = ["/proxy", ":proxy"];
 
 pub(in crate::ai) struct ProxyMode {
@@ -82,17 +80,21 @@ fn resolve_identity(app: &App, target: &SessionProxyTarget) -> Option<ExecutionI
     let backend = target
         .backend(app.session_default_subagent_backend)?
         .resolve();
-    let (backend_model, session_worker_model) = match target {
-        SessionProxyTarget::Subagent => (None, app.session_default_subagent_model.as_deref()),
-        SessionProxyTarget::Global { model, .. } => (Some(model.as_str()), None),
+    let model = target.worker_model(app.worker_model(backend.descriptor().id));
+    let worker_model = if target.is_legacy() {
+        WorkerModelInput::Select {
+            explicit: model,
+            session: None,
+        }
+    } else {
+        WorkerModelInput::Resolved(model)
     };
     // Explicit proxy picks use the main session's effective effort for its
     // current model: the CLI/session override, then the agent and registry defaults.
     let effort = resolve_reasoning_effort(app, &app.current_model);
     Some(backend.attribution(&ModelContext {
         kernel_model: &app.current_model,
-        backend_model,
-        session_worker_model,
+        worker_model,
         kernel_reasoning_effort: None,
         backend_reasoning_effort: effort.as_ref().map(|effort| effort.as_str()),
         selection_explanation: "",
@@ -150,106 +152,147 @@ fn restore_serve_mode(app: &mut App) -> io::Result<()> {
         return Ok(());
     };
     let cwd = runtime_ctx::effective_cwd()?;
-    if proxy.cwd != cwd
-        || proxy
-            .target
-            .backend(app.session_default_subagent_backend)
-            .is_none()
-    {
+    let Some(backend) = proxy.active_backend(&cwd, app.session_default_subagent_backend) else {
         store.write_session_serve_proxy(&app.session_id, None)?;
         notice("[proxy] Exited proxy mode after the directory or subagent backend changed.");
         return Ok(());
-    }
-    // Resume uses the thread's recorded sandbox. Legacy rows have no policy marker.
-    if proxy.thread_id.is_some() && proxy.thread_sandbox.as_deref() != Some(TRAECLI_HOST_SANDBOX) {
+    };
+    let thread = proxy.thread_backend_binding().map(|(_, id)| id);
+    if proxy.thread_id.is_some() && thread.is_none() {
         proxy.thread_id = None;
         proxy.thread_sandbox = None;
         store.write_session_serve_proxy(&app.session_id, Some(&proxy))?;
-        notice(
-            "[proxy] The sandbox policy changed. The next relayed message starts a new TraeCLI thread.",
-        );
+        notice(&format!(
+            "[proxy] The saved thread is incompatible. The next relayed message starts a new {} thread.",
+            backend.resolve().descriptor().text.display_name
+        ));
     }
     app.proxy_mode = Some(ProxyMode {
         target: proxy.target,
-        thread: proxy.thread_id.map(|id| ProxyThread {
+        thread: thread.map(|id| ProxyThread {
             id,
-            cwd,
-            session_id: app.session_id.clone(),
+            cwd: proxy.cwd,
+            session_id: proxy.session_id,
         }),
     });
     Ok(())
 }
 
-fn save_mode(app: &App, mode: Option<&ProxyMode>, serve_child: bool) -> io::Result<()> {
-    if !serve_child {
-        return Ok(());
-    }
-    let proxy = match mode {
-        Some(mode) => Some(SessionServeProxy {
-            session_id: app.session_id.clone(),
-            cwd: runtime_ctx::effective_cwd()?,
-            thread_id: mode.thread.as_ref().map(|thread| thread.id.clone()),
-            thread_sandbox: mode
-                .thread
-                .as_ref()
-                .map(|_| TRAECLI_HOST_SANDBOX.to_owned()),
-            target: mode.target.clone(),
-        }),
-        None => None,
-    };
-    SessionStore::new(&app.config.history_file)
-        .write_session_serve_proxy(&app.session_id, proxy.as_ref())
-}
-
 #[derive(Debug, PartialEq, Eq)]
-enum ProxyCommand {
-    Enter(SessionProxyTarget),
+enum ProxyCommand<'a> {
+    Enter {
+        backend: Option<BackendId>,
+        model: Option<&'a str>,
+    },
     Off,
 }
 
-fn parse_command(input: &str) -> Option<Result<ProxyCommand, String>> {
+pub(in crate::ai) fn proxy_usage() -> String {
+    let backends = backend_registry()
+        .descriptors()
+        .filter(|descriptor| descriptor.supports_proxy)
+        .map(|descriptor| descriptor.id.as_str())
+        .collect::<Vec<_>>()
+        .join("|");
+    format!("[off|{backends}] [model]")
+}
+
+fn unsupported_backend(backend: &str) -> String {
+    format!(
+        "Unsupported proxy backend '{backend}'. Usage: /proxy {}",
+        proxy_usage()
+    )
+}
+
+fn parse_command(input: &str) -> Option<Result<ProxyCommand<'_>, String>> {
     let mut words = input.split_whitespace();
     if !is_command_word(words.next()?) {
         return None;
     }
-    let traecli = BackendId::TRAECLI.as_str();
     Some(match (words.next(), words.next(), words.next()) {
-        (None, None, None) => Ok(ProxyCommand::Enter(SessionProxyTarget::Subagent)),
+        (None, None, None) => Ok(ProxyCommand::Enter {
+            backend: None,
+            model: None,
+        }),
         (Some("off"), None, None) => Ok(ProxyCommand::Off),
         (Some("off"), _, _) => Err("/proxy off takes no arguments.".to_string()),
-        (Some(backend), _, _) if backend != traecli => Err(format!(
-            "Unsupported proxy backend '{backend}'. Use 'traecli'."
-        )),
-        (Some(_), None, None) => Err("Expected a model after /proxy traecli.".to_string()),
-        (Some(backend), Some(model), None) => Ok(ProxyCommand::Enter(SessionProxyTarget::Global {
-            backend: backend.to_string(),
-            model: model.to_string(),
-        })),
-        _ => Err("Expected /proxy, /proxy off, or /proxy traecli <model>.".to_string()),
+        (Some(word), model, None) => match backend_registry().canonical_id(word) {
+            Some(backend) if backend.resolve().descriptor().supports_proxy => {
+                Ok(ProxyCommand::Enter {
+                    backend: Some(backend),
+                    model,
+                })
+            }
+            _ => Err(unsupported_backend(word)),
+        },
+        _ => Err(format!("Expected /proxy {}.", proxy_usage())),
     })
 }
 
-fn enter_mode(app: &mut App, target: SessionProxyTarget, serve_child: bool) -> io::Result<()> {
+fn enter_mode(
+    app: &mut App,
+    backend: Option<BackendId>,
+    model: Option<&str>,
+    serve_child: bool,
+) -> io::Result<()> {
+    if app.proxy_mode.is_some() && backend.is_none() && model.is_none() {
+        notice("[proxy] Already active. Use /proxy off to exit.");
+        return Ok(());
+    }
+    let inherit_session_backend = backend.is_none();
+    let backend = backend.unwrap_or(app.session_default_subagent_backend);
+    let implementation = backend.resolve();
+    if !implementation.descriptor().supports_proxy {
+        return report_error(format!("[proxy] {}", unsupported_backend(backend.as_str())));
+    }
+    let session = if inherit_session_backend {
+        app.worker_model(backend)
+    } else {
+        None
+    };
+    let model = implementation
+        .attribution(&ModelContext {
+            kernel_model: "",
+            worker_model: WorkerModelInput::Select {
+                explicit: model,
+                session,
+            },
+            kernel_reasoning_effort: None,
+            backend_reasoning_effort: None,
+            selection_explanation: "",
+        })
+        .worker_model_override;
+    let target = SessionProxyTarget::Selected {
+        backend: backend.as_str().to_owned(),
+        model,
+        inherit_session_backend,
+    };
     if app
         .proxy_mode
         .as_ref()
-        .is_some_and(|mode| target == SessionProxyTarget::Subagent || mode.target == target)
+        .is_some_and(|mode| mode.target == target)
     {
         notice("[proxy] Already active. Use /proxy off to exit.");
         return Ok(());
     }
-    let Some(identity) = resolve_identity(app, &target) else {
-        notice(BACKEND_GUIDANCE);
-        return Ok(());
-    };
-    let mode = ProxyMode {
+    let proxy = SessionServeProxy {
+        session_id: app.session_id.clone(),
+        cwd: runtime_ctx::effective_cwd()?,
+        thread_id: None,
+        thread_sandbox: None,
         target,
-        thread: None,
     };
-    if let Err(error) = save_mode(app, Some(&mode), serve_child) {
+    if serve_child
+        && let Err(error) = SessionStore::new(&app.config.history_file)
+            .write_session_serve_proxy(&app.session_id, Some(&proxy))
+    {
         return report_error(format!("[proxy] Could not save proxy mode ({error})."));
     }
-    app.proxy_mode = Some(mode);
+    app.proxy_mode = Some(ProxyMode {
+        target: proxy.target,
+        thread: None,
+    });
+    let identity = identity(app).expect("selection resolved a supported backend");
     let effort = identity.reasoning_effort.as_deref().unwrap_or("default");
     let attachments = if serve_child {
         " Image and file references are relayed as text."
@@ -257,9 +300,9 @@ fn enter_mode(app: &mut App, target: SessionProxyTarget, serve_child: bool) -> i
         ""
     };
     notice(&format!(
-        "[proxy] {} model {} with reasoning effort {effort}. Text outside recognized REPL commands goes to TraeCLI.{attachments} Use /proxy off to exit.",
-        identity.backend.as_str(),
+        "[proxy] {backend} model {} with reasoning effort {effort}. Text outside recognized REPL commands goes to {backend}.{attachments} Use /proxy off to exit.",
         identity.model,
+        backend = identity.backend.as_str(),
     ));
     Ok(())
 }
@@ -274,18 +317,21 @@ pub(super) fn try_handle_command(app: &mut App, input: &str) -> io::Result<bool>
         return Ok(true);
     }
     match command {
-        Ok(ProxyCommand::Enter(target)) => enter_mode(app, target, serve_child)?,
+        Ok(ProxyCommand::Enter { backend, model }) => enter_mode(app, backend, model, serve_child)?,
         Ok(ProxyCommand::Off) => {
             if app.proxy_mode.is_none() {
                 notice("[proxy] Proxy mode is already off.");
-            } else if let Err(error) = save_mode(app, None, serve_child) {
+            } else if serve_child
+                && let Err(error) = SessionStore::new(&app.config.history_file)
+                    .write_session_serve_proxy(&app.session_id, None)
+            {
                 report_error(format!("[proxy] Could not clear proxy mode ({error})."))?;
             } else {
                 app.proxy_mode = None;
                 notice("[proxy] Exited proxy mode.");
             }
         }
-        Err(error) => notice(&format!("[proxy] {error}")),
+        Err(error) => report_error(format!("[proxy] {error}"))?,
     }
     Ok(true)
 }
@@ -300,7 +346,7 @@ pub(super) async fn submit(app: &mut App, prompt: &str) -> io::Result<()> {
 
 async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::Result<()> {
     let Some(identity) = identity(app) else {
-        notice(BACKEND_GUIDANCE);
+        notice(&format!("[proxy] Usage: /proxy {}", proxy_usage()));
         return Ok(());
     };
     let cwd = match runtime_ctx::effective_cwd() {
@@ -319,9 +365,12 @@ async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::R
         .as_ref()
         .is_some_and(|thread| thread.cwd != cwd || thread.session_id != app.session_id)
     {
-        // A resumed TraeCLI thread keeps its original workspace.
+        // A resumed thread keeps its original workspace.
         mode.thread = None;
-        notice("[proxy] Starting a new TraeCLI session for the current session and directory.");
+        notice(&format!(
+            "[proxy] Starting a new {} thread for the current session and directory.",
+            identity.backend.as_str()
+        ));
     }
     clear_stream_cancel(app);
     input::ensure_stdout_blocking();
@@ -352,7 +401,7 @@ async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::R
     let account = LlmUsageAccount::new(
         app.os.clone(),
         app.os.lock().unwrap().begin_foreground(
-            "traecli proxy".to_string(),
+            format!("{} proxy", identity.backend.as_str()),
             String::new(),
             10,
             usize::MAX,
@@ -390,6 +439,9 @@ async fn relay_submission(
     account: &LlmUsageAccount,
 ) -> io::Result<bool> {
     let serve_child = input_message_id.is_some();
+    let backend = identity.backend;
+    let name = backend.resolve().descriptor().text.display_name;
+    let store = SessionStore::new(&app.config.history_file);
     let mut session = app
         .proxy_mode
         .as_ref()
@@ -397,7 +449,6 @@ async fn relay_submission(
         .map(|thread| thread.id.clone());
     let cancel = app.cancel_stream.clone();
     let writable_roots = app_configured_write_roots(cwd, app);
-    let mut thread_changed = false;
     let mut pending: Option<PendingSideNotes> = None;
     loop {
         let follow_up = pending.is_some();
@@ -411,11 +462,13 @@ async fn relay_submission(
         } else {
             input_message_id.map_or(ProxyOutputMode::Terminal, ProxyOutputMode::Streaming)
         };
-        let outcome = run_traecli_proxy_turn(
-            cwd,
-            &writable_roots,
-            session.as_deref(),
-            identity,
+        let outcome = run_proxy_turn(
+            ProxyLaunch {
+                cwd,
+                writable_roots: &writable_roots,
+                session_id: session.as_deref(),
+                identity,
+            },
             text,
             cancel.clone(),
             account.clone(),
@@ -427,16 +480,30 @@ async fn relay_submission(
             .is_ok_and(|outcome| outcome.resume_rejected)
         {
             if follow_up {
-                report_error(
-                    "[proxy] Could not resume the TraeCLI thread for a side note.".into(),
-                )?;
+                report_error(format!(
+                    "[proxy] Could not resume the {name} thread for a side note."
+                ))?;
                 return Ok(false);
             }
             session = None;
-            app.proxy_mode.as_mut().expect("proxy is active").thread = None;
-            thread_changed = true;
+            let mode = app.proxy_mode.as_mut().expect("proxy is active");
+            mode.thread = None;
+            if serve_child {
+                store.write_session_serve_proxy(
+                    &app.session_id,
+                    Some(&SessionServeProxy {
+                        session_id: app.session_id.clone(),
+                        cwd: cwd.to_path_buf(),
+                        thread_id: None,
+                        thread_sandbox: None,
+                        target: mode.target.clone(),
+                    }),
+                )?;
+            }
             if !cancel.load(Ordering::Acquire) {
-                notice("[proxy] The TraeCLI session could not be resumed. Starting a new session.");
+                notice(&format!(
+                    "[proxy] The {name} session could not be resumed. Starting a new session."
+                ));
                 continue;
             }
         }
@@ -452,29 +519,46 @@ async fn relay_submission(
                     &outcome.activity,
                 )?;
             }
-            if let Some(id) = &outcome.session_id {
+            if let Some(id) = &outcome.session_id
+                && session.as_ref() != Some(id)
+                && outcome.thread_confirmed
+            {
+                let mode = app.proxy_mode.as_mut().expect("proxy is active");
+                let target = SessionProxyTarget::Selected {
+                    backend: backend.as_str().to_owned(),
+                    model: identity.worker_model_override.clone(),
+                    inherit_session_backend: mode.target.follows_session_backend(),
+                };
+                if serve_child {
+                    let saved = SessionServeProxy {
+                        session_id: app.session_id.clone(),
+                        cwd: cwd.to_path_buf(),
+                        thread_id: Some(format!("{}:{id}", backend.as_str())),
+                        thread_sandbox: Some(HOST_SANDBOX.to_owned()),
+                        target: target.clone(),
+                    };
+                    if let Err(error) =
+                        store.write_session_serve_proxy(&app.session_id, Some(&saved))
+                    {
+                        report_error(format!(
+                            "[proxy] Could not save the {name} thread ({error})."
+                        ))?;
+                        return Ok(false);
+                    }
+                }
                 session = Some(id.clone());
-                app.proxy_mode.as_mut().expect("proxy is active").thread = Some(ProxyThread {
+                mode.target = target;
+                mode.thread = Some(ProxyThread {
                     id: id.clone(),
                     cwd: cwd.to_path_buf(),
                     session_id: app.session_id.clone(),
                 });
-                thread_changed = true;
             }
-        }
-        if thread_changed {
-            if let Err(error) = save_mode(app, app.proxy_mode.as_ref(), serve_child) {
-                report_error(format!(
-                    "[proxy] Could not save the TraeCLI thread ({error})."
-                ))?;
-                return Ok(false);
-            }
-            thread_changed = false;
         }
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(error) => {
-                report_error(format!("[proxy] TraeCLI execution failed ({error})."))?;
+                report_error(format!("[proxy] {name} execution failed ({error})."))?;
                 return Ok(false);
             }
         };
@@ -489,7 +573,7 @@ async fn relay_submission(
         }
         if !outcome.turn_started {
             if follow_up {
-                report_error("[proxy] TraeCLI did not start the side-note turn.".into())?;
+                report_error(format!("[proxy] {name} did not start the side-note turn."))?;
             }
             return Ok(!follow_up);
         }
@@ -576,24 +660,41 @@ mod tests {
     fn proxy_command_parses_both_entry_forms_and_rejects_invalid_arguments() {
         assert_eq!(
             parse_command("/proxy"),
-            Some(Ok(ProxyCommand::Enter(SessionProxyTarget::Subagent)))
+            Some(Ok(ProxyCommand::Enter {
+                backend: None,
+                model: None
+            }))
         );
         assert_eq!(parse_command(":proxy off"), Some(Ok(ProxyCommand::Off)));
         assert_eq!(
+            parse_command("/proxy codex"),
+            Some(Ok(ProxyCommand::Enter {
+                backend: Some(BackendId::CODEX),
+                model: None,
+            }))
+        );
+        assert_eq!(
             parse_command(":proxy traecli explicit-model"),
-            Some(Ok(ProxyCommand::Enter(SessionProxyTarget::Global {
-                backend: "traecli".to_string(),
-                model: "explicit-model".to_string(),
-            })))
+            Some(Ok(ProxyCommand::Enter {
+                backend: Some(BackendId::TRAECLI),
+                model: Some("explicit-model"),
+            }))
         );
         assert!(parse_command("/proxy-other").is_none());
         for (line, error) in [
+            (
+                "/proxy 12131cdd-3911-44e0-9bef-578000000013",
+                "Unsupported proxy backend",
+            ),
+            (
+                "/proxy codex:12131cdd-3911-44e0-9bef-578000000013",
+                "Unsupported proxy backend",
+            ),
             ("/proxy kernel model", "Unsupported proxy backend 'kernel'"),
             (
                 "/proxy unknown model",
                 "Unsupported proxy backend 'unknown'",
             ),
-            ("/proxy traecli", "Expected a model"),
             ("/proxy traecli model extra", "Expected /proxy"),
             ("/proxy off extra", "takes no arguments"),
         ] {
@@ -605,28 +706,63 @@ mod tests {
     }
 
     #[test]
+    fn codex_proxy_frozen_cli_default_omits_the_model_argument() {
+        let mut app = super::super::tests::test_app("build");
+        app.session_default_subagent_worker_models
+            .insert("codex".into(), "new-worker-model".into());
+        let identity = resolve_identity(
+            &app,
+            &SessionProxyTarget::Selected {
+                backend: "codex".into(),
+                model: None,
+                inherit_session_backend: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            identity.model,
+            crate::ai::tools::task_tools::CLI_DEFAULT_MODEL_LABEL
+        );
+        let cwd = runtime_ctx::effective_cwd().unwrap();
+        let command = BackendId::CODEX
+            .resolve()
+            .proxy_command(&ProxyLaunch {
+                cwd: &cwd,
+                writable_roots: &[],
+                session_id: None,
+                identity: &identity,
+            })
+            .unwrap();
+        assert!(
+            command
+                .get_args()
+                .all(|arg| !arg.to_string_lossy().starts_with("--model"))
+        );
+    }
+
+    #[test]
     fn explicit_proxy_uses_main_effort_and_bypasses_native_input() {
         let mut app = super::super::tests::test_app("build");
         app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-        assert!(app.session_default_subagent_model.is_none());
-        enter_mode(&mut app, SessionProxyTarget::Subagent, false).unwrap();
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
+        enter_mode(&mut app, None, None, false).unwrap();
         assert!(app.proxy_mode.is_none());
 
-        let ProxyCommand::Enter(target) = parse_command("/proxy traecli explicit-model")
+        let ProxyCommand::Enter { backend, model } = parse_command("/proxy traecli explicit-model")
             .unwrap()
             .unwrap()
         else {
             panic!("expected explicit proxy target");
         };
-        enter_mode(&mut app, target, false).unwrap();
+        enter_mode(&mut app, backend, model, false).unwrap();
         exit_if_backend_changed(&mut app);
         let identity = identity(&app).unwrap();
         assert_eq!(identity.backend, BackendId::TRAECLI);
         assert_eq!(identity.model, "explicit-model");
         assert_eq!(identity.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(app.session_default_subagent_backend, BackendId::KERNEL);
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(app.worker_model(BackendId::TRAECLI).is_none());
 
         app.session_default_skills = vec!["agent-team".to_string()];
         let prompt = "  Send this verbatim @skills:review @reply:m1\n[[image:example.png]] \n";
@@ -656,24 +792,29 @@ mod tests {
 
         let mut first = make_app();
         first.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
-        let target = SessionProxyTarget::Global {
-            backend: "traecli".to_string(),
-            model: "explicit-model".to_string(),
-        };
-        enter_mode(&mut first, target.clone(), true).unwrap();
-        first.proxy_mode.as_mut().unwrap().thread = Some(ProxyThread {
-            id: "thread-id".to_string(),
-            cwd: runtime_ctx::effective_cwd().unwrap(),
-            session_id: session_id.to_string(),
-        });
-        save_mode(&first, first.proxy_mode.as_ref(), true).unwrap();
-        let stored = store.read_session_serve_proxy(session_id).unwrap().unwrap();
-        assert_eq!(stored.target, target);
-        assert_eq!(stored.thread_id.as_deref(), Some("thread-id"));
+        enter_mode(
+            &mut first,
+            Some(BackendId::TRAECLI),
+            Some("explicit-model"),
+            true,
+        )
+        .unwrap();
+        let mut saved = store.read_session_serve_proxy(session_id).unwrap().unwrap();
+        saved.thread_id = Some("traecli:thread-id".to_owned());
+        saved.thread_sandbox = Some(HOST_SANDBOX.to_owned());
+        store
+            .write_session_serve_proxy(session_id, Some(&saved))
+            .unwrap();
+        assert_eq!(
+            store.read_session_serve_proxy(session_id).unwrap().unwrap(),
+            saved
+        );
 
         let config = SessionServeConfig {
             reasoning_effort: Some("medium".to_string()),
-            subagent_model: Some("subagent-model".to_string()),
+            subagent_worker_models: [("traecli".to_string(), "subagent-model".to_string())]
+                .into_iter()
+                .collect(),
             ..Default::default()
         };
         store
@@ -697,15 +838,7 @@ mod tests {
         app.session_id = "queued-proxy".into();
         let store = SessionStore::new(&app.config.history_file);
         app.session_history_file = store.session_history_file(&app.session_id);
-        enter_mode(
-            &mut app,
-            SessionProxyTarget::Global {
-                backend: "traecli".into(),
-                model: "fixture".into(),
-            },
-            true,
-        )
-        .unwrap();
+        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture"), true).unwrap();
         app.proxy_mode = None;
         super::super::side_note::push_side_note(
             &app.session_history_file,
@@ -750,7 +883,9 @@ mod tests {
             take_pending_serve_prompt(&mut app).unwrap().as_deref(),
             Some("/proxy off")
         );
-        save_mode(&app, None, true).unwrap();
+        store
+            .write_session_serve_proxy(&app.session_id, None)
+            .unwrap();
         app.proxy_mode = None;
         app.cli.args.push("native follow-up".into());
         assert!(!may_handle_serve_prompt(&app).unwrap());
@@ -776,15 +911,21 @@ mod tests {
 
         struct FakeProxyExec {
             root: PathBuf,
+            backend: BackendId,
+            binary_env: &'static str,
             previous_binary: Option<OsString>,
         }
 
         impl FakeProxyExec {
             fn new(fail_round: &str) -> Self {
+                Self::for_backend(BackendId::TRAECLI, "fixture-thread", fail_round)
+            }
+
+            fn for_backend(backend: BackendId, thread_id: &str, fail_round: &str) -> Self {
                 let root =
                     std::env::temp_dir().join(format!("a-proxy-exec-{}", uuid::Uuid::new_v4()));
                 fs::create_dir(&root).unwrap();
-                let binary = root.join("traecli");
+                let binary = root.join(backend.as_str());
                 fs::write(
                     &binary,
                     r#"#!/bin/sh
@@ -797,7 +938,8 @@ printf '%s\n' "$@" > "$root/$round.argv"
 printf '%s\n' "${TRAECLI_BIN-}" "${AI_AGENT_COMMAND-}" > "$root/$round.env"
 touch "$root/$round.ready"
 emit_reply() {
-    printf '%s\n' '{"type":"thread.started","thread_id":"fixture-thread"}' '{"type":"turn.started"}'
+    printf '{"type":"thread.started","thread_id":"%s"}\n' "$(cat "$root/thread-id")"
+    printf '%s\n' '{"type":"turn.started"}'
     printf '{"type":"item.started","item":{"type":"command_execution","command":"fixture %s"}}\n' "$round"
     printf '{"type":"item.completed","item":{"type":"agent_message","text":"reply %s"}}\n' "$round"
 }
@@ -822,11 +964,20 @@ printf '%s\n' '{"type":"turn.completed"}'
                 .unwrap();
                 fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
                 fs::write(root.join("fail-round"), fail_round).unwrap();
-                let previous_binary = std::env::var_os("TRAECLI_BIN");
+                fs::write(root.join("thread-id"), thread_id).unwrap();
+                let binary_env = backend
+                    .resolve()
+                    .descriptor()
+                    .model_discovery
+                    .unwrap()
+                    .binary_env;
+                let previous_binary = std::env::var_os(binary_env);
                 // The driver tests serialize process-wide environment changes.
-                unsafe { std::env::set_var("TRAECLI_BIN", &binary) };
+                unsafe { std::env::set_var(binary_env, &binary) };
                 Self {
                     root,
+                    backend,
+                    binary_env,
                     previous_binary,
                 }
             }
@@ -838,15 +989,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 app.session_history_file = SessionStore::new(&app.config.history_file)
                     .session_history_file(&app.session_id);
                 app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
-                enter_mode(
-                    &mut app,
-                    SessionProxyTarget::Global {
-                        backend: "traecli".into(),
-                        model: "fixture-model".into(),
-                    },
-                    true,
-                )
-                .unwrap();
+                enter_mode(&mut app, Some(self.backend), Some("fixture-model"), true).unwrap();
                 app
             }
 
@@ -875,9 +1018,9 @@ printf '%s\n' '{"type":"turn.completed"}'
                 // The test still holds ENV_LOCK while restoring its override.
                 unsafe {
                     if let Some(binary) = &self.previous_binary {
-                        std::env::set_var("TRAECLI_BIN", binary);
+                        std::env::set_var(self.binary_env, binary);
                     } else {
-                        std::env::remove_var("TRAECLI_BIN");
+                        std::env::remove_var(self.binary_env);
                     }
                 }
                 let _ = fs::remove_dir_all(&self.root);
@@ -899,12 +1042,71 @@ printf '%s\n' '{"type":"turn.completed"}'
         }
 
         #[tokio::test]
+        async fn codex_proxy_inherits_then_freezes_the_model_across_resume() {
+            let _guard = crate::ai::test_support::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let id = "12131cdd-3911-44e0-9bef-578000000013";
+            let fixture = FakeProxyExec::for_backend(BackendId::CODEX, id, "");
+            let mut app = fixture.app();
+            app.proxy_mode = None;
+            app.session_default_subagent_backend = BackendId::CODEX;
+            app.session_default_subagent_worker_models.extend([
+                ("codex".to_owned(), "codex-original".to_owned()),
+                ("traecli".to_owned(), "traecli-only".to_owned()),
+            ]);
+            enter_mode(&mut app, None, None, true).unwrap();
+            app.session_default_subagent_worker_models
+                .insert("codex".into(), "codex-new".into());
+            app.proxy_mode = None;
+            restore_serve_mode(&mut app).unwrap();
+
+            run_released_round(&fixture, &mut app, 1, "first codex turn").await;
+            let fresh = fs::read_to_string(fixture.root.join("1.argv")).unwrap();
+            assert!(
+                fresh.contains("\n--sandbox\ndanger-full-access\n"),
+                "{fresh}"
+            );
+            assert!(fresh.contains("\n--model=codex-original\n"), "{fresh}");
+            let store = SessionStore::new(&app.config.history_file);
+            let stored = store
+                .read_session_serve_proxy(&app.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.thread_id, Some(format!("codex:{id}")));
+            let rows = store.read_stored_messages(&app.session_id, 0).unwrap();
+            assert_eq!(rows[1].proxy_activity, ["[codex] command: fixture 1"]);
+
+            assert_eq!(stored.target.worker_model(None), Some("codex-original"));
+            app.session_default_subagent_worker_models
+                .insert("codex".into(), "codex-after-launch".into());
+            app.proxy_mode = None;
+            restore_serve_mode(&mut app).unwrap();
+            assert_eq!(
+                app.proxy_mode.as_ref().unwrap().thread.as_ref().unwrap().id,
+                id
+            );
+            run_released_round(&fixture, &mut app, 2, "resume codex turn").await;
+            let resumed = fs::read_to_string(fixture.root.join("2.argv")).unwrap();
+            assert!(
+                resumed.contains(&format!("\nresume\n--all\n{id}\n-\n")),
+                "{resumed}"
+            );
+            assert!(resumed.contains("\n--model=codex-original\n"), "{resumed}");
+            assert!(!resumed.contains("\n--cd\n"), "{resumed}");
+        }
+
+        #[tokio::test]
         async fn proxy_rotates_incompatible_threads_and_resumes_the_replacement() {
             let _guard = crate::ai::test_support::ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
 
-            for policy in [None, Some("workspace-write")] {
+            for (thread, policy) in [
+                ("old-thread", None),
+                ("old-thread", Some("workspace-write")),
+                ("codex:old-thread", Some(HOST_SANDBOX)),
+            ] {
                 let fixture = FakeProxyExec::new("");
                 let mut app = fixture.app();
                 let grant = fixture.root.join("extra workspace");
@@ -915,7 +1117,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                     .read_session_serve_proxy(&app.session_id)
                     .unwrap()
                     .unwrap();
-                saved.thread_id = Some("old-thread".into());
+                saved.thread_id = Some(thread.into());
                 saved.thread_sandbox = policy.map(str::to_owned);
                 store
                     .write_session_serve_proxy(&app.session_id, Some(&saved))
@@ -949,7 +1151,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                     .read_session_serve_proxy(&app.session_id)
                     .unwrap()
                     .unwrap();
-                assert_eq!(saved.thread_id.as_deref(), Some("fixture-thread"));
+                assert_eq!(saved.thread_id.as_deref(), Some("traecli:fixture-thread"));
                 assert_eq!(saved.thread_sandbox.as_deref(), Some("danger-full-access"));
 
                 app.proxy_mode = None;
@@ -973,10 +1175,8 @@ printf '%s\n' '{"type":"turn.completed"}'
             let fixture = FakeProxyExec::new("");
             let mut app = fixture.app();
             let store = SessionStore::new(&app.config.history_file);
-            let checkpoints = crate::ai::history::CheckpointStore::new(
-                &app.config.history_file,
-                &app.session_id,
-            );
+            let checkpoints =
+                crate::ai::history::CheckpointStore::new(&app.config.history_file, &app.session_id);
 
             run_released_round(&fixture, &mut app, 1, "checkpoint turn").await;
             checkpoints.save("proxy-checkpoint").unwrap();
@@ -987,17 +1187,16 @@ printf '%s\n' '{"type":"turn.completed"}'
                     .unwrap()
                     .thread_id
                     .as_deref(),
-                Some("fixture-thread")
+                Some("traecli:fixture-thread")
             );
 
             run_released_round(&fixture, &mut app, 2, "rolled back turn").await;
             let resumed = fs::read_to_string(fixture.root.join("2.argv")).unwrap();
             assert!(resumed.starts_with("exec\nresume\n"), "{resumed}");
 
-            crate::ai::driver::commands::checkpoint::restore_and_refresh_runtime(
-                &mut app,
-                || checkpoints.rollback("proxy-checkpoint"),
-            )
+            crate::ai::driver::commands::checkpoint::restore_and_refresh_runtime(&mut app, || {
+                checkpoints.rollback("proxy-checkpoint")
+            })
             .unwrap();
 
             let restored = store
@@ -1131,7 +1330,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                     .unwrap()
                     .thread_id
                     .as_deref(),
-                Some("fixture-thread")
+                Some("traecli:fixture-thread")
             );
         }
 
@@ -1334,21 +1533,18 @@ printf '%s\n' '{"type":"turn.completed"}'
         app.config.history_file = history_file;
         app.session_id = session_id.to_string();
         app.session_history_file = store.session_history_file(session_id);
-        enter_mode(
-            &mut app,
-            SessionProxyTarget::Global {
-                backend: "traecli".into(),
-                model: "fixture".into(),
-            },
-            true,
-        )
-        .unwrap();
+        enter_mode(&mut app, Some(BackendId::TRAECLI), Some("fixture"), true).unwrap();
         app.proxy_mode.as_mut().unwrap().thread = Some(ProxyThread {
             id: "stale-thread".into(),
             cwd: runtime_ctx::effective_cwd().unwrap(),
             session_id: session_id.into(),
         });
-        save_mode(&app, app.proxy_mode.as_ref(), true).unwrap();
+        let mut saved = store.read_session_serve_proxy(session_id).unwrap().unwrap();
+        saved.thread_id = Some("traecli:stale-thread".into());
+        saved.thread_sandbox = Some(HOST_SANDBOX.into());
+        store
+            .write_session_serve_proxy(session_id, Some(&saved))
+            .unwrap();
         assert_eq!(
             store
                 .read_session_serve_proxy(session_id)
@@ -1356,7 +1552,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 .unwrap()
                 .thread_id
                 .as_deref(),
-            Some("stale-thread")
+            Some("traecli:stale-thread")
         );
 
         // These are the same state-clearing steps used by /sessions clear-history
@@ -1364,7 +1560,12 @@ printf '%s\n' '{"type":"turn.completed"}'
         store.clear_session_history(session_id).unwrap();
         commands::session::clear_session_local_runtime_state(&mut app);
 
-        assert!(store.read_session_serve_proxy(session_id).unwrap().is_none());
+        assert!(
+            store
+                .read_session_serve_proxy(session_id)
+                .unwrap()
+                .is_none()
+        );
         assert!(
             app.proxy_mode
                 .as_ref()
@@ -1375,10 +1576,20 @@ printf '%s\n' '{"type":"turn.completed"}'
 
     #[test]
     fn proxy_metadata_without_a_target_follows_the_session_subagent() {
-        let stored: SessionServeProxy =
+        let mut stored: SessionServeProxy =
             serde_json::from_str(r#"{"session_id":"old","cwd":"/tmp","thread_id":"thread-id"}"#)
                 .unwrap();
         assert_eq!(stored.target, SessionProxyTarget::Subagent);
         assert!(stored.thread_sandbox.is_none());
+        assert!(stored.thread_backend_binding().is_none());
+        stored.thread_sandbox = Some(HOST_SANDBOX.to_owned());
+        assert_eq!(
+            stored.thread_backend_binding(),
+            Some((BackendId::TRAECLI, "thread-id".to_owned()))
+        );
+        assert_eq!(
+            stored.active_backend(Path::new("/tmp"), BackendId::CODEX),
+            None
+        );
     }
 }

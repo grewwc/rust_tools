@@ -7,6 +7,8 @@
 //! composer one source of truth for names, argument hints, and descriptions
 //! instead of embedding a second list in `app.html`.
 
+use std::sync::LazyLock;
+
 use axum::{
     Json,
     extract::State,
@@ -15,7 +17,11 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::ai::driver::commands::{plugin_arguments, plugin_command_output};
+use crate::ai::driver::{
+    commands::{plugin_arguments, plugin_command_output},
+    proxy::proxy_usage,
+};
+use crate::ai::tools::task_tools::backends::{SUBAGENT_MODEL_USAGE, backend_registry};
 
 /// One command offered by the WebUI composer completion menu.
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -154,20 +160,20 @@ pub(crate) const SERVE_COMMANDS: &[ServeCommand] = &[
     },
     ServeCommand {
         name: "use",
-        usage: "[backend] [model]",
+        usage: "",
         description: "Set the subagent backend and sticky agent-team",
         group: "session",
     },
     ServeCommand {
         name: "subagent",
-        usage: "[backend] [model]",
+        usage: "",
         description: "Set the subagent backend and model",
         group: "session",
     },
     ServeCommand {
         name: "proxy",
-        usage: "[off | traecli <model>]",
-        description: "Enter or exit the session's direct TraeCLI mode",
+        usage: "",
+        description: "Start or exit a direct connection to a subagent backend",
         group: "session",
     },
     ServeCommand {
@@ -269,6 +275,35 @@ pub(crate) const SERVE_COMMANDS: &[ServeCommand] = &[
 ];
 
 /// `GET /commands`: the WebUI command catalog.
+pub(super) fn command_catalog() -> &'static [ServeCommand] {
+    static BACKEND_USAGE: LazyLock<(String, String)> = LazyLock::new(|| {
+        let names = backend_registry().use_names().join("|");
+        let backend_pick = format!("({names}) {SUBAGENT_MODEL_USAGE}");
+        (
+            format!("[{backend_pick}]"),
+            format!("[{backend_pick} | --model <id>]"),
+        )
+    });
+    static PROXY_USAGE: LazyLock<String> = LazyLock::new(proxy_usage);
+    static CATALOG: LazyLock<Vec<ServeCommand>> = LazyLock::new(|| {
+        let (use_usage, subagent_usage) = &*BACKEND_USAGE;
+        SERVE_COMMANDS
+            .iter()
+            .copied()
+            .map(|mut command| {
+                command.usage = match command.name {
+                    "use" => use_usage.as_str(),
+                    "subagent" => subagent_usage.as_str(),
+                    "proxy" => PROXY_USAGE.as_str(),
+                    _ => command.usage,
+                };
+                command
+            })
+            .collect()
+    });
+    &CATALOG
+}
+
 pub(crate) async fn list_commands(
     State(state): State<super::ServeState>,
     headers: HeaderMap,
@@ -276,7 +311,7 @@ pub(crate) async fn list_commands(
     if let Err(e) = super::check_auth(&state, &headers) {
         return e.into_response();
     }
-    (StatusCode::OK, Json(SERVE_COMMANDS)).into_response()
+    (StatusCode::OK, Json(command_catalog())).into_response()
 }
 
 /// `GET /plugins`: installed plugin names for the WebUI composer.
@@ -410,13 +445,37 @@ mod tests {
 
     #[test]
     fn command_catalog_serializes_for_the_web_client() {
-        let value = serde_json::to_value(SERVE_COMMANDS).expect("catalog serializes");
-        let first = value
-            .as_array()
-            .and_then(|items| items.first())
-            .expect("catalog is not empty");
+        let value = serde_json::to_value(command_catalog()).expect("catalog serializes");
+        let commands = value.as_array().expect("catalog is an array");
+        let first = commands.first().expect("catalog is not empty");
         for key in ["name", "usage", "description", "group"] {
             assert!(first.get(key).is_some(), "missing catalog field: {key}");
+        }
+        for (name, usage, description) in [
+            (
+                "use",
+                "[(traecli|kernel|codex) [model|--model <id>]]",
+                "Set the subagent backend and sticky agent-team",
+            ),
+            (
+                "subagent",
+                "[(traecli|kernel|codex) [model|--model <id>] | --model <id>]",
+                "Set the subagent backend and model",
+            ),
+            (
+                "proxy",
+                "[off|traecli|codex] [model]",
+                "Start or exit a direct connection to a subagent backend",
+            ),
+        ] {
+            let command = commands
+                .iter()
+                .find(|command| command["name"] == name)
+                .unwrap();
+            assert_eq!(
+                *command,
+                serde_json::json!({"name": name, "usage": usage, "description": description, "group": "session"})
+            );
         }
     }
 
@@ -471,7 +530,10 @@ mod tests {
             value,
             serde_json::json!({ "plugins": ["alpha", "beta-plugin"] })
         );
-        let empty = serde_json::to_value(ServePlugins { plugins: Vec::new() }).unwrap();
+        let empty = serde_json::to_value(ServePlugins {
+            plugins: Vec::new(),
+        })
+        .unwrap();
         assert_eq!(empty, serde_json::json!({ "plugins": [] }));
     }
 

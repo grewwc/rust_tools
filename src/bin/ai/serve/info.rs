@@ -2,6 +2,7 @@
 //! (`GET /info`).
 
 use super::*;
+use crate::ai::tools::task_tools::{backend_model_names, backends::backend_registry};
 use axum::response::Redirect;
 use sha2::{Digest, Sha256};
 
@@ -414,10 +415,35 @@ pub(crate) struct ServerInfo {
     reasoning_effort: String,
     version: String,
     models: Vec<ServerModelOption>,
+    subagent_backends: Vec<SubagentBackendOption>,
     agents: Vec<String>,
     efforts: Vec<&'static str>,
     reply_reference_version: u8,
     features: ServerFeatures,
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct SubagentBackendOption {
+    id: &'static str,
+    label: &'static str,
+    supports_model_pick: bool,
+    supports_worker_model: bool,
+    supports_proxy: bool,
+    model_discovery: bool,
+}
+
+pub(super) fn subagent_backend_options() -> Vec<SubagentBackendOption> {
+    backend_registry()
+        .descriptors()
+        .map(|descriptor| SubagentBackendOption {
+            id: descriptor.id.as_str(),
+            label: descriptor.text.display_name,
+            supports_model_pick: descriptor.supports_model_pick,
+            supports_worker_model: descriptor.supports_worker_model,
+            supports_proxy: descriptor.supports_proxy,
+            model_discovery: descriptor.model_discovery.is_some(),
+        })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -462,6 +488,7 @@ pub(crate) async fn server_info(
             reasoning_effort,
             version: env!("CARGO_PKG_VERSION").to_string(),
             models,
+            subagent_backends: subagent_backend_options(),
             agents,
             efforts: SERVE_EFFORT_LEVELS.to_vec(),
             reply_reference_version: 1,
@@ -476,31 +503,36 @@ pub(crate) async fn server_info(
         .into_response()
 }
 
-/// `GET /subagent-models`: selectable model names for the team sheet's
-/// TraeCLI subagent picker. Discovery shells out to `traecli models`, so it
-/// stays off the boot-critical `/info` request and runs on the blocking pool;
-/// the shared discovery cache makes repeat opens cheap.
+/// `GET /subagent-models`: selectable names from the requested backend.
 #[derive(Debug, Serialize)]
 pub(crate) struct SubagentModels {
     models: Vec<String>,
 }
 
-/// TraeCLI's own model identifiers. The two model registries use different
-/// naming, so this never mirrors the parent model list.
-pub(crate) fn subagent_model_names() -> Vec<String> {
-    crate::ai::tools::task_tools::backend_model_names(
-        crate::ai::tools::task_tools::BackendId::TRAECLI,
-    )
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct SubagentModelsQuery {
+    pub(crate) backend: Option<String>,
 }
 
 pub(crate) async fn subagent_models(
     State(state): State<ServeState>,
     headers: HeaderMap,
+    Query(query): Query<SubagentModelsQuery>,
 ) -> impl IntoResponse {
     if let Err(e) = check_auth(&state, &headers) {
         return e.into_response();
     }
-    let models = tokio::task::spawn_blocking(subagent_model_names)
+    let backend = match query.backend.as_deref() {
+        None => BackendId::TRAECLI,
+        Some(name) => match backend_registry().canonical_id(name) {
+            Some(id) => id,
+            None => {
+                return bad_request(format!("Unknown subagent backend '{name}'.")).into_response();
+            }
+        },
+    };
+    // The registry owns discovery and caches each backend's result independently.
+    let models = tokio::task::spawn_blocking(move || backend_model_names(backend))
         .await
         .unwrap_or_default();
     (StatusCode::OK, Json(SubagentModels { models })).into_response()

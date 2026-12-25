@@ -844,7 +844,9 @@ fn clear_session_history_preserves_session_runtime_config() {
         agent: Some("test-agent".to_string()),
         reasoning_effort: Some("high".to_string()),
         subagent_backend: Some("traecli".to_string()),
-        subagent_model: Some("test-subagent-model".to_string()),
+        subagent_worker_models: [("traecli".to_string(), "test-subagent-model".to_string())]
+            .into_iter()
+            .collect(),
         subagent_kernel_model: Some("test-kernel-model".to_string()),
         default_skills: vec!["agent-team".to_string(), "test-skill".to_string()],
         additional_write_roots: Vec::new(),
@@ -859,6 +861,11 @@ fn clear_session_history_preserves_session_runtime_config() {
     conn.execute(
         "INSERT INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
         rusqlite::params!["test_transient_meta", "before clear"],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+        rusqlite::params![SESSION_SUBAGENT_MODEL_META_KEY, "old-worker-model"],
     )
     .unwrap();
     drop(conn);
@@ -879,6 +886,14 @@ fn clear_session_history_preserves_session_runtime_config() {
         )
         .unwrap();
     assert_eq!(remaining, 0, "ordinary meta must be cleared");
+    let legacy: String = conn
+        .query_row(
+            "SELECT value FROM meta WHERE key=?1",
+            [SESSION_SUBAGENT_MODEL_META_KEY],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy, "old-worker-model");
     drop(conn);
     let revision_after = read_history_revision(&path).unwrap();
     assert!(
@@ -887,6 +902,59 @@ fn clear_session_history_preserves_session_runtime_config() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_worker_model_only_applies_to_traecli() {
+    use crate::ai::history::SessionServeConfig;
+    use crate::ai::tools::task_tools::BackendId;
+
+    let dir = std::env::temp_dir().join(format!("worker-model-migration-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("history.sqlite");
+    let config = SessionServeConfig {
+        subagent_backend: BackendId::KERNEL.stored_value(),
+        ..SessionServeConfig::default()
+    };
+    write_session_serve_config_sqlite(&path, &config).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+        rusqlite::params![SESSION_SUBAGENT_MODEL_META_KEY, "legacy-model"],
+    )
+    .unwrap();
+    // A valid empty object takes precedence over the legacy value.
+    assert_eq!(read_session_serve_config_sqlite(&path).unwrap(), config);
+    conn.execute(
+        "DELETE FROM meta WHERE key=?1",
+        [SESSION_SUBAGENT_WORKER_MODELS_META_KEY],
+    )
+    .unwrap();
+    let legacy = read_session_serve_config_sqlite(&path).unwrap();
+    assert_eq!(
+        legacy.worker_model(BackendId::TRAECLI),
+        Some("legacy-model")
+    );
+    assert_eq!(legacy.worker_model(BackendId::CODEX), None);
+    assert_eq!(legacy.worker_model(BackendId::KERNEL), None);
+    conn.execute(
+        "INSERT INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+        rusqlite::params![SESSION_SUBAGENT_WORKER_MODELS_META_KEY, "malformed JSON"],
+    )
+    .unwrap();
+    assert_eq!(read_session_serve_config_sqlite(&path).unwrap(), legacy);
+    write_session_serve_config_sqlite(&path, &legacy).unwrap();
+    let legacy_keys: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM meta WHERE key=?1",
+            [SESSION_SUBAGENT_MODEL_META_KEY],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_keys, 0);
+    assert_eq!(read_session_serve_config_sqlite(&path).unwrap(), legacy);
+    drop(conn);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

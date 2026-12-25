@@ -184,7 +184,7 @@ pub(in crate::ai) fn persist_session_runtime_state(app: &App) {
         },
         subagent_backend: explicit_backend
             .then(|| app.session_default_subagent_backend.as_str().to_string()),
-        subagent_model: app.session_default_subagent_model.clone(),
+        subagent_worker_models: app.session_default_subagent_worker_models.clone(),
         subagent_kernel_model: app.session_default_kernel_subagent_model.clone(),
         default_skills: app.session_default_skills.clone(),
         additional_write_roots: app.cli.session_add_dirs.clone(),
@@ -225,7 +225,7 @@ fn restore_session_model_agent_effort(app: &mut App, store: &SessionStore) {
         }
     }
     app.session_default_subagent_backend = session_backend;
-    app.session_default_subagent_model = stored.subagent_model;
+    app.session_default_subagent_worker_models = stored.subagent_worker_models;
     app.session_default_kernel_subagent_model = stored.subagent_kernel_model;
     app.session_default_skills = stored.default_skills;
 }
@@ -1987,7 +1987,7 @@ mod tests {
                 .expect("model registry is empty"),
             current_agent: "build".to_string(),
             session_default_subagent_backend: Default::default(),
-            session_default_subagent_model: None,
+            session_default_subagent_worker_models: Default::default(),
             session_default_kernel_subagent_model: None,
             session_default_skills: Vec::new(),
             current_agent_manifest: None,
@@ -2284,7 +2284,8 @@ mod tests {
         app.cli.reasoning_effort_override = Some(Some(ReasoningEffort::High));
         app.session_default_subagent_backend =
             crate::ai::tools::task_tools::SubagentBackend::TraeCli;
-        app.session_default_subagent_model = Some("GPT-6.1-Sol".to_string());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "GPT-6.1-Sol".to_string());
         app.session_default_skills = vec!["agent-team".to_string()];
         super::persist_session_runtime_state(&app);
 
@@ -2293,7 +2294,10 @@ mod tests {
         assert_eq!(stored.agent.as_deref(), Some("helper"));
         assert_eq!(stored.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(stored.subagent_backend.as_deref(), Some("traecli"));
-        assert_eq!(stored.subagent_model.as_deref(), Some("GPT-6.1-Sol"));
+        assert_eq!(
+            stored.worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI),
+            Some("GPT-6.1-Sol")
+        );
         assert_eq!(stored.default_skills, ["agent-team"]);
 
         // Reopening the session (`a -ss <id>`) restores the picks.
@@ -2310,7 +2314,7 @@ mod tests {
             crate::ai::tools::task_tools::SubagentBackend::TraeCli
         );
         assert_eq!(
-            reopened.session_default_subagent_model.as_deref(),
+            reopened.worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI),
             Some("GPT-6.1-Sol")
         );
         assert_eq!(reopened.session_default_skills, ["agent-team"]);
@@ -2319,7 +2323,10 @@ mod tests {
         let stored = store.read_session_serve_config(&session_id).unwrap();
         assert_eq!(stored.subagent_backend.as_deref(), Some("kernel"));
         assert_eq!(stored.default_skills, ["agent-team"]);
-        assert_eq!(stored.subagent_model.as_deref(), Some("GPT-6.1-Sol"));
+        assert_eq!(
+            stored.worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI),
+            Some("GPT-6.1-Sol")
+        );
         restore_session_local_runtime_state(&mut reopened).unwrap();
         assert_eq!(
             reopened.session_default_subagent_backend,
@@ -2329,14 +2336,22 @@ mod tests {
         super::super::use_backend::try_handle_reset_command(&mut reopened, "/reset").unwrap();
         let stored = store.read_session_serve_config(&session_id).unwrap();
         assert_eq!(stored.subagent_backend, None);
-        assert!(stored.subagent_model.is_none());
+        assert!(
+            stored
+                .worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI)
+                .is_none()
+        );
         assert!(stored.default_skills.is_empty());
         restore_session_local_runtime_state(&mut reopened).unwrap();
         assert_eq!(
             reopened.session_default_subagent_backend,
             crate::ai::tools::task_tools::BackendId::KERNEL
         );
-        assert!(reopened.session_default_subagent_model.is_none());
+        assert!(
+            reopened
+                .worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI)
+                .is_none()
+        );
         assert!(reopened.session_default_skills.is_empty());
         assert_eq!(reopened.current_model, "deepseek-v3");
         assert_eq!(reopened.current_agent, "helper");
@@ -2434,7 +2449,7 @@ mod tests {
             .last()
             .map(|model| model.name.as_str())
             .expect("model registry must define at least one model");
-        for backend in [BackendId::KERNEL, BackendId::TRAECLI] {
+        for backend in [BackendId::KERNEL, BackendId::TRAECLI, BackendId::CODEX] {
             let command = format!("/use {}", backend.as_str());
             assert!(super::super::use_backend::try_handle_use_command(&mut app, &command).unwrap());
             let stored = store.read_session_serve_config(&app.session_id).unwrap();
@@ -2442,10 +2457,10 @@ mod tests {
 
             // Kernel and worker models persist in independent slots.
             let kernel_slot = backend == BackendId::KERNEL;
-            let model = if kernel_slot {
-                kernel_model
-            } else {
-                "worker-model-y"
+            let model = match backend {
+                BackendId::KERNEL => kernel_model,
+                BackendId::TRAECLI => "traecli-worker-model",
+                _ => "codex-worker-model",
             };
             let with_model = format!("/use {} {model}", backend.as_str());
             assert!(
@@ -2454,9 +2469,13 @@ mod tests {
             let stored = store.read_session_serve_config(&app.session_id).unwrap();
             if kernel_slot {
                 assert_eq!(stored.subagent_kernel_model.as_deref(), Some(model));
-                assert!(stored.subagent_model.is_none());
+                assert!(
+                    stored
+                        .worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI)
+                        .is_none()
+                );
             } else {
-                assert_eq!(stored.subagent_model.as_deref(), Some(model));
+                assert_eq!(stored.worker_model(backend), Some(model));
                 assert_eq!(stored.subagent_kernel_model.as_deref(), Some(kernel_model));
             }
 
@@ -2473,15 +2492,22 @@ mod tests {
                     reopened.session_default_kernel_subagent_model.as_deref(),
                     Some(model)
                 );
-                assert!(reopened.session_default_subagent_model.is_none());
-            } else {
-                assert_eq!(
-                    reopened.session_default_subagent_model.as_deref(),
-                    Some(model)
+                assert!(
+                    reopened
+                        .worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI)
+                        .is_none()
                 );
+            } else {
+                assert_eq!(reopened.worker_model(backend), Some(model));
                 assert_eq!(
                     reopened.session_default_kernel_subagent_model.as_deref(),
                     Some(kernel_model)
+                );
+            }
+            if backend == BackendId::CODEX {
+                assert_eq!(
+                    reopened.worker_model(BackendId::TRAECLI),
+                    Some("traecli-worker-model")
                 );
             }
         }
@@ -2525,14 +2551,18 @@ mod tests {
                 },
             )
             .unwrap();
-        app.session_default_subagent_model = Some("stale-model".to_string());
+        app.session_default_subagent_worker_models
+            .insert("traecli".to_string(), "stale-model".to_string());
         app.session_default_skills = vec!["agent-team".to_string()];
         restore_session_local_runtime_state(&mut app).unwrap();
         assert_eq!(
             app.session_default_subagent_backend,
             crate::ai::tools::task_tools::SubagentBackend::TraeCli
         );
-        assert!(app.session_default_subagent_model.is_none());
+        assert!(
+            app.worker_model(crate::ai::tools::task_tools::BackendId::TRAECLI)
+                .is_none()
+        );
         assert!(app.session_default_skills.is_empty());
         let _ = fs::remove_dir_all(root);
     }

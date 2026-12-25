@@ -7,6 +7,7 @@ use std::{
 };
 
 use reqwest::Client;
+use rust_tools::commonw::FastMap;
 use rust_tools::cw::SkipMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -22,6 +23,7 @@ use super::{
     persona::PersonaProfile,
     pipeline::HookRegistry,
     prompt::PromptEditor,
+    tools::task_tools::BackendId,
 };
 
 /// Reasoning side-channel map (replay owner -> Responses reasoning items).
@@ -51,6 +53,12 @@ pub(super) struct AppConfig {
 }
 
 impl App {
+    pub(super) fn worker_model(&self, backend: BackendId) -> Option<&str> {
+        self.session_default_subagent_worker_models
+            .get(backend.as_str())
+            .map(String::as_str)
+    }
+
     /// Create the common isolated baseline used by driver snapshots and child work.
     ///
     /// Process-local extensions and one-shot foreground state are intentionally reset,
@@ -68,7 +76,9 @@ impl App {
             current_model: self.current_model.clone(),
             current_agent: self.current_agent.clone(),
             session_default_subagent_backend: self.session_default_subagent_backend,
-            session_default_subagent_model: self.session_default_subagent_model.clone(),
+            session_default_subagent_worker_models: self
+                .session_default_subagent_worker_models
+                .clone(),
             session_default_kernel_subagent_model: self
                 .session_default_kernel_subagent_model
                 .clone(),
@@ -250,11 +260,11 @@ pub(super) struct App {
     pub(super) client: Client,
     pub(super) current_model: String,
     pub(super) current_agent: String,
-    pub(super) session_default_subagent_backend: crate::ai::tools::task_tools::BackendId,
-    /// TraeCLI worker model selected for this session; independent of `current_model`.
-    pub(super) session_default_subagent_model: Option<String>,
+    pub(super) session_default_subagent_backend: BackendId,
+    /// Worker model preferences by canonical backend ID.
+    pub(super) session_default_subagent_worker_models: FastMap<String, String>,
     /// Kernel model the kernel backend runs subagents with; independent of the
-    /// main turn model and of the TraeCLI worker model.
+    /// main turn model and the external worker models.
     pub(super) session_default_kernel_subagent_model: Option<String>,
     /// Skills activated on ordinary turns unless the user explicitly selects skills.
     pub(super) session_default_skills: Vec<String>,

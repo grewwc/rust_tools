@@ -18,13 +18,22 @@ pub(super) enum SessionState {
 
 pub(super) type SessionIndex = Arc<Mutex<FastMap<String, SessionState>>>;
 
-fn matches_session(backend: BackendId, captured: Option<&str>, target: &str) -> bool {
+fn matches_session(captured: Option<&str>, target: &str) -> bool {
     captured.is_some_and(|captured| {
         captured == target
-            || (backend == BackendId::TRAECLI
-                && super::traecli::looks_like_session_id(target)
-                && captured.eq_ignore_ascii_case(target))
+            || (looks_like_session_id(target) && captured.eq_ignore_ascii_case(target))
     })
+}
+
+pub(super) fn looks_like_session_id(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
 }
 
 static SESSIONS: LazyLock<Mutex<FastMap<BackendId, SessionIndex>>> =
@@ -48,22 +57,22 @@ impl BackendRunGuard {
         session_slot: SessionSlot,
         resume_session: Option<&str>,
     ) -> Result<Self, String> {
-        if let Some(session) = resume_session {
-            *lock_unpoisoned(&session_slot) = Some(session.to_string());
-        }
         let key = (backend, task_id.to_string());
         let mut active = lock_unpoisoned(&ACTIVE_RUNS);
         if active.contains_key(&key)
             || resume_session.is_some_and(|session| {
                 active.iter().any(|((running_backend, _), slot)| {
                     *running_backend == backend
-                        && matches_session(backend, captured_session(slot).as_deref(), session)
+                        && matches_session(captured_session(slot).as_deref(), session)
                 })
             })
         {
             return Err(format!(
                 "Backend run for task {task_id} or its session is still active; wait for it to stop before retrying or continuing."
             ));
+        }
+        if let Some(session) = resume_session {
+            *lock_unpoisoned(&session_slot) = Some(session.to_string());
         }
         active.insert(key, session_slot.clone());
         Ok(Self {
@@ -171,16 +180,14 @@ pub(crate) fn resolve_continue_target(
         _ => return Err(error_template.replace("{value}", trimmed)),
     };
     let pending = sessions.values().any(|state| match state {
-        SessionState::Pending(slot) => {
-            matches_session(backend, captured_session(slot).as_deref(), &session)
-        }
+        SessionState::Pending(slot) => matches_session(captured_session(slot).as_deref(), &session),
         SessionState::Terminal(_) => false,
     });
     let active = lock_unpoisoned(&ACTIVE_RUNS)
         .iter()
         .any(|((running_backend, _), slot)| {
             *running_backend == backend
-                && matches_session(backend, captured_session(slot).as_deref(), &session)
+                && matches_session(captured_session(slot).as_deref(), &session)
         });
     if pending || active {
         return Err(format!(
@@ -230,7 +237,7 @@ pub(crate) fn prepare_continuation(
                 .iter()
                 .filter_map(|(task_id, state)| match state {
                     SessionState::Terminal(recorded)
-                        if matches_session(backend, Some(recorded), &session) =>
+                        if matches_session(Some(recorded), &session) =>
                     {
                         Some(task_id.clone())
                     }

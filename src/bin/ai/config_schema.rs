@@ -119,6 +119,10 @@ impl AiConfig {
     /// key. Unset falls back to `GPT-5.6-Sol`.
     pub const TRAECLI_DEFAULT_MODEL: &str = "ai.traecli.default_model";
 
+    /// Default model for the codex subagent backend. With no override, Codex
+    /// chooses its own model.
+    pub const CODEX_DEFAULT_MODEL: &str = "ai.codex.default_model";
+
     // ── Pure mode ─────────────────────────────────────────
     /// Startup default for the pure agent. When true, a run that names no
     /// agent starts with the `pure` agent, which renders only its minimal

@@ -5,9 +5,7 @@ use crate::ai::driver::commands::use_backend::{
     agent_team_sticky, apply_subagent_preference, apply_subagent_use, effective_subagent_backend,
     format_use_state, reset_subagent_config,
 };
-use crate::ai::history::{
-    MarkMessageUpdate, SessionProxyTarget, SessionServeProxy, with_sessions_lifecycle_lock,
-};
+use crate::ai::history::{MarkMessageUpdate, SessionServeProxy, with_sessions_lifecycle_lock};
 use crate::ai::tools::task_tools::BackendId;
 
 pub(super) const MAX_SESSION_ACTIVITY_IDS: usize = 256;
@@ -164,8 +162,10 @@ fn session_config_response(config: &SessionServeConfig) -> serde_json::Value {
         "agent": config.agent.as_deref().unwrap_or_default(),
         "reasoning_effort": config.reasoning_effort.as_deref().unwrap_or_default(),
         "subagent_backend": subagent_backend,
-        "subagent_model": config.subagent_model.as_deref().unwrap_or_default(),
+        "subagent_model": config.worker_model(BackendId::TRAECLI).unwrap_or_default(),
+        "subagent_worker_models": config.subagent_worker_models,
         "subagent_kernel_model": config.subagent_kernel_model.as_deref().unwrap_or_default(),
+        "subagent_backends": info::subagent_backend_options(),
         "default_skills": config.default_skills,
         "output": format_use_state(config, &kernel_model),
     })
@@ -176,10 +176,7 @@ pub(super) fn active_proxy_backend(
     cwd: &std::path::Path,
     config: &SessionServeConfig,
 ) -> Option<BackendId> {
-    if proxy.cwd != cwd {
-        return None;
-    }
-    proxy.target.backend(effective_subagent_backend(config))
+    proxy.active_backend(cwd, effective_subagent_backend(config))
 }
 
 fn session_config_response_with_proxy(
@@ -192,10 +189,7 @@ fn session_config_response_with_proxy(
     if let Ok(Some(proxy)) = store.read_session_serve_proxy(id)
         && let Some(backend) = active_proxy_backend(&proxy, &session_cwd(state, id), config)
     {
-        let model = match &proxy.target {
-            SessionProxyTarget::Subagent => config.subagent_model.as_deref(),
-            SessionProxyTarget::Global { model, .. } => Some(model.as_str()),
-        };
+        let model = proxy.target.worker_model(config.worker_model(backend));
         body["proxy"] = serde_json::json!({"backend": backend.as_str(), "model": model});
     }
     body
@@ -1077,6 +1071,17 @@ pub(crate) async fn get_session_config(
     }
 }
 
+fn sanitize_worker_model(model: Option<String>) -> Result<Option<String>, String> {
+    let model = sanitize_session_config_name(model, "model")?.flatten();
+    if model
+        .as_deref()
+        .is_some_and(|model| model.chars().any(char::is_control))
+    {
+        return Err("model override must not contain control characters".to_owned());
+    }
+    Ok(model)
+}
+
 /// Update the session's persisted serve-mode config (`POST /sessions/{id}/config`):
 /// a field absent from the body keeps its stored value, a blank field clears
 /// it, and a non-blank field is validated like a per-turn override before it
@@ -1133,15 +1138,17 @@ pub(crate) async fn set_session_config(
         config.reasoning_effort = value;
     }
     if let Some(subagents) = req.subagents {
+        let model = match sanitize_worker_model(subagents.model) {
+            Ok(model) => model,
+            Err(error) => return bad_request(error).into_response(),
+        };
         match subagents.action.as_str() {
             "use" => {
                 let Some(backend) = subagents.backend.as_deref() else {
                     return bad_request("backend is required for subagents use".to_string())
                         .into_response();
                 };
-                if let Err(err) =
-                    apply_subagent_use(&mut config, backend, subagents.model.as_deref())
-                {
+                if let Err(err) = apply_subagent_use(&mut config, backend, model.as_deref()) {
                     return bad_request(err).into_response();
                 }
             }
@@ -1153,8 +1160,7 @@ pub(crate) async fn set_session_config(
                     return bad_request("backend is required for subagents subagent".to_string())
                         .into_response();
                 };
-                if let Err(err) =
-                    apply_subagent_preference(&mut config, backend, subagents.model.as_deref())
+                if let Err(err) = apply_subagent_preference(&mut config, backend, model.as_deref())
                 {
                     return bad_request(err).into_response();
                 }

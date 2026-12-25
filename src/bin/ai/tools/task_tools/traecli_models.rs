@@ -3,147 +3,37 @@
 use std::{
     io::Read,
     process::{Command, Stdio},
-    sync::{LazyLock, Mutex, mpsc},
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
-use rust_tools::commonw::FastSet;
-
 use super::backend::BackendId;
+#[cfg(test)]
+use super::model_catalog::{CACHE_TTL, FAILURE_CACHE_TTL, ModelCache};
+use super::model_catalog::{cached_model_names, filter_model_names};
 
 /// Query only the selected backend, and only when completion requests models.
 pub(crate) fn backend_model_names(backend: BackendId) -> Vec<String> {
     backend.resolve().model_names()
 }
 
-const CACHE_TTL: Duration = Duration::from_secs(60);
-/// Negative-cache TTL for failed/empty discoveries. A transient spawn failure
-/// or timeout must not blank completion for the full success TTL, while
-/// back-to-back Tab presses still must not respawn a missing CLI every time.
-const FAILURE_CACHE_TTL: Duration = Duration::from_millis(500);
-// TraeCLI cold starts can exceed 500 ms while loading credentials and runtime
-// state. Keep discovery bounded without rejecting a normal cold start.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_OUTPUT_BYTES: u64 = 128 * 1024;
 
-#[derive(Default)]
-struct ModelCache {
-    binary: String,
-    refreshed_at: Option<Instant>,
-    names: Vec<String>,
-    last_attempt_failed: bool,
-}
-
-impl ModelCache {
-    fn needs_refresh(&self, binary: &str, now: Instant) -> bool {
-        if self.binary != binary {
-            return true;
-        }
-        match self.refreshed_at {
-            None => true,
-            Some(at) => {
-                let ttl = if self.names.is_empty() || self.last_attempt_failed {
-                    FAILURE_CACHE_TTL
-                } else {
-                    CACHE_TTL
-                };
-                now.duration_since(at) >= ttl
-            }
-        }
-    }
-
-    fn apply_refresh(
-        &mut self,
-        binary: &str,
-        now: Instant,
-        discovered: Vec<String>,
-    ) -> Vec<String> {
-        let binary_changed = self.binary != binary;
-        let failed = discovered.is_empty();
-        if failed {
-            // A failed refresh must not turn a working completion list into an
-            // empty one. Keep the last known-good names unless the binary
-            // itself changed, in which case the old names no longer apply.
-            if binary_changed {
-                self.names.clear();
-            }
-        } else {
-            self.names = discovered;
-        }
-        self.binary = binary.to_string();
-        self.refreshed_at = Some(now);
-        self.last_attempt_failed = failed;
-        self.names.clone()
-    }
-
-    #[cfg(test)]
-    fn get_or_refresh(
-        &mut self,
-        binary: &str,
-        now: Instant,
-        discover: impl FnOnce() -> Vec<String>,
-    ) -> Vec<String> {
-        if self.needs_refresh(binary, now) {
-            let discovered = discover();
-            self.apply_refresh(binary, now, discovered);
-        }
-        self.names.clone()
-    }
-}
-
-static MODEL_CACHE: LazyLock<Mutex<ModelCache>> =
-    LazyLock::new(|| Mutex::new(ModelCache::default()));
-
-pub(crate) fn traecli_model_names() -> Vec<String> {
+pub(super) fn traecli_model_names() -> Vec<String> {
     #[cfg(test)]
     if let Some(names) = TEST_MODEL_NAMES.with(|names| names.borrow().clone()) {
         return names;
     }
 
     let binary = super::traecli::traecli_binary();
-    let now = Instant::now();
-    let (cached, needs_refresh) = {
-        let cache = lock_model_cache();
-        (cache.names.clone(), cache.needs_refresh(&binary, now))
-    };
-    if !needs_refresh {
-        return cached;
-    }
-
-    // Run discovery outside the cache lock so other completion calls can read cached names.
-    let discovered = discover_model_names(&binary);
-    let mut cache = lock_model_cache();
-    cache.apply_refresh(&binary, Instant::now(), discovered)
+    cached_model_names(BackendId::TRAECLI, &binary, || {
+        discover_model_names(&binary)
+    })
 }
 
-fn lock_model_cache() -> std::sync::MutexGuard<'static, ModelCache> {
-    match MODEL_CACHE.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            MODEL_CACHE.clear_poison();
-            poisoned.into_inner()
-        }
-    }
-}
-
-/// Parse case-sensitive model identifiers from one line each, rejecting lines
-/// outside the accepted character set and preserving order while deduplicating.
 fn parse_model_names(output: &str) -> Vec<String> {
-    let mut seen = FastSet::default();
-    output
-        .lines()
-        .map(str::trim)
-        .filter(|name| {
-            name.bytes()
-                .next()
-                .is_some_and(|byte| byte.is_ascii_alphanumeric())
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:/".contains(&byte))
-        })
-        .filter(|name| seen.insert((*name).to_string()))
-        .map(str::to_string)
-        .collect()
+    filter_model_names(output.lines())
 }
 
 /// Bound both runtime and stdout size. A hung CLI or inherited stdout pipe

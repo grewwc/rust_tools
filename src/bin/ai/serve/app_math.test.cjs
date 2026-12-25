@@ -1700,7 +1700,7 @@ test("a math slot cannot manufacture a link or inject markup into href", () => {
 
 function mountPaintFeed(context) {
   const liveEntry = {}, base = context.executionBase(), sid = context.sessionId;
-  context.traecliReply = null;
+  context.proxyReply = null;
   context.owner = { base, sid, turn: context.executionState(sid, base).turn, liveEntry };
   context.updateExecutionModel({ kind: "live", entry: liveEntry }, sid, base);
   // The paint body updates thinking summaries; the harness evaluates only the

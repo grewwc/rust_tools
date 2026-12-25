@@ -633,7 +633,7 @@ pub(in crate::ai) async fn run_with_cli(
         // bar on "build" for `a -s` / `--agent` launches.
         current_agent: cli.agent.clone().unwrap_or_else(|| "build".to_string()),
         session_default_subagent_backend: Default::default(),
-        session_default_subagent_model: None,
+        session_default_subagent_worker_models: Default::default(),
         session_default_kernel_subagent_model: None,
         session_default_skills: Vec::new(),
         current_agent_manifest: None,

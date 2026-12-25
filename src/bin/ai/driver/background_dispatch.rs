@@ -1676,7 +1676,7 @@ mod tests {
             // Normal kernel continuation remains rejected; decoded background goals ignore it.
             assert_eq!(
                 backend.continuation(&context).unwrap_err(),
-                "'backend_continue_from' needs backend 'traecli'"
+                "'backend_continue_from' needs backend 'traecli' or 'codex'"
             );
             let continuation =
                 super::prepare_background_subagent_continuation(backend.as_ref(), &context)
@@ -2932,17 +2932,12 @@ fn start_background_task(
     // parent's effort here. Result wording stays in the task record.
     let identity = backend.attribution(&task_tools::ModelContext {
         kernel_model: model_override.as_deref().unwrap_or(&app.current_model),
-        backend_model: backend_model.as_deref(),
-        session_worker_model: None,
+        worker_model: task_tools::WorkerModelInput::Resolved(backend_model.as_deref()),
         kernel_reasoning_effort: None,
         backend_reasoning_effort: backend_reasoning_effort.as_deref(),
         selection_explanation: "",
     });
-    let backend_model = if backend.descriptor().supports_worker_model {
-        Some(identity.model)
-    } else {
-        backend_model
-    };
+    let backend_model = identity.worker_model_override;
     let backend_reasoning_effort = identity.reasoning_effort;
     if execution_mode == task_tools::ExecutionMode::External
         && let Some(task_id) = task_id.as_deref()
@@ -3062,7 +3057,7 @@ fn start_background_task(
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let scoped_cwd_dir = if inherit.cwd {
+    let scoped_cwd_dir = if inherit.cwd || backend.descriptor().manages_private_cwd {
         None
     } else {
         runtime_ctx::make_subagent_cwd(&scratch_base_for_cwd, &scope_task_id)

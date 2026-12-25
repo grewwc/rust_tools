@@ -34,21 +34,33 @@ HTTP/SSE surface lives in `mod.rs`.
    it, while the daemon survives; in unwind builds `run_tool_guarded`
    (`tools/registry/common.rs`) converts the panic into an ordinary tool error
    instead. Tool implementations must turn panics into ordinary tool errors.
-   Read-only cwd commands answer without waiting for a turn to exit. A proxy
-   child runs its explicit submission first, then resumes the same TraeCLI
+   Read-only cwd commands answer without waiting for a turn to exit. The
+   browser and serve-chat use `subagent_backends` from `server_info` (`info.rs`)
+   and request the selected backend's catalog with `GET /subagent-models?backend=…`.
+   `SessionServeConfig` stores external worker models
+   by backend, keeps a separate kernel model, and reads legacy `subagent_model`
+   values as TraeCLI preferences. `/subagent` picks the worker backend and model.
+   `/use` also enables the sticky agent-team skill.
+   The browser saves Team selections with `POST /sessions/{id}/config`, sends
+   typed `/use`, `/subagent`, and `/proxy` through the session turn stream, and
+   reloads session config when the stream finishes.
+   A proxy child runs its explicit submission first, then resumes the same CLI
    thread for foreground side notes queued through serve. Terminal notes
    stay with the local native turn, and room mail waits for a native turn.
-   Foreground proxy threads start with `-s danger-full-access` so commands can
+   Foreground proxy threads use `danger-full-access` so commands can
    use the host user's filesystem permissions, including the serve state
-   directory and additional workspace directories by path. The TraeCLI process
+   directory and additional workspace directories by path. The backend process
    inherits the turn environment and uses the host user's existing login
    configuration. It also receives the native user-only directory grant marker.
+   Serve launches Codex directly from the daemon's `PATH` or `CODEX_BIN`. For
+   a shell alias, use an executable wrapper or symlink on `PATH`, or point
+   `CODEX_BIN` at the executable.
    Fresh proxy launches forward additional native writable roots with `--add-dir`.
-   TraeCLI owns its tool approval policy and the host sandbox permits host-accessible paths.
-   `restore_serve_mode` (`driver/proxy.rs`) clears a saved resume ID whose
-   sandbox marker is missing or differs from the current launch policy. The
-   next relayed message starts a new TraeCLI thread and the displayed transcript
-   is preserved.
+   Each backend owns its tool approval policy.
+   `restore_serve_mode` (`driver/proxy.rs`) reads the current session's proxy
+   record and exits the mode if the working directory or inherited backend
+   changed. It clears an incompatible thread ID or sandbox so the next relay
+   starts a new thread and preserves the displayed transcript.
    The driver holds the native work and turn leases during proxy routing and
    transcript writes, so a restarted daemon can adopt a surviving child.
    `post_turn_sse` (`mod.rs`) rejects new submissions while that session has
@@ -59,12 +71,13 @@ HTTP/SSE surface lives in `mod.rs`.
    stable delivery ID, reply and activity in one transaction before publishing
    buffered output. Queue acknowledgement follows that commit, and a surviving
    queue entry with a committed ID is removed without another resume.
-   Native context and auto-title inputs exclude these rows because TraeCLI owns
+   Native context and auto-title inputs exclude these rows because the backend owns
    the thread. A rewind that removes a proxy row clears the resume ID in the
    same history transaction. `proxy_transcript_events` (`history.rs`) sends
    persisted answers, activity and side notes in order, including when the live
    FIFO is absent. `renderHistoryRow` (`app.html`) places stored activity before
-   the merged reply and leaves failures visible between disclosure groups.
+   the merged reply and shows failed command and tool counts in the activity
+   disclosure summary.
    Proxy preview frames carry the canonical input ID and step index, so mounted
    history owns matching activity as soon as the reply appears. `ExecTrace`
    (`tools/task_tools/traecli/proxy.rs`) bounds previews by count and encoded

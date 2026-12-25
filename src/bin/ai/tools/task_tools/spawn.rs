@@ -192,7 +192,7 @@ impl PreparedSubagentTask {
         {
             self.backend_model
                 .as_deref()
-                .expect("backend execution model is resolved during task preparation")
+                .unwrap_or(CLI_DEFAULT_MODEL_LABEL)
         } else {
             &self.model
         }
@@ -373,18 +373,6 @@ pub(crate) fn prepare_subagent_task(args: &Value) -> Result<PreparedSubagentTask
     });
     let implementation = backend.resolve();
     let descriptor = implementation.descriptor();
-    // The worker model belongs to the external backend, never to the main
-    // agent's model registry. Per-call choices override the session pick.
-    let backend_model = backend_model.or_else(|| {
-        descriptor
-            .supports_worker_model
-            .then(|| {
-                cached
-                    .as_ref()
-                    .and_then(|ctx| ctx.app_proto.session_default_subagent_model.clone())
-            })
-            .flatten()
-    });
     let show_backend_launch_tag = explicit_backend.is_some()
         || implementation.execution_mode() == ExecutionMode::External
         || session_backend.resolve().execution_mode() == ExecutionMode::External;
@@ -481,17 +469,17 @@ pub(crate) fn prepare_subagent_task(args: &Value) -> Result<PreparedSubagentTask
     );
     let identity = implementation.attribution(&ModelContext {
         kernel_model: &selected_model,
-        backend_model: backend_model.as_deref(),
-        session_worker_model: None,
+        worker_model: WorkerModelInput::Select {
+            explicit: backend_model.as_deref(),
+            session: cached
+                .as_ref()
+                .and_then(|ctx| ctx.app_proto.worker_model(backend)),
+        },
         kernel_reasoning_effort: Some(kernel_reasoning_effort),
         backend_reasoning_effort: None,
         selection_explanation: &selection_explanation,
     });
-    let backend_model = if descriptor.supports_worker_model {
-        Some(identity.model)
-    } else {
-        backend_model
-    };
+    let backend_model = identity.worker_model_override;
     let reasoning_effort = identity.reasoning_effort;
 
     let prompt = wrap_subagent_prompt(description, prompt, response_schema.as_ref());

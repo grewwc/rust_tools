@@ -7,8 +7,11 @@ use serde_json::Value;
 
 use super::backend::{Backend, BackendId, Descriptor};
 
+mod codex;
 mod kernel;
 mod traecli;
+
+pub(crate) const SUBAGENT_MODEL_USAGE: &str = "[model|--model <id>]";
 
 pub(crate) struct BackendRegistry {
     backends: FastMap<BackendId, Arc<dyn Backend>>,
@@ -116,13 +119,14 @@ impl BackendRegistry {
         let choices = self
             .use_descriptors()
             .into_iter()
-            .map(|descriptor| {
-                let name = descriptor.use_names[0];
-                if descriptor.supports_model_pick {
-                    format!("{name} [model]")
-                } else {
-                    name.to_string()
-                }
+            .flat_map(|descriptor| {
+                descriptor.use_names.iter().map(move |name| {
+                    if descriptor.supports_model_pick {
+                        format!("{name} {SUBAGENT_MODEL_USAGE}")
+                    } else {
+                        name.to_string()
+                    }
+                })
             })
             .collect::<Vec<_>>()
             .join("|");
@@ -275,9 +279,10 @@ impl BackendRegistry {
 }
 
 static BACKENDS: LazyLock<BackendRegistry> = LazyLock::new(|| {
-    let backends: [Arc<dyn Backend>; 2] = [
+    let backends: [Arc<dyn Backend>; 3] = [
         Arc::new(kernel::KernelBackend),
         Arc::new(traecli::TraeCliBackend),
+        Arc::new(codex::CodexBackend),
     ];
     BackendRegistry::new(backends).expect("invalid subagent backend registry")
 });
@@ -362,11 +367,11 @@ mod tests {
         for (value, expected) in [
             (
                 Value::from(" "),
-                "unknown subagent backend ' ' (expected 'kernel' or 'traecli')",
+                "unknown subagent backend ' ' (expected 'kernel' or 'traecli' or 'codex')",
             ),
             (
                 Value::from("other"),
-                "unknown subagent backend 'other' (expected 'kernel' or 'traecli')",
+                "unknown subagent backend 'other' (expected 'kernel' or 'traecli' or 'codex')",
             ),
             (Value::from(1), "'backend' must be a string"),
         ] {
@@ -374,20 +379,20 @@ mod tests {
         }
         assert_eq!(
             registry.use_usage(),
-            "/use [traecli [model]|kernel [model]]"
+            "/use [traecli [model|--model <id>]|kernel [model|--model <id>]|codex [model|--model <id>]]"
         );
-        assert_eq!(registry.use_names(), ["traecli", "kernel"]);
+        assert_eq!(registry.use_names(), ["traecli", "kernel", "codex"]);
         assert_eq!(
             registry.resume_backend_for(BackendId::KERNEL),
             BackendId::TRAECLI
         );
         assert_eq!(
             registry.resume_required_error(),
-            "'backend_continue_from' needs backend 'traecli'"
+            "'backend_continue_from' needs backend 'traecli' or 'codex'"
         );
         assert_eq!(
             registry.sandbox_required_error(),
-            "'backend_sandbox' needs backend 'traecli'"
+            "'backend_sandbox' needs backend 'traecli' or 'codex'"
         );
         assert_eq!(BackendId::KERNEL.stored_value().as_deref(), Some("kernel"));
         assert_eq!(
@@ -403,35 +408,47 @@ mod tests {
         }
 
         // A metadata-only plugin must reach every consumer without model discovery.
-        static CODEX: Descriptor = Descriptor {
-            id: BackendId::new("codex"),
-            task_names: &["codex", "codex-cli"],
-            use_names: &["codex", "cx"],
+        static FIXTURE: Descriptor = Descriptor {
+            id: BackendId::new("fixture"),
+            task_names: &["fixture", "fixture-cli"],
+            use_names: &["fixture", "fx"],
             supports_worker_model: true,
             supports_resume: true,
-            display_order: 2,
-            use_order: 2,
+            display_order: 3,
+            use_order: 3,
             text: super::super::backend::BackendText {
-                display_name: "Codex",
-                worker_model_label: Some("Codex worker model"),
-                worker_model_schema: Some("Codex model choice."),
-                continuation_schema: Some("Codex resume target."),
+                display_name: "Fixture",
+                worker_model_label: Some("Fixture worker model"),
+                worker_model_schema: Some("Fixture model choice."),
+                continuation_schema: Some("Fixture resume target."),
                 ..kernel::DESCRIPTOR.text
             },
             ..kernel::DESCRIPTOR
         };
-        let plugins = make(vec![&kernel::DESCRIPTOR, &traecli::DESCRIPTOR, &CODEX]).unwrap();
-        assert_eq!(plugins.use_id("cx"), Some(CODEX.id));
-        assert_eq!(plugins.worker_use_id("cx"), Some(CODEX.id));
-        assert_eq!(plugins.task_id("codex-cli"), Some(CODEX.id));
-        assert_eq!(plugins.canonical_id("codex-cli"), None);
+        let plugins = make(vec![
+            &kernel::DESCRIPTOR,
+            &traecli::DESCRIPTOR,
+            &codex::DESCRIPTOR,
+            &FIXTURE,
+        ])
+        .unwrap();
+        assert_eq!(plugins.use_id("fx"), Some(FIXTURE.id));
+        assert_eq!(plugins.worker_use_id("fx"), Some(FIXTURE.id));
+        assert_eq!(plugins.task_id("fixture-cli"), Some(FIXTURE.id));
+        assert_eq!(plugins.canonical_id("fixture-cli"), None);
         assert_eq!(
             plugins.use_usage(),
-            "/use [traecli [model]|kernel [model]|codex [model]]"
+            concat!(
+                "/use [traecli [model|--model <id>]|kernel [model|--model <id>]|codex [model|--model <id>]",
+                "|fixture [model|--model <id>]|fx [model|--model <id>]]"
+            )
         );
-        assert_eq!(plugins.use_names(), ["traecli", "kernel", "codex", "cx"]);
-        assert_eq!(plugins.resume_backend_for(CODEX.id), CODEX.id);
-        assert_eq!(plugins.worker_backend_for(CODEX.id), Some(CODEX.id));
+        assert_eq!(
+            plugins.use_names(),
+            ["traecli", "kernel", "codex", "fixture", "fx"]
+        );
+        assert_eq!(plugins.resume_backend_for(FIXTURE.id), FIXTURE.id);
+        assert_eq!(plugins.worker_backend_for(FIXTURE.id), Some(FIXTURE.id));
         assert_eq!(
             plugins.worker_backend_for(BackendId::KERNEL),
             Some(BackendId::TRAECLI)
@@ -439,7 +456,7 @@ mod tests {
         // A plugin without sandbox support does not widen the sandbox field.
         assert_eq!(
             plugins.sandbox_required_error(),
-            "'backend_sandbox' needs backend 'traecli'"
+            "'backend_sandbox' needs backend 'traecli' or 'codex'"
         );
         let schema_template = serde_json::json!({
             "backend": { "enum": ["{subagent.backend_ids}"], "description": "{subagent.backend_choices}" },
@@ -452,44 +469,56 @@ mod tests {
         registry.expand_tool_schema(&mut original);
         assert_eq!(
             original["backend"]["enum"],
-            serde_json::json!(["kernel", "traecli"])
+            serde_json::json!(["kernel", "traecli", "codex"])
         );
-        assert_eq!(original["backend"]["description"], "'kernel' or 'traecli'");
+        assert_eq!(
+            original["backend"]["description"],
+            "'kernel' or 'traecli' or 'codex'"
+        );
         assert_eq!(
             original["backend_model"],
-            traecli::DESCRIPTOR.text.worker_model_schema.unwrap()
+            format!(
+                "{} {}",
+                traecli::DESCRIPTOR.text.worker_model_schema.unwrap(),
+                codex::DESCRIPTOR.text.worker_model_schema.unwrap()
+            )
         );
         assert_eq!(
             original["backend_continue_from"],
-            traecli::DESCRIPTOR.text.continuation_schema.unwrap()
+            format!(
+                "{} {}",
+                traecli::DESCRIPTOR.text.continuation_schema.unwrap(),
+                codex::DESCRIPTOR.text.continuation_schema.unwrap()
+            )
         );
         assert_eq!(
             original["backend_sandbox"],
-            traecli::DESCRIPTOR.text.sandbox_schema.unwrap()
+            format!(
+                "{} {}",
+                traecli::DESCRIPTOR.text.sandbox_schema.unwrap(),
+                codex::DESCRIPTOR.text.sandbox_schema.unwrap()
+            )
         );
         let mut extended = schema_template;
         plugins.expand_tool_schema(&mut extended);
         assert_eq!(
             extended["backend"]["enum"],
-            serde_json::json!(["kernel", "traecli", "codex"])
+            serde_json::json!(["kernel", "traecli", "codex", "fixture"])
         );
-        assert_eq!(extended["model"], "'traecli' or 'codex'");
+        assert_eq!(extended["model"], "'traecli' or 'codex' or 'fixture'");
         assert!(
             extended["backend_model"]
                 .as_str()
                 .unwrap()
-                .ends_with("Codex model choice.")
+                .ends_with("Fixture model choice.")
         );
         assert!(
             extended["backend_continue_from"]
                 .as_str()
                 .unwrap()
-                .ends_with("Codex resume target.")
+                .ends_with("Fixture resume target.")
         );
-        assert_eq!(
-            extended["backend_sandbox"],
-            traecli::DESCRIPTOR.text.sandbox_schema.unwrap()
-        );
+        assert_eq!(extended["backend_sandbox"], original["backend_sandbox"]);
     }
 
     #[tokio::test]

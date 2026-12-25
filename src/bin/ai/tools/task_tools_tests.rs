@@ -373,7 +373,7 @@ pub(super) fn test_app_with_model(current_model: String) -> App {
         current_model,
         current_agent: "build".to_string(),
         session_default_subagent_backend: Default::default(),
-        session_default_subagent_model: None,
+        session_default_subagent_worker_models: Default::default(),
         session_default_kernel_subagent_model: None,
         session_default_skills: Vec::new(),
         current_agent_manifest: None,
@@ -606,7 +606,8 @@ fn prepare_subagent_task_uses_session_default_backend() {
     );
     let mut app = test_app_with_model(current_model);
     app.session_default_subagent_backend = SubagentBackend::TraeCli;
-    app.session_default_subagent_model = Some("GPT-6.1-Sol".to_string());
+    app.session_default_subagent_worker_models
+        .insert("traecli".to_string(), "GPT-6.1-Sol".to_string());
     let ctx = DriverContext::new(
         app,
         Arc::new(std::sync::Mutex::new(McpClient::new())),
@@ -842,7 +843,8 @@ fn use_command_task_preparation_prefers_explicit_worker_model_over_session() {
     );
     let mut app = test_app_with_model(current_model.clone());
     app.session_default_subagent_backend = SubagentBackend::TraeCli;
-    app.session_default_subagent_model = Some("session-worker-model".to_string());
+    app.session_default_subagent_worker_models
+        .insert("traecli".to_string(), "session-worker-model".to_string());
     let ctx = DriverContext::new(
         app,
         Arc::new(std::sync::Mutex::new(McpClient::new())),
@@ -956,7 +958,8 @@ fn use_command_task_preparation_applies_worker_model_with_kernel_session() {
         AgentMode::Subagent,
     );
     let mut app = test_app_with_model(current_model);
-    app.session_default_subagent_model = Some("session-worker-model".to_string());
+    app.session_default_subagent_worker_models
+        .insert("traecli".to_string(), "session-worker-model".to_string());
     let ctx = DriverContext::new(
         app,
         Arc::new(std::sync::Mutex::new(McpClient::new())),
@@ -1086,6 +1089,115 @@ fn prepare_subagent_task_continue_from_omitted_backend_infers_traecli() {
 }
 
 #[test]
+fn prepare_subagent_task_codex_resume_uses_selected_backend_and_its_model() {
+    use super::BackendId;
+
+    let model = crate::ai::model_names::all()
+        .first()
+        .map(|model| crate::ai::model_names::model_handle(model))
+        .expect("model registry must contain at least one model");
+    let mut app = test_app_with_model(model);
+    app.session_default_subagent_backend = BackendId::CODEX;
+    app.session_default_subagent_worker_models = [
+        ("traecli".to_owned(), "traecli-model".to_owned()),
+        ("codex".to_owned(), "codex-model".to_owned()),
+    ]
+    .into_iter()
+    .collect();
+    let ctx = DriverContext::new(
+        app,
+        Arc::new(std::sync::Mutex::new(McpClient::new())),
+        Arc::new(Vec::new()),
+        Arc::new(vec![manifest(
+            "navigator",
+            "Read-only navigator",
+            AgentMode::Subagent,
+        )]),
+    );
+    DRIVER_CTX.sync_scope(ctx, || {
+        let mut args = serde_json::json!({
+            "description": "Resume navigation",
+            "prompt": "Continue the earlier investigation.",
+            "agent": "navigator",
+            "backend_continue_from": "task_previous"
+        });
+        let prepared = prepare_subagent_task(&args).unwrap();
+        assert_eq!(prepared.backend, BackendId::CODEX);
+        assert_eq!(prepared.backend_model.as_deref(), Some("codex-model"));
+        args["backend"] = serde_json::json!("traecli");
+        let prepared = prepare_subagent_task(&args).unwrap();
+        assert_eq!(prepared.backend, BackendId::TRAECLI);
+        assert_eq!(prepared.backend_model.as_deref(), Some("traecli-model"));
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_missing_executable_is_immediate_per_task_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if super::external_backend_test_support::isolate_dispatch_test(concat!(
+        "ai::tools::task_tools::tests::",
+        "codex_missing_executable_is_immediate_per_task_failure"
+    )) {
+        return;
+    }
+    let _env = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let root = std::env::temp_dir().join(format!("codex-admission-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let executable = root.join("missing codex");
+    unsafe { std::env::set_var("CODEX_BIN", &executable) };
+
+    let mut app = crate::ai::middleware::test_util::test_app();
+    app.session_id = format!("test-{}", uuid::Uuid::new_v4().simple());
+    app.config.history_file = root.join("history.sqlite");
+    app.os
+        .lock()
+        .unwrap()
+        .begin_foreground("parent".to_owned(), String::new(), 10, 8, None);
+    let session = app.session_id.clone();
+    let ctx = DriverContext::new(
+        app,
+        Arc::new(std::sync::Mutex::new(McpClient::new())),
+        Arc::new(Vec::new()),
+        Arc::new(vec![manifest(
+            "navigator",
+            "Read-only navigator",
+            AgentMode::Subagent,
+        )]),
+    );
+    crate::ai::driver::runtime_ctx::TURN_IDENTITY.sync_scope((session.clone(), 0), || {
+        DRIVER_CTX.sync_scope(ctx, || {
+            let args = serde_json::json!({"tasks": [
+                {"description": "Inspect project", "prompt": "Inspect code.", "agent": "navigator", "backend": "kernel"},
+                {"description": "Locate task tool", "prompt": "Find task spawning.", "agent": "navigator", "backend": "codex"}
+            ]});
+            let error = format!(
+                "codex backend requested but executable '{}' was not found or is not executable; install codex or set CODEX_BIN",
+                executable.display()
+            );
+            for non_executable in [false, true] {
+                if non_executable {
+                    std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+                    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o600)).unwrap();
+                }
+                let result: serde_json::Value = serde_json::from_str(&execute_task_spawn(&args).unwrap()).unwrap();
+                assert_eq!(result["spawned"], 1);
+                assert_eq!(result["failed"], 1);
+                assert_eq!(result["tasks"][1]["backend"], "codex");
+                assert_eq!(result["tasks"][1]["status"], "failed");
+                assert_eq!(result["tasks"][1]["error"], error);
+                assert!(result["tasks"][1].get("task_id").is_none());
+            }
+            discard_tasks_for_session(&session);
+        });
+    });
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn prepare_subagent_task_continue_from_rejects_explicit_kernel() {
     let current_model = crate::ai::model_names::all()
         .first()
@@ -1115,8 +1227,10 @@ fn prepare_subagent_task_continue_from_rejects_explicit_kernel() {
         Err(error) => error,
     };
 
-    assert!(error.contains("backend_continue_from"), "{error}");
-    assert!(error.contains("traecli"), "{error}");
+    assert_eq!(
+        error,
+        "'backend_continue_from' needs backend 'traecli' or 'codex'"
+    );
 }
 
 #[test]
@@ -1227,7 +1341,7 @@ fn prepare_subagent_task_rejects_sandbox_for_kernel_and_resume() {
         args
     };
 
-    // The field is traecli-only: an explicit kernel backend is rejected even
+    // An explicit kernel backend is rejected even
     // when the session default is traecli.
     let error = DRIVER_CTX
         .sync_scope(new_context(SubagentBackend::TraeCli), || {
@@ -1235,7 +1349,10 @@ fn prepare_subagent_task_rejects_sandbox_for_kernel_and_resume() {
         })
         .err()
         .expect("backend_sandbox must be rejected for an explicit kernel backend");
-    assert_eq!(error, "'backend_sandbox' needs backend 'traecli'");
+    assert_eq!(
+        error,
+        "'backend_sandbox' needs backend 'traecli' or 'codex'"
+    );
     // A session-default kernel backend is rejected the same way.
     let error = DRIVER_CTX
         .sync_scope(new_context(SubagentBackend::Kernel), || {
@@ -1243,7 +1360,10 @@ fn prepare_subagent_task_rejects_sandbox_for_kernel_and_resume() {
         })
         .err()
         .expect("backend_sandbox must be rejected for a session-default kernel backend");
-    assert_eq!(error, "'backend_sandbox' needs backend 'traecli'");
+    assert_eq!(
+        error,
+        "'backend_sandbox' needs backend 'traecli' or 'codex'"
+    );
     // Without the field the same kernel call still prepares.
     let mut plain = spawn_args(serde_json::json!({}));
     plain.as_object_mut().unwrap().remove("backend_sandbox");

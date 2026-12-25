@@ -2,14 +2,12 @@
 //! (`session_list`, `session_read`, `session_search`) to external subagent
 //! backends.
 //!
-//! External backends such as TraeCLI run as separate processes and do not
-//! receive the in-process tool registry. Spawning `a` with
-//! `--session-mcp-server <history-file>` starts this server bound to the parent
-//! runtime's session store; the TraeCLI runner passes the same executable
-//! through its `-c 'mcp_servers.<name>={...}'` config override. The tool
-//! implementations are the ones the in-process agent uses
-//! (`tools::session_tools`), so session-id validation, pagination, and the
-//! read-only boundary stay identical.
+//! TraeCLI and Codex receive these tools over stdio in separate processes.
+//! Running `a --session-mcp-server <history-file>` binds the server to the parent
+//! runtime's session store. Both runners configure this invocation through
+//! `-c 'mcp_servers.<name>={...}'`. The in-process agent uses the same tool
+//! implementations (`tools::session_tools`) for session-id validation,
+//! pagination, and read-only access.
 
 use std::path::{Path, PathBuf};
 
@@ -30,9 +28,8 @@ pub(in crate::ai) const SESSION_MCP_SERVER_NAME: &str = "a_session";
 
 /// Backend-neutral launch descriptor for the session-tools MCP server.
 ///
-/// External backends (TraeCLI today, future Codex/Claude/OpenCode CLIs)
-/// translate this into their own MCP configuration instead of duplicating the
-/// command/argument layout.
+/// TraeCLI and Codex use this descriptor to configure the subprocess MCP server
+/// with a shared command and argument layout.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::ai) struct SessionMcpServerSpec {
     pub(in crate::ai) command: PathBuf,

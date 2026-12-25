@@ -260,7 +260,8 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // Warm side-note metadata uses --acc-soft to stay readable on its tint.
   // TraeCLI activity follows the responsive execution-card insets.
   // The proxy status shares the footer row and wraps beside the mode button.
-  assert.equal(Buffer.byteLength(css), 124633);
+  // Team backend choices wrap to fit the available width.
+  assert.equal(Buffer.byteLength(css), 124654);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "8dd8d48a7a2373d3c4566bd780a429fb535132f893f471478eaa31cf23c91d00");
+    "61c248b17e17b2e7e168e71f24f52910e1dacac7cd700e358e5be1ec2ba4140b");
 });

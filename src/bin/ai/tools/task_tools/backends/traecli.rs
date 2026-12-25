@@ -1,14 +1,16 @@
 //! Thin adapter over the existing TraeCLI argv, protocol, retries, and parser.
 
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{Arc, atomic::AtomicBool};
 
 use super::super::backend::{
     Admission, Backend, BackendFuture, BackendId, BackendText, BackendUsageAccounting,
     Continuation, ContinueContext, Descriptor, Events, ExecutionIdentity, ModelContext,
-    ModelDiscovery, Outcome, RunContext, SideNoteMode, UsageSettlement,
-    validate_external_skill_context,
+    ModelDiscovery, ModelDiscoveryKind, Outcome, RunContext, SideNoteMode, UsageSettlement,
+    WorkerModelInput, external_identity, validate_external_skill_context,
 };
-use super::super::{backend_session, traecli as runner, traecli_models};
+use super::super::{backend_session, exec, traecli as runner, traecli_models};
 
 pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     id: BackendId::TRAECLI,
@@ -18,6 +20,8 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     supports_worker_model: true,
     supports_resume: true,
     supports_sandbox: true,
+    supports_proxy: true,
+    manages_private_cwd: false,
     // Agent-team side notes are prepended from the task queue during
     // backend_continue_from, outside the `traecli queue` flow.
     side_notes: SideNoteMode::DeferredContinuation,
@@ -26,7 +30,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     model_discovery: Some(ModelDiscovery {
         binary: "traecli",
         binary_env: "TRAECLI_BIN",
-        arguments: &["models"],
+        kind: ModelDiscoveryKind::Command(&["models"]),
         cache_key: "models",
     }),
     text: BackendText {
@@ -40,7 +44,7 @@ pub(super) const DESCRIPTOR: Descriptor = Descriptor {
         continue_target_error: Some(runner::CONTINUE_TARGET_ERROR),
         session_footer: Some("Backend session: {session} (resume it via `backend_continue_from`)"),
         worker_model_schema: Some(
-            "Model for backend 'traecli' (see `traecli models`); ignored otherwise. An explicit value overrides the /use session worker model, then TRAECLI_MODEL, ai.traecli.default_model, and built-in 'GPT-5.6-Sol' defaults.",
+            "For 'traecli', the model precedence is backend_model, the session's TraeCLI worker model, TRAECLI_MODEL, ai.traecli.default_model, then the built-in default 'GPT-5.6-Sol'. List models with `traecli models`.",
         ),
         continuation_schema: Some(
             "Continue a previous traecli run by terminal task_id or traecli session UUID. Agent-team requires a recorded sandbox for the thread in the parent session. Start a fresh task for older threads without a sandbox record.",
@@ -73,34 +77,27 @@ impl Backend for TraeCliBackend {
     }
 
     fn attribution(&self, context: &ModelContext<'_>) -> ExecutionIdentity {
-        let model =
-            runner::traecli_model_for(context.backend_model.or(context.session_worker_model));
-        let agent_reason = context
-            .selection_explanation
-            .split_once('\n')
-            .map(|(agent_reason, _)| agent_reason)
-            .unwrap_or(context.selection_explanation);
-        let model_reason = DESCRIPTOR
-            .text
-            .model_reason
-            .unwrap()
-            .replace("{model}", &model);
-        ExecutionIdentity {
-            backend: DESCRIPTOR.id,
-            model,
-            reasoning_effort: context
-                .backend_reasoning_effort
-                .and_then(runner::normalize_traecli_reasoning_effort)
-                .map(str::to_string),
-            selection_explanation: format!("{agent_reason}\n{model_reason}"),
-        }
+        let model = match context.worker_model {
+            WorkerModelInput::Select { explicit, session } => {
+                runner::traecli_model_for(explicit.or(session))
+            }
+            WorkerModelInput::Resolved(Some(model)) => model.to_owned(),
+            // Older scheduled TraeCLI goals may predate frozen worker models.
+            WorkerModelInput::Resolved(None) => runner::traecli_model_for(None),
+        };
+        external_identity(
+            &DESCRIPTOR,
+            context,
+            Some(model),
+            runner::normalize_traecli_reasoning_effort,
+        )
     }
 
     fn continuation(&self, context: &ContinueContext<'_>) -> Result<Continuation, String> {
         backend_session::prepare_continuation(
             DESCRIPTOR.id,
             context,
-            runner::looks_like_session_id,
+            backend_session::looks_like_session_id,
             DESCRIPTOR.text.continue_target_error.unwrap(),
         )
     }
@@ -109,101 +106,46 @@ impl Backend for TraeCliBackend {
         traecli_models::traecli_model_names()
     }
 
+    fn proxy_command(
+        &self,
+        launch: &super::super::backend::ProxyLaunch<'_>,
+    ) -> std::io::Result<std::process::Command> {
+        Ok(runner::proxy_command(launch))
+    }
+
+    fn proxy_usage_source(&self) -> &'static str {
+        "proxy:traecli"
+    }
+
     fn usage_accounting(
         &self,
         settlement: UsageSettlement,
         resume_session: Option<&str>,
     ) -> Option<Box<dyn BackendUsageAccounting>> {
-        Some(Box::new(runner::TraeCliUsage::new(settlement, resume_session)))
+        Some(Box::new(exec::usage::ExecUsage::new(
+            DESCRIPTOR.id,
+            settlement,
+            resume_session,
+        )))
     }
 
     fn run<'a>(
         &'a self,
         context: RunContext,
-        mut events: Events,
+        events: Events,
         cancel: Arc<AtomicBool>,
     ) -> BackendFuture<'a, Outcome> {
-        Box::pin(async move {
-            let RunContext::External(mut spec) = context else {
-                return Outcome::failed(
-                    "traecli backend requires an external run context".to_string(),
-                    &events,
-                    DESCRIPTOR.text.default_progress,
-                );
-            };
-            if let Some(slot) = &events.phase_slot {
-                spec.phase_slot = Some(slot.clone());
-            } else {
-                events.phase_slot = spec.phase_slot.clone();
-            }
-            let slot = events
-                .session_slot
-                .get_or_insert_with(|| Arc::new(Mutex::new(None)))
-                .clone();
-            if let Err(error) = validate_external_skill_context(&spec) {
-                return Outcome::failed(error, &events, DESCRIPTOR.text.default_progress);
-            }
-            let evidence_slot = Arc::new(Mutex::new(None));
-            let result = runner::run_traecli_subagent_with_events(
-                &spec,
-                cancel,
-                slot,
-                evidence_slot.clone(),
-                events.usage_account.clone(),
-            )
-            .await;
-            let evidence = super::super::registry::lock_unpoisoned(&evidence_slot).clone();
-            execution_outcome(result, evidence, &events)
-        })
+        Box::pin(exec::run_backend(&runner::PROFILE, context, events, cancel))
     }
 }
 
+#[cfg(test)]
 fn execution_outcome(
     result: Result<runner::TraeCliOutcome, String>,
     evidence: Option<runner::TraeCliOutcome>,
     events: &Events,
 ) -> Outcome {
-    let (mut outcome, final_body) = match result {
-        Ok(final_body) => (
-            Outcome {
-                backend_session: events
-                    .session_slot
-                    .as_ref()
-                    .and_then(backend_session::captured_session),
-                ..Outcome::default()
-            },
-            Some(final_body),
-        ),
-        Err(error) => (
-            Outcome::failed(error, events, DESCRIPTOR.text.default_progress),
-            evidence,
-        ),
-    };
-    if let Some(final_body) = final_body {
-        // The parent sees every assistant message of a multi-turn run; response
-        // validation, handoff parsing, and verification extraction keep reading
-        // the final assistant text alone. A failed parse can contain only a
-        // checkpoint, so never replace retained slot evidence with an empty body.
-        let parsed_payload = final_body.parent_payload();
-        if !parsed_payload.trim().is_empty() {
-            if outcome.parent_payload.trim().is_empty() {
-                outcome.parent_payload = parsed_payload;
-            } else if !outcome.parent_payload.contains(parsed_payload.trim()) {
-                outcome
-                    .parent_payload
-                    .push_str("\n\nParsed backend messages (partial result; unverified):\n");
-                outcome.parent_payload.push_str(&parsed_payload);
-            }
-        }
-        if !final_body.result.trim().is_empty() {
-            outcome.validation_body = final_body.result;
-        }
-        outcome.progress = final_body
-            .num_turns
-            .map(|turns| format!("traecli turns {turns}"))
-            .unwrap_or_else(|| DESCRIPTOR.text.default_progress.to_string());
-    }
-    outcome
+    exec::execution_outcome(DESCRIPTOR.id, result, evidence, events)
 }
 
 #[cfg(test)]

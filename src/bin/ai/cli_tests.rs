@@ -573,6 +573,98 @@ fn cli_parser_keeps_clear_and_completion_flags_visible() {
     assert!(names.iter().any(|name| name == "new-session"));
     assert!(names.iter().any(|name| name == "resume"));
     assert!(names.iter().any(|name| name == "generate-completions"));
+    assert!(!names.iter().any(|name| name == "complete-subagent-models"));
+}
+
+#[test]
+fn complete_subagent_models_handles_only_standalone_queries() {
+    let query = |args: &[&str]| {
+        let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let mut output = Vec::new();
+        let handled = super::try_complete_subagent_models(&args, &mut output);
+        (handled, String::from_utf8(output).unwrap())
+    };
+    let flag = super::COMPLETE_SUBAGENT_MODELS_FLAG;
+    for args in [
+        &["a", flag][..],
+        &["a", flag, "unknown"],
+        &["a", flag, "kernel", "extra"],
+    ] {
+        assert_eq!(query(args), (true, String::new()));
+    }
+    assert_eq!(query(&["a", "--", flag, "kernel"]), (false, String::new()));
+    assert_eq!(query(&["a", "/subagent", "codex"]), (false, String::new()));
+
+    let kernel = super::backend_model_names(crate::ai::tools::task_tools::BackendId::KERNEL);
+    assert!(!kernel.is_empty());
+    let kernel_output = format!("{}\n", kernel.join("\n"));
+    crate::ai::tools::task_tools::with_traecli_model_names_for_test(
+        vec!["trae-model-one".to_owned(), "trae-model-two".to_owned()],
+        || {
+            assert_eq!(query(&["a", flag, "kernel"]), (true, kernel_output));
+            for name in ["traecli", "coco"] {
+                assert_eq!(
+                    query(&["a", flag, name]),
+                    (true, "trae-model-one\ntrae-model-two\n".to_owned())
+                );
+            }
+        },
+    );
+}
+
+#[test]
+fn subagent_help_uses_registry_task_and_use_names() {
+    let [subagent, use_help, tasks] = super::subagent_command_help();
+    let registry = super::backend_registry();
+    let names = registry
+        .descriptors()
+        .flat_map(|descriptor| descriptor.task_names.iter().copied())
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(tasks.ends_with(&format!("{names}.")));
+    assert!(use_help.starts_with(&registry.use_usage()));
+    for name in registry.use_names() {
+        assert!(subagent.contains(name));
+        assert!(use_help.contains(name));
+    }
+    assert!(subagent.contains("codex [model|--model <id>]"));
+    assert!(tasks.starts_with("/subagent --model <id> uses the active backend."));
+    assert!(tasks.contains("trae-cli"));
+}
+
+#[test]
+fn subagent_shell_completion_uses_separate_backend_queries_and_caches() {
+    let use_names = super::backend_registry().use_names();
+    assert_eq!(use_names, ["traecli", "kernel", "codex"]);
+    let live = super::backend_model_completion_descriptors();
+    let [traecli, codex] = live.as_slice() else {
+        panic!("expected two live model discovery backends");
+    };
+    let static_backends = super::subagent_shell_model_backends()
+        .filter(|descriptor| descriptor.model_discovery.is_none())
+        .collect::<Vec<_>>();
+    assert_eq!(static_backends.len(), 1);
+    assert_eq!(static_backends[0].id.as_str(), "kernel");
+    assert!(!super::static_model_completion_candidates(static_backends[0]).is_empty());
+
+    // Bash and Zsh share the POSIX shell query and keep their own shell caches.
+    for build in [
+        super::backend_model_completion_sh,
+        super::backend_model_completion_fish,
+    ] {
+        let traecli_script = build(traecli);
+        let codex_script = build(codex);
+        assert!(traecli_script.contains(r#""$1" models"#));
+        assert!(traecli_script.contains("TRAECLI_BIN"));
+        assert!(traecli_script.contains("_traecli_models_cache"));
+        assert!(!traecli_script.contains("--complete-subagent-models"));
+        assert!(
+            codex_script.contains(r#"CODEX_BIN="$_a_bin" a --complete-subagent-models 'codex'"#)
+        );
+        assert!(codex_script.contains("_codex_models_cache"));
+        assert!(!codex_script.contains(r#""$1" models"#));
+        assert!(!codex_script.contains("_traecli_models_cache"));
+    }
 }
 
 #[test]
@@ -827,6 +919,42 @@ fn parse_cli_args_keeps_flags_before_slash_command() {
     );
     assert_eq!(cli.model.as_deref(), Some("gpt-test"));
     assert_eq!(cli.args, vec!["/sessions list".to_string()]);
+}
+
+#[test]
+fn subagent_command_model_flag_stays_with_one_shot_command() {
+    let global = ["--model", "parent-model"];
+    let cli = super::parse_cli_args(["a"].into_iter().chain(global).map(str::to_owned));
+    assert_eq!(cli.model.as_deref(), Some("parent-model"));
+    assert!(cli.args.is_empty());
+
+    for (args, command) in [
+        (
+            &["/use", "codex", "--model", "1"][..],
+            "/use codex --model 1",
+        ),
+        (
+            &["/subagent", "codex", "--model", "1"],
+            "/subagent codex --model 1",
+        ),
+        (
+            &[":subagent", "--model", "worker-model"],
+            ":subagent --model worker-model",
+        ),
+    ] {
+        for (options, model) in [(&[][..], None), (&global[..], Some("parent-model"))] {
+            let cli = super::parse_cli_args(
+                ["a"]
+                    .into_iter()
+                    .chain(options.iter().copied())
+                    .chain(args.iter().copied())
+                    .map(str::to_owned),
+            );
+            assert_eq!(cli.model.as_deref(), model, "{command}");
+            assert_eq!(cli.args, [command]);
+            assert!(cli.one_shot_prompt_mode());
+        }
+    }
 }
 
 #[test]

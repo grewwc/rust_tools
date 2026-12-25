@@ -116,6 +116,7 @@ pub fn is_local_command_start(token: &str) -> bool {
             | "audit"
             | "dirs"
             | "use"
+            | "subagent"
             | "reset"
             | "bg"
             | "cd"
@@ -166,8 +167,9 @@ pub fn is_local_command_start(token: &str) -> bool {
 }
 
 /// Commands classified as server-owned. Serve-chat intercepts `/use` and
-/// `/reset` through the config endpoint, and `/plugin` through `POST /plugins`;
-/// the WebUI intercepts `/plugin` the same way.
+/// `/reset` through the config endpoint, and `/plugin` through `POST /plugins`.
+/// `/subagent` uses the config endpoint for standalone backend picks and the
+/// turn child for model-only picks and follow-up prompts.
 /// Other forwarded words must pass `is_local_command_start`; `/memo` is
 /// recognized through its own parser. The turn child executes `/memo`
 /// after pre-turn dispatch, `/audit` and `/distill-session` in the turn
@@ -331,7 +333,7 @@ pub(crate) fn serve_command_title_seed(input: &str) -> Option<String> {
 /// `a` options from behind a slash command, but a token the command itself
 /// interprets must stay verbatim: `/changes -s` means `--stat`, not `--sharp`,
 /// and `/changes -h` means command help, not global help. Keep each entry in
-/// sync with that command's parser (`changes.rs` here): a missing entry
+/// sync with the command's parser: a missing entry
 /// silently re-enables the steal. Tokens match without any `=value` suffix, so
 /// `--open=vscode` is covered by `--open`.
 pub fn local_command_reserved_flags(head: &str) -> &'static [&'static str] {
@@ -343,6 +345,7 @@ pub fn local_command_reserved_flags(head: &str) -> &'static [&'static str] {
         // collides with the global `--files` alias, which would additionally
         // swallow the following token as a file path.
         "audit" => &["-f", "--fast"],
+        "use" | "subagent" => &["--model"],
         // `/git commit -m "..."` / `--message "..."`: the checkpoint parser
         // owns both spellings, and `-m` collides with the global `--model`
         // alias, which would swallow the message as its value.
@@ -591,9 +594,7 @@ pub(crate) fn looks_like_slash_command(input: &str) -> bool {
 /// The relay reserves registered REPL commands and installed plugin commands.
 /// Slash-shaped paths and replies belong to TraeCLI when no local name matches.
 pub(in crate::ai::driver) fn is_proxy_local_command(input: &str) -> bool {
-    is_local_command_start(input)
-        || matches!(local_command_word(input), "subagent")
-        || plugin::resolve_plugin_invocation(input).is_some()
+    is_local_command_start(input) || plugin::resolve_plugin_invocation(input).is_some()
 }
 
 /// True when the trimmed line starts with `prefix` on a word boundary, so
@@ -805,10 +806,22 @@ mod tests {
 
     #[test]
     fn proxy_routing_preserves_repl_commands_and_forwards_literal_replies() {
-        for input in ["/help", ":usage", "/subagent kernel", "/reset", "/skills code"] {
+        for input in [
+            "/help",
+            ":usage",
+            "/subagent kernel",
+            "/reset",
+            "/skills code",
+        ] {
             assert!(super::is_proxy_local_command(input), "{input}");
         }
-        for input in ["/tmp", "/tmp/example", ":)", "subagent", "@reply:last /help"] {
+        for input in [
+            "/tmp",
+            "/tmp/example",
+            ":)",
+            "subagent",
+            "@reply:last /help",
+        ] {
             assert!(!super::is_proxy_local_command(input), "{input}");
         }
         assert!(looks_like_slash_command("/tmp"));

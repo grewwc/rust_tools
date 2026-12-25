@@ -5,6 +5,9 @@ use std::{
 };
 
 use rusqlite::{Connection, OptionalExtension};
+use rust_tools::commonw::FastMap;
+
+use crate::ai::tools::task_tools::BackendId;
 
 use super::super::compress::value_to_string;
 use super::super::sessions::{SessionServeConfig, SessionServeProxy};
@@ -24,13 +27,12 @@ use super::{
     SESSION_DEFAULT_SKILLS_META_KEY, SESSION_MARK_MESSAGE_META_KEY, SESSION_MARKED_META_KEY,
     SESSION_SERVE_AGENT_META_KEY, SESSION_SERVE_EFFORT_META_KEY, SESSION_SERVE_MODEL_META_KEY,
     SESSION_SUBAGENT_BACKEND_META_KEY, SESSION_SUBAGENT_KERNEL_MODEL_META_KEY,
-    SESSION_SUBAGENT_MODEL_META_KEY, SESSION_WRITE_ROOTS_META_KEY,
+    SESSION_SUBAGENT_MODEL_META_KEY, SESSION_SUBAGENT_WORKER_MODELS_META_KEY,
+    SESSION_WRITE_ROOTS_META_KEY,
 };
 
 const SESSION_SERVE_PROXY_META_KEY: &str = "session_serve_proxy";
-const TEAM_TRAECLI_SANDBOX_META_PREFIX: &str = "agent_team_traecli_sandbox:";
-const TASK_TRAECLI_SANDBOX_META_PREFIX: &str = "task_traecli_sandbox:";
-const TRAECLI_SANDBOX_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
+const TASK_SANDBOX_RECORD_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(in crate::ai) fn read_first_user_prompt_sqlite(path: &Path) -> io::Result<Option<String>> {
     let conn = open_history_db(path)?;
@@ -289,7 +291,10 @@ pub(in crate::ai) fn write_session_serve_proxy_sqlite(
     path: &Path,
     proxy: Option<&SessionServeProxy>,
 ) -> io::Result<()> {
-    let value = proxy.map(serde_json::to_string).transpose().map_err(io::Error::other)?;
+    let value = proxy
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(io::Error::other)?;
     with_session_state_lock(path, || {
         let conn = open_history_db(path)?;
         init_history_schema(&conn)?;
@@ -310,18 +315,81 @@ pub(in crate::ai) fn read_traecli_task_sandbox(
     thread_id: &str,
     team_only: bool,
 ) -> io::Result<Option<String>> {
+    read_task_sandbox_value(path, BackendId::TRAECLI, thread_id, team_only)
+}
+
+pub(in crate::ai) fn write_traecli_task_sandbox(
+    path: &Path,
+    thread_id: &str,
+    sandbox: &str,
+    team: bool,
+) -> io::Result<()> {
+    write_task_sandbox_value(path, BackendId::TRAECLI, thread_id, sandbox, team)
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(in crate::ai) struct CodexTaskLaunch {
+    pub sandbox: String,
+    pub cwd: PathBuf,
+    pub private_cwd: bool,
+}
+
+pub(in crate::ai) fn read_codex_task_launch(
+    path: &Path,
+    thread_id: &str,
+    team_only: bool,
+) -> io::Result<Option<CodexTaskLaunch>> {
+    read_task_sandbox_value(path, BackendId::CODEX, thread_id, team_only)?
+        .map(|record| serde_json::from_str(&record).map_err(io::Error::other))
+        .transpose()
+}
+
+pub(in crate::ai) fn write_codex_task_launch(
+    path: &Path,
+    thread_id: &str,
+    launch: &CodexTaskLaunch,
+    team: bool,
+) -> io::Result<()> {
+    let value = serde_json::to_string(launch).map_err(io::Error::other)?;
+    write_task_sandbox_value(path, BackendId::CODEX, thread_id, &value, team)
+}
+
+fn task_sandbox_key(backend: BackendId, thread_id: &str, team: bool) -> String {
+    let scope = if team { "agent_team" } else { "task" };
+    format!(
+        "{scope}_{}_sandbox:{}",
+        backend.as_str(),
+        thread_id.to_ascii_lowercase()
+    )
+}
+
+fn read_task_sandbox_value(
+    path: &Path,
+    backend: BackendId,
+    thread_id: &str,
+    team_only: bool,
+) -> io::Result<Option<String>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let id = thread_id.to_ascii_lowercase();
-    let conn = open_history_db_read_only(path)?;
+    read_task_sandbox_value_from_conn(
+        &open_history_db_read_only(path)?,
+        backend,
+        thread_id,
+        team_only,
+    )
+}
+
+fn read_task_sandbox_value_from_conn(
+    conn: &Connection,
+    backend: BackendId,
+    thread_id: &str,
+    team_only: bool,
+) -> io::Result<Option<String>> {
     // The team key takes precedence even in ordinary mode. Case-insensitive
     // lookup also covers older team records written with mixed-case UUIDs.
-    for prefix in [
-        TEAM_TRAECLI_SANDBOX_META_PREFIX,
-        TASK_TRAECLI_SANDBOX_META_PREFIX,
-    ] {
-        let key = format!("{prefix}{id}");
+    for team in [true, false] {
+        let key = task_sandbox_key(backend, thread_id, team);
         let value = conn
             .query_row(
                 "SELECT value FROM meta WHERE key=?1 COLLATE NOCASE ORDER BY key=?1 DESC LIMIT 1",
@@ -337,19 +405,15 @@ pub(in crate::ai) fn read_traecli_task_sandbox(
     Ok(None)
 }
 
-pub(in crate::ai) fn write_traecli_task_sandbox(
+fn write_task_sandbox_value(
     path: &Path,
+    backend: BackendId,
     thread_id: &str,
     sandbox: &str,
     team: bool,
 ) -> io::Result<()> {
-    let prefix = if team {
-        TEAM_TRAECLI_SANDBOX_META_PREFIX
-    } else {
-        TASK_TRAECLI_SANDBOX_META_PREFIX
-    };
-    let key = format!("{prefix}{}", thread_id.to_ascii_lowercase());
-    let deadline = Instant::now() + TRAECLI_SANDBOX_RECORD_TIMEOUT;
+    let key = task_sandbox_key(backend, thread_id, team);
+    let deadline = Instant::now() + TASK_SANDBOX_RECORD_TIMEOUT;
     let remaining = || {
         deadline
             .checked_duration_since(Instant::now())
@@ -512,7 +576,14 @@ pub(in crate::ai) fn read_session_serve_config_sqlite(
         agent: read_meta_optional(&tx, SESSION_SERVE_AGENT_META_KEY),
         reasoning_effort: read_meta_optional(&tx, SESSION_SERVE_EFFORT_META_KEY),
         subagent_backend: read_meta_optional(&tx, SESSION_SUBAGENT_BACKEND_META_KEY),
-        subagent_model: read_meta_optional(&tx, SESSION_SUBAGENT_MODEL_META_KEY),
+        subagent_worker_models: read_meta_optional(&tx, SESSION_SUBAGENT_WORKER_MODELS_META_KEY)
+            .and_then(|value| serde_json::from_str::<FastMap<String, String>>(&value).ok())
+            .unwrap_or_else(|| {
+                read_meta_optional(&tx, SESSION_SUBAGENT_MODEL_META_KEY)
+                    .map(|model| (BackendId::TRAECLI.as_str().to_owned(), model))
+                    .into_iter()
+                    .collect()
+            }),
         subagent_kernel_model: read_meta_optional(&tx, SESSION_SUBAGENT_KERNEL_MODEL_META_KEY),
         default_skills: read_meta_optional(&tx, SESSION_DEFAULT_SKILLS_META_KEY)
             .and_then(|value| serde_json::from_str(&value).ok())
@@ -539,6 +610,8 @@ pub(in crate::ai) fn write_session_serve_config_sqlite(
     } else {
         Some(serde_json::to_string(&config.default_skills).map_err(io::Error::other)?)
     };
+    let worker_models =
+        serde_json::to_string(&config.subagent_worker_models).map_err(io::Error::other)?;
     with_session_state_lock(path, || {
         let mut conn = open_history_db(path)?;
         init_history_schema(&conn)?;
@@ -571,9 +644,10 @@ pub(in crate::ai) fn write_session_serve_config_sqlite(
                 config.subagent_backend.as_deref(),
             ),
             (
-                SESSION_SUBAGENT_MODEL_META_KEY,
-                config.subagent_model.as_deref(),
+                SESSION_SUBAGENT_WORKER_MODELS_META_KEY,
+                Some(worker_models.as_str()),
             ),
+            (SESSION_SUBAGENT_MODEL_META_KEY, None),
             (
                 SESSION_SUBAGENT_KERNEL_MODEL_META_KEY,
                 config.subagent_kernel_model.as_deref(),
@@ -596,9 +670,8 @@ pub(in crate::ai) fn write_session_serve_config_sqlite(
         }
         let subagent_backend =
             crate::ai::driver::commands::use_backend::effective_subagent_backend(config);
-        if subagent_backend != crate::ai::tools::task_tools::BackendId::TRAECLI
-            && read_serve_proxy(&tx)?
-                .is_some_and(|proxy| proxy.target.backend(subagent_backend).is_none())
+        if read_serve_proxy(&tx)?
+            .is_some_and(|proxy| proxy.target.backend(subagent_backend).is_none())
         {
             delete_serve_proxy(&tx)?;
         }

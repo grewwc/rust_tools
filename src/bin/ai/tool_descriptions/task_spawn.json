@@ -27,7 +27,7 @@
             },
             "model": {
               "type": "string",
-              "description": "Optional model override. Default: reuse parent model; override only when the subtask is clearly lighter or heavier. Ignored when backend is {subagent.worker_backend_choices} (use `backend_model` there)."
+              "description": "Optional kernel model override. Omit to use the session kernel model or automatic selection. For {subagent.worker_backend_choices}, use `backend_model` to select the worker model."
             },
             "inherit": {
               "type": "string",
@@ -40,7 +40,7 @@
             "backend": {
               "type": "string",
               "enum": ["{subagent.backend_ids}"],
-              "description": "Omit to use the session default chosen by /use ({subagent.backend_choices}); pass an explicit value only to override it for this call."
+              "description": "Omit to use the session default chosen by /subagent or /use. Choose {subagent.backend_choices} to override it for this task."
             },
             "backend_model": {
               "type": "string",

@@ -1193,11 +1193,12 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // menu elevation, and the more open shared prose rhythm are pinned as well.
 // TraeCLI activity uses the execution card gutters and a visible summary focus.
 // The proxy status takes the phone summary's place and wraps beside the mode button.
+// Team backend columns fit the width available on both form factors.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "cf47c4a61b87767aa6cf897ef9eb99fe525f3404b3174ec7407a5ec18bd44ea1",
+    "36c3246db31fdec8eac96381bee0e8b40df598196e72d7c03d87ed6af4947886",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1207,7 +1208,7 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "cf47c4a61b87767aa6cf897ef9eb99fe525f3404b3174ec7407a5ec18bd44ea1",
+    "36c3246db31fdec8eac96381bee0e8b40df598196e72d7c03d87ed6af4947886",
     "shared or phone CSS changed outside the desktop queries");
 });
 
@@ -1513,8 +1514,8 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    // Includes the phone user card, warm side-note metadata, TraeCLI activity and the proxy footer.
-    "5d2bc9c018002351e16bc6409755e3a7b34d2c73a7118ff793737828e9f718c5",
+    // Includes the phone user card, warm side-note metadata, proxy activity and footer, and responsive Team backend columns.
+    "4afaf1774d58bff0d8087bb89b1b45141817ef4508fafe870b7f1151c8f8a12f",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

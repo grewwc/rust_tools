@@ -773,7 +773,7 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 .teamchoicetext small { display:block; margin-top:2px; color:var(--dim); font-size:12px; line-height:1.4; }
 #teamadvanced { margin-top:14px; }
 #teambackendlabel, #teamworkerlabel { display:block; margin:0 0 8px; font-size:13px; font-weight:600; }
-#teambackends { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+#teambackends { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,132px),1fr)); gap:8px; }
 #teambackends .teamchoice { min-height:60px; gap:8px; padding:8px 10px; }
 #teambackends .modelrowcheck { width:18px; height:18px; }
 #teambackends .teamchoice[aria-checked="true"] .modelrowcheck::after { left:5px; top:2px; width:5px; height:9px; }
@@ -2329,26 +2329,19 @@ button:active:not(:disabled) { filter:brightness(.96); }
 </div>
 <div id="teamadvanced" hidden>
 <div id="teambackendlabel">子 Agent 执行方式</div>
-<div id="teambackends" role="radiogroup" aria-labelledby="teambackendlabel">
-<button id="teamkernel" class="teamchoice" type="button" role="radio" aria-checked="true" data-backend="kernel">
-<span class="teamchoicetext"><strong>Kernel</strong><small>a 内置子 Agent</small></span><span class="modelrowcheck" aria-hidden="true"></span>
-</button>
-<button id="teamtraecli" class="teamchoice" type="button" role="radio" aria-checked="false" data-backend="traecli" tabindex="-1">
-<span class="teamchoicetext"><strong>TraeCLI</strong><small>通过 TraeCLI 协作</small></span><span class="modelrowcheck" aria-hidden="true"></span>
-</button>
-</div>
+<div id="teambackends" role="radiogroup" aria-labelledby="teambackendlabel"></div>
 <div id="teamworkerwrap" hidden>
-<div id="teamworkerlabel">子 Agent 模型 <span class="modelfamily">可选</span></div>
+<div id="teamworkerlabel">子 Agent 模型 <span id="teamworkerbackend" class="modelfamily"></span></div>
 <button id="teamworkerbtn" type="button" aria-controls="teamworkerlist" aria-describedby="teamworkerhint" aria-expanded="false">
 <span id="teamworkervalue">会话默认</span><span class="teamchev" aria-hidden="true"></span>
 </button>
 <div id="teamworkerlist" hidden>
-<input id="teamworkersearch" type="search" placeholder="筛选 TraeCLI 模型" aria-label="筛选子 Agent 模型" autocomplete="off" autocapitalize="none" spellcheck="false">
+<input id="teamworkersearch" type="search" placeholder="筛选子 Agent 模型" aria-label="筛选子 Agent 模型" autocomplete="off" autocapitalize="none" spellcheck="false">
 <div id="teamworkeroptions" role="radiogroup" aria-label="子 Agent 模型"></div>
 <p id="teamworkerstatus" role="status"></p>
 <button id="teamworkerretry" type="button" hidden>重新读取模型列表</button>
 </div>
-<p id="teamworkerhint">仅用于 TraeCLI 子 Agent；主模型仍在 model 中设置。会话默认表示沿用已保存的值，未设置时使用 TraeCLI 默认模型。</p>
+<p id="teamworkerhint"></p>
 </div>
 </div>
 <div id="teamerror" role="alert" hidden></div>
@@ -12157,49 +12150,120 @@ function createLiveActivity(parent, before, sid = sessionId, base = executionBas
 // server. The empty value always means "server default".
 const PICK_KEYS = { omodel: "model", oagent: "agent", oeffort: "reasoning_effort" };
 // BEGIN mobile team mode
+// BEGIN subagent backend catalog
+// Older servers lack the backend catalog. Retain their two existing picks.
+const LEGACY_SUBAGENT_BACKENDS = [
+  { id: "kernel", label: "Kernel", supports_model_pick: true },
+  { id: "traecli", label: "TraeCLI", supports_model_pick: true, supports_worker_model: true,
+    supports_proxy: true, model_discovery: true },
+];
+let subagentCatalog = null;
+function subagentBackends() {
+  return subagentCatalog && subagentCatalog.base === store.base && subagentCatalog.token === store.token
+    ? subagentCatalog.entries : LEGACY_SUBAGENT_BACKENDS;
+}
+function subagentBackend(id) { return subagentBackends().find((entry) => entry.id === id); }
+function hydrateSubagentBackends(entries) {
+  if (!Array.isArray(entries)) return;
+  const signature = JSON.stringify(entries);
+  if (subagentCatalog && subagentCatalog.base === store.base && subagentCatalog.token === store.token && subagentCatalog.signature === signature) return;
+  subagentCatalog = { base: store.base, token: store.token, signature,
+    entries: entries.filter((entry) => typeof entry?.id === "string" && entry.id && typeof entry.label === "string") };
+  syncTeamTrigger();
+  if (teamDraft) renderTeamSheet();
+  if ($("cmdmenu")?.hidden === false) { closeCommandMenu(); refreshCommandMenu(); }
+}
+function subagentModelsPath(backend) { return "/subagent-models?backend=" + encodeURIComponent(backend); }
+function subagentModelIds(models) {
+  if (!Array.isArray(models)) return [];
+  // Serve currently returns IDs as strings. Structured entries also use the
+  // ID for both display and submission, independent of any descriptive label.
+  const ids = models.map((entry) => typeof entry === "string" ? entry : entry?.id);
+  return [...new Set(ids.filter((id) => typeof id === "string" && !/[\r\n]/.test(id)).map((id) => id.trim()).filter(Boolean))];
+}
+const subagentModelRequests = new Map();
+function fetchSubagentModels(path) {
+  // A new prefix can filter the same pending catalog while discovery runs.
+  const key = JSON.stringify([store.base, store.token, path]);
+  if (!subagentModelRequests.has(key)) {
+    const request = api(path, { timeoutMs: 15000 }).then((response) => response.json())
+      .then((data) => subagentModelIds(data.models)).finally(() => subagentModelRequests.delete(key));
+    subagentModelRequests.set(key, request);
+  }
+  return subagentModelRequests.get(key);
+}
+// END subagent backend catalog
+function defaultTeamBackend() {
+  const backends = subagentBackends();
+  return (backends.find((backend) => backend.supports_worker_model) || backends[0])?.id || "";
+}
 // Committed intent is scoped to a server/session. A sheet edits a separate
 // draft, and only a successful config response can acknowledge that intent.
 const teamPicks = new Map();
-const TEAM_FIELDS = { mode: { normal: "teamnormal", team: "teamcollab" }, backend: { kernel: "teamkernel", traecli: "teamtraecli" } };
+const TEAM_MODES = { normal: "teamnormal", team: "teamcollab" };
 let teamDraft = null;
 let teamSheetHistoryPushed = false;
 let teamSheetBackPending = false;
-// Nonempty TraeCLI discovery is reused across sheet openings for each server.
-// Empty or failed discovery can retry; concurrent callers share one request.
-let workerModels = null, workerModelsState = "idle", workerModelsError = "", workerModelsEpoch = 0;
-let workerModelsBase = "", workerModelsRequest = null;
+let workerCatalogBase, workerCatalogToken;
+const workerCatalogs = new Map();
+function workerCatalog(backend) {
+  if (workerCatalogBase !== store.base || workerCatalogToken !== store.token) {
+    workerCatalogBase = store.base;
+    workerCatalogToken = store.token;
+    workerCatalogs.clear();
+  }
+  if (!workerCatalogs.has(backend)) workerCatalogs.set(backend, { models: [], status: "idle", error: "", request: null });
+  return workerCatalogs.get(backend);
+}
 function teamPickKey(sid = sessionId, base = store.base) { return JSON.stringify([base, sid || ""]); }
 function teamPickState(sid = sessionId, base = store.base) {
   const key = teamPickKey(sid, base);
   if (!teamPicks.has(key)) teamPicks.set(key, {
-    choice: { mode: "normal", backend: "traecli", model: "" }, confirmed: null,
-    pending: false, saving: null, error: "", errorSource: "", revision: 0,
+    choice: { mode: "normal", backend: defaultTeamBackend(), model: "" }, confirmed: null, models: new Map(),
+    pending: false, pendingModel: "", saving: null, error: "", errorSource: "", revision: 0,
     configRetryTimer: null, configRetries: 0,
     loadEpoch: 0, fullLoadEpoch: 0, appliedTeamLoadEpoch: 0,
   });
   return teamPicks.get(key);
 }
-function teamChoiceFromConfig(cfg) {
-  const enabled = Array.isArray(cfg.default_skills) && cfg.default_skills.some((name) => typeof name === "string" && name.toLowerCase() === "agent-team");
-  // TraeCLI is the default worker backend; only an explicit kernel keeps it.
-  return { mode: enabled ? "team" : "normal", backend: cfg.subagent_backend === "kernel" ? "kernel" : "traecli", model: typeof cfg.subagent_model === "string" ? cfg.subagent_model : "" };
+function teamModelsFromConfig(cfg) {
+  const models = new Map();
+  if (typeof cfg.subagent_model === "string") models.set("traecli", cfg.subagent_model);
+  for (const [id, model] of Object.entries(cfg.subagent_worker_models ?? {})) {
+    if (typeof model === "string") models.set(id, model);
+  }
+  return models;
 }
-function teamConfigPayload(choice) {
+function teamChoiceFromConfig(cfg, models = teamModelsFromConfig(cfg)) {
+  const enabled = Array.isArray(cfg.default_skills) && cfg.default_skills.some((name) => typeof name === "string" && name.toLowerCase() === "agent-team");
+  const backend = cfg.subagent_backend || defaultTeamBackend();
+  return { mode: enabled ? "team" : "normal", backend, model: models.get(backend) || "" };
+}
+function confirmTeamChoice(state, cfg, choice) {
+  const previous = state.confirmed?.activeBackend;
+  const activeBackend = cfg.subagent_backend || (choice.mode === "team" ? choice.backend : "kernel");
+  state.confirmed = { ...choice, activeBackend };
+  if (activeBackend !== previous && state === teamPickState() && $("cmdmenu")?.hidden === false) {
+    refreshActiveSubagentModelCompletion();
+  }
+}
+function teamConfigPayload(choice, model) {
   if (choice.mode === "normal") return { subagents: { action: "reset" } };
-  if (choice.mode !== "team" || !Object.hasOwn(TEAM_FIELDS.backend, choice.backend)) throw new Error("请选择有效的对话模式");
+  const backend = subagentBackend(choice.backend);
+  if (choice.mode !== "team" || !backend) throw new Error("请选择有效的对话模式");
   const subagents = { action: "use", backend: choice.backend };
-  if (choice.backend === "traecli" && choice.model.trim()) subagents.model = choice.model.trim();
+  if (backend.supports_worker_model && model) subagents.model = model;
   return { subagents };
 }
-function teamChoiceConfirmed(choice, actual) {
+function teamChoiceConfirmed(choice, actual, model) {
   return actual.mode === choice.mode && (choice.mode === "normal" || (actual.backend === choice.backend
-    && (choice.backend !== "traecli" || !choice.model.trim() || actual.model === choice.model.trim())));
+    && (!model || actual.model === model)));
 }
 function teamChoiceLabel(choice) {
   return choice.mode === "team" ? "subagent" : "普通对话";
 }
 function teamBackendLabel(choice) {
-  return choice.backend === "traecli" ? "TraeCLI" : "Kernel";
+  return subagentBackend(choice.backend)?.label || choice.backend;
 }
 // A failed config read has no other exit than a later read, so a single
 // network blip used to latch the mode chip on "retry" until the session
@@ -12243,7 +12307,8 @@ function syncTeamTrigger() {
     button.dataset.state = state.saving ? "saving" : state.error ? "error" : state.pending ? "pending" : "ready";
     button.setAttribute("aria-busy", String(!!state.saving));
     button.setAttribute("aria-label", label + detail + (status ? "，" + status : "") + "，选择对话模式");
-    button.title = state.error || label + detail + (state.choice.mode === "team" && state.choice.backend === "traecli" && state.choice.model ? " · 子 Agent 模型：" + state.choice.model : "");
+    const worker = state.choice.mode === "team" && subagentBackend(state.choice.backend)?.supports_worker_model ? state.choice.model : "";
+    button.title = state.error || label + detail + (worker ? " · 子 Agent 模型：" + worker : "");
   });
   if (typeof refreshComposerControls === "function") refreshComposerControls();
 }
@@ -12260,14 +12325,16 @@ function hydrateTeamConfig(cfg, revision, loadEpoch) {
   const state = teamPickState();
   if (state.pending || state.saving || (revision !== undefined && revision !== state.revision)
       || (loadEpoch !== undefined && loadEpoch < state.appliedTeamLoadEpoch)) return;
-  state.choice = teamChoiceFromConfig(cfg);
-  state.confirmed = { ...state.choice };
+  state.models = teamModelsFromConfig(cfg);
+  state.choice = teamChoiceFromConfig(cfg, state.models);
+  confirmTeamChoice(state, cfg, state.choice);
   if (loadEpoch !== undefined) state.appliedTeamLoadEpoch = loadEpoch;
   state.error = "";
   state.errorSource = "";
   clearConfigRetry(state);
   syncTeamTrigger();
   if (teamDraft && teamDraft.key === teamPickKey() && !teamDraft.edited && !teamDraft.saving) {
+    if (teamDraft.choice.backend !== state.choice.backend) teamDraft.workerOpen = false;
     teamDraft.choice = { ...state.choice };
     renderTeamSheet();
   }
@@ -12277,20 +12344,22 @@ async function ensureTeamConfig(sid, base = store.base) {
   if (state.saving) return state.saving;
   if (!state.pending) return true;
   if (!sid || base !== store.base) return false;
-  const choice = { ...state.choice }, revision = state.revision, token = store.token;
+  const choice = { ...state.choice }, model = state.pendingModel, revision = state.revision, token = store.token;
   const readEpoch = state.loadEpoch;
   state.error = "";
   state.errorSource = "";
   clearConfigRetry(state);
   state.saving = (async () => {
     try {
-      const cfg = await (await api("/sessions/" + sid + "/config", { method: "POST", body: JSON.stringify(teamConfigPayload(choice)), timeoutMs: 15000 })).json();
-      const actual = teamChoiceFromConfig(cfg);
-      if (!teamChoiceConfirmed(choice, actual)) throw new Error("服务器尚未确认所选模式，请重试");
-      state.confirmed = actual;
+      const cfg = await (await api("/sessions/" + sid + "/config", { method: "POST", body: JSON.stringify(teamConfigPayload(choice, model)), timeoutMs: 15000 })).json();
+      const models = teamModelsFromConfig(cfg), actual = teamChoiceFromConfig(cfg, models);
+      if (!teamChoiceConfirmed(choice, actual, model)) throw new Error("服务器尚未确认所选模式，请重试");
+      confirmTeamChoice(state, cfg, actual);
+      state.models = models;
       if (state.revision !== revision) return false;
       state.choice = { ...actual };
       state.pending = false;
+      state.pendingModel = "";
       state.revision++;
       // A confirmed mode save can add or remove agent-team. Its response also
       // supersedes skill defaults from reads started before this save.
@@ -12299,6 +12368,7 @@ async function ensureTeamConfig(sid, base = store.base) {
       if (key === teamPickKey()) {
         hydrateSessionSkills(cfg, epoch);
         if (token === store.token) {
+          hydrateSubagentBackends(cfg.subagent_backends);
           // A config read during the save may already reflect a later change.
           if (readDuringSave) void loadSessionConfig({ teamOnly: true });
           else hydrateSessionProxy(cfg.proxy, epoch);
@@ -12324,142 +12394,171 @@ async function ensureTeamConfig(sid, base = store.base) {
   syncTeamTrigger();
   return state.saving;
 }
+function teamRadio(label, detail, onClick) {
+  const button = document.createElement("button"), text = document.createElement("span");
+  button.type = "button";
+  button.className = "teamchoice";
+  button.setAttribute("role", "radio");
+  button.onclick = onClick;
+  text.className = "teamchoicetext";
+  const name = document.createElement("strong");
+  name.textContent = label;
+  text.appendChild(name);
+  if (detail) {
+    const note = document.createElement("small");
+    note.textContent = detail;
+    text.appendChild(note);
+  }
+  const check = document.createElement("span");
+  check.className = "modelrowcheck";
+  check.setAttribute("aria-hidden", "true");
+  button.appendChild(text);
+  button.appendChild(check);
+  return button;
+}
+function updateTeamRadio(button, selected, disabled) {
+  button.setAttribute("aria-checked", String(selected));
+  button.tabIndex = selected ? 0 : -1;
+  button.disabled = disabled;
+}
 function renderTeamSheet() {
   if (!teamDraft) return;
   const draft = teamDraft, state = teamPickState(draft.sid, draft.base);
-  for (const [field, controls] of Object.entries(TEAM_FIELDS)) for (const [value, id] of Object.entries(controls)) {
-    const selected = draft.choice[field] === value, button = $(id);
-    button.setAttribute("aria-checked", String(selected));
-    button.tabIndex = selected ? 0 : -1;
-    button.disabled = draft.saving;
+  for (const [mode, id] of Object.entries(TEAM_MODES)) updateTeamRadio($(id), draft.choice.mode === mode, draft.saving);
+  const backends = subagentBackends(), group = $("teambackends");
+  if (group._backends !== backends) {
+    group._backends = backends;
+    group.textContent = "";
+    for (const backend of backends) {
+      const button = teamRadio(backend.label, "", () => changeTeamDraft("backend", backend.id));
+      button.dataset.backend = backend.id;
+      group.appendChild(button);
+    }
   }
-  $("teamadvanced").hidden = draft.choice.mode !== "team";
-  const workerVisible = draft.choice.mode === "team" && draft.choice.backend === "traecli";
+  const backend = subagentBackend(draft.choice.backend), team = draft.choice.mode === "team";
+  for (const [index, button] of Array.from(group.children).entries()) {
+    updateTeamRadio(button, button.dataset.backend === draft.choice.backend, draft.saving);
+    if (!backend && index === 0) button.tabIndex = 0;
+  }
+  $("teamadvanced").hidden = !team;
+  const workerVisible = team && backend?.supports_worker_model === true;
   $("teamworkerwrap").hidden = !workerVisible;
-  // Warm the picker as soon as TraeCLI becomes the backend so tapping the
-  // trigger usually shows the list without a loading pause.
-  if (workerVisible && (workerModelsBase !== store.base || workerModelsState === "idle"
-      || (workerModelsState === "ready" && !workerModels?.length))) void loadWorkerModels();
-  const savedModel = state.confirmed && state.confirmed.model;
-  $("teamworkerhint").textContent = "仅用于 TraeCLI 子 Agent；主模型仍在 model 中设置。" + (savedModel ? "会话默认沿用已保存的模型：" + savedModel : "会话默认使用 TraeCLI 默认模型。");
+  if (!workerVisible) draft.workerOpen = false;
+  // Warm the selected backend's catalog before its picker opens.
+  if (workerVisible && backend.model_discovery && workerCatalog(backend.id).status === "idle") void loadWorkerModels();
   renderTeamWorker();
   $("teamnote").textContent = draft.saving ? "正在保存，收起后仍会继续" : !draft.sid ? "选择会先保留，发送首条消息前保存" : "应用于当前会话的后续消息";
   $("teampickpanel").setAttribute("aria-busy", String(draft.saving));
   $("teamcancel").textContent = draft.saving ? "收起" : "取消";
   $("teamapply").textContent = draft.saving ? "正在保存…" : "应用模式";
-  $("teamapply").disabled = draft.saving || (!!draft.sid && !state.confirmed && !state.pending && !draft.edited);
+  $("teamapply").disabled = draft.saving || (team && !backend) || (!!draft.sid && !state.confirmed && !state.pending && !draft.edited);
   const error = draft.error || state.error;
   $("teamerror").textContent = error;
   $("teamerror").hidden = !error;
 }
 function changeTeamDraft(field, value) {
-  if (!teamDraft || teamDraft.saving || !TEAM_FIELDS[field] || !Object.hasOwn(TEAM_FIELDS[field], value)) return;
-  teamDraft.choice[field] = value;
-  teamDraft.edited = true;
-  teamDraft.error = "";
+  const draft = teamDraft;
+  if (!draft || draft.saving) return;
+  if (field === "backend" && subagentBackend(value)) {
+    if (draft.choice.backend !== value) {
+      draft.choice.model = workerModelSaved(draft, value);
+      draft.modelEdited = false;
+      draft.workerOpen = false;
+      draft.workerQuery = "";
+      draft.workerTyping = false;
+    }
+  } else if (field !== "mode" || !Object.hasOwn(TEAM_MODES, value)) return;
+  if (field === "mode" && value === "team" && !subagentBackend(draft.choice.backend)) {
+    draft.choice.backend = defaultTeamBackend();
+    draft.choice.model = workerModelSaved(draft, draft.choice.backend);
+    draft.modelEdited = false;
+  }
+  draft.choice[field] = value;
+  draft.edited = true;
+  draft.error = "";
   renderTeamSheet();
 }
-function workerModelSaved() {
-  const draft = teamDraft;
-  if (!draft) return "";
-  const state = teamPickState(draft.sid, draft.base);
-  return (state.confirmed && state.confirmed.model) || "";
+function workerModelSaved(draft, backend = draft.choice.backend) {
+  return teamPickState(draft.sid, draft.base).models.get(backend) || "";
+}
+function workerModelDefault(draft) {
+  const saved = workerModelSaved(draft), backend = teamBackendLabel(draft.choice);
+  return { label: saved ? "会话默认" : "CLI default",
+    detail: saved ? "沿用会话已保存的模型：" + saved : "使用 " + backend + " 默认模型" };
 }
 function renderTeamWorker() {
   const draft = teamDraft;
   if (!draft) return;
-  $("teamworkervalue").textContent = draft.choice.model || "会话默认";
+  const backend = subagentBackend(draft.choice.backend), catalog = workerCatalog(draft.choice.backend);
+  const fallback = workerModelDefault(draft), input = $("teamworkersearch");
+  const searching = catalog.models.length > 0 && !draft.workerTyping;
+  $("teamworkerbackend").textContent = backend?.label || "";
+  $("teamworkervalue").textContent = draft.choice.model || fallback.label;
+  $("teamworkerhint").textContent = "主模型仍在 model 中设置。" + fallback.detail + "。";
   $("teamworkerbtn").disabled = draft.saving;
+  $("teamworkerbtn").title = draft.choice.model || fallback.detail;
   $("teamworkerbtn").setAttribute("aria-expanded", String(!!draft.workerOpen));
   $("teamworkerlist").hidden = !draft.workerOpen;
-  $("teamworkerretry").hidden = workerModelsState !== "error";
+  $("teamworkerretry").hidden = catalog.status !== "error";
   $("teamworkerretry").disabled = draft.saving;
-  $("teamworkersearch").hidden = !(workerModels || []).length;
-  $("teamworkersearch").disabled = draft.saving;
-  const saved = workerModelSaved();
-  $("teamworkerbtn").title = draft.choice.model || (saved ? "会话默认：沿用 " + saved : "会话默认：使用 TraeCLI 默认模型");
+  input.disabled = draft.saving;
+  input.type = searching ? "search" : "text";
+  input.placeholder = searching ? "筛选 " + backend?.label + " 模型" : "输入模型 ID";
+  input.setAttribute("aria-label", input.placeholder);
+  const value = searching ? draft.workerQuery : draft.choice.model;
+  if (!draft.composing && input.value !== value) input.value = value;
   renderTeamWorkerOptions();
 }
 function renderTeamWorkerOptions() {
   const draft = teamDraft;
   if (!draft) return;
-  const box = $("teamworkeroptions"), query = (draft.workerQuery || "").trim().toLowerCase();
-  const current = draft.choice.model.trim(), saved = workerModelSaved();
+  const catalog = workerCatalog(draft.choice.backend), box = $("teamworkeroptions");
+  const query = catalog.models.length ? draft.workerQuery.trim().toLowerCase() : "";
+  const current = draft.choice.model.trim(), fallback = workerModelDefault(draft);
   box.textContent = "";
-  const rows = [{ value: "", name: "会话默认", note: saved ? "沿用会话已保存的模型：" + saved : "使用 TraeCLI 默认模型" }];
-  const seen = new Set([""]);
-  for (const raw of workerModels || []) {
-    const value = String(raw || "").trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    rows.push({ value, name: value, note: "" });
-  }
-  if (current && !seen.has(current)) rows.push({ value: current, name: current, note: "当前值（不在 TraeCLI 列表中）" });
+  const rows = [{ value: "", name: fallback.label, note: fallback.detail }];
+  for (const value of catalog.models) rows.push({ value, name: value, note: "" });
+  const backend = teamBackendLabel(draft.choice);
+  if (current && !catalog.models.includes(current)) rows.push({ value: current, name: current, note: "当前值（不在 " + backend + " 列表中）" });
   let visible = 0;
   for (const row of rows) {
     if (query && !(row.name + " " + row.note).toLowerCase().includes(query)) continue;
     visible++;
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "teamchoice";
+    const button = teamRadio(row.name, row.note, () => setTeamWorkerModel(row.value));
     button.dataset.model = row.value;
-    button.setAttribute("role", "radio");
-    button.setAttribute("aria-checked", String(current === row.value));
-    button.tabIndex = current === row.value ? 0 : -1;
-    button.disabled = draft.saving;
-    const text = document.createElement("span");
-    text.className = "teamchoicetext";
-    const name = document.createElement("strong");
-    name.textContent = row.name;
-    text.appendChild(name);
-    if (row.note) {
-      const note = document.createElement("small");
-      note.textContent = row.note;
-      text.appendChild(note);
-    }
-    const check = document.createElement("span");
-    check.className = "modelrowcheck";
-    check.setAttribute("aria-hidden", "true");
-    button.appendChild(text);
-    button.appendChild(check);
-    button.onclick = () => setTeamWorkerModel(row.value);
+    updateTeamRadio(button, current === row.value, draft.saving);
     box.appendChild(button);
   }
-  let status = "", statusState = workerModelsState;
-  if (workerModelsState === "loading") status = "正在读取 TraeCLI 模型…";
-  else if (workerModelsState === "error") status = workerModelsError || "读取模型列表失败";
+  let status = "", statusState = catalog.status;
+  if (catalog.status === "loading") status = "正在读取 " + backend + " 模型…";
+  else if (catalog.status === "error") status = catalog.error;
   else if (!visible && query) { status = "没有匹配的模型"; statusState = "empty"; }
-  else if (workerModelsState === "ready" && !(workerModels || []).length) status = "TraeCLI 未返回模型列表；会话默认仍可用。";
+  else if (catalog.status === "ready" && !catalog.models.length) status = backend + " 未返回模型列表，可以输入模型 ID。";
   $("teamworkerstatus").textContent = status;
   $("teamworkerstatus").dataset.state = statusState;
 }
 function loadWorkerModels(force = false) {
-  if (!teamDraft) return;
-  const base = store.base;
-  if (workerModelsRequest?.base === base) return workerModelsRequest.promise;
-  if (!force && workerModelsBase === base && workerModelsState === "ready" && workerModels?.length) return Promise.resolve();
-  const epoch = ++workerModelsEpoch;
-  if (workerModelsBase !== base) workerModels = null;
-  workerModelsBase = base;
-  workerModelsState = "loading";
-  workerModelsError = "";
+  const backend = subagentBackend(teamDraft?.choice.backend);
+  if (!backend?.supports_worker_model || !backend.model_discovery) return;
+  const catalog = workerCatalog(backend.id);
+  if (catalog.request) return catalog.request;
+  if (!force && catalog.models.length) return Promise.resolve();
+  catalog.status = "loading";
+  catalog.error = "";
   renderTeamWorker();
-  const request = { base, promise: null };
-  request.promise = (async () => {
+  catalog.request = (async () => {
     try {
-      const data = await (await api("/subagent-models")).json();
-      if (epoch !== workerModelsEpoch || base !== store.base) return;
-      workerModels = Array.isArray(data.models) ? data.models.map((name) => String(name).trim()).filter(Boolean) : [];
-      workerModelsState = "ready";
+      catalog.models = await fetchSubagentModels(subagentModelsPath(backend.id));
+      catalog.status = "ready";
     } catch (e) {
-      if (epoch !== workerModelsEpoch || base !== store.base) return;
-      workerModelsState = "error";
-      workerModelsError = "读取模型列表失败：" + e.message;
+      catalog.status = "error";
+      catalog.error = "读取模型列表失败：" + e.message + "。可以输入模型 ID。";
+    } finally {
+      catalog.request = null;
     }
-    if (teamDraft) renderTeamWorker();
-  })().finally(() => { if (workerModelsRequest === request) workerModelsRequest = null; });
-  workerModelsRequest = request;
-  return request.promise;
+    if (teamDraft?.choice.backend === backend.id && workerCatalog(backend.id) === catalog) renderTeamWorker();
+  })();
+  return catalog.request;
 }
 function workerListBottom(panelBottom, wrapBottom) {
   return Math.round(Math.max(6, panelBottom - wrapBottom + 10));
@@ -12497,10 +12596,10 @@ function setWorkerListOpen(open) {
   const draft = teamDraft;
   if (!draft || draft.saving) return;
   draft.workerOpen = !!open && !$("teamworkerwrap").hidden;
+  draft.workerTyping = false;
   if (draft.workerOpen) {
     draft.workerQuery = "";
-    $("teamworkersearch").value = "";
-    if (workerModelsState !== "ready" || !workerModels?.length) void loadWorkerModels(workerModelsState === "error");
+    void loadWorkerModels();
   }
   renderTeamWorker();
   if (!draft.workerOpen) { $("teamworkerbtn").focus(); return; }
@@ -12524,8 +12623,10 @@ function toggleWorkerList() {
 }
 function setTeamWorkerModel(value) {
   const draft = teamDraft;
-  if (!draft || draft.saving) return;
+  if (!draft || draft.saving || !subagentBackend(draft.choice.backend)?.supports_worker_model) return;
   draft.choice.model = String(value || "").trim();
+  draft.modelEdited = true;
+  draft.workerTyping = false;
   draft.edited = true;
   draft.error = "";
   draft.workerOpen = false;
@@ -12535,11 +12636,12 @@ function setTeamWorkerModel(value) {
 function openTeamSheet() {
   if (!$("teampick").hidden) return;
   const state = teamPickState();
-  teamDraft = { key: teamPickKey(), sid: sessionId, base: store.base, choice: { ...state.choice }, edited: false, saving: !!state.saving, error: "", composing: false, workerOpen: false, workerQuery: "" };
+  teamDraft = { key: teamPickKey(), sid: sessionId, base: store.base, choice: { ...state.choice }, edited: false,
+    modelEdited: !!state.pendingModel, saving: !!state.saving, error: "", composing: false, workerOpen: false, workerQuery: "", workerTyping: false };
   $("teampick").hidden = false;
   $("teamtrigger").setAttribute("aria-expanded", "true");
   renderTeamSheet();
-  const target = state.saving ? $("teamclose") : $(TEAM_FIELDS.mode[teamDraft.choice.mode]);
+  const target = state.saving ? $("teamclose") : $(TEAM_MODES[teamDraft.choice.mode]);
   try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
   if (typeof history !== "undefined" && history.pushState) {
     try { history.pushState({ teamSheet: true }, ""); teamSheetHistoryPushed = true; }
@@ -12564,8 +12666,11 @@ function closeTeamSheet(fromHistory = false, restoreFocus = true) {
 async function applyTeamDraft() {
   const draft = teamDraft;
   if (!draft || draft.saving || draft.composing || draft.key !== teamPickKey()) return false;
+  const backend = subagentBackend(draft.choice.backend);
+  if (draft.choice.mode === "team" && !backend) return false;
   const state = teamPickState(draft.sid, draft.base);
   state.choice = { ...draft.choice, model: draft.choice.model.trim() };
+  state.pendingModel = draft.choice.mode === "team" && backend.supports_worker_model && draft.modelEdited ? state.choice.model : "";
   state.pending = true;
   state.error = "";
   state.revision++;
@@ -12607,7 +12712,7 @@ function teamSheetKeydown(e) {
   if (!next) return;
   e.preventDefault();
   next.click();
-  next.focus();
+  if (group !== $("teamworkeroptions")) next.focus();
 }
 function wireTeamMode() {
   // The trigger now lives inside the metadata summary, whose activation
@@ -12615,10 +12720,23 @@ function wireTeamMode() {
   $("teamtrigger").onclick = (event) => { if (event) event.preventDefault(); openTeamSheet(); };
   for (const id of ["teamclose", "teamcancel", "teampickscrim"]) $(id).onclick = () => closeTeamSheet();
   $("teamapply").onclick = () => { void applyTeamDraft(); };
-  for (const [field, controls] of Object.entries(TEAM_FIELDS)) for (const [value, id] of Object.entries(controls)) $(id).onclick = () => changeTeamDraft(field, value);
+  for (const [mode, id] of Object.entries(TEAM_MODES)) $(id).onclick = () => changeTeamDraft("mode", mode);
   $("teamworkerbtn").onclick = toggleWorkerList;
   $("teamworkerretry").onclick = () => { void loadWorkerModels(true); };
-  $("teamworkersearch").oninput = () => { if (!teamDraft) return; teamDraft.workerQuery = $("teamworkersearch").value; renderTeamWorkerOptions(); };
+  $("teamworkersearch").oninput = () => {
+    const draft = teamDraft, input = $("teamworkersearch");
+    if (!draft || draft.saving) return;
+    if (input.type === "search") {
+      draft.workerQuery = input.value;
+      renderTeamWorkerOptions();
+    } else {
+      draft.workerTyping = true;
+      draft.choice.model = input.value;
+      draft.edited = draft.modelEdited = true;
+      draft.error = "";
+      renderTeamWorker();
+    }
+  };
   $("teamworkersearch").oncompositionstart = () => { if (teamDraft) teamDraft.composing = true; };
   $("teamworkersearch").oncompositionend = () => { if (teamDraft) teamDraft.composing = false; };
   $("teampickpanel").onkeydown = teamSheetKeydown;
@@ -12652,8 +12770,7 @@ function hydrateSessionProxy(proxy, epoch = 0) {
   if (!badge) return;
   const backend = typeof proxy?.backend === "string" ? proxy.backend.trim() : "";
   const model = typeof proxy?.model === "string" ? proxy.model.trim() : "";
-  const label = backend ? ["proxy 模式", backend, model].filter(Boolean).join(" · ") : "";
-  if (badge.textContent === label) return;
+  const label = subagentBackend(backend)?.supports_proxy ? ["proxy 模式", backend, model].filter(Boolean).join(" · ") : "";
   badge.textContent = badge.title = label;
   badge.hidden = !label;
 }
@@ -12712,6 +12829,7 @@ async function loadSessionConfig({ teamOnly = false, timeoutMs = 0 } = {}) {
     const timeout = timeoutMs || (!teamOnly && $("omodel")?.disabled ? NETWORK_READ_TIMEOUT_MS : 0);
     const cfg = timeout ? await readJsonWithDeadline(path, timeout) : await (await api(path)).json();
     if (!current()) return;
+    if (Array.isArray(cfg.subagent_backends)) hydrateSubagentBackends(cfg.subagent_backends);
     if (state === pickConfig) hydrateSessionProxy(cfg.proxy, epoch);
     // A successful read answers the failure the chip shows, even when the
     // value is discarded below because a newer local intent owns this state.
@@ -13535,9 +13653,57 @@ function desktopStaticArguments(usage, args, index) {
     i < pattern.length && (pattern[i] === null || pattern[i].toLowerCase() === arg.toLowerCase())))
     .map((pattern) => pattern[index]).filter((item) => item !== null))];
 }
+function backendSelectionCommand(command) {
+  const name = command?.name.toLowerCase();
+  return name === "proxy" || ((name === "use" || name === "subagent") && /\[model(?:\||\])/.test(command.usage));
+}
+function backendModelFlagSupported(command) {
+  return command.usage.includes("--model");
+}
+function activeSubagentModelArgument(context) {
+  return context.command?.name.toLowerCase() === "subagent" && backendModelFlagSupported(context.command)
+    && context.index === 1 && context.args[0] === "--model";
+}
+function backendModelArgument(context, backends) {
+  const name = context.command.name.toLowerCase();
+  let id = context.args[0]?.toLowerCase();
+  if (activeSubagentModelArgument(context)) {
+    const state = teamPickState();
+    id = state.pending ? (state.choice.mode === "team" ? state.choice.backend : "kernel")
+      : state.confirmed?.activeBackend || (sessionId ? "" : "kernel");
+  }
+  const backend = backends.find((entry) => entry.id === id);
+  const modelFlag = backendModelFlagSupported(context.command);
+  const modelIndex = modelFlag && context.args[1] === "--model" ? 2 : 1;
+  if (context.index !== modelIndex || !backend?.supports_model_pick) return null;
+  if (name === "proxy" && !backend.supports_proxy) return null;
+  if (modelFlag && modelIndex === 1 && context.query.startsWith("-")) return null;
+  return backend;
+}
+function refreshActiveSubagentModelCompletion() {
+  const prompt = $("prompt");
+  if (!prompt) return;
+  const context = desktopCommandContext(prompt.value, prompt.selectionStart, prompt.selectionEnd, commandCatalog);
+  if (context?.kind !== "argument" || !activeSubagentModelArgument(context)) return;
+  closeCommandMenu();
+  refreshCommandMenu();
+}
 function desktopBackendArguments(context, sources) {
-  if (!/\bbackend\b/.test(context.command.usage)) return context.index === 0 ? sources.models : [];
-  return context.index === 0 ? sources.backends : context.index === 1 && context.args[0] === "traecli" ? sources.workerModels : [];
+  if (!backendSelectionCommand(context.command)) return context.index === 0 ? sources.models : [];
+  const name = context.command.name.toLowerCase();
+  if (context.index === 0) {
+    const ids = sources.backends.filter((entry) => name !== "proxy" || entry.supports_proxy).map((entry) => entry.id);
+    if (name === "proxy") return ["off", ...ids];
+    if (name === "subagent" && backendModelFlagSupported(context.command) && context.query.startsWith("-")) return ["--model"];
+    return ids;
+  }
+  if (backendModelFlagSupported(context.command) && context.index === 1 && context.query.startsWith("-")) {
+    const backend = sources.backends.find((entry) => entry.id === context.args[0]?.toLowerCase());
+    return backend?.supports_model_pick ? ["--model"] : [];
+  }
+  const backend = backendModelArgument(context, sources.backends);
+  return backend && !backend.supports_worker_model && !backend.model_discovery
+    ? desktopNameCandidates(context, sources.models) : [];
 }
 function desktopModelArguments(context, sources) {
   return context.index === 0 ? desktopNameCandidates(context, sources.models)
@@ -13587,6 +13753,7 @@ const DESKTOP_ARGUMENT_SOURCES = {
   agent: (context, sources) => desktopNameCandidates(context, context.index === 0 ? sources.agents : []),
   use: desktopBackendArguments,
   subagent: desktopBackendArguments,
+  proxy: desktopBackendArguments,
   model: desktopModelArguments,
   models: desktopModelArguments,
   effort: (context, sources) => context.index === 0 ? sources.efforts : [],
@@ -13599,7 +13766,8 @@ function desktopCommandCandidates(context, catalog, sources) {
   }));
   const name = context.command.name.toLowerCase();
   const registered = Object.hasOwn(DESKTOP_ARGUMENT_SOURCES, name) ? DESKTOP_ARGUMENT_SOURCES[name] : null;
-  const values = desktopStaticArguments(context.command.usage, context.args, context.index)
+  const literals = backendSelectionCommand(context.command) ? [] : desktopStaticArguments(context.command.usage, context.args, context.index);
+  const values = literals
     .concat(registered ? registered(context, sources) : []);
   const query = context.query.toLowerCase(), seen = new Set(), ranked = [];
   values.map((value) => typeof value === "string" ? { display: value, replacement: value } : value)
@@ -13623,14 +13791,13 @@ function desktopReplacementPlan(value, context, candidate) {
   return { value: value.slice(0, context.start) + replacement + tail, caret: context.start + replacement.length };
 }
 function desktopCycleIndex(index, count) { return count > 0 ? (index + 1) % count : -1; }
-function desktopCommandSources() {
+function desktopCommandSources(context) {
   const options = (id) => Array.from($(id)?.options || []).filter((option) => option.value)
     .map((option) => ({ display: option.textContent, replacement: option.value }));
   return {
     skills: typeof skillCatalog === "undefined" ? [] : skillCatalog.map((skill) => skill.name),
     models: options("omodel"), agents: options("oagent"), efforts: options("oeffort"),
-    backends: typeof TEAM_FIELDS === "undefined" ? [] : Object.keys(TEAM_FIELDS.backend),
-    workerModels: [],
+    backends: backendSelectionCommand(context.command) ? subagentBackends() : [],
     sessions: typeof lastItems === "undefined" ? [] : lastItems.map((item) => item.id),
   };
 }
@@ -13720,12 +13887,13 @@ function runDesktopModelCommand(text, options = {}) {
   }
   return true;
 }
-function desktopCompletionOwner() { return { base: store.base, sid: typeof sessionId === "undefined" ? "" : sessionId }; }
+function desktopCompletionOwner() { return { base: store.base, token: store.token, sid: typeof sessionId === "undefined" ? "" : sessionId }; }
 function desktopSnapshotCurrent(snapshot) {
   const prompt = $("prompt"), owner = desktopCompletionOwner();
   const editor = $("promptedit");
   const active = document.activeElement;
-  return isDesktopCommandCompletion() === !snapshot.mobile && (active === prompt || (!!editor && active === editor)) && owner.base === snapshot.base && owner.sid === snapshot.sid
+  return isDesktopCommandCompletion() === !snapshot.mobile && (active === prompt || (!!editor && active === editor))
+    && owner.base === snapshot.base && owner.token === snapshot.token && owner.sid === snapshot.sid
     && prompt.value === snapshot.expectedValue && prompt.selectionStart === snapshot.caret && prompt.selectionEnd === snapshot.selectionEnd;
 }
 function desktopCommandSnapshot(context, candidates) {
@@ -13754,24 +13922,28 @@ function desktopRemoteCommandSource(context) {
   const name = context.command?.name.toLowerCase();
   if (name === "plugin" && context.index === 1
       && DESKTOP_PLUGIN_NAME_COMMANDS.includes(context.args[0]?.toLowerCase())) return "/plugins";
-  const selectsTraeCli = name === "proxy" || ((name === "use" || name === "subagent") && /\bbackend\b/.test(context.command.usage));
-  return selectsTraeCli
-    && context.index === 1 && context.args[0] === "traecli" ? "/subagent-models" : null;
+  if (!backendSelectionCommand(context.command)) return null;
+  const backend = backendModelArgument(context, subagentBackends());
+  return backend?.model_discovery ? subagentModelsPath(backend.id) : null;
 }
 function desktopRemoteCommandCandidates(context, url, mobile = false) {
   const prompt = $("prompt"), owner = desktopCompletionOwner();
-  const key = JSON.stringify([owner.base, owner.sid, url, prompt.value, prompt.selectionStart, prompt.selectionEnd, mobile]);
+  const key = JSON.stringify([owner.base, owner.token, owner.sid, url, prompt.value, prompt.selectionStart, prompt.selectionEnd, mobile]);
   if (desktopCompletion.request?.key === key) return desktopCompletion.request.candidates;
   const request = { ...desktopCommandSnapshot(context, []), key, mobile, candidates: [], epoch: ++desktopCompletion.epoch };
   desktopCompletion.request = request;
   request.promise = (async () => {
     try {
-      const data = await (await api(url)).json();
+      let list;
+      if (backendSelectionCommand(context.command)) {
+        list = await fetchSubagentModels(url);
+      } else {
+        const data = await (await api(url)).json();
+        list = context.kind === "directory" ? data.candidates : data.plugins;
+        if (url === "/plugins" && Array.isArray(list) && context.args[0]?.toLowerCase() === "update") list = ["all", ...list];
+      }
       if (desktopCompletion.request !== request || desktopCompletion.epoch !== request.epoch
           || promptComposing || !desktopSnapshotCurrent(request)) return;
-      const list = context.kind === "directory" ? data.candidates
-        : url === "/plugins" ? (Array.isArray(data.plugins) && context.args[0]?.toLowerCase() === "update" ? ["all", ...data.plugins] : data.plugins)
-        : data.models;
       const seen = new Set();
       request.candidates = (Array.isArray(list) ? list : []).filter((value) => {
         if (typeof value !== "string" || !value || /[\r\n]/.test(value) || seen.has(value)) return false;
@@ -13795,7 +13967,7 @@ function refreshDesktopCommandMenu() {
   const context = desktopCommandContext(prompt.value, prompt.selectionStart, prompt.selectionEnd, desktopCommandCatalog(commandCatalog));
   if (!context) { closeCommandMenu(); return; }
   const remote = desktopRemoteCommandSource(context);
-  const candidates = remote ? desktopRemoteCommandCandidates(context, remote) : desktopCommandCandidates(context, commandCatalog, desktopCommandSources());
+  const candidates = remote ? desktopRemoteCommandCandidates(context, remote) : desktopCommandCandidates(context, commandCatalog, desktopCommandSources(context));
   showDesktopCommandMenu(context, candidates);
 }
 function applyDesktopCommandCandidate(snapshot, index) {
@@ -13937,8 +14109,8 @@ function loadCommands() {
   commandLoadRequest = request;
   return request.promise;
 }
-// Phone completion stays on the first line. All commands complete their word;
-// `/skills` also completes argument tokens without consuming trailing prose.
+// Phone completion stays on the first line. Skills and backend commands also
+// complete argument tokens without consuming trailing prose.
 function commandContext(value, caret, selectionEnd = caret) {
   if (typeof value !== "string") return null;
   const end = Number.isInteger(caret) ? caret : value.length;
@@ -13952,7 +14124,7 @@ function commandContext(value, caret, selectionEnd = caret) {
   const tokenEnd = stop < 0 ? value.length : first + 1 + stop;
   if (end > tokenEnd) {
     const name = value.slice(first + 1, tokenEnd).toLowerCase();
-    if (value.slice(0, end).includes("\n") || (name !== "skills" && name !== "proxy")) return null;
+    if (value.slice(0, end).includes("\n") || !["skills", "proxy", "use", "subagent"].includes(name)) return null;
     const context = desktopCommandContext(value, end, Number.isInteger(selectionEnd) ? selectionEnd : end, commandCatalog);
     return context?.kind === "argument" ? context : null;
   }
@@ -14055,9 +14227,9 @@ function refreshCommandMenu() {
   if (isDesktopCommandCompletion()) { refreshDesktopCommandMenu(); return; }
   const context = commandContext(prompt.value, prompt.selectionStart, prompt.selectionEnd);
   if (!context) { closeCommandMenu(); return; }
-  const remote = context.command?.name.toLowerCase() === "proxy" && desktopRemoteCommandSource(context);
+  const remote = backendSelectionCommand(context.command) && desktopRemoteCommandSource(context);
   commandMatches = remote ? desktopRemoteCommandCandidates(context, remote, true)
-    : context.kind === "argument" ? desktopCommandCandidates(context, commandCatalog, desktopCommandSources())
+    : context.kind === "argument" ? desktopCommandCandidates(context, commandCatalog, desktopCommandSources(context))
     : rankCommandMatches(commandCatalog, context.query);
   commandActive = commandMatches.length ? 0 : -1;
   renderCommandMenu(context.prefix);
@@ -14138,6 +14310,7 @@ async function loadInfo() {
   try {
     const info = await readJsonWithDeadline("/info", NETWORK_READ_TIMEOUT_MS);
     if (!current()) return;
+    if (Array.isArray(info.subagent_backends)) hydrateSubagentBackends(info.subagent_backends);
     applyChangesInfo(info.features, connection);
     replyReferenceVersion = info.reply_reference_version === 1 ? 1 : 0;
     $("msgs").querySelectorAll(".msg.md").forEach(updateAnswerReference);
@@ -17071,7 +17244,7 @@ function renderHistoryRow(row, parent) {
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) group.dataset.taskReset = "true";
       parent.appendChild(group);
       if (snapshot.proxyActivity?.length) {
-        renderStoredTraecliActivity(group, null, snapshot.proxyActivity, sessionId, executionBase(), m.message_id);
+        renderStoredProxyActivity(group, null, snapshot.proxyActivity, sessionId, executionBase(), m.message_id);
       }
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) observe(group, "answer",
         { taskStates: [], busy: null, resetTasks: true });
@@ -17222,8 +17395,7 @@ function attachLiveBox(historyCommitted = false) {
   const box = live?.box || recovery?.box;
   if (box && box !== staleBox) {
     removeTranscriptPlaceholder(root);
-    // A mounted turn already has its transcript position. Moving it to the end
-    // on each refresh would put its older output below a later user input.
+    const input = live?.userInput;
     if (box.parentNode !== root) {
       // A detached original stream takes its position from its input. This
       // still works when the box itself has never had a canonical index.
@@ -17232,7 +17404,6 @@ function attachLiveBox(historyCommitted = false) {
           ?? node?.querySelector?.("[data-canonical-index]")?.dataset?.canonicalIndex;
         return own != null && own !== "" ? Number(own) : null;
       };
-      const input = live?.userInput;
       const own = input?.historyIndex ?? indexOf(box);
       const next = !Number.isFinite(own) ? null : Array.from(root.children).find((node) => {
         const index = indexOf(node);
@@ -17240,6 +17411,17 @@ function attachLiveBox(historyCommitted = false) {
       });
       const optimistic = input?.historyIndex == null && input?.row?.parentNode === root ? input.row : null;
       root.insertBefore(box, optimistic ? optimistic.nextElementSibling : next || null);
+    } else if (historyCommitted && input?.historyIdentity) {
+      // History can mount the canonical prompt below the live box before the
+      // stream confirms its identity. Removing the optimistic prompt then
+      // leaves the box ahead of its own input, even on an unchanged snapshot.
+      for (let row = box.nextElementSibling; row; row = row.nextElementSibling) {
+        if (row.dataset.canonicalIdentity !== input.historyIdentity || Number(row.dataset.canonicalIndex) !== input.historyIndex) continue;
+        root._executionGroups?.restore();
+        if (root.moveBefore) root.moveBefore(box, row.nextElementSibling);
+        else root.insertBefore(box, row.nextElementSibling);
+        break;
+      }
     }
     if (historyCommitted && box === recovery?.box) recovery.reconcileHistory();
   }
@@ -18847,7 +19029,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   let thinking = "";
   let mayStartMidThinking = true;
   let answer = "";
-  let traecliReply = null;
+  let proxyReply = null;
   let reconnecting = false;
   let answerToolSource = null;
   let replayUserId = null;
@@ -19084,7 +19266,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     return { matchedTools, matchedRounds, owners: scopedOwners, subagentReports, ownsCalls, finalAnswer };
   };
   const historyOwned = new Set();
-  const liftedTraecliOutput = new Map();
+  const liftedProxyOutput = new Map();
   const proxyActivityOwners = new Map();
   const proxyNoteBoundary = (id, before) => {
     const marker = document.createElement("div");
@@ -19093,7 +19275,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     box.insertBefore(marker, before);
     return marker;
   };
-  const positionTraecliOutput = () => {
+  const positionProxyOutput = () => {
     const root = box.parentNode;
     proxyActivityOwners.clear();
     if (!root) return;
@@ -19120,7 +19302,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
           row.remove();
         }
       }
-      const output = row._replayTraecliOutput || (row._traecliPreview || isGroup(row) ? row : null);
+      const output = row._replayProxyOutput || (row._proxyPreview || isGroup(row) ? row : null);
       if (!output) {
         // A delivered note stays a boundary even while its canonical row
         // is outside the mounted history window.
@@ -19139,7 +19321,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
           box.insertBefore(output, row);
           row.remove();
         }
-        liftedTraecliOutput.delete(output);
+        liftedProxyOutput.delete(output);
         adjacentGroup = null;
         continue;
       }
@@ -19147,16 +19329,16 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
         if (row === output) {
           const slot = document.createElement("div");
           slot.hidden = true;
-          slot._replayTraecliOutput = output;
+          slot._replayProxyOutput = output;
           box.insertBefore(slot, row);
-          liftedTraecliOutput.set(output, slot);
+          liftedProxyOutput.set(output, slot);
         }
         const before = firstOutput.get(anchor) || anchor;
         if (output.parentNode !== root || output.nextElementSibling !== before) root.insertBefore(output, before);
-        if (isGroup(output) && before === adjacentGroup) {
-          mergeTraecliActivity(output, before);
-          liftedTraecliOutput.get(before).remove();
-          liftedTraecliOutput.delete(before);
+        if (isGroup(output) && before === adjacentGroup && output._proxyActivityBackend === before._proxyActivityBackend) {
+          mergeProxyActivity(output, before);
+          liftedProxyOutput.get(before).remove();
+          liftedProxyOutput.delete(before);
         }
         firstOutput.set(anchor, output);
         adjacentGroup = isGroup(output) ? output : null;
@@ -19164,14 +19346,14 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
         if (row !== output) {
           box.insertBefore(output, row);
           row.remove();
-          liftedTraecliOutput.delete(output);
+          liftedProxyOutput.delete(output);
         }
         adjacentGroup = null;
       }
     }
     for (const [owner, rows] of retiredActivity) {
       const stored = owner._historyAssistant;
-      rememberTraecliActivityFolds(rows.reverse(), stored.proxyActivity, sid, base, stored.messageId);
+      rememberProxyActivityFolds(rows.reverse(), stored.proxyActivity, sid, base, stored.messageId);
       for (const group of owner.querySelectorAll(".traecli-activity-group")) {
         const det = group.querySelector("details");
         if (foldOpenState.has(det.dataset.foldKey)) det.open = true;
@@ -19231,7 +19413,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
         }
       }
     }
-    if (retiredAnswer && !scope) positionTraecliOutput();
+    if (retiredAnswer && !scope) positionProxyOutput();
   };
   const deferTool = (tool, before = phaseBubble) => {
     if (deferredTools.has(tool.key)) return;
@@ -19322,7 +19504,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     if (followingAnswer && box.nextElementSibling !== followingAnswer) moveBefore(root, followingAnswer);
     reconcileAnswerHistory(true, scope);
     reconcileExecutionHistory(scope);
-    positionTraecliOutput();
+    positionProxyOutput();
   };
   const userMessage = (source) => {
     const id = source?.message_id;
@@ -19363,7 +19545,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
         bubble.dataset.segmentSealed = "1";
         if (!bubble._replayHistoryPending) renderSealedAnswer(bubble, answer);
       } else {
-        if (!traecliReply) bubble.remove();
+        if (!proxyReply) bubble.remove();
         answerBubbles.pop();
       }
     } else {
@@ -19425,7 +19607,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     answerPaintTimer = null;
     if (closed || !bubble) return;
     const stored = historyHidesAnswer(bubble);
-    bubble.hidden = !(traecliReply ? answer.trim() : answer) || Boolean(stored);
+    bubble.hidden = !(proxyReply ? answer.trim() : answer) || Boolean(stored);
     if (!stored) bubble.innerHTML = renderMarkdown(answer, false);
     if (bubble.parentNode?._executionGroups && bubble.parentNode.querySelectorAll("details").length) {
       bubble.parentNode._executionGroups.sync();
@@ -19477,7 +19659,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   };
   const phaseTimer = setInterval(paintPhase, 1000);
   paintPhase();
-  positionTraecliOutput();
+  positionProxyOutput();
   let clearSideNoteReply;
   return {
     box,
@@ -19519,12 +19701,12 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     },
     replace(text, timeSource = null) {
       endThinking();
-      const commit = traecliReply?.commit(text, answer, timeSource, (node) => {
+      const commit = proxyReply?.commit(text, answer, timeSource, (node) => {
         node._replayAnswerSource = { messageId: timeSource.message_id };
       });
       const owner = proxyActivityOwners.get(timeSource?.proxy_input_message_id);
       const alreadyStored = owner && owner._historyAssistant.messageId === timeSource.message_id && owner.parentNode === box.parentNode;
-      if (!alreadyStored && commitTraecliActivity(box, phaseBubble, timeSource, sid, base, liftedTraecliOutput)) positionTraecliOutput();
+      if (!alreadyStored && commitProxyActivity(box, phaseBubble, timeSource, sid, base, liftedProxyOutput)) positionProxyOutput();
       if (commit) {
         text = commit.tail;
         if (!text.trim()) {
@@ -19586,8 +19768,8 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       box.insertBefore(row, phaseBubble);
     },
     commandOutput(text, source) {
-      if (text.startsWith("[traecli] ")) {
-        (traecliReply ||= createTraecliReply(box, answerBubbles)).record(bubble, answer);
+      if (proxyActivityBackend(text, Number.isSafeInteger(source?.proxy_input_message_id))) {
+        (proxyReply ||= createProxyReply(box, answerBubbles)).record(bubble, answer);
         cancelAnswerPaint();
         sealAnswerSegment();
       }
@@ -19601,10 +19783,10 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     proxySideNote(message) {
       if (!Number.isSafeInteger(bubble?._replayAnswerSource?.messageId)) answer = "";
       sealAnswerSegment();
-      traecliReply = null;
+      proxyReply = null;
       if (storedProxySideNoteIds(box.parentNode).has(message.message_id)) {
         proxyNoteBoundary(message.message_id, phaseBubble);
-        positionTraecliOutput();
+        positionProxyOutput();
       } else {
         appendProxySideNote(box, phaseBubble, message, sid);
       }
@@ -19615,7 +19797,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     finish(reason = "ended", source = null) {
       clearSideNoteReply?.();
       flushAnswerPaint();
-      if (traecliReply && bubble && !answer.trim()) sealAnswerSegment();
+      if (proxyReply && bubble && !answer.trim()) sealAnswerSegment();
       if (bubble && source) bubble._messageTimeSource = { ...source, source_session_id: sid };
       if (bubble && Number.isSafeInteger(source?.message_id) && source.message_id > 0) {
         bubble._replayAnswerSource = { messageId: source.message_id };
@@ -19653,8 +19835,8 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       // The replay box can anchor the last folded history card. Restore the
       // slots while that box still has its original sibling position.
       transcript?._executionGroups?.restore();
-      for (const row of liftedTraecliOutput.keys()) removeDisplayedNode(row);
-      liftedTraecliOutput.clear();
+      for (const row of liftedProxyOutput.keys()) removeDisplayedNode(row);
+      liftedProxyOutput.clear();
       removeDisplayedNode(box);
       transcript?._executionGroups?.sync();
     },
@@ -19678,43 +19860,60 @@ function appendProxySideNote(parent, before, message, sid) {
   parent.insertBefore(row, before);
 }
 
-function updateTraecliActivityCount(group, body) {
-  group.querySelector("summary").textContent = "TraeCLI activity · " + body.children.length;
+function updateProxyActivityCount(group, body) {
+  const backend = group._proxyActivityBackend;
+  const label = subagentBackend(backend)?.label || backend;
+  const failures = body.querySelectorAll(".err").length;
+  const status = failures ? ` · ${failures} failed` : "";
+  group.querySelector("summary").textContent = `${label} activity · ${body.children.length}${status}`;
 }
 
-function mergeTraecliActivity(group, following) {
+function mergeProxyActivity(group, following) {
   const body = group.querySelector(".traecli-activity-items");
   for (const line of [...following.querySelector(".traecli-activity-items").children]) body.appendChild(line);
   group.querySelector("details").open ||= following.querySelector("details").open;
-  updateTraecliActivityCount(group, body);
+  updateProxyActivityCount(group, body);
   following.remove();
 }
 
-function mergeAdjacentTraecliActivity(parent) {
+function mergeAdjacentProxyActivity(parent) {
   let group = null;
   for (const row of [...parent.children]) {
     if (!row.classList.contains("traecli-activity-group")) {
       group = null;
-    } else if (!group || group._proxyActivityInputId !== row._proxyActivityInputId
+    } else if (!group || group._proxyActivityBackend !== row._proxyActivityBackend || group._proxyActivityInputId !== row._proxyActivityInputId
       || group._proxyActivityReplyId !== row._proxyActivityReplyId) {
       group = row;
     } else {
-      mergeTraecliActivity(group, row);
+      mergeProxyActivity(group, row);
     }
   }
 }
 
-function isTraecliActivityPreview(text) {
-  return text.startsWith("[traecli] command: ") || text === "[traecli] command started"
-    || text.startsWith("[traecli] tool ");
+function proxyActivityBackend(text, trusted = false) {
+  const backend = /^\[([a-z0-9-]+)\] /.exec(text)?.[1];
+  return backend && (trusted || subagentBackend(backend)?.supports_proxy) ? backend : "";
+}
+function proxyActivityStatus(text, backend) {
+  if (!backend) return "";
+  const detail = text.slice(backend.length + 3);
+  const failurePrefix = "Failed — ";
+  const failed = detail.startsWith(failurePrefix);
+  const activity = failed ? detail.slice(failurePrefix.length) : detail;
+  if (activity.startsWith("command: ") || activity === "command started" || activity.startsWith("tool ")) {
+    return failed ? "failed" : "started";
+  }
+  return "";
 }
 
 function appendCommandOutput(parent, before, text, storedKey = null, source = null) {
   const rowClass = "asst command-output live-command-output";
   const inputId = source?.proxy_input_message_id;
-  if (!isTraecliActivityPreview(text)) {
+  const backend = proxyActivityBackend(text, !!storedKey || Number.isSafeInteger(inputId));
+  const status = proxyActivityStatus(text, backend);
+  if (!status) {
     const row = addMsg("command", text, rowClass, parent);
-    if (text.startsWith("[traecli] ")) row._traecliPreview = text;
+    if (backend) row._proxyPreview = text;
     row._proxyActivityInputId = inputId;
     row._proxyActivityIndex = source?.proxy_activity_index;
     parent.insertBefore(row, before);
@@ -19723,56 +19922,74 @@ function appendCommandOutput(parent, before, text, storedKey = null, source = nu
   // Canonical rows can take over visible content while its replay slot still
   // marks a boundary. A blank, provisional answer has already been removed.
   const previous = before ? before.previousElementSibling : parent.lastElementChild;
-  let group = previous?._replayTraecliOutput || previous;
-  if (!group?.classList.contains("traecli-activity-group") || group._proxyActivityReplyId != null
+  let group = previous?._replayProxyOutput || previous;
+  if (!group?.classList.contains("traecli-activity-group") || group._proxyActivityBackend !== backend || group._proxyActivityReplyId != null
     || group._proxyActivityInputId !== inputId) {
     // Replaying the same turn and run sequence restores the reader's choice.
     // The first row guards against shifted ordinals in a clipped replay.
     let key;
     if (!storedKey) {
-      const ordinal = (parent._traecliActivityOrdinal = (parent._traecliActivityOrdinal || 0) + 1);
+      const ordinal = (parent._proxyActivityOrdinal = (parent._proxyActivityOrdinal || 0) + 1);
       key = executionFoldKey(parent, "traecli-activity:" + JSON.stringify([ordinal, text]));
     }
     const fold = addFold("", "", parent, key);
     group = fold.box;
     group.classList.add("traecli-activity-group");
+    group._proxyActivityBackend = backend;
     group._proxyActivityInputId = inputId;
     fold.body.className = "turn traecli-activity-items";
     parent.insertBefore(group, before);
     if (storedKey) bindStoredFold(group.querySelector("details"), storedKey);
   }
   const body = group.querySelector(".traecli-activity-items");
-  const row = addMsg("command", text, rowClass, body);
-  row._traecliPreview = text;
+  const row = addMsg("command", text, status === "failed" ? rowClass + " err" : rowClass, body);
+  row._proxyPreview = text;
   row._proxyActivityIndex = source?.proxy_activity_index;
-  updateTraecliActivityCount(group, body);
+  updateProxyActivityCount(group, body);
   return group;
 }
 
-function proxyActivityFoldKey(sid, base, messageId, index) {
-  return "traecli-activity:" + JSON.stringify([base, sid, messageId, index]);
+function proxyActivityFoldKeys(steps, sid, base, messageId) {
+  let previous = "", groupKey = "", migrated = false;
+  const keys = steps.map((step, index) => {
+    const key = "traecli-activity:" + JSON.stringify([base, sid, messageId, index]);
+    const backend = proxyActivityBackend(step, true);
+    const group = proxyActivityStatus(step, backend) ? backend : "";
+    if (!group || group !== previous) {
+      groupKey = key;
+    } else if (foldOpenState.delete(key)) {
+      // Failed items used to split disclosures. Move the saved preference to
+      // the merged group's key so collapsing it clears the preference.
+      foldOpenState.set(groupKey, true);
+      migrated = true;
+    }
+    previous = group;
+    return groupKey;
+  });
+  if (migrated) saveFoldOpenState();
+  return keys;
 }
 
-function renderStoredTraecliActivity(parent, before, steps, sid, base, messageId) {
+function renderStoredProxyActivity(parent, before, steps, sid, base, messageId) {
+  const keys = proxyActivityFoldKeys(steps, sid, base, messageId);
   const rows = new Set();
   for (const [index, text] of steps.entries()) {
-    rows.add(appendCommandOutput(parent, before, text, proxyActivityFoldKey(sid, base, messageId, index)));
+    rows.add(appendCommandOutput(parent, before, text, keys[index]));
   }
   return rows;
 }
 
-function rememberTraecliActivityFolds(rows, steps, sid, base, id, watch = false) {
+function rememberProxyActivityFolds(rows, steps, sid, base, id, watch = false) {
   const seen = Array.from(rows).flatMap((row) => {
     const group = row.querySelector(".traecli-activity-items");
     const fold = group ? row.querySelector("details") : null;
-    return Array.from(group?.children || [row], (line) => ({ text: line._traecliPreview, index: line._proxyActivityIndex, fold }));
+    return Array.from(group?.children || [row], (line) => ({ text: line._proxyPreview, index: line._proxyActivityIndex, fold }));
   });
   const complete = seen.length === steps.length && seen.every((line, index) => line.text === steps[index]
     && (line.index == null || line.index === index));
-  // History groups consecutive previews around failures. A live reply can also
+  // History groups consecutive previews from the same backend. A live reply can
   // split a group with prose, and a retained stream can start partway through it.
-  let start = 0;
-  const starts = steps.map((step, index) => isTraecliActivityPreview(step) ? start : (start = index + 1));
+  const keys = proxyActivityFoldKeys(steps, sid, base, id);
   const folds = new Map();
   let next = 0;
   for (const { text, index: observedIndex, fold } of seen) {
@@ -19782,7 +19999,7 @@ function rememberTraecliActivityFolds(rows, steps, sid, base, id, watch = false)
     if (index < next || steps[index] !== text) continue;
     next = index + 1;
     if (!fold) continue;
-    const key = proxyActivityFoldKey(sid, base, id, starts[index]);
+    const key = keys[index];
     if (!folds.has(key)) folds.set(key, new Set());
     folds.get(key).add(fold);
   }
@@ -19800,34 +20017,36 @@ function rememberTraecliActivityFolds(rows, steps, sid, base, id, watch = false)
   return complete;
 }
 
-function commitTraecliActivity(parent, before, source, sid, base, lifted = null) {
+function commitProxyActivity(parent, before, source, sid, base, lifted = null) {
   const steps = Array.isArray(source?.proxy_activity) ? source.proxy_activity : [];
   const id = source?.message_id;
   const inHistory = source?.proxy_activity_in_history === true;
   if ((!steps.length && !inHistory) || !Number.isSafeInteger(id) || id <= 0) return false;
   const slots = new Map();
   for (const slot of parent.children) {
-    const row = slot._replayTraecliOutput || slot;
+    const row = slot._replayProxyOutput || slot;
     if (row._proxyActivityReplyId === id) return true;
     if (source.proxy_input_message_id != null && row._proxyActivityInputId != null
       && row._proxyActivityInputId !== source.proxy_input_message_id) continue;
-    if (row._proxyActivityReplyId == null && (row._traecliPreview || row.classList.contains("traecli-activity-group"))) {
+    if (row._proxyActivityReplyId == null && (row._proxyPreview || row.classList.contains("traecli-activity-group"))) {
       slots.set(row, slot);
     }
   }
   if (inHistory) {
-    const marker = appendCommandOutput(parent, before, "[traecli] Full activity is available in history.", null, source);
+    const message = "Full proxy activity is available in history.";
+    const marker = appendCommandOutput(parent, before, message, null, source);
+    marker._proxyPreview = message;
     for (const row of slots.keys()) row._proxyActivityReplyId = id;
     marker._proxyActivityReplyId = id;
     return true;
   }
-  const complete = rememberTraecliActivityFolds(slots.keys(), steps, sid, base, id, true);
+  const complete = rememberProxyActivityFolds(slots.keys(), steps, sid, base, id, true);
   let rows = slots.keys();
   if (!complete) {
     // The committed reply covers a lost FIFO or clipped replay without waiting
     // for the next history request. Replace only this reply's transient steps.
     const first = slots.values().next().value;
-    rows = renderStoredTraecliActivity(parent, first || before, steps, sid, base, id);
+    rows = renderStoredProxyActivity(parent, first || before, steps, sid, base, id);
     for (const [row, slot] of slots) {
       row.remove();
       if (slot !== row) slot.remove();
@@ -19838,7 +20057,7 @@ function commitTraecliActivity(parent, before, source, sid, base, lifted = null)
   return true;
 }
 
-function createTraecliReply(parent, answerBubbles) {
+function createProxyReply(parent, answerBubbles) {
   let sealedText = "";
   const segments = [];
   return {
@@ -19860,7 +20079,7 @@ function createTraecliReply(parent, answerBubbles) {
         }
         segments.length = 0;
         sealedText = "";
-        mergeAdjacentTraecliActivity(parent);
+        mergeAdjacentProxyActivity(parent);
         return null;
       }
       const tail = text.slice(start + sealedText.length);
@@ -19940,11 +20159,16 @@ function dispatchRequestDone(event, view, policy) {
 }
 
 function executionWaitLabel(view) {
-  return view.proxyBackend === "traecli" ? "Waiting for TraeCLI…" : "Waiting for model…";
+  const backend = view.proxyBackend;
+  return backend ? "Waiting for " + (subagentBackend(backend)?.label || backend) + "…" : "Waiting for model…";
 }
 
 function setExecutionProxyBackend(view, backend) {
-  if (backend !== "traecli") return;
+  if (typeof backend !== "string" || !/^[a-z0-9-]+$/.test(backend)) return;
+  const descriptor = subagentBackend(backend);
+  // A replay can arrive before /info or session config. Its backend ID is
+  // authoritative until the server's catalog is available.
+  if (descriptor ? !descriptor.supports_proxy : subagentBackends() !== LEGACY_SUBAGENT_BACKENDS) return;
   view.proxyBackend = backend;
   if (!view.receivedProgress) view.phase(executionWaitLabel(view));
 }
@@ -21390,13 +21614,15 @@ async function send() {
   void retryHistory();
   let prompt = input;
   const images = pendingImages;
+  // A standalone subagent query or preference leaves the next-message skill pick in place.
+  const subagentSetting = !images.length && /^[/:]subagent(?:[ \t]+[^\r\n]*)?$/.test(prompt.trim());
   // The file picker previews these same placeholders in the textarea, so
   // only append the ones the user has not already kept (or typed by hand).
   for (const im of images) if (!prompt.includes("[[image:" + im.filename + "]]")) prompt += (prompt && !prompt.endsWith("\n") ? "\n" : "") + "[[image:" + im.filename + "]]";
   // `confirm: true` tells the server this page renders and answers confirmation
   // requests; clients that cannot answer must not open a question nobody sees.
   const body = { prompt, confirm: true };
-  const skillSelection = captureSkillPick();
+  const skillSelection = subagentSetting ? { skills: [] } : captureSkillPick();
   if (skillSelection.skills.length) body.skills = skillSelection.skills;
   if (!$("omodel").disabled) {
     if ($("omodel").value.trim()) body.model = $("omodel").value.trim();
@@ -21556,7 +21782,7 @@ async function send() {
   // Markdown still renders from the complete reply because an unfinished fence
   // can change how all following lines are interpreted.
   let raw = "";
-  let traecliReply = null;
+  let proxyReply = null;
   let paintTimer = null;
   const paint = () => {
     paintTimer = null;
@@ -21579,7 +21805,7 @@ async function send() {
       thinkingDirty = false;
     }
     if (answerDirty) {
-      bubble.hidden = !(traecliReply ? raw.trim() : raw);
+      bubble.hidden = !(proxyReply ? raw.trim() : raw);
       bubble.classList.remove("pending");
       bubble.innerHTML = renderMarkdown(raw, false);
       // The formulas are not typeset while the reply is still arriving: the
@@ -21734,8 +21960,8 @@ async function send() {
     },
     replace(text, timeSource = null) {
       closeThinkingPhase();
-      const commit = traecliReply?.commit(text, raw, timeSource);
-      commitTraecliActivity(box, phaseBubble, timeSource, sid, sendBase);
+      const commit = proxyReply?.commit(text, raw, timeSource);
+      commitProxyActivity(box, phaseBubble, timeSource, sid, sendBase);
       if (commit) {
         text = commit.tail;
         if (!text.trim()) {
@@ -21819,8 +22045,8 @@ async function send() {
     },
     commandOutput(text, source) {
       mutateTranscript(() => {
-        if (text.startsWith("[traecli] ")) {
-          (traecliReply ||= createTraecliReply(box, answerBubbles)).record(bubble, raw);
+        if (proxyActivityBackend(text, Number.isSafeInteger(source?.proxy_input_message_id))) {
+          (proxyReply ||= createProxyReply(box, answerBubbles)).record(bubble, raw);
           sealAnswerSegment();
         }
         appendCommandOutput(box, phaseBubble, text, null, source);
@@ -21834,7 +22060,7 @@ async function send() {
       const previous = bubble;
       if (!Number.isSafeInteger(previous?._messageTimeSource?.message_id)) raw = "";
       sealAnswerSegment();
-      traecliReply = null;
+      proxyReply = null;
       if (previous?.dataset.segmentSealed) setMessageTimestamp(previous, previous._messageTimeSource);
       mutateTranscript(() => appendProxySideNote(box, phaseBubble, message, sid));
       if (sid === sessionId && sendBase === executionBase()) void refreshSideNotes();
@@ -21892,7 +22118,7 @@ async function send() {
       throw new Error(res.status + " " + detail);
     }
     updateExecutionModel({ kind: "accepted", entry: liveEntry }, sid, sendBase);
-    consumeSkillPick(skillSelection); // Accepted by the server, not model completion.
+    if (!subagentSetting) consumeSkillPick(skillSelection); // Accepted by the server, not model completion.
     if (typeof refreshSessionActivity === "function") refreshSessionActivity(sid, sendBase);
     // END turn HTTP acceptance
     turnStarted = true;

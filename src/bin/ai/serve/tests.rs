@@ -4550,6 +4550,33 @@ async fn session_config_projects_valid_proxy_mode() {
         read().await.1["proxy"],
         json!({"backend": "traecli", "model": "direct-model"})
     );
+
+    proxy.target = SessionProxyTarget::Selected {
+        backend: "codex".to_owned(),
+        model: Some("codex-thread-model".to_owned()),
+        inherit_session_backend: false,
+    };
+    proxy.thread_id = Some("codex:12131cdd-3911-44e0-9bef-578000000013".to_owned());
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+    let (status, updated) = patch(json!({
+        "subagents": {"action": "subagent", "backend": "codex", "model": "codex-new-default"}
+    }))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        updated["subagent_worker_models"]["codex"],
+        "codex-new-default"
+    );
+    assert_eq!(
+        updated["proxy"],
+        json!({"backend": "codex", "model": "codex-thread-model"})
+    );
+    assert_eq!(read().await.1["proxy"], updated["proxy"]);
+
+    proxy.session_id = "source-session".to_owned();
+    store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
+    assert!(read().await.1.get("proxy").is_none());
+    proxy.session_id = id.to_owned();
     proxy.cwd = proxy.cwd.join("different");
     store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
     assert!(read().await.1.get("proxy").is_none());
@@ -4569,6 +4596,13 @@ async fn session_config_subagents_use_reset_roundtrip() {
     assert_eq!(fresh["subagent_backend"], "");
     assert_eq!(fresh["subagent_model"], "");
     assert_eq!(fresh["default_skills"], serde_json::json!([]));
+    let backends: Vec<_> = fresh["subagent_backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(backends, ["kernel", "traecli", "codex"]);
     let fresh_output = fresh["output"].as_str().unwrap();
     assert!(fresh_output.starts_with(&format!(
         "Session default subagent backend: {}\n",
@@ -4588,12 +4622,21 @@ async fn session_config_subagents_use_reset_roundtrip() {
         ..super::SessionServeConfig::default()
     };
     store.write_session_serve_config(id, &initial).unwrap();
-    for (backend, model) in [
-        ("traecli", Some("worker-model")),
-        ("traecli", None),
-        ("kernel", None),
+    for (action, backend, model, codex_model) in [
+        ("use", "traecli", Some("worker-model"), None),
+        ("use", "traecli", None, None),
+        ("subagent", "codex", None, None),
+        (
+            "subagent",
+            "codex",
+            Some("codex-worker"),
+            Some("codex-worker"),
+        ),
+        ("use", "traecli", None, Some("codex-worker")),
+        ("use", "codex", None, Some("codex-worker")),
+        ("use", "kernel", None, Some("codex-worker")),
     ] {
-        let mut subagents = serde_json::json!({"action": "use", "backend": backend});
+        let mut subagents = serde_json::json!({"action": action, "backend": backend});
         if let Some(model) = model {
             subagents["model"] = serde_json::json!(model);
         }
@@ -4605,7 +4648,14 @@ async fn session_config_subagents_use_reset_roundtrip() {
         .await;
         assert_eq!(status, StatusCode::OK);
         let saved = store.read_session_serve_config(id).unwrap();
-        assert_eq!(saved.subagent_model.as_deref(), Some("worker-model"));
+        assert_eq!(saved.worker_model(BackendId::TRAECLI), Some("worker-model"));
+        assert_eq!(saved.worker_model(BackendId::CODEX), codex_model);
+        assert_eq!(body["subagent_model"], "worker-model");
+        assert_eq!(body["subagent_worker_models"]["traecli"], "worker-model");
+        assert_eq!(
+            body["subagent_worker_models"]["codex"].as_str(),
+            codex_model
+        );
         assert_eq!(saved.default_skills, ["first", "AGENT-TEAM"]);
         assert_eq!(saved.model, initial.model);
         assert_eq!(saved.agent, initial.agent);
@@ -4625,12 +4675,12 @@ async fn session_config_subagents_use_reset_roundtrip() {
                 .unwrap()
                 .contains("Sticky agent-team: active\n")
         );
-        assert!(
-            body["output"]
-                .as_str()
-                .unwrap()
-                .contains("TraeCLI worker model: worker-model\n")
-        );
+        let output = body["output"].as_str().unwrap();
+        if backend != "codex" {
+            assert!(output.contains("TraeCLI worker model: worker-model\n"));
+        } else if let Some(model) = codex_model {
+            assert!(output.contains(&format!("codex worker model: {model}\n")));
+        }
         let (status, read) = session_config_test_response(state.clone(), id, None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(read, body);
@@ -4640,6 +4690,9 @@ async fn session_config_subagents_use_reset_roundtrip() {
         serde_json::json!({"action": "use", "backend": "unknown"}),
         serde_json::json!({"action": "use", "backend": "TRAECLI"}),
         serde_json::json!({"action": "use"}),
+        serde_json::json!({"action": "subagent", "backend": "unknown"}),
+        serde_json::json!({"action": "subagent", "backend": "codex", "model": "--invalid"}),
+        serde_json::json!({"action": "subagent", "backend": "codex", "model": "control\ncharacter"}),
         serde_json::json!({"action": "unknown"}),
     ] {
         let (status, body) = session_config_test_response(
@@ -4653,22 +4706,29 @@ async fn session_config_subagents_use_reset_roundtrip() {
         assert_eq!(store.read_session_serve_config(id).unwrap(), before);
     }
     // A kernel pick carries the kernel model its subagents run.
+    let kernel_model = crate::ai::tools::task_tools::backend_model_names(BackendId::KERNEL)
+        .into_iter()
+        .next()
+        .expect("kernel model registry is populated");
     let (status, picked) = session_config_test_response(
         state.clone(),
         id,
         Some(serde_json::json!({
-            "subagents": {"action": "subagent", "backend": "kernel", "model": "glm-5.3"}
+            "subagents": {"action": "subagent", "backend": "kernel", "model": kernel_model}
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(picked["subagent_backend"], "kernel");
-    assert_eq!(picked["subagent_kernel_model"], "glm-5.3");
+    assert_eq!(
+        picked["subagent_kernel_model"].as_str(),
+        Some(kernel_model.as_str())
+    );
     let stored_pick = store.read_session_serve_config(id).unwrap();
     assert_eq!(stored_pick.subagent_backend.as_deref(), Some("kernel"));
     assert_eq!(
         stored_pick.subagent_kernel_model.as_deref(),
-        Some("glm-5.3")
+        Some(kernel_model.as_str())
     );
     let (status, reset) = session_config_test_response(
         state.clone(),
@@ -4679,7 +4739,8 @@ async fn session_config_subagents_use_reset_roundtrip() {
     assert_eq!(status, StatusCode::OK);
     let saved = store.read_session_serve_config(id).unwrap();
     assert_eq!(saved.subagent_backend, None);
-    assert_eq!(saved.subagent_model, None);
+    assert!(saved.subagent_worker_models.is_empty());
+    assert!(saved.subagent_kernel_model.is_none());
     assert_eq!(saved.default_skills, ["first"]);
     assert_eq!(saved.model, initial.model);
     assert_eq!(saved.agent, initial.agent);
@@ -4720,7 +4781,9 @@ async fn session_config_subagents_patch_waits_for_turn_snapshot() {
     let store = super::SessionStore::new(&state.history_file);
     let snapshot = super::SessionServeConfig {
         model: Some("latest-parent-model".to_string()),
-        subagent_model: Some("latest-worker-model".to_string()),
+        subagent_worker_models: [("traecli".to_string(), "latest-worker-model".to_string())]
+            .into_iter()
+            .collect(),
         default_skills: vec!["latest-skill".to_string()],
         ..super::SessionServeConfig::default()
     };
@@ -4733,7 +4796,10 @@ async fn session_config_subagents_patch_waits_for_turn_snapshot() {
     assert_eq!(status, StatusCode::OK);
     let saved = store.read_session_serve_config(id).unwrap();
     assert_eq!(saved.model, snapshot.model);
-    assert_eq!(saved.subagent_model, snapshot.subagent_model);
+    assert_eq!(
+        saved.subagent_worker_models,
+        snapshot.subagent_worker_models
+    );
     assert_eq!(saved.default_skills, ["latest-skill", "agent-team"]);
 }
 
@@ -6615,35 +6681,112 @@ async fn server_info_reports_runtime_labels() {
 
 #[test]
 fn subagent_model_names_come_from_the_traecli_backend() {
-    let names = crate::ai::tools::task_tools::with_traecli_model_names_for_test(
+    use crate::ai::tools::task_tools::{
+        BackendId, backend_model_names, with_traecli_model_names_for_test,
+    };
+    let names = with_traecli_model_names_for_test(
         vec!["alpha-model".to_string(), "beta-model".to_string()],
-        super::subagent_model_names,
+        || backend_model_names(BackendId::TRAECLI),
     );
     assert_eq!(names, ["alpha-model", "beta-model"]);
 }
 
+#[cfg(unix)]
 #[tokio::test]
-async fn subagent_models_endpoint_serializes_the_backend_model_list() {
-    use axum::{
-        extract::State,
-        http::{HeaderMap, StatusCode},
-        response::IntoResponse,
-    };
-    let resp = super::subagent_models(State(lifecycle_test_state()), HeaderMap::new())
-        .await
-        .into_response();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
-        .await
-        .expect("body");
-    let payload: serde_json::Value = serde_json::from_slice(&body).expect("json");
-    assert!(
-        payload
-            .get("models")
-            .and_then(|value| value.as_array())
-            .is_some(),
-        "missing models array: {payload}"
+async fn subagent_models_endpoint_defaults_to_traecli_and_caches_each_backend() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = crate::ai::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let state = lifecycle_test_state();
+    let root = state.history_file.parent().unwrap();
+    std::fs::create_dir_all(root).unwrap();
+    let binary = root.join("backend-model-fixture");
+    std::fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+printf '%s\n' "$1" >> "$(dirname "$0")/calls"
+case "$1" in
+  models) printf 'traecli-model\n' ;;
+  app-server)
+    read -r request
+    printf '%s\n' '{"id":0,"result":{}}'
+    read -r request
+    read -r request
+    printf '%s\n' '{"id":1,"result":{"data":[{"model":"codex-model"}],"nextCursor":null}}'
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+    struct RestoreBinaries([(&'static str, Option<std::ffi::OsString>); 2]);
+    impl Drop for RestoreBinaries {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                // The fixture holds ENV_LOCK through restoration.
+                unsafe {
+                    if let Some(value) = value {
+                        std::env::set_var(key, value);
+                    } else {
+                        std::env::remove_var(key);
+                    }
+                }
+            }
+        }
+    }
+    let _restore = RestoreBinaries(["TRAECLI_BIN", "CODEX_BIN"].map(|key| {
+        let previous = std::env::var_os(key);
+        // Both backends intentionally share one executable path to test cache isolation.
+        unsafe {
+            std::env::set_var(key, &binary);
+        }
+        (key, previous)
+    }));
+    let app = Router::new()
+        .route("/subagent-models", get(subagent_models))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/subagent-models", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    for (query, status, body) in [
+        ("", StatusCode::OK, json!({"models": ["traecli-model"]})),
+        (
+            "?backend=codex",
+            StatusCode::OK,
+            json!({"models": ["codex-model"]}),
+        ),
+        (
+            "?backend=traecli",
+            StatusCode::OK,
+            json!({"models": ["traecli-model"]}),
+        ),
+        (
+            "?backend=codex",
+            StatusCode::OK,
+            json!({"models": ["codex-model"]}),
+        ),
+        (
+            "?backend=unknown",
+            StatusCode::BAD_REQUEST,
+            json!({"error": "Unknown subagent backend 'unknown'."}),
+        ),
+    ] {
+        let response = client.get(format!("{url}{query}")).send().await.unwrap();
+        assert_eq!(response.status(), status);
+        assert_eq!(response.json::<serde_json::Value>().await.unwrap(), body);
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("calls")).unwrap(),
+        "models\napp-server\n"
     );
+    server.abort();
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

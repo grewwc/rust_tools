@@ -2,10 +2,12 @@
 //! execution adapters in `backends`; legacy names remain compatibility aliases.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, Condvar, Mutex};
+use std::process::Command;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use aios_kernel::primitives::{LlmReportedTokens, LlmUsageAttribution, LlmUsageReceipt};
@@ -24,6 +26,7 @@ pub(crate) struct BackendId(&'static str);
 impl BackendId {
     pub(crate) const KERNEL: Self = Self::new("kernel");
     pub(crate) const TRAECLI: Self = Self::new("traecli");
+    pub(crate) const CODEX: Self = Self::new("codex");
 
     // Keep source compatibility for the existing runner and focused tests.
     #[allow(non_upper_case_globals)]
@@ -114,12 +117,18 @@ pub(crate) struct BackendText {
     pub(crate) sandbox_schema: Option<&'static str>,
 }
 
-/// Shell completion invokes this command lazily, independently of registration.
+/// Shell completion discovers models lazily, independently of registration.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ModelDiscoveryKind {
+    Command(&'static [&'static str]),
+    Runtime,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ModelDiscovery {
     pub(crate) binary: &'static str,
     pub(crate) binary_env: &'static str,
-    pub(crate) arguments: &'static [&'static str],
+    pub(crate) kind: ModelDiscoveryKind,
     /// Retains existing shell cache variable names for compatibility.
     pub(crate) cache_key: &'static str,
 }
@@ -141,6 +150,9 @@ pub(crate) struct Descriptor {
     /// Whether the backend maps the per-call `backend_sandbox` field onto its
     /// own isolation control; other backends reject the field.
     pub(crate) supports_sandbox: bool,
+    pub(crate) supports_proxy: bool,
+    /// The backend manages its own private working directory for resumable threads.
+    pub(crate) manages_private_cwd: bool,
     pub(crate) side_notes: SideNoteMode,
     pub(crate) display_order: u16,
     pub(crate) use_order: u16,
@@ -155,20 +167,70 @@ pub(crate) struct Admission<'a> {
 
 pub(crate) struct ModelContext<'a> {
     pub(crate) kernel_model: &'a str,
-    pub(crate) backend_model: Option<&'a str>,
-    pub(crate) session_worker_model: Option<&'a str>,
+    pub(crate) worker_model: WorkerModelInput<'a>,
     /// Already-resolved kernel display label and external wire effort.
     pub(crate) kernel_reasoning_effort: Option<&'a str>,
     pub(crate) backend_reasoning_effort: Option<&'a str>,
     pub(crate) selection_explanation: &'a str,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WorkerModelInput<'a> {
+    Select {
+        explicit: Option<&'a str>,
+        session: Option<&'a str>,
+    },
+    /// The launch decision, including a CLI-managed default, is already frozen.
+    Resolved(Option<&'a str>),
+}
+
+pub(crate) const CLI_DEFAULT_MODEL_LABEL: &str = "CLI default";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExecutionIdentity {
     pub(crate) backend: BackendId,
     pub(crate) model: String,
+    pub(crate) worker_model_override: Option<String>,
     pub(crate) reasoning_effort: Option<String>,
     pub(crate) selection_explanation: String,
+}
+
+pub(crate) struct ProxyLaunch<'a> {
+    pub(crate) cwd: &'a Path,
+    pub(crate) writable_roots: &'a [PathBuf],
+    pub(crate) session_id: Option<&'a str>,
+    pub(crate) identity: &'a ExecutionIdentity,
+}
+
+pub(super) fn external_identity(
+    descriptor: &Descriptor,
+    context: &ModelContext<'_>,
+    worker_model_override: Option<String>,
+    normalize_effort: fn(&str) -> Option<&str>,
+) -> ExecutionIdentity {
+    let model = worker_model_override
+        .as_deref()
+        .unwrap_or(CLI_DEFAULT_MODEL_LABEL)
+        .to_owned();
+    let agent_reason = context
+        .selection_explanation
+        .split_once('\n')
+        .map_or(context.selection_explanation, |(agent, _)| agent);
+    let model_reason = descriptor
+        .text
+        .model_reason
+        .unwrap_or("model_reason=backend model '{model}'")
+        .replace("{model}", &model);
+    ExecutionIdentity {
+        backend: descriptor.id,
+        model,
+        worker_model_override,
+        reasoning_effort: context
+            .backend_reasoning_effort
+            .and_then(normalize_effort)
+            .map(str::to_owned),
+        selection_explanation: format!("{agent_reason}\n{model_reason}"),
+    }
 }
 
 pub(crate) struct ContinueContext<'a> {
@@ -550,6 +612,21 @@ pub(crate) trait Backend: Send + Sync {
     fn attribution(&self, context: &ModelContext<'_>) -> ExecutionIdentity;
     fn continuation(&self, context: &ContinueContext<'_>) -> Result<Continuation, String>;
     fn model_names(&self) -> Vec<String>;
+    fn proxy_command(&self, _launch: &ProxyLaunch<'_>) -> io::Result<Command> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "{} does not support proxy mode",
+                self.descriptor().id.as_str()
+            ),
+        ))
+    }
+    fn proxy_usage_source(&self) -> &'static str {
+        self.descriptor().id.as_str()
+    }
+    fn normalize_proxy_thread_id(&self, id: &str) -> Option<String> {
+        crate::ai::history::SessionStore::normalize_thread_id(id)
+    }
     /// Creates the usage observer for a new or resumed invocation, when supported.
     fn usage_accounting(
         &self,
@@ -623,8 +700,9 @@ impl BackendSandbox {
     }
 }
 
-/// TraeCLI sandbox setting that uses the host user's filesystem access.
-pub(crate) const TRAECLI_HOST_SANDBOX: &str = "danger-full-access";
+/// External CLI sandbox setting that uses the host user's filesystem access.
+pub(crate) const HOST_SANDBOX: &str = "danger-full-access";
+pub(crate) const TRAECLI_HOST_SANDBOX: &str = HOST_SANDBOX;
 
 /// Parse the optional per-call `backend_sandbox` field: missing, null, and
 /// blank use the runtime default. An explicit value must narrow the sandbox.
@@ -687,7 +765,7 @@ pub(crate) struct ExternalSubagentSpec {
     pub(crate) prompt: String,
     pub(crate) cwd: PathBuf,
     /// Whether the caller shares its workspace (`inherit` contains `cwd`).
-    /// TraeCLI uses this for its default sandbox outside agent-team mode.
+    /// External backends use this for their default sandbox outside agent-team mode.
     pub(crate) workspace_allowed: bool,
     pub(crate) agent_team_mode: bool,
     /// The parent session owns the sandbox records for task continuations.

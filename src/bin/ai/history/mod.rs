@@ -74,8 +74,9 @@ pub(in crate::ai) use sessions::generate_session_summary;
 pub(in crate::ai) use sessions::strip_think_tags;
 #[allow(unused_imports)]
 pub(in crate::ai) use sessions::{
-    PruneSessionDeleteResult, SessionInfo, SessionProxyTarget, SessionServeConfig, SessionServeProxy,
-    SessionStore, SessionTitle, SessionTitleOrigin, with_sessions_lifecycle_lock,
+    PruneSessionDeleteResult, SessionInfo, SessionProxyTarget, SessionServeConfig,
+    SessionServeProxy, SessionStore, SessionTitle, SessionTitleOrigin,
+    with_sessions_lifecycle_lock,
 };
 pub(in crate::ai) use sessions::{
     extract_first_sentence, is_question_session_title, is_session_locator_only,
@@ -87,7 +88,10 @@ pub(in crate::ai) use sqlite::MarkMessageUpdate;
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::fork_history_for_subagent;
 pub(in crate::ai) use sqlite::read_previous_turn_messages_sqlite;
-pub(in crate::ai) use sqlite::{read_traecli_task_sandbox, write_traecli_task_sandbox};
+pub(in crate::ai) use sqlite::{
+    CodexTaskLaunch, read_codex_task_launch, read_traecli_task_sandbox, write_codex_task_launch,
+    write_traecli_task_sandbox,
+};
 #[allow(unused_imports)]
 pub(in crate::ai) use sqlite::{
     read_all_messages_sqlite, read_all_messages_sqlite_read_only, read_stored_messages_tail_sqlite,

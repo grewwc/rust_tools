@@ -9,8 +9,8 @@ use super::lexer::{
 };
 use super::osascript;
 use super::policy::{self, PathScope};
+use super::subagent::blocked_direct_subagent;
 use super::substitute::{expand_tilde_and_home, normalize_path, validate_substitution_positions};
-use super::traecli::blocked_direct_traecli;
 use super::wrapper::{
     find_has_blocked_exec_semantics, is_interpreter_program, is_python_program, is_shell_program,
     python_c_argument, shell_c_option_present, validate_python_code,
@@ -228,11 +228,9 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
         ));
     }
 
-    // Direct TraeCLI execution is a task-tool concern: only `task_spawn`
-    // owns the task control block, cancellation, evidence
-    // ledger, and result validation. See `audit::traecli`.
-    if let Some(reason) = blocked_direct_traecli(program) {
-        return Err(reason.to_string());
+    // The task tool owns external subagent execution and its evidence.
+    if let Some(reason) = blocked_direct_subagent(program) {
+        return Err(reason);
     }
 
     // Workspace-wide `cargo fmt` rewrites every member; per-file `rustfmt`
@@ -400,11 +398,10 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
                 return Err(reason.to_string());
             }
         }
-        // Direct TraeCLI execution and workspace-wide `cargo fmt` behind a
-        // wrapper (`env traecli ...`, `xargs cargo fmt`) get the same block as
-        // the direct path.
-        if let Some(reason) = blocked_direct_traecli(nested) {
-            return Err(reason.to_string());
+        // Subagent CLIs and workspace-wide `cargo fmt` get the same block
+        // behind a wrapper as they do on the direct path.
+        if let Some(reason) = blocked_direct_subagent(nested) {
+            return Err(reason);
         }
         if let Some(reason) = blocked_cargo_formatting(nested, &command_tokens[idx..]) {
             return Err(reason.to_string());
@@ -539,8 +536,8 @@ pub(crate) fn validate_single_segment(command: &str) -> Result<(), String> {
             // Wrappers (`env osascript ...`, `timeout 5 osascript ...`) must not
             // smuggle an AppleScript past the scanner.
             osascript::validate_osascript(&effective)?;
-        } else if let Some(reason) = blocked_direct_traecli(eff_program) {
-            return Err(reason.to_string());
+        } else if let Some(reason) = blocked_direct_subagent(eff_program) {
+            return Err(reason);
         } else if let Some(reason) = blocked_cargo_formatting(eff_program, &effective) {
             return Err(reason.to_string());
         } else if eff_program == "open" {
