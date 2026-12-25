@@ -480,6 +480,65 @@ mod tests {
     }
 
     #[test]
+    fn persist_pending_turn_messages_announces_the_first_real_user_row() {
+        use crate::ai::background::{
+            ServeLiveKind, capture_serve_frames, with_serve_live_streaming_for_test,
+        };
+
+        let message = |role: &str, content: Value| Message {
+            role: role.to_string(),
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "ai-turn-input-committed-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let app = test_app(path.clone());
+        let mut turn_messages = vec![message("user", Value::String("hello".to_string()))];
+        let mut persisted = 0usize;
+        let (_, frames) = capture_serve_frames(|| {
+            with_serve_live_streaming_for_test(true, || {
+                persist_pending_turn_messages(&app, false, &turn_messages, &mut persisted);
+                assert_eq!(persisted, 1);
+                turn_messages.push(message("assistant", Value::String("done".to_string())));
+                persist_pending_turn_messages(&app, false, &turn_messages, &mut persisted);
+                assert_eq!(persisted, 2);
+            })
+        });
+        assert_eq!(frames, vec![(ServeLiveKind::InputCommitted, String::new())]);
+
+        let synthetic_path = std::env::temp_dir().join(format!(
+            "ai-turn-input-synthetic-{}.sqlite",
+            uuid::Uuid::new_v4()
+        ));
+        let synthetic_app = test_app(synthetic_path.clone());
+        let synthetic = vec![crate::ai::history::runtime_synthetic_user_message(
+            Value::String("runtime follow-up".to_string()),
+        )];
+        let mut synthetic_persisted = 0usize;
+        let (_, frames) = capture_serve_frames(|| {
+            with_serve_live_streaming_for_test(true, || {
+                persist_pending_turn_messages(
+                    &synthetic_app,
+                    false,
+                    &synthetic,
+                    &mut synthetic_persisted,
+                );
+            })
+        });
+        assert!(
+            frames.is_empty(),
+            "runtime-generated user rows are not a submitted prompt"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&synthetic_path);
+    }
+
+    #[test]
     fn prepare_tool_result_spills_large_output_to_session_file() {
         let history_file =
             std::env::temp_dir().join(format!("ai-tool-overflow-{}.sqlite", uuid::Uuid::new_v4()));

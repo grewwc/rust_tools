@@ -1459,7 +1459,8 @@ for (const phone of [false, true]) test("group padding and title toggle once whi
   assert.match(phoneCSS, /#sessions \.session-group-menu \{ flex:0 0 44px; min-width:44px; padding:2px; \}/);
   assert.match(phoneCSS, /#sessions \.session-group-status \{ gap:2px; \}/);
   assert.match(phoneCSS, /#sessions \.session-group-badge \{[^}]*font-size:9px; line-height:14px;/);
-  assert.match(css, /#sessions li\.session-group-head \{[^}]*border:0; border-radius:0; background:transparent; box-shadow:none;/);
+  assert.match(css, /#sessions li\.session-group-head \{[^}]*border:0; border-radius:0; background:transparent; box-shadow:0 -1px var\(--card-edge, var\(--line\)\);/);
+  assert.match(css, /#sessions li\.session-group-head:first-child \{ margin-top:0; box-shadow:none; \}/);
   // Idle group actions take no width; hover, focus-within, or focus-visible restores them.
   assert.match(css, /@media \(hover:hover\) and \(pointer:fine\) \{\s*#sessions \.session-group-new, #sessions \.session-group-menu \{[^}]*width:0;[^}]*opacity:0; pointer-events:none;/);
   assert.match(css, /#sessions \.session-group-head:focus-within \.session-group-new, #sessions \.session-group-head:focus-within \.session-group-menu[\s\S]*?opacity:1; pointer-events:auto;/);

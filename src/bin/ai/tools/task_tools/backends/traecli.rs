@@ -10,7 +10,9 @@ use super::super::backend::{
     ModelDiscovery, ModelDiscoveryKind, Outcome, RunContext, SideNoteMode, UsageSettlement,
     WorkerModelInput, external_identity, validate_external_skill_context,
 };
-use super::super::{backend_session, exec, traecli as runner, traecli_models};
+use super::super::{
+    app_server::AppServerProfile, backend_session, exec, traecli as runner, traecli_models,
+};
 
 pub(super) const DESCRIPTOR: Descriptor = Descriptor {
     id: BackendId::TRAECLI,
@@ -104,6 +106,10 @@ impl Backend for TraeCliBackend {
 
     fn model_names(&self) -> Vec<String> {
         traecli_models::traecli_model_names()
+    }
+
+    fn app_server_profile(&self) -> Option<AppServerProfile> {
+        Some(AppServerProfile::traecli(runner::traecli_binary))
     }
 
     fn proxy_command(

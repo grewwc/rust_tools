@@ -94,7 +94,7 @@ use super::exec::{AttemptFailure, ExecExit, ExecLaunch, ExecProfile, ExecStop};
 #[cfg(test)]
 use super::registry::lock_unpoisoned;
 
-pub(crate) use proxy::{ProxyOutputMode, run_proxy_turn};
+pub(crate) use proxy::{ProxyOutputMode, ProxyTranscript, run_proxy_turn};
 mod proxy;
 
 pub(crate) fn traecli_binary() -> String {
@@ -311,16 +311,15 @@ fn build_exec_args(
 
 pub(super) fn proxy_command(launch: &super::backend::ProxyLaunch<'_>) -> std::process::Command {
     let mut command = std::process::Command::new(traecli_binary());
-    command
-        .args(build_exec_args(
-            launch.cwd,
-            launch.session_id,
-            launch.identity.model.clone(),
-            launch.identity.reasoning_effort.as_deref(),
-            TRAECLI_HOST_SANDBOX,
-            launch.writable_roots,
-        ))
-        .arg("-");
+    command.args(build_exec_args(
+        launch.cwd,
+        launch.session_id,
+        launch.identity.model.clone(),
+        launch.identity.reasoning_effort.as_deref(),
+        TRAECLI_HOST_SANDBOX,
+        launch.writable_roots,
+    ));
+    launch.push_prompt_args(&mut command);
     command
 }
 

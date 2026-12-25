@@ -313,8 +313,8 @@ button.stop::after {
 #sessiongrouphiddenactivity { min-height:28px; padding:2px 5px; border:0; border-radius:6px; background:var(--session-running-bg); color:var(--session-running-fg); font-size:10px; }
 #sessiongrouphiddenactivity[hidden] { display:none; }
 #sessiongrouphiddenactivity.waiting { background:var(--session-waiting-bg); color:var(--session-waiting-fg); }
-#sessions li.session-group-head { display:flex; align-items:center; gap:2px; padding:0 4px; margin:12px 0 2px; border:0; border-radius:0; background:transparent; box-shadow:none; cursor:pointer; }
-#sessions li.session-group-head:first-child { margin-top:0; }
+#sessions li.session-group-head { display:flex; align-items:center; gap:2px; padding:0 4px; margin:12px 0 2px; border:0; border-radius:0; background:transparent; box-shadow:0 -1px var(--card-edge, var(--line)); cursor:pointer; }
+#sessions li.session-group-head:first-child { margin-top:0; box-shadow:none; }
 #sessions .session-group-toggle { display:grid; grid-template-columns:auto minmax(0,1fr) auto; flex:1; align-items:center; column-gap:5px; min-width:0; min-height:28px; padding:2px; border:0; background:transparent; color:var(--dim); text-align:left; font-size:11px; font-weight:500; }
 #sessions .session-group-arrow { grid-column:1; grid-row:1; display:grid; place-items:center; width:12px; height:12px; color:var(--fg); }
 #sessions .session-group-arrow::before { content:""; width:0; height:0; border-top:5px solid transparent; border-bottom:5px solid transparent; border-left:8px solid currentColor; }
@@ -1030,7 +1030,7 @@ input, textarea, [contenteditable="true"] { -webkit-user-select:text; user-selec
 .msg.md .code-block-toolbar .code-lang { color:var(--dim); font-size:11px; }
 .msg.md .code-block-toolbar button { min-height:28px; padding:3px 9px; border:1px solid var(--line); border-radius:999px; background:var(--code-toolbar); color:var(--dim); font-size:12px; }
 .msg.md code { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:13px;
-  background:var(--code-bg); border:1px solid var(--line); border-radius:5px; padding:0 4px; overflow-wrap:anywhere; }
+  background:var(--code-bg); border:0; border-radius:5px; padding:0 4px; overflow-wrap:anywhere; }
 .msg.md pre { margin:6px 0; padding:8px; background:var(--code-bg); border:1px solid var(--line);
   border-radius:8px; overflow-x:auto; }
 /* Wrap code instead of scrolling it: a phone cannot hover, and a horizontal
@@ -3206,6 +3206,8 @@ function ensureTranscriptOwner(sid = sessionId, base = executionBase(), root = $
     historyLoadSeq++;
     resetTranscript(sid, base, root);
     delete root._histSnapshot;
+    delete root._histPrompt;
+    delete root._replayPromptHistory;
     historySession = "";
     historyKeys = [];
     canonicalHistoryTotal = 0;
@@ -9231,16 +9233,39 @@ function replyQuestionText(text) {
   return changed ? out.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "") : out;
 }
 // Proxy history keeps the submitted text. Native history can replace image
-// markers with reference parts or append OCR text to the question. Rewind and
-// history reconciliation use the same match for an optimistic row.
-function historyUserPromptMatcher(prompt, commandText = "") {
+// markers with reference parts or append OCR text to the question.
+function historyUserPromptMatcher(prompt, commandText = "", { requireSameImages = false } = {}) {
   const source = String(prompt || "");
   const raw = source.trim();
-  const expected = replyQuestionText(source.replace(/\[\[image:[\s\S]*?\]\]/g, "")).trim();
+  const imageMarker = /\[\[image:([\s\S]*?)\]\]/g;
+  const imageNames = (text) => Array.from(text.matchAll(imageMarker), ([, name]) => name.trim()).filter(Boolean);
+  const expectedImages = requireSameImages ? new Set(imageNames(source)) : null;
+  const expected = replyQuestionText(source.replace(imageMarker, "")).trim();
   const hadImages = expected !== raw;
   return (message) => {
     if (message.role !== "user" || isRuntimeSyntheticUser(message)) return false;
-    const actual = textOf(message.content).trim();
+    let actual = textOf(message.content).trim();
+    if (expectedImages?.size) {
+      const ocr = /(?:^|\n\n)\[Attached Image Content via [^\]\r\n]+\]\n/.exec(actual);
+      const question = ocr ? actual.slice(0, ocr.index) : actual;
+      const names = new Set(imageNames(question));
+      for (const part of Array.isArray(message.content) ? message.content : []) {
+        const image = (part?.type === "reference" && part.kind === "image")
+          || ["image_url", "image", "input_image"].includes(part?.type);
+        if (!image) continue;
+        if (typeof part.name !== "string" || !part.name) return false;
+        names.add(part.name);
+      }
+      for (const image of Array.isArray(message.proxy_input_images) ? message.proxy_input_images : []) names.add(image?.name);
+      if (ocr) {
+        const extracted = actual.slice(ocr.index + ocr[0].length);
+        for (const [, name] of extracted.matchAll(/^<!-- OCR_IMAGE: (.+) -->\n[\s\S]*?^<!-- \/OCR_IMAGE -->$/gm)) names.add(name);
+      }
+      // Preserve matching for legacy OCR rows that lack both an ID and names.
+      const legacyOcr = !names.size && ocr && message.message_id == null;
+      if (!legacyOcr && (names.size !== expectedImages.size || [...expectedImages].some((name) => !names.has(name)))) return false;
+      actual = question.replace(imageMarker, "").trim();
+    }
     if (actual === raw || actual === expected) return true;
     if (hadImages && actual.startsWith(expected)
       && /^\s*\[Attached Image Content via [^\]\r\n]+\]\n/.test(actual.slice(expected.length))) return true;
@@ -9959,11 +9984,13 @@ function setMessageTimestamp(root, source) {
 }
 function reconcileLoadedUserInput(input, sid, base, messageId) {
   if (sid !== sessionId || base !== executionBase()) return;
-  const root = $("msgs"), messages = root._histSnapshot;
+  const root = $("msgs"), messages = root._histSnapshot, precedingPrompt = root._histPrompt;
   if (root._transcriptOwner?.base !== base || root._histWinSession !== sid
       || !messages?.length || historySession !== sid || !pendingUserInputs.get(sid)?.includes(input)) return;
-  if (messageId && !messages.some((message) => message.message_id === messageId && message.role === "user")) return;
-  void loadHistory({ sessionId: sid, messages, histTotal: canonicalHistoryTotal, appendOnly: true, reconcilePending: true });
+  if (messageId && precedingPrompt?.message_id !== messageId
+      && !messages.some((message) => message.message_id === messageId && message.role === "user")) return;
+  void loadHistory({ sessionId: sid, messages, precedingPrompt, histTotal: canonicalHistoryTotal,
+    appendOnly: true, reconcilePending: true });
 }
 function confirmPendingUserMessage(input, source, sid, base) {
   const bubble = input.row.matches?.(".user") ? input.row : input.row.querySelector(".user");
@@ -17081,34 +17108,24 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   // Note it from the whole fetched page: the row window below can hide that
   // input in a long tool-heavy turn, and a missing anchor restarts the clock
   // whenever the live progress view reattaches.
-  if (typeof noteUserInputStart === "function" && typeof sessionId === "string") {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const m = msgs[i];
-      if (m?.role !== "user" || isRuntimeSyntheticUser(m)) continue;
-      if (typeof sideNoteInfo === "function" && sideNoteInfo(m)) continue;
-      noteUserInputStart(sessionId, messageTimestampOf(m));
-      break;
-    }
+  const latestPrompt = msgs.findLastIndex((m) => m?.role === "user" && !isRuntimeSyntheticUser(m));
+  if (latestPrompt >= 0 && typeof noteUserInputStart === "function" && typeof sessionId === "string") {
+    const message = msgs[latestPrompt];
+    if (!(typeof sideNoteInfo === "function" && sideNoteInfo(message))) noteUserInputStart(sessionId, messageTimestampOf(message));
   }
   // A broad window keeps the user's own prompts on screen: one turn writes dozens
   // of tool rows, so 200 rows can cover only a handful of prompts. The phone stays
   // narrower because every row costs memory there.
   const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
-    let firstShown = showAll ? 0 : Math.max(0, msgs.length - Math.max(rowWindow, keepRows));
-    if (!showAll && firstShown > 0) {
-      // Keep the latest real user prompt visible when a long tool-heavy turn
-      // pushes it just outside the fixed row window.
-      for (let i = msgs.length - 1; i >= 0; i--) {
-        const message = msgs[i];
-        if (message.role === "user" && !isRuntimeSyntheticUser(message)) {
-          if (i < firstShown) firstShown = i;
-          break;
-        }
-      }
-    }
-    const shown = msgs.slice(firstShown);
+  const precedingIndex = msgs[0]?.canonical_index;
+  const tailStart = precedingIndex == null ? 0 : 1;
+  let firstShown = showAll ? tailStart : Math.max(tailStart, msgs.length - Math.max(rowWindow, keepRows));
+  // Include the latest prompt when it occupies the tool-call lookbehind.
+  if (latestPrompt >= tailStart) firstShown = Math.min(firstShown, latestPrompt);
+  // The prompt uses its own index; the remaining rows count back from the end.
+  const baseIndex = Math.max(0, (histTotal ?? msgs.length) - msgs.length);
+  const canonicalIndexAt = (i) => i === 0 && tailStart ? precedingIndex : baseIndex + i;
   const calls = new Map();
-  const histBase = Math.max(0, (histTotal || msgs.length) - shown.length);
   let roundIndex = null;
   // A stored turn's elapsed time is the distance between the prompt that opened
   // it and its terminal answer; both rows carry second-resolution insert times.
@@ -17117,7 +17134,7 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
   let turnStartedMs = null;
   const rows = [];
   for (const [i, message] of msgs.entries()) {
-    const historyIndex = histBase + i - firstShown;
+    const historyIndex = canonicalIndexAt(i);
     // A new call batch or real prompt closes the previous tool round. Scan
     // the fetched prefix too, since declarations can sit outside the UI window.
     if (message.role === "assistant" && message.tool_calls?.length) {
@@ -17132,13 +17149,15 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
       }
     }
     // Filter only the display rows, keeping canonical offsets and counts intact.
-    if (i < firstShown || (isRuntimeSyntheticUser(message) && !sideNoteInfo(message))) continue;
+    if ((i >= tailStart && i < firstShown) || (isRuntimeSyntheticUser(message) && !sideNoteInfo(message))) continue;
     const text = textOf(message.content, message.role === "user").trim();
     const reasoning = reasoningText(message.reasoning_content);
     const proxyActivity = message.role === "assistant" && Array.isArray(message.proxy_activity)
       ? message.proxy_activity : [];
-    const proxyInputId = proxyActivity.length && msgs[i - 1]?.role === "user"
-      ? msgs[i - 1].message_id : null;
+    const proxyInputId = message.proxy_input_message_id ?? (proxyActivity.length && msgs[i - 1]?.role === "user"
+      && canonicalIndexAt(i - 1) === historyIndex - 1
+      ? msgs[i - 1].message_id : null);
+    const proxySegments = proxyReplySegments(message.content, proxyActivity, message.proxy_activity_offsets);
     const hasSkillRef = message.role === "user" && Array.isArray(message.content)
       && message.content.some((part) => part?.type === "reference" && part.kind === "skill");
     if (!text && !reasoning && !proxyActivity.length && !hasSkillRef
@@ -17158,12 +17177,14 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
       reasoning,
       proxyActivity,
       proxyInputId,
+      proxySegments,
       historyIndex,
       call,
       roundIndex,
       turnElapsedMs: turnStartedMs !== null && answerMs !== null && answerMs >= turnStartedMs
         ? answerMs - turnStartedMs : null,
       key: JSON.stringify([historyIndex, ...identity, ...(message.tool_call_id ? [roundIndex] : []),
+        ...(proxyInputId != null || proxySegments ? [proxyInputId, message.proxy_activity_offsets] : []),
         ...(message.created_at != null || message.timestamp != null
         ? [{ created_at: message.created_at, timestamp: message.timestamp }] : [])]),
       identity: JSON.stringify(identity),
@@ -17191,7 +17212,7 @@ function historyRowsOf(msgs, histTotal, showAll, keepRows = 0) {
     // history refresh cannot retain the previous placement. Fold identity stays stable.
     row.key = JSON.stringify([row.key, row.subagentReport !== null]);
   }
-  return { rows, shownCount: shown.length };
+  return { rows, shownCount: msgs.length - firstShown, canonicalIndexAt };
 }
 function historyExecutionOf(rows) {
   const summaries = [];
@@ -17236,7 +17257,7 @@ function renderHistoryRow(row, parent) {
         toolCallIds: (m.tool_calls || []).map((call) => call.id),
         text: snapshot.text, reasoning: snapshot.reasoning, sessionId, base: executionBase(),
         hasProxyActivity: !!snapshot.proxyActivity?.length,
-        proxyActivity: snapshot.proxyActivity, proxyInputId: snapshot.proxyInputId,
+        proxyActivity: snapshot.proxyActivity, proxyInputId: snapshot.proxyInputId, proxySegments: snapshot.proxySegments,
       };
       // A persisted assistant message without tool calls is the terminal answer
       // for the preceding task sequence. Old or truncated running task cards
@@ -17244,7 +17265,12 @@ function renderHistoryRow(row, parent) {
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) group.dataset.taskReset = "true";
       parent.appendChild(group);
       if (snapshot.proxyActivity?.length) {
-        renderStoredProxyActivity(group, null, snapshot.proxyActivity, sessionId, executionBase(), m.message_id);
+        const { lastAnswer } = renderStoredProxyActivity(group, null, snapshot.proxyActivity,
+          sessionId, executionBase(), m.message_id, snapshot.proxySegments);
+        if (lastAnswer) {
+          setMessageTimestamp(lastAnswer, m);
+          if (typeof snapshot.turnElapsedMs === "number") setAnswerDuration(lastAnswer, snapshot.turnElapsedMs);
+        }
       }
       if (!Array.isArray(m.tool_calls) || m.tool_calls.length === 0) observe(group, "answer",
         { taskStates: [], busy: null, resetTasks: true });
@@ -17262,6 +17288,7 @@ function renderHistoryRow(row, parent) {
       return summary;
     },
     answer(snapshot, turn) {
+      if (snapshot.proxySegments) return;
       const detail = snapshot.message.request_error;
       if (typeof detail === "string" && detail) addMsg("err", detail, "asst err request-error", turn.group);
       const node = addMsgMd(snapshot.text, turn.group, textOf(snapshot.message.content), snapshot.message);
@@ -17391,7 +17418,8 @@ function attachLiveBox(historyCommitted = false) {
   const follow = shouldFollowOutput(root);
   attachPendingInputs(root);
   const live = turns.get(sessionId);
-  const recovery = eventSession === sessionId ? recoveredView : null;
+  const recovery = eventSession === sessionId || recoveredView?.ownsTranscript?.(sessionId, executionBase())
+    ? recoveredView : null;
   const box = live?.box || recovery?.box;
   if (box && box !== staleBox) {
     removeTranscriptPlaceholder(root);
@@ -17502,7 +17530,7 @@ function skillCommandText(prompt) {
   const text = String(prompt || "").replace(/\[\[image:[\s\S]*?\]\]/g, "").replace(/\s+/g, " ").trim();
   return SKILL_COMMAND_HEAD_RE.test(text) ? text : "";
 }
-function pendingHistoryFloor(input, history, msgs, baseIndex, total) {
+function pendingHistoryFloor(input, history, msgs, total) {
   const identity = input.afterInput?.historyIdentity || input.afterHistoryKey;
   if (!identity) return input.afterInput ? input.afterInput.minIndex : input.minIndex;
   const previousIndex = input.afterInput?.historyIndex ?? input.afterHistoryIndex;
@@ -17510,9 +17538,9 @@ function pendingHistoryFloor(input, history, msgs, baseIndex, total) {
     || history.rows.findLast((row) => row.identity === identity);
   if (!previous) return total;
   // The preceding turn may have gained tool rows or its final answer since send.
-  const next = msgs.findIndex((message, index) => baseIndex + index > previous.historyIndex
+  const next = msgs.findIndex((message, index) => history.canonicalIndexAt(index) > previous.historyIndex
     && message.role === "user" && !isRuntimeSyntheticUser(message));
-  return next < 0 ? total : baseIndex + next;
+  return next < 0 ? total : history.canonicalIndexAt(next);
 }
 function pendingSubmissionBoundary(input, history, total) {
   const anchors = [
@@ -17549,7 +17577,7 @@ const HISTORY_FETCH_TOTAL_TIMEOUT_MS = 60000; // hard ceiling for one attempt
 const HISTORY_POLL_TAIL_LIMIT = 201;
 const HISTORY_FOLLOW_TAIL_LIMIT = 41; // stale-follow probes only need the newest delta
 const HISTORY_DESKTOP_TAIL_LIMIT = 801; // Also caps automatic gap recovery.
-async function readHistorySnapshot(path) {
+async function readHistorySnapshot(path, limit = null) {
   const controller = new AbortController();
   let timer = null, totalTimer = null, settled = false;
   let rejectDeadline;
@@ -17569,7 +17597,8 @@ async function readHistorySnapshot(path) {
   try {
     // Bound headers and both success/error bodies, even if abort is ignored.
     return await Promise.race([(async () => {
-      const res = await api(path, { signal: controller.signal });
+      const url = limit == null ? path : path + "?limit=" + limit + "&meta=transcript";
+      const res = await api(url, { signal: controller.signal });
       const total = Number(res.headers.get("x-history-total") || NaN);
       let messages;
       if (res.body && typeof res.body.getReader === "function") {
@@ -17591,9 +17620,15 @@ async function readHistorySnapshot(path) {
         arm(HISTORY_FETCH_IDLE_TIMEOUT_MS);
         messages = await Promise.race([res.json(), deadline]);
       }
+      // Only the optional prompt carries an explicit index. Keep it separate
+      // so paging and append-overlap checks still operate on a contiguous tail.
+      const first = messages[0], index = first?.canonical_index;
+      const precedingPrompt = Number.isSafeInteger(total) && first?.role === "user" && Number.isSafeInteger(index) && index >= 0
+        && index < total - (messages.length - 1) ? first : null;
+      if (precedingPrompt) messages = messages.slice(1);
       // A reported zero is authoritative; a missing or invalid total is not.
       const histTotal = Number.isSafeInteger(total) && total >= messages.length ? total : null;
-      return { messages, histTotal };
+      return { messages, histTotal, precedingPrompt };
     })(), deadline]);
   } finally {
     settled = true;
@@ -17699,47 +17734,77 @@ async function loadHistory(prefetched, canCommit = () => true) {
       abortEvents();
     }
     let msgs = [];
-    // One message beyond the rendered window: a tool result sitting at the edge
-    // would otherwise be titled with a bare role name, because the call that
-    // produced it is the message just outside. The extra one only feeds the call
-    // index below, never the transcript.
-    // Canonical message count backing the shown window: a tapped user bubble
-    // maps to `histTotal - shown.length + bubble_index` for `POST /rewind`.
-    // Older servers omit the header, so fall back to the fetched length for indices.
+    let precedingPrompt = null;
+    // Read one extra tail row for tool-call names at the edge of the rendered window.
+    // Canonical message count backing the contiguous tail. Older servers omit
+    // the header, so fall back to the fetched length for its indices.
     let histTotal = null;
     // The transcript owns its fetched window, including any older pages.
     const pager = $("msgs");
     const mounted = prefetched?.appendOnly && historySession === forSession ? pager._histSnapshot : null;
     const mountedTotal = canonicalHistoryTotal;
     const path = "/sessions/" + forSession + "/history";
+    const defaultLimit = typeof isPhoneLayout === "function" && isPhoneLayout()
+      ? HISTORY_POLL_TAIL_LIMIT : HISTORY_DESKTOP_TAIL_LIMIT;
+    const addedRows = () => (histTotal ?? msgs.length) - mountedTotal;
+    const sameHistoryMessage = (before, after) =>
+      (before.message_id == null || before.message_id === after.message_id)
+      && before.role === after.role && before.created_at === after.created_at && before.timestamp === after.timestamp
+      && (before.tool_call_id ?? "") === (after.tool_call_id ?? "")
+      && (before.reasoning_content ?? "") === (after.reasoning_content ?? "")
+      && JSON.stringify(before.content) === JSON.stringify(after.content);
+    const overlapsMounted = () => {
+      const added = addedRows();
+      const overlap = msgs.length - added - 1;
+      if (added < 0 || overlap < 0) return false;
+      const count = Math.min(4, mounted.length, overlap + 1);
+      for (let i = 0; i < count; i++) {
+        if (!sameHistoryMessage(mounted.at(-1 - i), msgs[overlap - i])) return false;
+      }
+      // Older SQLite tables can reuse message IDs after a rewind. Compare a
+      // separately returned prompt before retaining the prefix that contains it.
+      const priorPrompt = precedingPrompt && mounted[precedingPrompt.canonical_index - (mountedTotal - mounted.length)];
+      return !priorPrompt || sameHistoryMessage(priorPrompt, precedingPrompt);
+    };
+    const readWindow = async (limit) => {
+      const snapshot = await readHistorySnapshot(path, limit);
+      // A stream can confirm a durable prompt while any viewport read is in
+      // flight, including a second read to bridge a gap. Catch up inside this
+      // load; an explicit full-history jump commits before bounded recovery.
+      if (limit != null && current() && recoveredView?.claimPromptHistory?.(snapshot)) {
+        return readHistorySnapshot(path, limit);
+      }
+      return snapshot;
+    };
     try {
       if (Array.isArray(prefetched?.messages)) {
         msgs = prefetched.messages;
         histTotal = prefetched.histTotal;
+        precedingPrompt = prefetched.precedingPrompt ?? null;
       } else {
         // Desktop keeps its full reading window so the prompt rail and transcript
         // cover as many messages as before; only the phone stays on the light tail.
-        const defaultLimit = typeof isPhoneLayout === "function" && isPhoneLayout()
-          ? HISTORY_POLL_TAIL_LIMIT : HISTORY_DESKTOP_TAIL_LIMIT;
         const want = prefetched?.appendOnly && mounted?.length ? HISTORY_POLL_TAIL_LIMIT
           : !prefetched?.appendOnly && pager._histWinSession === forSession
             ? Math.max(defaultLimit, pager._histWin || 0)
             : defaultLimit;
-        ({ messages: msgs, histTotal } = await readHistorySnapshot(path + (prefetched?.showAll ? "" : "?limit=" + want)));
+        ({ messages: msgs, histTotal, precedingPrompt } = await readWindow(prefetched?.showAll ? null : want));
       }
       if (current() && mounted?.length && histTotal != null) {
-        const added = histTotal - mountedTotal;
+        const added = addedRows();
         let want = msgs.length;
         if (added < 0) {
           // Refill the previous window from canonical rows if the rewind probe is short.
           want = Math.min(histTotal, mounted.length, HISTORY_DESKTOP_TAIL_LIMIT);
-        } else if (added >= msgs.length) {
-          // A disjoint tail needs room for writes during the next bounded read.
-          if (added >= HISTORY_DESKTOP_TAIL_LIMIT) return;
+        } else if (added >= msgs.length && added < HISTORY_DESKTOP_TAIL_LIMIT) {
+          // Try to bridge the gap with room for writes during the read.
           want = Math.min(HISTORY_DESKTOP_TAIL_LIMIT, added + HISTORY_POLL_TAIL_LIMIT);
+        } else if (!overlapsMounted()) {
+          // Rebuild from a regular viewport after a large gap or rewritten prefix.
+          want = Math.min(HISTORY_DESKTOP_TAIL_LIMIT, Math.max(defaultLimit, mounted.length));
         }
         if (want > msgs.length) {
-          ({ messages: msgs, histTotal } = await readHistorySnapshot(path + "?limit=" + want));
+          ({ messages: msgs, histTotal, precedingPrompt } = await readWindow(want));
         }
       }
     } catch (e) {
@@ -17754,16 +17819,64 @@ async function loadHistory(prefetched, canCommit = () => true) {
     let keepRows = 0;
     const rewound = histTotal != null && histTotal < mountedTotal;
     if (mounted?.length && !rewound) {
-      const added = (histTotal ?? msgs.length) - mountedTotal;
-      const overlap = msgs[msgs.length - added - 1];
-      const tail = mounted[mounted.length - 1];
-      // Without a confirmed rewind, a shorter or disjoint tail cannot replace mounted rows.
-      if (added < 0 || !overlap || (tail.message_id != null && overlap.message_id !== tail.message_id)) return;
-      const prefix = mounted.length + added - msgs.length;
-      if (prefix > 0) msgs = mounted.slice(0, prefix).concat(msgs);
-      keepRows = lastMsgCount + added;
+      if (overlapsMounted()) {
+        const added = addedRows(), prefix = mounted.length + added - msgs.length;
+        if (prefix > 0) msgs = mounted.slice(0, prefix).concat(msgs);
+        keepRows = lastMsgCount + added;
+      } else if (histTotal == null) {
+        // A response without a canonical count cannot establish a replacement window.
+        return;
+      }
+    }
+    // The append merge can put the separately supplied prompt back inside the window.
+    const firstTailIndex = (histTotal ?? msgs.length) - msgs.length;
+    if (precedingPrompt?.canonical_index >= firstTailIndex) precedingPrompt = null;
+    const transcript = precedingPrompt ? [precedingPrompt, ...msgs] : msgs;
+    const isRealUser = (message) => message.role === "user" && !isRuntimeSyntheticUser(message);
+    const pendingMessageId = (input) => {
+      const bubble = input.row.matches?.(".user") ? input.row : input.row.querySelector?.(".user");
+      return bubble && (bubble.dataset.messageSession == null || bubble.dataset.messageSession === forSession)
+        ? Number(bubble.dataset.messageId) : null;
+    };
+    const matchesPendingPrompt = (input) =>
+      historyUserPromptMatcher(input.prompt, skillCommandText(input.prompt), { requireSameImages: true });
+    const canMatchClippedSubmission = (input, inputs) => !pendingMessageId(input) && histTotal != null && histTotal >= mountedTotal
+      && (input.completed || (input.settled && input.awaitingReplay))
+      && input.afterHistoryKey && Number.isSafeInteger(input.afterHistoryIndex)
+      && input.afterHistoryIndex >= 0 && input.afterHistoryIndex < firstTailIndex
+      && Number.isSafeInteger(input.submittedIndex) && input.submittedIndex > input.afterHistoryIndex
+      && Number.isSafeInteger(input.afterMessageId) && input.afterMessageId > 0
+      && !inputs.some((other) => other !== input && other.submittedIndex === input.submittedIndex);
+    const inputsBeforeRead = pendingUserInputs.get(forSession) || [];
+    const firstPrompt = precedingPrompt ?? (inputsBeforeRead.length ? msgs.find(isRealUser) : null);
+    const firstPromptIndex = precedingPrompt?.canonical_index ?? firstTailIndex + msgs.indexOf(firstPrompt);
+    let previousPrompt;
+    if (!reconcilePending && Number.isSafeInteger(firstPrompt?.message_id)
+        && inputsBeforeRead.some((input) => canMatchClippedSubmission(input, inputsBeforeRead)
+          && input.submittedIndex < Math.min(firstTailIndex, firstPromptIndex)
+          && firstPrompt.message_id > input.afterMessageId && matchesPendingPrompt(input)(firstPrompt))) {
+      // The tail can hide a different submission between the anchor and this
+      // prompt. Ask for the adjacent real prompts before crossing that gap.
+      try {
+        const count = transcript.filter(isRealUser).length + 1;
+        const users = await readJsonWithDeadline(path + "?role=user&count=" + count, HISTORY_FETCH_IDLE_TIMEOUT_MS);
+        if (Array.isArray(users)) {
+          const position = users.findIndex((row) => row.canonical_index === firstPromptIndex && sameHistoryMessage(firstPrompt, row));
+          const previous = users[position - 1];
+          if (previous && Number.isSafeInteger(previous.message_id) && Number.isSafeInteger(previous.canonical_index)
+              && previous.user_ordinal === users[position].user_ordinal - 1) {
+            previousPrompt = previous;
+          } else if (position === 0 && users[0].user_ordinal === 1) {
+            previousPrompt = null;
+          }
+        }
+      } catch (_) {
+        // Missing proof leaves the optimistic input pending.
+      }
+      if (!current()) return;
     }
     pager._histSnapshot = msgs;
+    pager._histPrompt = precedingPrompt;
     pager._histWin = msgs.length;
     pager._histWinSession = forSession;
     const root = $("msgs");
@@ -17771,13 +17884,13 @@ async function loadHistory(prefetched, canCommit = () => true) {
       const rowWindow = typeof isPhoneLayout === "function" && isPhoneLayout() ? 200 : 800;
       const expandedWindow = pager._histWin > rowWindow + 1;
       const history = keepRows
-        ? historyRowsOf(msgs, histTotal, false, keepRows)
-        : historyRowsOf(msgs, histTotal, !!prefetched?.showAll || expandedWindow);
+        ? historyRowsOf(transcript, histTotal, false, keepRows)
+        : historyRowsOf(transcript, histTotal, !!prefetched?.showAll || expandedWindow);
       canonicalHistoryTotal = histTotal || msgs.length;
       lastMsgCount = history.shownCount;
       staleKey = histKey(msgs, canonicalHistoryTotal);
       staleDone = histEndsTurn(msgs);
-      lastHistoryEndsUnanswered = historyEndsUnanswered(msgs);
+      lastHistoryEndsUnanswered = historyEndsUnanswered(transcript);
       renderSessionBar();
       if (!lastHistoryEndsUnanswered) root.querySelectorAll(".turn-interrupted").forEach((node) => node.remove());
       const sameSession = historySession === forSession;
@@ -17791,34 +17904,45 @@ async function loadHistory(prefetched, canCommit = () => true) {
         : (!savedPosition || savedPosition.atBottom);
       const oldScrollTop = savedPosition && !savedPosition.atBottom ? savedPosition.top : root.scrollTop;
       const pending = [];
-      const baseIndex = Math.max(0, (histTotal || msgs.length) - msgs.length);
       let acknowledgedThrough = 0;
-      for (const input of pendingUserInputs.get(forSession) || []) {
-        const floor = Math.max(pendingHistoryFloor(input, history, msgs, baseIndex, canonicalHistoryTotal), acknowledgedThrough);
+      const inputs = pendingUserInputs.get(forSession) || [];
+      for (const input of inputs) {
+        const floor = Math.max(pendingHistoryFloor(input, history, transcript, canonicalHistoryTotal), acknowledgedThrough);
         const boundary = pendingSubmissionBoundary(input, history, canonicalHistoryTotal);
-        const bubble = input.row.matches?.(".user") ? input.row : input.row.querySelector?.(".user");
-        const messageId = bubble && (bubble.dataset.messageSession == null || bubble.dataset.messageSession === forSession)
-          ? Number(bubble.dataset.messageId) : null;
-        let found = messageId ? msgs.findIndex((message) => message.message_id === messageId
-          && message.role === "user" && !isRuntimeSyntheticUser(message)) : -1;
-        if (found < 0 && boundary.match !== null) {
-          const matchesPrompt = historyUserPromptMatcher(input.prompt, skillCommandText(input.prompt));
-          const matchFloor = Math.max(boundary.match, acknowledgedThrough);
-          for (let i = Math.max(0, matchFloor - baseIndex); i < msgs.length; i++) {
-            const message = msgs[i];
+        const messageId = pendingMessageId(input);
+        let found = messageId ? transcript.findIndex((message) => message.message_id === messageId && isRealUser(message)) : -1;
+        // Prior output can advance the submission's index. In a clipped
+        // window, the first real prompt after the anchor must be a unique match.
+        const submitted = input.submittedIndex;
+        const matchAtSubmission = boundary.match === null && submitted >= acknowledgedThrough && canMatchClippedSubmission(input, inputs);
+        const match = matchAtSubmission ? submitted : boundary.match;
+        if (found < 0 && match !== null) {
+          const matchesPrompt = matchesPendingPrompt(input);
+          const matchFloor = Math.max(match, acknowledgedThrough);
+          for (const [i, message] of transcript.entries()) {
+            const index = history.canonicalIndexAt(i);
+            if (index < matchFloor || !isRealUser(message)) continue;
             const id = message.message_id;
-            // An ID-less stream can use a new history ID after its own done.
-            // The submission prefix and unique prompt must both agree.
-            if (id != null && (messageId || id <= input.afterMessageId)) continue;
-            if (!matchesPrompt(message)) continue;
-            if (found >= 0 || (id != null && !input.completed)) { found = -1; break; }
+            const matches = !(id != null && (messageId || id <= input.afterMessageId)) && matchesPrompt(message);
+            if (matchAtSubmission && found < 0) {
+              if (!matches || !Number.isSafeInteger(id)) break;
+              if (matchFloor < Math.min(index, firstTailIndex)
+                  && (message !== firstPrompt || previousPrompt === undefined
+                    || (previousPrompt && (previousPrompt.canonical_index >= matchFloor
+                      || previousPrompt.message_id > input.afterMessageId)))) break;
+            }
+            if (!matches) continue;
+            if (found >= 0 || (!matchAtSubmission && id != null && !input.completed)) {
+              found = -1;
+              break;
+            }
             found = i;
           }
         }
         if (found >= 0) {
-          input.historyIndex = baseIndex + found;
+          input.historyIndex = history.canonicalIndexAt(found);
           input.historyIdentity = history.rows.find((row) => row.historyIndex === input.historyIndex)?.identity;
-          acknowledgedThrough = Math.max(acknowledgedThrough, baseIndex + found + 1);
+          acknowledgedThrough = Math.max(acknowledgedThrough, input.historyIndex + 1);
           input.row.remove();
           revokePreviews(input.row);
         } else {
@@ -17896,7 +18020,8 @@ async function loadHistory(prefetched, canCommit = () => true) {
         }
       } else {
         if (typeof executionGroupsFor === "function") executionGroupsFor(root, true).restore();
-        const liveBox = turns.get(forSession)?.box || (eventSession === forSession ? recoveredView?.box : null);
+        const recovery = eventSession === forSession || recoveredView?.ownsTranscript?.(forSession, base) ? recoveredView : null;
+        const liveBox = turns.get(forSession)?.box || recovery?.box;
         if (liveBox) protectedRows.add(liveBox);
         // Terminal SSE errors have no canonical row. Keep their nodes through
         // the commit and place them after the saved output of their own turn.
@@ -17975,6 +18100,10 @@ async function loadHistory(prefetched, canCommit = () => true) {
       updateQuestionButton();
       if (typeof mountTranscriptScroll === "function") mountTranscriptScroll(forSession, follow, root);
       attachLiveBox(true);
+      const replayPrompt = root._replayPromptHistory;
+      if (replayPrompt && Array.from(root.children).some((row) => !row.hidden && row._historyUserMessageId === replayPrompt.id)) {
+        delete root._replayPromptHistory;
+      }
       if (!follow && !appendOnly) root.scrollTop = oldScrollTop;
       // A rebuilt transcript can clamp the old offset and queue a scroll event.
       // Compare that event with the new layout before following its live edge.
@@ -18012,6 +18141,9 @@ async function loadHistory(prefetched, canCommit = () => true) {
     if (!reconcilePending && state.loading === loadId) {
       state.loading = 0;
       scheduleHistoryRetry(forSession, state);
+      // Check the actual transcript after merging, or after a now-obsolete
+      // read releases its slot to the selected replay.
+      if (forSession === sessionId && base === executionBase()) recoveredView?.requestPromptHistory?.();
     }
   }
 }
@@ -18174,6 +18306,12 @@ function userBubbleImageRefs(source, images) {
       refs.push({ name: String(image.filename), dataUrl: userImageDataUrl(image) });
     }
   }
+  if (Array.isArray(source?.proxy_input_images)) {
+    for (const image of source.proxy_input_images) {
+      if (typeof image?.name !== "string" || typeof image.asset !== "string") continue;
+      refs.push({ name: image.name, asset: image.asset, sessionAsset: true });
+    }
+  }
   if (source && Array.isArray(source.content)) {
     for (const part of source.content) {
       if (!part || typeof part !== "object") continue;
@@ -18217,7 +18355,8 @@ function userBubbleThumb(ref, forSession) {
   img.draggable = false;
   slot.appendChild(img);
   Promise.resolve()
-    .then(() => api("/sessions/" + forSession + "/file?path=" + encodeURIComponent(asset)))
+    .then(() => api("/sessions/" + forSession + "/file?path=" + encodeURIComponent(asset)
+      + (ref.sessionAsset ? "&asset=true" : "")))
     .then((res) => {
       if (!res || !res.ok) throw new Error("HTTP " + (res && res.status));
       return res.blob();
@@ -18260,7 +18399,7 @@ function applyUserBubbleImages(bubble, refs, forSession) {
       const exact = refs.find((ref) => !used.has(ref) && ref.name === name);
       if (exact) return exact;
     }
-    return refs.find((ref) => !used.has(ref)) || null;
+    return refs.find((ref) => !used.has(ref) && !ref.sessionAsset) || null;
   };
   const marker = /\[\[image:([^\]\r\n]+)\]\]|\[image(?::\s*([^\]\r\n]+))?\]/g;
   for (const node of textNodes) {
@@ -18691,7 +18830,7 @@ async function reloadStale() {
     const loadId = historyLoadSeq, state = historyLoadStates.get(forSession);
     if (state?.loading && state.loading === loadId) return;
     let snapshot;
-    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history?limit=" + HISTORY_FOLLOW_TAIL_LIMIT); }
+    try { snapshot = await readHistorySnapshot("/sessions/" + forSession + "/history", HISTORY_FOLLOW_TAIL_LIMIT); }
     catch (_) { return; } // retry on the next tick, or a pending lifecycle wake
     // The fetch can outlive the follow it belongs to: re-check before rendering.
     if (!current() || loadId !== historyLoadSeq) return;
@@ -19033,6 +19172,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   let reconnecting = false;
   let answerToolSource = null;
   let replayUserId = null;
+  let closed = false;
   let followingAnswer = null;
   const savedAnswerAfterReplay = () => followingAnswer === box.nextElementSibling ? followingAnswer : null;
   const deferredTools = new Map();
@@ -19068,6 +19208,12 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     return input?.classList.contains("side-note") ? null : input;
   };
   const promptIdOf = (row, input = promptIn(row)) => row._historyUserMessageId ?? Number(input?.dataset.messageId);
+  const ownsTranscript = (forSession, forBase) => !closed && sid === forSession && base === forBase;
+  const hasMountedPrompt = () => {
+    const root = box.parentNode, id = replayUserId;
+    return id !== null && !!root && Array.from(root.children).some((row) => !row.hidden && (row._historyUserMessageId === id
+      || (row === recoveringInput?.row && promptIdOf(row) === id)));
+  };
   box._canContinuePastProgress = (node) => {
     if (replayUserId === null) return true;
     // An active report can outlive the prompt that produced it.
@@ -19267,7 +19413,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   };
   const historyOwned = new Set();
   const liftedProxyOutput = new Map();
-  const proxyActivityOwners = new Map();
+  const proxyReplyOwners = new Map();
   const proxyNoteBoundary = (id, before) => {
     const marker = document.createElement("div");
     marker.hidden = true;
@@ -19277,14 +19423,14 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   };
   const positionProxyOutput = () => {
     const root = box.parentNode;
-    proxyActivityOwners.clear();
+    proxyReplyOwners.clear();
     if (!root) return;
     const canonical = new Map();
     for (const row of root.children) {
       const id = row._historyProxySideNoteId ?? row._historyAssistant?.messageId;
       if (id != null) canonical.set(id, row);
       const inputId = row._historyAssistant?.proxyInputId;
-      if (inputId != null) proxyActivityOwners.set(inputId, row);
+      if (inputId != null) proxyReplyOwners.set(inputId, row);
     }
     const firstOutput = new Map();
     const retiredActivity = new Map();
@@ -19302,7 +19448,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
           row.remove();
         }
       }
-      const output = row._replayProxyOutput || (row._proxyPreview || isGroup(row) ? row : null);
+      const output = row._replayProxyOutput || (row._proxyReply || row._proxyPreview || isGroup(row) ? row : null);
       if (!output) {
         // A delivered note stays a boundary even while its canonical row
         // is outside the mounted history window.
@@ -19311,10 +19457,12 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       }
       if (output._proxyActivityReplyId != null || output._proxyActivityInputId != null) {
         const owner = output._proxyActivityReplyId != null
-          ? canonical.get(output._proxyActivityReplyId) : proxyActivityOwners.get(output._proxyActivityInputId);
+          ? canonical.get(output._proxyActivityReplyId) : proxyReplyOwners.get(output._proxyActivityInputId);
         if (owner?._historyAssistant?.hasProxyActivity) {
           if (!retiredActivity.has(owner)) retiredActivity.set(owner, []);
-          retiredActivity.get(owner).push(output);
+          const previews = output._proxyReply
+            ? Array.from(output.children).filter((child) => child._proxyPreview || isGroup(child)).reverse() : [output];
+          retiredActivity.get(owner).push(...previews);
           output.remove();
           if (row !== output) row.remove();
         } else if (row !== output) {
@@ -19353,7 +19501,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     }
     for (const [owner, rows] of retiredActivity) {
       const stored = owner._historyAssistant;
-      rememberProxyActivityFolds(rows.reverse(), stored.proxyActivity, sid, base, stored.messageId);
+      rememberProxyActivityFolds(rows.reverse(), stored.proxyActivity, sid, base, stored.messageId, stored.proxySegments);
       for (const group of owner.querySelectorAll(".traecli-activity-group")) {
         const det = group.querySelector("details");
         if (foldOpenState.has(det.dataset.foldKey)) det.open = true;
@@ -19371,7 +19519,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   };
   const reconcileAnswerHistory = (allowText = false, scope = null) => {
     const unowned = answerBubbles.filter((candidate) => !candidate._replayHistoryOwned);
-    if (!unowned.some((candidate) => candidate._replayAnswerSource || candidate._replayHistoryPending
+    if (!unowned.some((candidate) => candidate._replayAnswerSource || candidate._replayProxyInputId != null || candidate._replayHistoryPending
       || (allowText && candidate._replayAnswerText))) return;
     const { owners, ownsCalls, matchedTools } = scope || historyForTurn();
     const lastOwner = owners.findLast((owner) => owner.text);
@@ -19381,21 +19529,27 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     // carries no tool calls. Compare its body within the scoped history.
     for (const candidate of unowned) {
       const source = candidate._replayAnswerSource;
+      const proxyInputId = candidate._replayProxyInputId;
       const text = String(candidate._replayAnswerText || "").trim();
       const tool = source?.round?.tools.get(source.toolCallId);
       const roundIndex = tool ? matchedTools.get(tool.key)?.stored.roundIndex : null;
       const completedTool = roundIndex != null && tool.latest.phase === "finished";
-      let match = owners.find((owner) => owner.text && (source?.messageId != null
-        ? owner.messageId === source.messageId
-        : source?.toolCallId && owner.toolCallIds.includes(source.toolCallId)
+      let match = owners.find((owner) => {
+        if (!owner.text) return false;
+        if (source?.messageId != null) return owner.messageId === source.messageId;
+        if (proxyInputId != null) return owner.proxyInputId === proxyInputId;
+        return source?.toolCallId && owner.toolCallIds.includes(source.toolCallId)
           && (!tool || owner.historyIndex === roundIndex)
-          && ((ownsCalls && completedTool) || owner.text === text)));
+          && ((ownsCalls && completedTool) || owner.text === text);
+      });
       if (!match && (allowText || candidate._replayHistoryPending) && source?.messageId == null
+        && proxyInputId == null
         && text && lastOwner && !claimed.has(lastOwner)
         && (!tool || !lastOwner.toolCallIds.length) && lastOwner.text === text) match = lastOwner;
       if (match) {
         claimed.add(match);
-        candidate._replayHistoryOwned = source?.messageId != null || (ownsCalls && (!match.toolCallIds.length || completedTool));
+        candidate._replayHistoryOwned = source?.messageId != null || proxyInputId != null
+          || (ownsCalls && (!match.toolCallIds.length || completedTool));
         candidate._replayHistoryPending = !candidate._replayHistoryOwned;
         if (candidate._replayHistoryOwned) {
           historyOwned.add(match);
@@ -19519,7 +19673,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
     executionGroupsFor(box).sync();
     return true;
   };
-  let tokenRate = "", closed = false;
+  let tokenRate = "";
   let tokenRates = new Map();
   const setTokenRate = (sample) => {
     const merged = mergeTokenRateSample(tokenRates, sample);
@@ -19664,6 +19818,8 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
   return {
     box,
     get userMessageId() { return replayUserId; },
+    ownsTranscript,
+    hasMountedPrompt,
     get nextRowAfterTurn() { return (savedAnswerAfterReplay() || box).nextElementSibling; },
     endThinking,
     sealAnswerSegment,
@@ -19691,8 +19847,12 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       paintPhase();
     },
     delta(text, timeSource = null) {
+      const inputId = timeSource?.proxy_input_message_id;
+      const owner = proxyReplyOwners.get(inputId);
+      if (owner && owner.parentNode === box.parentNode) return;
       answerToolSource = null;
       endThinking(); ensureAnswerBubble(timeSource);
+      if (Number.isSafeInteger(inputId)) bubble._replayProxyInputId = inputId;
       if (Number.isSafeInteger(timeSource?.message_id) && timeSource.message_id > 0) {
         bubble._replayHistoryOwned = false;
         bubble._replayAnswerSource = { messageId: timeSource.message_id };
@@ -19700,13 +19860,31 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       answer += text; outputRate.observe(text); paintAnswer(timeSource);
     },
     replace(text, timeSource = null) {
+      if (refreshRecoveredProxyReply(timeSource, sid, base)) return;
       endThinking();
+      const owner = proxyReplyOwners.get(timeSource?.proxy_input_message_id);
+      const alreadyStored = owner && owner.parentNode === box.parentNode && owner._historyAssistant.messageId === timeSource.message_id;
+      const saved = commitProxyActivity(box, phaseBubble, timeSource, sid, base, {
+        lifted: liftedProxyOutput, alreadyStored,
+        matchesStream: proxyReply?.matchesOffsets(text, answer, timeSource?.proxy_activity_offsets),
+      });
+      if (saved?.interleaved) {
+        cancelAnswerPaint();
+        proxyReply?.discard();
+        proxyReply = null;
+        answer = "";
+        sealAnswerSegment();
+        if (saved.lastAnswer) {
+          setMessageTimestamp(saved.lastAnswer, { ...timeSource, source_session_id: sid });
+          setAnswerDuration(saved.lastAnswer, Date.now() - turnStartedAt());
+        }
+        positionProxyOutput();
+        return;
+      }
       const commit = proxyReply?.commit(text, answer, timeSource, (node) => {
         node._replayAnswerSource = { messageId: timeSource.message_id };
       });
-      const owner = proxyActivityOwners.get(timeSource?.proxy_input_message_id);
-      const alreadyStored = owner && owner._historyAssistant.messageId === timeSource.message_id && owner.parentNode === box.parentNode;
-      if (!alreadyStored && commitProxyActivity(box, phaseBubble, timeSource, sid, base, liftedProxyOutput)) positionProxyOutput();
+      if (saved) positionProxyOutput();
       if (commit) {
         text = commit.tail;
         if (!text.trim()) {
@@ -19773,7 +19951,7 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
         cancelAnswerPaint();
         sealAnswerSegment();
       }
-      const owner = proxyActivityOwners.get(source?.proxy_input_message_id);
+      const owner = proxyReplyOwners.get(source?.proxy_input_message_id);
       if (owner && owner.parentNode === box.parentNode) return;
       appendCommandOutput(box, phaseBubble, text, null, source);
     },
@@ -19781,14 +19959,18 @@ function recoveredProgressView(sid = sessionId, recoveringInput = null) {
       clearSideNoteReply = showProxySideNoteReply(sid, base, deliveryId);
     },
     proxySideNote(message) {
-      if (!Number.isSafeInteger(bubble?._replayAnswerSource?.messageId)) answer = "";
-      sealAnswerSegment();
-      proxyReply = null;
-      if (storedProxySideNoteIds(box.parentNode).has(message.message_id)) {
-        proxyNoteBoundary(message.message_id, phaseBubble);
-        positionProxyOutput();
+      if (message.proxy_before_input === true) {
+        appendRecoveredProxySideNote(box, recoveringInput?.row, message, sid);
       } else {
-        appendProxySideNote(box, phaseBubble, message, sid);
+        if (!Number.isSafeInteger(bubble?._replayAnswerSource?.messageId)) answer = "";
+        sealAnswerSegment();
+        proxyReply = null;
+        if (storedProxySideNoteIds(box.parentNode).has(message.message_id)) {
+          proxyNoteBoundary(message.message_id, phaseBubble);
+          positionProxyOutput();
+        } else {
+          appendProxySideNote(box, phaseBubble, message, sid);
+        }
       }
       if (sid === sessionId && base === executionBase()) void refreshSideNotes();
     },
@@ -19858,6 +20040,26 @@ function appendProxySideNote(parent, before, message, sid) {
   const row = bubble.parentNode;
   row._proxySideNoteId = message.message_id;
   parent.insertBefore(row, before);
+}
+
+function appendRecoveredProxySideNote(box, inputRow, message, sid) {
+  const root = box.parentNode;
+  if (!root) return;
+  const rows = Array.from(root.children);
+  const noteId = (row) => row._historyProxySideNoteId ?? row._proxySideNoteId;
+  if (rows.some((row) => noteId(row) === message.message_id)) return;
+  const before = inputRow?.parentNode === root ? inputRow : rows.find((row) => {
+    const id = noteId(row) ?? row._historyUserMessageId ?? row._historyAssistant?.messageId;
+    return Number.isSafeInteger(id) && id > message.message_id;
+  });
+  appendProxySideNote(root, before || box, message, sid);
+}
+
+function refreshRecoveredProxyReply(source, sid, base) {
+  if (source?.proxy_before_input !== true) return false;
+  // Recovery can revise a mounted reply and insert another before the current prompt.
+  if (sid === sessionId && base === executionBase()) void loadHistory();
+  return true;
 }
 
 function updateProxyActivityCount(group, body) {
@@ -19949,13 +20151,29 @@ function appendCommandOutput(parent, before, text, storedKey = null, source = nu
   return group;
 }
 
-function proxyActivityFoldKeys(steps, sid, base, messageId) {
+function proxyReplySegments(text, steps, offsets) {
+  if (typeof text !== "string" || !steps.length || !Array.isArray(offsets) || offsets.length !== steps.length) return null;
+  const segments = [];
+  let start = 0;
+  for (const offset of offsets) {
+    if (!Number.isSafeInteger(offset) || offset < start || offset > text.length) return null;
+    // Offsets index UTF-16 code units. A split must leave both halves of a surrogate pair together.
+    const before = text.charCodeAt(offset - 1), after = text.charCodeAt(offset);
+    if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) return null;
+    segments.push(text.slice(start, offset));
+    start = offset;
+  }
+  segments.push(text.slice(start));
+  return segments;
+}
+
+function proxyActivityFoldKeys(steps, sid, base, messageId, segments) {
   let previous = "", groupKey = "", migrated = false;
   const keys = steps.map((step, index) => {
     const key = "traecli-activity:" + JSON.stringify([base, sid, messageId, index]);
     const backend = proxyActivityBackend(step, true);
     const group = proxyActivityStatus(step, backend) ? backend : "";
-    if (!group || group !== previous) {
+    if (!group || group !== previous || segments?.[index].trim()) {
       groupKey = key;
     } else if (foldOpenState.delete(key)) {
       // Failed items used to split disclosures. Move the saved preference to
@@ -19970,16 +20188,24 @@ function proxyActivityFoldKeys(steps, sid, base, messageId) {
   return keys;
 }
 
-function renderStoredProxyActivity(parent, before, steps, sid, base, messageId) {
-  const keys = proxyActivityFoldKeys(steps, sid, base, messageId);
+function renderStoredProxyActivity(parent, before, steps, sid, base, messageId, segments = null) {
+  const keys = proxyActivityFoldKeys(steps, sid, base, messageId, segments);
   const rows = new Set();
+  let lastAnswer = null;
+  const addSegment = (text) => {
+    if (!text?.trim()) return;
+    lastAnswer = addMsgMd(text, parent);
+    parent.insertBefore(lastAnswer, before);
+  };
   for (const [index, text] of steps.entries()) {
-    rows.add(appendCommandOutput(parent, before, text, keys[index]));
+    addSegment(segments?.[index]);
+    rows.add(appendCommandOutput(parent, before, text, keys[index], { proxy_activity_index: index }));
   }
-  return rows;
+  addSegment(segments?.at(-1));
+  return { rows, lastAnswer };
 }
 
-function rememberProxyActivityFolds(rows, steps, sid, base, id, watch = false) {
+function rememberProxyActivityFolds(rows, steps, sid, base, id, segments, watch = false) {
   const seen = Array.from(rows).flatMap((row) => {
     const group = row.querySelector(".traecli-activity-items");
     const fold = group ? row.querySelector("details") : null;
@@ -19987,9 +20213,8 @@ function rememberProxyActivityFolds(rows, steps, sid, base, id, watch = false) {
   });
   const complete = seen.length === steps.length && seen.every((line, index) => line.text === steps[index]
     && (line.index == null || line.index === index));
-  // History groups consecutive previews from the same backend. A live reply can
-  // split a group with prose, and a retained stream can start partway through it.
-  const keys = proxyActivityFoldKeys(steps, sid, base, id);
+  // A retained stream can start partway through a group or miss its separating prose.
+  const keys = proxyActivityFoldKeys(steps, sid, base, id, segments);
   const folds = new Map();
   let next = 0;
   for (const { text, index: observedIndex, fold } of seen) {
@@ -20017,17 +20242,21 @@ function rememberProxyActivityFolds(rows, steps, sid, base, id, watch = false) {
   return complete;
 }
 
-function commitProxyActivity(parent, before, source, sid, base, lifted = null) {
+function commitProxyActivity(parent, before, source, sid, base, { lifted, alreadyStored, matchesStream } = {}) {
   const steps = Array.isArray(source?.proxy_activity) ? source.proxy_activity : [];
-  const id = source?.message_id;
+  const id = source?.message_id, inputId = source?.proxy_input_message_id;
   const inHistory = source?.proxy_activity_in_history === true;
-  if ((!steps.length && !inHistory) || !Number.isSafeInteger(id) || id <= 0) return false;
+  const hasActivity = steps.length > 0 || inHistory;
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  if (!hasActivity && (!Number.isSafeInteger(inputId) || inputId <= 0)) return null;
+  const segments = proxyReplySegments(source.text, steps, source.proxy_activity_offsets);
+  if (alreadyStored && hasActivity) return segments ? { interleaved: true } : null;
   const slots = new Map();
   for (const slot of parent.children) {
     const row = slot._replayProxyOutput || slot;
-    if (row._proxyActivityReplyId === id) return true;
-    if (source.proxy_input_message_id != null && row._proxyActivityInputId != null
-      && row._proxyActivityInputId !== source.proxy_input_message_id) continue;
+    if (row._proxyActivityReplyId === id) return row._proxyReply || { interleaved: false };
+    if (inputId != null && row._proxyActivityInputId !== inputId
+      && (!hasActivity || row._proxyActivityInputId != null)) continue;
     if (row._proxyActivityReplyId == null && (row._proxyPreview || row.classList.contains("traecli-activity-group"))) {
       slots.set(row, slot);
     }
@@ -20038,32 +20267,68 @@ function commitProxyActivity(parent, before, source, sid, base, lifted = null) {
     marker._proxyPreview = message;
     for (const row of slots.keys()) row._proxyActivityReplyId = id;
     marker._proxyActivityReplyId = id;
-    return true;
+    return { interleaved: false };
   }
-  const complete = rememberProxyActivityFolds(slots.keys(), steps, sid, base, id, true);
-  let rows = slots.keys();
-  if (!complete) {
-    // The committed reply covers a lost FIFO or clipped replay without waiting
-    // for the next history request. Replace only this reply's transient steps.
-    const first = slots.values().next().value;
-    rows = renderStoredProxyActivity(parent, first || before, steps, sid, base, id);
+  const removeSlots = () => {
     for (const [row, slot] of slots) {
       row.remove();
       if (slot !== row) slot.remove();
       lifted?.delete(row);
     }
+  };
+  if (!hasActivity) {
+    // A scoped reply can confirm that all its previews belong to a later input.
+    removeSlots();
+    return null;
+  }
+  const complete = rememberProxyActivityFolds(slots.keys(), steps, sid, base, id, segments, !segments || matchesStream);
+  if (segments && (!matchesStream || !complete)) {
+    const reply = document.createElement("div");
+    reply.className = "turn";
+    reply.dataset.taskReset = "true";
+    reply._proxyActivityReplyId = id;
+    reply._proxyActivityInputId = source.proxy_input_message_id;
+    parent.insertBefore(reply, before);
+    const { lastAnswer } = renderStoredProxyActivity(reply, null, steps, sid, base, id, segments);
+    removeSlots();
+    return (reply._proxyReply = { interleaved: true, lastAnswer });
+  }
+  let rows = slots.keys();
+  if (!complete) {
+    // The committed reply covers a lost FIFO or clipped replay without waiting
+    // for the next history request. Replace only this reply's transient steps.
+    const first = slots.values().next().value;
+    rows = renderStoredProxyActivity(parent, first || before, steps, sid, base, id).rows;
+    removeSlots();
   }
   for (const row of rows) row._proxyActivityReplyId = id;
-  return true;
+  return { interleaved: false };
 }
 
 function createProxyReply(parent, answerBubbles) {
   let sealedText = "";
   const segments = [];
+  const observedOffsets = [];
+  const discard = () => {
+    for (const { node } of segments) {
+      node.remove();
+      const index = answerBubbles.indexOf(node);
+      if (index >= 0) answerBubbles.splice(index, 1);
+    }
+    segments.length = 0;
+    observedOffsets.length = 0;
+    sealedText = "";
+  };
   return {
+    discard,
     record(node, text) {
       sealedText += text;
+      observedOffsets.push(sealedText.length);
       if (node && text.trim() && !node._replayHistoryOwned) segments.push({ node, text });
+    },
+    matchesOffsets(text, pending, offsets) {
+      return Array.isArray(offsets) && sealedText + pending === text && observedOffsets.length === offsets.length
+        && observedOffsets.every((offset, index) => offset === offsets[index]);
     },
     commit(text, pending, source, bindSegment) {
       if (!segments.length || !Number.isSafeInteger(source?.message_id) || source.message_id <= 0) return null;
@@ -20073,12 +20338,7 @@ function createProxyReply(parent, answerBubbles) {
       const observed = sealedText + pending;
       const start = text.endsWith(observed) ? text.length - observed.length : 0;
       if (!text.startsWith(sealedText, start)) {
-        for (const { node } of segments) {
-          node.remove();
-          answerBubbles.splice(answerBubbles.indexOf(node), 1);
-        }
-        segments.length = 0;
-        sealedText = "";
+        discard();
         mergeAdjacentProxyActivity(parent);
         return null;
       }
@@ -20129,7 +20389,8 @@ function withParsedExecutionEvent(event, update) {
 
 function dispatchAnswerEvent(event, view, policy, field, method) {
   const deliver = (text, source) => {
-    if (source?.message_id != null || source?.created_at != null || source?.timestamp != null) view[method](text, source);
+    if (source?.message_id != null || source?.created_at != null || source?.timestamp != null
+      || source?.proxy_input_message_id != null) view[method](text, source);
     else view[method](text);
   };
   // Live historically preserves malformed answer bytes; replay ignores them
@@ -20175,6 +20436,9 @@ function setExecutionProxyBackend(view, backend) {
 
 const EXECUTION_EVENT_HANDLERS = Object.freeze({
   proxy_backend(event, view) { setExecutionProxyBackend(view, event.value?.backend); },
+  // Metadata-only frame: dispatchExecutionEvent already passed its
+  // `user_message` identity to the view, and the payload draws nothing.
+  input_committed() {},
   thinking_start(event, view) {
     view.endThinking(true);
     view.sealAnswerSegment();
@@ -20298,7 +20562,9 @@ function dispatchExecutionEvent(kind, payload, view, source) {
   if (!Object.hasOwn(EXECUTION_EVENT_HANDLERS, kind)) return;
   const event = decodeExecutionEvent(kind, payload);
   if (event.value?.user_message) view.userMessage?.(event.value.user_message);
-  if (kind !== "proxy_backend" && kind !== "thinking_start") view.receivedProgress = true;
+  if (kind !== "proxy_backend" && kind !== "thinking_start" && kind !== "input_committed") {
+    view.receivedProgress = true;
+  }
   // Semantics run synchronously in wire order; only the source view decides
   // when to paint. Terminal frames and transport recovery stay with callers.
   dispatchExecutionProjection(EXECUTION_EVENT_HANDLERS, kind, event, view, source);
@@ -20356,12 +20622,40 @@ async function attachEvents({ replaceOverdue = false } = {}) {
   let view = resumed ? resumed.view : recoveredProgressView(sid, pendingInput?.awaitingReplay ? pendingInput : null);
   let replaySeq = resumed ? resumed.seq : 0;
   recoveredView = view;
+  const canCommitHistory = () => sid === sessionId && base === executionBase() && epoch === runEpoch
+    && !(typeof rewindPendingFor === "function" && rewindPendingFor(sid, base));
+  const root = $("msgs");
+  const promptHistoryKey = () => JSON.stringify([sid, base, epoch, view.userMessageId]);
+  const promptHistoryRequested = () => root._replayPromptHistory?.key === promptHistoryKey();
+  view.claimPromptHistory = (snapshot) => {
+    const id = view.userMessageId;
+    if (id == null || recoveredView !== view || view.box.parentNode !== root
+        || !view.ownsTranscript(sid, base) || !canCommitHistory()) return false;
+    const mounted = view.hasMountedPrompt();
+    if (mounted || !promptHistoryRequested()) delete root._replayPromptHistory;
+    if (mounted || root._replayPromptHistory || snapshot?.precedingPrompt?.message_id === id
+        || snapshot?.messages.some((message) => message.message_id === id
+          && message.role === "user" && !isRuntimeSyntheticUser(message))) return false;
+    // The transcript keeps the request budget even when SSE retires an empty view.
+    root._replayPromptHistory = { key: promptHistoryKey(), id };
+    return true;
+  };
+  const requestPromptHistory = () => {
+    if (recoveredView !== view || !canCommitHistory() || view.userMessageId == null || typeof historyLoadState !== "function") return;
+    const loading = historyLoadState(sid).loading;
+    if (loading && loading === historyLoadSeq) return;
+    // The response belongs to the selected transcript even if SSE ends
+    // before the first frame and retires this view.
+    if (view.claimPromptHistory?.()) void loadHistory(undefined, canCommitHistory);
+  };
+  view.requestPromptHistory = requestPromptHistory;
   // recoveredProgressView mounts only after the transcript owner is selected.
   commitExecutionView(sid, base);
   syncStopButton();
   if (!resumed) view.phase("Reconnecting…");
   let finished = false;
   let timedOut = false, waiting = false;
+  let receivedFrame = false, emptyReplay = false, requestedBeforeAttach = false;
   let silenceTimer = null, progressTimer = null, lastByteAt;
   const ownsStream = () => sid === sessionId && base === executionBase() && epoch === runEpoch && eventAbort === controller;
   const watchdog = replayWatchdog = {
@@ -20411,12 +20705,12 @@ async function attachEvents({ replaceOverdue = false } = {}) {
     if (!ownsStream() || controller.signal.aborted) return;
     // The attachment can identify its prompt even if the decorated event was
     // evicted. Older servers can still supply user_message in the stream.
-    const promptId = res.headers?.get("x-replay-user-message-id");
-    if (promptId) {
+    const promptId = Number(res.headers?.get("x-replay-user-message-id"));
+    if (Number.isSafeInteger(promptId) && promptId > 0) {
       // A retained view from an earlier turn cannot accept this log: rebuild
       // from the beginning of the new turn instead of mixing two cards. A view
       // with no recorded prompt id cannot prove it belongs to this turn either.
-      if (resumed && (view.userMessageId == null || Number(promptId) !== view.userMessageId)) {
+      if (resumed && promptId !== view.userMessageId) {
         view.remove();
         recoveredView = null;
         if (eventAbort === controller) { eventAbort = null; eventActive = false; eventSession = ""; }
@@ -20424,8 +20718,10 @@ async function attachEvents({ replaceOverdue = false } = {}) {
         void attachEvents();
         return;
       }
-      view.userMessage({ message_id: Number(promptId) });
+      view.userMessage({ message_id: promptId });
     }
+    requestedBeforeAttach = promptHistoryRequested();
+    requestPromptHistory();
     const proxyBackend = res.headers?.get("x-replay-proxy-backend");
     if (proxyBackend) setExecutionProxyBackend(view, proxyBackend);
     if (resumed) view.setReconnecting(false);
@@ -20476,13 +20772,19 @@ async function attachEvents({ replaceOverdue = false } = {}) {
           break;
         }
         if (block.kind || block.payload) {
+          receivedFrame = true;
           if (block.kind === "confirm_request" || block.kind === "input_request") waiting = true;
           if (block.kind === "confirm_done" || block.kind === "input_done") waiting = false;
           armProgress();
+          const previousPrompt = view.userMessageId;
           handleReplayEvent(sid, block.kind, block.payload, view);
+          if (view.userMessageId !== previousPrompt) requestPromptHistory();
         }
       }
-      if (finished || done) break;
+      if (finished || done) {
+        emptyReplay = done && !resumed && !receivedFrame;
+        break;
+      }
     }
   } catch (error) {
     if (!controller.signal.aborted && ownsStream() && !String(error.message).includes("404")) {
@@ -20500,7 +20802,11 @@ async function attachEvents({ replaceOverdue = false } = {}) {
       if (finished) turnAttachStarts.delete(sid);
       if (failed) eventFailures++;
     }
-    const retry = owned && failed && fresh && !turns.has(sid) && eventFailures < 5;
+    const missingPrompt = emptyReplay && promptHistoryRequested() && !view.hasMountedPrompt();
+    // Leave status polling active when repeated EOFs have used the prompt's
+    // recovery read. A later attachment can still resume real events.
+    const retry = owned && failed && fresh && !turns.has(sid) && eventFailures < 5
+      && !(missingPrompt && requestedBeforeAttach);
     // Only a view that already shows progress is worth carrying across the
     // retry gap; a first connect that failed before any event rebuilds fresh.
     const keep = retry && (resumed || replaySeq > 0);
@@ -20521,7 +20827,7 @@ async function attachEvents({ replaceOverdue = false } = {}) {
       setTimeout(() => {
         if (sid === sessionId && base === executionBase() && epoch === runEpoch && turnRunning) void attachEvents();
       }, 2000);
-    } else if (!turns.has(sid) && (timedOut || !controller.signal.aborted)) {
+    } else if (!missingPrompt && !turns.has(sid) && (timedOut || !controller.signal.aborted)) {
       await loadHistory();
     }
   }
@@ -20884,7 +21190,8 @@ function renderSideNotes(notes) {
   const replying = proxySideNoteReplies.get(JSON.stringify([base, sid]))?.deliveryId;
   const list = $("sidequeuelist");
   box.hidden = notes.length === 0;
-  const waiting = notes.filter((note) => !replying || note.delivery_id !== replying).length;
+  const waiting = notes.filter((note) => !note.delivery_unconfirmed
+    && (!replying || note.delivery_id !== replying)).length;
   $("sidequeuecount").textContent = waiting
     ? waiting + " 条 side note 等待发送"
     : "";
@@ -20894,7 +21201,8 @@ function renderSideNotes(notes) {
     const from = document.createElement("span");
     from.className = "from";
     from.textContent = item.from === "user" ? "你" : (item.from || "agent");
-    if (replying && item.delivery_id === replying) from.textContent += " · 已发送 · 回复中";
+    if (item.delivery_unconfirmed) from.textContent += " · 投递待确认";
+    else if (replying && item.delivery_id === replying) from.textContent += " · 已发送 · 回复中";
     const text = document.createElement("span");
     text.className = "text";
     const content = document.createElement("span");
@@ -21959,9 +22267,24 @@ async function send() {
       setPhase("Responding…");
     },
     replace(text, timeSource = null) {
+      if (refreshRecoveredProxyReply(timeSource, sid, sendBase)) return;
       closeThinkingPhase();
+      const saved = commitProxyActivity(box, phaseBubble, timeSource, sid, sendBase, {
+        matchesStream: proxyReply?.matchesOffsets(text, raw, timeSource?.proxy_activity_offsets),
+      });
+      if (saved?.interleaved) {
+        proxyReply?.discard();
+        proxyReply = null;
+        raw = "";
+        sealAnswerSegment();
+        if (saved.lastAnswer) {
+          setMessageTimestamp(saved.lastAnswer, timeSource);
+          setAnswerDuration(saved.lastAnswer, Date.now() - clockStart);
+        }
+        setPhase(text ? "Responding…" : "Processing…");
+        return;
+      }
       const commit = proxyReply?.commit(text, raw, timeSource);
-      commitProxyActivity(box, phaseBubble, timeSource, sid, sendBase);
       if (commit) {
         text = commit.tail;
         if (!text.trim()) {
@@ -22057,12 +22380,16 @@ async function send() {
       clearSideNoteReply = showProxySideNoteReply(sid, sendBase, deliveryId);
     },
     proxySideNote(message) {
-      const previous = bubble;
-      if (!Number.isSafeInteger(previous?._messageTimeSource?.message_id)) raw = "";
-      sealAnswerSegment();
-      proxyReply = null;
-      if (previous?.dataset.segmentSealed) setMessageTimestamp(previous, previous._messageTimeSource);
-      mutateTranscript(() => appendProxySideNote(box, phaseBubble, message, sid));
+      if (message.proxy_before_input === true) {
+        mutateTranscript(() => appendRecoveredProxySideNote(box, userInput.row, message, sid));
+      } else {
+        const previous = bubble;
+        if (!Number.isSafeInteger(previous?._messageTimeSource?.message_id)) raw = "";
+        sealAnswerSegment();
+        proxyReply = null;
+        if (previous?.dataset.segmentSealed) setMessageTimestamp(previous, previous._messageTimeSource);
+        mutateTranscript(() => appendProxySideNote(box, phaseBubble, message, sid));
+      }
       if (sid === sessionId && sendBase === executionBase()) void refreshSideNotes();
     },
   };

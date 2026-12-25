@@ -7,7 +7,7 @@
 // (run_loop in driver/mod.rs) flushes the queue and runs the note as the next user
 // input instead of waiting for the user's next typed message.
 use std::{
-    fs,
+    fs, io,
     io::Write,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
@@ -16,7 +16,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::ai::{
-    history::{Message, proxy_side_note_message_id, runtime_synthetic_user_message},
+    history::{
+        Message, ProxyDeliveryAttempt, begin_proxy_delivery_attempt, proxy_side_note_message_id,
+        read_proxy_delivery_attempt, runtime_synthetic_user_message,
+    },
     unix_secs,
 };
 use rust_tools::commonw::FastSet;
@@ -45,6 +48,14 @@ impl PendingSideNotes {
         self.delivery_id
             .as_deref()
             .expect("proxy side note has a delivery ID")
+    }
+
+    pub(super) fn reserve_proxy_delivery(&self, history_file: &Path, attempt: &ProxyDeliveryAttempt) -> io::Result<()> {
+        let _lock = lock_side_note_queue(&self.file).map_err(io::Error::other)?;
+        if self.queue_remainder(&fs::read_to_string(&self.file)?).is_none() {
+            return Err(io::Error::other("side-note queue changed before steering"));
+        }
+        begin_proxy_delivery_attempt(history_file, attempt)
     }
 
     fn acknowledge_locked(&self) -> Result<(), String> {
@@ -155,6 +166,7 @@ fn read_pending_side_notes_locked(
     let mut notes = Vec::new();
     let mut retained = String::new();
     let mut delivery_id = None;
+    let mut in_flight = None;
     for line in content.split_inclusive('\n') {
         prefix_len += line.len();
         let trimmed = line.trim();
@@ -185,6 +197,20 @@ fn read_pending_side_notes_locked(
             // History won a previous commit even though the JSONL still
             // contains this record. Only its queue acknowledgement remains.
             continue;
+        }
+        if matches!(selection, NoteSelection::Native(_))
+            && let Some(id) = &queued.note.delivery_id
+        {
+            if in_flight.is_none() {
+                in_flight = Some(read_proxy_delivery_attempt(history_file)
+                    .map_err(|error| format!("read side-note steer attempt: {error}"))?);
+            }
+            if in_flight.as_ref().and_then(Option::as_ref)
+                .is_some_and(|attempt| attempt.delivery_id == *id)
+            {
+                retained.push_str(line);
+                continue;
+            }
         }
         if matches!(selection, NoteSelection::Proxy) {
             delivery_id.clone_from(&queued.note.delivery_id);

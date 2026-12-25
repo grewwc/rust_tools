@@ -15,8 +15,8 @@ use super::super::compress::{
 };
 use super::super::tool_guidance::ToolGuidanceFilter;
 use super::super::types::{
-    Message, PROXY_SIDE_NOTE_ORIGIN, PROXY_TRANSCRIPT_ORIGIN, ROLE_INTERNAL_NOTE,
-    RUNTIME_DERIVED_ASSISTANT_ORIGIN,
+    Message, PROXY_INPUT_IMAGES_ORIGIN, PROXY_SIDE_NOTE_ORIGIN, PROXY_TRANSCRIPT_ORIGIN,
+    ROLE_INTERNAL_NOTE, RUNTIME_DERIVED_ASSISTANT_ORIGIN,
 };
 use super::connection::{
     open_history_db, open_history_db_with_busy_timeout, sqlite_error, with_cached_read_conn,
@@ -32,12 +32,17 @@ use super::store::{
 use super::{ContextHistory, SnapshotReadMeta, SnapshotStamp};
 use aios_kernel::flock::with_session_state_lock_until;
 
-fn canonical_projection_visibility_sql(origin_param: &str, side_note_param: &str) -> String {
+fn canonical_projection_visibility_sql(
+    origin_param: &str,
+    side_note_param: &str,
+    images_param: &str,
+) -> String {
     format!(
         "(reasoning_content IS NULL OR (
              reasoning_content <> {origin_param}
              AND (role <> 'user'
-                  OR substr(reasoning_content, 1, length({side_note_param})) <> {side_note_param})
+                  OR (substr(reasoning_content, 1, length({side_note_param})) <> {side_note_param}
+                      AND substr(reasoning_content, 1, length({images_param})) <> {images_param}))
          ))"
     )
 }
@@ -46,7 +51,7 @@ fn read_projected_canonical_messages_after_id(
     conn: &Connection,
     after_id: i64,
 ) -> Result<Vec<Message>, Box<dyn std::error::Error>> {
-    let visibility_sql = canonical_projection_visibility_sql("?2", "?3");
+    let visibility_sql = canonical_projection_visibility_sql("?2", "?3", "?4");
     let sql = format!(
         "SELECT role, content, tool_calls, tool_call_id, reasoning_content, source_model,
                 reasoning_source_route
@@ -56,7 +61,12 @@ fn read_projected_canonical_messages_after_id(
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(
-        params![after_id, PROXY_TRANSCRIPT_ORIGIN, PROXY_SIDE_NOTE_ORIGIN],
+        params![
+            after_id,
+            PROXY_TRANSCRIPT_ORIGIN,
+            PROXY_SIDE_NOTE_ORIGIN,
+            PROXY_INPUT_IMAGES_ORIGIN,
+        ],
         |row| {
             let role: String = row.get(0)?;
             let content: String = row.get(1)?;
@@ -231,7 +241,7 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
         // Canonical assistant answers retain encrypted replay and runtime
         // provenance for request replay; the outer query excludes all persisted
         // reasoning replay from the history size budget.
-        let visibility_sql = canonical_projection_visibility_sql("?10", "?11");
+        let visibility_sql = canonical_projection_visibility_sql("?10", "?11", "?12");
         let canonical_tail_sql = format!(
             "SELECT role, content, tool_calls,
                     CASE WHEN role = 'assistant'
@@ -296,6 +306,20 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
                  )
              )"
         );
+        let projection_params = params![
+            ROLE_INTERNAL_NOTE,
+            COMPRESSED_TOOL_EVIDENCE_MARKER,
+            after_id,
+            PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
+            RUNTIME_DERIVED_ASSISTANT_ORIGIN,
+            PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
+            PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
+            PERSISTED_REASONING_REPLAY_PREFIX,
+            INCREMENTAL_SUMMARY_PREFIX,
+            PROXY_TRANSCRIPT_ORIGIN,
+            PROXY_SIDE_NOTE_ORIGIN,
+            PROXY_INPUT_IMAGES_ORIGIN,
+        ];
         let (
             user_rows,
             mut stored_chars,
@@ -304,32 +328,16 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
             mut canonical_chars,
             canonical_tool_state_chars,
         ) = tx
-            .query_row(
-                &sql,
-                params![
-                    ROLE_INTERNAL_NOTE,
-                    COMPRESSED_TOOL_EVIDENCE_MARKER,
-                    after_id,
-                    PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
-                    RUNTIME_DERIVED_ASSISTANT_ORIGIN,
-                    PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
-                    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
-                    PERSISTED_REASONING_REPLAY_PREFIX,
-                    INCREMENTAL_SUMMARY_PREFIX,
-                    PROXY_TRANSCRIPT_ORIGIN,
-                    PROXY_SIDE_NOTE_ORIGIN,
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                    ))
-                },
-            )
+            .query_row(&sql, projection_params, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
+            })
             .map_err(|error| io::Error::other(error.to_string()))?;
 
         // The main query leaves these rows at zero so the existing Rust billing
@@ -345,36 +353,21 @@ pub(in crate::ai) fn context_projection_within_compaction_limits_sqlite(
             .prepare(&special_sql)
             .map_err(|error| io::Error::other(error.to_string()))?;
         let special_rows = special_stmt
-            .query_map(
-                params![
-                    ROLE_INTERNAL_NOTE,
-                    COMPRESSED_TOOL_EVIDENCE_MARKER,
-                    after_id,
-                    PERSISTED_ANSWER_REASONING_REPLAY_PREFIX,
-                    RUNTIME_DERIVED_ASSISTANT_ORIGIN,
-                    PERSISTED_ENCRYPTED_REASONING_REPLAY_PREFIX,
-                    PERSISTED_DEFERRED_TOOL_REASONING_REPLAY_PREFIX,
-                    PERSISTED_REASONING_REPLAY_PREFIX,
-                    INCREMENTAL_SUMMARY_PREFIX,
-                    PROXY_TRANSCRIPT_ORIGIN,
-                    PROXY_SIDE_NOTE_ORIGIN,
-                ],
-                |row| {
-                    let role: String = row.get(0)?;
-                    let content: String = row.get(1)?;
-                    let tool_calls: Option<String> = row.get(2)?;
-                    Ok((
-                        Message {
-                            role,
-                            content: decode_message_content(&content),
-                            tool_calls: decode_tool_calls(tool_calls.as_deref()),
-                            tool_call_id: None,
-                            reasoning_content: row.get(3)?,
-                        },
-                        row.get::<_, i64>(4)? != 0,
-                    ))
-                },
-            )
+            .query_map(projection_params, |row| {
+                let role: String = row.get(0)?;
+                let content: String = row.get(1)?;
+                let tool_calls: Option<String> = row.get(2)?;
+                Ok((
+                    Message {
+                        role,
+                        content: decode_message_content(&content),
+                        tool_calls: decode_tool_calls(tool_calls.as_deref()),
+                        tool_call_id: None,
+                        reasoning_content: row.get(3)?,
+                    },
+                    row.get::<_, i64>(4)? != 0,
+                ))
+            })
             .map_err(|error| io::Error::other(error.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|error| io::Error::other(error.to_string()))?;
@@ -520,6 +513,33 @@ fn read_context_history_on_conn(
         snapshot_meta,
         snapshot_is_current,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn proxy_uploaded_prompt_does_not_count_as_a_native_turn() {
+    use super::super::types::user_input_turn_count;
+
+    let mut conn = Connection::open_in_memory().unwrap();
+    init_history_schema(&conn).unwrap();
+    let binding = format!(
+        r#"{PROXY_INPUT_IMAGES_ORIGIN}[{{"name":"shot.png","asset":"attachments/capture/0.png"}}]"#
+    );
+    conn.execute(
+        "INSERT INTO messages (role, content, reasoning_content)
+         VALUES ('user', ?1, NULL), ('user', ?2, ?3)",
+        params![
+            serde_json::json!("native question").to_string(),
+            serde_json::json!("Review [[image:shot.png]]").to_string(),
+            binding,
+        ],
+    )
+    .unwrap();
+
+    let history = read_context_history_on_conn(&mut conn, "proxy-uploads").unwrap();
+    assert_eq!(user_input_turn_count(&history.messages), 1);
+    assert_eq!(history.messages.len(), 1);
+    assert_eq!(history.messages[0].content, "native question");
 }
 
 /// Atomically replace the rebuildable context snapshot. If canonical is rewritten (rewind/clear, etc.) after the snapshot was read,

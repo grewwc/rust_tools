@@ -258,6 +258,13 @@ fn item_phase(value: &Value) -> &'static str {
 /// compact argument preview.
 pub(in crate::ai::tools::task_tools) fn item_activity(item: &Value) -> String {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+    item_activity_for_type(item, item_type)
+}
+
+pub(in crate::ai::tools::task_tools) fn item_activity_for_type(
+    item: &Value,
+    item_type: &str,
+) -> String {
     match item_type {
         "command_execution" => item
             .get("command")

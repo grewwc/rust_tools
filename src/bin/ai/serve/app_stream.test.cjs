@@ -242,7 +242,11 @@ function streamHarness({ activityOnly = false, phone = false, storage = new Map(
     mutateTranscript(mutation) { mutation(); },
     renderMarkdown: (text) => text, decorateMath() {}, decorateAndLoad() {}, addAnswerCopy() {}, setAnswerDuration() {},
     showConfirm() {}, hideConfirm() {}, confirmShown: null, stopStaleFollow() {},
-    addMsgMd() { const item = node(); item.className = "msg asst md"; box.appendChild(item); return item; },
+    addMsgMd(text, parent = box) {
+      const item = context.document.createElement("div");
+      item.className = "msg asst md"; item.innerHTML = text;
+      return parent.appendChild(item);
+    },
     addFold(title, text, parent = box, key) { return fixtureFold(node, title, text, parent, key); },
     window: { addEventListener: listen, matchMedia: () => ({ matches: !phone }) },
     MutationObserver: class { constructor(fn) { observers.push(fn); } observe() {} },
@@ -858,6 +862,479 @@ function sessionIsolationHarness(messages, phone) {
   return { ...h, newButton, prompt };
 }
 
+function promptWindowHarness(messages, phone = true) {
+  const h = sessionIsolationHarness(messages, phone), { c, root } = h;
+  const sessions = new Map([["s", messages]]);
+  const textStart = script.indexOf("function textOf(");
+  vm.runInContext(script.slice(textStart, script.indexOf("// Token boundaries", textStart)), c);
+  const originStart = script.indexOf("function isRuntimeSyntheticUser(");
+  vm.runInContext(script.slice(originStart, script.indexOf("// History is the only durable trace", originStart)), c);
+  c.addUserBubble = (text, index, parent, message) => {
+    const row = c.document.createElement("div");
+    row.className = "msg user";
+    row.textContent = text;
+    row.dataset.historyIndex = String(index);
+    row.dataset.messageId = String(message.message_id);
+    return parent.appendChild(row);
+  };
+  c.api = async (path) => {
+    const url = new URL(path, "https://server");
+    const [, sid] = /^\/sessions\/([^/]+)\/history$/.exec(url.pathname);
+    const rows = sessions.get(sid);
+    const limit = Number(url.searchParams.get("limit") ?? rows.length);
+    const start = Math.max(0, rows.length - limit);
+    const tail = rows.slice(start);
+    if (start && url.searchParams.get("meta") === "transcript") {
+      const canonical_index = rows.findLastIndex((row) => row.role === "user" && !c.isRuntimeSyntheticUser(row));
+      if (canonical_index >= 0 && canonical_index < start) tail.unshift({ ...rows[canonical_index], canonical_index });
+    }
+    h.historyCalls.push(path);
+    return { headers: new Headers({ "x-history-total": String(rows.length) }), json: async () => tail };
+  };
+  return {
+    ...h, sessions,
+    assertPrompt(message, index, olderReplay = null) {
+      const bubbles = root.querySelectorAll(".msg.user");
+      assert.deepEqual(bubbles.map((row) => row.dataset.messageId), [String(message.message_id)]);
+      const [bubble] = bubbles;
+      assert.equal(bubble.dataset.historyIndex, String(index));
+      assert.equal(bubble.dataset.canonicalIndex, String(index));
+      assert.equal(olderReplay ? olderReplay.nextElementSibling : root.children[0], bubble,
+        "the prompt precedes the turn's execution");
+      return bubble;
+    },
+  };
+}
+
+function promptWindowMessages(steps, content = [{ type: "reference", kind: "image", name: "screen.png" }]) {
+  return [
+    { role: "user", content: "Earlier question", message_id: 1 },
+    { role: "assistant", content: "Earlier answer", message_id: 4 },
+    { role: "user", content, message_id: 8 },
+    ...Array.from({ length: steps }, (_, i) => ({ role: "tool", content: "Step " + i, message_id: i + 9 })),
+  ];
+}
+
+for (const phone of [true, false]) test(`prompt window cold load keeps the image-only prompt (phone=${phone})`, async () => {
+  const window = phone ? 200 : 800, messages = promptWindowMessages(window + 37);
+  const h = promptWindowHarness(messages, phone);
+  await h.c.loadHistory();
+  assert.equal(h.assertPrompt(messages[2], 2).textContent, "[image: screen.png]");
+  assert.equal(h.c.lastMsgCount, window, "paging counts only the contiguous window");
+  assert.equal(h.root._histSnapshot.length, window + 1, "the tool-call lookbehind remains part of the contiguous tail");
+  const execution = executionRecords(h.root);
+  assert.equal(execution[0].dataset.canonicalIndex, String(messages.length - window));
+  assert.equal(execution.length, window);
+  assert.equal(h.root.querySelector(".execution-group").querySelector("summary").textContent,
+    "Completed execution · " + (window - 1), "the newest execution record stays outside the fold");
+});
+
+for (const steps of [200, 236]) test(`prompt window append-only refresh keeps one prompt (${steps} initial steps)`, async () => {
+  const messages = promptWindowMessages(steps, "Long-running request");
+  const h = promptWindowHarness(messages);
+  await h.c.loadHistory();
+  const before = h.root.querySelector(".msg.user");
+  for (let i = 0; i < 5; i++) {
+    messages.push({ role: "tool", content: "New result " + i, message_id: messages.at(-1).message_id + 1 });
+  }
+  await h.c.loadHistory({ appendOnly: true });
+  assert.equal(h.assertPrompt(messages[2], 2), before, "the mounted prompt survives the tail sliding past it");
+});
+
+for (const historyInFlight of [false, true]) test(`prompt window replay retains a newer off-window prompt on reconnect (loading=${historyInFlight})`, async () => {
+  const messages = promptWindowMessages(236, "Current request");
+  const h = promptWindowHarness(messages.slice(0, 2)), { c, root } = h, fetch = c.fetch;
+  let releaseHistory, loading;
+  if (historyInFlight) {
+    const api = c.api;
+    c.api = async (...args) => {
+      const response = await api(...args);
+      c.api = api;
+      return { ...response, json: () => new Promise((resolve) => {
+        releaseHistory = () => resolve(response.json());
+      }) };
+    };
+    loading = c.loadHistory();
+    await h.settle();
+    assert.ok(releaseHistory, "the first read captured history before the new turn");
+  } else {
+    await c.loadHistory();
+  }
+  h.sessions.set("s", messages);
+  c.fetch = async (...args) => ({
+    ...await fetch(...args), headers: new Headers({ "x-replay-user-message-id": "8" }),
+  });
+  let attaching = c.attachEvents();
+  try {
+    await h.settle();
+    await h.frame('id: 15\nevent: thinking\ndata: {"text":"Still working"}\n\n');
+    if (loading) { releaseHistory(); await loading; }
+    await new Promise(setImmediate);
+    const prompt = h.assertPrompt(messages[2], 2);
+    const box = c.recoveredView.box;
+    assert.ok(root.children.indexOf(box) > root.children.indexOf(prompt));
+    h.requests.at(-1).end();
+    await attaching;
+    const historyReads = h.historyCalls.length;
+    attaching = c.attachEvents();
+    await h.settle();
+    assert.match(h.requests.at(-1).url, /[?]after=15&/);
+    assert.equal(h.assertPrompt(messages[2], 2), prompt);
+    assert.equal(h.historyCalls.length, historyReads, "the replayed ID is already in mounted history");
+  } finally {
+    if (loading) { releaseHistory(); await loading; }
+    c.abortEvents();
+    await attaching;
+  }
+});
+
+test("prompt window keeps the existing in-window prompt once", async () => {
+  const messages = promptWindowMessages(199, "In-window request");
+  const h = promptWindowHarness(messages);
+  await h.c.loadHistory();
+  assert.equal(h.assertPrompt(messages[2], 2).textContent, "In-window request");
+});
+
+test("prompt window acknowledges a pending input from the mounted off-window prompt", async () => {
+  const messages = promptWindowMessages(236, "Committed request");
+  const h = promptWindowHarness(messages), { c, root } = h;
+  const row = c.addUserBubble("Optimistic input", null, root, { message_id: 8 });
+  delete row.dataset.messageId;
+  const input = { row, prompt: "Optimistic input", minIndex: 2 };
+  c.pendingUserInputs.set("s", [input]);
+  await c.loadHistory();
+  assert.equal(root.querySelectorAll(".msg.user").length, 2, "the local input is still awaiting its canonical ID");
+
+  row.dataset.messageId = "8";
+  c.reconcileLoadedUserInput(input, "s", c.executionBase(), 8);
+  await h.settle();
+  assert.equal(input.historyIndex, 2);
+  assert.equal(h.assertPrompt(messages[2], 2).textContent, "Committed request");
+  assert.equal(h.historyCalls.length, 1, "the mounted history already contains the committed input");
+});
+
+test("prompt window replaces the detached prompt on session switch and rewind", async () => {
+  const messages = promptWindowMessages(236, "Prompt to rewind");
+  const other = [{ role: "user", content: "Another session's prompt", message_id: 19 }];
+  const h = promptWindowHarness(messages), { c } = h;
+  h.sessions.set("other", other);
+  await c.loadHistory();
+  h.assertPrompt(messages[2], 2);
+  c.switchSession("other", false);
+  await c.loadHistory();
+  h.assertPrompt(other[0], 0);
+  c.switchSession("s", false);
+  await c.loadHistory();
+  h.assertPrompt(messages[2], 2);
+  messages.splice(2);
+  await c.loadHistory({ appendOnly: true });
+  h.assertPrompt(messages[0], 0);
+});
+
+test("prompt window rework loads a prompt learned from an SSE frame before the reconnect header", async () => {
+  const messages = promptWindowMessages(236, "Current request");
+  const h = promptWindowHarness(messages.slice(0, 2)), { c, root } = h, fetch = c.fetch;
+  await c.loadHistory();
+  const before = h.historyCalls.length;
+  c.fetch = async (...args) => {
+    const response = await fetch(...args);
+    return h.requests.length === 1 ? response : {
+      ...response, headers: new Headers({ "x-replay-user-message-id": "8" }),
+    };
+  };
+  let attaching = c.attachEvents();
+  try {
+    await h.settle();
+    h.sessions.set("s", messages);
+    await h.frame('id: 17\nevent: input_committed\ndata: {"user_message":{"message_id":8}}\n\n');
+    await new Promise(setImmediate);
+    const view = c.recoveredView;
+    assert.equal(view.userMessageId, 8);
+    const promptFromFrame = root.querySelector(".msg.user");
+    h.requests.at(-1).end();
+    await attaching;
+
+    attaching = c.attachEvents();
+    await h.settle();
+    await new Promise(setImmediate);
+    assert.match(h.requests.at(-1).url, /[?]after=17&/);
+    assert.equal(c.recoveredView, view);
+    assert.equal(h.assertPrompt(messages[2], 2), promptFromFrame, "the frame already loaded the prompt");
+    assert.equal(h.historyCalls.length, before + 1, "the matching reconnect header needs no second refresh");
+  } finally {
+    c.abortEvents();
+    await attaching;
+  }
+});
+
+test("prompt window rework loads a replay prompt confirmed during the gap recovery read", async () => {
+  const gap = promptWindowMessages(236, "First new request");
+  const h = promptWindowHarness(gap.slice(0, 2)), { c, root } = h, fetch = c.fetch;
+  await c.loadHistory();
+  h.sessions.set("s", gap);
+  const api = c.api;
+  let enterGap, releaseGap;
+  const entered = new Promise((resolve) => { enterGap = resolve; });
+  const held = new Promise((resolve) => { releaseGap = resolve; });
+  c.api = async (url, ...args) => {
+    const response = await api(url, ...args);
+    if (!url.includes("?limit=438&")) return response;
+    c.api = api;
+    return { ...response, async json() { enterGap(); await held; return response.json(); } };
+  };
+  const refreshing = c.loadHistory({ appendOnly: true });
+  let attaching;
+  try {
+    await Promise.race([entered, refreshing.then(() => assert.fail("the gap read never started"))]);
+    const prompt = { role: "user", content: "Request committed during gap recovery", message_id: 900 };
+    const results = Array.from({ length: 236 }, (_, i) => ({ role: "tool", content: "New result " + i, message_id: 901 + i }));
+    h.sessions.set("s", [...gap, prompt, ...results]);
+    c.fetch = async (...args) => ({
+      ...await fetch(...args), headers: new Headers({ "x-replay-user-message-id": "900" }),
+    });
+    attaching = c.attachEvents();
+    await h.settle();
+    assert.equal(c.recoveredView.userMessageId, 900);
+    assert.equal(h.historyCalls.length, 3, "the header leaves the in-flight gap read in charge");
+    releaseGap();
+    await refreshing;
+    await new Promise(setImmediate);
+    const bubbles = root.querySelectorAll(".msg.user").filter((row) => row.dataset.messageId === "900");
+    assert.deepEqual(bubbles.map((row) => row.dataset.historyIndex), [String(gap.length)]);
+    assert.equal(h.historyCalls.length, 4, "one bounded read catches up to replay");
+  } finally {
+    releaseGap();
+    c.abortEvents();
+    await Promise.all([refreshing, attaching]);
+  }
+});
+
+test("prompt window rework replaces stale history after an 805-row gap", async () => {
+  const messages = promptWindowMessages(236, "Old request");
+  const h = promptWindowHarness(messages), { c, root } = h;
+  await c.loadHistory();
+  root.scrollTop = 40;
+  const index = messages.length, prompt = { role: "user", content: "New request after a burst", message_id: 300 };
+  messages.push(prompt, ...Array.from({ length: 804 }, (_, i) => ({ role: "tool", content: "Burst " + i, message_id: 301 + i })));
+
+  await c.loadHistory({ appendOnly: true });
+  h.assertPrompt(prompt, index);
+  assert.equal(c.canonicalHistoryTotal, messages.length);
+  assert.equal(root.scrollTop, 40, "the history rebuild preserves the reading offset");
+  assert.ok(h.historyCalls.every((url) => Number(new URL(url, "https://server").searchParams.get("limit")) <= 801));
+});
+
+test("prompt window rework replaces a prompt after an external rewind and regrowth to the same count", async () => {
+  const messages = promptWindowMessages(236, "Rewound request");
+  const h = promptWindowHarness(messages), { c, root } = h;
+  await c.loadHistory();
+  h.assertPrompt(messages[2], 2);
+  const count = messages.length;
+  const prompt = { role: "user", content: "Replacement request", message_id: 1008 };
+  messages.splice(2, count - 2, prompt, ...Array.from({ length: 236 }, (_, i) => ({
+    role: "tool", content: "Replacement result " + i, message_id: 1009 + i,
+  })));
+
+  await c.loadHistory({ appendOnly: true });
+  h.assertPrompt(prompt, 2);
+  assert.equal(c.canonicalHistoryTotal, count);
+  assert.equal(root._histSnapshot.at(-1).message_id, messages.at(-1).message_id);
+});
+
+test("prompt window keeps the retained replay when its history load finishes during a disconnect", async () => {
+  const messages = promptWindowMessages(236, "Request before disconnect");
+  const h = promptWindowHarness(messages.slice(0, 2)), { c, root } = h;
+  await c.loadHistory();
+  h.sessions.set("s", messages);
+  const api = c.api;
+  let reading, release;
+  const entered = new Promise((resolve) => { reading = resolve; });
+  const held = new Promise((resolve) => { release = resolve; });
+  c.api = async (...args) => {
+    const response = await api(...args);
+    return { ...response, async json() { reading(); await held; return response.json(); } };
+  };
+  let attaching = c.attachEvents();
+  try {
+    await h.settle();
+    await h.frame('id: 18\nevent: input_committed\ndata: {"user_message":{"message_id":8}}\n\n');
+    await Promise.race([entered, new Promise((_, reject) => setImmediate(() => reject(new Error("history was not requested"))))]);
+    const view = c.recoveredView;
+    h.requests.at(-1).end();
+    await attaching;
+    release();
+    await new Promise(setImmediate);
+    const prompt = h.assertPrompt(messages[2], 2);
+    assert.equal(view.box.parentNode, root, "a refresh must preserve the resumable progress card");
+
+    attaching = c.attachEvents();
+    await h.settle();
+    assert.match(h.requests.at(-1).url, /[?]after=18&/);
+    assert.equal(c.recoveredView, view);
+    assert.equal(h.assertPrompt(messages[2], 2), prompt);
+    assert.equal(h.historyCalls.length, 2, "retained prompt identity does not repeat the read");
+  } finally {
+    release();
+    c.abortEvents();
+    await attaching;
+  }
+});
+
+test("prompt window checks a missing replay ID once after a transcript replacement", async () => {
+  const messages = promptWindowMessages(236, "Rewound request");
+  const h = promptWindowHarness(messages), { c } = h, fetch = c.fetch;
+  await c.loadHistory();
+  c.fetch = async (...args) => ({
+    ...await fetch(...args), headers: new Headers({ "x-replay-user-message-id": "8" }),
+  });
+  let attaching = c.attachEvents();
+  try {
+    await h.settle();
+    h.assertPrompt(messages[2], 2);
+    const prompt = { role: "user", content: "Replacement request", message_id: 1008 };
+    messages.splice(2, messages.length - 2, prompt, ...Array.from({ length: 236 }, (_, i) => ({
+      role: "tool", content: "Replacement result " + i, message_id: 1009 + i,
+    })));
+    await c.loadHistory({ appendOnly: true });
+    await new Promise(setImmediate);
+    const view = c.recoveredView;
+    assert.equal(view.box.querySelector(".pending").hidden, true, "the older replay no longer reports progress");
+    h.assertPrompt(prompt, 2, view.box);
+    assert.equal(h.historyCalls.length, 3, "the committed view rechecks its missing replay ID once");
+
+    await h.frame('id: 19\nevent: input_committed\ndata: {"user_message":{"message_id":8}}\n\n');
+    h.requests.at(-1).end();
+    await attaching;
+    attaching = c.attachEvents();
+    await h.settle();
+    assert.match(h.requests.at(-1).url, /[?]after=19&/);
+    h.assertPrompt(prompt, 2, view.box);
+    assert.equal(h.historyCalls.length, 3, "reconnecting with the rewound ID does not loop");
+    h.requests.at(-1).end();
+    await attaching;
+    assert.equal(c.recoveredView, view, "an empty reconnect keeps progress already replayed for this turn");
+  } finally {
+    c.abortEvents();
+    await attaching;
+  }
+});
+
+test("prompt window round 2 commits history across repeated SSE EOF before the first frame", async () => {
+  const messages = promptWindowMessages(236, "Request found after EOF");
+  const h = promptWindowHarness(messages.slice(0, 2)), { c } = h;
+  await c.loadHistory();
+  h.sessions.set("s", messages);
+  const api = c.api, releases = [];
+  c.api = async (...args) => {
+    const response = await api(...args);
+    return {
+      ...response,
+      json: () => new Promise((resolve) => releases.push(() => resolve(response.json()))),
+    };
+  };
+  let attachments = 0;
+  c.fetch = async () => {
+    attachments++;
+    return {
+      ok: true, headers: new Headers({ "x-replay-user-message-id": "8" }),
+      body: { getReader: () => ({ async read() { return { done: true }; } }) },
+    };
+  };
+  try {
+    for (let attempt = 0; attempt < 6; attempt++) {
+      await c.attachEvents();
+      await new Promise(setImmediate);
+      assert.equal(c.recoveredView, null, "an attachment with no frames retires its empty view");
+      if (attempt < 2) assert.equal(h.historyCalls.length, 2, "reconnect shares the pending history read");
+      if (attempt > 0) {
+        for (const release of releases.splice(0)) release();
+        await new Promise(setImmediate);
+      }
+    }
+    assert.equal(attachments, 6);
+    assert.equal(h.assertPrompt(messages[2], 2).textContent, "Request found after EOF");
+    assert.equal(h.historyCalls.length, 2, "a mounted prompt ends the history recovery");
+  } finally {
+    for (const release of releases.splice(0)) release();
+    c.abortEvents();
+  }
+});
+
+test("prompt window spends one recovery read across header-only reconnects for a missing ID", async () => {
+  const messages = promptWindowMessages(236, "Current request");
+  const h = promptWindowHarness(messages), { c } = h;
+  await c.loadHistory();
+  const initialReads = h.historyCalls.length;
+  let promptId = 7, attachments = 0;
+  c.fetch = async () => {
+    attachments++;
+    return {
+      ok: true, headers: new Headers({ "x-replay-user-message-id": String(promptId) }),
+      body: { getReader: () => ({ async read() { return { done: true }; } }) },
+    };
+  };
+  const retryScheduled = () => [...h.timers.values()].some(({ ms }) => ms === 2000);
+  try {
+    await c.attachEvents();
+    await new Promise(setImmediate);
+    for (let i = 0; i < 7 && retryScheduled(); i++) {
+      h.fire(2000);
+      await new Promise(setImmediate);
+      assert.equal(c.recoveredView, null, "each EOF retires its empty view");
+    }
+    assert.ok(attachments >= 2, "the recovery budget spans distinct views");
+    assert.equal(h.historyCalls.length - initialReads, 1);
+    assert.equal(retryScheduled(), false, "an empty reconnect for the same missing ID ends the automatic retry chain");
+    h.assertPrompt(messages[2], 2);
+
+    await c.attachEvents();
+    await new Promise(setImmediate);
+    assert.equal(h.historyCalls.length - initialReads, 1, "a later status poll can attach without rereading history");
+
+    const next = promptWindowMessages(236, "Next request");
+    promptId = 1008;
+    next[2].message_id = promptId;
+    next.slice(3).forEach((row) => { row.message_id += 1000; });
+    h.sessions.set("s", next);
+    await c.attachEvents();
+    await new Promise(setImmediate);
+    assert.equal(h.historyCalls.length - initialReads, 2, "a new prompt ID gets its own recovery read");
+    h.assertPrompt(next[2], 2);
+  } finally {
+    c.abortEvents();
+  }
+});
+
+test("prompt window round 2 detects a rewritten prompt when a legacy message ID is reused", async () => {
+  const messages = promptWindowMessages(236, "Original request");
+  const h = promptWindowHarness(messages), { c, root } = h;
+  await c.loadHistory({ showAll: true });
+  const bubbles = () => root.querySelectorAll(".msg.user").map((row) => row.textContent);
+  assert.deepEqual(bubbles(), ["Earlier question", "Original request"]);
+
+  // The older table can reuse every ID after a rewind. Even the newest
+  // result can be identical, while the refreshed prompt has changed.
+  messages[2] = { ...messages[2], content: "Replacement request" };
+  await c.loadHistory({ appendOnly: true });
+  assert.deepEqual(bubbles(), ["Earlier question", "Replacement request"]);
+});
+
+test("prompt window checks several overlapping rows before retaining a Show All prefix with reused IDs", async () => {
+  const messages = promptWindowMessages(236, "Removed request");
+  messages[messages.length - 3] = { ...messages.at(-3), role: "user", content: "Latest request" };
+  const h = promptWindowHarness(messages), { c, root } = h;
+  const bubbles = () => root.querySelectorAll(".msg.user").map((row) => row.textContent);
+  await c.loadHistory({ showAll: true });
+  assert.deepEqual(bubbles(), ["Earlier question", "Removed request", "Latest request"]);
+  await c.loadHistory({ appendOnly: true });
+  assert.deepEqual(bubbles(), ["Earlier question", "Removed request", "Latest request"], "an unchanged tail keeps the expanded prefix");
+
+  messages[2] = { ...messages[2], role: "assistant", content: "Earlier turn continued" };
+  messages[messages.length - 2] = { ...messages.at(-2), content: "Rewritten prior row" };
+  await c.loadHistory({ appendOnly: true });
+  assert.deepEqual(bubbles(), ["Earlier question", "Latest request"]);
+});
+
 function visibleTranscriptText(root) {
   const text = [];
   const visit = (node) => {
@@ -950,6 +1427,12 @@ for (const replay of [false, true]) {
 
     await c.refreshSideNotes();
     assert.match(queue.sidequeuecount.textContent, /^2 .*等待发送/);
+    queued = [{ ...notes[0], delivery_unconfirmed: true }, notes[1]];
+    await c.refreshSideNotes();
+    assert.match(queue.sidequeuelist.children[0].textContent, /投递待确认/);
+    assert.match(queue.sidequeuecount.textContent, /^1 .*等待发送/);
+    queued = notes;
+    await c.refreshSideNotes();
     h.emit("delta", { delta: "first provisional reply" });
     h.emit("replace", { text: "first reply", message_id: 11 });
     h.emit("proxy_side_note_started", { delivery_id: "first-delivery" });
@@ -1370,6 +1853,137 @@ test("a live proxy commit restores steps when no activity frames reached the cli
   assert.equal(details.querySelector(".live-command-output.err").textContent, steps[1]);
 });
 
+function proxyTranscript(root) {
+  return Array.from(root.children).flatMap((row) => {
+    if (row.hidden || row.classList.contains("pending")) return [];
+    if (row.matches(".traecli-activity-group")) {
+      return [[row.querySelector("summary").textContent,
+        ...Array.from(row.querySelectorAll(".live-command-output"), (line) => line.textContent)]];
+    }
+    if (row.matches(".msg.asst.md") || row.matches(".msg.user")) return [row.textContent.trim()];
+    return proxyTranscript(row);
+  });
+}
+
+function proxySideNoteHarness(replay, phone) {
+  const h = replay ? replayHarness({ phone }) : streamHarness({ phone });
+  const c = h.context;
+  c.setMessageTimestamp = () => {};
+  c.refreshSideNotes = () => {};
+  c.addUserBubble = (text, _, parent) => {
+    const row = c.document.createElement("div");
+    const bubble = c.addMsg("user", text, "user", row);
+    parent.appendChild(row);
+    return bubble;
+  };
+  return h;
+}
+
+for (const replay of [false, true]) for (const phone of [false, true]) {
+  test(`${replay ? "replay" : "live"} replaces provisional commands that all belong to the side note (phone=${phone})`, () => {
+    const h = proxySideNoteHarness(replay, phone);
+    const box = replay ? h.view.box : h.box;
+
+    const first = { message_id: 71, proxy_input_message_id: 70, text: "Before admission" };
+    const note = { role: "user", message_id: 72, content: "Follow up", proxy_side_note_from: "user" };
+    const steps = ["[codex] command: read", "[codex] command: verify"];
+    const reply = { message_id: 73, proxy_input_message_id: note.message_id, text: "After steer 🚀",
+      proxy_activity: steps, proxy_activity_offsets: [0, 0] };
+    const commands = () => Array.from(box.querySelectorAll(".live-command-output"), (row) => row.textContent);
+
+    h.emit("delta", { delta: first.text, proxy_input_message_id: first.proxy_input_message_id });
+    steps.forEach((text, index) => h.emit("command_output", {
+      text, proxy_input_message_id: first.proxy_input_message_id, proxy_activity_index: index,
+    }));
+    h.emit("delta", { delta: "\n\n" + reply.text, proxy_input_message_id: first.proxy_input_message_id });
+    assert.deepEqual(commands(), steps, "the live previews start under the original input");
+
+    h.emit("replace", first);
+    h.emit("proxy_side_note", note);
+    h.emit("replace", reply);
+    if (replay) h.view.finish("ended", reply);
+    else { h.emit("done", reply); h.finishEmpty(); }
+
+    assert.deepEqual(commands(), steps);
+    assert.deepEqual(proxyTranscript(box), [first.text, note.content, ["codex activity · 2", ...steps], reply.text]);
+  });
+
+  test(`${replay ? "replay" : "live"} moves a command-only recovery under the side note (phone=${phone})`, () => {
+    const h = proxySideNoteHarness(replay, phone);
+    const box = replay ? h.view.box : h.box;
+    const command = "[codex] command: printf after";
+    const note = { role: "user", message_id: 72, content: "Follow up", proxy_side_note_from: "user" };
+    const reply = { message_id: 73, proxy_input_message_id: note.message_id, text: "",
+      proxy_activity: [command], proxy_activity_offsets: [0] };
+    const commands = () => Array.from(box.querySelectorAll(".live-command-output"), (row) => row.textContent);
+
+    h.emit("command_output", { text: command, proxy_input_message_id: 70, proxy_activity_index: 0 });
+    assert.deepEqual(commands(), [command]);
+    h.emit("replace", { text: "", message_id: 71, proxy_input_message_id: 70 });
+    h.emit("proxy_side_note", note);
+    h.emit("replace", reply);
+    if (replay) h.view.finish("ended", reply);
+    else { h.emit("done", reply); h.finishEmpty(); }
+
+    assert.deepEqual(commands(), [command]);
+    assert.deepEqual(proxyTranscript(box), [note.content, ["codex activity · 1", command]]);
+  });
+}
+
+for (const replay of [false, true]) {
+  test(`${replay ? "replay" : "live"} refreshes history for a recovered reply without replacing the current answer`, () => {
+    const h = proxySideNoteHarness(replay, false);
+    const box = replay ? h.view.box : h.box;
+    let refreshes = 0;
+    h.context.loadHistory = () => { refreshes++; };
+    h.emit("delta", { delta: "Current reply", proxy_input_message_id: 74 });
+    h.emit("replace", { text: "Recovered reply", message_id: 73, proxy_input_message_id: 72,
+      proxy_before_input: true, proxy_activity: ["[codex] command: printf after"], proxy_activity_offsets: [15] });
+    if (replay) h.view.finish("ended", {});
+    else { h.emit("done", {}); h.finishEmpty(); }
+
+    assert.equal(refreshes, 1);
+    assert.deepEqual(proxyTranscript(box), ["Current reply"]);
+  });
+}
+
+for (const replay of [false, true]) for (const [backend, label] of [["codex", "codex"], ["traecli", "TraeCLI"]]) {
+  for (const missing of ["none", "activity", "prose", "all"]) {
+    test(`${replay ? "replay" : "live"} preserves ${backend} proxy offsets with missing ${missing}`, () => {
+      const h = replay ? replayHarness() : streamHarness();
+      h.context.setMessageTimestamp ??= () => {};
+      const box = replay ? h.view.box : h.box;
+      const steps = [`[${backend}] tool read`, `[${backend}] Failed — command: read`, `[${backend}] tool read`];
+      const prose = ["  Opening 🧭", " \n", "\n\nInterim 🚀", "\n\nConclusion"];
+      const text = prose.join("");
+      const offsets = steps.map((_, index) => prose.slice(0, index + 1).join("").length);
+      const source = { proxy_input_message_id: 17 };
+      const reply = { ...source, text, message_id: 18, proxy_activity: steps, proxy_activity_offsets: offsets };
+      const expected = ["Opening 🧭", [`${label} activity · 2 · 1 failed`, ...steps.slice(0, 2)],
+        "Interim 🚀", [`${label} activity · 1`, steps[2]], "Conclusion"];
+      const groups = () => Array.from(box.querySelectorAll(".traecli-activity-group"));
+      if (missing !== "all") {
+        for (const [index, delta] of prose.entries()) {
+          if (missing !== "prose" || index !== 2) h.emit("delta", { ...source, delta });
+          if (steps[index] && (missing !== "activity" || index === 2)) {
+            h.emit("command_output", { ...source, text: steps[index], proxy_activity_index: index });
+          }
+        }
+        if (missing !== "prose") groups().at(-1).querySelector("details").open = true;
+      }
+      const originalGroup = groups()[0];
+      if (missing === "none") assert.deepEqual(proxyTranscript(box), expected);
+      h.emit("replace", reply);
+      if (replay) h.view.finish("ended", reply);
+      else { h.emit("done", reply); h.finishEmpty(); }
+      assert.deepEqual(proxyTranscript(box), expected);
+      assert.deepEqual(groups().map((group) => !!group.querySelector("details").open),
+        [false, missing === "none" || missing === "activity"]);
+      if (missing === "none") assert.equal(groups()[0], originalGroup, "the complete stream keeps its existing folds");
+    });
+  }
+}
+
 test("a complete Codex activity commit restores an open legacy group", () => {
   const legacyKey = 'traecli-activity:["","s",41,2]';
   const mergedKey = 'traecli-activity:["","s",41,0]';
@@ -1393,7 +2007,9 @@ for (const phone of [false, true]) for (const historyFirst of [false, true]) {
   test(`proxy activity hands off before replace during a side-note resume (phone=${phone}, historyFirst=${historyFirst})`, async () => {
     const preview = "[traecli] command: read";
     const messages = [{ role: "user", message_id: 70, content: "question" }];
-    const reply = { role: "assistant", message_id: 71, content: "first reply", proxy_activity: [preview] };
+    const intro = "Opening 🧭";
+    const reply = { role: "assistant", message_id: 71, content: intro + "\n\nfirst reply",
+      proxy_activity: [preview], proxy_activity_offsets: [intro.length], proxy_input_message_id: 70 };
     if (historyFirst) messages.push(reply);
     const h = retainedHistoryHarness(messages, { phone }), c = h.c;
     c.setMessageTimestamp ??= () => {};
@@ -1402,9 +2018,10 @@ for (const phone of [false, true]) for (const historyFirst of [false, true]) {
     await c.loadHistory();
     const pending = c.attachEvents();
     await h.settle();
-    await h.frame(frame("command_output", {
+    await h.frame(frame("delta", { delta: intro, proxy_input_message_id: 70, user_message: { message_id: 70 } })
+      + frame("command_output", {
       text: preview, proxy_input_message_id: 70, proxy_activity_index: 0, user_message: { message_id: 70 },
-    }));
+    }) + frame("delta", { delta: "\n\nfirst reply", proxy_input_message_id: 70 }));
     assert.equal(groups().length, 1, "the replay of a mounted reply does not create a second fold");
     groups()[0].querySelector("details").open = true;
     if (!historyFirst) {
@@ -1417,9 +2034,12 @@ for (const phone of [false, true]) for (const historyFirst of [false, true]) {
       assert.equal(group.parentNode._historyAssistant.messageId, 71);
       assert.equal(group.querySelector("details").open, true);
       assert.equal(group.querySelector(".traecli-activity-items").textContent, preview);
+      assert.deepEqual(proxyTranscript(h.root), ["question", intro, ["TraeCLI activity · 1", preview], "first reply"]);
     };
     verify();
-    const proxyActivity = historyFirst ? { proxy_activity_in_history: true } : { proxy_activity: [preview] };
+    const proxyActivity = historyFirst ? { proxy_activity_in_history: true } : {
+      proxy_activity: [preview], proxy_activity_offsets: [intro.length],
+    };
     await h.frame(frame("replace", { text: reply.content, message_id: 71, proxy_input_message_id: 70, ...proxyActivity }));
     verify();
     await h.frame(frame("done", { message_id: 71 }));
@@ -1427,6 +2047,86 @@ for (const phone of [false, true]) for (const historyFirst of [false, true]) {
     verify();
   });
 }
+
+for (const phone of [false, true]) test(`proxy offsets keep a clipped history reply and side note ordered while paging (phone=${phone})`, async () => {
+  const frame = (kind, data) => `event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+  const preview = "[codex] tool read";
+  const user = { role: "user", message_id: 70, content: "question" };
+  const note = { role: "user", message_id: 72, content: "follow up", proxy_side_note_from: "user" };
+  const replyFor = (input, first, last) => ({
+    role: "assistant", message_id: input.message_id + 1, content: first + "\n\n" + last,
+    proxy_input_message_id: input.message_id, proxy_activity: [preview], proxy_activity_offsets: [first.length],
+  });
+  const reply = replyFor(user, "First 🧭", "Answer"), followUp = replyFor(note, "Next 🚀", "Result");
+  const messages = [user, reply, note, followUp];
+  const h = retainedHistoryHarness(messages, { phone }), c = h.c;
+  c.setMessageTimestamp ??= () => {};
+  c.refreshSideNotes = () => {};
+  const add = c.addUserBubble;
+  c.addUserBubble = (text, index, parent, source) => {
+    const bubble = add(text, index, parent, source);
+    if (source?.proxy_side_note_from) bubble.classList.add("side-note");
+    return bubble;
+  };
+  vm.runInContext(script.slice(script.indexOf("async function loadOlderHistory()"),
+    script.indexOf("// Minimal DOM harnesses mount the transcript")), c);
+  const group = ["codex activity · 1", preview];
+  const expected = ["First 🧭", group, "Answer", "follow up", "Next 🚀", group, "Result"];
+  await c.loadHistory({ messages: messages.slice(1), histTotal: messages.length });
+  assert.deepEqual(proxyTranscript(h.root), expected, "the initial window has no input row");
+  const history = delayReplayHistory(c, messages);
+  const paging = c.loadOlderHistory();
+  await history.reading;
+  const pending = c.attachEvents();
+  await h.settle();
+  const emitProseAndActivity = (reply, delta, extra) =>
+    frame("delta", { proxy_input_message_id: reply.proxy_input_message_id, delta, ...extra })
+    + frame("command_output", { proxy_input_message_id: reply.proxy_input_message_id, proxy_activity_index: 0, text: preview });
+  await h.frame(emitProseAndActivity(reply, "First 🧭", { user_message: { message_id: 70 } }));
+  assert.deepEqual(proxyTranscript(h.root), expected, "scoped prose and activity do not replay over mounted history before replace");
+  await h.frame(frame("replace", { ...reply, text: reply.content }) + frame("proxy_side_note", note)
+    + emitProseAndActivity(followUp, "Next 🚀"));
+  assert.deepEqual(proxyTranscript(h.root), expected, "the identical preview belongs to each of its own replies");
+  history.release();
+  await paging;
+  assert.deepEqual(proxyTranscript(h.root), ["question", ...expected]);
+  await h.frame(frame("replace", { ...followUp, text: followUp.content }) + frame("done", { message_id: 73 }));
+  await pending;
+  assert.deepEqual(proxyTranscript(h.root), ["question", ...expected]);
+});
+
+test("proxy offsets hand a recovered reply to history with independent fold state", async () => {
+  const messages = [{ role: "user", message_id: 40, content: "question" }];
+  const h = retainedHistoryHarness(messages), c = h.c;
+  c.setMessageTimestamp ??= () => {};
+  const frame = (kind, data) => `event: ${kind}\ndata: ${JSON.stringify(data)}\n\n`;
+  const preview = "[codex] tool read", opening = "Opening 🧭", interim = "\n\nInterim";
+  const reply = { role: "assistant", message_id: 41, proxy_input_message_id: 40, content: opening + interim + "\n\nConclusion",
+    proxy_activity: [preview, preview], proxy_activity_offsets: [opening.length, opening.length + interim.length] };
+  const group = ["codex activity · 1", preview];
+  const expected = ["question", opening, group, interim.trim(), group, "Conclusion"];
+  const groups = () => Array.from(h.root.querySelectorAll(".traecli-activity-group"));
+  const verify = () => {
+    assert.deepEqual(proxyTranscript(h.root), expected);
+    assert.deepEqual(groups().map((group) => !!group.querySelector("details").open), [false, true]);
+  };
+  await c.loadHistory();
+  const pending = c.attachEvents();
+  await h.settle();
+  await h.frame(frame("command_output", { text: preview, proxy_input_message_id: 40, proxy_activity_index: 1,
+    user_message: { message_id: 40 } }));
+  groups()[0].querySelector("details").open = true;
+  await h.frame(frame("replace", { ...reply, text: reply.content }));
+  verify();
+  assert.equal(groups()[0].parentNode._proxyActivityReplyId, 41);
+  messages.push(reply);
+  await c.loadHistory();
+  verify();
+  assert.ok(groups().every((group) => group.parentNode._historyAssistant.messageId === 41));
+  await h.frame(frame("done", { message_id: 41 }));
+  await pending;
+  verify();
+});
 
 for (const phone of [false, true]) test(`incomplete activity maps repeated previews to their own folds (phone=${phone})`, () => {
   const preview = "[traecli] tool read";
@@ -5671,6 +6371,55 @@ test("proxy image prompt replaces its optimistic row when history arrives", asyn
   });
 });
 
+test("live recovered proxy note precedes the current prompt and matches canonical reload order", async () => {
+  const h = optimisticHistoryHarness(), { users, root, load } = h;
+  h.c.refreshSideNotes = () => {};
+  const previous = { role: "user", content: "Previous prompt", message_id: 69 };
+  const note = { role: "user", content: "Recovered guidance", message_id: 70, proxy_side_note_from: "user" };
+  const current = { role: "user", content: "Current prompt", message_id: 71 };
+  await load([previous]);
+  const { box, userInput } = await h.start(current.content);
+  await h.accept();
+  try {
+    const recovered = { ...note, proxy_before_input: true };
+    await h.frame("proxy_side_note", recovered);
+    await h.frame("proxy_backend", { backend: "codex", user_message: { message_id: current.message_id } });
+    const assertOrder = () => assert.deepEqual(users().map((node) => node.dataset.messageId), ["69", "70", "71"]);
+    assertOrder();
+    assert.equal(box.querySelector(".side-note"), null);
+    assert.equal(userInput.row.previousElementSibling._proxySideNoteId, 70);
+    assert.equal(userInput.row.parentNode, root);
+
+    await load([previous, note, current]);
+    await h.frame("proxy_side_note", recovered);
+    assertOrder();
+    await h.finish(() => h.reader.frame("event: done\n\n"));
+    await load([previous, note, current]);
+    assertOrder();
+  } finally {
+    if (h.reader.pending()) await h.finish(() => h.reader.frame("event: done\n\n"));
+    await h.dispose();
+  }
+});
+
+test("native input_committed replaces an already-loaded history prompt", async () => {
+  const h = optimisticHistoryHarness(), { users, load } = h;
+  const createdAt = 1700000000;
+  const prior = { role: "assistant", content: "Previous answer", message_id: 69 };
+  const user = { role: "user", content: "Audit the result", message_id: 70, created_at: createdAt };
+  await load([prior]);
+  const { userInput } = await h.start(user.content);
+  await h.accept();
+  await load([prior, user]);
+  assert.equal(users().length, 2, "history arrived before the native turn reported its persisted input");
+  await h.frame("input_committed", { user_message: { message_id: user.message_id, created_at: createdAt } });
+  assert.equal(userInput.row.parentNode, null);
+  assert.deepEqual(users().map((node) => node.dataset.messageId), ["70"]);
+  assert.equal(users()[0].querySelector(".message-time").getAttribute("datetime"), new Date(createdAt * 1000).toISOString());
+  await h.finish(() => h.reader.frame("event: done\n\n"));
+  await h.dispose();
+});
+
 for (const idSource of ["header", "done"]) test(`replay ${idSource} confirms the disconnected POST's prompt`, async () => {
   const h = optimisticHistoryHarness(), { c, root, sid, users, load } = h;
   const earlier = { role: "user", content: "Earlier question", message_id: 69 };
@@ -5746,6 +6495,100 @@ test("a completed POST without an SSE ID matches the new ID after its submission
   assert.deepEqual(users().map((node) => node.dataset.messageId), ["69", "70"]);
   await h.dispose();
 });
+
+const replacementCaption = "Repeated request";
+const replacementImage = (name) => ({ type: "reference", kind: "image", name, asset: "attachments/" + name });
+const replacementOcr = (name) => `${replacementCaption}\n\n[Attached Image Content via mcp_ocr_extract]\n<!-- OCR_IMAGE: ${name} -->\nRecognized text\n<!-- /OCR_IMAGE -->`;
+const replacementPromptCases = [
+  { name: "the saved submission", index: 2, acknowledged: true },
+  { name: "the saved submission shifted by late prior output", index: 3, acknowledged: true },
+  { name: "earlier identical text", index: 1 },
+  { name: "later identical text after a different off-window prompt", index: 3, interveningPrompt: true },
+  { name: "different text at the same index", index: 2, content: "Someone else's request" },
+  { name: "a duplicate pending submission index", index: 2, duplicate: true },
+  { name: "the same structured image and OCR text", index: 2, images: ["local.png"], acknowledged: true,
+    content: [replacementImage("local.png"), { type: "text", text: replacementOcr("local.png") }] },
+  { name: "the same attachment names in a different order", index: 2, images: ["local.png", "extra.png"], acknowledged: true,
+    content: replacementCaption + "\n[[image:extra.png]]\n[[image:local.png]]" },
+  { name: "the same image named in OCR", index: 2, images: ["local.png"], acknowledged: true,
+    content: replacementOcr("local.png") },
+  { name: "the same caption with a different structured image", index: 2, images: ["local.png"],
+    content: [replacementImage("other.png"), { type: "text", text: replacementCaption }] },
+  { name: "the same caption with an extra structured image", index: 2, images: ["local.png"],
+    content: [replacementImage("local.png"), replacementImage("other.png"), { type: "text", text: replacementCaption }] },
+  { name: "the same caption with a different image named in OCR", index: 2, images: ["local.png"],
+    content: replacementOcr("other.png") + "\n[[image:local.png]]" },
+];
+for (const scenario of replacementPromptCases) {
+  const label = scenario.acknowledged ? "reconciles" : "preserves a pending input alongside";
+  test(`prompt window ${label} ${scenario.name} after disconnect and replacement`, async () => {
+    const h = optimisticHistoryHarness({ phone: true }), { c, root, sid } = h;
+    const before = [
+      { role: "user", content: "Prior request", message_id: 1 },
+      { role: "assistant", content: "Prior answer", message_id: 4 },
+    ];
+    const saved = { role: "user", content: scenario.content ?? replacementCaption, message_id: 8 };
+    c.startStaleFollow = () => {};
+    await h.load(before);
+    c.pendingImages = (scenario.images || []).map((filename) => ({ filename, data_base64: "AA==" }));
+    const { userInput } = await h.start(replacementCaption);
+    await h.accept();
+    await h.finish(() => h.reader.reject("POST disconnected before the input confirmation"));
+    try {
+      assert.equal(userInput.submittedIndex, 2);
+      assert.equal(userInput.afterMessageId, 4);
+      assert.equal(userInput.awaitingReplay, true);
+      assert.equal(userInput.completed, undefined);
+      assert.equal(userInput.row.querySelector(".user").dataset.messageId, undefined);
+      const pending = [userInput];
+      if (scenario.duplicate) {
+        const row = c.addMsg("user", replacementCaption, "user");
+        const duplicate = { ...userInput, row };
+        c.pendingUserInputs.get(sid).push(duplicate);
+        pending.push(duplicate);
+      }
+      const prefix = before.slice(0, scenario.index);
+      if (scenario.index > prefix.length) prefix.push(scenario.interveningPrompt
+        ? { role: "user", content: "Someone else's intervening request", message_id: 6 }
+        : { role: "assistant", content: "Late prior output", message_id: 6 });
+      const messages = [...prefix, saved,
+        ...Array.from({ length: 804 }, (_, i) => ({ role: "tool", content: "Result " + i, message_id: i + 9 }))];
+      c.readHistorySnapshot = async (_path, limit) => {
+        assert.ok(limit <= 801, "a replacement uses bounded history");
+        return {
+          messages: messages.slice(-limit), histTotal: messages.length,
+          precedingPrompt: { ...saved, canonical_index: scenario.index },
+        };
+      };
+      c.api = async (path) => {
+        const query = new URL(path, c.executionBase()).searchParams;
+        assert.equal(query.get("role"), "user");
+        assert.equal(query.get("count"), "2", "the clipped interval check only needs the last two real prompts");
+        const prompts = messages.flatMap((message, canonical_index) => message.role === "user"
+          ? [{ ...message, canonical_index }] : []);
+        return { json: async () => prompts.map((message, i) => ({ ...message, user_ordinal: i + 1 })).slice(-2) };
+      };
+      await c.loadHistory({ appendOnly: true });
+
+      const stored = h.users().filter((row) => row.dataset.messageId === "8");
+      assert.deepEqual(stored.map((row) => row.dataset.historyIndex), [String(scenario.index)]);
+      if (scenario.acknowledged) {
+        assert.equal(userInput.historyIndex, scenario.index);
+        assert.equal(userInput.row.parentNode, null);
+        assert.equal(c.pendingUserInputs.has(sid), false);
+        assert.deepEqual(h.users(), stored);
+      } else {
+        for (const input of pending) {
+          assert.equal(input.historyIndex, undefined);
+          assert.equal(input.row.parentNode, root, "the other canonical row cannot retire this submission");
+        }
+        assert.deepEqual([...(c.pendingUserInputs.get(sid) || [])], pending);
+      }
+    } finally {
+      await h.dispose();
+    }
+  });
+}
 
 for (const rewound of [false, true]) test(`legacy text cannot claim an old prompt (${rewound ? "rewound anchor" : "unseen history"})`, async () => {
   const h = optimisticHistoryHarness(), { root, users, load } = h;
@@ -5916,7 +6759,7 @@ function weakNetworkHarness({ cold = false, headersOnly = false, realHistory = f
     ...(!realHistory ? {
       async loadHistory(snapshot) {
         const limit = 201; // the first window and append-only probes share the light tail
-        histories.push(Array.isArray(snapshot?.messages) ? snapshot : await c.readHistorySnapshot("/sessions/s/history?limit=" + limit));
+        histories.push(Array.isArray(snapshot?.messages) ? snapshot : await c.readHistorySnapshot("/sessions/s/history", limit));
         c.historySession = c.sessionId;
       },
       armHistoryFollow() {},
@@ -6020,7 +6863,7 @@ for (const mode of ["idle autosync", "paged idle autosync", "remote completion"]
       assert.equal(h.root.querySelectorAll(".msg.asst.md").at(-1)?.textContent, answer);
     }
     assert.deepEqual(h.reads("/sessions/s/history").slice(before).map(({ search }) => search),
-      (completion ? [201, 201, 201, 801] : [201]).map((limit) => "?limit=" + limit));
+      (completion ? [201, 201, 201, 801] : [201]).map((limit) => "?limit=" + limit + "&meta=transcript"));
   });
 }
 
@@ -6068,7 +6911,7 @@ for (const size of [4, 800]) test(`idle autosync applies an authoritative extern
     assert.equal(h.root.querySelector(".msg.user"), null);
   }
   assert.deepEqual(h.reads("/sessions/s/history").slice(before).map(({ search }) => search),
-    (size === 4 ? [201, 201, 201] : [201, 799]).map((limit) => "?limit=" + limit));
+    (size === 4 ? [201, 201, 201] : [201, 799]).map((limit) => "?limit=" + limit + "&meta=transcript"));
 });
 
 test("loadOlderHistory stops retrying once the server returns a capped tail", async () => {
@@ -6163,7 +7006,7 @@ test("weak-network: stale history timeout wakes one queued follow-up", async () 
   assert.equal(attempts, 2, "one queued wake retries as soon as the old read gives up");
   const [first, second] = h.reads("/sessions/s/history");
   assert.equal(first.signal.aborted, true);
-  assert.equal(first.search, "?limit=41");
+  assert.equal(first.search, "?limit=41&meta=transcript");
   assert.equal(second.search, first.search);
   assert.equal(h.c.staleTries, 2);
   assert.equal(h.c.staleBusy, false);
@@ -6178,7 +7021,7 @@ test("weak-network: a slow history body keeps reading while bytes arrive", async
   loadHistoryReader(c);
   const reads = [];
   c.api = async () => ({ headers: { get: () => "2" }, body: { getReader: () => ({ read: () => new Promise((resolve) => reads.push(resolve)) }) } });
-  const loading = c.readHistorySnapshot("/sessions/s/history?limit=201");
+  const loading = c.readHistorySnapshot("/sessions/s/history", 201);
   await h.settle();
   assert.equal(reads.length, 1, "the body reader is waiting for the first chunk");
   h.advance(7999);
@@ -6496,10 +7339,10 @@ test("weak-network audit P2-2: timed-out config cannot clear picks and retries t
 test("weak-network audit P3-1: cold history still commits when the stale follow starts", async () => {
   const h = weakNetworkHarness({ cold: true, realHistory: true }), history = h.defer(), follow = h.defer();
   h.route("/sessions/s/confirm", () => h.reply({ remote: "42", running: false }));
-  h.route("/sessions/s/history", ({ search }) => search === "?limit=41" ? follow.promise : history.promise);
+  h.route("/sessions/s/history", ({ search }) => search === "?limit=41&meta=transcript" ? follow.promise : history.promise);
   const boot = h.c.boot();
   await h.settle();
-  assert.equal(h.reads("/sessions/s/history")[0]?.search, "?limit=801");
+  assert.equal(h.reads("/sessions/s/history")[0]?.search, "?limit=801&meta=transcript");
   assert.equal(h.c.staleSession, "s", "the status read started the stale follower before history arrived");
   history.resolve(h.reply([{ role: "assistant", content: "cold snapshot answer" }]));
   await boot;
@@ -7484,7 +8327,10 @@ for (const phone of [false, true]) for (const historyFirst of [true, false]) {
     c.fetch = async (...args) => ({
       ...await fetchEvents(...args), headers: new Headers({ "x-replay-user-message-id": "1" }),
     });
-    if (historyFirst) await c.loadHistory();
+    const history = historyFirst ? null : delayReplayHistory(c, messages);
+    const loading = c.loadHistory();
+    if (history) await history.reading;
+    else await loading;
     const attaching = c.attachEvents();
     // The task report also renders a separate subagent progress card.
     const records = (root = h.root) => executionRecords(root).filter((node) => node.dataset.subagents !== "true");
@@ -7503,7 +8349,8 @@ for (const phone of [false, true]) for (const historyFirst of [true, false]) {
       if (!historyFirst) {
         assert.deepEqual(bodies(), [taskPreview + "\n[preview truncated; full output in history]", suffix, output],
           "the retained thought is visible while history is loading");
-        await c.loadHistory();
+        history.release();
+        await loading;
       }
       const beforeRefresh = bodies();
       const canonicalThought = records()[1];
@@ -7515,6 +8362,7 @@ for (const phone of [false, true]) for (const historyFirst of [true, false]) {
       assert.equal(records().at(-1)._historyToolCall?.messageId, 5);
       assert.equal(records()[1], canonicalThought);
     } finally {
+      history?.release();
       c.abortEvents();
       await attaching;
     }

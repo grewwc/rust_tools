@@ -81,6 +81,14 @@ const REQUEST_ERROR_ORIGIN: &str = "runtime-origin:request-error:v1:";
 /// The canonical transcript includes relayed turns. TraeCLI owns their model context.
 pub(super) const PROXY_TRANSCRIPT_ORIGIN: &str = "runtime-origin:proxy-transcript:v1";
 pub(super) const PROXY_SIDE_NOTE_ORIGIN: &str = "runtime-origin:proxy-transcript:v1:side-note:";
+pub(super) const PROXY_INPUT_IMAGES_ORIGIN: &str = "runtime-origin:proxy-transcript:v1:images:";
+
+/// An explicit proxy upload's original marker name and session-relative asset path.
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(in crate::ai) struct ProxyInputImage {
+    pub(in crate::ai) name: String,
+    pub(in crate::ai) asset: String,
+}
 
 pub(in crate::ai) fn proxy_transcript_message(role: &str, text: String) -> Message {
     Message {
@@ -94,7 +102,20 @@ pub(in crate::ai) fn proxy_transcript_message(role: &str, text: String) -> Messa
 
 pub(in crate::ai) fn is_proxy_transcript_message(message: &Message) -> bool {
     message.reasoning_content.as_deref() == Some(PROXY_TRANSCRIPT_ORIGIN)
+        || (message.role == "user"
+            && message.reasoning_content.as_deref().is_some_and(|origin| {
+                origin.starts_with(PROXY_INPUT_IMAGES_ORIGIN)
+            }))
         || proxy_side_note_author(message).is_some()
+}
+
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) fn proxy_input_images(message: &Message) -> Option<Vec<ProxyInputImage>> {
+    if message.role != "user" {
+        return None;
+    }
+    let metadata = message.reasoning_content.as_deref()?.strip_prefix(PROXY_INPUT_IMAGES_ORIGIN)?;
+    serde_json::from_str(metadata).ok()
 }
 
 pub(in crate::ai) fn proxy_side_note_message(text: String, from: &str) -> Message {
@@ -649,6 +670,27 @@ pub(in crate::ai) struct StoredMessage {
     pub(in crate::ai) created_at: Option<i64>,
     /// Ordered display previews from the proxy execution that produced this reply.
     pub(in crate::ai) proxy_activity: Vec<String>,
+    /// The UTF-16 offsets of the previews in the exact stored reply text.
+    pub(in crate::ai) proxy_activity_offsets: Option<Vec<usize>>,
+    pub(in crate::ai) proxy_input_message_id: Option<i64>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::ai) struct ProxyReplyMetadata<'a> {
+    pub(in crate::ai) activity: &'a [String],
+    pub(in crate::ai) activity_offsets: Option<&'a [usize]>,
+    pub(in crate::ai) input_message_id: Option<i64>,
+}
+
+/// A queued delivery that might already have reached an external turn.
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(in crate::ai) struct ProxyDeliveryAttempt {
+    pub(in crate::ai) backend: String,
+    pub(in crate::ai) thread_id: String,
+    /// Present for a steer. A queued turn is recorded before the server assigns an ID.
+    pub(in crate::ai) turn_id: Option<String>,
+    pub(in crate::ai) delivery_id: String,
+    pub(in crate::ai) submission_id: Option<String>,
 }
 
 /// Replace the payload of inline `data:` image URLs inside a message content

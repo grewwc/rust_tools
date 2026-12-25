@@ -6,9 +6,11 @@ use std::{
 use rusqlite::{OptionalExtension, params, params_from_iter};
 use serde_json::Value;
 
-use super::super::types::{PROXY_SIDE_NOTE_ORIGIN, PROXY_TRANSCRIPT_ORIGIN, ROLE_INTERNAL_NOTE};
+use super::super::types::{
+    PROXY_INPUT_IMAGES_ORIGIN, PROXY_SIDE_NOTE_ORIGIN, PROXY_TRANSCRIPT_ORIGIN, ROLE_INTERNAL_NOTE,
+};
 use super::connection::open_history_db;
-use super::metadata::clear_serve_proxy_thread;
+use super::metadata::invalidate_serve_proxy_thread;
 use super::migrations::init_history_schema;
 use super::outcomes::{
     clear_llm_prune_marks_meta, clear_prompt_residency_meta,
@@ -249,20 +251,24 @@ pub(in crate::ai) fn truncate_messages_sqlite(path: &Path, keep: usize) -> io::R
     with_session_state_lock(path, || truncate_messages_sqlite_unlocked(path, keep))
 }
 
-fn invalidate_truncated_proxy_thread(conn: &rusqlite::Connection, cutoff: i64) -> io::Result<()> {
-    let removes_proxy = conn
+fn invalidate_truncated_proxy_thread(
+    tx: &rusqlite::Transaction<'_>,
+    cutoff: i64,
+) -> io::Result<()> {
+    let removes_proxy = tx
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM messages WHERE id > ?1 AND (
                 reasoning_content = ?2 OR
-                (role = 'user' AND substr(reasoning_content, 1, length(?3)) = ?3)))",
-            params![cutoff, PROXY_TRANSCRIPT_ORIGIN, PROXY_SIDE_NOTE_ORIGIN],
+                (role = 'user' AND (substr(reasoning_content, 1, length(?3)) = ?3
+                    OR substr(reasoning_content, 1, length(?4)) = ?4))))",
+            params![cutoff, PROXY_TRANSCRIPT_ORIGIN, PROXY_SIDE_NOTE_ORIGIN, PROXY_INPUT_IMAGES_ORIGIN],
             |row| row.get::<_, bool>(0),
         )
         .map_err(io::Error::other)?;
     if removes_proxy {
         // The remote thread may still contain the deleted text. Invalidate
         // its resume id in the same transaction as the history truncation.
-        clear_serve_proxy_thread(conn)?;
+        invalidate_serve_proxy_thread(tx, true)?;
     }
     Ok(())
 }
@@ -281,7 +287,7 @@ fn truncate_messages_sqlite_unlocked(path: &Path, keep: usize) -> io::Result<()>
         .map_err(|e| io::Error::other(e.to_string()))?;
     drop_ambiguous_tool_execution_outcomes(&tx)?;
     if keep == 0 {
-        invalidate_truncated_proxy_thread(&tx, 0)?;
+        invalidate_serve_proxy_thread(&tx, true)?;
         tx.execute("DELETE FROM messages", [])
             .map_err(|e| io::Error::other(e.to_string()))?;
         invalidate_context_snapshot(&tx)?;

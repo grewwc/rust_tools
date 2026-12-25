@@ -102,7 +102,7 @@ function harness({ realApi = false, phone = false } = {}) {
     AbortController, TextDecoder,
     headers: () => ({}),
     api: async (url) => {
-      assert.equal(url, "/sessions/s/history?limit=801");
+      assert.equal(url, "/sessions/s/history?limit=801&meta=transcript");
       if (historyError) throw historyError;
       return { headers: { get: () => String(messages.length) }, json: async () => messages };
     },
@@ -198,7 +198,7 @@ function hangHistory(h, stage) {
   const pending = deferred(), signals = [];
   let calls = 0, bodyReads = 0;
   h.context.fetch = async (url, options) => {
-    assert.equal(url, "https://server.test/sessions/s/history?limit=801");
+    assert.equal(url, "https://server.test/sessions/s/history?limit=801&meta=transcript");
     signals.push(options.signal);
     calls++;
     if (calls > 1) return historyResponse(h.messages);

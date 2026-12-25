@@ -1117,6 +1117,9 @@ pub(crate) async fn set_session_config(
     // session lock across this read and write so that snapshot cannot undo a patch.
     let lock = session_lock(&state, &id).await;
     let _guard = lock.lock().await;
+    if let Some(response) = super::adopted_turn_conflict(&state, &id) {
+        return response;
+    }
     let store = SessionStore::new(state.history_file.as_path());
     let mut config = match store.read_session_serve_config(&id) {
         Ok(config) => config,

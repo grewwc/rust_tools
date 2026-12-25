@@ -1184,7 +1184,8 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // The snapshot includes the shared attachment summary and the intentional
 // paragraph-sized KaTeX rule with automatic overflow on both axes, plus the
 // warm side-note metadata color, token-based plan/task cards, and the
-// opaque sidebar running badges and rails, and the compact Manage groups rows.
+// opaque sidebar running badges and rails, compact Manage groups rows, and
+// dividers above group headers that follow another list row.
 // The session id keeps native selection inside the otherwise non-selectable bar,
 // and the finished-turn footer carries its quiet elapsed-time hint. The desktop
 // prompt rail replaced the sidebar prompt index, so its shared rule is gone.
@@ -1194,11 +1195,12 @@ test("desktop rewind opacity and light metadata retain readable foregrounds", ()
 // TraeCLI activity uses the execution card gutters and a visible summary focus.
 // The proxy status takes the phone summary's place and wraps beside the mode button.
 // Team backend columns fit the width available on both form factors.
+// Inline code keeps its fill with no border.
 test("desktop contrast rules preserve the current shared and mobile CSS bytes", () => {
   const phoneApplicable = desktopMediaQueries().reduce((source, block) => source.replace(block.css, ""), style);
   assert.doesNotMatch(phoneApplicable, /--(?:control-border|danger-text)/);
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "36c3246db31fdec8eac96381bee0e8b40df598196e72d7c03d87ed6af4947886",
+    "ddc18265cffe1dcc92128e41ede46ffa007088300ebd34f70f31787e651a73d8",
     "desktop contrast changed shared or mobile CSS");
 });
 
@@ -1208,13 +1210,13 @@ test("desktop overrides leave all phone-applicable CSS byte-identical", () => {
   let phoneApplicable = style;
   for (const block of desktop) phoneApplicable = phoneApplicable.replace(block.css, "");
   assert.equal(createHash("sha256").update(phoneApplicable).digest("hex"),
-    "36c3246db31fdec8eac96381bee0e8b40df598196e72d7c03d87ed6af4947886",
+    "ddc18265cffe1dcc92128e41ede46ffa007088300ebd34f70f31787e651a73d8",
     "shared or phone CSS changed outside the desktop queries");
 });
 
-// Frozen exact-selector declarations from 37000ed6, with retained command-row
-// fills for the newer completion menu. Shared rules are also protected by the
-// phone/non-light hashes below; no live Git lookup is needed.
+// Exact-selector declarations from 37000ed6 with borderless inline code
+// and the completion menu's command-row fills. The phone and non-light
+// hashes also pin the shared rules, so no live Git lookup is needed.
 const restoredLightDeclarations = {
   ".msg.asst": {
     "align-self": "stretch",
@@ -1252,7 +1254,7 @@ const restoredLightDeclarations = {
     "font-family": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
     "font-size": "14px",
     "background": "var(--code-bg)",
-    "border": "1px solid var(--line)",
+    "border": "0",
     "border-radius": "5px",
     "padding": "0 4px",
     "overflow-wrap": "anywhere"
@@ -1459,7 +1461,7 @@ test("desktop light cards and user accents restore their baseline outlines", () 
   }
 });
 
-test("desktop light quotations, code and media restore their original surfaces", () => {
+test("desktop light quotations, code and media keep their fills with borderless inline code", () => {
   assertRestoredLightDeclarations([".msg.md blockquote", ".msg.md code", ".msg.md pre", ".msg.md pre code", ".msg.md .code-block", ".msg.md .code-block-toolbar", ".msg.md table code", ".msg.md .code-preview iframe", ".msg.md .media-image img", ".msg.md .media-video video", ".msg.phone-frame img"]);
 });
 
@@ -1514,8 +1516,9 @@ test("desktop pastel, math, plan/task cards and warm side-note metadata pin ever
     .replace(/:root\[data-theme="light"\][^{]*\{[^{}]*\}/g, "")
     .replace(/\s+/g, "");
   assert.equal(createHash("sha256").update(protectedCss).digest("hex"),
-    // Includes the phone user card, warm side-note metadata, proxy activity and footer, and responsive Team backend columns.
-    "4afaf1774d58bff0d8087bb89b1b45141817ef4508fafe870b7f1151c8f8a12f",
+    // Includes sidebar group dividers, phone user cards, warm side-note metadata,
+    // proxy activity and footer, Team backend columns, and borderless inline code.
+    "c767b3612f40d47d2a3fc45f8c6b510833ce46aca5d85bdcd12b2d45dfafac6b",
     "dark or warm CSS changed beyond the pinned baseline");
 });
 

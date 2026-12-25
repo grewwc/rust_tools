@@ -175,7 +175,7 @@ pub(super) fn args(
     launch: &ExecLaunch,
     roots: &[PathBuf],
 ) -> Vec<String> {
-    exec_args(
+    let mut args = exec_args(
         launch,
         &ExecOptions {
             resume: spec.resume_session.as_deref(),
@@ -185,7 +185,9 @@ pub(super) fn args(
             images: &spec.image_files,
             mcp_override: shared::session_mcp_config_override(spec),
         },
-    )
+    );
+    args.push("-".to_owned());
+    args
 }
 
 pub(super) fn proxy_command(proxy: &ProxyLaunch<'_>) -> std::process::Command {
@@ -201,6 +203,7 @@ pub(super) fn proxy_command(proxy: &ProxyLaunch<'_>) -> std::process::Command {
             mcp_override: None,
         },
     ));
+    proxy.push_prompt_args(&mut command);
     command
 }
 
@@ -255,6 +258,5 @@ fn exec_args(launch: &ExecLaunch, options: &ExecOptions<'_>) -> Vec<String> {
             session.to_ascii_lowercase(),
         ]);
     }
-    args.push("-".to_owned());
     args
 }

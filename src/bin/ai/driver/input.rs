@@ -1610,20 +1610,40 @@ fn normalize_existing_ref_path(raw: &str) -> Option<String> {
 }
 
 fn extract_inline_image_paths(question: &mut String) -> Vec<String> {
+    let mut images = extract_inline_image_placeholders(question);
+    images.retain(|path| !path.is_empty());
+    images
+}
+
+/// Remove complete placeholders and return their paths, including empty paths for validation.
+pub(super) fn extract_inline_image_placeholders(question: &mut String) -> Vec<String> {
     let mut images = Vec::new();
-    while let Some(start) = question.find(IMAGE_PLACEHOLDER_PREFIX) {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    // Removing a placeholder can join literal brackets into a new marker.
+    while let Some(start_rel) = question[offset..].find(IMAGE_PLACEHOLDER_PREFIX) {
+        let start = offset + start_rel;
         let search_start = start + IMAGE_PLACEHOLDER_PREFIX.len();
         let Some(end_rel) = question[search_start..].find(IMAGE_PLACEHOLDER_SUFFIX) else {
             break;
         };
         let end = search_start + end_rel;
-        let path = question[search_start..end].trim().to_string();
-        if !path.is_empty() {
-            images.push(path);
-        }
-        let remove_end = end + IMAGE_PLACEHOLDER_SUFFIX.len();
-        question.replace_range(start..remove_end, "");
+        images.push(question[search_start..end].trim().to_string());
+        offset = end + IMAGE_PLACEHOLDER_SUFFIX.len();
+        spans.push(start..offset);
     }
+    if spans.is_empty() {
+        return images;
+    }
+
+    let mut rewritten = String::with_capacity(question.len());
+    let mut last_end = 0;
+    for span in spans {
+        rewritten.push_str(&question[last_end..span.start]);
+        last_end = span.end;
+    }
+    rewritten.push_str(&question[last_end..]);
+    *question = rewritten;
     images
 }
 

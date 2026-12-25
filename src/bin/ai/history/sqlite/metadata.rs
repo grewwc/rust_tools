@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, Transaction};
 use rust_tools::commonw::FastMap;
 
 use crate::ai::tools::task_tools::BackendId;
@@ -21,7 +21,9 @@ use super::migrations::init_history_schema;
 use super::revision::{
     bump_history_revision_without_activity, read_i64_meta_from_conn, touch_session_activity,
 };
-use super::store::{SessionListMetadata, decode_message_content, decode_tool_calls};
+use super::store::{
+    SessionListMetadata, decode_message_content, decode_tool_calls, discard_proxy_delivery,
+};
 use super::{
     LAST_ACTIVITY_META_KEY, SESSION_ARCHIVED_META_KEY, SESSION_CWD_META_KEY,
     SESSION_DEFAULT_SKILLS_META_KEY, SESSION_MARK_MESSAGE_META_KEY, SESSION_MARKED_META_KEY,
@@ -272,19 +274,18 @@ fn read_serve_proxy(conn: &Connection) -> io::Result<Option<SessionServeProxy>> 
         .transpose()
 }
 
-fn delete_serve_proxy(conn: &Connection) -> io::Result<()> {
-    conn.execute("DELETE FROM meta WHERE key=?1", [SESSION_SERVE_PROXY_META_KEY])
-        .map(|_| ())
-        .map_err(io::Error::other)
-}
-
-pub(super) fn clear_serve_proxy_thread(conn: &Connection) -> io::Result<()> {
-    conn.execute(
-        "UPDATE meta SET value = json_remove(value, '$.thread_id', '$.thread_sandbox') WHERE key=?1",
-        [SESSION_SERVE_PROXY_META_KEY],
-    )
-    .map(|_| ())
-    .map_err(io::Error::other)
+pub(super) fn invalidate_serve_proxy_thread(
+    tx: &Transaction<'_>,
+    keep_mode: bool,
+) -> io::Result<()> {
+    let sql = if keep_mode {
+        "UPDATE meta SET value = json_remove(value, '$.thread_id', '$.thread_sandbox') WHERE key=?1"
+    } else {
+        "DELETE FROM meta WHERE key=?1"
+    };
+    tx.execute(sql, [SESSION_SERVE_PROXY_META_KEY])
+        .map_err(io::Error::other)?;
+    discard_proxy_delivery(tx)
 }
 
 pub(in crate::ai) fn write_session_serve_proxy_sqlite(
@@ -296,17 +297,22 @@ pub(in crate::ai) fn write_session_serve_proxy_sqlite(
         .transpose()
         .map_err(io::Error::other)?;
     with_session_state_lock(path, || {
-        let conn = open_history_db(path)?;
+        let mut conn = open_history_db(path)?;
         init_history_schema(&conn)?;
-        let Some(value) = value else {
-            return delete_serve_proxy(&conn);
-        };
-        conn.execute(
-            "INSERT OR REPLACE INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
-            rusqlite::params![SESSION_SERVE_PROXY_META_KEY, value],
-        )
-        .map(|_| ())
-        .map_err(io::Error::other)
+        let tx = conn.transaction().map_err(io::Error::other)?;
+        if let Some(value) = value {
+            if proxy.is_some_and(|proxy| proxy.thread_id.is_none()) {
+                discard_proxy_delivery(&tx)?;
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value, created_at) VALUES (?1, ?2, unixepoch())",
+                rusqlite::params![SESSION_SERVE_PROXY_META_KEY, value],
+            )
+            .map_err(io::Error::other)?;
+        } else {
+            invalidate_serve_proxy_thread(&tx, false)?;
+        }
+        tx.commit().map_err(io::Error::other)
     })
 }
 
@@ -673,7 +679,7 @@ pub(in crate::ai) fn write_session_serve_config_sqlite(
         if read_serve_proxy(&tx)?
             .is_some_and(|proxy| proxy.target.backend(subagent_backend).is_none())
         {
-            delete_serve_proxy(&tx)?;
+            invalidate_serve_proxy_thread(&tx, false)?;
         }
         touch_session_activity(&tx)?;
         tx.commit().map_err(|e| io::Error::other(e.to_string()))

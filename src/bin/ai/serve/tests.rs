@@ -5,7 +5,7 @@ use super::*;
 #[cfg(unix)]
 use super::pump_live_fifo;
 use super::{MAX_TURN_ERROR_CHARS, truncate_turn_error};
-use super::{MAX_TURN_IMAGES, clean_sse_line, stage_turn_images};
+use super::{MAX_TURN_IMAGES, clean_sse_line};
 use super::{ServeFrameDecoder, ServeImageUpload, ServeLiveEvent, setup_live_fifo};
 use super::{TurnReq, turn_overrides, turn_term_cols};
 use std::sync::Arc;
@@ -1174,6 +1174,7 @@ async fn file_route_serves_images_and_guards_access() {
             axum::extract::Path("s1".to_string()),
             axum::extract::Query(super::FileQuery {
                 path: path.to_string(),
+                asset: false,
             }),
         )
         .await
@@ -1287,6 +1288,7 @@ async fn file_route_serves_images_and_guards_access() {
         axum::extract::Path("bad id".to_string()),
         axum::extract::Query(super::FileQuery {
             path: chart_name.clone(),
+            asset: false,
         }),
     )
     .await
@@ -2118,6 +2120,32 @@ async fn adopted_turn_rejects_new_sse_and_preserves_stop_target() {
     assert_eq!(reply.status(), StatusCode::CONFLICT);
     assert_eq!(state.active_turns.lock().unwrap().get(id), Some(&pid));
     assert_eq!(super::turn::load_active_turns(&path).get(id), Some(&pid));
+
+    let cd = |command| {
+        super::post_session_cd(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path(id.into()),
+            Json(super::CdCommandRequest { command }),
+        )
+    };
+    assert_eq!(
+        cd(format!("/cd {}", root.display())).await.status(),
+        StatusCode::CONFLICT,
+    );
+    assert_eq!(cd("/pwd".to_owned()).await.status(), StatusCode::OK);
+    let req = serde_json::from_value(serde_json::json!({
+        "subagents": { "action": "reset" }
+    }))
+    .unwrap();
+    let change_backend = super::set_session_config(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(id.into()),
+        Json(req),
+    )
+    .await;
+    assert_eq!(change_backend.into_response().status(), StatusCode::CONFLICT);
 
     let reply = super::post_interrupt(State(state), HeaderMap::new(), Path(id.into()))
         .await
@@ -3445,9 +3473,271 @@ async fn serve_proxy_pwd_responds_while_the_session_lock_is_held() {
 }
 
 #[tokio::test]
+async fn serve_proxy_steer_status_and_replay_follow_the_canonical_commit() {
+    use crate::ai::history::{
+        ProxyDeliveryAttempt, ProxyReplyMetadata, append_proxy_input, append_proxy_reply,
+        begin_proxy_delivery_attempt, commit_proxy_steer, proxy_side_note_delivery_message,
+    };
+    use axum::{body::to_bytes, extract::{Path, State}, http::HeaderMap, response::IntoResponse};
+    use serde_json::{Value, json};
+
+    let state = lifecycle_test_state();
+    let id = "proxy-steer-status";
+    let store = super::SessionStore::new(&state.history_file);
+    let path = store.session_history_file(id);
+    let mut replay = super::history::ServeTurnMetadata::new(store.clone(), id.into());
+    let queue = || async {
+        let response = super::get_side_notes(State(state.clone()), HeaderMap::new(), Path(id.into()))
+            .await.into_response();
+        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+    };
+    let input_id = append_proxy_input(&path, "Start".into(), &[]).unwrap();
+    for text in ["Identical", "Identical"] {
+        super::push_web_side_note(&path, text).unwrap();
+    }
+    let initial = queue().await;
+    let delivery_id = initial["notes"][0]["delivery_id"].as_str().unwrap().to_owned();
+    let attempt = ProxyDeliveryAttempt {
+        backend: "codex".into(),
+        thread_id: "fixture-thread".into(),
+        turn_id: Some("fixture-turn".into()),
+        delivery_id,
+        submission_id: None,
+    };
+    begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+    let pending = queue().await;
+    assert_eq!(pending["notes"][0]["delivery_unconfirmed"], true);
+    assert!(pending["notes"][1]["delivery_unconfirmed"].is_null());
+
+    let activity = ["[codex] command: fixture".to_owned()];
+    let note_id = commit_proxy_steer(
+        &path, &attempt, Some(("🧭".into(), ProxyReplyMetadata {
+            activity: &activity,
+            activity_offsets: Some(&[2]),
+            input_message_id: Some(input_id),
+        })),
+        &proxy_side_note_delivery_message("Identical".into(), "user", &attempt.delivery_id),
+    ).unwrap();
+    let pending = queue().await;
+    assert_eq!(pending["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["notes"][0]["delivery_id"], initial["notes"][1]["delivery_id"]);
+    let committed = replay.proxy_transcript_events(Some(note_id));
+    assert_eq!(committed.iter().map(|event| event.kind.as_str()).collect::<Vec<_>>(),
+        ["replace", "proxy_side_note"]);
+    let first = serde_json::from_str::<Value>(&committed[0].data).unwrap();
+    assert_eq!(first["proxy_activity_offsets"], json!([2]));
+    assert_eq!(first["proxy_input_message_id"], input_id);
+
+    append_proxy_reply(&path, None, "After steer".into(), ProxyReplyMetadata {
+        input_message_id: Some(note_id), ..Default::default()
+    }).unwrap();
+    let tail = replay.proxy_transcript_events(None);
+    assert_eq!(tail.len(), 1);
+    let after = serde_json::from_str::<Value>(&tail[0].data).unwrap();
+    assert_eq!(after["proxy_input_message_id"], note_id);
+    assert_eq!(after["text"], "After steer");
+    assert!(replay.proxy_transcript_events(None).is_empty());
+}
+
+#[test]
+fn history_proxy_command_only_recovery_sends_the_empty_original_replace() {
+    use crate::ai::history::{
+        ProxyDeliveryAttempt, ProxyReplyMetadata, append_proxy_input, append_proxy_reply,
+        begin_proxy_delivery_attempt, commit_proxy_steer, proxy_side_note_delivery_message,
+    };
+    use serde_json::{Value, json};
+
+    let state = lifecycle_test_state();
+    let id = "proxy-command-only";
+    let store = super::SessionStore::new(&state.history_file);
+    let path = store.session_history_file(id);
+    let mut replay = super::history::ServeTurnMetadata::new(store, id.into());
+    let input_id = append_proxy_input(&path, "Start".into(), &[]).unwrap();
+    let attempt = ProxyDeliveryAttempt {
+        backend: "codex".into(),
+        thread_id: "thread".into(),
+        turn_id: Some("turn".into()),
+        delivery_id: "command-only".into(),
+        submission_id: None,
+    };
+    begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+    let note = proxy_side_note_delivery_message("Note".into(), "user", &attempt.delivery_id);
+    let note_id = commit_proxy_steer(
+        &path,
+        &attempt,
+        Some((
+            String::new(),
+            ProxyReplyMetadata {
+                input_message_id: Some(input_id),
+                ..Default::default()
+            },
+        )),
+        &note,
+    )
+    .unwrap();
+    let activity = ["[codex] command: printf after".to_owned()];
+    append_proxy_reply(
+        &path,
+        None,
+        String::new(),
+        ProxyReplyMetadata {
+            activity: &activity,
+            activity_offsets: Some(&[0]),
+            input_message_id: Some(note_id),
+        },
+    )
+    .unwrap();
+
+    let committed = replay.proxy_transcript_events(Some(note_id));
+    assert_eq!(
+        committed
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["replace", "proxy_side_note"]
+    );
+    let payload = |event: &super::ServeSse| serde_json::from_str::<Value>(&event.data).unwrap();
+    let original = payload(&committed[0]);
+    assert_eq!(original["proxy_input_message_id"], input_id);
+    assert_eq!(original["text"], "");
+    assert!(original["proxy_activity"].is_null());
+    assert_eq!(payload(&committed[1])["message_id"], note_id);
+
+    let tail = replay.proxy_transcript_events(None);
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].kind, "replace");
+    let following = payload(&tail[0]);
+    assert_eq!(following["proxy_input_message_id"], note_id);
+    assert_eq!(following["text"], "");
+    assert_eq!(following["proxy_activity"], json!(activity));
+    assert_eq!(following["proxy_activity_offsets"], json!([0]));
+    assert!(replay.proxy_transcript_events(None).is_empty());
+}
+
+#[test]
+fn history_proxy_summary_recovery_replays_the_updated_prefix_and_note_before_the_new_input() {
+    use crate::ai::history::{
+        ProxyDeliveryAttempt, ProxyReplyMetadata, append_proxy_input, append_proxy_reply,
+        begin_proxy_delivery_attempt, proxy_side_note_delivery_message, read_proxy_delivery_reply,
+        save_proxy_delivery_reply, settle_proxy_delivery_reply,
+    };
+    use serde_json::{Value, json};
+
+    let state = lifecycle_test_state();
+    let id = "proxy-summary-recovery";
+    let store = super::SessionStore::new(&state.history_file);
+    let path = store.session_history_file(id);
+    let input_id = append_proxy_input(&path, "Start".into(), &[]).unwrap();
+    let attempt = ProxyDeliveryAttempt {
+        backend: "codex".into(),
+        thread_id: "thread".into(),
+        turn_id: Some("turn".into()),
+        delivery_id: "summary-recovery".into(),
+        submission_id: None,
+    };
+    begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+    let original = ProxyReplyMetadata {
+        input_message_id: Some(input_id),
+        ..Default::default()
+    };
+    save_proxy_delivery_reply(&path, &attempt, "Preview", original, json!({})).unwrap();
+    let saved = read_proxy_delivery_reply(&path).unwrap().unwrap();
+    let mut replay = super::history::ServeTurnMetadata::new(store, id.into());
+    assert!(replay.proxy_transcript_events(None).is_empty());
+
+    let note = proxy_side_note_delivery_message("Note".into(), "user", &attempt.delivery_id);
+    let activity = ["[codex] command: printf after".to_owned()];
+    let note_id = settle_proxy_delivery_reply(
+        &path,
+        &attempt,
+        saved.prefix_message_id,
+        "Preview\n\nBefore admission",
+        original,
+        Some(&note),
+        Some((
+            "After steer 🚀",
+            ProxyReplyMetadata {
+                activity: &activity,
+                activity_offsets: Some(&[14]),
+                input_message_id: None,
+            },
+        )),
+    )
+    .unwrap()
+    .unwrap();
+    let current_id = append_proxy_input(&path, "Continue".into(), &[]).unwrap();
+    append_proxy_reply(
+        &path,
+        None,
+        "Current reply".into(),
+        ProxyReplyMetadata {
+            input_message_id: Some(current_id),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let recovered = replay.proxy_transcript_events(Some(note_id));
+    assert_eq!(
+        recovered
+            .iter()
+            .map(|event| event.kind.as_str())
+            .collect::<Vec<_>>(),
+        ["replace", "proxy_side_note", "replace"]
+    );
+    let payload = |event: &super::ServeSse| serde_json::from_str::<Value>(&event.data).unwrap();
+    let first = payload(&recovered[0]);
+    assert_eq!(first["message_id"], saved.prefix_message_id);
+    assert_eq!(first["proxy_input_message_id"], input_id);
+    assert_eq!(first["text"], "Preview\n\nBefore admission");
+    assert_eq!(first["proxy_before_input"], true);
+    assert_eq!(payload(&recovered[1])["message_id"], note_id);
+    assert_eq!(payload(&recovered[1])["proxy_before_input"], true);
+    let following = payload(&recovered[2]);
+    assert_eq!(following["proxy_input_message_id"], note_id);
+    assert_eq!(following["text"], "After steer 🚀");
+    assert_eq!(following["proxy_activity_offsets"], json!([14]));
+    assert_eq!(following["proxy_before_input"], true);
+    let live = replay.proxy_transcript_events(None);
+    assert_eq!(live.len(), 1);
+    assert_eq!(payload(&live[0])["proxy_input_message_id"], current_id);
+    assert!(payload(&live[0])["proxy_before_input"].is_null());
+    assert!(replay.proxy_transcript_events(None).is_empty());
+}
+
+#[test]
+fn serve_proxy_replay_marks_notes_recovered_before_the_current_prompt() {
+    use crate::ai::history::{append_history_messages, append_proxy_input, proxy_side_note_message};
+
+    let state = lifecycle_test_state();
+    let id = "proxy-recovered-note";
+    let store = super::SessionStore::new(&state.history_file);
+    let path = store.session_history_file(id);
+    append_proxy_input(&path, "Earlier prompt".into(), &[]).unwrap();
+    let mut replay = super::history::ServeTurnMetadata::new(store, id.into());
+    append_history_messages(&path, &[proxy_side_note_message("Recovered note".into(), "user")]).unwrap();
+    let recovered = replay.proxy_transcript_events(None);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].kind, "proxy_side_note");
+    let payload: serde_json::Value = serde_json::from_str(&recovered[0].data).unwrap();
+    assert_eq!(payload["proxy_before_input"], true);
+    assert!(payload["user_message"].is_null());
+
+    let input_id = append_proxy_input(&path, "Current prompt".into(), &[]).unwrap();
+    append_history_messages(&path, &[proxy_side_note_message("Current note".into(), "user")]).unwrap();
+    let current = replay.proxy_transcript_events(None);
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].kind, "proxy_side_note");
+    let payload: serde_json::Value = serde_json::from_str(&current[0].data).unwrap();
+    assert!(payload["proxy_before_input"].is_null());
+    assert_eq!(payload["user_message"]["message_id"], input_id);
+}
+
+#[tokio::test]
 async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_native_context() {
     use crate::ai::history::{
-        append_proxy_input, append_proxy_reply, build_context_history, proxy_side_note_message,
+        ProxyReplyMetadata, append_proxy_input, append_proxy_reply, build_context_history,
+        proxy_side_note_message,
     };
     use axum::{
         body::to_bytes,
@@ -3466,7 +3756,7 @@ async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_n
     assert!(metadata.proxy_transcript_events(None).is_empty());
     assert!(metadata.proxy_done_event().is_none());
     let prompt = "  raw @skills:review\nfollow-up  ";
-    let reply = "First paragraph.\n\nSecond paragraph.";
+    let reply = "🧭 First paragraph.\n\nSecond paragraph.";
     let note = "Follow-up @skills:raw\n检查第二段";
     let note_reply = "Side-note reply.";
     let activity = [
@@ -3474,13 +3764,29 @@ async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_n
         "[traecli] Failed — tool sample".to_owned(),
     ];
     let note_activity = ["[traecli] tool follow_up".to_owned()];
-    let input_id = append_proxy_input(&session_file, prompt.into()).unwrap();
-    append_proxy_reply(&session_file, None, reply.into(), &activity).unwrap();
+    let offsets = [0, 19];
+    let note_offsets = [10];
+    let input_id = append_proxy_input(&session_file, prompt.into(), &[]).unwrap();
+    append_proxy_reply(
+        &session_file,
+        None,
+        reply.into(),
+        ProxyReplyMetadata {
+            activity: &activity,
+            activity_offsets: Some(&offsets),
+            input_message_id: Some(input_id),
+        },
+    )
+    .unwrap();
     append_proxy_reply(
         &session_file,
         Some(proxy_side_note_message(note.into(), "user")),
         note_reply.into(),
-        &note_activity,
+        ProxyReplyMetadata {
+            activity: &note_activity,
+            activity_offsets: Some(&note_offsets),
+            input_message_id: None,
+        },
     )
     .unwrap();
 
@@ -3497,12 +3803,20 @@ async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_n
     assert_eq!(payload(&recovered[0])["text"], reply);
     assert_eq!(payload(&recovered[0])["proxy_input_message_id"], input_id);
     assert_eq!(
+        payload(&recovered[0])["proxy_activity_offsets"],
+        serde_json::json!(offsets)
+    );
+    assert_eq!(
         payload(&recovered[0])["proxy_activity"],
         serde_json::json!(activity)
     );
     assert_eq!(payload(&recovered[1])["content"], note);
     assert_eq!(payload(&recovered[1])["proxy_side_note_from"], "user");
     assert_eq!(payload(&recovered[2])["text"], note_reply);
+    assert_eq!(
+        payload(&recovered[2])["proxy_activity_offsets"],
+        serde_json::json!(note_offsets)
+    );
     assert_eq!(
         payload(&recovered[2])["proxy_activity"],
         serde_json::json!(note_activity)
@@ -3571,12 +3885,22 @@ async fn serve_proxy_transcript_replays_with_and_without_fifo_and_stays_out_of_n
         assert_eq!(transcript[1]["role"], "assistant");
         assert_eq!(transcript[1]["content"], reply);
         assert_eq!(transcript[1]["proxy_activity"], serde_json::json!(activity));
+        assert_eq!(
+            transcript[1]["proxy_activity_offsets"],
+            serde_json::json!(offsets)
+        );
+        assert_eq!(transcript[1]["proxy_input_message_id"], input_id);
         assert!(transcript[1]["reasoning_content"].is_null());
         assert_eq!(transcript[2]["content"], note);
         assert_eq!(transcript[2]["proxy_side_note_from"], "user");
         assert_eq!(transcript[2]["message_id"], note_id);
         assert!(transcript[2].get("proxy_activity").is_none());
         assert_eq!(transcript[3]["message_id"], completion["message_id"]);
+        assert_eq!(transcript[3]["proxy_input_message_id"], note_id);
+        assert_eq!(
+            transcript[3]["proxy_activity_offsets"],
+            serde_json::json!(note_offsets)
+        );
         assert_eq!(
             transcript[3]["proxy_activity"],
             serde_json::json!(note_activity)
@@ -3619,13 +3943,19 @@ fn serve_proxy_side_note_started_is_forwarded_without_a_transcript_row() {
 
 #[test]
 fn serve_proxy_activity_frames_preserve_ownership_in_sse_and_replay() {
-    let payload = serde_json::json!({
+    let activity = serde_json::json!({
         "text": "[traecli] tool read", "proxy_input_message_id": 17, "proxy_activity_index": 2,
     });
-    let frames = ServeFrameDecoder::default().push(&test_frame(
+    let prose = "🧭\nNext paragraph";
+    let mut bytes = test_frame(
+        background::ServeLiveKind::ProxyDelta,
+        format!("17\n{prose}").as_bytes(),
+    );
+    bytes.extend(test_frame(
         background::ServeLiveKind::ProxyActivity,
-        payload.to_string().as_bytes(),
+        activity.to_string().as_bytes(),
     ));
+    let frames = ServeFrameDecoder::default().push(&bytes);
     let (client, mut sse) = mpsc::channel(8);
     let log = Arc::new(SessionEventLog::default());
     let sink = TurnEventSink::new(Arc::clone(&log), client);
@@ -3640,18 +3970,30 @@ fn serve_proxy_activity_frames_preserve_ownership_in_sse_and_replay() {
             None,
         );
     }
-    let event = sse.try_recv().unwrap().unwrap();
-    assert_eq!(event.kind, "command_output");
-    assert_eq!(
-        serde_json::from_str::<serde_json::Value>(&event.data).unwrap(),
-        payload
-    );
-    assert_eq!(log.since(0).0[0].data, event.data);
+    let replay = log.since(0).0;
+    for (index, (kind, payload)) in [
+        (
+            "delta",
+            serde_json::json!({"delta": prose, "proxy_input_message_id": 17}),
+        ),
+        ("command_output", activity),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let event = sse.try_recv().unwrap().unwrap();
+        assert_eq!(event.kind, kind);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&event.data).unwrap(),
+            payload
+        );
+        assert_eq!(replay[index].data, event.data);
+    }
 }
 
 #[test]
 fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
-    use crate::ai::history::{append_proxy_input, append_proxy_reply};
+    use crate::ai::history::{ProxyReplyMetadata, append_proxy_input, append_proxy_reply};
 
     let state = lifecycle_test_state();
     let store = SessionStore::new(&state.history_file);
@@ -3670,8 +4012,19 @@ fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
         seed_rewind_session(&state, id, &["user", "assistant"]);
         let path = store.session_history_file(id);
         let mut metadata = super::history::ServeTurnMetadata::new(store.clone(), id.into());
-        let input_id = append_proxy_input(&path, "question".into()).unwrap();
-        append_proxy_reply(&path, None, text.clone(), &activity).unwrap();
+        let input_id = append_proxy_input(&path, "question".into(), &[]).unwrap();
+        let offsets = vec![text.len(); activity.len()];
+        append_proxy_reply(
+            &path,
+            None,
+            text.clone(),
+            ProxyReplyMetadata {
+                activity: &activity,
+                activity_offsets: Some(&offsets),
+                input_message_id: Some(input_id),
+            },
+        )
+        .unwrap();
         let events = metadata.proxy_transcript_events(None);
         assert_eq!(events.len(), 1);
         let event = &events[0];
@@ -3680,6 +4033,7 @@ fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
         assert_eq!(payload["proxy_input_message_id"], input_id);
         assert_eq!(payload["proxy_activity_in_history"], true);
         assert!(payload.get("proxy_activity").is_none());
+        assert!(payload.get("proxy_activity_offsets").is_none());
         let done = metadata.proxy_done_event().unwrap();
         let log = SessionEventLog::default();
         log.publish(&event.kind, &event.data);
@@ -3691,10 +4045,9 @@ fn serve_proxy_large_activity_keeps_the_commit_with_done_in_replay() {
                 .collect::<Vec<_>>(),
             ["replace", "done"]
         );
-        assert_eq!(
-            store.read_stored_messages(id, input_id).unwrap()[0].proxy_activity,
-            activity
-        );
+        let rows = store.read_stored_messages(id, input_id).unwrap();
+        assert_eq!(rows[0].proxy_activity, activity);
+        assert_eq!(rows[0].proxy_activity_offsets, Some(offsets));
     }
     std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
 }
@@ -4873,11 +5226,7 @@ fn merge_session_config_fills_absent_fields_only() {
     };
     let mut overrides = super::TurnOverrides {
         model: Some("explicit".to_string()),
-        agent: None,
-        reasoning_effort: None,
-        skills: Vec::new(),
-        native_skill_prefix: false,
-        add_dirs: Vec::new(),
+        ..Default::default()
     };
     super::merge_session_config(&mut overrides, &stored);
     assert_eq!(
@@ -4905,9 +5254,7 @@ fn turn_args_keep_options_before_terminator_and_prompt_verbatim() {
         model: Some("explicit".to_string()),
         agent: Some("sharp".to_string()),
         reasoning_effort: Some("high".to_string()),
-        skills: Vec::new(),
-        native_skill_prefix: false,
-        add_dirs: Vec::new(),
+        ..Default::default()
     };
     let mut cmd = std::process::Command::new("a");
     super::push_turn_args(&mut cmd, "s1", prompt, &overrides);
@@ -4958,8 +5305,9 @@ fn seed_rewind_session(state: &super::ServeState, id: &str, roles: &[&str]) {
 #[tokio::test]
 async fn serve_proxy_rewind_invalidates_only_a_thread_with_removed_proxy_messages() {
     use crate::ai::history::{
-        SessionProxyTarget, SessionServeProxy, append_history_messages, append_proxy_reply,
-        proxy_transcript_message,
+        ProxyDeliveryAttempt, ProxyReplyMetadata, SessionProxyTarget, SessionServeProxy,
+        append_proxy_input, begin_proxy_delivery_attempt, read_proxy_delivery_attempt,
+        read_proxy_delivery_reply, save_proxy_delivery_reply,
     };
 
     let state = lifecycle_test_state();
@@ -4967,13 +5315,30 @@ async fn serve_proxy_rewind_invalidates_only_a_thread_with_removed_proxy_message
     seed_rewind_session(&state, id, &["user", "assistant"]);
     let store = SessionStore::new(&state.history_file);
     let path = store.session_history_file(id);
-    append_history_messages(
+    let input = append_proxy_input(&path, "relay this".into(), &[]).unwrap();
+    push_web_side_note(&path, "Queued across rewind").unwrap();
+    let note = list_pending_web_side_notes(&path).unwrap().pop().unwrap();
+    let attempt = ProxyDeliveryAttempt {
+        backend: "traecli".into(),
+        thread_id: "external-thread".into(),
+        turn_id: Some("old-turn".into()),
+        delivery_id: note.delivery_id.unwrap(),
+        submission_id: None,
+    };
+    begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+    let activity = ["[traecli] command started".to_owned()];
+    save_proxy_delivery_reply(
         &path,
-        &[proxy_transcript_message("user", "relay this".into())],
+        &attempt,
+        "relayed answer",
+        ProxyReplyMetadata {
+            activity: &activity,
+            input_message_id: Some(input),
+            ..Default::default()
+        },
+        serde_json::Value::Null,
     )
     .unwrap();
-    let activity = ["[traecli] command started".to_owned()];
-    append_proxy_reply(&path, None, "relayed answer".into(), &activity).unwrap();
     seed_rewind_session(&state, id, &["user", "assistant"]);
     let mut proxy = SessionServeProxy {
         session_id: id.into(),
@@ -5012,6 +5377,11 @@ async fn serve_proxy_rewind_invalidates_only_a_thread_with_removed_proxy_message
         store.read_session_serve_proxy(id).unwrap().as_ref(),
         Some(&proxy)
     );
+    assert_eq!(
+        read_proxy_delivery_attempt(&path).unwrap().as_ref(),
+        Some(&attempt)
+    );
+    assert!(read_proxy_delivery_reply(&path).unwrap().is_some());
     assert_eq!(rewind(2).await.into_response().status(), StatusCode::OK);
     proxy.thread_id = None;
     proxy.thread_sandbox = None;
@@ -5022,6 +5392,14 @@ async fn serve_proxy_rewind_invalidates_only_a_thread_with_removed_proxy_message
     let rows = store.read_stored_messages(id, 0).unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.proxy_activity.is_empty()));
+    assert!(read_proxy_delivery_attempt(&path).unwrap().is_none());
+    assert!(read_proxy_delivery_reply(&path).unwrap().is_none());
+    let notes = list_pending_web_side_notes(&path).unwrap();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(
+        notes[0].delivery_id.as_deref(),
+        Some(attempt.delivery_id.as_str())
+    );
     std::fs::remove_dir_all(state.history_file.parent().unwrap()).unwrap();
 }
 
@@ -5886,6 +6264,46 @@ async fn history_tail_limit_matches_full_read_tail_and_total() {
 }
 
 #[tokio::test]
+async fn history_tail_transcript_includes_only_the_latest_off_window_prompt() {
+    use axum::http::StatusCode;
+
+    let state = lifecycle_test_state();
+    let id = "transcript-tail";
+    seed_history_view_session(&state, id);
+    let store = SessionStore::new(&state.history_file);
+    let conn = rusqlite::Connection::open(store.session_history_file(id)).unwrap();
+    conn.execute("DELETE FROM messages WHERE id IN (3, 10)", [])
+        .unwrap();
+    drop(conn);
+
+    let (_, _, body) = history_view_response(&state, id, history_view_query(None, None, None)).await;
+    let full: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(full.len(), 8);
+    let mut prompt = full[3].clone();
+    assert_eq!(prompt["message_id"], 5, "the database IDs have a hole");
+    assert_eq!(prompt["content"][0]["text"], "q2");
+    assert_eq!(prompt["content"][1]["type"], "image_url");
+    assert!(!prompt["content"].to_string().contains("U0VDUkVU"));
+    prompt["canonical_index"] = serde_json::json!(3);
+
+    for limit in [0, 2, 4, 5, 8] {
+        let mut query = history_view_query(Some(limit), None, None);
+        query.meta = Some("transcript".to_string());
+        let (status, total, body) = history_view_response(&state, id, query).await;
+        assert_eq!(status, StatusCode::OK, "limit {limit}");
+        assert_eq!(total.as_deref(), Some("8"), "limit {limit}");
+        let mut expected = full[full.len() - limit..].to_vec();
+        if limit == 2 || limit == 4 {
+            // The committed side note is also a user row, but does not own the turn.
+            expected.insert(0, prompt.clone());
+        }
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(rows, expected, "limit {limit}");
+    }
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[tokio::test]
 async fn history_role_count_window_matches_legacy_projection() {
     use crate::ai::history::StoredMessage;
     use axum::http::StatusCode;
@@ -6078,6 +6496,8 @@ fn live_done_timestamps_match_persisted_final_answer_and_replay() {
         message_id: 9,
         created_at: None,
         proxy_activity: Vec::new(),
+        proxy_activity_offsets: None,
+        proxy_input_message_id: None,
     };
     assert!(
         super::history::serve_stored_history_message(&missing)
@@ -6090,6 +6510,68 @@ fn live_done_timestamps_match_persisted_final_answer_and_replay() {
             .get("created_at")
             .is_none()
     );
+    let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
+}
+
+#[test]
+fn input_committed_frame_confirms_the_persisted_prompt_before_model_output() {
+    use crate::ai::background::ServeLiveKind;
+
+    let state = lifecycle_test_state();
+    let id = "input-committed-live";
+    seed_rewind_session(&state, id, &["user", "assistant"]);
+    let store = SessionStore::new(&state.history_file);
+    let mut metadata = super::history::ServeTurnMetadata::new(store.clone(), id.into());
+    let message = |role: &str, text: &str| crate::ai::history::Message {
+        role: role.into(),
+        content: serde_json::json!(text),
+        tool_calls: None,
+        tool_call_id: None,
+        reasoning_content: None,
+    };
+    crate::ai::history::append_history_messages(
+        &store.session_history_file(id),
+        &[message("user", "persisted prompt")],
+    )
+    .unwrap();
+
+    let log = state.events.begin(id);
+    let (client, mut live) = mpsc::channel(8);
+    let tx = TurnEventSink::new(Arc::clone(&log), client);
+    let wire = test_frame(ServeLiveKind::InputCommitted, b"");
+    let mut decoder = ServeFrameDecoder::default();
+    let events = decoder.push(&wire);
+    assert_eq!(events, [ServeLiveEvent::InputCommitted]);
+    for event in events {
+        forward_live_event(
+            event,
+            &AtomicBool::new(false),
+            &tx,
+            &TurnSendTiming::default(),
+            std::time::Instant::now(),
+            None,
+            Some(&mut metadata),
+        );
+    }
+    let event = live.try_recv().unwrap().unwrap();
+    assert_eq!(event.kind, "input_committed");
+    let payload: serde_json::Value = serde_json::from_str(&event.data).unwrap();
+    assert_eq!(payload["user_message"]["message_id"], 3);
+    assert_eq!(log.user_message_id(), Some(3));
+
+    forward_live_event(
+        ServeLiveEvent::ThinkingStart,
+        &AtomicBool::new(false),
+        &tx,
+        &TurnSendTiming::default(),
+        std::time::Instant::now(),
+        None,
+        Some(&mut metadata),
+    );
+    let thinking = live.try_recv().unwrap().unwrap();
+    assert_eq!(thinking.kind, "thinking_start");
+    assert!(thinking.data.is_empty(), "the identity is reported once");
+
     let _ = std::fs::remove_dir_all(state.history_file.parent().unwrap());
 }
 
@@ -7250,7 +7732,11 @@ fn turn_skills_prefix_splices_inline_references() {
 #[test]
 fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
     use crate::ai::driver::turn_runtime::SessionTitleSeed;
-    use crate::ai::history::{SessionProxyTarget, SessionServeProxy};
+    use crate::ai::history::{
+        ProxyDeliveryAttempt, ProxyReplyMetadata, SessionProxyTarget, SessionServeProxy,
+        append_proxy_input, begin_proxy_delivery_attempt, read_proxy_delivery_attempt,
+        read_proxy_delivery_reply, save_proxy_delivery_reply,
+    };
 
     let state = lifecycle_test_state();
     let root = state.history_file.parent().unwrap();
@@ -7279,6 +7765,46 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
     store.write_session_serve_config(id, &config).unwrap();
     store.write_session_serve_proxy(id, Some(&proxy)).unwrap();
     assert_eq!(store.read_session_serve_proxy(id).unwrap().as_ref(), Some(&proxy));
+    let path = store.session_history_file(id);
+    let input = append_proxy_input(&path, "Existing proxy input".into(), &[]).unwrap();
+    push_web_side_note(&path, "Still queued after mode changes").unwrap();
+    let notes = list_pending_web_side_notes(&path).unwrap();
+    let attempt = ProxyDeliveryAttempt {
+        backend: "traecli".into(),
+        thread_id: "thread-id".into(),
+        turn_id: Some("old-turn".into()),
+        delivery_id: notes[0].delivery_id.clone().unwrap(),
+        submission_id: None,
+    };
+    let save_attempt = || {
+        begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+        save_proxy_delivery_reply(
+            &path,
+            &attempt,
+            "Confirmed prefix",
+            ProxyReplyMetadata {
+                input_message_id: Some(input),
+                ..Default::default()
+            },
+            serde_json::Value::Null,
+        )
+        .unwrap();
+    };
+    let assert_released = || {
+        assert!(read_proxy_delivery_attempt(&path).unwrap().is_none());
+        assert!(read_proxy_delivery_reply(&path).unwrap().is_none());
+        let pending = list_pending_web_side_notes(&path).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(
+            pending[0].delivery_id.as_deref(),
+            Some(attempt.delivery_id.as_str())
+        );
+        assert_eq!(
+            store.read_all_messages(id).unwrap().last().unwrap().content,
+            "Confirmed prefix"
+        );
+    };
+    save_attempt();
 
     let mut overrides = TurnOverrides {
         skills: vec!["code-review".to_owned()],
@@ -7325,6 +7851,7 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
 
     store.write_session_serve_config(id, &Default::default()).unwrap();
     assert!(store.read_session_serve_proxy(id).unwrap().is_none());
+    assert_released();
 
     let explicit = SessionServeProxy {
         target: SessionProxyTarget::Global {
@@ -7334,6 +7861,7 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
         ..proxy
     };
     store.write_session_serve_proxy(id, Some(&explicit)).unwrap();
+    save_attempt();
     let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
     assert!(context.proxy_active);
     store.write_session_serve_config(id, &super::SessionServeConfig {
@@ -7344,6 +7872,10 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
     assert_eq!(
         store.read_session_serve_proxy(id).unwrap().as_ref(),
         Some(&explicit)
+    );
+    assert_eq!(
+        read_proxy_delivery_attempt(&path).unwrap().as_ref(),
+        Some(&attempt)
     );
     let context =
         super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
@@ -7363,7 +7895,9 @@ fn serve_proxy_state_controls_raw_prompt_and_clears_on_backend_or_cwd_change() {
             .is_empty()
     );
     assert!(store.read_session_serve_proxy(id).unwrap().is_none());
-    let context = super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
+    assert_released();
+    let context =
+        super::write_roots::prepare_turn_write_context(&state, id, &mut overrides).unwrap();
     assert!(!context.proxy_active);
     assert_eq!(
         super::prepare_child_prompt(
@@ -7415,6 +7949,97 @@ fn upload(name: &str, bytes: &[u8]) -> ServeImageUpload {
         filename: name.to_string(),
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
     }
+}
+
+#[test]
+fn serve_proxy_uploads_bind_each_request_to_its_own_image_bytes() {
+    let dir = std::env::temp_dir().join(format!("a-serve proxy image-{}", Uuid::new_v4()));
+    let prompt = "  Check [[image:shot.png]] then [[image:shot.png]]  \n";
+    let prepare = |first: &[u8], second: &[u8]| {
+        let mut overrides = TurnOverrides::default();
+        let images =
+            decode_turn_images(&[upload(" shot.png ", first), upload("shot.png", second)]).unwrap();
+        super::prepare_child_images(&dir, images, &mut overrides, true).unwrap();
+        let mut child = std::process::Command::new("a");
+        super::push_turn_args(&mut child, "s1", prompt, &overrides);
+        assert_eq!(child.get_args().last().unwrap(), prompt);
+        let (_, encoded) = child
+            .get_envs()
+            .find(|(key, _)| *key == background::SERVE_PROXY_IMAGES_ENV)
+            .unwrap();
+        serde_json::from_str::<Vec<(String, PathBuf)>>(encoded.unwrap().to_str().unwrap()).unwrap()
+    };
+    let first = prepare(b"first", b"second");
+    let second = prepare(b"third", b"fourth");
+    let paths: std::collections::HashSet<_> =
+        first.iter().chain(&second).map(|(_, path)| path).collect();
+    assert_eq!(paths.len(), 4);
+    for ((name, path), bytes) in
+        first
+            .iter()
+            .chain(&second)
+            .zip([b"first".as_slice(), b"second", b"third", b"fourth"])
+    {
+        assert_eq!(name, "shot.png");
+        assert!(path.is_absolute() && path.starts_with(dir.join("attachments")));
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn proxy_upload_history_reloads_the_capture_even_with_workspace_shadows() {
+    use crate::ai::history::{ProxyInputImage, append_proxy_input};
+
+    let state = lifecycle_test_state();
+    let id = "proxy-upload-reload";
+    let store = SessionStore::new(&state.history_file);
+    let assets = store.session_assets_dir(id);
+    let uploads = super::capture_uploaded_images(
+        &assets,
+        decode_turn_images(&[upload("shot.png", b"captured pixels")]).unwrap(),
+    ).unwrap();
+    let (name, captured) = &uploads[0];
+    let asset = captured.strip_prefix(&assets).unwrap().to_str().unwrap();
+    let prompt = "Review [[image:shot.png]]";
+    append_proxy_input(&store.session_history_file(id), prompt.to_owned(), &[
+        ProxyInputImage { name: name.clone(), asset: asset.to_owned() },
+    ]).unwrap();
+
+    let root = state.history_file.parent().unwrap();
+    let workspace = root.join("workspace");
+    let shadow = workspace.join(asset);
+    std::fs::create_dir_all(shadow.parent().unwrap()).unwrap();
+    std::fs::write(workspace.join(name), b"bare shadow").unwrap();
+    std::fs::write(&shadow, b"relative shadow").unwrap();
+    store.write_session_cwd(id, &workspace).unwrap();
+
+    let (status, _, body) =
+        history_view_response(&state, id, history_view_query(Some(1), None, None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rows[0]["content"], prompt);
+    let image = &rows[0]["proxy_input_images"][0];
+    assert_eq!(image["name"], "shot.png");
+    assert_eq!(image["asset"], asset);
+    assert!(rows[0]["reasoning_content"].is_null());
+    let response = super::get_session_file(
+        State(state.clone()),
+        HeaderMap::new(),
+        Path(id.to_owned()),
+        axum::extract::Query(super::FileQuery {
+            path: image["asset"].as_str().unwrap().to_owned(),
+            asset: true,
+        }),
+    ).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024).await.unwrap();
+    assert_eq!(&bytes[..], b"captured pixels");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn stage_turn_images(dir: &std::path::Path, images: &[ServeImageUpload]) -> Result<(), String> {
+    super::stage_turn_images(dir, &decode_turn_images(images)?)
 }
 
 #[test]
@@ -8291,6 +8916,8 @@ fn reply_reference_serve_identity_survives_missing_timestamp_and_requires_commit
         message_id: id,
         created_at: None,
         proxy_activity: Vec::new(),
+        proxy_activity_offsets: None,
+        proxy_input_message_id: None,
     };
     let messages = vec![
         message("user", "question", 7),
@@ -8328,6 +8955,8 @@ fn serve_history_strips_image_digest_blocks_from_assistant_content() {
         message_id: id,
         created_at: None,
         proxy_activity: Vec::new(),
+        proxy_activity_offsets: None,
+        proxy_input_message_id: None,
     };
     let digest = "<<<IMAGE_DIGEST>>>\nDark-theme Changes modal\n<<<END_IMAGE_DIGEST>>>";
     let answer = format!("{digest}\n\n已修好，两个问题分开处理。");
@@ -8360,6 +8989,8 @@ fn serve_history_strips_bare_context_checkpoint_blocks() {
         message_id: id,
         created_at: None,
         proxy_activity: Vec::new(),
+        proxy_activity_offsets: None,
+        proxy_input_message_id: None,
     };
     let checkpoint =
         "<context_checkpoint>\nsummary: Located the gate.\nNext: relax it.\n</context_checkpoint>";

@@ -3121,7 +3121,7 @@ fn render_turn_stream_to_with_width(
             event_data.push_str(data);
             event_has_data = true;
         };
-        if event_kind == "proxy_backend" {
+        if matches!(event_kind.as_str(), "proxy_backend" | "input_committed") {
             event_kind.clear();
             continue;
         }
@@ -6000,9 +6000,10 @@ mod tests {
     }
 
     #[test]
-    fn sse_proxy_backend_metadata_is_invisible_to_terminal_and_pipe() {
+    fn sse_input_identity_frames_are_invisible_to_terminal_and_pipe() {
         let with_metadata = concat!(
             "event: delta\ndata: {\"delta\":\"First \"}\n\n",
+            "event: input_committed\ndata: {\"user_message\":{\"message_id\":3}}\n\n",
             "event: proxy_backend\ndata: {\"backend\":\"traecli\",\"user_message\":{\"message_id\":3}}\n\n",
             "event: delta\ndata: {\"delta\":\"reply\"}\n\n",
             "event: replace\ndata: {\"text\":\"First reply\"}\n\n",

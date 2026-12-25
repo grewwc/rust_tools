@@ -317,9 +317,17 @@ pub(crate) fn publish_committed_serve_output(text: &str) {
 
 /// Publish complete backend messages as deltas, allowing the FIFO reader time
 /// to drain when a single message spans several frames.
-pub(crate) fn publish_serve_delta(text: &str) {
-    for chunk in serve_payload_chunks(text) {
-        if !write_serve_frame_inner(ServeLiveKind::Delta, chunk, true) {
+pub(crate) fn publish_serve_proxy_delta(text: &str, input_message_id: Option<i64>) {
+    let (kind, prefix) = input_message_id.map_or((ServeLiveKind::Delta, String::new()), |id| {
+        (ServeLiveKind::ProxyDelta, format!("{id}\n"))
+    });
+    for chunk in serve_payload_chunks_with_limit(text, MAX_SERVE_FRAME_BYTES - prefix.len()) {
+        let payload = if prefix.is_empty() {
+            std::borrow::Cow::Borrowed(chunk)
+        } else {
+            std::borrow::Cow::Owned(format!("{prefix}{chunk}"))
+        };
+        if !write_serve_frame_inner(kind, &payload, true) {
             break;
         }
     }
@@ -461,6 +469,7 @@ pub(crate) const SERVE_CHILD_ENV: &str = "A_SERVE_CHILD";
 pub(crate) const SERVE_SSE_CHILD_VALUE: &str = "sse";
 pub(crate) const SERVE_NATIVE_SKILL_PREFIX_ENV: &str = "A_SERVE_NATIVE_SKILL_PREFIX";
 pub(crate) const SERVE_PROXY_BACKEND_PREFIX_ENV: &str = "A_SERVE_PROXY_BACKEND_PREFIX";
+pub(crate) const SERVE_PROXY_IMAGES_ENV: &str = "A_SERVE_PROXY_IMAGES";
 
 /// Display width (in columns) of the client that renders a serve turn's
 /// output. The daemon passes the width the client reported with its turn
@@ -480,6 +489,7 @@ static SERVE_CHILD: AtomicBool = AtomicBool::new(false);
 static SERVE_SSE_CHILD: AtomicBool = AtomicBool::new(false);
 static SERVE_NATIVE_SKILL_PREFIX: AtomicBool = AtomicBool::new(false);
 static SERVE_PROXY_BACKEND_PREFIX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static SERVE_PROXY_IMAGES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Whether this process runs as a serve-spawned turn child.
 pub(crate) fn is_serve_child() -> bool {
@@ -493,6 +503,10 @@ pub(crate) fn is_serve_sse_child() -> bool {
 
 pub(crate) fn serve_prompt_has_native_skill_prefix() -> bool {
     SERVE_NATIVE_SKILL_PREFIX.load(Ordering::Relaxed)
+}
+
+pub(crate) fn serve_proxy_images() -> Option<&'static str> {
+    SERVE_PROXY_IMAGES.get().map(String::as_str)
 }
 
 /// Test-only control for the serve-child marker; production sets it once at
@@ -516,6 +530,9 @@ pub(crate) fn mark_serve_child_from_env() {
             std::env::var_os(SERVE_NATIVE_SKILL_PREFIX_ENV).is_some(),
             Ordering::Relaxed,
         );
+        if let Ok(images) = std::env::var(SERVE_PROXY_IMAGES_ENV) {
+            let _ = SERVE_PROXY_IMAGES.set(images);
+        }
         if kind == SERVE_SSE_CHILD_VALUE
             && let Ok(prefix) = std::env::var(SERVE_PROXY_BACKEND_PREFIX_ENV)
             && !prefix.is_empty()
@@ -535,6 +552,7 @@ pub(crate) fn mark_serve_child_from_env() {
         std::env::remove_var(SERVE_CHILD_ENV);
         std::env::remove_var(SERVE_NATIVE_SKILL_PREFIX_ENV);
         std::env::remove_var(SERVE_PROXY_BACKEND_PREFIX_ENV);
+        std::env::remove_var(SERVE_PROXY_IMAGES_ENV);
         std::env::remove_var(SERVE_CONFIRM_ENV);
     }
 }
@@ -728,6 +746,10 @@ pub(crate) enum ServeLiveKind {
     ProxyActivity = 29,
     /// Delivery ID of the pending proxy side note accepted by the backend.
     ProxySideNoteStarted = 30,
+    /// Assistant text prefixed by its canonical proxy input ID and a newline.
+    ProxyDelta = 31,
+    /// The turn's first real user message was committed to canonical history.
+    InputCommitted = 32,
 }
 
 #[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -1084,6 +1106,15 @@ pub(crate) fn publish_serve_proxy_backend(backend: &str) {
     }
 }
 
+/// Tell the serve daemon that the turn's first real user row is now persisted,
+/// so it can decorate the frame with the canonical `user_message` identity
+/// before the model produces its first token.
+pub(crate) fn publish_serve_input_committed() {
+    if serve_live_streaming() {
+        write_serve_frame(ServeLiveKind::InputCommitted, "");
+    }
+}
+
 fn write_serve_frame(kind: ServeLiveKind, text: &str) -> bool {
     write_serve_frame_inner(kind, text, false)
 }
@@ -1253,6 +1284,15 @@ pub(crate) fn capture_serve_frames<T>(
     let result = run();
     let frames = TEST_SERVE_FRAMES.with(|slot| slot.borrow_mut().take().unwrap_or_default());
     (result, frames)
+}
+
+#[cfg(test)]
+pub(crate) fn has_captured_serve_frame(kind: ServeLiveKind) -> bool {
+    TEST_SERVE_FRAMES.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|frames| frames.iter().any(|(captured, _)| *captured == kind))
+    })
 }
 
 /// PID recorded by a real-time `/bg` handoff, if that process is still alive.

@@ -261,7 +261,9 @@ test("CSS snapshot pins paragraph-sized math, plan/task cards and mobile and des
   // TraeCLI activity follows the responsive execution-card insets.
   // The proxy status shares the footer row and wraps beside the mode button.
   // Team backend choices wrap to fit the available width.
-  assert.equal(Buffer.byteLength(css), 124654);
+  // Group headers draw a divider when they follow another list row.
+  // Inline code uses a borderless fill.
+  assert.equal(Buffer.byteLength(css), 124683);
   assert.equal(createHash("sha256").update(css).digest("hex"),
-    "61c248b17e17b2e7e168e71f24f52910e1dacac7cd700e358e5be1ec2ba4140b");
+    "d03edc9acc608defcf98837cea20160353f01e7a36af571b7392f6256e561a88");
 });

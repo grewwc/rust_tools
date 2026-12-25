@@ -98,8 +98,12 @@ pub(in crate::ai) use sqlite::{
 };
 pub(in crate::ai) use sqlite::{
     append_proxy_input_sqlite as append_proxy_input, append_proxy_reply_sqlite as append_proxy_reply,
+    begin_proxy_delivery_attempt, clear_proxy_delivery_attempt, commit_proxy_steer, read_proxy_delivery_attempt,
+    read_proxy_delivery_reply, save_proxy_delivery_reply, settle_proxy_delivery_reply,
     read_rewind_ledger_messages_sqlite, with_rewind_user_messages_sqlite,
 };
+#[cfg(feature = "serve")]
+pub(in crate::ai) use sqlite::{read_proxy_delivery_prefix_id, read_stored_messages_by_ids_sqlite};
 
 /// Prepare an independent history file for a sub-agent. First dispatch forks
 /// the parent history on demand; resume only reuses the existing child file
@@ -357,16 +361,19 @@ pub(in crate::ai) use task_evidence::{
     record_uncollected_task_terminal_status, render_unintegrated_task_evidence_resilient,
     task_evidence_exists,
 };
+#[cfg(any(feature = "serve", test))]
+pub(in crate::ai) use types::proxy_input_images;
 #[allow(unused_imports)]
 pub(in crate::ai) use types::{
     CODE_INSPECTION_MEMORY_PREFIX, COLON, CURRENT_USER_INPUT_CLOSE, CURRENT_USER_INPUT_OPEN,
-    MAX_HISTORY_TURNS, Message, NEWLINE, SkillActivationEvent, StoredMessage, ToolExecutionOutcome,
-    attach_request_reminder, clear_runtime_message_metadata, escape_embedded_message_markers,
-    escape_projected_source_markers, has_runtime_message_metadata, is_code_inspection_memory_text,
-    is_proxy_transcript_message, is_query_memory_index_note, is_request_checkpoint_marker,
-    is_retired_change_set_metadata, is_runtime_derived_assistant_message,
-    is_runtime_synthetic_user_message, is_side_note_message, is_user_input_message,
-    last_real_user_index, prepend_request_reminder, proxy_side_note_author,
+    MAX_HISTORY_TURNS, Message, NEWLINE, ProxyDeliveryAttempt, ProxyInputImage, ProxyReplyMetadata,
+    SkillActivationEvent, StoredMessage,
+    ToolExecutionOutcome, attach_request_reminder, clear_runtime_message_metadata,
+    escape_embedded_message_markers, escape_projected_source_markers, has_runtime_message_metadata,
+    is_code_inspection_memory_text, is_proxy_transcript_message, is_query_memory_index_note,
+    is_request_checkpoint_marker, is_retired_change_set_metadata,
+    is_runtime_derived_assistant_message, is_runtime_synthetic_user_message, is_side_note_message,
+    is_user_input_message, last_real_user_index, prepend_request_reminder, proxy_side_note_author,
     proxy_side_note_delivery_message, proxy_side_note_message, proxy_transcript_message,
     redact_inline_image_data, request_error_detail, request_error_message, request_reminder,
     rewrite_request_reminder, rewrite_scheduler_notice_reminder, runtime_derived_assistant_message,
@@ -909,7 +916,8 @@ fn context_projection_fingerprint(
     // v54: history-budget compression and preservation exclude persisted reasoning replay.
     // v55: folded projections use clearer no-archive recovery wording and source-bound summary metadata.
     // v56: keep proxy transcripts out of the native context projection.
-    const PROJECTION_VERSION: u8 = 56;
+    // v57: exclude proxy inputs with captured upload bindings.
+    const PROJECTION_VERSION: u8 = 57;
     projection_policy_cache_key(
         PROJECTION_VERSION,
         history_count,

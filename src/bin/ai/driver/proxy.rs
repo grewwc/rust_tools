@@ -4,11 +4,14 @@ use std::{
     sync::atomic::Ordering,
 };
 
+use rust_tools::commonw::FastSet;
+
 use crate::ai::{
     background::{self, ServeLiveKind},
     history::{
-        SessionProxyTarget, SessionServeProxy, SessionStore, append_proxy_input,
-        append_proxy_reply, proxy_side_note_delivery_message, proxy_side_note_message_id,
+        ProxyInputImage, ProxyReplyMetadata, SessionProxyTarget, SessionServeProxy, SessionStore,
+        append_proxy_input, append_proxy_reply, proxy_side_note_delivery_message,
+        proxy_side_note_message_id, read_proxy_delivery_attempt,
     },
     request::{LlmUsageAccount, resolve_reasoning_effort},
     stream::side_note_input::{SideNoteInputGuard, side_note_input_enabled},
@@ -28,6 +31,11 @@ use super::{
     signal::ForegroundTurnGuard,
 };
 
+mod app_server;
+mod reply;
+#[cfg(all(test, unix))]
+mod app_server_tests;
+
 pub(super) const COMMANDS: [&str; 2] = ["/proxy", ":proxy"];
 
 pub(in crate::ai) struct ProxyMode {
@@ -35,6 +43,7 @@ pub(in crate::ai) struct ProxyMode {
     thread: Option<ProxyThread>,
 }
 
+#[derive(Clone)]
 struct ProxyThread {
     id: String,
     cwd: PathBuf,
@@ -158,14 +167,19 @@ fn restore_serve_mode(app: &mut App) -> io::Result<()> {
         return Ok(());
     };
     let thread = proxy.thread_backend_binding().map(|(_, id)| id);
-    if proxy.thread_id.is_some() && thread.is_none() {
-        proxy.thread_id = None;
+    if thread.is_none()
+        && (proxy.thread_id.is_some()
+            || read_proxy_delivery_attempt(&app.session_history_file)?.is_some())
+    {
+        let incompatible = proxy.thread_id.take().is_some();
         proxy.thread_sandbox = None;
         store.write_session_serve_proxy(&app.session_id, Some(&proxy))?;
-        notice(&format!(
-            "[proxy] The saved thread is incompatible. The next relayed message starts a new {} thread.",
-            backend.resolve().descriptor().text.display_name
-        ));
+        if incompatible {
+            notice(&format!(
+                "[proxy] The saved thread is incompatible. The next relayed message starts a new {} thread.",
+                backend.resolve().descriptor().text.display_name
+            ));
+        }
     }
     app.proxy_mode = Some(ProxyMode {
         target: proxy.target,
@@ -275,32 +289,36 @@ fn enter_mode(
         notice("[proxy] Already active. Use /proxy off to exit.");
         return Ok(());
     }
-    let proxy = SessionServeProxy {
-        session_id: app.session_id.clone(),
-        cwd: runtime_ctx::effective_cwd()?,
-        thread_id: None,
-        thread_sandbox: None,
-        target,
-    };
-    if serve_child
-        && let Err(error) = SessionStore::new(&app.config.history_file)
+    let cwd = runtime_ctx::effective_cwd()?;
+    let thread = app
+        .proxy_mode
+        .as_ref()
+        .filter(|mode| mode.target.backend(app.session_default_subagent_backend) == Some(backend))
+        .and_then(|mode| mode.thread.as_ref())
+        .filter(|thread| thread.cwd == cwd && thread.session_id == app.session_id)
+        .cloned();
+    if serve_child {
+        // Live threads come from host-sandbox launches or validated restores.
+        let proxy = SessionServeProxy {
+            session_id: app.session_id.clone(),
+            cwd,
+            thread_id: thread
+                .as_ref()
+                .map(|thread| format!("{}:{}", backend.as_str(), thread.id)),
+            thread_sandbox: thread.as_ref().map(|_| HOST_SANDBOX.to_owned()),
+            target: target.clone(),
+        };
+        if let Err(error) = SessionStore::new(&app.config.history_file)
             .write_session_serve_proxy(&app.session_id, Some(&proxy))
-    {
-        return report_error(format!("[proxy] Could not save proxy mode ({error})."));
+        {
+            return report_error(format!("[proxy] Could not save proxy mode ({error})."));
+        }
     }
-    app.proxy_mode = Some(ProxyMode {
-        target: proxy.target,
-        thread: None,
-    });
+    app.proxy_mode = Some(ProxyMode { target, thread });
     let identity = identity(app).expect("selection resolved a supported backend");
     let effort = identity.reasoning_effort.as_deref().unwrap_or("default");
-    let attachments = if serve_child {
-        " Image and file references are relayed as text."
-    } else {
-        ""
-    };
     notice(&format!(
-        "[proxy] {backend} model {} with reasoning effort {effort}. Text outside recognized REPL commands goes to {backend}.{attachments} Use /proxy off to exit.",
+        "[proxy] {backend} model {} with reasoning effort {effort}. Input outside recognized REPL commands goes to {backend}. Use /proxy off to exit.",
         identity.model,
         backend = identity.backend.as_str(),
     ));
@@ -341,10 +359,144 @@ pub(super) fn has_local_terminal() -> bool {
 }
 
 pub(super) async fn submit(app: &mut App, prompt: &str) -> io::Result<()> {
-    submit_in_mode(app, prompt, background::is_serve_child()).await
+    let uploads: Vec<(String, PathBuf)> = background::serve_proxy_images()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or_default();
+    submit_in_mode(app, prompt, background::is_serve_child(), &uploads).await
 }
 
-async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::Result<()> {
+fn prepare_proxy_input(
+    prompt: &str,
+    uploads: &[(String, PathBuf)],
+    cwd: &Path,
+    assets_dir: &Path,
+) -> io::Result<ProxyInput> {
+    let mut text = prompt.to_owned();
+    let references = input::extract_inline_image_placeholders(&mut text);
+    let assets_dir = std::path::absolute(assets_dir)?;
+    let captured = uploads
+        .iter()
+        .filter_map(|(name, path)| {
+            let asset = path.strip_prefix(&assets_dir).ok()?.to_str()?;
+            Some(ProxyInputImage {
+                name: name.clone(),
+                asset: asset.to_owned(),
+            })
+        })
+        .collect();
+    if references.is_empty() {
+        return Ok(ProxyInput {
+            text,
+            paths: uploads.iter().map(|(_, path)| path.clone()).collect(),
+            captured,
+        });
+    }
+    let canonical_assets = assets_dir.canonicalize().ok();
+    let mut remaining: Vec<_> = uploads.iter().collect();
+    let mut images = Vec::new();
+    for reference in references {
+        if reference.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Image placeholder has an empty path",
+            ));
+        }
+        if let Some(index) = remaining.iter().position(|(name, _)| name == &reference) {
+            images.push(remaining.remove(index).1.clone());
+            continue;
+        }
+        // A repeated upload reference points to the already attached file.
+        if uploads.iter().any(|(name, _)| name == &reference) {
+            continue;
+        }
+        if !crate::ai::files::is_image_path(&reference) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unsupported image path: {reference}"),
+            ));
+        }
+        let mut candidate = cwd.join(&reference);
+        // Match native input's cwd-first lookup and bare session asset fallback.
+        if !candidate.is_file() && !reference.contains(['/', '\\']) {
+            candidate = assets_dir.join(&reference);
+        }
+        let in_assets = candidate.starts_with(&assets_dir)
+            || canonical_assets
+                .as_ref()
+                .is_some_and(|root| candidate.starts_with(root));
+        let path = candidate.canonicalize().map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Unable to read image {}: {error}", candidate.display()),
+            )
+        })?;
+        if in_assets
+            && !canonical_assets
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Image resolves outside the session assets: {}",
+                    candidate.display()
+                ),
+            ));
+        }
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Image is not a file: {}", candidate.display()),
+            ));
+        }
+        images.push(path);
+    }
+    images.extend(remaining.into_iter().map(|(_, path)| path.clone()));
+    let mut seen = FastSet::default();
+    images.retain(|path| seen.insert(path.clone()));
+    Ok(ProxyInput {
+        text,
+        paths: images,
+        captured,
+    })
+}
+
+#[derive(Debug, Default)]
+struct ProxyInput {
+    text: String,
+    paths: Vec<PathBuf>,
+    captured: Vec<ProxyInputImage>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProxyTransport {
+    PreferAppServer,
+    Exec,
+}
+
+async fn submit_in_mode(
+    app: &mut App,
+    prompt: &str,
+    serve_child: bool,
+    uploads: &[(String, PathBuf)],
+) -> io::Result<()> {
+    let transport = if serve_child {
+        ProxyTransport::PreferAppServer
+    } else {
+        ProxyTransport::Exec
+    };
+    submit_with_transport(app, prompt, serve_child, uploads, transport).await
+}
+
+async fn submit_with_transport(
+    app: &mut App,
+    prompt: &str,
+    serve_child: bool,
+    uploads: &[(String, PathBuf)],
+    transport: ProxyTransport,
+) -> io::Result<()> {
     let Some(identity) = identity(app) else {
         notice(&format!("[proxy] Usage: /proxy {}", proxy_usage()));
         return Ok(());
@@ -355,6 +507,24 @@ async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::R
             return report_error(format!(
                 "[proxy] Cannot read the working directory ({error})."
             ));
+        }
+    };
+    let backend_input = if serve_child {
+        let assets_dir =
+            SessionStore::new(&app.config.history_file).session_assets_dir(&app.session_id);
+        match prepare_proxy_input(prompt, uploads, &cwd, &assets_dir) {
+            Ok(input) => input,
+            Err(error) => {
+                return report_error(format!(
+                    "[proxy] {}",
+                    sanitize_for_terminal(&error.to_string())
+                ));
+            }
+        }
+    } else {
+        ProxyInput {
+            text: prompt.to_owned(),
+            ..Default::default()
         }
     };
     let Some(mode) = app.proxy_mode.as_mut() else {
@@ -375,18 +545,9 @@ async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::R
     clear_stream_cancel(app);
     input::ensure_stdout_blocking();
     let foreground = ForegroundTurnGuard::enter();
-    let input_message_id = if serve_child {
-        if app.shutdown.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        // Commit the exact submitted input before launching the relay. A
-        // failed resume can retry the external call without duplicating it.
-        let id = append_proxy_input(&app.session_history_file, prompt.to_owned())?;
-        background::publish_serve_proxy_backend(identity.backend.as_str());
-        Some(id)
-    } else {
-        None
-    };
+    if serve_child && app.shutdown.load(Ordering::Acquire) {
+        return Ok(());
+    }
     // The local terminal queues Ctrl+G guidance for its next native turn.
     let side_note_input = side_note_input_enabled().then(|| {
         SideNoteInputGuard::spawn(
@@ -408,7 +569,17 @@ async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::R
             None,
         ),
     );
-    let result = relay_submission(app, prompt, input_message_id, &cwd, &identity, &account).await;
+    let result = relay_submission(
+        app,
+        prompt,
+        &backend_input,
+        serve_child,
+        &cwd,
+        &identity,
+        &account,
+        transport,
+    )
+    .await;
     drop(side_note_input);
     drop(foreground);
     let interrupted = take_stream_cancelled(app);
@@ -433,15 +604,99 @@ async fn submit_in_mode(app: &mut App, prompt: &str, serve_child: bool) -> io::R
 async fn relay_submission(
     app: &mut App,
     prompt: &str,
+    input: &ProxyInput,
+    serve_child: bool,
+    cwd: &Path,
+    identity: &ExecutionIdentity,
+    account: &LlmUsageAccount,
+    transport: ProxyTransport,
+) -> io::Result<bool> {
+    let try_app_server = transport == ProxyTransport::PreferAppServer
+        && serve_child
+        && identity.backend.resolve().app_server_profile().is_some();
+    if try_app_server
+        && let Some(result) = app_server::relay(app, prompt, input, cwd, identity, account).await?
+    {
+        return Ok(result);
+    }
+    let input_message_id = serve_child
+        .then(|| append_serve_input(app, prompt, identity.backend, &input.captured))
+        .transpose()?;
+    // A startup fallback can deliver the explicit prompt through exec.
+    // Side notes wait for an app-server session to own their delivery.
+    relay_exec(
+        app,
+        input,
+        input_message_id,
+        cwd,
+        identity,
+        account,
+        !try_app_server,
+    )
+    .await
+}
+
+fn append_serve_input(
+    app: &App, prompt: &str, backend: BackendId, images: &[ProxyInputImage],
+) -> io::Result<i64> {
+    let id = append_proxy_input(&app.session_history_file, prompt.to_owned(), images)?;
+    background::publish_serve_proxy_backend(backend.as_str());
+    Ok(id)
+}
+
+fn save_proxy_thread(
+    app: &mut App,
+    cwd: &Path,
+    identity: &ExecutionIdentity,
+    session: Option<&str>,
+    serve_child: bool,
+) -> io::Result<()> {
+    let mode = app.proxy_mode.as_mut().expect("proxy is active");
+    let backend = identity.backend.as_str();
+    let target = if session.is_some() {
+        SessionProxyTarget::Selected {
+            backend: backend.to_owned(),
+            model: identity.worker_model_override.clone(),
+            inherit_session_backend: mode.target.follows_session_backend(),
+        }
+    } else {
+        mode.target.clone()
+    };
+    if serve_child {
+        SessionStore::new(&app.config.history_file).write_session_serve_proxy(
+            &app.session_id,
+            Some(&SessionServeProxy {
+                session_id: app.session_id.clone(),
+                cwd: cwd.to_path_buf(),
+                thread_id: session.map(|id| format!("{backend}:{id}")),
+                thread_sandbox: session.map(|_| HOST_SANDBOX.to_owned()),
+                target: target.clone(),
+            }),
+        )?;
+    }
+    mode.target = target;
+    mode.thread = session.map(|id| ProxyThread {
+        id: id.to_owned(),
+        cwd: cwd.to_path_buf(),
+        session_id: app.session_id.clone(),
+    });
+    Ok(())
+}
+
+async fn relay_exec(
+    app: &mut App,
+    input: &ProxyInput,
     input_message_id: Option<i64>,
     cwd: &Path,
     identity: &ExecutionIdentity,
     account: &LlmUsageAccount,
+    drain_side_notes: bool,
 ) -> io::Result<bool> {
     let serve_child = input_message_id.is_some();
     let backend = identity.backend;
     let name = backend.resolve().descriptor().text.display_name;
     let store = SessionStore::new(&app.config.history_file);
+    let assets_dir = store.session_assets_dir(&app.session_id);
     let mut session = app
         .proxy_mode
         .as_ref()
@@ -452,9 +707,11 @@ async fn relay_submission(
     let mut pending: Option<PendingSideNotes> = None;
     loop {
         let follow_up = pending.is_some();
-        let text = pending
+        let note_input = pending
             .as_ref()
-            .map_or(prompt, |batch| batch.notes()[0].content.as_str());
+            .map(|batch| prepare_proxy_input(&batch.notes()[0].content, &[], cwd, &assets_dir))
+            .transpose()?;
+        let current_input = note_input.as_ref().unwrap_or(input);
         let output_mode = if let Some(batch) = &pending {
             ProxyOutputMode::Buffered {
                 delivery_id: batch.delivery_id().to_owned(),
@@ -466,10 +723,11 @@ async fn relay_submission(
             ProxyLaunch {
                 cwd,
                 writable_roots: &writable_roots,
+                images: &current_input.paths,
                 session_id: session.as_deref(),
                 identity,
             },
-            text,
+            &current_input.text,
             cancel.clone(),
             account.clone(),
             output_mode,
@@ -486,20 +744,7 @@ async fn relay_submission(
                 return Ok(false);
             }
             session = None;
-            let mode = app.proxy_mode.as_mut().expect("proxy is active");
-            mode.thread = None;
-            if serve_child {
-                store.write_session_serve_proxy(
-                    &app.session_id,
-                    Some(&SessionServeProxy {
-                        session_id: app.session_id.clone(),
-                        cwd: cwd.to_path_buf(),
-                        thread_id: None,
-                        thread_sandbox: None,
-                        target: mode.target.clone(),
-                    }),
-                )?;
-            }
+            save_proxy_thread(app, cwd, identity, None, serve_child)?;
             if !cancel.load(Ordering::Acquire) {
                 notice(&format!(
                     "[proxy] The {name} session could not be resumed. Starting a new session."
@@ -511,48 +756,31 @@ async fn relay_submission(
             && !follow_up
             && !outcome.resume_rejected
         {
-            if serve_child && (!outcome.answer.trim().is_empty() || !outcome.activity.is_empty()) {
+            if input_message_id.is_some()
+                && (!outcome.answer.trim().is_empty() || !outcome.activity.is_empty())
+            {
                 append_proxy_reply(
                     &app.session_history_file,
                     None,
                     outcome.answer.clone(),
-                    &outcome.activity,
+                    ProxyReplyMetadata {
+                        activity: &outcome.activity,
+                        activity_offsets: Some(&outcome.activity_offsets),
+                        input_message_id,
+                    },
                 )?;
             }
             if let Some(id) = &outcome.session_id
                 && session.as_ref() != Some(id)
                 && outcome.thread_confirmed
             {
-                let mode = app.proxy_mode.as_mut().expect("proxy is active");
-                let target = SessionProxyTarget::Selected {
-                    backend: backend.as_str().to_owned(),
-                    model: identity.worker_model_override.clone(),
-                    inherit_session_backend: mode.target.follows_session_backend(),
-                };
-                if serve_child {
-                    let saved = SessionServeProxy {
-                        session_id: app.session_id.clone(),
-                        cwd: cwd.to_path_buf(),
-                        thread_id: Some(format!("{}:{id}", backend.as_str())),
-                        thread_sandbox: Some(HOST_SANDBOX.to_owned()),
-                        target: target.clone(),
-                    };
-                    if let Err(error) =
-                        store.write_session_serve_proxy(&app.session_id, Some(&saved))
-                    {
-                        report_error(format!(
-                            "[proxy] Could not save the {name} thread ({error})."
-                        ))?;
-                        return Ok(false);
-                    }
+                if let Err(error) = save_proxy_thread(app, cwd, identity, Some(id), serve_child) {
+                    report_error(format!(
+                        "[proxy] Could not save the {name} thread ({error})."
+                    ))?;
+                    return Ok(false);
                 }
                 session = Some(id.clone());
-                mode.target = target;
-                mode.thread = Some(ProxyThread {
-                    id: id.clone(),
-                    cwd: cwd.to_path_buf(),
-                    session_id: app.session_id.clone(),
-                });
             }
         }
         let outcome = match outcome {
@@ -582,11 +810,17 @@ async fn relay_submission(
                 &app.session_history_file,
                 &batch,
                 &outcome.answer,
-                &outcome.activity,
+                ProxyReplyMetadata {
+                    activity: &outcome.activity,
+                    activity_offsets: Some(&outcome.activity_offsets),
+                    input_message_id: None,
+                },
             )?;
             outcome.publish_buffered_output(note_message_id);
         }
-        if !serve_child || session.is_none() {
+        if !drain_side_notes || !serve_child || session.is_none()
+            || read_proxy_delivery_attempt(&app.session_history_file)?.is_some()
+        {
             return Ok(true);
         }
         pending = next_uncommitted_proxy_side_note(&app.session_history_file)?;
@@ -614,7 +848,7 @@ fn commit_proxy_side_note(
     history_file: &Path,
     batch: &PendingSideNotes,
     answer: &str,
-    activity: &[String],
+    metadata: ProxyReplyMetadata<'_>,
 ) -> io::Result<Option<i64>> {
     let delivery_id = batch.delivery_id();
     let committed = commit_side_note_snapshot(batch, None, |notes| {
@@ -627,7 +861,7 @@ fn commit_proxy_side_note(
                 delivery_id,
             )),
             answer.to_owned(),
-            activity,
+            metadata,
         )
         .map_err(|error| error.to_string())
     })
@@ -635,20 +869,26 @@ fn commit_proxy_side_note(
     if committed == 0 {
         return Err(io::Error::other("side-note queue changed before delivery"));
     }
+    let message_id = if background::serve_live_streaming() {
+        proxy_side_note_message_id(history_file, delivery_id, &batch.notes()[0].from)
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    publish_proxy_note(batch, message_id);
+    Ok(message_id)
+}
+
+fn publish_proxy_note(batch: &PendingSideNotes, message_id: Option<i64>) {
     if background::serve_live_streaming() {
-        let message_id =
-            proxy_side_note_message_id(history_file, delivery_id, &batch.notes()[0].from)
-                .ok()
-                .flatten();
         if let Some(message_id) = message_id {
             background::publish_serve_frame(ServeLiveKind::ProxySideNote, &message_id.to_string());
         }
-        return Ok(message_id);
     } else if !background::is_serve_sse_child() {
         let text = sanitize_for_terminal(&batch.notes()[0].content);
         print_line(&format!("[side-note] {text}"));
     }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -729,6 +969,7 @@ mod tests {
             .proxy_command(&ProxyLaunch {
                 cwd: &cwd,
                 writable_roots: &[],
+                images: &[],
                 session_id: None,
                 identity: &identity,
             })
@@ -905,7 +1146,7 @@ mod tests {
 
         const PROMPT: &str = "  initial @skills:raw\n";
         const NOTES: [&str; 2] = [
-            "@skills:review\n第一条 [[image:example.png]]",
+            "@skills:review\n第一条",
             "/proxy off\nsecond note",
         ];
 
@@ -923,19 +1164,34 @@ mod tests {
 
             fn for_backend(backend: BackendId, thread_id: &str, fail_round: &str) -> Self {
                 let root =
-                    std::env::temp_dir().join(format!("a-proxy-exec-{}", uuid::Uuid::new_v4()));
+                    std::env::temp_dir().join(format!("a-proxy exec-{}", uuid::Uuid::new_v4()));
                 fs::create_dir(&root).unwrap();
                 let binary = root.join(backend.as_str());
                 fs::write(
                     &binary,
                     r#"#!/bin/sh
 set -eu
+if [ "${1-}" = app-server ]; then
+    echo "unrecognized subcommand 'app-server'" >&2
+    exit 2
+fi
 root=$(dirname "$0")
 round=1
 while [ -e "$root/$round.ready" ]; do round=$((round + 1)); done
 cat > "$root/$round.prompt"
 printf '%s\n' "$@" > "$root/$round.argv"
 printf '%s\n' "${TRAECLI_BIN-}" "${AI_AGENT_COMMAND-}" > "$root/$round.env"
+image_number=0
+read_image=false
+for argument in "$@"; do
+    if "$read_image"; then
+        image_number=$((image_number + 1))
+        cat "$argument" > "$root/$round.image.$image_number"
+        read_image=false
+    elif [ "$argument" = --image ]; then
+        read_image=true
+    fi
+done
 touch "$root/$round.ready"
 emit_reply() {
     printf '{"type":"thread.started","thread_id":"%s"}\n' "$(cat "$root/thread-id")"
@@ -953,6 +1209,10 @@ while [ ! -e "$root/$round.release" ] && [ "$tries" -lt 500 ]; do
     tries=$((tries + 1))
 done
 [ -e "$root/$round.release" ]
+if [ -e "$root/$round.reject-resume" ]; then
+    printf '%s\n' '{"type":"error","message":"thread not found"}'
+    exit 7
+fi
 if [ "$(cat "$root/fail-round")" = "$round" ]; then
     printf '%s\n' '{"type":"error","message":"fixture rejected input"}'
     exit 7
@@ -1005,7 +1265,12 @@ printf '%s\n' '{"type":"turn.completed"}'
                     }
                 })
                 .await
-                .unwrap_or_else(|_| panic!("fake TraeCLI round {round} did not reach {marker}"));
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "fake {} round {round} did not reach {marker}",
+                        self.backend.as_str()
+                    )
+                });
             }
 
             fn release(&self, round: usize) {
@@ -1027,6 +1292,14 @@ printf '%s\n' '{"type":"turn.completed"}'
             }
         }
 
+        async fn submit_exec(
+            app: &mut App,
+            prompt: &str,
+            uploads: &[(String, PathBuf)],
+        ) -> io::Result<()> {
+            submit_with_transport(app, prompt, true, uploads, ProxyTransport::Exec).await
+        }
+
         async fn run_released_round(
             fixture: &FakeProxyExec,
             app: &mut App,
@@ -1037,8 +1310,91 @@ printf '%s\n' '{"type":"turn.completed"}'
                 fixture.wait_for_exec(round).await;
                 fixture.release(round);
             };
-            let (result, ()) = tokio::join!(submit_in_mode(app, prompt, true), queue);
+            let (result, ()) = tokio::join!(submit_exec(app, prompt, &[]), queue);
             result.unwrap();
+        }
+
+        #[tokio::test]
+        async fn proxy_target_switch_resumes_with_the_new_model() {
+            let _guard = crate::ai::test_support::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let id = "12131cdd-3911-44e0-9bef-578000000013";
+            let fixture = FakeProxyExec::for_backend(BackendId::CODEX, id, "");
+            let mut app = fixture.app();
+            run_released_round(&fixture, &mut app, 1, "before switching models").await;
+
+            app.proxy_mode = None;
+            app.cli.args.push("/proxy codex replacement-model".into());
+            let prompt = take_pending_serve_prompt(&mut app).unwrap().unwrap();
+            let Some(Ok(ProxyCommand::Enter { backend, model })) = parse_command(&prompt) else {
+                panic!("expected a proxy target selection");
+            };
+            enter_mode(&mut app, backend, model, true).unwrap();
+            assert_eq!(
+                app.proxy_mode.as_ref().unwrap().thread.as_ref().unwrap().id,
+                id
+            );
+            let saved = SessionStore::new(&app.config.history_file)
+                .read_session_serve_proxy(&app.session_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.thread_id, Some(format!("codex:{id}")));
+            assert_eq!(saved.thread_sandbox.as_deref(), Some(HOST_SANDBOX));
+            assert_eq!(saved.target.worker_model(None), Some("replacement-model"));
+
+            app.proxy_mode = None;
+            restore_serve_mode(&mut app).unwrap();
+            run_released_round(&fixture, &mut app, 2, "after switching models").await;
+            let args = fs::read_to_string(fixture.root.join("2.argv")).unwrap();
+            assert!(
+                args.contains(&format!("\n--model=replacement-model\n--effort=high\nresume\n--all\n{id}\n")),
+                "{args}"
+            );
+        }
+
+        #[test]
+        fn proxy_target_switch_clears_incompatible_threads() {
+            let _guard = crate::ai::test_support::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            let id = "12131cdd-3911-44e0-9bef-578000000013";
+            let fixture = FakeProxyExec::for_backend(BackendId::CODEX, id, "");
+            let mut app = fixture.app();
+            let store = SessionStore::new(&app.config.history_file);
+            let mut original = store
+                .read_session_serve_proxy(&app.session_id)
+                .unwrap()
+                .unwrap();
+            let codex_thread = format!("codex:{id}");
+
+            for (thread, sandbox, backend) in [
+                (codex_thread.as_str(), Some(HOST_SANDBOX), BackendId::TRAECLI),
+                (codex_thread.as_str(), None, BackendId::CODEX),
+                ("traecli:fixture-thread", Some(HOST_SANDBOX), BackendId::CODEX),
+            ] {
+                original.thread_id = Some(thread.to_owned());
+                original.thread_sandbox = sandbox.map(str::to_owned);
+                store
+                    .write_session_serve_proxy(&app.session_id, Some(&original))
+                    .unwrap();
+                app.proxy_mode = None;
+                restore_serve_mode(&mut app).unwrap();
+                assert_eq!(
+                    app.proxy_mode.as_ref().unwrap().thread.is_some(),
+                    backend == BackendId::TRAECLI
+                );
+
+                enter_mode(&mut app, Some(backend), Some("replacement-model"), true).unwrap();
+                assert_eq!(identity(&app).unwrap().backend, backend);
+                assert!(app.proxy_mode.as_ref().unwrap().thread.is_none());
+                let saved = store
+                    .read_session_serve_proxy(&app.session_id)
+                    .unwrap()
+                    .unwrap();
+                assert!(saved.thread_id.is_none());
+                assert!(saved.thread_sandbox.is_none());
+            }
         }
 
         #[tokio::test]
@@ -1094,6 +1450,65 @@ printf '%s\n' '{"type":"turn.completed"}'
             );
             assert!(resumed.contains("\n--model=codex-original\n"), "{resumed}");
             assert!(!resumed.contains("\n--cd\n"), "{resumed}");
+        }
+
+        #[tokio::test]
+        async fn proxy_images_follow_new_resume_and_replacement_turns() {
+            let _guard = crate::ai::test_support::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let thread = "12131cdd-3911-44e0-9bef-578000000013";
+            let replacement = "78c883eb-cffa-4526-9a55-bf3d3f1bf424";
+            for backend in [BackendId::CODEX, BackendId::TRAECLI] {
+                let fixture = FakeProxyExec::for_backend(backend, thread, "");
+                let cwd = fixture.root.join("workspace");
+                fs::create_dir(&cwd).unwrap();
+                fs::write(cwd.join("image.png"), b"workspace image").unwrap();
+                runtime_ctx::SUBAGENT_CWD.scope(cwd, async {
+                    let mut app = fixture.app();
+                    let store = SessionStore::new(&app.config.history_file);
+                    let assets = store.session_assets_dir(&app.session_id);
+                    fs::create_dir_all(&assets).unwrap();
+                    fs::write(assets.join("image.png"), b"older session image").unwrap();
+                    for round in 1..=4 {
+                        fixture.release(round);
+                    }
+                    fs::write(fixture.root.join("3.reject-resume"), "").unwrap();
+                    let mut submitted = Vec::new();
+                    for (rounds, pixels) in [(1..=1, "first"), (2..=2, "next"), (3..=4, "retry")] {
+                        let batch = assets.join("attachments").join(pixels);
+                        fs::create_dir_all(&batch).unwrap();
+                        let image = batch.join("0.png");
+                        let extra = batch.join("1.png");
+                        fs::write(&image, pixels).unwrap();
+                        fs::write(&extra, b"extra pixels").unwrap();
+                        let uploads = [("extra.png".into(), extra.clone()), ("image.png".into(), image.clone())];
+                        let prompt = format!("  {pixels} 图\r\n[[image:image.png]] [[image:extra.png]] [[image:image.png]]  \n");
+                        let backend_text = format!("  {pixels} 图\r\n    \n");
+                        if rounds.start() == &3 {
+                            fs::write(fixture.root.join("thread-id"), replacement).unwrap();
+                        }
+                        submit_exec(&mut app, &prompt, &uploads).await.unwrap();
+                        for round in rounds {
+                            let args = fs::read_to_string(fixture.root.join(format!("{round}.argv"))).unwrap();
+                            assert_eq!(args.lines().any(|arg| arg == "resume"), matches!(round, 2 | 3));
+                            assert!(args.ends_with(&format!("--image\n{}\n--image\n{}\n--\n-\n", image.display(), extra.display())), "{args}");
+                            assert_eq!(args.lines().filter(|arg| *arg == "--image").count(), 2);
+                            assert_eq!(fs::read(fixture.root.join(format!("{round}.image.1"))).unwrap(), pixels.as_bytes());
+                            assert_eq!(fs::read(fixture.root.join(format!("{round}.image.2"))).unwrap(), b"extra pixels");
+                            assert_eq!(fs::read(fixture.root.join(format!("{round}.prompt"))).unwrap(), backend_text.as_bytes());
+                        }
+                        submitted.push(prompt);
+                        app.proxy_mode = None;
+                        restore_serve_mode(&mut app).unwrap();
+                    }
+                    let rows = store.read_all_messages(&app.session_id).unwrap();
+                    let captured: Vec<_> = rows.iter().filter(|row| row.role == "user")
+                        .map(|row| row.content.as_str().unwrap()).collect();
+                    assert_eq!(captured, submitted);
+                    assert_eq!(app.proxy_mode.unwrap().thread.unwrap().id, replacement);
+                }).await;
+            }
         }
 
         #[tokio::test]
@@ -1179,6 +1594,15 @@ printf '%s\n' '{"type":"turn.completed"}'
                 crate::ai::history::CheckpointStore::new(&app.config.history_file, &app.session_id);
 
             run_released_round(&fixture, &mut app, 1, "checkpoint turn").await;
+            let attempt = crate::ai::history::ProxyDeliveryAttempt {
+                backend: "traecli".to_owned(),
+                thread_id: "fixture-thread".to_owned(),
+                turn_id: Some("checkpoint-turn".to_owned()),
+                delivery_id: "checkpoint-note".to_owned(),
+                submission_id: Some(uuid::Uuid::new_v4().to_string()),
+            };
+            crate::ai::history::begin_proxy_delivery_attempt(&app.session_history_file, &attempt)
+                .unwrap();
             checkpoints.save("proxy-checkpoint").unwrap();
             assert_eq!(
                 store
@@ -1206,6 +1630,11 @@ printf '%s\n' '{"type":"turn.completed"}'
             assert!(restored.thread_id.is_none());
             assert!(restored.thread_sandbox.is_none());
             assert!(
+                read_proxy_delivery_attempt(&app.session_history_file)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
                 app.proxy_mode
                     .as_ref()
                     .is_some_and(|mode| mode.thread.is_none())
@@ -1225,9 +1654,40 @@ printf '%s\n' '{"type":"turn.completed"}'
             let _guard = crate::ai::test_support::ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poison| poison.into_inner());
-            let fixture = FakeProxyExec::new("");
+            for (backend, thread_id, model_args, resume_args) in [
+                (
+                    BackendId::TRAECLI,
+                    "fixture-thread",
+                    "-m\nfixture-model\n-c\nmodel_reasoning_effort=high\n",
+                    "exec\nresume\n--json\n--skip-git-repo-check\n--all\n",
+                ),
+                (
+                    BackendId::CODEX,
+                    "78c883eb-cffa-4526-9a55-bf3d3f1bf424",
+                    "--model=fixture-model\n--effort=high\n",
+                    "resume\n--all\n",
+                ),
+            ] {
+                verify_proxy_side_note_resume(backend, thread_id, model_args, resume_args).await;
+            }
+        }
+
+        async fn verify_proxy_side_note_resume(
+            backend: BackendId,
+            thread_id: &str,
+            model_args: &str,
+            resume_args: &str,
+        ) {
+            let fixture = FakeProxyExec::for_backend(backend, thread_id, "");
+            fs::write(fixture.root.join("1.start-early"), "").unwrap();
             let mut app = fixture.app();
             let history_file = app.session_history_file.clone();
+            let image = SessionStore::new(&app.config.history_file)
+                .session_assets_dir(&app.session_id)
+                .join("attachments/note image/0.png");
+            fs::create_dir_all(image.parent().unwrap()).unwrap();
+            fs::write(&image, b"side-note pixels").unwrap();
+            let first_note = format!("{} [[image:{}]]", NOTES[0], image.display());
             let queue_file =
                 side_note::push_tty_side_note(&history_file, "local guidance").unwrap();
             side_note::push_side_note(&history_file, "legacy guidance", "user", None).unwrap();
@@ -1244,8 +1704,12 @@ printf '%s\n' '{"type":"turn.completed"}'
             .unwrap();
 
             let queue = async {
-                fixture.wait_for_exec(1).await;
-                side_note::push_web_side_note(&history_file, NOTES[0]).unwrap();
+                fixture.wait_for_marker(1, "started").await;
+                side_note::push_web_side_note(&history_file, &first_note).unwrap();
+                let waiting = side_note::list_pending_web_side_notes(&history_file).unwrap();
+                assert_eq!(waiting.len(), 1);
+                assert_eq!(waiting[0].content, first_note);
+                assert!(!fixture.root.join("2.ready").exists());
                 fixture.release(1);
                 fixture.wait_for_exec(2).await;
                 side_note::push_tty_side_note(&history_file, "later local guidance").unwrap();
@@ -1264,21 +1728,32 @@ printf '%s\n' '{"type":"turn.completed"}'
                 );
                 fixture.release(3);
             };
-            let (result, ()) = tokio::join!(submit_in_mode(&mut app, PROMPT, true), queue);
+            let (result, ()) = tokio::join!(submit_exec(&mut app, PROMPT, &[]), queue);
             result.unwrap();
 
-            for (index, prompt) in [PROMPT, NOTES[0], NOTES[1]].iter().enumerate() {
+            let backend_note = format!("{} ", NOTES[0]);
+            for (index, prompt) in [PROMPT, &backend_note, NOTES[1]].iter().enumerate() {
                 let round = index + 1;
                 assert_eq!(
                     fs::read_to_string(fixture.root.join(format!("{round}.prompt"))).unwrap(),
                     *prompt
                 );
                 let args = fs::read_to_string(fixture.root.join(format!("{round}.argv"))).unwrap();
-                assert!(args.contains("-m\nfixture-model\n-c\nmodel_reasoning_effort=high\n-\n"));
+                assert!(args.starts_with("exec\n"));
+                assert!(args.ends_with("-\n"));
+                assert!(args.contains(model_args));
                 if round > 1 {
-                    assert!(args.starts_with(
-                        "exec\nresume\n--json\n--skip-git-repo-check\n--all\nfixture-thread\n"
-                    ));
+                    assert!(args.contains(&format!("{resume_args}{thread_id}\n")));
+                }
+                if round == 2 {
+                    let image = image.canonicalize().unwrap();
+                    assert!(args.ends_with(&format!("--image\n{}\n--\n-\n", image.display())));
+                    assert_eq!(
+                        fs::read(fixture.root.join("2.image.1")).unwrap(),
+                        b"side-note pixels"
+                    );
+                } else {
+                    assert!(!args.lines().any(|arg| arg == "--image"));
                 }
             }
             assert!(
@@ -1307,7 +1782,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 [
                     ("user", PROMPT),
                     ("assistant", "reply 1"),
-                    ("user", NOTES[0]),
+                    ("user", first_note.as_str()),
                     ("assistant", "reply 2"),
                     ("user", NOTES[1]),
                     ("assistant", "reply 3"),
@@ -1318,9 +1793,15 @@ printf '%s\n' '{"type":"turn.completed"}'
             let stored = store.read_stored_messages(&app.session_id, 0).unwrap();
             for (round, pair) in stored.chunks_exact(2).enumerate() {
                 assert!(pair[0].proxy_activity.is_empty());
+                assert_eq!(pair[1].proxy_activity_offsets.as_deref(), Some(&[0][..]));
+                assert_eq!(pair[1].proxy_input_message_id, Some(pair[0].message_id));
                 assert_eq!(
                     pair[1].proxy_activity,
-                    [format!("[traecli] command: fixture {}", round + 1)]
+                    [format!(
+                        "[{}] command: fixture {}",
+                        backend.as_str(),
+                        round + 1
+                    )]
                 );
             }
             assert_eq!(
@@ -1330,7 +1811,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                     .unwrap()
                     .thread_id
                     .as_deref(),
-                Some("traecli:fixture-thread")
+                Some(format!("{}:{thread_id}", backend.as_str()).as_str())
             );
         }
 
@@ -1374,7 +1855,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                         }
                     }
                 };
-                let (result, ()) = tokio::join!(submit_in_mode(&mut app, PROMPT, true), queue);
+                let (result, ()) = tokio::join!(submit_exec(&mut app, PROMPT, &[]), queue);
                 result.unwrap();
 
                 let pending = side_note::list_pending_web_side_notes(&history_file).unwrap();
@@ -1394,6 +1875,30 @@ printf '%s\n' '{"type":"turn.completed"}'
                 assert_eq!(rows.len(), if reached_resume { 2 } else { 1 });
                 assert!(rows.iter().all(is_proxy_transcript_message));
             }
+        }
+
+        #[tokio::test]
+        async fn proxy_side_note_with_a_missing_captured_image_stays_pending() {
+            let _guard = crate::ai::test_support::ENV_LOCK
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let fixture = FakeProxyExec::new("");
+            let mut app = fixture.app();
+            let image = SessionStore::new(&app.config.history_file)
+                .session_assets_dir(&app.session_id)
+                .join("attachments/missing/0.png");
+            let note = format!("Look at this [[image:{}]]", image.display());
+            side_note::push_web_side_note(&app.session_history_file, &note).unwrap();
+            fixture.release(1);
+
+            let error = submit_exec(&mut app, PROMPT, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert!(!fixture.root.join("2.argv").exists());
+            let queued = side_note::list_pending_web_side_notes(&app.session_history_file).unwrap();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].content, note);
         }
 
         #[tokio::test]
@@ -1420,7 +1925,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 side_note::push_side_note(&history, "legacy note", "user", None).unwrap();
                 fixture.release(2);
             };
-            let (result, ()) = tokio::join!(submit_in_mode(&mut app, PROMPT, true), release);
+            let (result, ()) = tokio::join!(submit_exec(&mut app, PROMPT, &[]), release);
             result.unwrap();
 
             assert!(read_next_proxy_side_note(&history).unwrap().is_none());
@@ -1502,7 +2007,7 @@ printf '%s\n' '{"type":"turn.completed"}'
                 fixture.wait_for_exec(2).await;
                 fixture.release(2);
             };
-            let (result, ()) = tokio::join!(submit_in_mode(&mut app, PROMPT, true), release);
+            let (result, ()) = tokio::join!(submit_exec(&mut app, PROMPT, &[]), release);
             result.unwrap();
             assert!(!fixture.root.join("3.ready").exists());
             assert_eq!(

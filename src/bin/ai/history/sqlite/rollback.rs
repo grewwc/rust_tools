@@ -147,7 +147,7 @@ pub(super) fn rebase_metadata_after_rollback(
         // A checkpoint has no watermark for the external thread's contents. Always
         // drop its resume id: even a seemingly matching checkpoint can name a thread
         // that later accepted turns which this restore removes from local history.
-        super::metadata::clear_serve_proxy_thread(&tx)?;
+        super::metadata::invalidate_serve_proxy_thread(&tx, true)?;
         // Rewind fallbacks are not carried across a checkpoint restore.
         tx.execute("DELETE FROM context_snapshot_history", [])
             .map_err(|e| io::Error::other(e.to_string()))?;

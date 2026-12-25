@@ -378,6 +378,7 @@ test("timestamp metadata refreshes history render keys without changing fold or 
   const h = harness();
   h.context.textOf = (content) => content;
   h.context.isRuntimeSyntheticUser = () => false;
+  vm.runInContext(between("function proxyReplySegments(", "function proxyActivityFoldKeys("), h.context);
   vm.runInContext(between("function historyRowsOf(", "function historyExecutionOf("), h.context);
   const before = { role: "assistant", content: "最终回答" };
   const after = { ...before, created_at: 1700000000 };
@@ -393,6 +394,7 @@ test("a stored turn's elapsed time runs from its prompt to the terminal answer",
   const h = harness();
   h.context.textOf = (content) => content;
   h.context.isRuntimeSyntheticUser = (m) => m?.runtime_synthetic === true;
+  vm.runInContext(between("function proxyReplySegments(", "function proxyActivityFoldKeys("), h.context);
   vm.runInContext(between("function historyRowsOf(", "function historyExecutionOf("), h.context);
   const prompt = { role: "user", content: "问题", created_at: 1000 };
   const note = { role: "user", content: "运行提示", runtime_synthetic: true, created_at: 1010 };

@@ -1043,6 +1043,33 @@ test("live and history user bubbles turn image markers into thumbnails", () => {
   assert.equal(historyBubble.childNodes[1].nodeValue, "\nlook");
 });
 
+test("proxy history uses the captured assets for same-name upload markers", async () => {
+  const h = bubbleHarness();
+  const paths = [];
+  h.context.api = async (path) => {
+    paths.push(path);
+    return { ok: true, blob: async () => "captured-" + paths.length };
+  };
+  h.context.URL.createObjectURL = (data) => "blob:" + data;
+  const source = {
+    content: "Review [[image:shot.png]] then [[image:shot.png]]",
+    proxy_input_images: [
+      { name: "shot.png", asset: "attachments/capture/0.png" },
+      { name: "shot.png", asset: "attachments/capture/1.png" },
+    ],
+  };
+  const bubble = h.document.createElement("div");
+  bubble.appendChild(h.document.createTextNode(source.content));
+  h.context.applyUserBubbleImages(bubble, h.context.userBubbleImageRefs(source, null), "s");
+  await new Promise(setImmediate);
+  assert.deepEqual(paths, [
+    "/sessions/s/file?path=attachments%2Fcapture%2F0.png&asset=true",
+    "/sessions/s/file?path=attachments%2Fcapture%2F1.png&asset=true",
+  ]);
+  assert.deepEqual(bubble.childNodes.filter((node) => node.className === "user-thumb")
+    .map((node) => node.childNodes[0].alt), ["shot.png", "shot.png"]);
+});
+
 test("shift+enter exits open and closed code blocks from any caret position", () => {
   const h = editorHarness();
   const exit = (value, caret) => {

@@ -8,7 +8,7 @@ use super::super::backend::{
     ModelDiscovery, ModelDiscoveryKind, Outcome, ProxyLaunch, RunContext, SideNoteMode,
     UsageSettlement, WorkerModelInput, external_identity, validate_external_skill_context,
 };
-use super::super::{backend_session, exec};
+use super::super::{app_server::AppServerProfile, backend_session, exec};
 
 mod launch;
 mod models;
@@ -121,6 +121,10 @@ impl Backend for CodexBackend {
 
     fn model_names(&self) -> Vec<String> {
         models::model_names()
+    }
+
+    fn app_server_profile(&self) -> Option<AppServerProfile> {
+        Some(AppServerProfile::codex(launch::binary))
     }
 
     fn proxy_command(&self, launch: &ProxyLaunch<'_>) -> std::io::Result<std::process::Command> {

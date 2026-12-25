@@ -3,6 +3,7 @@
 
 #[cfg(feature = "serve")]
 use super::*;
+#[cfg(feature = "serve")]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "serve")]
@@ -792,6 +793,8 @@ pub(crate) struct TurnOverrides {
     /// The daemon classified the submission before adding an inline prefix.
     pub(crate) native_skill_prefix: bool,
     pub(crate) add_dirs: Vec<PathBuf>,
+    /// Captured upload names and absolute paths for the one-shot proxy child.
+    pub(crate) proxy_images_json: Option<String>,
 }
 
 /// Normalize a free-form model/agent override: blank input becomes `None`;
@@ -926,8 +929,7 @@ pub(crate) fn turn_overrides(req: &TurnReq) -> Result<TurnOverrides, String> {
         agent: sanitize_turn_name_override(req.agent.clone(), "agent")?,
         reasoning_effort: sanitize_turn_effort_override(req.reasoning_effort.clone())?,
         skills: sanitize_turn_skills(req.skills.clone())?,
-        native_skill_prefix: false,
-        add_dirs: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -998,6 +1000,11 @@ pub(crate) fn push_turn_args(
     }
     if overrides.native_skill_prefix {
         cmd.env(crate::ai::background::SERVE_NATIVE_SKILL_PREFIX_ENV, "1");
+    }
+    if let Some(images) = &overrides.proxy_images_json {
+        cmd.env(crate::ai::background::SERVE_PROXY_IMAGES_ENV, images);
+    } else {
+        cmd.env_remove(crate::ai::background::SERVE_PROXY_IMAGES_ENV);
     }
     cmd.arg("--").arg(prompt);
 }
@@ -1105,7 +1112,10 @@ pub(crate) const TURN_IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp
 pub(crate) const MAX_TURN_REQUEST_BYTES: usize = 48 * 1024 * 1024;
 
 /// Validate and decode a complete batch without filesystem side effects.
-fn decode_turn_images(images: &[ServeImageUpload]) -> Result<Vec<(&str, Vec<u8>)>, String> {
+#[cfg(feature = "serve")]
+pub(super) fn decode_turn_images(
+    images: &[ServeImageUpload],
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     if images.is_empty() {
         return Ok(Vec::new());
     }
@@ -1117,7 +1127,7 @@ fn decode_turn_images(images: &[ServeImageUpload]) -> Result<Vec<(&str, Vec<u8>)
     }
     // Validate and decode everything before touching the filesystem: a late
     // rejection must not leave a directory or partially staged files behind.
-    let mut staged: Vec<(&str, Vec<u8>)> = Vec::with_capacity(images.len());
+    let mut staged = Vec::with_capacity(images.len());
     let mut total_bytes = 0usize;
     for image in images {
         let name = image.filename.trim();
@@ -1152,52 +1162,55 @@ fn decode_turn_images(images: &[ServeImageUpload]) -> Result<Vec<(&str, Vec<u8>)
                 "images exceed {MAX_TURN_IMAGES_TOTAL_BYTES} bytes in total"
             ));
         }
-        staged.push((name, bytes));
+        staged.push((name.to_owned(), bytes));
     }
     Ok(staged)
 }
 
-/// Stage uploaded turn images into the session assets dir under the uploaded
-/// filenames, so the one-shot child's existing `[[image:name]]` resolution
-/// finds them exactly as if they had been pasted locally. Pure filesystem
-/// work; runs before the per-session lock is taken.
-pub(crate) fn stage_turn_images(
+/// Stage native turn uploads under the filenames used by inline markers.
+/// The turn handler holds the session lock until the child finishes.
+#[cfg(feature = "serve")]
+pub(super) fn stage_turn_images(
     assets_dir: &std::path::Path,
-    images: &[ServeImageUpload],
+    images: &[(String, Vec<u8>)],
 ) -> Result<(), String> {
-    let staged = decode_turn_images(images)?;
-    if staged.is_empty() {
+    if images.is_empty() {
         return Ok(());
     }
     std::fs::create_dir_all(assets_dir)
         .map_err(|err| format!("cannot prepare session assets dir: {err}"))?;
-    for (name, bytes) in &staged {
+    for (name, bytes) in images {
         std::fs::write(assets_dir.join(name), bytes)
             .map_err(|err| format!("cannot stage image {name:?}: {err}"))?;
     }
     Ok(())
 }
 
-/// Capture each side-note upload at a distinct path, retaining its extension.
+/// Capture each upload at a distinct path, retaining its extension.
 /// Return normalized client names and their written paths in upload order so
 /// marker binding never reconstructs a path from an unvalidated filename.
 #[cfg(feature = "serve")]
-pub(super) fn stage_side_note_images<'a>(
-    images_dir: &std::path::Path,
-    images: &'a [ServeImageUpload],
-) -> Result<Vec<(&'a str, std::path::PathBuf)>, String> {
-    let staged = decode_turn_images(images)?;
-    if staged.is_empty() {
+pub(super) fn capture_uploaded_images(
+    assets_dir: &std::path::Path,
+    images: Vec<(String, Vec<u8>)>,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    if images.is_empty() {
         return Ok(Vec::new());
     }
-    std::fs::create_dir_all(images_dir)
+    let images_dir = std::path::absolute(assets_dir)
+        .map_err(|err| format!("cannot resolve session assets dir: {err}"))?
+        .join("attachments")
+        .join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&images_dir)
         .map_err(|err| format!("cannot prepare session assets dir: {err}"))?;
-    let mut captured = Vec::with_capacity(staged.len());
-    for (index, (name, bytes)) in staged.into_iter().enumerate() {
-        let extension = std::path::Path::new(name).extension().unwrap_or_default();
+    let mut captured = Vec::with_capacity(images.len());
+    for (index, (name, bytes)) in images.into_iter().enumerate() {
+        let extension = std::path::Path::new(&name).extension().unwrap_or_default();
         let path = images_dir.join(index.to_string()).with_extension(extension);
-        std::fs::write(&path, bytes)
-            .map_err(|err| format!("cannot stage image {name:?}: {err}"))?;
+        if let Err(err) = std::fs::write(&path, bytes) {
+            let _ = std::fs::remove_dir_all(&images_dir);
+            return Err(format!("cannot stage image {name:?}: {err}"));
+        }
         captured.push((name, path));
     }
     Ok(captured)

@@ -75,16 +75,24 @@ HTTP/SSE surface lives in `mod.rs`.
    the thread. A rewind that removes a proxy row clears the resume ID in the
    same history transaction. `proxy_transcript_events` (`history.rs`) sends
    persisted answers, activity and side notes in order, including when the live
-   FIFO is absent. `renderHistoryRow` (`app.html`) places stored activity before
-   the merged reply and shows failed command and tool counts in the activity
-   disclosure summary.
-   Proxy preview frames carry the canonical input ID and step index, so mounted
-   history owns matching activity as soon as the reply appears. `ExecTrace`
+   FIFO is absent. Each preview has a UTF-16 offset in the stored reply text.
+   `renderStoredProxyActivity` (`app.html`) uses those offsets in history and
+   when recovering missing frames, and shows failed command and tool counts.
+   Rows without offsets show activity before the reply.
+   Proxy prose and preview frames carry the canonical input ID, and previews
+   also carry a step index. The stored reply keeps the input ID so mounted
+   history can take over even when the input is outside the history window. `ExecTrace`
    (`tools/task_tools/traecli/proxy.rs`) bounds previews by count and encoded
    size and emits one omission marker. A reply that would exceed the replay
    budget with its activity carries a history reference for the activity.
    For SSE children that recovery is authoritative, so proxy transcript rows
    are not also printed to stdout. Plain turn children use stdout.
+   Native serve children publish the `input_committed` live frame after the
+   turn's first real user row is persisted (`driver/turn_runtime/persistence.rs`);
+   `ServeTurnMetadata::decorate_input_event` (`history.rs`) attaches that row's
+   canonical `user_message` identity so the browser replaces its optimistic
+   prompt before the model produces output. Terminal rendering in `chat.rs`
+   keeps this frame and `proxy_backend` invisible.
 4. **Health follows the TLS setting.** `serve_url` (`ctl.rs`) prefixes `https://`
    when a certificate is configured and `http://` otherwise, and `--serve-status`
    prints that URL as `bind=`. Probe `<bind>/healthz` with the same scheme;

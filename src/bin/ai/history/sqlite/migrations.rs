@@ -7,7 +7,7 @@ use super::connection::sqlite_error_kind;
 /// `PRAGMA user_version` value written after every table and column this module
 /// creates exists. Bump it whenever a change here adds or alters schema; an
 /// existing database then runs the migration once more.
-pub(super) const HISTORY_SCHEMA_VERSION: i32 = 10;
+pub(super) const HISTORY_SCHEMA_VERSION: i32 = 11;
 
 pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     // Several operations run per turn and each one opens (or reuses) a
@@ -42,6 +42,8 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
             reasoning_source_route TEXT,
             legacy_tool_reasoning_replay INTEGER NOT NULL DEFAULT 0,
             proxy_activity TEXT,
+            proxy_activity_offsets TEXT,
+            proxy_input_message_id INTEGER,
             created_at INTEGER NOT NULL DEFAULT (unixepoch())
         );
         CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages(created_at);
@@ -118,6 +120,8 @@ pub(super) fn init_history_schema(conn: &Connection) -> Result<(), io::Error> {
     add_column_if_missing(conn, "messages", "source_model", "TEXT")?;
     add_column_if_missing(conn, "messages", "reasoning_source_route", "TEXT")?;
     add_column_if_missing(conn, "messages", "proxy_activity", "TEXT")?;
+    add_column_if_missing(conn, "messages", "proxy_activity_offsets", "TEXT")?;
+    add_column_if_missing(conn, "messages", "proxy_input_message_id", "INTEGER")?;
     add_column_if_missing(
         conn,
         "messages",

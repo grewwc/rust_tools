@@ -52,7 +52,7 @@ use super::{
     config_schema::AiConfig,
     history::{
         SessionServeConfig, SessionStore, SessionTitleOrigin, invalidate_context_history_cache_for,
-        is_runtime_synthetic_user_message, redact_inline_image_data, truncate_history_messages,
+        is_runtime_synthetic_user_message, read_proxy_delivery_attempt, redact_inline_image_data, truncate_history_messages,
         write_stale_patch_targets_sqlite,
     },
     model_names, models,
@@ -210,6 +210,28 @@ fn prepare_child_prompt(
 }
 
 #[cfg(feature = "serve")]
+fn prepare_child_images(
+    assets_dir: &std::path::Path,
+    images: Vec<(String, Vec<u8>)>,
+    overrides: &mut TurnOverrides,
+    relay: bool,
+) -> Result<(), String> {
+    if images.is_empty() {
+        return Ok(());
+    }
+    if relay {
+        let captured = capture_uploaded_images(assets_dir, images)?;
+        overrides.proxy_images_json = Some(
+            serde_json::to_string(&captured)
+                .map_err(|err| format!("cannot encode proxy image paths: {err}"))?,
+        );
+    } else {
+        stage_turn_images(assets_dir, &images)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "serve")]
 fn run_one_shot_turn(
     session_id: &str,
     history_file: &std::path::Path,
@@ -270,12 +292,10 @@ async fn post_turn(
         return response;
     }
     let title_seed = turn_title_seed(&req);
-    if let Err(err) = stage_turn_images(
-        &SessionStore::new(&state.history_file).session_assets_dir(&id),
-        &req.images,
-    ) {
-        return bad_request(err).into_response();
-    }
+    let images = match decode_turn_images(&req.images) {
+        Ok(images) => images,
+        Err(err) => return bad_request(err).into_response(),
+    };
     let mut overrides = match turn_overrides(&req) {
         Ok(overrides) => overrides,
         Err(err) => return bad_request(err).into_response(),
@@ -296,6 +316,14 @@ async fn post_turn(
         Ok(context) => context,
         Err(error) => return bad_request(error).into_response(),
     };
+    if let Err(error) = prepare_child_images(
+        &SessionStore::new(&state.history_file).session_assets_dir(&id),
+        images,
+        &mut overrides,
+        proxy_active && super::driver::proxy::should_relay(&prompt),
+    ) {
+        return bad_request(error).into_response();
+    }
     let (prompt, title_seed) =
         prepare_child_prompt(prompt, &mut overrides, proxy_active, title_seed);
     let title_model = overrides.model.clone();
@@ -410,11 +438,9 @@ async fn post_side_note(
     if !req.images.is_empty() {
         // Each note owns its uploads. Reusing a client filename must not replace
         // an image already queued or used by the running turn.
-        let images_dir = store
-            .session_assets_dir(&id)
-            .join("attachments")
-            .join(uuid::Uuid::new_v4().to_string());
-        let images = match stage_side_note_images(&images_dir, &req.images) {
+        let images = match decode_turn_images(&req.images)
+            .and_then(|images| capture_uploaded_images(&store.session_assets_dir(&id), images))
+        {
             Ok(images) => images,
             Err(err) => return bad_request(err).into_response(),
         };
@@ -468,7 +494,23 @@ async fn get_side_notes(
     }
     let store = SessionStore::new(state.history_file.as_path());
     let session_file = store.session_history_file(&id);
-    match list_pending_web_side_notes(&session_file) {
+    let notes = list_pending_web_side_notes(&session_file).and_then(|notes| {
+        if notes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let attempt = read_proxy_delivery_attempt(&session_file).map_err(|error| error.to_string())?;
+        Ok(notes.into_iter().map(|note| {
+            let unconfirmed = attempt.as_ref().is_some_and(|attempt| {
+                note.delivery_id.as_deref() == Some(&attempt.delivery_id)
+            });
+            let mut value = serde_json::json!(note);
+            if unconfirmed {
+                value["delivery_unconfirmed"] = serde_json::json!(true);
+            }
+            value
+        }).collect::<Vec<_>>())
+    });
+    match notes {
         Ok(notes) => (
             StatusCode::OK,
             Json(serde_json::json!({"session_id": id, "notes": notes})),
@@ -480,6 +522,22 @@ async fn get_side_notes(
         )
             .into_response(),
     }
+}
+
+/// An adopted child can still write session state without this daemon's session lock.
+#[cfg(feature = "serve")]
+fn adopted_turn_conflict(state: &ServeState, id: &str) -> Option<Response> {
+    state
+        .adopted_turns
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(id)
+        .then(|| {
+            conflict(format!(
+                "session '{id}' still has a turn from the previous daemon"
+            ))
+            .into_response()
+        })
 }
 
 #[cfg(feature = "serve")]
@@ -511,24 +569,14 @@ async fn post_turn_sse(
     }
     // An adopted child has no local session-lock guard. Reserve its active
     // PID for Stop until the reaper reconciles it, including between leases.
-    if state
-        .adopted_turns
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&id)
-    {
-        return conflict(format!(
-            "session '{id}' still has a turn from the previous daemon"
-        ))
-        .into_response();
+    if let Some(response) = adopted_turn_conflict(&state, &id) {
+        return response;
     }
     let title_seed = turn_title_seed(&req);
-    if let Err(err) = stage_turn_images(
-        &SessionStore::new(&state.history_file).session_assets_dir(&id),
-        &req.images,
-    ) {
-        return bad_request(err).into_response();
-    }
+    let images = match decode_turn_images(&req.images) {
+        Ok(images) => images,
+        Err(err) => return bad_request(err).into_response(),
+    };
     let mut overrides = match turn_overrides(&req) {
         Ok(overrides) => overrides,
         Err(err) => return bad_request(err).into_response(),
@@ -580,7 +628,15 @@ async fn post_turn_sse(
             warnings,
             proxy_active,
         } = match write_roots::prepare_turn_write_context(&state, &title_session_id, &mut overrides)
-        {
+            .and_then(|context| {
+                prepare_child_images(
+                    &SessionStore::new(&history_file).session_assets_dir(&title_session_id),
+                    images,
+                    &mut overrides,
+                    context.proxy_active && super::driver::proxy::should_relay(&prompt),
+                )?;
+                Ok(context)
+            }) {
             Ok(context) => context,
             Err(error) => {
                 let sink = TurnEventSink::new(bus.begin(&bus_session), client_tx);
@@ -1110,6 +1166,7 @@ pub(super) fn setup_live_fifo(_session_id: &str) -> Option<LiveFifo> {
 #[cfg(feature = "serve")]
 pub(super) enum ServeLiveEvent {
     Delta(String),
+    ProxyDelta(i64, String),
     ThinkingStart,
     Thinking(String, Option<background::ServeTokenRate>),
     ThinkingDone(background::ServeThinkingDone),
@@ -1146,6 +1203,8 @@ pub(super) enum ServeLiveEvent {
     /// Delivery ID of an accepted proxy side note awaiting commit.
     ProxySideNoteStarted(String),
     ProxyBackend(BackendId),
+    /// The turn's first real user message was persisted to canonical history.
+    InputCommitted,
 }
 
 /// Incremental parser for serve-live frames (`[kind: u8][len: u32 BE][payload]`):
@@ -1373,9 +1432,11 @@ impl ServeFrameDecoder {
                 || kind == background::ServeLiveKind::RequestError as u8
                 || kind == background::ServeLiveKind::CommandOutput as u8
                 || kind == background::ServeLiveKind::ProxyActivity as u8
+                || kind == background::ServeLiveKind::ProxyDelta as u8
                 || kind == background::ServeLiveKind::ProxySideNote as u8
                 || kind == background::ServeLiveKind::ProxySideNoteStarted as u8
-                || kind == background::ServeLiveKind::ProxyBackend as u8;
+                || kind == background::ServeLiveKind::ProxyBackend as u8
+                || kind == background::ServeLiveKind::InputCommitted as u8;
             let known = known
                 || kind == background::ServeLiveKind::JsonStart as u8
                 || kind == background::ServeLiveKind::JsonChunk as u8
@@ -1404,6 +1465,12 @@ impl ServeFrameDecoder {
                 }
                 k if k == background::ServeLiveKind::Delta as u8 => {
                     Some(ServeLiveEvent::Delta(payload))
+                }
+                k if k == background::ServeLiveKind::ProxyDelta as u8 => {
+                    payload.split_once('\n').and_then(|(id, text)| {
+                        let id = id.parse::<i64>().ok()?;
+                        (id > 0).then(|| ServeLiveEvent::ProxyDelta(id, text.to_owned()))
+                    })
                 }
                 k if k == background::ServeLiveKind::ThinkingStart as u8 => {
                     let metadata = serde_json::from_str::<serde_json::Value>(&payload).ok();
@@ -1558,6 +1625,9 @@ impl ServeFrameDecoder {
                         .ok()
                         .map(ServeLiveEvent::TokenRate)
                 }
+                k if k == background::ServeLiveKind::InputCommitted as u8 => {
+                    Some(ServeLiveEvent::InputCommitted)
+                }
                 // Every kind accepted by the `known` gate above must have an
                 // arm here: falling through would end the turn for a frame
                 // that is not an output-complete marker.
@@ -1567,6 +1637,7 @@ impl ServeFrameDecoder {
                 if matches!(
                     event,
                     ServeLiveEvent::Delta(_)
+                        | ServeLiveEvent::ProxyDelta(..)
                         | ServeLiveEvent::Replace(_)
                         | ServeLiveEvent::Tool(_)
                         | ServeLiveEvent::OutputComplete
@@ -1627,6 +1698,10 @@ impl ServeSse {
 fn live_event(event: ServeLiveEvent) -> Option<ServeSse> {
     match event {
         ServeLiveEvent::Delta(text) => Some(delta_event(text)),
+        ServeLiveEvent::ProxyDelta(id, delta) => Some(ServeSse::new(
+            "delta",
+            serde_json::json!({"delta": delta, "proxy_input_message_id": id}).to_string(),
+        )),
         ServeLiveEvent::ThinkingStart => Some(ServeSse::new("thinking_start", "")),
         ServeLiveEvent::Thinking(text, rate) => {
             let mut payload = serde_json::json!({"text": text});
@@ -1668,6 +1743,7 @@ fn live_event(event: ServeLiveEvent) -> Option<ServeSse> {
             "proxy_side_note_started",
             serde_json::json!({"delivery_id": delivery_id}).to_string(),
         )),
+        ServeLiveEvent::InputCommitted => Some(ServeSse::new("input_committed", "")),
         ServeLiveEvent::OutputComplete
         | ServeLiveEvent::ProxySideNote(_)
         | ServeLiveEvent::ProxyBackend(_) => None,
@@ -2044,7 +2120,11 @@ async fn post_session_cd(
     use super::driver::commands::cwd::{CwdCommand, parse_cwd_command};
     let _guard = match parse_cwd_command(&req.command) {
         Some(CwdCommand::GoBack | CwdCommand::Switch(_)) => {
-            Some(session_lock(&state, &id).await.lock_owned().await)
+            let guard = session_lock(&state, &id).await.lock_owned().await;
+            if let Some(response) = adopted_turn_conflict(&state, &id) {
+                return response;
+            }
+            Some(guard)
         }
         _ => None,
     };

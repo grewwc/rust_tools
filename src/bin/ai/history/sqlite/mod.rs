@@ -101,15 +101,19 @@ pub(in crate::ai) use rollback::{
 pub(in crate::ai) use store::{
     ContextHistory, SessionListMetadata, SnapshotReadMeta, SnapshotStamp, append_history_sqlite,
     append_history_sqlite_for_model, append_proxy_input_sqlite, append_proxy_reply_sqlite,
-    coalesce_repeated_wait_wake_notes_sqlite, count_user_turns_sqlite,
+    begin_proxy_delivery_attempt, clear_proxy_delivery_attempt, coalesce_repeated_wait_wake_notes_sqlite,
+    commit_proxy_steer, count_user_turns_sqlite,
     message_count_sqlite_read_only, proxy_side_note_message_id, read_all_messages_sqlite,
     read_all_messages_sqlite_read_only, read_all_messages_with_models_sqlite,
     read_assistant_reply_sqlite, read_history_with_ids_sqlite, read_last_source_model_sqlite,
-    read_message_watermark_sqlite, read_previous_turn_messages_sqlite,
+    read_message_watermark_sqlite, read_previous_turn_messages_sqlite, read_proxy_delivery_attempt,
+    read_proxy_delivery_reply, save_proxy_delivery_reply, settle_proxy_delivery_reply,
     read_recent_reply_candidates_sqlite, read_stored_messages_by_ids_sqlite,
     read_stored_messages_sqlite, read_stored_messages_tail_sqlite, replace_all_messages_sqlite,
     reserve_turn_index_sqlite,
 };
+#[cfg(feature = "serve")]
+pub(in crate::ai) use store::read_proxy_delivery_prefix_id;
 pub(in crate::ai) use trim::{
     clear_session_history_sqlite, remap_session_asset_paths_sqlite, truncate_messages_sqlite,
     truncate_messages_to_user_turns_sqlite,

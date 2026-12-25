@@ -990,7 +990,7 @@ test("desktop Markdown tables use horizontal separators and a theme-aware header
   });
 });
 
-test("desktop table code is quieter without changing code outside tables", () => {
+test("desktop inline code uses borderless fills inside and outside tables", () => {
   assert.deepEqual(cssRule(desktopCss, ".msg.md table code"), {
     "font-size": "14px", background: "var(--tint-2)", border: "0",
     "border-radius": "3px", padding: "1px 3px",
@@ -998,13 +998,13 @@ test("desktop table code is quieter without changing code outside tables", () =>
   const code = responsiveRule(".msg.md code");
   assert.equal(code["font-size"], "14px");
   assert.equal(code.background, "var(--code-bg)");
-  assert.equal(code.border, "1px solid var(--line)");
+  assert.equal(code.border, "0");
   assert.equal(code.padding, "0 4px");
   assert.equal(code["overflow-wrap"], "anywhere");
   assert.deepEqual(cssRule(desktopCss, ".msg.md pre code"), {}, "code blocks keep their existing rules");
 });
 
-test("phone Markdown tables retain compact cells and the original code capsules", () => {
+test("phone Markdown tables keep compact cells and borderless inline code", () => {
   assert.deepEqual(responsiveRule(".msg.md table", true), { "border-collapse": "collapse", "font-size": "13px" });
   assert.deepEqual(responsiveRule(".msg.md th, .msg.md td", true), {
     border: "1px solid var(--line)", padding: "2px 6px", "text-align": "left",
@@ -1013,7 +1013,7 @@ test("phone Markdown tables retain compact cells and the original code capsules"
   const code = responsiveRule(".msg.md code", true);
   assert.equal(code["font-size"], "13px");
   assert.equal(code.background, "var(--code-bg)");
-  assert.equal(code.border, "1px solid var(--line)");
+  assert.equal(code.border, "0");
   assert.equal(code["border-radius"], "5px");
   assert.equal(code.padding, "0 4px");
   assert.deepEqual(responsiveRule(".msg.md table code", true), {});
@@ -1500,6 +1500,34 @@ for (const width of [390, 1280]) {
     await h.activateSummary(details, width <= 700 ? 1 : 0);
     h.flushToggles();
     assert.equal((await mount(h.stored.get("serve.foldopen"))).details.open, false);
+  });
+
+  test(`proxy offsets split history at visible prose and restore each fold at ${width}px`, async () => {
+    const first = "  🧭 first", second = "\n\n🚀 second", last = "\n\nLast";
+    const preview = "[codex] tool read";
+    const steps = [preview, "[codex] Failed — tool read", preview];
+    const message = { role: "assistant", message_id: 50, content: first + second + last, proxy_activity: steps };
+    const offsets = [first.length, first.length, first.length + second.length];
+    const mount = async (proxy_activity_offsets, saved) => {
+      const h = sessionFoldHarness(width, saved);
+      await h.context.loadHistory({ messages: [{ ...message, proxy_activity_offsets }], histTotal: 1, showAll: true });
+      const row = h.elements.msgs.children.find((node) => node._historyAssistant?.messageId === 50);
+      const folds = row.querySelectorAll(".traecli-activity-group").map((group) => group.querySelector("details"));
+      return { h, row, folds };
+    };
+    const { h, row, folds } = await mount(offsets);
+    assert.deepEqual(row.children.map((node) => node.querySelector("summary")?.textContent ?? node.textContent.trim()),
+      ["🧭 first", "codex activity · 2 · 1 failed", "🚀 second", "codex activity · 1", "Last"]);
+    assert.deepEqual(folds.map((fold) => JSON.parse(fold.dataset.foldKey.slice("traecli-activity:".length)).at(-1)), [0, 2]);
+    await h.activateSummary(folds[1], width <= 700 ? 1 : 0);
+    h.flushToggles();
+    const reopened = await mount(offsets, h.stored.get("serve.foldopen"));
+    assert.deepEqual(reopened.folds.map((fold) => !!fold.open), [false, true]);
+
+    const invalid = await mount([3, first.length, offsets[2]]);
+    assert.equal(invalid.folds.length, 1, "a position inside the emoji uses the legacy layout");
+    assert.equal(invalid.row.children[0].querySelector("summary").textContent, "codex activity · 3 · 1 failed");
+    assert.match(invalid.row.children[1].textContent, /🧭 first[\s\S]*🚀 second/);
   });
 
   for (const stored of [false, true]) test(`completed execution groups collapse only on blank double clicks (${stored ? "history" : "live"}) at ${width}px`, async () => {

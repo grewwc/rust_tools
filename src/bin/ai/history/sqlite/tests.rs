@@ -174,6 +174,8 @@ fn stored_message_missing_timestamps_stay_absent() {
 
 #[test]
 fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
+    use super::super::ProxyReplyMetadata;
+
     let dir = std::env::temp_dir().join(format!("proxy-activity-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("history.db");
@@ -182,43 +184,83 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
         vec![msg("user", "old prompt"), msg("assistant", "old reply")],
     )
     .unwrap();
+    let legacy_activity = ["[traecli] tool legacy".into()];
+    append_proxy_reply_sqlite(
+        &path,
+        None,
+        "legacy reply".into(),
+        ProxyReplyMetadata {
+            activity: &legacy_activity,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     open_history_db(&path)
         .unwrap()
-        .execute_batch("ALTER TABLE messages DROP COLUMN proxy_activity; PRAGMA user_version = 9;")
+        .execute_batch(
+            "ALTER TABLE messages DROP COLUMN proxy_activity_offsets;
+             ALTER TABLE messages DROP COLUMN proxy_input_message_id;
+             PRAGMA user_version = 10;",
+        )
         .unwrap();
 
     let old = read_stored_messages_sqlite(&path, 0).unwrap();
-    assert_eq!(old.len(), 2);
-    assert!(old.iter().all(|row| row.proxy_activity.is_empty()));
-    assert!(
-        read_stored_messages_tail_sqlite(&path, 1).unwrap().1[0]
-            .proxy_activity
-            .is_empty()
-    );
+    assert_eq!(old.len(), 3);
+    assert!(old[..2].iter().all(|row| row.proxy_activity.is_empty()));
+    assert_eq!(old[2].proxy_activity, legacy_activity);
+    assert!(old[2].proxy_activity_offsets.is_none());
+    assert!(old[2].proxy_input_message_id.is_none());
+    let legacy_tail = read_stored_messages_tail_sqlite(&path, 1, false).unwrap().messages;
+    assert_eq!(legacy_tail[0].proxy_activity, legacy_activity);
+    assert!(legacy_tail[0].proxy_activity_offsets.is_none());
 
     let mut activity: Vec<String> = (0..1_024)
         .map(|i| format!("[traecli] tool read: \"文件 {i}\""))
         .collect();
     activity.insert(4, "[traecli] Failed — command: sample".into());
-    append_proxy_reply_sqlite(&path, None, String::new(), &activity).unwrap();
+    let offsets = vec![3; activity.len()];
+    let input_id = append_proxy_input_sqlite(&path, "relayed prompt".into(), &[]).unwrap();
+    let answer = "😀A\n\nnext";
+    append_proxy_reply_sqlite(
+        &path,
+        None,
+        answer.into(),
+        ProxyReplyMetadata {
+            activity: &activity,
+            activity_offsets: Some(&offsets),
+            input_message_id: Some(input_id),
+        },
+    )
+    .unwrap();
 
     let rows = read_stored_messages_sqlite(&path, 0).unwrap();
-    assert_eq!(rows.len(), 3);
+    assert_eq!(rows.len(), 5);
     assert_eq!(rows[1].message, old[1].message);
     assert!(rows[1].proxy_activity.is_empty());
-    assert_eq!(rows[2].message.content, "");
-    assert!(super::super::is_proxy_transcript_message(&rows[2].message));
-    assert_eq!(rows[2].proxy_activity, activity);
+    assert_eq!(rows[2].proxy_activity, legacy_activity);
+    assert!(rows[2].proxy_activity_offsets.is_none());
+    let reply = &rows[4];
+    assert_eq!(reply.message.content, answer);
+    assert!(super::super::is_proxy_transcript_message(&reply.message));
+    assert_eq!(reply.proxy_activity, activity);
+    assert_eq!(
+        reply.proxy_activity_offsets.as_deref(),
+        Some(offsets.as_slice())
+    );
+    assert_eq!(reply.proxy_input_message_id, Some(input_id));
     assert!(
-        serde_json::to_value(&rows[2].message)
+        serde_json::to_value(&reply.message)
             .unwrap()
             .get("proxy_activity")
             .is_none()
     );
-    let (total, tail) = read_stored_messages_tail_sqlite(&path, 1).unwrap();
-    assert_eq!(total, 3);
-    assert_eq!(tail[0].message_id, rows[2].message_id);
+    let tail = read_stored_messages_tail_sqlite(&path, 1, false).unwrap();
+    assert_eq!(tail.total, 5);
+    let tail = tail.messages;
+    assert_eq!(tail[0].message_id, reply.message_id);
     assert_eq!(tail[0].proxy_activity, activity);
+    assert_eq!(tail[0].proxy_activity_offsets, reply.proxy_activity_offsets);
+    assert_eq!(tail[0].proxy_input_message_id, Some(input_id));
     assert_eq!(
         read_context_history_sqlite(&path, "proxy-activity")
             .unwrap()
@@ -230,7 +272,7 @@ fn proxy_activity_migrates_old_rows_and_round_trips_full_and_tail() {
 
 #[test]
 fn proxy_side_note_activity_is_atomic_with_delivery() {
-    use super::super::proxy_side_note_delivery_message;
+    use super::super::{ProxyReplyMetadata, proxy_side_note_delivery_message};
 
     let dir =
         std::env::temp_dir().join(format!("proxy-activity-delivery-{}", uuid::Uuid::new_v4()));
@@ -240,7 +282,7 @@ fn proxy_side_note_activity_is_atomic_with_delivery() {
     let conn = open_history_db(&path).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER reject_activity BEFORE INSERT ON messages
-         WHEN NEW.proxy_activity IS NOT NULL
+         WHEN NEW.proxy_activity_offsets IS NOT NULL
          BEGIN SELECT RAISE(ABORT, 'test interrupted proxy reply'); END;",
     )
     .unwrap();
@@ -254,8 +296,12 @@ fn proxy_side_note_activity_is_atomic_with_delivery() {
                 "user",
                 "delivery-1",
             )),
-            "reply".into(),
-            &activity,
+            "😀reply".into(),
+            ProxyReplyMetadata {
+                activity: &activity,
+                activity_offsets: Some(&[2]),
+                input_message_id: None,
+            },
         )
     };
     assert!(append().is_err());
@@ -270,16 +316,130 @@ fn proxy_side_note_activity_is_atomic_with_delivery() {
         .execute_batch("DROP TRIGGER reject_activity")
         .unwrap();
     append().unwrap();
-    let (total, rows) = read_stored_messages_tail_sqlite(&path, 2).unwrap();
-    assert_eq!(total, 3);
+    let tail = read_stored_messages_tail_sqlite(&path, 2, false).unwrap();
+    assert_eq!(tail.total, 3);
+    let rows = tail.messages;
     assert_eq!(
         proxy_side_note_message_id(&path, "delivery-1", "user").unwrap(),
         Some(rows[0].message_id)
     );
     assert!(rows[0].proxy_activity.is_empty());
-    assert_eq!(rows[1].message.content, "reply");
+    assert_eq!(rows[1].message.content, "😀reply");
     assert_eq!(rows[1].proxy_activity, activity);
+    assert_eq!(rows[1].proxy_activity_offsets.as_deref(), Some(&[2][..]));
+    assert_eq!(rows[1].proxy_input_message_id, Some(rows[0].message_id));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn proxy_history_invalidation_releases_pending_delivery_and_fences_stale_settlement() {
+    use super::super::{
+        ProxyDeliveryAttempt, ProxyReplyMetadata, SessionProxyTarget, SessionServeProxy,
+        proxy_side_note_delivery_message,
+    };
+
+    for (transition, kept) in [("rows", 2), ("turns", 2), ("all", 0), ("checkpoint", 4)] {
+        let dir = std::env::temp_dir().join(format!("proxy-invalidation-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("history.db");
+        let proxy = SessionServeProxy {
+            session_id: "test-proxy".into(),
+            cwd: dir.clone(),
+            thread_id: Some("codex:old-thread".into()),
+            thread_sandbox: Some("danger-full-access".into()),
+            target: SessionProxyTarget::Selected {
+                backend: "codex".into(),
+                model: None,
+                inherit_session_backend: false,
+            },
+        };
+        write_session_serve_proxy_sqlite(&path, Some(&proxy)).unwrap();
+        append_proxy_reply_sqlite(
+            &path,
+            Some(proxy_side_note_delivery_message(
+                "Confirmed note".into(),
+                "user",
+                "confirmed",
+            )),
+            "Confirmed answer".into(),
+            ProxyReplyMetadata::default(),
+        )
+        .unwrap();
+        let input = append_proxy_input_sqlite(&path, "New proxy input".into(), &[]).unwrap();
+        let attempt = ProxyDeliveryAttempt {
+            backend: "codex".into(),
+            thread_id: "old-thread".into(),
+            turn_id: Some("old-turn".into()),
+            delivery_id: "queued".into(),
+            submission_id: None,
+        };
+        let metadata = ProxyReplyMetadata {
+            input_message_id: Some(input),
+            ..Default::default()
+        };
+        begin_proxy_delivery_attempt(&path, &attempt).unwrap();
+        save_proxy_delivery_reply(&path, &attempt, "Confirmed prefix", metadata, Value::Null)
+            .unwrap();
+        let prefix = read_proxy_delivery_reply(&path).unwrap().unwrap();
+        let before = read_stored_messages_sqlite(&path, 0).unwrap();
+
+        match transition {
+            "rows" => truncate_messages_sqlite(&path, kept).unwrap(),
+            "turns" => truncate_messages_to_user_turns_sqlite(&path, 1).unwrap(),
+            "all" => truncate_messages_sqlite(&path, 0).unwrap(),
+            "checkpoint" => {
+                super::rollback::rebase_metadata_after_rollback(&path, 0, 0, 0, None).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let saved = read_session_serve_proxy_sqlite(&path).unwrap().unwrap();
+        assert_eq!(saved.target, proxy.target, "{transition}");
+        assert!(saved.thread_id.is_none(), "{transition}");
+        assert!(saved.thread_sandbox.is_none(), "{transition}");
+        assert!(
+            read_proxy_delivery_attempt(&path).unwrap().is_none(),
+            "{transition}"
+        );
+        assert!(
+            read_proxy_delivery_reply(&path).unwrap().is_none(),
+            "{transition}"
+        );
+
+        let retry = ProxyDeliveryAttempt {
+            backend: attempt.backend.clone(),
+            thread_id: "new-thread".into(),
+            turn_id: None,
+            delivery_id: attempt.delivery_id.clone(),
+            submission_id: None,
+        };
+        begin_proxy_delivery_attempt(&path, &retry).unwrap();
+        let error = settle_proxy_delivery_reply(
+            &path,
+            &attempt,
+            prefix.prefix_message_id,
+            "Stale reply",
+            metadata,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "proxy steer attempt changed before settlement"
+        );
+        assert_eq!(read_proxy_delivery_attempt(&path).unwrap(), Some(retry));
+        let after = read_stored_messages_sqlite(&path, 0).unwrap();
+        assert_eq!(after.len(), kept);
+        for (after, before) in after.iter().zip(&before) {
+            assert_eq!(after.message_id, before.message_id);
+            assert_eq!(after.message.content, before.message.content);
+        }
+        let confirmed_id = (kept > 0).then_some(before[0].message_id);
+        assert_eq!(
+            proxy_side_note_message_id(&path, "confirmed", "user").unwrap(),
+            confirmed_id,
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[test]
@@ -1034,7 +1194,7 @@ fn first_user_prompt_skips_preserved_content_notices_and_proxy_side_notes() {
 
 #[test]
 fn first_user_prompt_skips_cached_proxy_side_note() {
-    use super::super::proxy_side_note_delivery_message;
+    use super::super::{ProxyReplyMetadata, proxy_side_note_delivery_message};
 
     let dir = std::env::temp_dir().join(format!("first-prompt-proxy-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1047,13 +1207,16 @@ fn first_user_prompt_skips_cached_proxy_side_note() {
             "delivery-1",
         )),
         "Private proxy answer".into(),
-        &["Private activity".into()],
+        ProxyReplyMetadata {
+            activity: &["Private activity".into()],
+            ..Default::default()
+        },
     )
     .unwrap();
     assert_eq!(read_first_user_prompt_sqlite(&path).unwrap(), None);
 
     let prompt = "[[image:image.png]]\nTroubleshoot proxy title generation";
-    append_proxy_input_sqlite(&path, prompt.into()).unwrap();
+    append_proxy_input_sqlite(&path, prompt.into(), &[]).unwrap();
     assert_eq!(
         read_session_list_metadata_sqlite(&path)
             .unwrap()
@@ -1437,7 +1600,7 @@ fn canonical_messages_are_unchanged_by_context_snapshots() {
 #[test]
 fn compaction_preflight_excludes_hidden_proxy_rows() {
     use super::super::compress::{COMPRESSED_TOOL_EVIDENCE_MARKER, INCREMENTAL_SUMMARY_PREFIX};
-    use super::super::{proxy_side_note_message, proxy_transcript_message};
+    use super::super::{ProxyInputImage, proxy_side_note_message, proxy_transcript_message};
 
     const POLICY: &str = "proxy-preflight";
     let dir = std::env::temp_dir().join(format!("proxy-preflight-{}", uuid::Uuid::new_v4()));
@@ -1462,6 +1625,15 @@ fn compaction_preflight_excludes_hidden_proxy_rows() {
             ),
             proxy_side_note_message("hidden side note".to_string(), "agent"),
         ],
+    )
+    .unwrap();
+    append_proxy_input_sqlite(
+        &path,
+        "Review [[image:shot.png]]".into(),
+        &[ProxyInputImage {
+            name: "shot.png".into(),
+            asset: "attachments/capture/0.png".into(),
+        }],
     )
     .unwrap();
 

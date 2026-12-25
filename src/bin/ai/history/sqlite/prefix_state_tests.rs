@@ -528,7 +528,7 @@ fn b2_prefix_state_policy_mismatch_keeps_physical_cas_token() {
             .unwrap(),
         migrations::HISTORY_SCHEMA_VERSION
     );
-    assert_eq!(migrations::HISTORY_SCHEMA_VERSION, 9);
+    assert_eq!(migrations::HISTORY_SCHEMA_VERSION, 11);
     assert_eq!(
         conn.query_row(
             "SELECT COUNT(*) FROM sqlite_master

@@ -2807,20 +2807,25 @@ mod tests {
 
     #[tokio::test]
     async fn serve_proxy_session_title_uses_only_explicit_seed() {
-        use crate::ai::history::{append_proxy_input, append_proxy_reply, proxy_side_note_message};
+        use crate::ai::history::{
+            ProxyReplyMetadata, append_proxy_input, append_proxy_reply, proxy_side_note_message,
+        };
 
         let root = std::env::temp_dir().join(format!("proxy-title-{}", uuid::Uuid::new_v4()));
         let history_file = root.join("history.sqlite");
         let store = session_title_store(&history_file);
-        let id = "proxy-title";
+        let id = "proxy-explicit-title";
         let path = store.session_history_file(id);
         let prompt = "[[image:image.png]]\nRestore login after timeout";
-        append_proxy_input(&path, prompt.into()).unwrap();
+        append_proxy_input(&path, prompt.into(), &[]).unwrap();
         append_proxy_reply(
             &path,
             Some(proxy_side_note_message("Private side note".into(), "agent")),
             "Private relay answer".into(),
-            &["Private activity".into()],
+            ProxyReplyMetadata {
+                activity: &["Private activity".into()],
+                ..Default::default()
+            },
         )
         .unwrap();
 

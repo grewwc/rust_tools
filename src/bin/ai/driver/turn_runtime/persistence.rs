@@ -17,7 +17,8 @@ pub(in crate::ai::driver::turn_runtime) fn persist_pending_turn_messages_with_st
     if ephemeral || *persisted_turn_messages >= turn_messages.len() {
         return true;
     }
-    if *persisted_turn_messages == 0 {
+    let first_batch = *persisted_turn_messages == 0;
+    if first_batch {
         if let Some(first) = turn_messages.first() {
             let _ = crate::ai::history::coalesce_repeated_wait_wake_notes(history_file, first);
         }
@@ -31,6 +32,14 @@ pub(in crate::ai::driver::turn_runtime) fn persist_pending_turn_messages_with_st
         return false;
     }
     *persisted_turn_messages = turn_messages.len();
+    if first_batch
+        && turn_messages.iter().any(|message| {
+            message.role == "user"
+                && !crate::ai::history::is_runtime_synthetic_user_message(message)
+        })
+    {
+        crate::ai::background::publish_serve_input_committed();
+    }
     true
 }
 

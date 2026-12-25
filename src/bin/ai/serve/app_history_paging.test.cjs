@@ -15,7 +15,7 @@ assert.ok(start > 0 && end > start, "loadOlderHistory must stay extractable");
 test("a grown history fetch remains expanded when rendered", () => {
   const render = page.slice(page.indexOf("async function loadHistory("), start);
   assert.match(render, /const expandedWindow =/);
-  assert.match(render, /historyRowsOf\(msgs, histTotal,[^;]*\|\| expandedWindow\)/);
+  assert.match(render, /historyRowsOf\(transcript, histTotal,[^;]*\|\| expandedWindow\)/);
 });
 
 function harness({ windowSession = "s", shown = 200, total = 900, loading = 0, pid = "s" } = {}) {

@@ -38,6 +38,7 @@ pub(crate) enum ProxyOutputMode {
     #[default]
     Terminal,
     Streaming(i64),
+    Quiet,
     Buffered {
         delivery_id: String,
     },
@@ -51,6 +52,7 @@ pub(crate) struct ProxyOutcome {
     pub(crate) resume_rejected: bool,
     pub(crate) answer: String,
     pub(crate) activity: Vec<String>,
+    pub(crate) activity_offsets: Vec<usize>,
     pub(crate) failure: Option<String>,
     buffered_output: Vec<ProxyOutput>,
 }
@@ -82,9 +84,9 @@ impl ProxyOutput {
             Self::Answer { separator, text } => {
                 if live {
                     if !separator.is_empty() {
-                        background::publish_serve_delta(separator);
+                        background::publish_serve_proxy_delta(separator, input_message_id);
                     }
-                    background::publish_serve_delta(&text);
+                    background::publish_serve_proxy_delta(&text, input_message_id);
                 } else if !background::is_serve_sse_child() {
                     print_line(&text);
                 }
@@ -195,7 +197,7 @@ fn run_proxy_exec(
     let _stdin_writer = write_exec_prompt(&mut child, prompt);
 
     let mut trace = ExecTrace {
-        output_mode,
+        transcript: ProxyTranscript::new(output_mode),
         ..Default::default()
     };
     let status = loop {
@@ -258,7 +260,7 @@ fn run_proxy_exec(
             } else {
                 failure = if !trace.turn_completed && trace.error.is_some() {
                     trace.error
-                } else if trace.answer.trim().is_empty()
+                } else if trace.transcript.answer.trim().is_empty()
                     && (!trace.turn_completed || !trace.saw_tool_activity)
                 {
                     Some(format!("[proxy] {name} exited without an assistant reply."))
@@ -275,13 +277,14 @@ fn run_proxy_exec(
     Ok(ProxyOutcome {
         session_id: trace.session_id,
         thread_confirmed: !trace.auth_error
-            && (trace.turn_completed || !trace.answer.trim().is_empty() || trace.saw_tool_activity),
+            && (trace.turn_completed || !trace.transcript.answer.trim().is_empty() || trace.saw_tool_activity),
         turn_started: trace.turn_started,
         resume_rejected,
-        answer: trace.answer,
-        activity: trace.activity,
+        answer: trace.transcript.answer,
+        activity: trace.transcript.activity,
+        activity_offsets: trace.transcript.activity_offsets,
         failure,
-        buffered_output: trace.buffered_output,
+        buffered_output: trace.transcript.buffered_output,
     })
 }
 
@@ -308,34 +311,46 @@ fn read_lines(
 }
 
 #[derive(Default)]
-struct ExecTrace {
-    session_id: Option<String>,
-    turn_started: bool,
-    turn_completed: bool,
-    answer: String,
-    activity: Vec<String>,
+pub(crate) struct ProxyTranscript {
+    pub(crate) answer: String,
+    answer_utf16_len: usize,
+    pub(crate) activity: Vec<String>,
+    pub(crate) activity_offsets: Vec<usize>,
     activity_json_bytes: usize,
     activity_limit_reached: bool,
-    saw_tool_activity: bool,
-    waiting_for_compaction: bool,
-    error: Option<String>,
-    session_lookup_failed: bool,
-    auth_error: bool,
-    wrong_thread: bool,
     output_mode: ProxyOutputMode,
     buffered_output: Vec<ProxyOutput>,
 }
 
-impl ExecTrace {
+impl ProxyTranscript {
+    pub(crate) fn new(output_mode: ProxyOutputMode) -> Self {
+        Self { output_mode, ..Default::default() }
+    }
+
+    pub(crate) fn bind_live_input(&mut self, id: i64) {
+        if background::serve_live_streaming() {
+            self.output_mode = ProxyOutputMode::Streaming(id);
+        }
+    }
+
+    pub(crate) fn push_answer(&mut self, separator: &'static str, text: String) {
+        self.answer.push_str(separator);
+        self.answer.push_str(&text);
+        // JavaScript slices the persisted answer in UTF-16 code units.
+        self.answer_utf16_len += separator.len() + text.encode_utf16().count();
+        self.output(ProxyOutput::Answer { separator, text });
+    }
+
     fn output(&mut self, event: ProxyOutput) {
         match &self.output_mode {
             ProxyOutputMode::Buffered { .. } => self.buffered_output.push(event),
             ProxyOutputMode::Streaming(input_id) => event.publish(Some(*input_id)),
+            ProxyOutputMode::Quiet => {}
             ProxyOutputMode::Terminal => event.publish(None),
         }
     }
 
-    fn record_activity(&mut self, backend: &str, text: String, failed: bool) {
+    pub(crate) fn record_activity(&mut self, backend: &str, text: String, failed: bool) {
         if self.activity_limit_reached {
             return;
         }
@@ -357,13 +372,30 @@ impl ExecTrace {
         };
         let index = self.activity.len();
         self.activity.push(text.clone());
+        self.activity_offsets.push(self.answer_utf16_len);
         self.output(ProxyOutput::Activity {
             text,
             failed,
             index,
         });
     }
+}
 
+#[derive(Default)]
+struct ExecTrace {
+    session_id: Option<String>,
+    turn_started: bool,
+    turn_completed: bool,
+    saw_tool_activity: bool,
+    waiting_for_compaction: bool,
+    error: Option<String>,
+    session_lookup_failed: bool,
+    auth_error: bool,
+    wrong_thread: bool,
+    transcript: ProxyTranscript,
+}
+
+impl ExecTrace {
     fn render(&mut self, line: OutputLine, backend: &dyn Backend, resume_id: Option<&str>) {
         if self.wrong_thread {
             return;
@@ -403,7 +435,7 @@ impl ExecTrace {
             matches!(kind, "turn.started" | "turn.completed") || kind.starts_with("item.");
         if started
             && !self.turn_started
-            && let ProxyOutputMode::Buffered { delivery_id } = &self.output_mode
+            && let ProxyOutputMode::Buffered { delivery_id } = &self.transcript.output_mode
         {
             background::publish_serve_frame(ServeLiveKind::ProxySideNoteStarted, delivery_id);
         }
@@ -414,10 +446,8 @@ impl ExecTrace {
         }
         if let Some(text) = completed_agent_message(&event) {
             let text = sanitize_for_terminal(text);
-            let separator = if self.answer.is_empty() { "" } else { "\n\n" };
-            self.answer.push_str(separator);
-            self.answer.push_str(&text);
-            self.output(ProxyOutput::Answer { separator, text });
+            let separator = if self.transcript.answer.is_empty() { "" } else { "\n\n" };
+            self.transcript.push_answer(separator, text);
         } else if matches!(kind, "error" | "turn.failed") {
             let message = exec_error_message(&event).unwrap_or("The backend reported an error.");
             self.auth_error |= is_auth_error_value(&event) || is_auth_error_value(&event["error"]);
@@ -432,7 +462,7 @@ impl ExecTrace {
                 Some("queued" | "waiting") if !self.waiting_for_compaction => {
                     self.waiting_for_compaction = true;
                     let text = format!("[{tag}] Waiting to compact context.");
-                    self.record_activity(tag, text, false);
+                    self.transcript.record_activity(tag, text, false);
                 }
                 Some("ready") => self.waiting_for_compaction = false,
                 _ => {}
@@ -450,7 +480,7 @@ impl ExecTrace {
                 self.saw_tool_activity = true;
                 let status = if failed { "Failed — " } else { "" };
                 let text = sanitize_for_terminal(&item_activity(item));
-                self.record_activity(tag, format!("[{tag}] {status}{text}"), failed);
+                self.transcript.record_activity(tag, format!("[{tag}] {status}{text}"), failed);
             }
         }
     }
@@ -710,7 +740,7 @@ printf '%s\n' '{"type":"turn.completed"}'"#,
         let (_, frames) = capture_serve_frames(|| {
             with_serve_live_streaming_for_test(true, || outcome.publish_buffered_output(Some(37)))
         });
-        assert_eq!(frames[0], (ServeLiveKind::Delta, "first".into()));
+        assert_eq!(frames[0], (ServeLiveKind::ProxyDelta, "37\nfirst".into()));
         for (index, (kind, payload)) in frames[1..3].iter().enumerate() {
             assert_eq!(*kind, ServeLiveKind::ProxyActivity);
             let value: Value = serde_json::from_str(payload).unwrap();
@@ -721,8 +751,8 @@ printf '%s\n' '{"type":"turn.completed"}'"#,
         assert_eq!(
             frames[3..],
             [
-                (ServeLiveKind::Delta, "\n\n".into()),
-                (ServeLiveKind::Delta, "second".into()),
+                (ServeLiveKind::ProxyDelta, "37\n\n\n".into()),
+                (ServeLiveKind::ProxyDelta, "37\nsecond".into()),
             ]
         );
     }
@@ -808,7 +838,7 @@ JSONL"#,
         }
         assert_eq!(
             frames[2],
-            (ServeLiveKind::Delta, "fixture reply".to_owned())
+            (ServeLiveKind::ProxyDelta, "41\nfixture reply".to_owned())
         );
     }
 
@@ -892,14 +922,80 @@ JSONL"#,
     }
 
     #[test]
+    fn serve_proxy_activity_offsets_follow_the_emitted_utf16_prose() {
+        let preview =
+            serde_json::json!({"type":"item.started", "item":{"type":"tool_use", "name":"read"}});
+        let answer = |text: &str| serde_json::json!({"type":"item.completed", "item":{"type":"agent_message", "text":text}});
+        for backend in [BackendId::CODEX, BackendId::TRAECLI] {
+            let backend = backend.resolve();
+            let mut trace = ExecTrace {
+                transcript: ProxyTranscript::new(ProxyOutputMode::Buffered {
+                    delivery_id: "note".into(),
+                }),
+                ..Default::default()
+            };
+            for event in [
+                preview.clone(),
+                answer(" 段🧭"),
+                preview.clone(),
+                preview.clone(),
+                answer("🚀 next"),
+                preview.clone(),
+            ] {
+                trace.render(
+                    OutputLine::Stdout(event.to_string()),
+                    backend.as_ref(),
+                    None,
+                );
+            }
+            assert_eq!(trace.transcript.answer, " 段🧭\n\n🚀 next");
+            assert_eq!(trace.transcript.activity_offsets, [0, 4, 4, 13]);
+            let mut streamed_answer = String::new();
+            for event in &trace.transcript.buffered_output {
+                match event {
+                    ProxyOutput::Answer { separator, text } => {
+                        streamed_answer.push_str(separator);
+                        streamed_answer.push_str(text);
+                    }
+                    ProxyOutput::Activity { index, .. } => {
+                        assert_eq!(
+                            trace.transcript.activity_offsets[*index],
+                            streamed_answer.encode_utf16().count()
+                        );
+                    }
+                }
+            }
+            assert_eq!(streamed_answer, trace.transcript.answer);
+        }
+    }
+
+    #[test]
+    fn serve_proxy_activity_replay_owns_every_chunk_of_a_unicode_delta() {
+        let text = "🧭\n".repeat(background::MAX_SERVE_FRAME_BYTES);
+        let (_, frames) = capture_serve_frames(|| {
+            with_serve_live_streaming_for_test(true, || {
+                background::publish_serve_proxy_delta(&text, Some(37));
+            })
+        });
+        assert!(frames.len() > 1);
+        let mut output = String::new();
+        for (kind, payload) in frames {
+            assert_eq!(kind, ServeLiveKind::ProxyDelta);
+            assert!(payload.len() <= background::MAX_SERVE_FRAME_BYTES);
+            output.push_str(payload.strip_prefix("37\n").unwrap());
+        }
+        assert_eq!(output, text);
+    }
+
+    #[test]
     fn serve_proxy_activity_previews_are_bounded_and_report_omissions() {
         for (name, count_bound) in [("read".to_owned(), true), ("界".repeat(4_000), false)] {
             let event = serde_json::json!({"type":"item.started", "item":{"type":"tool_use", "name": name}});
             let line = event.to_string();
             let mut trace = ExecTrace {
-                output_mode: ProxyOutputMode::Buffered {
+                transcript: ProxyTranscript::new(ProxyOutputMode::Buffered {
                     delivery_id: "pending-note".into(),
-                },
+                }),
                 ..Default::default()
             };
             for _ in 0..MAX_ACTIVITY_ITEMS + 2 {
@@ -910,15 +1006,16 @@ JSONL"#,
                 );
             }
             assert_eq!(
-                trace.activity.last().unwrap(),
+                trace.transcript.activity.last().unwrap(),
                 "[traecli] Additional activity omitted (preview limit reached)."
             );
-            assert_eq!(trace.activity.len() == MAX_ACTIVITY_ITEMS, count_bound);
-            assert_eq!(trace.buffered_output.len(), trace.activity.len());
-            assert!(serde_json::to_vec(&trace.activity).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
+            assert_eq!(trace.transcript.activity.len() == MAX_ACTIVITY_ITEMS, count_bound);
+            assert_eq!(trace.transcript.buffered_output.len(), trace.transcript.activity.len());
+            assert_eq!(trace.transcript.activity_offsets, vec![0; trace.transcript.activity.len()]);
+            assert!(serde_json::to_vec(&trace.transcript.activity).unwrap().len() <= MAX_ACTIVITY_JSON_BYTES);
             let (_, frames) = capture_serve_frames(|| {
                 with_serve_live_streaming_for_test(true, || {
-                    for event in trace.buffered_output {
+                    for event in trace.transcript.buffered_output {
                         event.publish(Some(50));
                     }
                 })
@@ -929,7 +1026,7 @@ JSONL"#,
                     .all(|(kind, text)| *kind == ServeLiveKind::ProxyActivity
                         && text.len() <= background::MAX_SERVE_FRAME_BYTES)
             );
-            assert_eq!(frames.len(), trace.activity.len());
+            assert_eq!(frames.len(), trace.transcript.activity.len());
         }
     }
 

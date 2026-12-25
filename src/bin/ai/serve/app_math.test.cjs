@@ -2054,7 +2054,10 @@ function historyHarness({
     // Phone layout: no desktop owner state absorbs the rebuild's clamp.
     window: { matchMedia: () => ({ matches: false }) },
     resetTranscriptScroll() { scrollEvents.push("reset"); },
-    historyRowsOf: () => ({ rows, shownCount: rows.length }),
+    historyRowsOf: (msgs, total) => ({
+      rows, shownCount: rows.length,
+      canonicalIndexAt: (i) => msgs[i].canonical_index ?? Math.max(0, (total ?? msgs.length) - msgs.length) + i,
+    }),
     histKey: () => "tail", histEndsTurn: () => true, historyEndsUnanswered: () => true,
     syncStopButton() {}, renderSessionBar() {}, attachLiveBox() {}, showTurnRate() {},
     updateQuestionButton() {},
@@ -2465,6 +2468,7 @@ test("a stale live box is not reattached beside canonical history", () => {
   const root = { appended: [], appendChild(node) { this.appended.push(node); }, scrollTop: 0, scrollHeight: 10 };
   const context = vm.createContext({
     sessionId: "s", staleBox: box, turns: new Map([["s", { box }]]),
+    eventSession: "", recoveredView: null,
     $: () => root, armHistoryFollow() {}, pendingUserInputs: new Map(),
     shouldFollowOutput: () => true, followOutput() {},
   });

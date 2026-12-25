@@ -7,6 +7,9 @@ use super::*;
 #[derive(Debug, Deserialize)]
 pub(crate) struct FileQuery {
     pub(crate) path: String,
+    /// Captured attachments resolve within the session assets directory.
+    #[serde(default)]
+    pub(crate) asset: bool,
 }
 
 /// Media extensions the preview route serves. Other extensions are rejected
@@ -145,8 +148,12 @@ pub(crate) async fn get_session_file(
     // the preview root must track `/cd` for this session exactly like the
     // turn children's `.current_dir()` does. This session's assets dir is a
     // second, per-request root.
-    let workspace_root = session_cwd(&state, &id);
-    let roots = vec![workspace_root, store.session_assets_dir(&id)];
+    let assets = store.session_assets_dir(&id);
+    let roots = if q.asset {
+        vec![assets]
+    } else {
+        vec![session_cwd(&state, &id), assets]
+    };
     let file = match resolve_preview(&q.path, &roots) {
         Ok(file) => file,
         Err(reject) => {

@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 mod agent_team;
 
+pub(crate) mod app_server;
 mod backend;
 pub(crate) mod backend_session;
 pub(crate) mod backends;
@@ -68,7 +69,7 @@ pub(crate) use recovery::*;
 pub(crate) use registry::*;
 pub(crate) use report::*;
 pub(crate) use spawn::*;
-pub(crate) use traecli::{ProxyOutputMode, run_proxy_turn};
+pub(crate) use traecli::{ProxyOutputMode, ProxyTranscript, run_proxy_turn};
 #[cfg(test)]
 pub(crate) use traecli::{
     prepare_traecli_continuation, record_traecli_session, resolve_continue_target,

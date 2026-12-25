@@ -125,7 +125,7 @@ test("desktop light user bubbles and quotations restore the baseline accent and 
   assert.equal(quote["border-left"], "3px solid var(--line)");
   assert.equal(quote["border-color"], "var(--acc-line)");
   assert.equal(quote["border-radius"], "0 10px 10px 0");
-  assert.equal(restoredRule(".msg.md code").border, "1px solid var(--line)");
+  assert.equal(restoredRule(".msg.md code").border, "0", "inline code has no outline");
   for (const cell of ["th", "td"]) {
     assert.equal(restoredRule(".msg.md " + cell).border, "0");
     assert.equal(restoredRule(".msg.md " + cell)["border-bottom"], "1px solid var(--card-edge)");

@@ -198,8 +198,23 @@ pub(crate) struct ExecutionIdentity {
 pub(crate) struct ProxyLaunch<'a> {
     pub(crate) cwd: &'a Path,
     pub(crate) writable_roots: &'a [PathBuf],
+    pub(crate) images: &'a [PathBuf],
     pub(crate) session_id: Option<&'a str>,
     pub(crate) identity: &'a ExecutionIdentity,
+}
+
+impl ProxyLaunch<'_> {
+    pub(super) fn push_prompt_args(&self, command: &mut Command) {
+        for image in self.images {
+            command.arg("--image").arg(image);
+        }
+        // Fresh exec accepts multiple values after --image. End the option
+        // list before the stdin prompt placeholder so it stays positional.
+        if !self.images.is_empty() {
+            command.arg("--");
+        }
+        command.arg("-");
+    }
 }
 
 pub(super) fn external_identity(
@@ -612,6 +627,9 @@ pub(crate) trait Backend: Send + Sync {
     fn attribution(&self, context: &ModelContext<'_>) -> ExecutionIdentity;
     fn continuation(&self, context: &ContinueContext<'_>) -> Result<Continuation, String>;
     fn model_names(&self) -> Vec<String>;
+    fn app_server_profile(&self) -> Option<super::app_server::AppServerProfile> {
+        None
+    }
     fn proxy_command(&self, _launch: &ProxyLaunch<'_>) -> io::Result<Command> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,

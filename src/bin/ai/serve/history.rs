@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use super::*;
 use crate::ai::history::{
     Message, StoredMessage, is_proxy_transcript_message, proxy_side_note_author,
+    read_proxy_delivery_prefix_id, read_stored_messages_by_ids_sqlite,
 };
 
 /// Server-side cap for history preview counts. The `questions` navigator
@@ -29,8 +30,8 @@ fn is_serve_assistant_conclusion(message: &Message) -> bool {
 
 /// Request body for `POST /sessions/{id}/rewind`: the canonical (0-based)
 /// index into the session's full message list of the user message to rewind
-/// to. The mobile client learns that index as
-/// `X-History-Total - shown.length + bubble_index` (see `read_history`).
+/// to. The transcript derives tail indices from `X-History-Total` and
+/// reads the index of an out-of-window prompt from its `canonical_index`.
 #[derive(Debug, Deserialize)]
 pub(crate) struct RewindReq {
     pub(crate) message_index: usize,
@@ -190,9 +191,9 @@ pub(crate) async fn read_history(
         return bad_request(format!("invalid session id: {id}")).into_response();
     }
     let store = SessionStore::new(state.history_file.as_path());
-    // A bare `limit` request serves only the tail rows, so the store decodes
-    // just that window plus the full count. Every other shape needs the whole
-    // list: role filters, ordinals and canonical indices scan it in order.
+    // The limited transcript decodes a tail window and can include one
+    // preceding real prompt. Views with role filters or ordinals scan the
+    // canonical list in order.
     if let Some(limit) = q.limit
         && q.meta.as_deref() != Some("roles")
         && q.conclusion.is_none()
@@ -200,7 +201,7 @@ pub(crate) async fn read_history(
         && q.role.is_none()
         && q.count.is_none()
     {
-        return serve_history_tail(&store, &id, limit);
+        return serve_history_tail(&store, &id, limit, q.meta.as_deref() == Some("transcript"));
     }
     let mut messages = match store.read_stored_messages(&id, 0) {
         Ok(v) => v,
@@ -446,16 +447,19 @@ pub(crate) async fn read_history(
     resp
 }
 
-/// Serve the bare message-array shape for a `limit` request: the last `limit`
-/// rows, with `x-history-total` counting the full history. The mobile client
-/// maps a tapped user bubble back to its canonical index as
-/// `total - shown.length + bubble_index` for `POST /rewind`, so the header
-/// must describe the whole session even when the body is a tail cut.
-fn serve_history_tail(store: &SessionStore, id: &str, limit: usize) -> axum::response::Response {
+/// Serve the last `limit` rows with the full canonical count. With
+/// `meta=transcript`, an out-of-window latest prompt is prepended with its
+/// explicit canonical index so the remaining rows still form a contiguous tail.
+fn serve_history_tail(
+    store: &SessionStore,
+    id: &str,
+    limit: usize,
+    include_prompt: bool,
+) -> axum::response::Response {
     let limit = bounded_history_tail_limit(limit);
     let path = store.session_history_file(id);
-    let (total, mut messages) = if path.exists() {
-        match crate::ai::history::read_stored_messages_tail_sqlite(&path, limit) {
+    let tail = if path.exists() {
+        match crate::ai::history::read_stored_messages_tail_sqlite(&path, limit, include_prompt) {
             Ok(tail) => tail,
             Err(err) => {
                 return (
@@ -466,24 +470,29 @@ fn serve_history_tail(store: &SessionStore, id: &str, limit: usize) -> axum::res
             }
         }
     } else {
-        (0, Vec::new())
+        Default::default()
     };
+    let mut messages = tail.messages;
+    let prompt_index = tail.preceding_prompt.map(|(index, prompt)| {
+        messages.insert(0, prompt);
+        index
+    });
     // Same redaction as the full read, applied only to the served rows.
     for message in &mut messages {
         redact_inline_image_data(&mut message.message.content);
     }
-    let rows = messages
+    let mut rows = messages
         .iter()
         .map(serve_stored_history_message)
-        .collect::<Result<Vec<_>, _>>();
-    let mut resp = (
-        StatusCode::OK,
-        Json(rows.expect("serializing canonical history cannot fail")),
-    )
-        .into_response();
+        .collect::<Result<Vec<_>, _>>()
+        .expect("serializing canonical history cannot fail");
+    if let Some(index) = prompt_index {
+        rows[0]["canonical_index"] = serde_json::json!(index);
+    }
+    let mut resp = (StatusCode::OK, Json(rows)).into_response();
     resp.headers_mut().insert(
         "x-history-total",
-        axum::http::HeaderValue::from_str(&total.to_string())
+        axum::http::HeaderValue::from_str(&tail.total.to_string())
             .unwrap_or(axum::http::HeaderValue::from_static("0")),
     );
     resp
@@ -497,10 +506,20 @@ pub(super) fn serve_stored_history_message(
     if let Some(created_at) = message.created_at {
         value["created_at"] = serde_json::json!(created_at);
     }
-    if !message.proxy_activity.is_empty() {
-        value["proxy_activity"] = serde_json::to_value(&message.proxy_activity)?;
+    if let Some(input_id) = message.proxy_input_message_id {
+        value["proxy_input_message_id"] = serde_json::json!(input_id);
     }
+    add_proxy_activity_fields(&mut value, message);
     Ok(value)
+}
+
+fn add_proxy_activity_fields(value: &mut serde_json::Value, message: &StoredMessage) {
+    if !message.proxy_activity.is_empty() {
+        value["proxy_activity"] = serde_json::json!(message.proxy_activity);
+        if let Some(offsets) = &message.proxy_activity_offsets {
+            value["proxy_activity_offsets"] = serde_json::json!(offsets);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -510,6 +529,8 @@ pub(super) struct ServeTurnMetadata {
     watermark: Option<i64>,
     proxy_replayed_through: Option<i64>,
     proxy_input_message_id: Option<i64>,
+    proxy_explicit_input_seen: bool,
+    pending_proxy_reply: Option<i64>,
     committed_answer: Option<String>,
     input_reported: bool,
 }
@@ -518,12 +539,18 @@ impl ServeTurnMetadata {
     pub(super) fn new(store: SessionStore, session_id: String) -> Self {
         // The caller holds the session turn lock and has not spawned its child.
         let watermark = store.read_message_watermark(&session_id).ok();
+        let pending_proxy_reply =
+            read_proxy_delivery_prefix_id(&store.session_history_file(&session_id))
+                .ok()
+                .flatten();
         Self {
             store,
             session_id,
             watermark,
             proxy_replayed_through: None,
             proxy_input_message_id: None,
+            proxy_explicit_input_seen: false,
+            pending_proxy_reply,
             committed_answer: None,
             input_reported: false,
         }
@@ -556,6 +583,7 @@ impl ServeTurnMetadata {
                 | "proxy_backend"
                 | "proxy_side_note"
                 | "answer_pending"
+                | "input_committed"
         ) {
             return;
         }
@@ -613,10 +641,17 @@ impl ServeTurnMetadata {
             return Vec::new();
         };
         let mut events = Vec::new();
-        for stored in messages
-            .iter()
-            .take_while(|stored| through.is_none_or(|id| stored.message_id <= id))
-        {
+        if let Some(mut event) = self.recovered_proxy_reply() {
+            self.decorate_input_event(&mut event);
+            events.push(event);
+        }
+        for stored in &messages {
+            if let Some(id) = through
+                && stored.message_id > id
+                && (self.proxy_explicit_input_seen || stored.proxy_input_message_id != Some(id))
+            {
+                break;
+            }
             let message = &stored.message;
             if !is_proxy_transcript_message(message) {
                 continue;
@@ -624,36 +659,23 @@ impl ServeTurnMetadata {
             self.proxy_replayed_through = Some(stored.message_id);
             if message.role == "user" {
                 self.proxy_input_message_id = Some(stored.message_id);
+                self.proxy_explicit_input_seen |= !is_runtime_synthetic_user_message(message);
             }
             let event = if message.role == "assistant" {
-                message.content.as_str().map(|text| {
+                let before_input = !self.proxy_explicit_input_seen;
+                if !before_input && let Some(text) = message.content.as_str() {
                     self.committed_answer = Some(text.to_string());
-                    let mut payload = serde_json::json!({
-                        "text": text,
-                        "message_id": stored.message_id,
-                        "created_at": stored.created_at,
-                    });
-                    if let Some(input_id) = self.proxy_input_message_id {
-                        payload["proxy_input_message_id"] = serde_json::json!(input_id);
-                    }
-                    if !stored.proxy_activity.is_empty() {
-                        payload["proxy_activity"] = serde_json::json!(stored.proxy_activity);
-                        let data = payload.to_string();
-                        if data.len() <= PROXY_REPLAY_COMMIT_BYTES {
-                            return ServeSse::new("replace", data);
-                        }
-                        // Keep a large activity list from evicting the reply
-                        // itself as soon as done lands. History still owns it.
-                        payload.as_object_mut().unwrap().remove("proxy_activity");
-                        payload["proxy_activity_in_history"] = serde_json::json!(true);
-                    }
-                    ServeSse::new("replace", payload.to_string())
-                })
+                }
+                proxy_replace_event(stored, self.proxy_input_message_id, before_input)
             } else if proxy_side_note_author(message).is_some() {
                 self.committed_answer = None;
-                serve_stored_history_message(stored)
-                    .ok()
-                    .map(|row| ServeSse::new("proxy_side_note", row.to_string()))
+                serve_stored_history_message(stored).ok().map(|mut row| {
+                    // Recovery can commit an earlier note before this request's prompt.
+                    if !self.proxy_explicit_input_seen {
+                        row["proxy_before_input"] = serde_json::json!(true);
+                    }
+                    ServeSse::new("proxy_side_note", row.to_string())
+                })
             } else {
                 None
             };
@@ -665,9 +687,51 @@ impl ServeTurnMetadata {
         events
     }
 
+    fn recovered_proxy_reply(&mut self) -> Option<ServeSse> {
+        let id = self.pending_proxy_reply?;
+        let path = self.store.session_history_file(&self.session_id);
+        if read_proxy_delivery_prefix_id(&path).ok()? == Some(id) {
+            return None;
+        }
+        let rows = read_stored_messages_by_ids_sqlite(&path, &[id]).ok()?;
+        self.pending_proxy_reply = None;
+        proxy_replace_event(rows.first()?, None, true)
+    }
+
     pub(super) fn proxy_done_event(&self) -> Option<ServeSse> {
         self.proxy_replayed_through.map(|_| self.done_event())
     }
+}
+
+fn proxy_replace_event(
+    stored: &StoredMessage,
+    input_id: Option<i64>,
+    before_input: bool,
+) -> Option<ServeSse> {
+    let mut payload = serde_json::json!({
+        "text": stored.message.content.as_str()?,
+        "message_id": stored.message_id,
+        "created_at": stored.created_at,
+    });
+    if let Some(input_id) = stored.proxy_input_message_id.or(input_id) {
+        payload["proxy_input_message_id"] = serde_json::json!(input_id);
+    }
+    if before_input {
+        payload["proxy_before_input"] = serde_json::json!(true);
+    }
+    if !stored.proxy_activity.is_empty() {
+        add_proxy_activity_fields(&mut payload, stored);
+        let data = payload.to_string();
+        if data.len() <= PROXY_REPLAY_COMMIT_BYTES {
+            return Some(ServeSse::new("replace", data));
+        }
+        // Keep a large activity list from evicting the reply itself from replay.
+        let object = payload.as_object_mut().unwrap();
+        object.remove("proxy_activity");
+        object.remove("proxy_activity_offsets");
+        payload["proxy_activity_in_history"] = serde_json::json!(true);
+    }
+    Some(ServeSse::new("replace", payload.to_string()))
 }
 
 fn done_with_metadata(metadata: serde_json::Value) -> ServeSse {
@@ -742,6 +806,9 @@ pub(super) fn serve_history_message(
     let mut value = serde_json::to_value(message)?;
     if is_proxy_transcript_message(message) {
         value["reasoning_content"] = serde_json::Value::Null;
+        if let Some(images) = crate::ai::history::proxy_input_images(message) {
+            value["proxy_input_images"] = serde_json::to_value(images)?;
+        }
         if let Some(author) = proxy_side_note_author(message) {
             value["proxy_side_note_from"] = serde_json::json!(author);
         }

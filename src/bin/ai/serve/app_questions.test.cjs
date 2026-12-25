@@ -109,8 +109,15 @@ function harness({ messages, phone = true, requestHook } = {}) {
         })).filter((message) => message.role === "user" && (!context.isRuntimeSyntheticUser(message) || context.sideNoteInfo(message)));
         return response(rows.slice(-Number(count[1])));
       }
-      const limit = request.match(/\?limit=(\d+)$/);
-      return response(limit ? current.slice(-Number(limit[1])) : current.slice());
+      const query = new URL(request, "https://server").searchParams;
+      const limit = query.has("limit") ? Number(query.get("limit")) : current.length;
+      const start = Math.max(0, current.length - limit);
+      const tail = current.slice(start);
+      if (start && query.get("meta") === "transcript") {
+        const canonical_index = current.findLastIndex((message) => message.role === "user" && !context.isRuntimeSyntheticUser(message));
+        if (canonical_index >= 0 && canonical_index < start) tail.unshift({ ...current[canonical_index], canonical_index });
+      }
+      return response(tail);
     },
     shouldFollowOutput: () => !context.outputFollowSuspended,
     followOutput: (follow) => { follows.push(follow); if (follow) elements.msgs.scrollTop = elements.msgs.scrollHeight; },
@@ -167,17 +174,33 @@ for (const phone of [true, false]) test((phone ? "phone" : "desktop") + " questi
 });
 
 test("question tap loads a target outside the phone history window using the real loader", async () => {
-  const h = harness({ messages: [user("old prompt"), ...Array.from({ length: 250 }, (_, i) => ({ role: "assistant", content: "reply " + i }))] });
+  const h = harness({ messages: [
+    user("old prompt"), ...Array.from({ length: 250 }, (_, i) => ({ role: "assistant", content: "reply " + i })), user("latest prompt"),
+  ] });
   await h.open();
-  assert.equal(h.elements.msgs.querySelectorAll(".msg.user").length, 0);
+  assert.deepEqual(h.elements.msgs.querySelectorAll(".msg.user").map((bubble) => bubble.dataset.question), ["latest prompt"]);
   await h.tap(0);
   assert.equal(h.scrolls.length, 1);
   assert.equal(h.scrolls[0].node.dataset.historyIndex, "0");
   assert.equal(h.context.historySession, "session-a");
-  assert.equal(h.context.canonicalHistoryTotal, 251);
-  assert.equal(h.context.lastMsgCount, 251);
+  assert.equal(h.context.canonicalHistoryTotal, 252);
+  assert.equal(h.context.lastMsgCount, 252);
   assert.equal(h.requests.filter((request) => !request.includes("role=questions") && !request.includes("meta=roles")).length, 2);
   assert.equal(h.follows.at(-1), false, "loading an older target must not resume following live output");
+  assert.deepEqual(h.failures, []);
+});
+
+test("question tap jumps to the mounted prompt before the phone tail", async () => {
+  const h = harness({ phone: true, messages: [
+    { role: "assistant", content: "Earlier answer" }, user("Current prompt"),
+    ...Array.from({ length: 250 }, (_, i) => ({ role: "assistant", content: "reply " + i })),
+  ] });
+  await h.open();
+  const [prompt] = h.elements.msgs.querySelectorAll(".msg.user");
+  assert.equal(prompt.dataset.historyIndex, "1");
+  await h.tap(0);
+  assert.deepEqual(h.scrolls.map(({ node }) => node), [prompt]);
+  assert.ok(!h.requests.some((request) => request.endsWith("/history")), "the tap needs no full-history fetch");
   assert.deepEqual(h.failures, []);
 });
 
@@ -254,7 +277,9 @@ test("an old card cannot navigate another session", async () => {
 for (const blockedRequest of ["?meta=roles", "/history"]) test("switching sessions while navigation awaits " + blockedRequest + " cancels the jump", async () => {
   const wait = deferred();
   let block = false;
-  const h = harness({ messages: [user("old prompt"), ...Array.from({ length: 250 }, () => ({ role: "assistant", content: "" }))],
+  const h = harness({ messages: [
+    user("old prompt"), ...Array.from({ length: 250 }, () => ({ role: "assistant", content: "" })), user("latest prompt"),
+  ],
     requestHook: async (request) => { if (block && request.endsWith(blockedRequest)) { block = false; await wait.promise; } },
   });
   await h.open();
